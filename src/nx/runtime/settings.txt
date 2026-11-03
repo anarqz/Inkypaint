@@ -354,6 +354,15 @@ setting Precise float
     help On is exact. Off lets the driver fuse them into multiply-adds, which on macOS lets Metal's compiler optimize the
     help shaders at all (MoltenVK makes each kept-apart operation a call it can't optimize across). Auto: off on
     help MoltenVK, on elsewhere. Changing it translates the shaders again
+setting Shader loop limit
+    key shader_loop_limit
+    int 0 1073741824
+    default 262144
+    startup
+    help The iterations each pixel or vertex of the game's shaders may run in their loops before it is dropped. The
+    help game's own loops end long before; a loop that wouldn't (a bad translation, or the wrong inputs) otherwise holds
+    help the GPU until the driver resets it and the game stops with "the GPU device was lost". 0 = no limit. Changing
+    help it translates the shaders again
 setting Pass hoist
     key pass_hoist
     int 0 1

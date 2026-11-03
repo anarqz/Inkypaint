@@ -51,6 +51,14 @@ static int draw_indexed(GpuChannel* ch, MmeRec* rec, const u32* p, u32 np) {
    for the shaders, and zeroes them after (Eden: HLE_DrawIndexedIndirect, true) */
 static int draw_indexed_cb(GpuChannel* ch, MmeRec* rec, const u32* p, u32 np) {
     u32 n = arg(p, np, 2) & mme_reg(ch, rec, 0xD1B);
+    /* its first calls in the log (the GPU thread's alone): an AMD GPU was lost right after one game's first */
+    static u32 logged;
+    if (!rec && logged < 16) {
+        logged++;
+        LOG("mme: indexed draw with constants: topology %x, %u indices from %u, %u instances (%x before the mask), "
+            "base vertex %d, base instance %u\n",
+            arg(p, np, 0), arg(p, np, 1), arg(p, np, 3), n, arg(p, np, 2), (int)arg(p, np, 4), arg(p, np, 5));
+    }
     if (n > MME_LOOP_MAX) return 0;
     mme_out(ch, rec, 0x5F7, arg(p, np, 3));
     mme_out(ch, rec, 0x446, arg(p, np, 4));

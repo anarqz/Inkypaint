@@ -520,6 +520,7 @@ static int create_device(void) {
        lets MoltenVK, where keeping them apart costs the Metal compiler its optimizations (shader.h) */
     g_shader_no_contraction = g_settings.precise_float == 1 || (g_settings.precise_float == 2 && !g_vk.is_moltenvk);
     g_shader_fast_math_default = g_vk.is_moltenvk && !g_shader_no_contraction;
+    g_shader_loop_limit = g_settings.shader_loop_limit;
     if (!g_shader_no_contraction) LOG("vulkan: float adds and multiplies may be fused by the driver (precise_float)\n");
     g_shader_clock_scopes =
         has_shader_clock ? (qclock.shaderSubgroupClock ? 1 : 0) | (qclock.shaderDeviceClock ? 2 : 0) : 0;

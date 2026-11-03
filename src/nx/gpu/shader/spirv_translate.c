@@ -57,6 +57,9 @@ typedef struct {
        driver drop a quad's remaining helpers from execution while they still hold the loop open: AMD's Windows
        compiler then repeats the loop with no lane left to end it, until the GPU is reset. */
     u32 discarded;
+    /* the iterations a lane has left in the program's loops (g_shader_loop_limit), 0 for no limit: a lane that spends
+       them ends, as EXIT does, instead of holding its warp and the GPU until the driver resets it */
+    u32 loop_budget;
     u32 branch_cond; /* with structured flow, the condition of the branch that ends the block, 0 for always */
     u32 branch_target; /* and the word a BRX that ends it goes to */
 } DirectCtx;
@@ -73,6 +76,7 @@ int g_shader_clock_scopes;
 int g_shader_maximal_reconvergence;
 int g_shader_structured_reconverges;
 int g_shader_no_contraction = 1;
+int g_shader_loop_limit = SH_LOOP_LIMIT;
 int g_shader_fast_math_default;
 unsigned long long g_shader_flow_structured, g_shader_flow_loops;
 
@@ -717,6 +721,13 @@ static u32 lane_dead(DirectCtx* c) {
     u32 helper = spv_emit_is_helper(&c->emit, c->bool_type);
     if (!c->discarded) return helper;
     return spv_emit_bool_binary(&c->emit, c->bool_type, 1, helper, spv_emit_load(&c->emit, c->bool_type, c->discarded));
+}
+/* one iteration of a loop from the lane's budget: true when the budget was already spent */
+static u32 loop_spent(DirectCtx* c) {
+    u32 left = spv_emit_load(&c->emit, c->u32_type, c->loop_budget);
+    spv_emit_store(&c->emit, c->loop_budget,
+                   spv_emit_isub_u32(&c->emit, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
+    return spv_emit_i_equal(&c->emit, c->bool_type, left, c->zero);
 }
 static u32 cc_or(DirectCtx* c, u32 x, u32 y) { return spv_emit_bool_binary(&c->emit, c->bool_type, 1, x, y); }
 static u32 cc_xor(DirectCtx* c, u32 x, u32 y) { return spv_emit_bool_binary(&c->emit, c->bool_type, 2, x, y); }
@@ -2580,7 +2591,22 @@ static int structure_step(DirectCtx* c, StructEmit* se) {
                 if (se->open) spv_emit_branch(&c->emit, l[0]);
                 spv_emit_label(&c->emit, l[0]);
                 spv_emit_loop_merge(&c->emit, l[3], l[2]);
-                spv_emit_branch(&c->emit, l[1]);
+                if (t->kind == SHS_OPEN_LOOP && c->loop_budget) {
+                    /* a lane out of iterations ends at the top of the loop's body: a pixel is discarded
+                       (c->discarded is a fragment program's), any other lane returns */
+                    u32 count = spv_emit_id(&c->emit), bail = spv_emit_id(&c->emit);
+                    spv_emit_branch(&c->emit, count);
+                    spv_emit_label(&c->emit, count);
+                    u32 spent = loop_spent(c);
+                    spv_emit_selection_merge(&c->emit, l[1]);
+                    spv_emit_branch_conditional(&c->emit, spent, bail, l[1]);
+                    spv_emit_label(&c->emit, bail);
+                    if (c->discarded)
+                        spv_emit_kill(&c->emit);
+                    else
+                        spv_emit_return(&c->emit);
+                } else
+                    spv_emit_branch(&c->emit, l[1]);
                 spv_emit_label(&c->emit, l[1]);
                 se->open = 1;
                 break;
@@ -4460,6 +4486,12 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         pc = spv_emit_function_variable_init(&c->emit, reg_ptr, spv_emit_constant_u32(&c->emit, c->u32_type, 11));
     if (structure && structure->uses_flag) se.flag = spv_emit_function_variable_init(&c->emit, reg_ptr, c->zero);
     c->discarded = has_flow && stage == ST_FS ? spv_emit_function_variable_init(&c->emit, pred_ptr, c->false_value) : 0;
+    /* not where lanes wait for each other at a barrier (compute, control programs), which one that ended would hold */
+    c->loop_budget = has_flow && g_shader_loop_limit > 0 && !has_barrier && stage != ST_CS && stage != ST_TCS
+                         ? spv_emit_function_variable_init(&c->emit, reg_ptr,
+                                                           spv_emit_constant_u32(&c->emit, c->u32_type,
+                                                                                 (u32)g_shader_loop_limit))
+                         : 0;
     for (clip = 0; clip < clip_count; clip++) {
         u32 index = spv_emit_constant_u32(&c->emit, c->u32_type, clip);
         u32 ptr = spv_emit_output_element_pointer(&c->emit, c->f32_type, clip_output, index);
@@ -7546,6 +7578,13 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         u32 next_pc = spv_emit_load(&c->emit, c->u32_type, pc);
         u32 finished =
             spv_emit_i_equal(&c->emit, c->bool_type, next_pc, spv_emit_constant_u32(&c->emit, c->u32_type, UINT32_MAX));
+        if (c->loop_budget) { /* a lane out of iterations ends the loop as EXIT does, and a pixel is discarded */
+            u32 spent = loop_spent(c);
+            if (c->discarded)
+                spv_emit_store(&c->emit, c->discarded,
+                               cc_or(c, spv_emit_load(&c->emit, c->bool_type, c->discarded), spent));
+            finished = cc_or(c, finished, spent);
+        }
         spv_emit_branch_conditional(&c->emit, finished, loop_merge, loop_continue);
         spv_emit_label(&c->emit, loop_continue);
         spv_emit_branch(&c->emit, loop_header);
