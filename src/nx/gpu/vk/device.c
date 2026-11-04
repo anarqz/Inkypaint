@@ -748,7 +748,7 @@ int vk_window_release(void) {
         if (++waited == 200) return 0;
         plat_sleep_ns(10000000);
     }
-    vk_rec_sync();
+    vk_rec_sync(); /* none on the recording thread itself, whose submission of a lost device's work called fatal */
     vkDeviceWaitIdle(g_vk.dev); /* a lost device answers at once */
     if (g_vk.swapchain) swapchain_retire();
     if (g_vk.surface) vkDestroySurfaceKHR(g_vk.instance, g_vk.surface, NULL);

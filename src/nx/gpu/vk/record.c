@@ -45,9 +45,12 @@ static int g_sleep; /* the consumer waits on g_cv for more */
 static PMutex g_m;
 static PCond g_cv;
 
+static _Thread_local int t_on_rec; /* this thread is the recording thread */
+
 static void rec_thread(void* arg) {
     u64 tail = 0;
     (void)arg;
+    t_on_rec = 1;
     SNX_THREAD_NAME("Vulkan recorder");
     (void)g_pad0;
     (void)g_pad1;
@@ -220,7 +223,10 @@ static void rec_commit(void) {
 }
 
 void vk_rec_sync(void) {
-    if (g_rec <= 0) return;
+    /* the recording thread would wait for its own ring to drain, for good: a lost device's submission there calls
+       fatal, whose release of the window (vk_window_release) syncs. That froze the game on its last frame with the
+       error never shown, the GPU thread waiting for vk_lock */
+    if (g_rec <= 0 || t_on_rec) return;
     vk_lock(); /* no command is added meanwhile. An open pass stays held: none of it is submitted before it ends */
     publish();
     while (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) != g_pending) plat_yield();
