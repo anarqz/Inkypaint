@@ -363,6 +363,16 @@ setting Shader loop limit
     help game's own loops end long before; a loop that wouldn't (a bad translation, or the wrong inputs) otherwise holds
     help the GPU until the driver resets it and the game stops with "the GPU device was lost". 0 = no limit. Changing
     help it translates the shaders again
+setting AMD workarounds
+    key amd_workarounds
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = on an AMD GPU, the game's shader loops end after 256 iterations (shader_loop_limit, a lower one kept)
+    help and every GPU macro is interpreted (as mme_hle=0): AMD's drivers lost the device in the loading screen and
+    help the plaza without them. 0 = shader_loop_limit and mme_hle apply as set. Changing it translates the shaders
+    help again
 setting Pass hoist
     key pass_hoist
     int 0 1
