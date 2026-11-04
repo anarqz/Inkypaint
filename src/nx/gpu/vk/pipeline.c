@@ -989,8 +989,13 @@ static VkPipeline pipe_create(const Pipe* e) {
     for (u32 i = 0; i < k->ncolor; i++) cf[i] = (VkFormat)k->color[i];
     /* whether the pipeline cache had it, for the stats line (core in Vulkan 1.3) */
     VkPipelineCreationFeedback made = {0};
+    /* each stage's too, which nothing reads: AMD's Windows driver for the RX 590 (Vulkan 1.3.217) crashed on a read
+       of address 0 at a game's first pipeline, and with no array a driver that writes the stages' anyway writes there */
+    VkPipelineCreationFeedback stage_made[5] = {{0}};
     VkPipelineCreationFeedbackCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
-                                               .pPipelineCreationFeedback = &made};
+                                               .pPipelineCreationFeedback = &made,
+                                               .pipelineStageCreationFeedbackCount = nst,
+                                               .pPipelineStageCreationFeedbacks = stage_made};
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
                                         .pNext = &fi,
                                         .colorAttachmentCount = k->ncolor,

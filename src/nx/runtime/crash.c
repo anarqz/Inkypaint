@@ -130,6 +130,9 @@ static void report_place(void* host_pc) {
     }
 #endif
     WARN("  outside the game's code and the runtime (a library's)\n");
+#if defined(_WIN32)
+    plat_crash_details(); /* which library, and the runtime's frames that called it */
+#endif
 }
 
 void crash_report(void* host_pc, void* fault, int sig) {
