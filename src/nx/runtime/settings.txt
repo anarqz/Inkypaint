@@ -369,10 +369,10 @@ setting AMD workarounds
     default 1
     startup
     words Off|On
-    help 1 = on an AMD GPU, the game's shader loops end after 256 iterations (shader_loop_limit, a lower one kept)
-    help and every GPU macro is interpreted (as mme_hle=0): AMD's drivers lost the device in the loading screen and
-    help the plaza without them. 0 = shader_loop_limit and mme_hle apply as set. Changing it translates the shaders
-    help again
+    help 1 = on an AMD GPU, the game's shader loops end after 256 iterations (shader_loop_limit, a lower one kept),
+    help compute programs' included, and a draw or dispatch of more than 67 million vertices or invocations is
+    help skipped: AMD's drivers lost the device in the loading screen and the plaza without them. 0 = shader_loop_limit
+    help applies as set and nothing is skipped. Changing it translates the shaders again
 setting Pass hoist
     key pass_hoist
     int 0 1

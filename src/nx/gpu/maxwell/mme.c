@@ -254,7 +254,6 @@ static int mme_choose(GpuChannel* ch, u32 idx) {
    (mme_jit.c) after the native ones, and mme_verify compares it with the interpreter too */
 enum { MME_NATIVE = 1, MME_VERIFY = 2 };
 static int mme_mode = -1;
-int g_mme_interpret;
 /* calls, counted on the GPU thread (the only one running macros): native, compiled, interpreted, and in verify mode
    those compared, those that differed, those the recording couldn't judge (a register read after a send) and those
    the native or the compiled form left to the interpreter */
@@ -367,8 +366,7 @@ void mme_run(GpuChannel* ch, u32 idx, u32 np) {
     SNX_ZONE_V(z, "mme macro", idx);
     idx &= 0x7F;
     if (mme_mode < 0) {
-        mme_mode = (g_settings.native_macros && !g_mme_interpret ? MME_NATIVE : 0) |
-                   (g_settings.verify_macros ? MME_VERIFY : 0);
+        mme_mode = (g_settings.native_macros ? MME_NATIVE : 0) | (g_settings.verify_macros ? MME_VERIFY : 0);
     }
     if (mme_mode & MME_NATIVE) k = mme_choose(ch, idx);
     if (k >= 0) {

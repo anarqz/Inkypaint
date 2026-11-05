@@ -4486,8 +4486,10 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         pc = spv_emit_function_variable_init(&c->emit, reg_ptr, spv_emit_constant_u32(&c->emit, c->u32_type, 11));
     if (structure && structure->uses_flag) se.flag = spv_emit_function_variable_init(&c->emit, reg_ptr, c->zero);
     c->discarded = has_flow && stage == ST_FS ? spv_emit_function_variable_init(&c->emit, pred_ptr, c->false_value) : 0;
-    /* not where lanes wait for each other at a barrier (compute, control programs), which one that ended would hold */
-    c->loop_budget = has_flow && g_shader_loop_limit > 0 && !has_barrier && stage != ST_CS && stage != ST_TCS
+    /* not where lanes wait for each other at a barrier (BAR, control programs), which one that ended would hold. A
+       compute program without one has it too: a ROG Ally's frames took 5 s each once a game's two compute programs
+       ran, with the other stages' loops already limited */
+    c->loop_budget = has_flow && g_shader_loop_limit > 0 && !has_barrier && stage != ST_TCS
                          ? spv_emit_function_variable_init(&c->emit, reg_ptr,
                                                            spv_emit_constant_u32(&c->emit, c->u32_type,
                                                                                  (u32)g_shader_loop_limit))

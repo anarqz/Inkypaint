@@ -16,6 +16,7 @@
 int g_vk_preserve_infnan;
 int g_vk_preserve_infnan64;
 int g_vk_flush_denorm;
+int g_vk_amd_workarounds;
 VkShaderStageFlags g_vk_subgroup_stages;
 
 VkState g_vk;
@@ -523,14 +524,16 @@ static int create_device(void) {
     g_shader_no_contraction = g_settings.precise_float == 1 || (g_settings.precise_float == 2 && !g_vk.is_moltenvk);
     g_shader_fast_math_default = g_vk.is_moltenvk && !g_shader_no_contraction;
     g_shader_loop_limit = g_settings.shader_loop_limit;
-    /* AMD's GPUs were lost right after a game's first indexed draw macro, on RADV (RX 6700 XT) and AMD's Windows driver
-       (RX 590), where Intel's run on: until the cause is known, their drivers get short shader loops and the macros
-       interpreted, a test build's defaults that a player needn't set (amd_workarounds=0 turns them off) */
+    /* AMD's GPUs were lost on RADV (RX 6700 XT, ROG Ally) and AMD's Windows driver (RX 590), where Intel's run on:
+       until the cause is known, their drivers get short shader loops (compute's too) and no oversized draws or
+       dispatches, a test build's defaults that a player needn't set (amd_workarounds=0 turns them off). Interpreted
+       macros were tried and changed nothing */
     if (g_vk.props.vendorID == 0x1002 && g_settings.amd_workarounds) {
         if (!g_shader_loop_limit || g_shader_loop_limit > AMD_LOOP_LIMIT) g_shader_loop_limit = AMD_LOOP_LIMIT;
-        g_mme_interpret = 1;
-        LOG("vulkan: AMD workarounds on (amd_workarounds): shader loops end after %d iterations, macros interpreted\n",
-            g_shader_loop_limit);
+        g_vk_amd_workarounds = 1;
+        LOG("vulkan: AMD workarounds on (amd_workarounds): shader loops end after %d iterations, draws and dispatches "
+            "past %llu invocations are skipped\n",
+            g_shader_loop_limit, (unsigned long long)VK_WORK_MAX);
     }
     if (!g_shader_no_contraction) LOG("vulkan: float adds and multiplies may be fused by the driver (precise_float)\n");
     g_shader_clock_scopes =

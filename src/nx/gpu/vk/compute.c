@@ -860,6 +860,15 @@ void vk_dispatch(GpuChannel* ch, const u32* q, u64 code) {
         g_cs_skips[CS_SKIP_LIMITS]++;
         return;
     }
+    if ((u64)gx * gy * gz * lx * ly * lz >= VK_WORK_LOG) {
+        int skip = g_vk_amd_workarounds && (u64)gx * gy * gz * lx * ly * lz > VK_WORK_MAX;
+        LOG_LIMIT(16, "vulkan: a dispatch of %ux%ux%u blocks of %ux%ux%u, program at %llx%s\n", gx, gy, gz, lx, ly, lz,
+                  (unsigned long long)code, skip ? " (skipped: amd_workarounds)" : "");
+        if (skip) {
+            g_cs_skips[CS_SKIP_LIMITS]++;
+            return;
+        }
+    }
     cs_init();
     /* constant buffers from the QMD (reading them lands results they overlap) */
     u64 cba[QMD_NUM_CONST_BUFFERS] = {0};
