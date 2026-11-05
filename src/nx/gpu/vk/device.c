@@ -11,7 +11,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
 
-#define AMD_LOOP_LIMIT 256 /* amd_workarounds' shader_loop_limit */
+#define AMD_LOOP_LIMIT 8192 /* amd_workarounds' shader_loop_limit: Eden's loop safety count, which plays the game on AMD */
 
 int g_vk_preserve_infnan;
 int g_vk_preserve_infnan64;
@@ -265,10 +265,18 @@ static int create_device(void) {
     }
     vkGetPhysicalDeviceProperties(g_vk.phys, &g_vk.props);
     VkPhysicalDeviceSubgroupProperties subgroup = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    subgroup.pNext = &p13;
     VkPhysicalDeviceVulkan12Properties p12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
                                               .pNext = &subgroup};
     VkPhysicalDeviceProperties2 pp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12};
     vkGetPhysicalDeviceProperties2(g_vk.phys, &pp2);
+    /* the guest's warp: compute programs run in subgroups of 32 where the default is wider (AMD's 64) and the size can
+       be asked for, as Eden runs them (requiredSubgroupSize, GuestWarpSize) */
+    g_vk.cs_warp32_max = subgroup.subgroupSize > 32 && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
+                                 (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)
+                             ? p13.maxComputeWorkgroupSubgroups * 32
+                             : 0;
     g_vk_subgroup_stages =
         subgroup.subgroupSize >= 32 &&
                 (subgroup.supportedOperations & (VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
@@ -445,11 +453,13 @@ static int create_device(void) {
                                                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR};
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR qreconv = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
-    VkPhysicalDeviceVulkan12Features q12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features q13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features q12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                                            .pNext = &q13};
     VkPhysicalDeviceVulkan11Features q11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
                                             .pNext = &q12};
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &q11};
-    void** tail = &q12.pNext;
+    void** tail = &q13.pNext;
     if (g_vk.has_divisor) {
         *tail = &fdiv;
         tail = &fdiv.pNext;
@@ -531,8 +541,8 @@ static int create_device(void) {
     if (g_vk.props.vendorID == 0x1002 && g_settings.amd_workarounds) {
         if (!g_shader_loop_limit || g_shader_loop_limit > AMD_LOOP_LIMIT) g_shader_loop_limit = AMD_LOOP_LIMIT;
         g_vk_amd_workarounds = 1;
-        LOG("vulkan: AMD workarounds on (amd_workarounds): shader loops end after %d iterations, draws and dispatches "
-            "past %llu invocations are skipped\n",
+        LOG("vulkan: AMD workarounds on (amd_workarounds): each shader loop ends after %d iterations, draws and "
+            "dispatches past %llu invocations are skipped\n",
             g_shader_loop_limit, (unsigned long long)VK_WORK_MAX);
     }
     if (!g_shader_no_contraction) LOG("vulkan: float adds and multiplies may be fused by the driver (precise_float)\n");
@@ -575,7 +585,9 @@ static int create_device(void) {
                                             .synchronization2 = VK_TRUE,
                                             .dynamicRendering = VK_TRUE,
                                             /* KIL demotes the lane; S2R queries its helper status */
-                                            .shaderDemoteToHelperInvocation = VK_TRUE};
+                                            .shaderDemoteToHelperInvocation = VK_TRUE,
+                                            .subgroupSizeControl = g_vk.cs_warp32_max && q13.subgroupSizeControl};
+    if (!q13.subgroupSizeControl) g_vk.cs_warp32_max = 0;
     void* chain = &f13;
     if (g_vk.has_divisor) {
         fdiv = (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT){

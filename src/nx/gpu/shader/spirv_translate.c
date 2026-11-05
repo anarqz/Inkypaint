@@ -57,9 +57,12 @@ typedef struct {
        driver drop a quad's remaining helpers from execution while they still hold the loop open: AMD's Windows
        compiler then repeats the loop with no lane left to end it, until the GPU is reset. */
     u32 discarded;
-    /* the iterations a lane has left in the program's loops (g_shader_loop_limit), 0 for no limit: a lane that spends
-       them ends, as EXIT does, instead of holding its warp and the GPU until the driver resets it */
+    /* the iterations a lane has left (g_shader_loop_limit), 0 for no limit: in the dispatch loop (loop_budget, 16
+       times the limit, as each block is an iteration), and in each structured loop (loop_left, by scope; Eden keeps a
+       counter for each loop as well). A lane that spends them ends, as EXIT does, instead of holding its warp and the
+       GPU until the driver resets it */
     u32 loop_budget;
+    u32* loop_left;
     u32 branch_cond; /* with structured flow, the condition of the branch that ends the block, 0 for always */
     u32 branch_target; /* and the word a BRX that ends it goes to */
 } DirectCtx;
@@ -722,10 +725,10 @@ static u32 lane_dead(DirectCtx* c) {
     if (!c->discarded) return helper;
     return spv_emit_bool_binary(&c->emit, c->bool_type, 1, helper, spv_emit_load(&c->emit, c->bool_type, c->discarded));
 }
-/* one iteration of a loop from the lane's budget: true when the budget was already spent */
-static u32 loop_spent(DirectCtx* c) {
-    u32 left = spv_emit_load(&c->emit, c->u32_type, c->loop_budget);
-    spv_emit_store(&c->emit, c->loop_budget,
+/* one iteration of a loop from the lane's budget (var): true when the budget was already spent */
+static u32 loop_spent(DirectCtx* c, u32 var) {
+    u32 left = spv_emit_load(&c->emit, c->u32_type, var);
+    spv_emit_store(&c->emit, var,
                    spv_emit_isub_u32(&c->emit, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
     return spv_emit_i_equal(&c->emit, c->bool_type, left, c->zero);
 }
@@ -2591,13 +2594,13 @@ static int structure_step(DirectCtx* c, StructEmit* se) {
                 if (se->open) spv_emit_branch(&c->emit, l[0]);
                 spv_emit_label(&c->emit, l[0]);
                 spv_emit_loop_merge(&c->emit, l[3], l[2]);
-                if (t->kind == SHS_OPEN_LOOP && c->loop_budget) {
+                if (t->kind == SHS_OPEN_LOOP && c->loop_left && c->loop_left[t->a]) {
                     /* a lane out of iterations ends at the top of the loop's body: a pixel is discarded
                        (c->discarded is a fragment program's), any other lane returns */
                     u32 count = spv_emit_id(&c->emit), bail = spv_emit_id(&c->emit);
                     spv_emit_branch(&c->emit, count);
                     spv_emit_label(&c->emit, count);
-                    u32 spent = loop_spent(c);
+                    u32 spent = loop_spent(c, c->loop_left[t->a]);
                     spv_emit_selection_merge(&c->emit, l[1]);
                     spv_emit_branch_conditional(&c->emit, spent, bail, l[1]);
                     spv_emit_label(&c->emit, bail);
@@ -4489,11 +4492,18 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     /* not where lanes wait for each other at a barrier (BAR, control programs), which one that ended would hold. A
        compute program without one has it too: a ROG Ally's frames took 5 s each once a game's two compute programs
        ran, with the other stages' loops already limited */
-    c->loop_budget = has_flow && g_shader_loop_limit > 0 && !has_barrier && stage != ST_TCS
-                         ? spv_emit_function_variable_init(&c->emit, reg_ptr,
-                                                           spv_emit_constant_u32(&c->emit, c->u32_type,
-                                                                                 (u32)g_shader_loop_limit))
-                         : 0;
+    if (has_flow && g_shader_loop_limit > 0 && !has_barrier && stage != ST_TCS) {
+        if (!structure) {
+            u64 b = (u64)g_shader_loop_limit * 16;
+            c->loop_budget = spv_emit_function_variable_init(
+                &c->emit, reg_ptr, spv_emit_constant_u32(&c->emit, c->u32_type, b > UINT32_MAX ? UINT32_MAX : (u32)b));
+        } else if ((c->loop_left = calloc(structure->nscopes ? structure->nscopes : 1, sizeof *c->loop_left))) {
+            u32 limit = spv_emit_constant_u32(&c->emit, c->u32_type, (u32)g_shader_loop_limit);
+            for (u32 k = 0; k < structure->ntokens; k++)
+                if (structure->token[k].kind == SHS_OPEN_LOOP && !c->loop_left[structure->token[k].a])
+                    c->loop_left[structure->token[k].a] = spv_emit_function_variable_init(&c->emit, reg_ptr, limit);
+        }
+    }
     for (clip = 0; clip < clip_count; clip++) {
         u32 index = spv_emit_constant_u32(&c->emit, c->u32_type, clip);
         u32 ptr = spv_emit_output_element_pointer(&c->emit, c->f32_type, clip_output, index);
@@ -7581,7 +7591,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         u32 finished =
             spv_emit_i_equal(&c->emit, c->bool_type, next_pc, spv_emit_constant_u32(&c->emit, c->u32_type, UINT32_MAX));
         if (c->loop_budget) { /* a lane out of iterations ends the loop as EXIT does, and a pixel is discarded */
-            u32 spent = loop_spent(c);
+            u32 spent = loop_spent(c, c->loop_budget);
             if (c->discarded)
                 spv_emit_store(&c->emit, c->discarded,
                                cc_or(c, spv_emit_load(&c->emit, c->bool_type, c->discarded), spent));
@@ -7614,6 +7624,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     free(c->ftz);
     free(c->ftz_of);
     free(c->ftz_of_block);
+    free(c->loop_left);
     free(c);
     free(case_labels); /* the literals and block starts too */
     free(structure);

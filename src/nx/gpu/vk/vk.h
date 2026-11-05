@@ -81,6 +81,7 @@ typedef struct {
     /* optional features that were enabled */
     VkPhysicalDeviceFeatures feat;
     int has_divisor;      /* VK_EXT_vertex_attribute_divisor: instance divisors above 1 */
+    u32 cs_warp32_max; /* the game's compute programs run in subgroups of 32, up to this many invocations a block; 0 not */
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     int is_moltenvk;        /* the driver is MoltenVK (Metal underneath): its quirks and its reconvergence */
     int has_calibrated_host; /* VK_EXT_calibrated_timestamps with CLOCK_MONOTONIC_RAW: the GPU's clock goes next to
