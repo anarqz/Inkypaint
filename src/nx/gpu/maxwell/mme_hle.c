@@ -34,8 +34,19 @@ static void draw_instances(GpuChannel* ch, MmeRec* rec, u32 begin, u32 count_met
 /* Indexed instanced draw (Eden: HLE_DrawIndexedIndirect, false; one game's busiest macro). Parameters: topology, index
    count, instance count (masked with scratch 0xD1B), first index, base vertex, base instance. The base vertex goes to
    0x446 and 0x50D and the base instance to 0x50E for the draw, and they are zeroed after it */
+/* an indexed draw macro's first calls in the log (the GPU thread's alone): AMD GPUs were lost right after a game's
+   first of each, on Linux (RADV) and Windows (AMD's driver) */
+static void log_indexed(const char* name, u32* logged, const u32* p, u32 np, u32 n) {
+    if (*logged >= 16) return;
+    ++*logged;
+    LOG("mme: %s: topology %x, %u indices from %u, %u instances (%x before the mask), base vertex %d, base "
+        "instance %u\n",
+        name, arg(p, np, 0), arg(p, np, 1), arg(p, np, 3), n, arg(p, np, 2), (int)arg(p, np, 4), arg(p, np, 5));
+}
 static int draw_indexed(GpuChannel* ch, MmeRec* rec, const u32* p, u32 np) {
     u32 n = arg(p, np, 2) & mme_reg(ch, rec, 0xD1B);
+    static u32 logged;
+    if (!rec) log_indexed("indexed draw", &logged, p, np, n);
     if (n > MME_LOOP_MAX) return 0;
     mme_out(ch, rec, 0x5F7, arg(p, np, 3));
     mme_out(ch, rec, 0x446, arg(p, np, 4));
@@ -51,6 +62,8 @@ static int draw_indexed(GpuChannel* ch, MmeRec* rec, const u32* p, u32 np) {
    for the shaders, and zeroes them after (Eden: HLE_DrawIndexedIndirect, true) */
 static int draw_indexed_cb(GpuChannel* ch, MmeRec* rec, const u32* p, u32 np) {
     u32 n = arg(p, np, 2) & mme_reg(ch, rec, 0xD1B);
+    static u32 logged;
+    if (!rec) log_indexed("indexed draw with constants", &logged, p, np, n);
     if (n > MME_LOOP_MAX) return 0;
     mme_out(ch, rec, 0x5F7, arg(p, np, 3));
     mme_out(ch, rec, 0x446, arg(p, np, 4));

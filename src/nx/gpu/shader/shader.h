@@ -160,6 +160,12 @@ extern int g_shader_no_contraction;
    and NaNs but lets the compiler fuse, reassociate and ignore the sign of zero (FPFastMathDefault). MoltenVK compiles
    a module with SignedZeroInfNanPreserve in Metal's Safe math mode, and one with this default in Relaxed mode */
 extern int g_shader_fast_math_default;
+/* the iterations each lane of a vertex pipeline or fragment program may run in its loops, 0 for no limit (the
+   shader_loop_limit setting). A program the console ran ends its loops long before; one whose translation or inputs
+   keep a lane looping would hold the GPU until its driver resets it and the device is lost, and a lane that spends
+   them ends instead (a pixel is discarded) */
+#define SH_LOOP_LIMIT (1 << 18)
+extern int g_shader_loop_limit;
 /* programs translated with branches: in structured constructs, and in the dispatch loop (counted, never reset) */
 extern unsigned long long g_shader_flow_structured, g_shader_flow_loops;
 /* in clip_enable: a later stage before rasterization (tessellation or geometry) follows, and the last one applies

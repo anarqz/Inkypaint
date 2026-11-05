@@ -683,6 +683,64 @@ int plat_text_input(char* out, size_t cap, const char* initial) {
 /* ================================================================ the crash handler */
 static LONG g_crash_reporting;
 static LONG g_shutdown_said;
+static struct {
+    CONTEXT ctx;
+    int has_ctx, has_access;
+    ULONG_PTR access, address; /* 0 read, 1 write, 8 execute; the address */
+} g_crash;
+
+/* the module a host address is in, and its offset there (0 for none) */
+static int crash_module(DWORD64 pc, char* name, size_t size, u64* offset) {
+    HMODULE m;
+    wchar_t w[MAX_PATH];
+    char path[MAX_PATH * 3];
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCWSTR)(uintptr_t)pc, &m) ||
+        !GetModuleFileNameW(m, w, MAX_PATH) ||
+        !WideCharToMultiByte(CP_UTF8, 0, w, -1, path, (int)sizeof path, NULL, NULL))
+        return 0;
+    const char* base = strrchr(path, '\\');
+    snprintf(name, size, "%s", base ? base + 1 : path);
+    *offset = pc - (DWORD64)(uintptr_t)m;
+    return 1;
+}
+
+void plat_crash_details(void) {
+    /* the report gives a faulting address but 0, which reads as none there */
+    if (g_crash.has_access && !g_crash.address)
+        WARN("  a %s of address 0 (a null pointer)\n",
+             g_crash.access == 1 ? "write" : g_crash.access == 8 ? "jump" : "read");
+#if defined(_M_X64) || defined(__x86_64__)
+    char name[MAX_PATH];
+    u64 offset;
+    if (!g_crash.has_ctx) return;
+    if (crash_module(g_crash.ctx.Rip, name, sizeof name, &offset))
+        WARN("  in %s +%llx\n", name, (unsigned long long)offset);
+    /* the crashed thread's frames, unwound from its context with each module's unwind tables */
+    CONTEXT c = g_crash.ctx;
+    logf_(0, "  host frames:");
+    for (int i = 0; i < 24 && c.Rip; i++) {
+        DWORD64 sp = c.Rsp;
+        if (crash_module(c.Rip, name, sizeof name, &offset))
+            logf_(0, " %s+%llx", name, (unsigned long long)offset);
+        else
+            logf_(0, " %p", (void*)(uintptr_t)c.Rip);
+        DWORD64 image;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &image, NULL);
+        if (!f) { /* a leaf function: its return address is on top of the stack */
+            if (!c.Rsp) break;
+            c.Rip = *(DWORD64*)(uintptr_t)c.Rsp;
+            c.Rsp += 8;
+            continue;
+        }
+        void* handler_data;
+        DWORD64 frame;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, f, &c, &handler_data, &frame, NULL);
+        if (c.Rsp <= sp) break; /* a stack that doesn't unwind upward: the frames went wrong */
+    }
+    logf_(0, "\n");
+#endif
+}
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS* e) {
     EXCEPTION_RECORD* r = e->ExceptionRecord;
@@ -691,8 +749,16 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* e) {
     if (InterlockedCompareExchange(&g_crash_reporting, 1, 0)) Sleep(INFINITE);
     log_crash_mode();
     if ((r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r->ExceptionCode == EXCEPTION_IN_PAGE_ERROR) &&
-        r->NumberParameters >= 2)
+        r->NumberParameters >= 2) {
         fault = (void*)r->ExceptionInformation[1];
+        g_crash.has_access = 1;
+        g_crash.access = r->ExceptionInformation[0];
+        g_crash.address = r->ExceptionInformation[1];
+    }
+    if (e->ContextRecord) {
+        g_crash.ctx = *e->ContextRecord;
+        g_crash.has_ctx = 1;
+    }
     crash_report(r->ExceptionAddress, fault, (int)r->ExceptionCode);
     return EXCEPTION_EXECUTE_HANDLER;
 }

@@ -178,6 +178,9 @@ void plat_install_crash_handler(void);
 void plat_prof_start(void); /* starts the sampling profiler (the profile option): Windows only */
 #if defined(_WIN32)
 void plat_prof_add_thread(HANDLE h); /* a thread to sample; the profiler keeps its own handle */
+/* for a crash outside the runtime and the game: the module and offset of each of the crashed thread's host frames,
+   unwound from its context, and the memory access that faulted (a read of address 0 included) */
+void plat_crash_details(void);
 #endif
 
 #endif
