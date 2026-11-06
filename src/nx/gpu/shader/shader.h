@@ -265,6 +265,10 @@ int shader_shared_fit(const u8* code, u32 max_bytes, const u32 local[3], u32 shm
 extern int (*g_shader_cb_read)(u32 idx, u32 off, u32* out);
 /* the targets of the BRX at word index from its jump table, at most max_targets, or -1 */
 int shader_brx_targets(const u64* words, u32 index, u32 count, u32* targets, int max_targets);
+/* whether the program is a lowered Ampere one whose BRX registers hold native PCs (SH_AMPERE_MARK, shader/ampere.h) */
+int shader_native_marked(const u64* words, u32 count);
+/* in such a program, the word a BRX goes to for the native PC value, or 0xFFFFFFFF when no instruction starts there */
+u32 shader_native_target(const u64* words, u32 count, u32 value);
 /* the program's hash, and its length in bytes in out_len */
 u64 shader_hash(const u8* code, u32 max_bytes, u32* out_len);
 /* The shader corpus (shader_corpus=dir): each translated program's code and ShaderInfo, so tools/snx_shaderc.c

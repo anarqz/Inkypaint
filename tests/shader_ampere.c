@@ -52,5 +52,30 @@ int main(void) {
     assert(strstr(info.error, "branch outside"));
     assert(!shader_ampere_lower(source, 16, 80, output, sizeof output, &info));
     for (unsigned i = 0; i < sizeof output; i++) assert(output[i] == 0xcc);
+    /* A computed branch: BRX R2 (its table holds native PCs), two EXITs and the closing BRA to itself. Each native
+       instruction's code begins with its marker, the BRX's offset taking the register as an address, so the marker
+       of native instruction k is the k-th marker at the word its lowered code starts */
+    instruction(source, 0x02007949, 0xfffffff0, 0x0383ffff, 0);
+    instruction(source + 16, 0x0000794d, 0, 0x03800000, 0);
+    instruction(source + 32, 0x0000794d, 0, 0x03800000, 0);
+    instruction(source + 48, 0x00007947, 0xfffffff0, 0x0383ffff, 0);
+    assert(shader_ampere_lower(source, 64, 0, output, sizeof output, &info));
+    {
+        /* output k (two a native instruction) is at word 11 + k + k / 3 */
+        static const unsigned word[8] = {11, 12, 13, 15, 16, 17, 19, 20};
+        for (unsigned k = 0; k < 4; k++) {
+            uint64_t mark = snx_ld_le64(output + 8 * word[2 * k]);
+            assert(SH_AMPERE_IS_MARK(mark) && SH_AMPERE_MARK_INDEX(mark) == k);
+        }
+        uint64_t brx = snx_ld_le64(output + 8 * word[1]);
+        assert((brx >> 52) == 0xe25 && ((brx >> 8) & 0xff) == 2);
+        /* the BRX's own offset makes the register a Maxwell address: next word + offset = the register's value */
+        assert((int32_t)((uint32_t)(brx >> 20) << 8) >> 8 == -(int32_t)(8 * word[1] + 8));
+        assert(snx_ld_le64(output + 8 * word[3]) == UINT64_C(0xe30000000007000f));
+    }
+    /* without a computed branch there are no markers */
+    instruction(source, 0x0000794d, 0, 0x03800000, 0);
+    assert(shader_ampere_lower(source, 16, 0, output, sizeof output, &info));
+    assert(snx_ld_le64(output + 88) == UINT64_C(0xe30000000007000f));
     return 0;
 }

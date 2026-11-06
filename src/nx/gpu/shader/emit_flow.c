@@ -3,6 +3,7 @@
 /* Control flow: the branches, calls, returns, KIL and EXIT, the control stack's pushes and pops, and the structured
    constructs the structure gives */
 #include "nx/gpu/shader/translate.h"
+#include "nx/gpu/shader/ampere.h"
 
 static u32 loop_spent(DirectCtx* c) {
     u32 left = spv_emit_load(&c->emit, c->u32_type, c->loop_budget);
@@ -333,6 +334,25 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
         u32 target_index = op == O_BRA ? bra_target(w, i) : pop_targets ? pop_targets[i] : 0;
         u32 destination = spv_emit_constant_u32(&c->emit, c->u32_type, target_index);
         spv_emit_store(&c->emit, pc, destination);
+    } else if (op == O_BRX && shader_native_marked(t->insn, n)) {
+        /* A lowered Ampere BRX: its register holds a native PC, which goes to the word of that instruction's marker.
+           The candidates are the jump table's entries as the translation read them, or with no table every marker
+           after the BRX; any other value ends the invocation (0xFFFFFFFF is no case of the dispatch or the switch) */
+        u32 value = reg_read_as(c, a, c->u32_type);
+        u32 targets[64];
+        int count = shader_brx_targets(t->insn, i, n, targets, 64);
+        u32 target = spv_emit_constant_u32(&c->emit, c->u32_type, 0xFFFFFFFFu);
+        for (u32 k = i + 1, at = 0; count > 0 ? at < (u32)count : k < n; k++) {
+            u32 word = count > 0 ? targets[at++] : k;
+            if (count <= 0 && (!IDX_OK(word) || !SH_AMPERE_IS_MARK(t->insn[word]))) continue;
+            u32 pc_value = spv_emit_constant_u32(&c->emit, c->u32_type, 16 * SH_AMPERE_MARK_INDEX(t->insn[word]));
+            target = spv_emit_select(&c->emit, c->u32_type, spv_emit_i_equal(&c->emit, c->bool_type, value, pc_value),
+                                     spv_emit_constant_u32(&c->emit, c->u32_type, word), target);
+        }
+        if (structure)
+            c->branch_target = target; /* the structure's SHS_SWITCH */
+        else
+            spv_emit_store(&c->emit, pc, target);
     } else if (op == O_BRX) {
         u32 offset = spv_emit_constant_u32(&c->emit, i32_type, (u32)((i32)(B(w, 20, 24) << 8) >> 8));
         u32 signed_index = spv_emit_iadd_u32(&c->emit, i32_type, reg_read_as(c, a, i32_type), offset);

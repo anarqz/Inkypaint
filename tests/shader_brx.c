@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "nx/gpu/shader/translator.h"
+#include "nx/gpu/shader/ampere.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -37,6 +38,15 @@ static u64 hash_words(const u64* words, u32 bytes, u32* len) {
     for (u32 i = 0; i < bytes / 8; i++) snx_st_le64(b + 8 * i, words[i]);
     return shader_hash(b, bytes, len);
 }
+
+/* a lowered Ampere program's table: native PCs, 16 bytes an instruction from the first */
+static u32 native_entry[2];
+static int native_table(u32 bank, u32 offset, u32* value) {
+    if (bank || offset > 4) return 0;
+    *value = native_entry[offset / 4];
+    return 1;
+}
+#define MARK(k) (SH_AMPERE_MARK | (u64)(k) << 20)
 
 static int table(u32 bank, u32 offset, u32* value) {
     if (bank || offset > 8) return 0;
@@ -219,6 +229,34 @@ int main(void) {
     tail[15] = NOP; /* a BRA to itself not after an EXIT ends nothing: the zero after the table does */
     hash_words(tail, sizeof tail, &len);
     check(len == 22 * 8, "a BRA to itself alone doesn't end an unresolved program");
+
+    /* A lowered Ampere program: each native instruction's code after the marker with its index. Its table holds
+       native PCs, which go to their markers' words, never the words the Maxwell offset arithmetic would give */
+    u64 lowered[64] = {0};
+    for (u32 i = 10; i < 30; i += 4) lowered[i] = SCHED;
+    lowered[11] = MARK(0);
+    lowered[12] = 0x3820000000170b0bull; /* IMNMX R11, R11, 1: two entries */
+    lowered[13] = 0x3848000000270b0dull; /* SHL R13, R11, 2 */
+    lowered[15] = 0xef94000000070d0dull; /* LDC.B32 R13, c[0][R13] */
+    lowered[16] = MARK(1);
+    lowered[17] = 0xe250000000070d0full; /* BRX R13 */
+    lowered[19] = MARK(2);
+    lowered[20] = EXIT;
+    lowered[21] = MARK(3);
+    lowered[23] = EXIT;
+    g_shader_cb_read = native_table;
+    check(shader_native_marked(lowered, 64) && !shader_native_marked(code, 64), "a marked program is told apart");
+    check(shader_native_target(lowered, 64, 48) == 21 && shader_native_target(lowered, 64, 40) == 0xFFFFFFFFu &&
+              shader_native_target(lowered, 64, 64) == 0xFFFFFFFFu,
+          "a native PC maps to its marker's word, and only a whole instruction's");
+    native_entry[0] = 32;
+    native_entry[1] = 48;
+    check(shader_brx_targets(lowered, 17, 64, targets, 64) == 2 && targets[0] == 19 && targets[1] == 21,
+          "a native table's PCs give their instructions' words");
+    native_entry[1] = 16; /* native instruction 1 starts before the BRX */
+    check(shader_brx_targets(lowered, 17, 64, targets, 64) == -1, "a native PC before the BRX is refused");
+    native_entry[1] = 40;
+    check(shader_brx_targets(lowered, 17, 64, targets, 64) == -1, "a native PC inside an instruction is refused");
     g_shader_cb_read = old;
     return failures ? 1 : 0;
 }

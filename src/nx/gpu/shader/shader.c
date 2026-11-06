@@ -8,6 +8,7 @@
 /* Maxwell program structure: length and hash, branch targets and jump tables, the CRS stack resolved statically,
    and VertexA + VertexB merged into one program. */
 #include "nx/gpu/shader/translator.h"
+#include "nx/gpu/shader/ampere.h"
 
 /* Instruction words are 64-bit. Words 0-9 hold the 80-byte SPH, word 10 is the first scheduling word, and every
    fourth word after it is another one (IDX_OK). */
@@ -73,7 +74,7 @@ static int find_writer(const u64* words, u32 from, u32 reg, u32 limit) {
     if (reg == 255) return -1;
     for (j = from; j-- > 11;) {
         const Op* op;
-        if (!IDX_OK(j)) continue;
+        if (!IDX_OK(j) || SH_AMPERE_IS_MARK(words[j])) continue; /* a marker isn't code the limit counts */
         if (limit && seen++ == limit) return -1;
         op = decode(words[j]);
         if (!op) return -1;
@@ -269,6 +270,18 @@ static int clamped_entries(const u64* words, u32 count, u32 load) {
     return (int)B(w, 20, 19) + 1;
 }
 
+int shader_native_marked(const u64* words, u32 count) {
+    return count > 11 && SH_AMPERE_IS_MARK(words[11]) && SH_AMPERE_MARK_INDEX(words[11]) == 0;
+}
+u32 shader_native_target(const u64* words, u32 count, u32 value) {
+    u32 i;
+    if (value % 16 || value / 16 > 0xffffu) return 0xFFFFFFFFu;
+    for (i = 11; i < count; i++) /* the markers go up with the word */
+        if (IDX_OK(i) && SH_AMPERE_IS_MARK(words[i]) && SH_AMPERE_MARK_INDEX(words[i]) >= value / 16)
+            return SH_AMPERE_MARK_INDEX(words[i]) == value / 16 ? i : 0xFFFFFFFFu;
+    return 0xFFFFFFFFu;
+}
+
 /* The targets of the BRX at index, read from its jump table through g_shader_cb_read: up to max_targets, or -1 when
    the table can't be found or read. The table address comes from the 32-bit LDC that last wrote the BRX's register,
    whose value the BRX reads on every path (def_reaches). With the clamp idiom every entry it allows has to be a
@@ -277,7 +290,7 @@ int shader_brx_targets(const u64* words, u32 index, u32 count, u32* targets, int
     u64 brx, load;
     u32 bank;
     i32 offset, imm;
-    int at, exact, limit, k, n = 0;
+    int at, exact, limit, k, n = 0, native;
     if (!g_shader_cb_read || index >= count || !IDX_OK(index) || max_targets <= 0) return -1;
     brx = words[index];
     at = find_writer(words, index, B(brx, 8, 8), 0);
@@ -294,12 +307,16 @@ int shader_brx_targets(const u64* words, u32 index, u32 count, u32* targets, int
     bank = B(load, 36, 5);
     offset = sext(B(load, 20, 16), 16);
     imm = sext(B(brx, 20, 24), 24);
+    native = shader_native_marked(words, count);
     for (k = 0; k < limit; k++) {
         long long addr = (long long)offset + 4LL * k, rel;
         u32 value;
         long long t = 0;
         int ok = addr >= 0 && g_shader_cb_read(bank, (u32)addr, &value);
-        if (ok) {
+        if (ok && native) { /* a native PC: the word its instruction's marker is at, after the BRX as below */
+            t = shader_native_target(words, count, value);
+            ok = t > index && t < (long long)count;
+        } else if (ok) {
             /* a case lies after the BRX, never back in the region def_reaches followed: from there only a branch
                or a token it already refused would lead back */
             rel = (long long)value + imm;
