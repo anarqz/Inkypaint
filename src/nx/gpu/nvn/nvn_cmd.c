@@ -1020,6 +1020,52 @@ void nvn_CommandBufferUpdateUniformBuffer(CPU* c, u64 cb, u64 buffer, u64 buffer
     memcpy(GP(payload + sizeof *r), GP(data), (size_t)size);
 }
 
+/* Push constants (NVN2, SDK 21.4.4): bytes for the root table a stage's shaders read as constant bank 24.
+   PushGraphicsConstants writes the 3D engine's method 0x504 increment-once, 8 + 4 n bytes: the header 0xa0010141 plus
+   (n << 16), the word stage & 7 | offset << 8 (an 8-bit byte offset), then the n = min(size, 256) / 4 data words.
+   Below 4 bytes it writes nothing */
+static void push_const(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data, u32 cost) {
+    u32 n = (size < 0x100 ? size : 0x100) / 4;
+    u64 payload = rec(c, cb, OP_PUSH_CONST, sizeof(NvnPPushConst) + 4 * (size_t)n, cost);
+    NvnPPushConst* r = (NvnPPushConst*)(void*)GP(payload);
+    r->stage = stage;
+    r->offset = offset;
+    r->size = 4 * n;
+    memcpy(GP(payload + sizeof *r), GP(data), 4 * (size_t)n);
+}
+void nvn_CommandBufferPushGraphicsConstants(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
+    if (size < 4) return;
+    LOG_LIMIT(8, "nvn: push constants for stage %d: %u bytes at %u\n", stage, size, offset);
+    push_const(c, cb, stage & 7, offset & 0xff, size, data, 8 + 4 * ((size < 0x100 ? size : 0x100) / 4));
+}
+/* The Deferred calls write a control entry of 0x10 bytes (opcode 0x1e graphics, 0x1f compute; the stage and offset
+   bytes, the size and the data's address), and the GPU reads the data as it runs it. No command words, no size check */
+static void push_const_deferred(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
+    NvnPPushConst* r;
+    ctl_entry(c, cb, 0x10);
+    r = REC(c, cb, OP_PUSH_CONST, NvnPPushConst, 0);
+    r->stage = stage & 0xff;
+    r->offset = offset & 0xff;
+    r->size = size;
+    r->defer = 1;
+    r->src = data;
+}
+void nvn_CommandBufferPushGraphicsConstantsDeferred(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
+    push_const_deferred(c, cb, stage, offset, size, data);
+}
+/* PushComputeConstants takes one of two paths by a byte of the driver's command buffer, set from a word of its device
+   at initialization: the compute engine's method 0xea6 inline (the word stage * 64 + offset / 4 + 0x4c | n << 16, then
+   the data), or a control entry of (min(size, 256) & 0x1f8) + 8 bytes (opcode 0x24: stage, offset / 4 and n as bytes,
+   then the data). The control entry is taken here (docs/RAIDERS_BOOT_COMPATIBILITY.md). Below 4 bytes nothing */
+void nvn_CommandBufferPushComputeConstants(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
+    if (size < 4) return;
+    ctl_entry(c, cb, ((size < 0x100 ? size : 0x100) & 0x1f8) + 8);
+    push_const(c, cb, stage & 0xff, offset & 0x3fc, size, data, 0);
+}
+void nvn_CommandBufferPushComputeConstantsDeferred(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
+    push_const_deferred(c, cb, stage, offset, size, data);
+}
+
 /* ============================================================ render targets, clears and fixed state */
 /* A record with textures carries snapshots of their objects after its payload: once recorded, a command no longer
    depends on the object, which the game may finalize or reuse before it submits. An object that isn't a live

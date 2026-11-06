@@ -519,6 +519,10 @@ hook nvnCommandBufferSetViewportSwizzles(NVNcommandBuffer* cb, i32 first, i32 n,
 hook nvnCommandBufferSetViewports(NVNcommandBuffer* cb, i32 first, i32 n, const f32* v)
 hook nvnCommandBufferSignalEvent(NVNcommandBuffer* cb, const NVNevent* e, NVNeventSignalMode mode, NVNeventSignalLocation location, i32 flags, u32 value)
 hook nvnCommandBufferUpdateUniformBuffer(NVNcommandBuffer* cb, u64 buffer, usize buffer_size, isize offset, usize size, const void* data)
+hook nvnCommandBufferPushGraphicsConstants(NVNcommandBuffer* cb, NVNshaderStage stage, u32 offset, u32 size, const void* data)
+hook nvnCommandBufferPushGraphicsConstantsDeferred(NVNcommandBuffer* cb, NVNshaderStage stage, u32 offset, u32 size, const void* data)
+hook nvnCommandBufferPushComputeConstants(NVNcommandBuffer* cb, NVNshaderStage stage, u32 offset, u32 size, const void* data)
+hook nvnCommandBufferPushComputeConstantsDeferred(NVNcommandBuffer* cb, NVNshaderStage stage, u32 offset, u32 size, const void* data)
 hook nvnCommandBufferWaitEvent(NVNcommandBuffer* cb, const NVNevent* e, NVNeventWaitMode mode, u32 value)
 hook nvnCommandBufferWaitSync(NVNcommandBuffer* cb, const NVNsync* sync)
 

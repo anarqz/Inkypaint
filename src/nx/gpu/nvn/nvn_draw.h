@@ -41,6 +41,7 @@ struct NvnDraw {
     ShXfb xfb;            /* the bound program's capture layout (zero: none) */
     NVNbufferRange tf[4]; /* the transform feedback buffers */
     u8 tf_on;             /* between Begin (or Resume) and End (or Pause) */
+    u8 root_on;           /* the graphics stages (bit per DS_GFX_STAGES index) whose root table was pushed */
     u32 dirty;
     u32 inl_lo, inl_hi; /* the bytes of inl written since the renderer's copy was last made the same (D_INLINE) */
     DsState scratch;  /* a texture's clear, as a target of its own (OP_CLEAR_TEX) */

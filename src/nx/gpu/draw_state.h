@@ -23,6 +23,9 @@
    0x120, separate textures from 0x168 and separate samplers from 0x568 + 8 r, up to 0x968 */
 #define DS_INLINE_BANK0  0x650
 #define DS_INLINE_BANK2  0xA00
+/* a root table: 256 bytes the 3D engine's methods 0x504 and 0x508 load inline, which shaders read as constant bank 24
+   (NVN2's push constants; the Ampere lowering reads bank 24 as bank 17) */
+#define DS_INLINE_ROOT 0x100
 
 /* VkPolygonMode, VkCullModeFlags, VkCompareOp, VkStencilOp, VkBlendOp, VkBlendFactor */
 enum { DS_POLYGON_FILL, DS_POLYGON_LINE, DS_POLYGON_POINT };
@@ -284,7 +287,7 @@ enum {
 };
 
 /* Where a constant buffer slot's bytes are (DsBindings.cb_inline) */
-enum { DS_CB_MEMORY, DS_CB_BANK0, DS_CB_BANK2 };
+enum { DS_CB_MEMORY, DS_CB_BANK0, DS_CB_BANK2, DS_CB_ROOT };
 
 /* The resource bindings: what the guest memory a draw reads its constants, textures, images and storage from is.
    Texture handles are the 3D engine's (the header's index in bits 0-19, the sampler's in 20-31), naming entries of
@@ -306,9 +309,11 @@ typedef struct {
     } xfb[4];
 } DsBindings;
 
-/* Constant buffer blocks a front end gives inline (DsBindings.cb_inline): each graphics stage's two */
+/* Constant buffer blocks a front end gives inline (DsBindings.cb_inline): each graphics stage's driver banks and its
+   root table */
 typedef struct {
     u8 bank0[DS_GFX_STAGES][DS_INLINE_BANK0], bank2[DS_GFX_STAGES][DS_INLINE_BANK2];
+    u8 root[DS_GFX_STAGES][DS_INLINE_ROOT];
 } DsInline;
 
 /* Everything a draw reads but its arguments, written by its owner's front end (a GPU channel's 3D engine registers,
@@ -341,16 +346,17 @@ typedef struct {
     const u8* bytes;
     u32 size;
 } DsCbBlock;
-/* the inline block a slot's DS_CB_ kind names, of the banks bank0 and bank2 */
-static inline DsCbBlock ds_cb_block(u32 kind, const u8* bank0, const u8* bank2) {
+/* the inline block a slot's DS_CB_ kind names, of the banks bank0 and bank2 and the root table root (NULL: none) */
+static inline DsCbBlock ds_cb_block(u32 kind, const u8* bank0, const u8* bank2, const u8* root) {
     if (kind == DS_CB_BANK0) return (DsCbBlock){bank0, DS_INLINE_BANK0};
     if (kind == DS_CB_BANK2) return (DsCbBlock){bank2, DS_INLINE_BANK2};
+    if (kind == DS_CB_ROOT && root) return (DsCbBlock){root, DS_INLINE_ROOT};
     return (DsCbBlock){NULL, 0};
 }
 /* stage's constant buffer bank as an inline block of ds */
 static inline DsCbBlock ds_cb_inline(const DsState* ds, int stage, u32 bank) {
     u32 k = bank < DS_CBUFS ? ds->bind.cb_inline[stage][bank] : DS_CB_MEMORY;
-    return ds_cb_block(k, ds->inl.bank0[stage], ds->inl.bank2[stage]);
+    return ds_cb_block(k, ds->inl.bank0[stage], ds->inl.bank2[stage], ds->inl.root[stage]);
 }
 
 /* A compute dispatch, for any front end: everything the renderer reads of it (Renderer.dispatch). Its constant
@@ -379,7 +385,7 @@ typedef struct {
 } DispatchState;
 /* slot's constant buffer of the dispatch d as an inline block */
 static inline DsCbBlock dx_cb_inline(const DispatchState* d, u32 slot) {
-    return ds_cb_block(slot < DX_CBUFS ? d->cb_inline[slot] : DS_CB_MEMORY, d->bank0, d->bank2);
+    return ds_cb_block(slot < DX_CBUFS ? d->cb_inline[slot] : DS_CB_MEMORY, d->bank0, d->bank2, NULL);
 }
 /* the word at byte off of an inline block: 0 past its end, as an unbound buffer reads */
 static inline u32 ds_inline_word(DsCbBlock b, u64 off) {

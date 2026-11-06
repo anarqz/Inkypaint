@@ -54,3 +54,28 @@ source/destination labels; the NVN API read/write traces above identify the actu
 The run's process was absent on inspection, but its wrapper did not leave an exit-status file. Do not count that
 run as a clean exit. Future performance work must preserve repeated-read visibility when the source changes;
 a cached block without invalidation is not equivalent to NVN readback semantics.
+
+### NVN2 push constants (SDK 21.4.4 driver)
+
+- `nvnCommandBufferPushGraphicsConstants(cb, stage, offset, size, data)` (d4cf1e0): nothing below 4 bytes. Otherwise
+  it writes `0xa0010141 + (n << 16)`, the word `stage & 7 | (offset & 0xff) << 8`, then `n = min(size, 256) / 4` data
+  words: 8 + 4n command bytes. That is the 3D method 0x504 increment-once, so the first word selects a root table and
+  a byte offset (0x504), and each data word goes to 0x508. Shaders read the table as constant bank 24, which the Ampere
+  lowering reads as bank 17. Raiders pushes 108 bytes at offset 0 for stage 0 (vertex).
+- `...Deferred` (d4cf390): a 0x10-byte control entry (opcode 0x1e, stage byte, offset byte, size word, data
+  pointer). It writes no command words and has no size check. The GPU reads the data when it runs the command.
+  How the GPU clamps the deferred size is UNCONFIRMED. The runtime clamps it to 256 bytes.
+- `nvnCommandBufferPushComputeConstants` (d4cf740): nothing below 4 bytes. A byte at cb+0xa8 picks the path. Driver
+  initialization sets it from bit 18 of word +8 of the device. If it is 1, the driver writes the compute method
+  0xea6 (header `0xa0012ea6 + (n << 16)`), then the word `stage * 64 + offset / 4 + 0x4c | n << 16`, then the data. If
+  it is 0, the driver writes a control entry of `(min(size, 256) & 0x1f8) + 8` bytes (opcode 0x24: stage,
+  offset / 4 and n as bytes, then the data). The runtime counts the control entry. Which path Raiders takes is
+  UNCONFIRMED.
+- `...ComputeConstantsDeferred` (d4cfb00): the same as the graphics deferred call, with opcode 0x1f.
+- Shader side: each graphics stage keeps a 256-byte root table, `inl.root`, bound as slot 17 while uniform buffer 14
+  is unbound. The table is the one the pushed stage names, so table = NVN stage. That per-stage mapping is
+  UNCONFIRMED: Eglantine binds table 0 to every stage, and the two agree for vertex pushes. Compute pushes are
+  recorded but do not reach compute shaders, because a dispatch has 8 constant buffer slots. That is UNCONFIRMED
+  and logged.
+- Run: with these calls in place, Raiders ran headless for 90 s with no NVN stop. It went from about 57 frames a second
+  to a 3D scene (2048x1152 targets) at about 2.4 frames a second. The cause of the slow frames was not investigated.
