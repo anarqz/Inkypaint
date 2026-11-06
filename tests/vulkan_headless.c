@@ -2717,6 +2717,29 @@ static int check_rt_overlap(void) {
     CHECK(all_blue(GP(DMA_A + 0x40000), 0x1000));
     guest_done(DMA_A + 0x42000, 0x2000);
     CHECK(all_blue(GP(DMA_A + 0x42000), 0x2000));
+    /* A copy's result landing over part of a drawn target, as one game's upscaled frame lands over its shadow maps:
+       the target's pixels go to memory on the GPU first (published, vk_surf_publish), with no wait for the GPU, and
+       the copy's bytes go over them where they meet */
+    rt_clear(ch, DMA_GA, 160, 256, 4, 1);
+    guest_done(DMA_B, 0x1000); /* the GPU's writes there first, as the guest's fence has them */
+    memset(GP(DMA_B), 0x4e, 0x1000);
+    g_renderer->mem_may_have_changed();
+    GpuDmaOp over;
+    memset(&over, 0, sizeof over);
+    over.multi = 1;
+    over.width = over.line_in = over.line_out = 0x1000;
+    over.lines = 1;
+    over.src = pitch_side(alias, 0x1000);
+    over.dst = pitch_side(DMA_GA + 0x20000, 0x1000);
+    u64 finishes = g_vk_finishes;
+    CHECK(g_renderer->dma_copy(&over));
+    CHECK(g_vk_finishes == finishes);
+    guest_done(DMA_A + 0x20000, 0x1000);
+    CHECK(all_bytes(GP(DMA_A + 0x20000), 0x1000, 0x4e));
+    guest_done(DMA_A, 0x20000);
+    CHECK(all_blue(GP(DMA_A), 0x20000));
+    guest_done(DMA_A + 0x21000, 0x7000);
+    CHECK(all_blue(GP(DMA_A + 0x21000), 0x7000));
     free(ch);
     return 0;
 }

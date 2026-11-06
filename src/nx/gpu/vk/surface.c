@@ -1259,7 +1259,12 @@ void vk_rt_before_write_cpu(u64 cpu, u64 size) {
     vk_lock();
     g_rt_flushing = 1;
     gmmu_aliases(cpu, size, rt_pending_alias, &pending);
-    for (u32 i = 0; i < pending.count; i++) vk_surf_flush(pending.surfaces[i], NULL);
+    /* A result about to land over a target's memory (one game's frame graph puts its upscaled frame over the bytes of
+       its shadow maps, drawn earlier in the frame): the target's pixels go to memory first, kept on the GPU and
+       published there as a result of their own (vk_surf_publish), which the newer one then replaces where they meet.
+       Read back on the CPU instead, each frame waited for the GPU and copied 8 MB out */
+    for (u32 i = 0; i < pending.count; i++)
+        if (!vk_surf_publish(pending.surfaces[i])) vk_surf_flush(pending.surfaces[i], NULL);
     if (pending.surfaces != local) free(pending.surfaces);
     g_rt_flushing = 0;
     vk_unlock();
