@@ -27,6 +27,10 @@
 #include <windows.h>
 #endif
 
+/* settings.txt names kbm.c's setter for the key_<control> rows; this test links no input backend */
+void kbm_bindings_set(const IniOpt* o, const char* v);
+void kbm_bindings_set(const IniOpt* o, const char* v) { (void)o, (void)v; }
+
 #define CHECK(c)                                                                                                       \
     do {                                                                                                               \
         if (!(c)) {                                                                                                    \

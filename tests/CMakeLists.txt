@@ -580,7 +580,7 @@ add_test(NAME hook_verify COMMAND snx-test-hook-verify)
 add_executable(snx-test-diag-abort diag_abort.c "${PROJECT_SOURCE_DIR}/src/nx/hle/hook/diag.c")
 snx_test_target(snx-test-diag-abort 11) # log.h has _Thread_local
 target_include_directories(snx-test-diag-abort PRIVATE "${PROJECT_SOURCE_DIR}/src")
-snx_hookgen(snx-test-diag-abort)
+snx_hookgen(snx-test-diag-abort SPEC "${CMAKE_CURRENT_SOURCE_DIR}/hook/diag.hook")
 add_test(NAME diag_abort COMMAND snx-test-diag-abort)
 # the hooks' NVN key (tests/hook/nvn_versions.hook): the API version read from a driver's nvnDeviceGetInteger
 # (src/nx/gpu/nvn/nvn_driver.c), the entry hook_select picks for it, and the versions the log calls described
@@ -849,7 +849,7 @@ if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
         add_executable(snx-test-grid0-service grid0_service.c own_stub.c)
         snx_test_target(snx-test-grid0-service 23)
         snx_service_swipc(snx-test-grid0-service hle/services/network/friends.swipc)
-        target_link_libraries(snx-test-grid0-service PRIVATE scarletnx-ldn OpenSSL::SSL hactool_lib scarletnx-common)
+        target_link_libraries(snx-test-grid0-service PRIVATE snx_cjson scarletnx-ldn OpenSSL::SSL hactool_lib scarletnx-common)
         add_test(NAME grid0_service COMMAND snx-test-grid0-service)
         set_tests_properties(grid0_service PROPERTIES TIMEOUT 60)
     endif()
@@ -1583,7 +1583,8 @@ target_link_libraries(snx-test-arm-module-chain PRIVATE snx_driver_llvm ${CMAKE_
 add_test(NAME arm_module_chain COMMAND snx-test-arm-module-chain)
 set_tests_properties(arm_module_chain PROPERTIES TIMEOUT 120)
 # the runtime looking a pc up in the AOT variant table instead of compiling it
-add_executable(snx-test-runtime-variants runtime_variants.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/guest_jit.c")
+add_executable(snx-test-runtime-variants runtime_variants.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/guest_jit.c"
+               "${PROJECT_SOURCE_DIR}/src/nx/loader/codegen_view.c")
 snx_test_target(snx-test-runtime-variants 11)
 target_link_libraries(snx-test-runtime-variants PRIVATE scarletnx-common scarletnx-filesystem snx_settings)
 add_test(NAME runtime_variants COMMAND snx-test-runtime-variants)

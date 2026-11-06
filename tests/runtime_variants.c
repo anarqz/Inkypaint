@@ -17,6 +17,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/runtime/ini.h"
+
+/* settings.txt names kbm.c's setter for the key_<control> rows; this test links no input backend */
+void kbm_bindings_set(const IniOpt* o, const char* v);
+void kbm_bindings_set(const IniOpt* o, const char* v) { (void)o, (void)v; }
 
 #define CODE_LO 0x1000
 #define CODE_HI 0x3000
