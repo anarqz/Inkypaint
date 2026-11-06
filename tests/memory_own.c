@@ -99,8 +99,9 @@ typedef struct {
 } Res;
 static int g_lands, g_landed_bytes;
 static u32 g_busy_tid;
-static void land(const OwnRange* r, u8* const* dst, u32 n) {
+static void land(const OwnRange* r, u8* const* dst, u32 n, int read) {
     u32 i;
+    (void)read;
     for (i = 0; i < n; i++) {
         const Res* res = (const Res*)r[i].res;
         memcpy(dst[i], res->data + r[i].res_off, r[i].size);

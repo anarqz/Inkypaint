@@ -16,8 +16,9 @@ typedef struct {
 /* the producer's side (the renderer's): what owning, landing and letting go of a resource does */
 typedef struct {
     /* the n ranges' contents from their resources written to dst[i] (host memory that isn't trapped), done when it
-       returns: it waits for the GPU. Called with the producer's lock held (lock) and none of own.c's, on any thread */
-    void (*land)(const OwnRange* r, u8* const* dst, u32 n);
+       returns: it waits for the GPU. read: a read made them land (a guest load's fault, or own_acquire); 0, a guest
+       store's fault. Called with the producer's lock held (lock) and none of own.c's, on any thread */
+    void (*land)(const OwnRange* r, u8* const* dst, u32 n, int read);
     void (*retain)(void* res);
     void (*release)(void* res); /* may take the producer's lock */
     /* the thread (plat_tid) holding the producer's lock, or 0: its fault on an owned page can't be answered (the

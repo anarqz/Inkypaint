@@ -112,9 +112,12 @@ typedef struct {
     u8* dst;
 } Piece;
 
-/* The guest memory the CPU made land, by 64 KB granule, with the present it landed at: a compute dispatch keeps a
+/* The guest memory a read made land, by 64 KB granule, with the present it landed at: a compute dispatch keeps a
    written storage buffer on the GPU only where the CPU hasn't read it lately (vk_own_cpu_read). Direct-mapped by
-   granule, each slot holding its granule's number, under vk_lock (own_land, vk_dispatch) */
+   granule, each slot holding its granule's number, under vk_lock (own_land, vk_dispatch). A guest store's landing
+   isn't one: one game stored the first bytes of a 16 MB storage buffer twice as a scene began, which landed all of
+   it, and a dispatch that changed nothing there then copied, kept and compared the 16 MB on the compute queue each
+   frame for 1,200 presents */
 static void cpu_read_note(u64 cpu, u64 size) {
     for (u64 g = cpu >> 16, e = (cpu + size - 1) >> 16, k = 0; g <= e && k < 256; g++, k++) {
         u32 slot = (u32)(g * 0x9E3779B97F4A7C15ull >> 52);
@@ -170,7 +173,7 @@ static void land_prepare(u64 size) {
 
 /* own.c's land uses a private reusable command pool and host-cached buffer.
    Frame result callbacks run only once own.c has removed the landing marks. */
-static void own_land(const OwnRange* r, u8* const* dst, u32 n) {
+static void own_land(const OwnRange* r, u8* const* dst, u32 n, int read) {
     u64 cap = g_vk.alloc_cap / 4, done = 0;
     u32 i = 0;
     SNX_ZONE_V(z, "vk own land", n);
@@ -178,7 +181,7 @@ static void own_land(const OwnRange* r, u8* const* dst, u32 n) {
     u64 writer = 0;
     for (u32 k = 0; k < n; k++) {
         u64 w = ((const VkOwnRes*)r[k].res)->written;
-        cpu_read_note(r[k].addr, r[k].size);
+        if (read) cpu_read_note(r[k].addr, r[k].size);
         if (w > writer) writer = w;
     }
     int apart = land_apart();
@@ -298,7 +301,7 @@ static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
     o.res = r;
     o.res_off = off;
     d = GP(cpu);
-    own_land(&o, &d, 1);
+    own_land(&o, &d, 1, 1);
 }
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off) { own_publish(cpu, size, r, off, 1); }
 void vk_own_publish_owned(u64 cpu, u64 size, VkOwnRes* r, u64 off) { own_publish(cpu, size, r, off, 0); }

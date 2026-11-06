@@ -212,7 +212,7 @@ static void producer_unlock(void) {
 /* every entry on the host pages [lo, hi) landed and let go, the pages with them. The producer's lock is taken only
    when entries are there (a fault with none, the trap thread's, never waits for it), before any is marked, then the
    entries are looked for again: they may have landed or changed while it waited */
-static void land_pages(u64 lo, u64 hi) {
+static void land_pages(u64 lo, u64 hi, int read) {
     for (;;) {
         OwnRange* r;
         u8** dst;
@@ -259,7 +259,7 @@ static void land_pages(u64 lo, u64 hi) {
             if (o->hi > ehi) ehi = o->hi;
         }
         pm_unlock(&g_own_lk);
-        g_hooks.land(r, dst, n);
+        g_hooks.land(r, dst, n, read);
         __atomic_add_fetch(&g_own_lands, 1, __ATOMIC_RELAXED);
         /* the landed pages through the mirror, still trapped: no thread can write them before let_go below. An entry is
            a run of pool pages, so its pages lie in the mirror as they do in guest memory, the edges' CPU bytes too */
@@ -342,7 +342,7 @@ static void own_fault(u8* p, int write, u32 tid) {
         }
         /* never under g_trap_lk: the landing takes the producer's lock. A page owned again by the time it is done (a
            republish) lands again */
-        land_pages(page, page + g_page);
+        land_pages(page, page + g_page, !write);
     }
 }
 
@@ -486,7 +486,7 @@ int own_hash(u64 addr, u64 size, u64* h) {
 
 void own_acquire(u64 addr, u64 size) {
     if (!size || !__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) return;
-    land_pages(addr & ~(g_page - 1), (addr + size + g_page - 1) & ~(g_page - 1));
+    land_pages(addr & ~(g_page - 1), (addr + size + g_page - 1) & ~(g_page - 1), 1);
 }
 
 void own_drop(u64 addr, u64 size) {
