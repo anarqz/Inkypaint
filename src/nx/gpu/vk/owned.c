@@ -509,15 +509,36 @@ void vk_guest_peek(u64 gva, void* dst, u64 size) {
     }
 }
 
+/* The owner's entries can be many: own_begin makes one for each run of pool pages, and a publish one for each run of
+   the GPU's page table. An upscaled frame published each frame took several, and each time it was peeked and hashed
+   byte by byte (4% of the GPU thread). So the range is one owner's when its entries meet end to end and each holds
+   the owner's bytes at the same distance from gva: the tag then is the same as for one entry */
 int vk_guest_owned_whole(u64 gva, u64 size, u64* tag) {
-    OwnRange r[2];
-    u64 cpu = 0;
+    OwnRange r[16];
+    const void* res = NULL;
+    u64 base = 0, o = 0;
     if (!size || !__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) return 0;
     gmem_need(gva, size);
-    if (gmmu_run(gva, size, &cpu) != size || own_lookup(cpu, size, r, 2) != 1 || r[0].addr != cpu || r[0].size != size)
-        return 0;
-    *tag =
-        __atomic_load_n(&((const VkOwnRes*)r[0].res)->serial, __ATOMIC_ACQUIRE) * 0x9E3779B97F4A7C15ull ^ r[0].res_off;
+    while (o < size) {
+        u64 cpu = 0, n = gmmu_run(gva + o, size - o, &cpu), at = cpu;
+        if (!n) return 0;
+        while (at < cpu + n) { /* the entries over [at, cpu + n), sixteen at a time */
+            u32 k = own_lookup(at, cpu + n - at, r, sizeof r / sizeof *r), i;
+            if (!k) return 0;
+            if (k > sizeof r / sizeof *r) k = sizeof r / sizeof *r;
+            for (i = 0; i < k; i++) {
+                u64 g = o + (r[i].addr - cpu); /* the entry's distance from gva */
+                if (r[i].addr != at || (res && (r[i].res != res || r[i].res_off - g != base))) return 0;
+                if (!res) {
+                    res = r[i].res;
+                    base = r[i].res_off - g;
+                }
+                at += r[i].size;
+            }
+        }
+        o += n;
+    }
+    *tag = __atomic_load_n(&((const VkOwnRes*)res)->serial, __ATOMIC_ACQUIRE) * 0x9E3779B97F4A7C15ull ^ base;
     return 1;
 }
 
