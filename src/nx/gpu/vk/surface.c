@@ -1178,9 +1178,13 @@ int vk_rt_overlay(u64 gva, u64 size, VkBuffer buf, u64 at) {
                 continue;
             }
         }
-        /* reaching past the range, or its copy refused: written back to guest memory, the copy keeping the bytes
+        /* reaching past the range, or its copy refused: its pixels go to its own memory, the copy keeping the bytes
            the caller read. A target past the range is mostly one whose memory a smaller surface took over since, and
-           the program's writes there are newer than its pixels */
+           the program's writes there are newer than its pixels. Kept on the GPU and published there, as
+           vk_rt_before_write_cpu does: written back, each one waited for the GPU and copied its pixels out on the
+           CPU. A game that changes its render size every few frames had targets of the old size reach past the new
+           ones, and their write-backs took up to a tenth of the GPU thread */
+        if (vk_surf_publish(s)) continue;
         g_vk_rt_readbacks++;
         vk_surf_flush(s, NULL);
     }
