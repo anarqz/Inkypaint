@@ -669,6 +669,9 @@ VkSh* vk_shader_get(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_ma
             ShaderInfo si;
             sh_key_info(&si, stage, mask, xfb);
             shader_corpus_save(vk_corpus_dir(), code, mlen, SH_CODE, stage, &si, h ^ mix);
+            /* the file a program address of gpu_trace_target's lines is in */
+            LOG("vulkan: shader corpus %016llx_%d is the program at %llx\n", (unsigned long long)(h ^ mix), stage,
+                (unsigned long long)gva);
         }
         u64 t0 = plat_ns();
         s = sh_make(code, mlen, h, stage, mask, len, qh, len_a, qh_a, xfb, sh_cb_read);
