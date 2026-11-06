@@ -255,20 +255,62 @@ static void grun_change(u64 first, u64 last, int map, int own, u64 cpu) {
     g_hle.nvdrv.alias.stale = 1;
     pm_unlock(&g_host.nvdrv.alias_lock);
 }
-/* where a run starts (bit 0 set) or ends in guest memory, by page, ends first at a page */
-typedef struct {
-    u64 key;
-    u32 run;
-} GEdge;
 static int gedge_cmp(const void* a, const void* b) {
     u64 x = ((const GEdge*)a)->key, y = ((const GEdge*)b)->key;
     return (x > y) - (x < y);
+}
+/* the runs' edges sorted by guest page into e (2 * ngruns), from the last build's (x->edge, of the runs x->built):
+   both run lists are sorted by GPU page, so one walk pairs the runs kept, which keep their edges' places under their
+   new numbers, and only the edges of runs that came or changed are sorted, then merged in. A game that maps and unmaps
+   one buffer a frame among 8000 runs sorted 16000 edges twice a frame, 6% of the GPU thread */
+static void alias_edges(GAlias* x, GEdge* e) {
+    const GRun* r = g_hle.nvdrv.gruns;
+    u32 n = g_hle.nvdrv.ngruns, nold = x->nbuilt, i = 0, j = 0, nadd = 0, k, a, w;
+    u32* renum = malloc(((size_t)nold + 1) * sizeof *renum);
+    GEdge* add = renum ? malloc(((size_t)2 * n + 1) * sizeof *add) : NULL;
+    if (!add) fatal("nvdrv: out of memory for the GPU mappings' index\n");
+    while (i < nold || j < n) {
+        const GRun *o = i < nold ? &x->built[i] : NULL, *c = j < n ? &r[j] : NULL;
+        if (o && c && o->gpage == c->gpage && o->pages == c->pages && o->cpage == c->cpage) {
+            renum[i++] = j++;
+            continue;
+        }
+        if (o && (!c || o->gpage <= c->gpage)) renum[i++] = ~0u; /* gone, or changed: its edges go */
+        if (c && (!o || c->gpage <= o->gpage)) {                 /* came, or changed: its edges come */
+            add[nadd].key = c->cpage << 1 | 1;
+            add[nadd++].run = j;
+            add[nadd].key = (c->cpage + c->pages) << 1;
+            add[nadd++].run = j++;
+        }
+    }
+    qsort(add, nadd, sizeof *add, gedge_cmp);
+    for (k = 0, a = 0, w = 0; k < 2 * nold || a < nadd;) {
+        if (k < 2 * nold && renum[x->edge[k].run] == ~0u) {
+            k++;
+            continue;
+        }
+        if (k < 2 * nold && (a == nadd || x->edge[k].key <= add[a].key)) {
+            e[w].key = x->edge[k].key;
+            e[w++].run = renum[x->edge[k++].run];
+        } else
+            e[w++] = add[a++];
+    }
+    if (w != 2 * n) fatal("nvdrv: the GPU mappings' index lost track of its runs\n");
+    free(add);
+    free(renum);
+    if (n > x->capbuilt) {
+        GRun* b = realloc(x->built, (size_t)n * sizeof *b);
+        if (!b) fatal("nvdrv: out of memory for the GPU mappings' index\n");
+        x->built = b;
+        x->capbuilt = n;
+    }
+    if (n) memcpy(x->built, r, (size_t)n * sizeof *r);
+    x->nbuilt = n;
 }
 /* the index from the runs: a sweep over their edges in guest order, keeping the runs over the current interval in
    act (pos[r] is run r's place there). The first pass counts what the second writes */
 static void alias_build(void) {
     GAlias* x = &g_hle.nvdrv.alias;
-    const GRun* r = g_hle.nvdrv.gruns;
     u32 n = g_hle.nvdrv.ngruns, ne = 2 * n, i, nb = 0, nact, pass;
     u64 ncover = 0;
     GEdge* e;
@@ -276,19 +318,14 @@ static void alias_build(void) {
     x->stale = 0;
     x->nbound = 0;
     x->query = 0;
-    if (!n) return;
     if (n > 0x40000000u) fatal("nvdrv: too many GPU mappings for their index\n");
-    e = malloc((size_t)ne * sizeof *e + 2 * (size_t)n * sizeof *act);
+    e = malloc((size_t)ne * sizeof *e + 2 * (size_t)n * sizeof *act + 1);
     if (!e) fatal("nvdrv: out of memory for the GPU mappings' index\n");
     act = (u32*)(e + ne);
     pos = act + n;
-    for (i = 0; i < n; i++) {
-        e[2 * i].key = r[i].cpage << 1 | 1;
-        e[2 * i].run = i;
-        e[2 * i + 1].key = (r[i].cpage + r[i].pages) << 1;
-        e[2 * i + 1].run = i;
-    }
-    qsort(e, ne, sizeof *e, gedge_cmp);
+    alias_edges(x, e);
+    free(x->edge); /* e holds the edges from now on (and the sweep's act and pos after them) */
+    x->edge = e;
     for (pass = 0; pass < 2; pass++) {
         nb = 0;
         ncover = 0;
@@ -332,7 +369,6 @@ static void alias_build(void) {
     }
     x->first[nb] = (u32)ncover;
     x->nbound = nb;
-    free(e);
 }
 void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) {
     GAlias* x = &g_hle.nvdrv.alias;

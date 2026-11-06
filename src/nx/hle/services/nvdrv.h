@@ -142,13 +142,21 @@ typedef struct {
    where a run starts or ends cut guest memory into nbound - 1 intervals, interval i [bound[i], bound[i + 1]), and
    cover[first[i]] to cover[first[i + 1]] are the runs over all of it, so a query walks the intervals its range
    meets. seen[r] is the query that last reported run r, so a run over several intervals is reported once. One block
-   from bound, cap bytes */
+   from bound, cap bytes. A build keeps the runs it was made from (built, nbuilt) and their edges sorted by guest
+   page (edge, 2 * nbuilt): the next one sorts only the edges of runs that changed and merges them in */
+typedef struct {
+    u64 key; /* the guest page a run starts (bit 0 set) or ends at, shifted left by one: ends first at a page */
+    u32 run;
+} GEdge;
 typedef struct {
     u64* bound;
     u32* first; /* nbound + 1 entries */
     u32* cover;
-    u32* seen;  /* one per run */
+    u32* seen; /* one per run */
     size_t cap;
+    GRun* built;
+    GEdge* edge;
+    u32 nbuilt, capbuilt;
     u32 nbound, query;
     int stale; /* the runs changed since the index was built */
 } GAlias;
