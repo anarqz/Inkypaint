@@ -1,18 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* ELF64 x86-64, AArch64, PowerPC64, RISC-V and LoongArch relocatable objects: parsing, symbol resolution, relocation
-   and the AArch64 and PowerPC64 veneers for link_elf.c and code_loader.c */
+/* ELF64 x86-64, AArch64, PowerPC64, RISC-V, LoongArch, MIPS64 and s390x relocatable objects: parsing, symbol
+   resolution, relocation and the AArch64 and PowerPC64 veneers for link_elf.c and code_loader.c */
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L /* snprintf */
 #include "common/cpu/recompiler/llvm/elf_object.h"
+#include "common/cpu/recompiler/llvm/link_internal.h"
+#include "common/utilities/bits.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-static int fail(char* error, size_t error_size, const char* format, const char* a, const char* b) {
-    snprintf(error, error_size, format, a, b);
-    return -1;
-}
 
 const char* snx_elf_symbol_name(const SnxElfObject* o, const Elf64_Sym* s) {
     if (ELF64_ST_TYPE(s->st_info) == STT_SECTION) return "<section>";
@@ -25,6 +22,34 @@ const char* snx_elf_section_name(const SnxElfObject* o, size_t index) {
 
 unsigned snx_elf_ppc_abi(unsigned e_flags) { return (e_flags & 3) == 2 ? SNX_ELF_PPC_ELFV2 : SNX_ELF_PPC_ELFV1; }
 
+unsigned snx_elf_type(unsigned machine, Elf64_Xword info) {
+    unsigned char b[8];
+    if (machine != EM_MIPS) return (unsigned)ELF64_R_TYPE(info);
+    memcpy(b, &info, 8);
+    return b[7] | (unsigned)b[6] << 8 | (unsigned)b[5] << 16;
+}
+
+size_t snx_elf_symbol(unsigned machine, Elf64_Xword info) {
+    uint32_t symbol;
+    if (machine != EM_MIPS) return (size_t)ELF64_R_SYM(info);
+    memcpy(&symbol, &info, 4);
+    return symbol;
+}
+
+Elf64_Xword snx_elf_info(unsigned machine, size_t symbol, unsigned type) {
+    unsigned char b[8];
+    uint32_t word = (uint32_t)symbol;
+    Elf64_Xword info;
+    if (machine != EM_MIPS) return ELF64_R_INFO((Elf64_Xword)symbol, (Elf64_Xword)type);
+    memcpy(b, &word, 4);
+    b[4] = 0; /* the special symbol, RSS_UNDEF */
+    b[5] = (unsigned char)(type >> 16);
+    b[6] = (unsigned char)(type >> 8);
+    b[7] = (unsigned char)type;
+    memcpy(&info, b, 8);
+    return info;
+}
+
 unsigned char snx_elf_host_data(void) {
     const uint16_t one = 1;
     unsigned char first;
@@ -34,55 +59,60 @@ unsigned char snx_elf_host_data(void) {
 
 int snx_elf_parse(SnxElfObject* o, const SnxLinkInput* input, unsigned* machine, unsigned* abi, char* error,
                   size_t error_size) {
-    size_t i;
-    unsigned object_abi;
-    memset(o, 0, sizeof(*o));
+    *o = (SnxElfObject){0};
     o->input = input;
     o->eh = (const Elf64_Ehdr*)input->data;
     if (input->size < sizeof(Elf64_Ehdr) || memcmp(o->eh->e_ident, ELFMAG, SELFMAG) ||
         o->eh->e_ident[EI_CLASS] != ELFCLASS64 || o->eh->e_ident[EI_DATA] != snx_elf_host_data() ||
         o->eh->e_type != ET_REL ||
         (o->eh->e_machine != EM_X86_64 && o->eh->e_machine != EM_AARCH64 && o->eh->e_machine != EM_PPC64 &&
-         o->eh->e_machine != EM_RISCV && o->eh->e_machine != EM_LOONGARCH) ||
+         o->eh->e_machine != EM_RISCV && o->eh->e_machine != EM_LOONGARCH && o->eh->e_machine != EM_MIPS &&
+         o->eh->e_machine != EM_S390) ||
         o->eh->e_shentsize != sizeof(Elf64_Shdr) ||
         o->eh->e_shoff + (uint64_t)o->eh->e_shnum * sizeof(Elf64_Shdr) > input->size)
-        return fail(error, error_size,
-                    "%s: not an x86-64, AArch64, PowerPC64, RISC-V or LoongArch ELF relocatable object in this host's "
-                    "byte order%s",
-                    input->name, "");
-    object_abi = o->eh->e_machine == EM_PPC64                                       ? snx_elf_ppc_abi(o->eh->e_flags)
-                 : o->eh->e_machine == EM_RISCV || o->eh->e_machine == EM_LOONGARCH ? o->eh->e_flags
-                                                                                    : 0;
+        return snx_link_fail(
+            error, error_size,
+            "%s: not an x86-64, AArch64, PowerPC64, RISC-V, LoongArch, MIPS64 or s390x ELF relocatable object in "
+            "this host's byte order%s",
+            input->name, "");
+    unsigned object_abi = o->eh->e_machine == EM_PPC64 ? snx_elf_ppc_abi(o->eh->e_flags)
+                          : o->eh->e_machine == EM_RISCV || o->eh->e_machine == EM_LOONGARCH ? o->eh->e_flags
+                          : o->eh->e_machine == EM_MIPS ? o->eh->e_flags & ~SNX_EF_MIPS_NOREORDER
+                                                        : 0;
     if (!*machine) {
         *machine = o->eh->e_machine;
         *abi = object_abi;
     }
-    if (o->eh->e_machine != *machine) return fail(error, error_size, "%s: another machine's object%s", input->name, "");
+    if (o->eh->e_machine != *machine)
+        return snx_link_fail(error, error_size, "%s: another machine's object%s", input->name, "");
     if (object_abi != *abi)
-        return fail(error, error_size, "%s: another ABI's object (%s)", input->name,
-                    *machine == EM_PPC64 ? "ELFv1 and ELFv2" : "e_flags differ: the float ABI, or compressed code");
+        return snx_link_fail(error, error_size, "%s: another ABI's object (%s)", input->name,
+                             *machine == EM_PPC64  ? "ELFv1 and ELFv2"
+                             : *machine == EM_MIPS ? "e_flags differ: the ISA, PIC or the NaN encoding"
+                                                   : "e_flags differ: the float ABI, or compressed code");
     o->sh = (const Elf64_Shdr*)(input->data + o->eh->e_shoff);
     /* one block, the 8-byte arrays first */
     o->address = (uint64_t*)calloc(o->eh->e_shnum, 2 * sizeof(uint64_t) + sizeof(int));
-    if (!o->address) return fail(error, error_size, "out of memory%s%s", "", "");
+    if (!o->address) return snx_link_fail(error, error_size, "out of memory%s%s", "", "");
     o->position = o->address + o->eh->e_shnum;
     o->kind = (int*)(o->position + o->eh->e_shnum);
-    for (i = 0; i < o->eh->e_shnum; ++i) {
+    for (size_t i = 0; i < o->eh->e_shnum; ++i) {
         const Elf64_Shdr* s = &o->sh[i];
         o->kind[i] = -1;
         if (s->sh_type != SHT_NOBITS && s->sh_offset + s->sh_size > input->size)
-            return fail(error, error_size, "%s: truncated section%s", input->name, "");
+            return snx_link_fail(error, error_size, "%s: truncated section%s", input->name, "");
         if (s->sh_type == SHT_SYMTAB) {
             o->syms = (const Elf64_Sym*)(input->data + s->sh_offset);
             o->nsyms = s->sh_size / sizeof(Elf64_Sym);
-            if (s->sh_link >= o->eh->e_shnum) return fail(error, error_size, "%s: bad symbol table%s", input->name, "");
+            if (s->sh_link >= o->eh->e_shnum)
+                return snx_link_fail(error, error_size, "%s: bad symbol table%s", input->name, "");
             o->strtab = (const char*)input->data + o->sh[s->sh_link].sh_offset;
         }
         if (!(s->sh_flags & SHF_ALLOC)) continue;
         if (s->sh_flags & SHF_TLS)
-            return fail(error, error_size, "%s: thread-local data is not supported%s", input->name, "");
+            return snx_link_fail(error, error_size, "%s: thread-local data is not supported%s", input->name, "");
         if (s->sh_type == SHT_INIT_ARRAY || s->sh_type == SHT_FINI_ARRAY || s->sh_type == SHT_PREINIT_ARRAY)
-            return fail(error, error_size, "%s: constructors are not supported%s", input->name, "");
+            return snx_link_fail(error, error_size, "%s: constructors are not supported%s", input->name, "");
         if (s->sh_type == SHT_NOBITS)
             o->kind[i] = SNX_ELF_BSS;
         else if (s->sh_type == SHT_PROGBITS || s->sh_type == SHT_X86_64_UNWIND)
@@ -91,10 +121,14 @@ int snx_elf_parse(SnxElfObject* o, const SnxLinkInput* input, unsigned* machine,
                                                      : SNX_ELF_RODATA;
         else if (s->sh_type == SHT_NOTE || s->sh_type == SHT_GROUP)
             continue;
+        else if (o->eh->e_machine == EM_MIPS &&
+                 (s->sh_type == SNX_SHT_MIPS_ABIFLAGS || s->sh_type == SNX_SHT_MIPS_OPTIONS ||
+                  s->sh_type == SNX_SHT_MIPS_REGINFO))
+            continue; /* what the assembler records of the code (ISA, FP ABI, gp) for a linker merging them */
         else
-            return fail(error, error_size, "%s: unsupported allocated section type%s", input->name, "");
+            return snx_link_fail(error, error_size, "%s: unsupported allocated section type%s", input->name, "");
     }
-    if (!o->syms) return fail(error, error_size, "%s: no symbol table%s", input->name, "");
+    if (!o->syms) return snx_link_fail(error, error_size, "%s: no symbol table%s", input->name, "");
     return 0;
 }
 
@@ -106,26 +140,26 @@ void snx_elf_free(SnxElfObject* o) {
 
 int snx_elf_collect_globals(const SnxElfObject* objs, size_t count, const SnxLinkNames* loaded, SnxLinkNames* globals,
                             char* error, size_t error_size) {
-    size_t i, j, found;
-    for (i = 0; i < count; ++i) {
+    size_t found;
+    for (size_t i = 0; i < count; ++i) {
         const SnxElfObject* o = &objs[i];
-        for (j = 1; j < o->nsyms; ++j) {
+        for (size_t j = 1; j < o->nsyms; ++j) {
             const Elf64_Sym* s = &o->syms[j];
             int bind = ELF64_ST_BIND(s->st_info);
-            const char* name;
             if ((bind != STB_GLOBAL && bind != STB_WEAK) || s->st_shndx == SHN_UNDEF) continue;
-            name = snx_elf_symbol_name(o, s);
-            if (s->st_shndx == SHN_COMMON) return fail(error, error_size, "%s: common symbol %s", o->input->name, name);
+            const char* name = snx_elf_symbol_name(o, s);
+            if (s->st_shndx == SHN_COMMON)
+                return snx_link_fail(error, error_size, "%s: common symbol %s", o->input->name, name);
             if (loaded && snx_link_find(loaded, name, &found)) {
                 if (bind == STB_WEAK) continue;
-                return fail(error, error_size, "duplicate symbol %s (%s defines one already loaded)", name,
-                            o->input->name);
+                return snx_link_fail(error, error_size, "duplicate symbol %s (%s defines one already loaded)", name,
+                                     o->input->name);
             }
             if (snx_link_find(globals, name, &found)) {
                 const SnxElfObject* other = &objs[found >> 32];
                 if (bind == STB_WEAK) continue;
                 if (ELF64_ST_BIND(other->syms[found & 0xFFFFFFFFu].st_info) != STB_WEAK)
-                    return fail(error, error_size, "duplicate symbol %s (%s)", name, o->input->name);
+                    return snx_link_fail(error, error_size, "duplicate symbol %s (%s)", name, o->input->name);
             }
             snx_link_insert(globals, name, (i << 32) | j);
         }
@@ -136,10 +170,9 @@ int snx_elf_collect_globals(const SnxElfObject* objs, size_t count, const SnxLin
 int snx_elf_definition(const SnxElfObject* objs, const SnxLinkNames* globals, size_t object, size_t index,
                        size_t* def_object, size_t* def_index, char* error, size_t error_size) {
     const SnxElfObject* o = &objs[object];
-    const Elf64_Sym* s;
     size_t found;
-    if (index >= o->nsyms) return fail(error, error_size, "%s: bad symbol index%s", o->input->name, "");
-    s = &o->syms[index];
+    if (index >= o->nsyms) return snx_link_fail(error, error_size, "%s: bad symbol index%s", o->input->name, "");
+    const Elf64_Sym* s = &o->syms[index];
     if (s->st_shndx != SHN_UNDEF) {
         *def_object = object;
         *def_index = index;
@@ -167,15 +200,23 @@ int snx_elf_got_relocation(unsigned machine, unsigned type) {
     /* RISC-V's low half names the AUIPC's label, not the symbol: the slot is its HI20's */
     if (machine == EM_RISCV) return type == SNX_RV_GOT_HI20;
     if (machine == EM_LOONGARCH) return type == SNX_LA_GOT_PC_HI20 || type == SNX_LA_GOT_PC_LO12;
+    if (machine == EM_S390) return type == SNX_390_GOTENT;
+    if (machine == EM_MIPS)
+        return type == SNX_MIPS_CALL16 || type == SNX_MIPS_GOT_DISP || type == SNX_MIPS_GOT_HI16 ||
+               type == SNX_MIPS_GOT_LO16 || type == SNX_MIPS_CALL_HI16 || type == SNX_MIPS_CALL_LO16;
     return type == R_X86_64_GOTPCREL || type == R_X86_64_GOTPCRELX || type == R_X86_64_REX_GOTPCRELX;
 }
 
-/* RISC-V's AUIPC and JALR pair reaches 2 GiB and LoongArch's PCADDU18I and JIRL 128 GiB, the whole of any module:
-   neither machine gets veneers */
+int snx_elf_mips_page_relocation(unsigned machine, unsigned type) {
+    return machine == EM_MIPS && type == SNX_MIPS_GOT_PAGE;
+}
+
+/* RISC-V's AUIPC and JALR pair reaches 2 GiB, LoongArch's PCADDU18I and JIRL 128 GiB and s390x's brasl 4 GiB, the
+   whole of any module, and MIPS64 calls through its GOT: none of them gets veneers */
 int snx_elf_call_relocation(unsigned machine, unsigned type) {
     if (machine == EM_PPC64) return type == SNX_PPC_REL24;
     if (machine == EM_AARCH64) return type == SNX_A64_CALL26 || type == SNX_A64_JUMP26;
-    if (machine == EM_RISCV || machine == EM_LOONGARCH) return 0;
+    if (machine == EM_RISCV || machine == EM_LOONGARCH || machine == EM_MIPS || machine == EM_S390) return 0;
     return type == R_X86_64_PLT32;
 }
 
@@ -183,6 +224,8 @@ int snx_elf_absolute_relocation(unsigned machine, unsigned type) {
     if (machine == EM_PPC64) return type == SNX_PPC_ADDR64 || type == SNX_PPC_TOC;
     if (machine == EM_RISCV) return type == SNX_RV_64;
     if (machine == EM_LOONGARCH) return type == SNX_LA_64;
+    if (machine == EM_MIPS) return type == SNX_MIPS_64;
+    if (machine == EM_S390) return type == SNX_390_64;
     return type == (machine == EM_AARCH64 ? (unsigned)SNX_A64_ABS64 : (unsigned)R_X86_64_64);
 }
 
@@ -191,6 +234,8 @@ unsigned snx_elf_relative_type(unsigned machine) {
            : machine == EM_PPC64     ? (unsigned)SNX_PPC_RELATIVE
            : machine == EM_RISCV     ? (unsigned)SNX_RV_RELATIVE
            : machine == EM_LOONGARCH ? (unsigned)SNX_LA_RELATIVE
+           : machine == EM_MIPS      ? (unsigned)SNX_MIPS_RELATIVE
+           : machine == EM_S390      ? (unsigned)SNX_390_RELATIVE
                                      : (unsigned)R_X86_64_RELATIVE;
 }
 
@@ -199,31 +244,38 @@ int snx_elf_riscv_lo12(unsigned machine, unsigned type) {
 }
 
 long snx_elf_riscv_hi20(const Elf64_Rela* rela, size_t n, uint64_t offset) {
-    size_t k;
-    for (k = 0; k < n; ++k) {
+    for (size_t k = 0; k < n; ++k) {
         unsigned type = ELF64_R_TYPE(rela[k].r_info);
         if (rela[k].r_offset == offset && (type == SNX_RV_PCREL_HI20 || type == SNX_RV_GOT_HI20)) return (long)k;
     }
     return -1;
 }
 
-void snx_elf_layout(SnxElfObject* objs, size_t count, uint64_t* kind_size, uint64_t* kind_align) {
-    size_t i, j, k;
-    for (k = 0; k < SNX_ELF_KINDS; ++k) {
+/* the section at the end of its kind, which grows by it */
+static void place(SnxElfObject* o, size_t j, uint64_t* size, uint64_t* kind_align) {
+    uint64_t align = o->sh[j].sh_addralign ? o->sh[j].sh_addralign : 1;
+    *size = snx_align_up(*size, align);
+    o->position[j] = *size;
+    *size += o->sh[j].sh_size;
+    if (align > *kind_align) *kind_align = align;
+}
+
+void snx_elf_layout(SnxElfObject* objs, size_t count, const SnxElfPlace* text, uint64_t* kind_size,
+                    uint64_t* kind_align) {
+    size_t text_count = 0;
+    for (size_t k = 0; k < SNX_ELF_KINDS; ++k) {
         kind_size[k] = 0;
         kind_align[k] = 1;
     }
-    for (k = 0; k < SNX_ELF_KINDS; ++k)
-        for (i = 0; i < count; ++i) {
+    for (size_t i = 0; text && i < count; ++i)
+        for (size_t j = 0; j < objs[i].eh->e_shnum; ++j) text_count += objs[i].kind[j] == SNX_ELF_TEXT;
+    for (size_t i = 0; i < text_count; ++i)
+        place(&objs[text[i].object], text[i].section, &kind_size[SNX_ELF_TEXT], &kind_align[SNX_ELF_TEXT]);
+    for (size_t k = 0; k < SNX_ELF_KINDS; ++k)
+        for (size_t i = 0; i < count && !(text && k == SNX_ELF_TEXT); ++i) {
             SnxElfObject* o = &objs[i];
-            for (j = 0; j < o->eh->e_shnum; ++j) {
-                uint64_t align = o->sh[j].sh_addralign ? o->sh[j].sh_addralign : 1;
-                if (o->kind[j] != (int)k) continue;
-                kind_size[k] = (kind_size[k] + align - 1) / align * align;
-                o->position[j] = kind_size[k];
-                kind_size[k] += o->sh[j].sh_size;
-                if (align > kind_align[k]) kind_align[k] = align;
-            }
+            for (size_t j = 0; j < o->eh->e_shnum; ++j)
+                if (o->kind[j] == (int)k) place(o, j, &kind_size[k], &kind_align[k]);
             if (k == SNX_ELF_TEXT && o->veneers) { /* right after the object's code, in reach of all of it */
                 o->island = (kind_size[k] + 3) & ~(uint64_t)3;
                 kind_size[k] = o->island + (o->eh->e_machine == EM_PPC64 ? SNX_ELF_PPC_VENEER_SIZE : SNX_ELF_VENEER_SIZE) *
@@ -232,38 +284,32 @@ void snx_elf_layout(SnxElfObject* objs, size_t count, uint64_t* kind_size, uint6
         }
 }
 
+uint64_t snx_elf_text_size(const SnxElfObject* objs, size_t count) {
+    uint64_t size = 0;
+    for (size_t i = 0; i < count; ++i)
+        for (size_t j = 0; j < objs[i].eh->e_shnum; ++j)
+            if (objs[i].kind[j] == SNX_ELF_TEXT) size += objs[i].sh[j].sh_size + objs[i].sh[j].sh_addralign;
+    return size;
+}
+
 /* ---- AArch64 instruction fields. Everything in uint64_t: a negative displacement is its two's complement, which
    the masks cut to the field as the instruction wants it, with no signed shift or overflow on the way ---- */
 
-static uint32_t get32(const unsigned char* p) {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-}
-/* the instruction at p with value in its bits from shift, width wide */
-static void field(unsigned char* p, uint64_t value, unsigned shift, unsigned width) {
-    uint32_t mask = (uint32_t)((((uint64_t)1 << width) - 1) << shift);
-    snx_link_put32(p, (get32(p) & ~mask) | ((uint32_t)(value << shift) & mask));
-}
-/* ADR and ADRP's 21-bit immediate: its low two bits at 29, the rest at 5 */
-static void adr_field(unsigned char* p, uint64_t value) {
-    field(p, value & 3, 29, 2);
-    field(p, value >> 2, 5, 19);
-}
-static uint64_t page_of(uint64_t address) { return address & ~(uint64_t)0xFFF; }
 /* whether value, read as signed, fits a signed field of bits: [-2^(bits-1), 2^(bits-1)) moved up by 2^(bits-1) is
    [0, 2^bits) */
 static int fits(uint64_t value, unsigned bits) { return (value + ((uint64_t)1 << (bits - 1))) >> bits == 0; }
 /* ADRP's displacement from the page of P to the page of target, in pages: its 21 bits reach 4 GiB either way */
 static int adrp(unsigned char* p, uint64_t target, uint64_t P) {
-    uint64_t pages = page_of(target) - page_of(P);
+    uint64_t pages = snx_link_page_of(target) - snx_link_page_of(P);
     if (!fits(pages, 33)) return SNX_LINK_RANGE;
-    adr_field(p, pages >> 12);
+    snx_link_adr_field(p, pages >> 12);
     return 0;
 }
 /* a PC-relative branch's displacement, in instructions, into its field */
 static int branch(unsigned char* p, uint64_t displacement, unsigned bits, unsigned shift) {
     if (!fits(displacement, bits + 2)) return SNX_LINK_RANGE;
     if (displacement & 3) return SNX_LINK_MISALIGNED;
-    field(p, displacement >> 2, shift, bits);
+    snx_link_field(p, displacement >> 2, shift, bits);
     return 0;
 }
 
@@ -334,6 +380,21 @@ static size_t field_size(unsigned machine, unsigned type) {
             case SNX_LA_SUB6: return 1;
             default: return 4;
         }
+    if (machine == EM_MIPS) switch (type) {
+            case SNX_MIPS_NONE:
+            case SNX_MIPS_JALR: return 0;
+            case SNX_MIPS_64:
+            case SNX_MIPS_GPREL32_64: return 8;
+            default: return 4; /* an instruction, whose low halfword is the immediate */
+        }
+    if (machine == EM_S390) switch (type) {
+            case SNX_390_NONE: return 0;
+            case SNX_390_64:
+            case SNX_390_PC64: return 8;
+            case SNX_390_PC16DBL:
+            case SNX_390_PLT16DBL: return 2;
+            default: return 4;
+        }
     switch (type) {
         case R_X86_64_64:
         case R_X86_64_PC64:
@@ -347,16 +408,16 @@ static int relocate_x86(unsigned char* p, unsigned type, uint64_t S, int64_t A, 
                         uint64_t slot) {
     switch (type) {
         case R_X86_64_NONE: return 0;
-        case R_X86_64_64: snx_link_put64(p, S + (uint64_t)A); return 0;
+        case R_X86_64_64: snx_st_le64(p, S + (uint64_t)A); return 0;
         case R_X86_64_PC32:
         case R_X86_64_PLT32: return snx_link_rel32(p, S + (uint64_t)A, P);
-        case R_X86_64_PC64: snx_link_put64(p, S + (uint64_t)A - P); return 0;
+        case R_X86_64_PC64: snx_st_le64(p, S + (uint64_t)A - P); return 0;
         case R_X86_64_GOTPCREL:
         case R_X86_64_GOTPCRELX:
         case R_X86_64_REX_GOTPCRELX: return snx_link_rel32(p, slot + (uint64_t)A, P);
-        case R_X86_64_GOTOFF64: snx_link_put64(p, S + (uint64_t)A - got); return 0;
+        case R_X86_64_GOTOFF64: snx_st_le64(p, S + (uint64_t)A - got); return 0;
         case R_X86_64_GOTPC32: return snx_link_rel32(p, got + (uint64_t)A, P);
-        case R_X86_64_GOTPC64: snx_link_put64(p, got + (uint64_t)A - P); return 0;
+        case R_X86_64_GOTPC64: snx_st_le64(p, got + (uint64_t)A - P); return 0;
         default: return SNX_LINK_UNSUPPORTED;
     }
 }
@@ -367,16 +428,18 @@ static int relocate_a64(unsigned char* p, unsigned type, uint64_t S, int64_t A, 
     unsigned scale;
     switch (type) {
         case SNX_A64_NONE: return 0;
-        case SNX_A64_ABS64: snx_link_put64(p, target); return 0;
-        case SNX_A64_PREL64: snx_link_put64(p, target - P); return 0;
+        case SNX_A64_ABS64: snx_st_le64(p, target); return 0;
+        case SNX_A64_PREL64: snx_st_le64(p, target - P); return 0;
         case SNX_A64_PREL32: return snx_link_rel32(p, target, P);
         case SNX_A64_ADR_PREL_LO21:
             if (!fits(target - P, 21)) return SNX_LINK_RANGE;
-            adr_field(p, target - P);
+            snx_link_adr_field(p, target - P);
             return 0;
         case SNX_A64_ADR_PREL_PG_HI21: return adrp(p, target, P);
-        case SNX_A64_ADR_PREL_PG_HI21_NC: adr_field(p, (page_of(target) - page_of(P)) >> 12); return 0;
-        case SNX_A64_ADD_ABS_LO12_NC: field(p, target & 0xFFF, 10, 12); return 0;
+        case SNX_A64_ADR_PREL_PG_HI21_NC:
+            snx_link_adr_field(p, (snx_link_page_of(target) - snx_link_page_of(P)) >> 12);
+            return 0;
+        case SNX_A64_ADD_ABS_LO12_NC: snx_link_field(p, target & 0xFFF, 10, 12); return 0;
         case SNX_A64_LDST8_ABS_LO12_NC:
         case SNX_A64_LDST16_ABS_LO12_NC:
         case SNX_A64_LDST32_ABS_LO12_NC:
@@ -389,12 +452,12 @@ static int relocate_a64(unsigned char* p, unsigned type, uint64_t S, int64_t A, 
                     : type == SNX_A64_LDST64_ABS_LO12_NC ? 3
                                                          : 4;
             if (target & (((uint64_t)1 << scale) - 1)) return SNX_LINK_MISALIGNED;
-            field(p, (target & 0xFFF) >> scale, 10, 12);
+            snx_link_field(p, (target & 0xFFF) >> scale, 10, 12);
             return 0;
         case SNX_A64_ADR_GOT_PAGE: return adrp(p, slot + (uint64_t)A, P);
         case SNX_A64_LD64_GOT_LO12_NC: /* LDR Xt: the slot's offset in its page, in 8-byte units */
             if (slot & 7) return SNX_LINK_MISALIGNED;
-            field(p, (slot & 0xFFF) >> 3, 10, 12);
+            snx_link_field(p, (slot & 0xFFF) >> 3, 10, 12);
             return 0;
         case SNX_A64_CALL26:
         case SNX_A64_JUMP26: return branch(p, target - P, 26, 0);
@@ -494,13 +557,11 @@ static int relocate_ppc(unsigned char* p, unsigned type, uint64_t S, int64_t A, 
 
 static uint64_t get_le(const unsigned char* p, size_t bytes) {
     uint64_t v = 0;
-    size_t i;
-    for (i = 0; i < bytes; ++i) v |= (uint64_t)p[i] << (8 * i);
+    for (size_t i = 0; i < bytes; ++i) v |= (uint64_t)p[i] << (8 * i);
     return v;
 }
 static void put_le(unsigned char* p, size_t bytes, uint64_t v) {
-    size_t i;
-    for (i = 0; i < bytes; ++i) p[i] = (unsigned char)(v >> (8 * i));
+    for (size_t i = 0; i < bytes; ++i) p[i] = (unsigned char)(v >> (8 * i));
 }
 /* op 1 adds value, -1 takes it away, 0 writes it */
 static void word(unsigned char* p, size_t bytes, int op, uint64_t value) {
@@ -520,50 +581,45 @@ static void word6(unsigned char* p, int op, uint64_t value) {
 static uint64_t rv_hi20(uint64_t displacement) { return (displacement + 0x800) >> 12; }
 /* whether an AUIPC pair reaches displacement: 32 bits less the 0x800 the rounding takes */
 static int rv_pair_fits(uint64_t displacement) { return fits(displacement + 0x800, 32); }
-static void rv_u(unsigned char* p, uint64_t hi20) { field(p, hi20, 12, 20); }
-static void rv_i(unsigned char* p, uint64_t lo12) { field(p, lo12, 20, 12); }
+static void rv_u(unsigned char* p, uint64_t hi20) { snx_link_field(p, hi20, 12, 20); }
+static void rv_i(unsigned char* p, uint64_t lo12) { snx_link_field(p, lo12, 20, 12); }
 static void rv_s(unsigned char* p, uint64_t lo12) {
-    field(p, lo12 >> 5, 25, 7);
-    field(p, lo12, 7, 5);
+    snx_link_field(p, lo12 >> 5, 25, 7);
+    snx_link_field(p, lo12, 7, 5);
 }
 /* B-type, BEQ and the like: imm[12|10:5] at 25, imm[4:1|11] at 7, 4 KiB either way */
 static int rv_b(unsigned char* p, uint64_t d) {
     if (!fits(d, 13)) return SNX_LINK_RANGE;
     if (d & 1) return SNX_LINK_MISALIGNED;
-    field(p, (d >> 12 & 1) << 6 | (d >> 5 & 0x3F), 25, 7);
-    field(p, (d >> 1 & 0xF) << 1 | (d >> 11 & 1), 7, 5);
+    snx_link_field(p, (d >> 12 & 1) << 6 | (d >> 5 & 0x3F), 25, 7);
+    snx_link_field(p, (d >> 1 & 0xF) << 1 | (d >> 11 & 1), 7, 5);
     return 0;
 }
 /* J-type, JAL: imm[20|10:1|11|19:12] at 12, 1 MiB either way */
 static int rv_j(unsigned char* p, uint64_t d) {
     if (!fits(d, 21)) return SNX_LINK_RANGE;
     if (d & 1) return SNX_LINK_MISALIGNED;
-    field(p, (d >> 20 & 1) << 19 | (d >> 1 & 0x3FF) << 9 | (d >> 11 & 1) << 8 | (d >> 12 & 0xFF), 12, 20);
+    snx_link_field(p, (d >> 20 & 1) << 19 | (d >> 1 & 0x3FF) << 9 | (d >> 11 & 1) << 8 | (d >> 12 & 0xFF), 12, 20);
     return 0;
-}
-static uint16_t le16(const unsigned char* p) { return (uint16_t)(p[0] | p[1] << 8); }
-static void put16(unsigned char* p, uint16_t v) {
-    p[0] = (unsigned char)v;
-    p[1] = (unsigned char)(v >> 8);
 }
 /* CB-type, C.BEQZ and C.BNEZ: offset[8|4:3] at 10, [7:6|2:1|5] at 2, 256 bytes either way */
 static int rv_cb(unsigned char* p, uint64_t d) {
-    uint16_t insn = le16(p) & 0xE383u;
+    uint16_t insn = snx_ld_le16(p) & 0xE383u;
     if (!fits(d, 9)) return SNX_LINK_RANGE;
     if (d & 1) return SNX_LINK_MISALIGNED;
     insn |=
         (uint16_t)((d >> 8 & 1) << 12 | (d >> 3 & 3) << 10 | (d >> 6 & 3) << 5 | (d >> 1 & 3) << 3 | (d >> 5 & 1) << 2);
-    put16(p, insn);
+    snx_st_le16(p, insn);
     return 0;
 }
 /* CJ-type, C.J: offset[11|4|9:8|10|6|7|3:1|5] at 2, 2 KiB either way */
 static int rv_cj(unsigned char* p, uint64_t d) {
-    uint16_t insn = le16(p) & 0xE003u;
+    uint16_t insn = snx_ld_le16(p) & 0xE003u;
     if (!fits(d, 12)) return SNX_LINK_RANGE;
     if (d & 1) return SNX_LINK_MISALIGNED;
     insn |= (uint16_t)((d >> 11 & 1) << 12 | (d >> 4 & 1) << 11 | (d >> 8 & 3) << 9 | (d >> 10 & 1) << 8 |
                        (d >> 6 & 1) << 7 | (d >> 7 & 1) << 6 | (d >> 1 & 7) << 3 | (d >> 5 & 1) << 2);
-    put16(p, insn);
+    snx_st_le16(p, insn);
     return 0;
 }
 
@@ -633,19 +689,19 @@ static int relocate_rv(unsigned char* p, unsigned type, uint64_t S, int64_t A, u
 /* ---- LoongArch, little-endian: si20 at 5, si12 at 10, offs16 at 10 and the wider branch offsets split in two ---- */
 
 /* the pages from P's to that of target, rounded for the low 12 bits ADDI.D and LD.D sign-extend */
-static uint64_t la_pages(uint64_t target, uint64_t P) { return page_of(target + 0x800) - page_of(P); }
+static uint64_t la_pages(uint64_t target, uint64_t P) { return snx_link_page_of(target + 0x800) - snx_link_page_of(P); }
 static int la_hi20(unsigned char* p, uint64_t target, uint64_t P) {
     uint64_t pages = la_pages(target, P);
     if (!fits(pages, 32)) return SNX_LINK_RANGE;
-    field(p, pages >> 12, 5, 20);
+    snx_link_field(p, pages >> 12, 5, 20);
     return 0;
 }
 /* B16 (BEQ and the like), B21 (BEQZ, BNEZ) and B26 (B, BL), in instructions: offs[15:0] at 10, the rest at 0 */
 static int la_branch(unsigned char* p, uint64_t d, unsigned bits) {
     if (!fits(d, bits + 2)) return SNX_LINK_RANGE;
     if (d & 3) return SNX_LINK_MISALIGNED;
-    field(p, d >> 2, 10, 16);
-    if (bits > 16) field(p, d >> 18, 0, bits - 16);
+    snx_link_field(p, d >> 2, 10, 16);
+    if (bits > 16) snx_link_field(p, d >> 18, 0, bits - 16);
     return 0;
 }
 
@@ -672,19 +728,19 @@ static int relocate_la(unsigned char* p, unsigned type, uint64_t S, int64_t A, u
         case SNX_LA_B21: return la_branch(p, d, 21);
         case SNX_LA_B26: return la_branch(p, d, 26);
         case SNX_LA_PCALA_HI20: return la_hi20(p, target, P);
-        case SNX_LA_PCALA_LO12: field(p, target & 0xFFF, 10, 12); return 0;
+        case SNX_LA_PCALA_LO12: snx_link_field(p, target & 0xFFF, 10, 12); return 0;
         case SNX_LA_GOT_PC_HI20: return la_hi20(p, at, P);
-        case SNX_LA_GOT_PC_LO12: field(p, at & 0xFFF, 10, 12); return 0;
+        case SNX_LA_GOT_PC_LO12: snx_link_field(p, at & 0xFFF, 10, 12); return 0;
         case SNX_LA_PCREL20_S2: /* PCADDI */
             if (!fits(d, 22)) return SNX_LINK_RANGE;
             if (d & 3) return SNX_LINK_MISALIGNED;
-            field(p, d >> 2, 5, 20);
+            snx_link_field(p, d >> 2, 5, 20);
             return 0;
         case SNX_LA_CALL36: /* PCADDU18I then JIRL: 18 bits of the displacement in JIRL, sign-extended */
             if (!fits(d + 0x20000, 38)) return SNX_LINK_RANGE;
             if (d & 3) return SNX_LINK_MISALIGNED;
-            field(p, (d + 0x20000) >> 18, 5, 20);
-            field(p + 4, d >> 2, 10, 16);
+            snx_link_field(p, (d + 0x20000) >> 18, 5, 20);
+            snx_link_field(p + 4, d >> 2, 10, 16);
             return 0;
         case SNX_LA_ADD8: word(p, 1, 1, target); return 0;
         case SNX_LA_ADD16: word(p, 2, 1, target); return 0;
@@ -702,6 +758,87 @@ static int relocate_la(unsigned char* p, unsigned type, uint64_t S, int64_t A, u
     }
 }
 
+/* ---- MIPS64 (n64), in the host's byte order as its objects are: an instruction's immediate is the low halfword of its
+   word, and a %hi is rounded for the %lo the next instruction adds sign-extended ---- */
+
+static void mips_imm16(unsigned char* p, uint64_t value) {
+    host32(p, (host_get32(p) & 0xFFFF0000u) | (uint32_t)(value & 0xFFFF));
+}
+/* LUI's %hi of value, whose %lo the next instruction adds: value must fit 32 bits once rounded by it */
+static int mips_hi16(unsigned char* p, uint64_t value) {
+    if (!fits(value + 0x8000, 32)) return SNX_LINK_RANGE;
+    mips_imm16(p, (value + 0x8000) >> 16);
+    return 0;
+}
+
+/* MIPS64's, as the MIPS ELF64 ABI computes them with RELA: S + A, its distance from P or from gp, or the distance of
+   its GOT slot from gp. A GOT slot holds its symbol's address alone, so a GOT relocation with an addend is refused */
+static int relocate_mips(unsigned char* p, unsigned type, uint64_t S, int64_t A, uint64_t P, uint64_t gp,
+                         uint64_t slot) {
+    uint64_t value = S + (uint64_t)A, from_gp = slot - gp;
+    if (A && snx_elf_got_relocation(EM_MIPS, type)) return SNX_LINK_UNSUPPORTED;
+    switch (type) {
+        case SNX_MIPS_NONE:
+        case SNX_MIPS_JALR: return 0; /* a hint that the jump through t9 could be a branch; it stays a jump */
+        case SNX_MIPS_64: host64(p, value); return 0;
+        case SNX_MIPS_PC32:
+            if (!fits32(value - P)) return SNX_LINK_RANGE;
+            host32(p, (uint32_t)(value - P));
+            return 0;
+        case SNX_MIPS_GPREL32_64:
+            if (!fits32(value - gp)) return SNX_LINK_RANGE;
+            host64(p, value - gp);
+            return 0;
+        case SNX_MIPS_GPREL_HI: return mips_hi16(p, gp - value);
+        case SNX_MIPS_GPREL_LO: mips_imm16(p, gp - value); return 0;
+        case SNX_MIPS_CALL16:
+        case SNX_MIPS_GOT_DISP:
+        case SNX_MIPS_GOT_PAGE:
+            if (!fits(from_gp, 16)) return SNX_LINK_RANGE;
+            mips_imm16(p, from_gp);
+            return 0;
+        case SNX_MIPS_GOT_OFST: mips_imm16(p, value - snx_elf_mips_page(value)); return 0;
+        case SNX_MIPS_GOT_HI16:
+        case SNX_MIPS_CALL_HI16: return mips_hi16(p, from_gp);
+        case SNX_MIPS_GOT_LO16:
+        case SNX_MIPS_CALL_LO16: mips_imm16(p, from_gp); return 0;
+        default: return SNX_LINK_UNSUPPORTED;
+    }
+}
+
+/* ---- s390x, big-endian as its objects are: a DBL field counts halfwords from P, the place of the field itself ---- */
+
+/* the halfwords from P to target into a field of bits */
+static int s390_dbl(unsigned char* p, uint64_t displacement, unsigned bits) {
+    if (displacement & 1) return SNX_LINK_MISALIGNED;
+    if (!fits(displacement, bits + 1)) return SNX_LINK_RANGE;
+    if (bits == 16)
+        host16(p, (uint16_t)(displacement >> 1));
+    else
+        host32(p, (uint32_t)(displacement >> 1));
+    return 0;
+}
+
+/* s390x's, as its ELF ABI supplement computes them: S + A, its distance from P, or its GOT slot's (GOTENT) */
+static int relocate_s390(unsigned char* p, unsigned type, uint64_t S, int64_t A, uint64_t P, uint64_t slot) {
+    uint64_t value = S + (uint64_t)A;
+    switch (type) {
+        case SNX_390_NONE: return 0;
+        case SNX_390_64: host64(p, value); return 0;
+        case SNX_390_PC64: host64(p, value - P); return 0;
+        case SNX_390_PC32:
+            if (!fits32(value - P)) return SNX_LINK_RANGE;
+            host32(p, (uint32_t)(value - P));
+            return 0;
+        case SNX_390_PC16DBL:
+        case SNX_390_PLT16DBL: return s390_dbl(p, value - P, 16);
+        case SNX_390_PC32DBL:
+        case SNX_390_PLT32DBL: return s390_dbl(p, value - P, 32);
+        case SNX_390_GOTENT: return s390_dbl(p, slot + (uint64_t)A - P, 32);
+        default: return SNX_LINK_UNSUPPORTED;
+    }
+}
+
 int snx_elf_relocate(unsigned machine, unsigned char* p, size_t room, unsigned type, uint64_t S, int64_t A, uint64_t P,
                      uint64_t got, uint64_t slot) {
     if (field_size(machine, type) > room) return SNX_LINK_OUTSIDE;
@@ -709,23 +846,24 @@ int snx_elf_relocate(unsigned machine, unsigned char* p, size_t room, unsigned t
     if (machine == EM_PPC64) return relocate_ppc(p, type, S, A, P, got);
     if (machine == EM_RISCV) return relocate_rv(p, type, S, A, P, slot);
     if (machine == EM_LOONGARCH) return relocate_la(p, type, S, A, P, slot);
+    if (machine == EM_MIPS) return relocate_mips(p, type, S, A, P, got, slot);
+    if (machine == EM_S390) return relocate_s390(p, type, S, A, P, slot);
     return relocate_x86(p, type, S, A, P, got, slot);
 }
 
 int snx_elf_veneer(unsigned char* v, uint64_t at, uint64_t target, int indirect) {
-    int rc;
     if (indirect && (target & 7)) return SNX_LINK_MISALIGNED;
-    snx_link_put32(v, 0x90000010u); /* ADRP x16, target */
-    rc = adrp(v, target, at);
+    snx_st_le32(v, 0x90000010u); /* ADRP x16, target */
+    int rc = adrp(v, target, at);
     if (rc) return rc;
     if (indirect) {
-        snx_link_put32(v + 4, 0xF9400210u); /* LDR x16, [x16, :lo12:target], scaled by 8 */
-        field(v + 4, (target & 0xFFF) >> 3, 10, 12);
+        snx_st_le32(v + 4, 0xF9400210u); /* LDR x16, [x16, :lo12:target], scaled by 8 */
+        snx_link_field(v + 4, (target & 0xFFF) >> 3, 10, 12);
     } else {
-        snx_link_put32(v + 4, 0x91000210u); /* ADD x16, x16, :lo12:target */
-        field(v + 4, target & 0xFFF, 10, 12);
+        snx_st_le32(v + 4, 0x91000210u); /* ADD x16, x16, :lo12:target */
+        snx_link_field(v + 4, target & 0xFFF, 10, 12);
     }
-    snx_link_put32(v + 8, 0xD61F0200u); /* BR x16 */
+    snx_st_le32(v + 8, 0xD61F0200u); /* BR x16 */
     return 0;
 }
 
@@ -743,22 +881,23 @@ int snx_elf_ppc_entry(const SnxElfObject* objs, const SnxLinkNames* globals, uns
                       size_t error_size) {
     const SnxElfObject* o = &objs[def_object];
     const Elf64_Sym* sym = &o->syms[def_index];
-    size_t j, k, code_object, code_index;
+    size_t code_object, code_index;
     int absolute;
     *global = *local = S + (uint64_t)A;
     if (abi == SNX_ELF_PPC_ELFV2) {
         if (((sym->st_other >> 5) & 7) == 1)
-            return fail(error, error_size, "%s: a call to %s, which doesn't keep r2 (PC-relative code)", o->input->name,
+            return snx_link_fail(error, error_size, "%s: a call to %s, which doesn't keep r2 (PC-relative code)",
+                                 o->input->name,
                         snx_elf_symbol_name(o, sym));
         *local += ppc_local_entry(sym->st_other);
         return 0;
     }
     if (sym->st_shndx >= o->eh->e_shnum || strcmp(snx_elf_section_name(o, sym->st_shndx), ".opd")) return 0;
-    for (j = 0; j < o->eh->e_shnum; ++j) {
+    for (size_t j = 0; j < o->eh->e_shnum; ++j) {
         const Elf64_Rela* r = (const Elf64_Rela*)(o->input->data + o->sh[j].sh_offset);
         size_t n = o->sh[j].sh_size / sizeof(Elf64_Rela);
         if (o->sh[j].sh_type != SHT_RELA || o->sh[j].sh_info != sym->st_shndx) continue;
-        for (k = 0; k < n; ++k)
+        for (size_t k = 0; k < n; ++k)
             if (r[k].r_offset == sym->st_value + (uint64_t)A && ELF64_R_TYPE(r[k].r_info) == SNX_PPC_ADDR64) {
                 int where = snx_elf_definition(objs, globals, def_object, ELF64_R_SYM(r[k].r_info), &code_object,
                                                &code_index, error, error_size);
@@ -769,8 +908,8 @@ int snx_elf_ppc_entry(const SnxElfObject* objs, const SnxLinkNames* globals, uns
                 return 0;
             }
     }
-    return fail(error, error_size, "%s: .opd descriptor of %s without its code", o->input->name,
-                snx_elf_symbol_name(o, sym));
+    return snx_link_fail(error, error_size, "%s: .opd descriptor of %s without its code", o->input->name,
+                         snx_elf_symbol_name(o, sym));
 }
 
 int snx_elf_ppc_branch_veneer(unsigned char* p, uint64_t P, unsigned char* v, uint64_t at, uint64_t target,

@@ -10,65 +10,45 @@
    conversions to and from integers and fixed point, between precisions), FEAT_FHM's widening products, FEAT_FCMA's
    complex additions and products, FEAT_FRINTTS, and FEAT_BF16's BFDOT, BFMMLA, BFMLAL and BFCVTN, on
    halves (FEAT_FP16) as on singles and doubles. Every lane is the architecture's: FPCR (FZ, FZ16, DN, AHP, RMode),
-   NaN propagation and FPSR's cumulative flags are the soft-float helpers' (helpers/fp.c), one call per lane. The
-   common single and double operations first try the host's IEEE arithmetic on whole vectors, behind the guards
-   ir_fpu.c's scalar fast paths use, checked in every lane: no NaN, infinity or denormal operand, a finite result
-   above the smallest normal or an exact zero, round to nearest, and IXC computed exactly or already set. */
+   NaN propagation and FPSR's cumulative flags are the helpers' (helpers/fp.c, through helpers/fp_host.c's host
+   arithmetic where it is exact), one call per lane. The common single and double operations first try the host's
+   IEEE arithmetic on whole vectors, behind the guards ir_fpu.c's scalar fast paths use, checked in every lane: round
+   to nearest, no denormal operand under FZ, a finite result above the smallest normal or an exact zero, and IXC
+   computed exactly or already set. */
 #include "common/cpu/recompiler/llvm/ir_vec.h"
+#include "common/cpu/recompiler/llvm/ir_fp.h"
 #include "common/cpu/aarch64/cpu.h"
+#include "common/cpu/aarch64/helpers/fp_rsqrt_table.h"
 
 typedef LLVMValueRef V;
 #define B ir->b
 
-#define FPCR_RMODE (3u << 22)
-#define FPCR_FZ    (1u << 24)
 #define FPCR_FZ16  (1u << 19)
-#define FPSR_IXC   0x10u
 #define RM_FPCR    5 /* a rounding mode argument: FPCR's */
 
 /* ---- types and state ---- */
 
-static unsigned esz_of(unsigned width) { return width == 16 ? 1 : width == 32 ? 2 : 3; }
-static unsigned lanes_of(V v) { return LLVMGetVectorSize(LLVMTypeOf(v)); }
 static LLVMTypeRef float_type(SnxIr* ir, unsigned width) {
-    return width == 32 ? LLVMFloatTypeInContext(ir->ctx) : LLVMDoubleTypeInContext(ir->ctx);
+    return width == 16 ? LLVMHalfTypeInContext(ir->ctx) :
+           width == 32 ? LLVMFloatTypeInContext(ir->ctx) : LLVMDoubleTypeInContext(ir->ctx);
 }
 static LLVMTypeRef fvec(SnxIr* ir, unsigned width, unsigned lanes) {
     return LLVMVectorType(float_type(ir, width), lanes);
 }
-static V K(SnxIr* ir, V like, SnxU64 v) { return ir_vec_k(ir, LLVMTypeOf(like), v); }
 static V KF(SnxIr* ir, unsigned width, unsigned lanes, double v) {
     V one = LLVMConstReal(float_type(ir, width), v), all[16];
-    unsigned i;
-    for (i = 0; i < lanes; ++i) all[i] = one;
+    for (unsigned i = 0; i < lanes; ++i) all[i] = one;
     return LLVMConstVector(all, lanes);
 }
 static V reg(SnxIr* ir, unsigned n, unsigned width, unsigned lanes) {
     return ir_vec_read(ir, n, esz_of(width), 0, lanes);
 }
 
-static V fpcr(SnxIr* ir) { return ir_cpu_load(ir, ir->t_i32, offsetof(CPU, fpcr)); }
-static V fpsr(SnxIr* ir) { return ir_cpu_load(ir, ir->t_i32, offsetof(CPU, fpsr)); }
-static V fpcr_rmode(SnxIr* ir) {
-    return LLVMBuildAnd(B, LLVMBuildLShr(B, fpcr(ir), ir_i32(ir, 22), ""), ir_i32(ir, 3), "");
-}
-static V fpcr_clear(SnxIr* ir, SnxU32 mask) {
-    return LLVMBuildICmp(B, LLVMIntEQ, LLVMBuildAnd(B, fpcr(ir), ir_i32(ir, mask), ""), ir_i32(ir, 0), "");
-}
-static V ixc_set(SnxIr* ir) {
-    return LLVMBuildICmp(B, LLVMIntNE, LLVMBuildAnd(B, fpsr(ir), ir_i32(ir, FPSR_IXC), ""), ir_i32(ir, 0), "");
-}
-static V both(SnxIr* ir, V a, V b) { return LLVMBuildAnd(B, a, b, ""); }
-static V either(SnxIr* ir, V a, V b) { return LLVMBuildOr(B, a, b, ""); }
 static V not1(SnxIr* ir, V a) { return LLVMBuildNot(B, a, ""); }
 
-static int host_native(SnxIr* ir) { return ir->features->x86 || ir->features->aarch64; }
-static int host_fma(SnxIr* ir) { return (ir->features->x86 && ir->features->fma) || ir->features->aarch64; }
-static int host_round(SnxIr* ir) { return (ir->features->x86 && ir->features->sse42) || ir->features->aarch64; }
 
 /* ---- one lane through the helpers (cpu.h), declared as ir_fpu.c declares them ---- */
 
-static V u64_of(SnxIr* ir, V bits) { return ir_cast(ir, bits, ir->t_i64, 0); }
 
 enum { H_BINARY, H_FMA, H_UNARY, H_MINMAX, H_COMPARE, H_CONVERT, H_ROUND, H_ROUND_INT, H_TO_INT, H_FROM_INT, H_BFCVT };
 typedef struct {
@@ -79,35 +59,37 @@ typedef struct {
     V rm;                 /* the i32 rounding mode of H_CONVERT, H_ROUND, H_ROUND_INT, H_TO_INT */
 } LaneOp;
 
-/* the i64 result (i32 NZCV for H_COMPARE) of one lane's operands (iN) */
+/* the result of one lane's operands (iN): the value of the helper's reply, whose NZCV nibble an H_COMPARE lane
+   holds in its low bits */
 static V lane(SnxIr* ir, const LaneOp* o, V x, V y, V z) {
     V ops[6];
     unsigned n = 0;
     const char* name;
-    LLVMTypeRef ret = ir->t_i64;
+    int with_fpsr = 0;
     switch (o->helper) {
         case H_BINARY:
-            name = "snx_fp_binary";
+            name = "snx_fp_host_binary";
+            with_fpsr = 1;
             ops[n++] = u64_of(ir, x);
             ops[n++] = u64_of(ir, y);
             ops[n++] = ir_i32(ir, o->width);
             ops[n++] = ir_i32(ir, o->op);
             break;
         case H_FMA: /* x + y * z */
-            name = "snx_fp_fma";
+            name = "snx_fp_host_fma";
             ops[n++] = u64_of(ir, x);
             ops[n++] = u64_of(ir, y);
             ops[n++] = u64_of(ir, z);
             ops[n++] = ir_i32(ir, o->width);
             break;
         case H_UNARY:
-            name = "snx_fp_unary";
+            name = "snx_fp_host_unary";
             ops[n++] = u64_of(ir, x);
             ops[n++] = ir_i32(ir, o->width);
             ops[n++] = ir_i32(ir, o->op);
             break;
         case H_MINMAX:
-            name = "snx_fp_minmax";
+            name = "snx_fp_host_minmax";
             ops[n++] = u64_of(ir, x);
             ops[n++] = u64_of(ir, y);
             ops[n++] = ir_i32(ir, o->width);
@@ -115,8 +97,7 @@ static V lane(SnxIr* ir, const LaneOp* o, V x, V y, V z) {
             ops[n++] = ir_i32(ir, o->p1);
             break;
         case H_COMPARE:
-            name = "snx_fp_compare";
-            ret = ir->t_i32;
+            name = "snx_fp_host_compare";
             ops[n++] = u64_of(ir, x);
             ops[n++] = u64_of(ir, y);
             ops[n++] = ir_i32(ir, o->width);
@@ -165,19 +146,53 @@ static V lane(SnxIr* ir, const LaneOp* o, V x, V y, V z) {
             ops[n++] = u64_of(ir, x);
             break;
     }
-    return ir_vec_call(ir, name, ret, ops, n);
+    /* ir_fp.h's ir_fp_call: the operands, then FPCR by value; the flags come back and go into FPSR. Nothing of the
+       CPU structure is behind the call, so no lane's call is a site for ir_promote_registers and every lane of an
+       instruction shares one FPCR load. */
+    return ir_fp_reply_call(ir, name, ops, n, with_fpsr);
 }
 
-/* the lanes of X (Y, Z: the other operands, or NULL) through the helper, as <lanes x i out_bits> */
+/* v in a local of its type, for a helper to read */
+static V spill(SnxIr* ir, V v) {
+    V local = ir_local(ir, LLVMTypeOf(v));
+    LLVMSetAlignment(LLVMBuildStore(B, v, local), 8);
+    return local;
+}
+
+/* snx_fp_host_lanes(out, x, y, z, desc, FPCR, FPSR): it touches only its pointers' memory, the locals here, and
+   returns FPSR after the lanes, which goes into FPSR */
+static void lanes_call(SnxIr* ir, V* ops) {
+    LLVMTypeRef params[7] = {ir->t_ptr, ir->t_ptr, ir->t_ptr, ir->t_ptr, ir->t_i32, ir->t_i32, ir->t_i32};
+    V args[7] = {ops[0], ops[1], ops[2], ops[3], ops[4], fpcr(ir), fpsr(ir)};
+    V function = ir_extern(ir, "snx_fp_host_lanes", ir->t_i32, params, 7);
+    ir_argmem(ir, function);
+    V flags = LLVMBuildCall2(B, LLVMFunctionType(ir->t_i32, params, 7, 0), function, args, 7, "");
+    ir_cpu_store(ir, LLVMBuildOr(B, fpsr(ir), flags, ""), offsetof(CPU, fpsr));
+}
+
+/* the lanes of X (Y, Z: the other operands, or NULL) through the helper, as <lanes x i out_bits>. The arithmetic,
+   the estimates and FMAX and FMIN take a vector in one call (snx_fp_host_lanes), the rest one call a lane */
 static V map(SnxIr* ir, const LaneOp* o, V X, V Y, V Z, unsigned out_bits) {
-    unsigned lanes = lanes_of(X), i;
+    unsigned lanes = ir_vec_count(X);
     LLVMTypeRef type = LLVMVectorType(LLVMIntTypeInContext(ir->ctx, out_bits), lanes);
     V r = LLVMGetUndef(type);
-    for (i = 0; i < lanes; ++i) {
-        V at = ir_i32(ir, i), x = LLVMBuildExtractElement(B, X, at, ""), y = NULL, z = NULL, v;
+    if (lanes > 1 && o->helper <= H_MINMAX) {
+        V out = ir_local(ir, type), x = spill(ir, X), ops[5];
+        ops[0] = out;
+        ops[1] = x;
+        ops[2] = Y ? spill(ir, Y) : x;
+        ops[3] = Z ? spill(ir, Z) : x;
+        ops[4] = ir_i32(ir, o->helper | (o->width / 8) << 4 | lanes << 8 | o->op << 12 | o->p1 << 16);
+        lanes_call(ir, ops);
+        V load = LLVMBuildLoad2(B, type, out, "");
+        LLVMSetAlignment(load, 8);
+        return load;
+    }
+    for (unsigned i = 0; i < lanes; ++i) {
+        V at = ir_i32(ir, i), x = LLVMBuildExtractElement(B, X, at, ""), y = NULL, z = NULL;
         if (Y) y = LLVMBuildExtractElement(B, Y, at, "");
         if (Z) z = LLVMBuildExtractElement(B, Z, at, "");
-        v = lane(ir, o, x, y, z);
+        V v = lane(ir, o, x, y, z);
         r = LLVMBuildInsertElement(B, r, ir_cast(ir, v, LLVMIntTypeInContext(ir->ctx, out_bits), 0), at, "");
     }
     return r;
@@ -198,7 +213,6 @@ static LaneOp op_simple(unsigned helper, unsigned width) {
 
 /* ---- lane predicates on <lanes x iN> encodings ---- */
 
-static SnxU64 sign_mask(unsigned width) { return (SnxU64)1 << (width - 1); }
 static SnxU64 inf_bits(unsigned width) {
     return width == 16 ? 0x7C00u : width == 32 ? 0x7F800000u : 0x7FF0000000000000ull;
 }
@@ -208,22 +222,19 @@ static SnxU64 min_normal(unsigned width) {
 #define RESIDUAL_FLOOR 0x03F0000000000000ull /* ir_fpu.c's: doubles whose FMA residuals stay representable */
 
 static V magnitude(SnxIr* ir, unsigned width, V bits) {
-    return LLVMBuildAnd(B, bits, K(ir, bits, sign_mask(width) - 1), "");
+    return LLVMBuildAnd(B, bits, ir_vec_like(ir, bits, sign_mask(width) - 1), "");
 }
 static V is_zero(SnxIr* ir, unsigned width, V bits) {
-    return LLVMBuildICmp(B, LLVMIntEQ, magnitude(ir, width, bits), K(ir, bits, 0), "");
+    return LLVMBuildICmp(B, LLVMIntEQ, magnitude(ir, width, bits), ir_vec_like(ir, bits, 0), "");
 }
 static V is_nan(SnxIr* ir, unsigned width, V bits) {
-    return LLVMBuildICmp(B, LLVMIntUGT, magnitude(ir, width, bits), K(ir, bits, inf_bits(width)), "");
+    return LLVMBuildICmp(B, LLVMIntUGT, magnitude(ir, width, bits), ir_vec_like(ir, bits, inf_bits(width)), "");
 }
 static V magnitude_in(SnxIr* ir, unsigned width, V bits, SnxU64 lo, SnxU64 hi) {
-    V offset = LLVMBuildSub(B, magnitude(ir, width, bits), K(ir, bits, lo), "");
-    return LLVMBuildICmp(B, LLVMIntULT, offset, K(ir, bits, hi - lo), "");
+    V offset = LLVMBuildSub(B, magnitude(ir, width, bits), ir_vec_like(ir, bits, lo), "");
+    return LLVMBuildICmp(B, LLVMIntULT, offset, ir_vec_like(ir, bits, hi - lo), "");
 }
 static V is_denormal(SnxIr* ir, unsigned width, V bits) { return magnitude_in(ir, width, bits, 1, min_normal(width)); }
-static V tame(SnxIr* ir, unsigned width, V bits) {
-    return either(ir, is_zero(ir, width, bits), magnitude_in(ir, width, bits, min_normal(width), inf_bits(width)));
-}
 static V roomy(SnxIr* ir, unsigned width, V bits) {
     return magnitude_in(ir, width, bits, min_normal(width) + 1, inf_bits(width));
 }
@@ -234,55 +245,119 @@ static V unflushed(SnxIr* ir, unsigned width, V bits) {
 static V no_nan(SnxIr* ir, unsigned width, V bits) { return ir_vec_all(ir, not1(ir, is_nan(ir, width, bits))); }
 
 static V as_float(SnxIr* ir, V bits, unsigned width) {
-    return LLVMBuildBitCast(B, bits, fvec(ir, width, lanes_of(bits)), "");
+    return LLVMBuildBitCast(B, bits, fvec(ir, width, ir_vec_count(bits)), "");
 }
 static V as_bits(SnxIr* ir, V f, unsigned width) {
-    return LLVMBuildBitCast(B, f, ir_vec_type(ir, esz_of(width), lanes_of(f)), "");
+    return LLVMBuildBitCast(B, f, ir_vec_type(ir, esz_of(width), ir_vec_count(f)), "");
 }
-static V widen_f(SnxIr* ir, V f) { return LLVMBuildFPExt(B, f, fvec(ir, 64, lanes_of(f)), ""); }
-static V fma3(SnxIr* ir, V a, V b, V c) {
-    V args[3];
-    args[0] = a;
-    args[1] = b;
-    args[2] = c;
-    return ir_intrinsic(ir, "llvm.fma", LLVMTypeOf(a), args, 3);
-}
-static V float_ne(SnxIr* ir, V a, V b) { return LLVMBuildFCmp(B, LLVMRealUNE, a, b, ""); }
+static V widen_f(SnxIr* ir, V f) { return LLVMBuildFPExt(B, f, fvec(ir, 64, ir_vec_count(f)), ""); }
 static V nonzero(SnxIr* ir, V f, unsigned width) {
-    return float_ne(ir, f, KF(ir, width, lanes_of(f), 0.0));
+    return float_ne(ir, f, KF(ir, width, ir_vec_count(f), 0.0));
 }
 
 /* ---- the host's value where ok holds, the helpers' otherwise ---- */
 
 typedef struct {
-    LLVMBasicBlockRef fast_end, join;
+    V a, b, result; /* floating values for binary residuals, raw encodings for FMA */
+    unsigned op, width;
+    V add; /* non-NULL for FMA's addend */
+} BinaryResidual;
+
+/* Emit this only after the result guard and the sticky IXC test. At O0 LLVM does not sink an eager residual. */
+static V binary_residual(SnxIr* ir, const BinaryResidual* r) {
+    V inexact;
+    if (r->op == SNX_FP_ADD || r->op == SNX_FP_SUB) {
+        inexact = nonzero(ir, ir_fp_sum_error(ir, r->a, r->b, r->result), r->width);
+    } else if (r->op == SNX_FP_DIV) {
+        if (r->width == 32) {
+            V product = LLVMBuildFMul(B, widen_f(ir, r->result), widen_f(ir, r->b), "");
+            inexact = nonzero(ir, LLVMBuildFSub(B, widen_f(ir, r->a), product, ""), 64);
+        } else {
+            inexact = nonzero(ir, fma3(ir, LLVMBuildFNeg(B, r->result, ""), r->b, r->a), 64);
+        }
+        /* a zero divided by an infinity is an exact zero (FPDiv's zero1 || inf2), though its residual (0 * inf) is
+           a NaN */
+        inexact = both(ir, inexact, nonzero(ir, r->a, r->width));
+    } else if (r->width == 32) {
+        inexact = float_ne(ir, LLVMBuildFMul(B, widen_f(ir, r->a), widen_f(ir, r->b), ""),
+                           widen_f(ir, r->result));
+    } else {
+        inexact = nonzero(ir, fma3(ir, r->a, r->b, LLVMBuildFNeg(B, r->result, "")), 64);
+    }
+    return ir_vec_any(ir, inexact);
+}
+
+typedef struct {
+    LLVMBasicBlockRef fast_end, clear_end, join;
     V fast;
 } Split;
-static void split_begin(SnxIr* ir, V ok, V fast, V inexact, Split* s) {
+/* quick (NULL: none) implies ok and is cheaper: where it holds, ok's own test is skipped, which sink then takes out
+   of the fast path */
+static void split_begin_residual(SnxIr* ir, V quick, V ok, V fast, V inexact,
+                                 const BinaryResidual* residual, Split* s) {
     LLVMBasicBlockRef on = ir_block(ir, "vfp_fast"), off = ir_block(ir, "vfp_slow");
     s->join = ir_block(ir, "vfp_join");
+    s->clear_end = NULL;
     s->fast = fast;
+    if (residual && residual->add) {
+        LLVMBasicBlockRef check = ir_block(ir, "vfp_fma_check"), clear = ir_block(ir, "vfp_ixc");
+        LLVMBasicBlockRef checked = ir_block(ir, "vfp_residual_valid");
+        ir_likely(ir, LLVMBuildCondBr(B, both(ir, ok, ixc_set(ir)), on, check));
+        LLVMPositionBuilderAtEnd(B, on);
+        s->fast_end = on;
+        LLVMBuildBr(B, s->join);
+        LLVMPositionBuilderAtEnd(B, check);
+        LLVMBuildCondBr(B, ok, clear, off);
+        LLVMPositionBuilderAtEnd(B, clear);
+        V valid;
+        inexact = ir_vec_any(ir, ir_fp_fma_error(ir, as_float(ir, residual->a, residual->width),
+                                               as_float(ir, residual->b, residual->width),
+                                               as_float(ir, residual->add, residual->width),
+                                               as_float(ir, residual->result, residual->width), residual->width, &valid));
+        LLVMBuildCondBr(B, ir_vec_all(ir, valid), checked, off);
+        LLVMPositionBuilderAtEnd(B, checked);
+        ir_fp_raise_ixc(ir, inexact);
+        s->clear_end = checked;
+        LLVMBuildBr(B, s->join);
+        LLVMPositionBuilderAtEnd(B, off);
+        return;
+    }
+    if (quick) {
+        LLVMBasicBlockRef check = ir_block(ir, "vfp_check");
+        ir_likely(ir, LLVMBuildCondBr(B, quick, on, check));
+        LLVMPositionBuilderAtEnd(B, check);
+    }
     ir_likely(ir, LLVMBuildCondBr(B, ok, on, off));
     LLVMPositionBuilderAtEnd(B, on);
-    if (inexact) {
-        V bit = LLVMBuildShl(B, LLVMBuildZExt(B, inexact, ir->t_i32, ""), ir_i32(ir, 4), "");
-        ir_cpu_store(ir, LLVMBuildOr(B, fpsr(ir), bit, ""), offsetof(CPU, fpsr));
+    if (inexact || residual) {
+        LLVMBasicBlockRef clear = ir_block(ir, "vfp_ixc"), done = ir_block(ir, "vfp_ixc_done");
+        ir_unlikely(ir, LLVMBuildCondBr(B, LLVMBuildNot(B, ixc_set(ir), ""), clear, done));
+        LLVMPositionBuilderAtEnd(B, clear);
+        if (residual) inexact = binary_residual(ir, residual);
+        ir_fp_raise_ixc(ir, inexact);
+        LLVMBuildBr(B, done);
+        LLVMPositionBuilderAtEnd(B, done);
     }
     s->fast_end = LLVMGetInsertBlock(B);
     LLVMBuildBr(B, s->join);
     LLVMPositionBuilderAtEnd(B, off);
 }
+static void split_begin(SnxIr* ir, V quick, V ok, V fast, V inexact, Split* s) {
+    split_begin_residual(ir, quick, ok, fast, inexact, NULL, s);
+}
 static V split_end(SnxIr* ir, Split* s, V slow) {
-    LLVMBasicBlockRef slow_end = LLVMGetInsertBlock(B), blocks[2];
-    V phi, values[2];
+    LLVMBasicBlockRef slow_end = LLVMGetInsertBlock(B), blocks[3];
+    V values[3];
     LLVMBuildBr(B, s->join);
     LLVMPositionBuilderAtEnd(B, s->join);
-    phi = LLVMBuildPhi(B, LLVMTypeOf(slow), "");
+    V phi = LLVMBuildPhi(B, LLVMTypeOf(slow), "");
     values[0] = s->fast;
     values[1] = slow;
     blocks[0] = s->fast_end;
     blocks[1] = slow_end;
-    LLVMAddIncoming(phi, values, blocks, 2);
+    values[2] = s->fast;
+    blocks[2] = s->clear_end;
+    LLVMAddIncoming(phi, values, blocks, s->clear_end ? 3 : 2);
     return phi;
 }
 
@@ -290,21 +365,18 @@ static V split_end(SnxIr* ir, Split* s, V slow) {
 
 typedef struct {
     V value, ok, inexact; /* ok, inexact: i1 over all lanes; inexact NULL when IXC must already be set */
+    V quick;              /* NULL, or an i1 that implies ok and costs less: every lane above the smallest normal */
 } Fast;
 
 /* a op b, op SNX_FP_ADD, SUB, MUL (MULX: the same without infinities), DIV */
-static void fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, Fast* f) {
-    V fa = as_float(ir, a, width), fb = as_float(ir, b, width), r, rb, exact_zero, cut = NULL, inexact = NULL, ok;
+static void fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, Fast* f, BinaryResidual* residual) {
+    V fa = as_float(ir, a, width), fb = as_float(ir, b, width), r, rb, exact_zero, cut = NULL;
+    int has_residual = width == 32 || op == SNX_FP_ADD || op == SNX_FP_SUB || host_fma(ir);
     switch (op) {
         case SNX_FP_ADD:
         case SNX_FP_SUB: {
-            V t, va, vb;
             if (op == SNX_FP_SUB) fb = LLVMBuildFNeg(B, fb, "");
             r = LLVMBuildFAdd(B, fa, fb, "");
-            t = LLVMBuildFSub(B, r, fa, "");
-            va = LLVMBuildFSub(B, fa, LLVMBuildFSub(B, r, t, ""), "");
-            vb = LLVMBuildFSub(B, fb, t, "");
-            inexact = nonzero(ir, LLVMBuildFAdd(B, va, vb, ""), width);
             rb = as_bits(ir, r, width);
             exact_zero = is_zero(ir, width, rb);
             break;
@@ -314,10 +386,7 @@ static void fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, Fast* 
             r = LLVMBuildFMul(B, fa, fb, "");
             rb = as_bits(ir, r, width);
             exact_zero = both(ir, is_zero(ir, width, rb), either(ir, is_zero(ir, width, a), is_zero(ir, width, b)));
-            if (width == 32)
-                inexact = float_ne(ir, LLVMBuildFMul(B, widen_f(ir, fa), widen_f(ir, fb), ""), widen_f(ir, r));
-            else if (host_fma(ir)) {
-                inexact = nonzero(ir, fma3(ir, fa, fb, LLVMBuildFNeg(B, r, "")), 64);
+            if (width == 64 && host_fma(ir)) {
                 cut = either(ir, exact_zero, magnitude_in(ir, 64, rb, RESIDUAL_FLOOR, inf_bits(64)));
             }
             break;
@@ -325,52 +394,60 @@ static void fast_binary(SnxIr* ir, unsigned op, unsigned width, V a, V b, Fast* 
             r = LLVMBuildFDiv(B, fa, fb, "");
             rb = as_bits(ir, r, width);
             exact_zero = both(ir, is_zero(ir, width, rb), is_zero(ir, width, a));
-            if (width == 32) {
-                V product = LLVMBuildFMul(B, widen_f(ir, r), widen_f(ir, fb), "");
-                inexact = nonzero(ir, LLVMBuildFSub(B, widen_f(ir, fa), product, ""), 64);
-            } else if (host_fma(ir)) {
-                inexact = nonzero(ir, fma3(ir, LLVMBuildFNeg(B, r, ""), fb, fa), 64);
+            if (width == 64 && host_fma(ir)) {
                 cut = either(ir, is_zero(ir, 64, a), magnitude_in(ir, 64, a, RESIDUAL_FLOOR, inf_bits(64)));
             }
             break;
     }
-    ok = both(ir, both(ir, tame(ir, width, a), tame(ir, width, b)), either(ir, roomy(ir, width, rb), exact_zero));
+    V ok = either(ir, roomy(ir, width, rb), exact_zero);
     if (cut) ok = both(ir, ok, cut);
     f->value = rb;
-    f->ok = both(ir, fpcr_clear(ir, FPCR_RMODE), ir_vec_all(ir, ok));
-    f->inexact = inexact ? ir_vec_any(ir, inexact) : NULL;
-    if (!inexact) f->ok = both(ir, f->ok, ixc_set(ir));
+    f->ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), both(ir, unflushed(ir, width, a), unflushed(ir, width, b))),
+                 ir_vec_all(ir, ok));
+    *residual = (BinaryResidual){fa, fb, has_residual ? r : NULL, op, width, NULL};
+    f->inexact = NULL;
+    if (!has_residual) f->ok = both(ir, f->ok, ixc_set(ir));
+    f->quick = NULL;
+    /* The shortcut pays when LLVM sinks the full guard into its check block. At O0 both guards stay eager. */
+    if (!cut && ir->promote) {
+        f->quick = both(ir, fpcr_clear(ir, FPCR_RMODE | FPCR_FZ), ir_vec_all(ir, roomy(ir, width, rb)));
+        if (!has_residual) f->quick = both(ir, f->quick, ixc_set(ir));
+    }
 }
 
-/* add + n * m rounded once, on hosts with FMA, once IXC is set */
-static void fast_fma(SnxIr* ir, unsigned width, V add, V n, V m, Fast* f) {
-    V r = as_bits(ir, fma3(ir, as_float(ir, n, width), as_float(ir, m, width), as_float(ir, add, width)), width);
+/* add + n * m rounded once. Keep the inexactness expansion out of the sticky-IXC path. */
+static void fast_fma(SnxIr* ir, unsigned width, V add, V n, V m, Fast* f, BinaryResidual* residual) {
+    V a = as_float(ir, n, width), b = as_float(ir, m, width), d = as_float(ir, add, width);
+    V value = fma3(ir, a, b, d), r = as_bits(ir, value, width);
     V zero_product = either(ir, is_zero(ir, width, n), is_zero(ir, width, m));
-    V operands = both(ir, tame(ir, width, add), both(ir, tame(ir, width, n), tame(ir, width, m)));
     V result = either(ir, roomy(ir, width, r), both(ir, is_zero(ir, width, r), zero_product));
+    V operands = both(ir, unflushed(ir, width, add), both(ir, unflushed(ir, width, n), unflushed(ir, width, m)));
     f->value = r;
-    f->ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), ixc_set(ir)), ir_vec_all(ir, both(ir, operands, result)));
+    f->ok = both(ir, fpcr_clear(ir, FPCR_RMODE), both(ir, operands, ir_vec_all(ir, result)));
+    f->quick = ir->promote ? both(ir, fpcr_clear(ir, FPCR_RMODE | FPCR_FZ), ir_vec_all(ir, roomy(ir, width, r))) : NULL;
     f->inexact = NULL;
+    *residual = (BinaryResidual){n, m, r, 0, width, add};
 }
 
 /* FRECPS (2 - a * b) and FRSQRTS ((3 - a * b) / 2), fused, on hosts with FMA, once IXC is set: halving a result
    above twice the smallest normal is exact */
 static void fast_step(SnxIr* ir, unsigned width, unsigned rsqrt, V a, V b, Fast* f) {
-    unsigned lanes = lanes_of(a);
-    V fa = LLVMBuildFNeg(B, as_float(ir, a, width), ""), r;
-    r = fma3(ir, fa, as_float(ir, b, width), KF(ir, width, lanes, rsqrt ? 3.0 : 2.0));
+    unsigned lanes = ir_vec_count(a);
+    V fa = LLVMBuildFNeg(B, as_float(ir, a, width), "");
+    V r = fma3(ir, fa, as_float(ir, b, width), KF(ir, width, lanes, rsqrt ? 3.0 : 2.0));
     if (rsqrt) r = LLVMBuildFMul(B, r, KF(ir, width, lanes, 0.5), "");
     f->value = as_bits(ir, r, width);
     f->ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), ixc_set(ir)),
-                 ir_vec_all(ir, both(ir, both(ir, tame(ir, width, a), tame(ir, width, b)),
-                                     roomy(ir, width, f->value))));
+                 both(ir, both(ir, unflushed(ir, width, a), unflushed(ir, width, b)),
+                      ir_vec_all(ir, roomy(ir, width, f->value))));
     f->inexact = NULL;
+    f->quick = NULL;
 }
 
 static void fast_sqrt(SnxIr* ir, unsigned width, V a, Fast* f) {
     V fa = as_float(ir, a, width), r = ir_intrinsic(ir, "llvm.sqrt", LLVMTypeOf(fa), &fa, 1);
-    V rb = as_bits(ir, r, width), zero = is_zero(ir, width, a), ok, inexact = NULL;
-    ok = both(ir, tame(ir, width, a), either(ir, roomy(ir, width, rb), zero));
+    V rb = as_bits(ir, r, width), zero = is_zero(ir, width, a), inexact = NULL;
+    V ok = either(ir, roomy(ir, width, rb), zero);
     if (width == 32)
         inexact = float_ne(ir, widen_f(ir, fa), LLVMBuildFMul(B, widen_f(ir, r), widen_f(ir, r), ""));
     else if (host_fma(ir)) {
@@ -378,42 +455,58 @@ static void fast_sqrt(SnxIr* ir, unsigned width, V a, Fast* f) {
         ok = both(ir, ok, either(ir, zero, magnitude_in(ir, 64, a, RESIDUAL_FLOOR, inf_bits(64))));
     }
     f->value = rb;
-    f->ok = both(ir, fpcr_clear(ir, FPCR_RMODE), ir_vec_all(ir, ok));
+    f->ok = both(ir, both(ir, fpcr_clear(ir, FPCR_RMODE), unflushed(ir, width, a)), ir_vec_all(ir, ok));
     f->inexact = inexact ? ir_vec_any(ir, inexact) : NULL;
     if (!inexact) f->ok = both(ir, f->ok, ixc_set(ir));
+    f->quick = NULL;
 }
 
 /* FMAX, FMIN and the NM forms without a NaN or a flushed denormal: the larger or smaller operand, of equal ones
    their AND (max) or OR (min) */
 static void fast_minmax(SnxIr* ir, unsigned width, unsigned minimum, V n, V m, Fast* f) {
-    V fn = as_float(ir, n, width), fm = as_float(ir, m, width), r;
+    V fn = as_float(ir, n, width), fm = as_float(ir, m, width);
     LLVMRealPredicate wins = minimum ? LLVMRealOLT : LLVMRealOGT;
-    r = minimum ? LLVMBuildOr(B, n, m, "") : LLVMBuildAnd(B, n, m, "");
+    V r = minimum ? LLVMBuildOr(B, n, m, "") : LLVMBuildAnd(B, n, m, "");
     r = LLVMBuildSelect(B, LLVMBuildFCmp(B, wins, fm, fn, ""), m, r, "");
     r = LLVMBuildSelect(B, LLVMBuildFCmp(B, wins, fn, fm, ""), n, r, "");
     f->value = r;
     f->ok = both(ir, both(ir, no_nan(ir, width, n), no_nan(ir, width, m)),
                  both(ir, unflushed(ir, width, n), unflushed(ir, width, m)));
     f->inexact = NULL;
+    f->quick = NULL;
+}
+
+/* without FPSR's flags (snx_ir_fpsr_flags): the host's lanes wherever none is a NaN, without FZ, and where the
+   exact guard holds (ir_fpu.c's relax) */
+static void relax(SnxIr* ir, unsigned width, Fast* f) {
+    if (snx_ir_fpsr_exact()) return;
+    f->ok = either(ir, f->ok, both(ir, fpcr_clear(ir, FPCR_RMODE | FPCR_FZ), no_nan(ir, width, f->value)));
+    f->inexact = NULL;
 }
 
 /* ---- the operations, fast where they can be ---- */
 
-/* SNX_FP_* of a and b (lanes of width) */
+/* SNX_FP_* of a and b (lanes of width). FABD is the difference's, its sign cleared */
 static V binary(SnxIr* ir, unsigned op, unsigned width, V a, V b) {
     LaneOp o = op_binary(width, op);
+    /* FABD is the exact subtraction, including its NaN processing and FPSR effects, with the result sign cleared. */
+    if (op == SNX_FP_ABD && width != 16) return magnitude(ir, width, binary(ir, SNX_FP_SUB, width, a, b));
     if (width != 16 && op <= SNX_FP_MULX && op != SNX_FP_ABD) {
         Fast f;
         Split s;
-        fast_binary(ir, op, width, a, b, &f);
-        split_begin(ir, f.ok, f.value, f.inexact, &s);
+        BinaryResidual residual;
+        fast_binary(ir, op, width, a, b, &f, &residual);
+        relax(ir, width, &f);
+        split_begin_residual(ir, f.quick, f.ok, f.value, NULL,
+                             residual.result && snx_ir_fpsr_exact() ? &residual : NULL, &s);
         return split_end(ir, &s, map(ir, &o, a, b, NULL, width));
     }
     if (width != 16 && host_fma(ir) && (op == SNX_FP_RECPS || op == SNX_FP_RSQRTS)) {
         Fast f;
         Split s;
         fast_step(ir, width, op == SNX_FP_RSQRTS, a, b, &f);
-        split_begin(ir, f.ok, f.value, NULL, &s);
+        relax(ir, width, &f);
+        split_begin(ir, f.quick, f.ok, f.value, NULL, &s);
         return split_end(ir, &s, map(ir, &o, a, b, NULL, width));
     }
     return map(ir, &o, a, b, NULL, width);
@@ -424,8 +517,10 @@ static V fma_lanes(SnxIr* ir, unsigned width, V add, V n, V m) {
     if (width != 16 && host_fma(ir)) {
         Fast f;
         Split s;
-        fast_fma(ir, width, add, n, m, &f);
-        split_begin(ir, f.ok, f.value, NULL, &s);
+        BinaryResidual residual;
+        fast_fma(ir, width, add, n, m, &f, &residual);
+        relax(ir, width, &f);
+        split_begin_residual(ir, f.quick, f.ok, f.value, NULL, snx_ir_fpsr_exact() ? &residual : NULL, &s);
         return split_end(ir, &s, map(ir, &o, add, n, m, width));
     }
     return map(ir, &o, add, n, m, width);
@@ -439,20 +534,329 @@ static V minmax(SnxIr* ir, unsigned width, unsigned minimum, unsigned numeric, V
         Fast f;
         Split s;
         fast_minmax(ir, width, minimum, n, m, &f);
-        split_begin(ir, f.ok, f.value, NULL, &s);
+        split_begin(ir, f.quick, f.ok, f.value, NULL, &s);
         return split_end(ir, &s, map(ir, &o, n, m, NULL, width));
     }
     return map(ir, &o, n, m, NULL, width);
 }
 
+/* The normal path supplies a bounded index for each lane. AVX2 has a native 32-bit gather.
+   Other hosts retain the exact helper path until their lowering is validated. */
+static V estimate_table(SnxIr* ir, V index, int reciprocal) {
+    unsigned count = reciprocal ? 256 : 384;
+    const char* name = reciprocal ? "snx.frecpe.table" : "snx.frsqrte.table";
+    LLVMTypeRef table_type = LLVMArrayType(ir->t_i32, count);
+    V table = LLVMGetNamedGlobal(ir->mod, name);
+    if (!table) {
+        V entries[384];
+        for (unsigned i = 0; i < count; i++) {
+            unsigned value = reciprocal ? (((1u << 19) / (2 * (256 + i) + 1)) + 1) >> 1
+                                        : fp_rsqrt_estimates[i] + 256u;
+            entries[i] = ir_i32(ir, value);
+        }
+        table = LLVMAddGlobal(ir->mod, table_type, name);
+        LLVMSetInitializer(table, LLVMConstArray(ir->t_i32, entries, count));
+        LLVMSetGlobalConstant(table, 1);
+        LLVMSetLinkage(table, LLVMPrivateLinkage);
+        LLVMSetUnnamedAddress(table, LLVMGlobalUnnamedAddr);
+        LLVMSetAlignment(table, 4);
+    }
+    unsigned lanes = ir_vec_count(index);
+    LLVMTypeRef result_type = LLVMTypeOf(index), type = ir_vec_type(ir, 2, lanes);
+    V indices = ir_cast(ir, index, type, 0);
+    if (lanes == 1) {
+        V offsets[] = {ir_i32(ir, 0), LLVMBuildExtractElement(B, indices, ir_i32(ir, 0), "")};
+        V pointer = LLVMBuildInBoundsGEP2(B, table_type, table, offsets, 2, "");
+        return ir_cast(ir, ir_vec_splat(ir, LLVMBuildLoad2(B, ir->t_i32, pointer, ""), 1), result_type, 0);
+    }
+    V offsets[] = {ir_i32(ir, 0), indices};
+    V pointers = LLVMBuildInBoundsGEP2(B, table_type, table, offsets, 2, "");
+    LLVMTypeRef mask_type = LLVMVectorType(LLVMInt1TypeInContext(ir->ctx), lanes);
+    LLVMTypeRef overloads[] = {type, LLVMTypeOf(pointers)};
+    unsigned id = LLVMLookupIntrinsicID("llvm.masked.gather", sizeof "llvm.masked.gather" - 1);
+    V function = LLVMGetIntrinsicDeclaration(ir->mod, id, overloads, 2);
+    LLVMTypeRef signature = LLVMGlobalGetValueType(function);
+    V args[4] = {pointers};
+    unsigned n = 1;
+    /* LLVM 22 removed the alignment operand. Ask the installed LLVM for its signature. */
+    if (LLVMCountParamTypes(signature) == 4) args[n++] = ir_i32(ir, 4);
+    args[n++] = ir_vec_k(ir, mask_type, 1);
+    args[n++] = LLVMGetUndef(type);
+    return ir_cast(ir, LLVMBuildCall2(B, signature, function, args, n, ""), result_type, 0);
+}
+
+/* Positive normal estimates use only their raw exponent and the top fraction bits. No rounding or exception
+   occurs, so FPCR does not affect this path and sticky FPSR is unchanged. */
+static V rsqrt_normal(SnxIr* ir, V a, unsigned width) {
+    unsigned fb = width == 32 ? 23 : 52, bias = width == 32 ? 127 : 1023;
+    SnxU64 emax = 2 * bias + 1, fraction_mask = (1ull << fb) - 1;
+    V exponent = LLVMBuildAnd(B, LLVMBuildLShr(B, a, ir_vec_like(ir, a, fb), ""), ir_vec_like(ir, a, emax), "");
+    V fraction = LLVMBuildAnd(B, a, ir_vec_like(ir, a, fraction_mask), "");
+    V odd = LLVMBuildICmp(B, LLVMIntNE, LLVMBuildAnd(B, exponent, ir_vec_like(ir, a, 1), ""),
+                        ir_vec_like(ir, a, 0), "");
+    V low = LLVMBuildOr(B, LLVMBuildLShr(B, fraction, ir_vec_like(ir, a, fb - 7), ""), ir_vec_like(ir, a, 128), "");
+    V high = LLVMBuildOr(B, LLVMBuildLShr(B, fraction, ir_vec_like(ir, a, fb - 8), ""), ir_vec_like(ir, a, 256), "");
+    V index = LLVMBuildSub(B, LLVMBuildSelect(B, odd, low, high, ""), ir_vec_like(ir, a, 128), "");
+    V estimate = LLVMBuildAnd(B, estimate_table(ir, index, 0), ir_vec_like(ir, a, 255), "");
+    V result_exp = LLVMBuildLShr(B, LLVMBuildSub(B, ir_vec_like(ir, a, 3 * bias - 1), exponent, ""),
+                                ir_vec_like(ir, a, 1), "");
+    return LLVMBuildOr(B, LLVMBuildShl(B, result_exp, ir_vec_like(ir, a, fb), ""),
+                       LLVMBuildShl(B, estimate, ir_vec_like(ir, a, fb - 8), ""), "");
+}
+
+/* Input exponents 1..2*bias-2 give normal outputs without exceptions or rounding dependence.
+   Retain the sign. The two largest finite exponents use the exact denormal/flush sequence. */
+static V recip_normal(SnxIr* ir, V a, V exponent, unsigned width) {
+    unsigned fb = width == 32 ? 23 : 52, bias = width == 32 ? 127 : 1023;
+    V index = LLVMBuildAnd(B, LLVMBuildLShr(B, a, ir_vec_like(ir, a, fb - 8), ""), ir_vec_like(ir, a, 255), "");
+    V estimate = LLVMBuildAnd(B, estimate_table(ir, index, 1), ir_vec_like(ir, a, 255), "");
+    V result_exp = LLVMBuildSub(B, ir_vec_like(ir, a, 2 * bias - 1), exponent, "");
+    V sign = LLVMBuildAnd(B, a, ir_vec_like(ir, a, 1ull << (width - 1)), "");
+    return LLVMBuildOr(B, sign, LLVMBuildOr(B, LLVMBuildShl(B, result_exp, ir_vec_like(ir, a, fb), ""),
+                                          LLVMBuildShl(B, estimate, ir_vec_like(ir, a, fb - 8), ""), ""), "");
+}
+
+/* Exact reciprocal estimates on integer vectors. Every table index is masked and every shift is bounded,
+   including lanes discarded by a select. Combine sticky exceptions only after all lanes have been classified. */
+static V recip_exact(SnxIr* ir, V a, V exponent, unsigned width) {
+    unsigned fb = width == 32 ? 23 : 52, bias = width == 32 ? 127 : 1023;
+    SnxU64 emax = 2 * bias + 1, inf = emax << fb, sign_mask = 1ull << (width - 1);
+    V zero = ir_vec_like(ir, a, 0), one = ir_vec_like(ir, a, 1);
+    V magnitude = LLVMBuildAnd(B, a, ir_vec_like(ir, a, sign_mask - 1), "");
+    V sign = LLVMBuildAnd(B, a, ir_vec_like(ir, a, sign_mask), "");
+    V fraction = LLVMBuildAnd(B, a, ir_vec_like(ir, a, (1ull << fb) - 1), "");
+    V denormal = LLVMBuildICmp(B, LLVMIntULT, magnitude, ir_vec_like(ir, a, 1ull << fb), "");
+    V iszero = LLVMBuildICmp(B, LLVMIntEQ, magnitude, zero, "");
+    V nan = LLVMBuildICmp(B, LLVMIntUGT, magnitude, ir_vec_like(ir, a, inf), "");
+    V infinity = LLVMBuildICmp(B, LLVMIntEQ, magnitude, ir_vec_like(ir, a, inf), "");
+    V fz = not1(ir, fpcr_clear(ir, FPCR_FZ));
+    V flush = LLVMBuildSelect(B, fz, denormal, LLVMConstNull(LLVMTypeOf(denormal)), "");
+    V input_zero = either(ir, iszero, flush);
+    V tiny = LLVMBuildICmp(B, LLVMIntULT, magnitude, ir_vec_like(ir, a, 1ull << (fb - 2)), "");
+    tiny = both(ir, tiny, not1(ir, input_zero));
+    V upper = LLVMBuildICmp(B, LLVMIntUGE, magnitude, ir_vec_like(ir, a, 1ull << (fb - 1)), "");
+    V normalized = LLVMBuildSelect(B, upper, LLVMBuildShl(B, fraction, one, ""),
+                                   LLVMBuildShl(B, fraction, ir_vec_like(ir, a, 2), ""), "");
+    V mantissa = LLVMBuildSelect(B, denormal, normalized, fraction, "");
+    V index = LLVMBuildAnd(B, LLVMBuildLShr(B, mantissa, ir_vec_like(ir, a, fb - 8), ""),
+                          ir_vec_like(ir, a, 255), "");
+    V estimate = LLVMBuildAnd(B, estimate_table(ir, index, 1), ir_vec_like(ir, a, 255), "");
+    V result_frac = LLVMBuildShl(B, estimate, ir_vec_like(ir, a, fb - 8), "");
+    V result_exp = LLVMBuildSub(B, ir_vec_like(ir, a, 2 * bias - 1), exponent, "");
+    result_exp = LLVMBuildSelect(B, denormal, LLVMBuildSelect(B, upper, ir_vec_like(ir, a, 2 * bias - 1),
+                                                          ir_vec_like(ir, a, 2 * bias), ""), result_exp, "");
+    V result = LLVMBuildOr(B, LLVMBuildShl(B, result_exp, ir_vec_like(ir, a, fb), ""), result_frac, "");
+    V subnormal1 = LLVMBuildOr(B, LLVMBuildLShr(B, result_frac, one, ""), ir_vec_like(ir, a, 1ull << (fb - 1)), "");
+    V subnormal2 = LLVMBuildOr(B, LLVMBuildLShr(B, result_frac, ir_vec_like(ir, a, 2), ""),
+                              ir_vec_like(ir, a, 1ull << (fb - 2)), "");
+    result = LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, exponent, ir_vec_like(ir, a, 2 * bias - 1), ""), subnormal1, result, "");
+    result = LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, exponent, ir_vec_like(ir, a, 2 * bias), ""), subnormal2, result, "");
+    V large = both(ir, LLVMBuildICmp(B, LLVMIntUGE, exponent, ir_vec_like(ir, a, 2 * bias - 1), ""),
+                   LLVMBuildICmp(B, LLVMIntULT, exponent, ir_vec_like(ir, a, emax), ""));
+    V underflow = LLVMBuildSelect(B, fz, large, LLVMConstNull(LLVMTypeOf(large)), "");
+    result = LLVMBuildSelect(B, underflow, zero, result, "");
+    V mode = ir_vec_splat(ir, ir_cast(ir, fpcr_rmode(ir), LLVMGetElementType(LLVMTypeOf(a)), 0), ir_vec_count(a));
+    V negative = LLVMBuildICmp(B, LLVMIntNE, sign, zero, "");
+    V to_inf = either(ir, LLVMBuildICmp(B, LLVMIntEQ, mode, zero, ""),
+                     either(ir, both(ir, LLVMBuildICmp(B, LLVMIntEQ, mode, one, ""), not1(ir, negative)),
+                            both(ir, LLVMBuildICmp(B, LLVMIntEQ, mode, ir_vec_like(ir, a, 2), ""), negative)));
+    V overflow = LLVMBuildSelect(B, to_inf, ir_vec_like(ir, a, inf), ir_vec_like(ir, a, inf - 1), "");
+    result = LLVMBuildSelect(B, tiny, overflow, result, "");
+    result = LLVMBuildSelect(B, input_zero, ir_vec_like(ir, a, inf), result, "");
+    result = LLVMBuildSelect(B, infinity, zero, result, "");
+    result = LLVMBuildOr(B, result, sign, "");
+    V nan_value = LLVMBuildSelect(B, fpcr_clear(ir, 1u << 25),
+                                 LLVMBuildOr(B, a, ir_vec_like(ir, a, 1ull << (fb - 1)), ""),
+                                 ir_vec_like(ir, a, inf | (1ull << (fb - 1))), "");
+    result = LLVMBuildSelect(B, nan, nan_value, result, "");
+    if (snx_ir_fpsr_exact()) {
+        V snan = both(ir, nan, LLVMBuildICmp(B, LLVMIntEQ,
+                           LLVMBuildAnd(B, fraction, ir_vec_like(ir, a, 1ull << (fb - 1)), ""), zero, ""));
+        V idc = both(ir, flush, not1(ir, iszero));
+        V flags = LLVMBuildSelect(B, snan, one, zero, "");
+        flags = LLVMBuildOr(B, flags, LLVMBuildSelect(B, input_zero, ir_vec_like(ir, a, 2), zero, ""), "");
+        flags = LLVMBuildOr(B, flags, LLVMBuildSelect(B, tiny, ir_vec_like(ir, a, 0x14), zero, ""), "");
+        flags = LLVMBuildOr(B, flags, LLVMBuildSelect(B, underflow, ir_vec_like(ir, a, 8), zero, ""), "");
+        flags = LLVMBuildOr(B, flags, LLVMBuildSelect(B, idc, ir_vec_like(ir, a, 0x80), zero, ""), "");
+        V reduced = ir_intrinsic(ir, "llvm.vector.reduce.or", LLVMTypeOf(flags), &flags, 1);
+        ir_cpu_store(ir, LLVMBuildOr(B, fpsr(ir), ir_u32(ir, reduced), ""), offsetof(CPU, fpsr));
+    }
+    return result;
+}
+
+/* The architectural rsqrt estimate uses a normalized fraction and exponent parity. Mask every index and
+   bound the normalization shift even for zero, infinity and NaN lanes, then select their exact encodings. */
+static V rsqrt_exact(SnxIr* ir, V a, V exponent, unsigned width) {
+    unsigned fb = width == 32 ? 23 : 52, bias = width == 32 ? 127 : 1023;
+    SnxU64 sign_bit = 1ull << (width - 1), inf = (SnxU64)(2 * bias + 1) << fb, quiet = 1ull << (fb - 1);
+    V zero = ir_vec_like(ir, a, 0), magnitude = LLVMBuildAnd(B, a, ir_vec_like(ir, a, sign_bit - 1), "");
+    V sign = LLVMBuildAnd(B, a, ir_vec_like(ir, a, sign_bit), "");
+    V fraction = LLVMBuildAnd(B, a, ir_vec_like(ir, a, (1ull << fb) - 1), "");
+    V denormal = LLVMBuildICmp(B, LLVMIntULT, magnitude, ir_vec_like(ir, a, 1ull << fb), "");
+    V iszero = LLVMBuildICmp(B, LLVMIntEQ, magnitude, zero, "");
+    V nan = LLVMBuildICmp(B, LLVMIntUGT, magnitude, ir_vec_like(ir, a, inf), "");
+    V infinity = LLVMBuildICmp(B, LLVMIntEQ, magnitude, ir_vec_like(ir, a, inf), "");
+    V flush = LLVMBuildSelect(B, fpcr_clear(ir, FPCR_FZ), LLVMConstNull(LLVMTypeOf(denormal)), denormal, "");
+    V input_zero = either(ir, iszero, flush);
+    V args[] = {fraction, LLVMConstInt(ir->t_i1, 0, 0)};
+    V leading = ir_intrinsic(ir, "llvm.ctlz", LLVMTypeOf(fraction), args, 2);
+    V shift = LLVMBuildSub(B, leading, ir_vec_like(ir, a, width - fb), "");
+    V normalized = LLVMBuildShl(B, fraction, shift, "");
+    normalized = LLVMBuildShl(B, LLVMBuildAnd(B, normalized, ir_vec_like(ir, a, (1ull << (fb - 1)) - 1), ""),
+                              ir_vec_like(ir, a, 1), "");
+    V mantissa = LLVMBuildSelect(B, denormal, normalized, fraction, "");
+    V e = LLVMBuildSelect(B, denormal, LLVMBuildNeg(B, shift, ""), exponent, "");
+    V odd = LLVMBuildICmp(B, LLVMIntNE, LLVMBuildAnd(B, e, ir_vec_like(ir, a, 1), ""), zero, "");
+    V lo = LLVMBuildOr(B, LLVMBuildLShr(B, mantissa, ir_vec_like(ir, a, fb - 7), ""), ir_vec_like(ir, a, 128), "");
+    V hi = LLVMBuildOr(B, LLVMBuildLShr(B, mantissa, ir_vec_like(ir, a, fb - 8), ""), ir_vec_like(ir, a, 256), "");
+    V index = LLVMBuildSub(B, LLVMBuildSelect(B, odd, lo, hi, ""), ir_vec_like(ir, a, 128), "");
+    V estimate = LLVMBuildAnd(B, estimate_table(ir, index, 0), ir_vec_like(ir, a, 255), "");
+    V re = LLVMBuildLShr(B, LLVMBuildSub(B, ir_vec_like(ir, a, 3 * bias - 1), e, ""), ir_vec_like(ir, a, 1), "");
+    V result = LLVMBuildOr(B, LLVMBuildShl(B, re, ir_vec_like(ir, a, fb), ""),
+                          LLVMBuildShl(B, estimate, ir_vec_like(ir, a, fb - 8), ""), "");
+    result = LLVMBuildSelect(B, infinity, zero, result, "");
+    V negative = LLVMBuildICmp(B, LLVMIntNE, sign, zero, "");
+    V invalid = both(ir, negative, not1(ir, either(ir, input_zero, nan)));
+    result = LLVMBuildSelect(B, invalid, ir_vec_like(ir, a, inf | quiet), result, "");
+    result = LLVMBuildSelect(B, input_zero, LLVMBuildOr(B, sign, ir_vec_like(ir, a, inf), ""), result, "");
+    V nan_value = LLVMBuildSelect(B, fpcr_clear(ir, 1u << 25), LLVMBuildOr(B, a, ir_vec_like(ir, a, quiet), ""),
+                                 ir_vec_like(ir, a, inf | quiet), "");
+    result = LLVMBuildSelect(B, nan, nan_value, result, "");
+    if (snx_ir_fpsr_exact()) {
+        V snan = both(ir, nan, LLVMBuildICmp(B, LLVMIntEQ, LLVMBuildAnd(B, a, ir_vec_like(ir, a, quiet), ""), zero, ""));
+        V ioc = either(ir, invalid, snan), idc = both(ir, flush, not1(ir, iszero));
+        V flags = LLVMBuildSelect(B, ioc, ir_vec_like(ir, a, 1), zero, "");
+        flags = LLVMBuildOr(B, flags, LLVMBuildSelect(B, input_zero, ir_vec_like(ir, a, 2), zero, ""), "");
+        flags = LLVMBuildOr(B, flags, LLVMBuildSelect(B, idc, ir_vec_like(ir, a, 0x80), zero, ""), "");
+        V reduced = ir_intrinsic(ir, "llvm.vector.reduce.or", LLVMTypeOf(flags), &flags, 1);
+        ir_cpu_store(ir, LLVMBuildOr(B, fpsr(ir), ir_u32(ir, reduced), ""), offsetof(CPU, fpsr));
+    }
+    return result;
+}
+
+/* FRECPX has no arithmetic: invert the encoded exponent, preserving signed zero/infinity and NaN rules.
+   A flushed input denormal uses the zero exponent and raises IDC, while a non-flushed denormal raises nothing. */
+static V recip_exponent(SnxIr* ir, unsigned width, V a) {
+    unsigned fraction_bits = width == 32 ? 23 : 52;
+    SnxU64 exponent_mask = width == 32 ? 255 : 2047;
+    V zero = ir_vec_like(ir, a, 0), sign = LLVMBuildAnd(B, a, ir_vec_like(ir, a, sign_mask(width)), "");
+    V exponent = LLVMBuildAnd(B, LLVMBuildLShr(B, a, ir_vec_like(ir, a, fraction_bits), ""),
+                             ir_vec_like(ir, a, exponent_mask), "");
+    V magnitude = LLVMBuildAnd(B, a, ir_vec_like(ir, a, sign_mask(width) - 1), "");
+    V nan = LLVMBuildICmp(B, LLVMIntUGT, magnitude, ir_vec_like(ir, a, inf_bits(width)), "");
+    V iszero = LLVMBuildICmp(B, LLVMIntEQ, exponent, zero, "");
+    V result_exp = LLVMBuildSelect(B, iszero, ir_vec_like(ir, a, exponent_mask - 1),
+                                  LLVMBuildXor(B, exponent, ir_vec_like(ir, a, exponent_mask), ""), "");
+    V result = LLVMBuildOr(B, sign, LLVMBuildShl(B, result_exp, ir_vec_like(ir, a, fraction_bits), ""), "");
+    SnxU64 quiet_bit = 1ull << (fraction_bits - 1);
+    V nan_value = LLVMBuildSelect(B, fpcr_clear(ir, 1u << 25),
+                                 LLVMBuildOr(B, a, ir_vec_like(ir, a, quiet_bit), ""),
+                                 ir_vec_like(ir, a, inf_bits(width) | quiet_bit), "");
+    result = LLVMBuildSelect(B, nan, nan_value, result, "");
+    if (snx_ir_fpsr_exact()) {
+        V snan = both(ir, nan, LLVMBuildICmp(B, LLVMIntEQ,
+                           LLVMBuildAnd(B, a, ir_vec_like(ir, a, quiet_bit), ""), zero, ""));
+        V denormal = both(ir, iszero, LLVMBuildICmp(B, LLVMIntNE, magnitude, zero, ""));
+        V idc = LLVMBuildSelect(B, fpcr_clear(ir, FPCR_FZ), LLVMConstNull(LLVMTypeOf(denormal)), denormal, "");
+        V flags = LLVMBuildOr(B, LLVMBuildSelect(B, snan, ir_vec_like(ir, a, 1), zero, ""),
+                             LLVMBuildSelect(B, idc, ir_vec_like(ir, a, 0x80), zero, ""), "");
+        V reduced = ir_intrinsic(ir, "llvm.vector.reduce.or", LLVMTypeOf(flags), &flags, 1);
+        ir_cpu_store(ir, LLVMBuildOr(B, fpsr(ir), ir_u32(ir, reduced), ""), offsetof(CPU, fpsr));
+    }
+    return result;
+}
+
+/* integer lanes v as the lanes of type: truncated or zero-extended */
+static V lanes_as(SnxIr* ir, V v, LLVMTypeRef type) {
+    unsigned from = LLVMGetIntTypeWidth(LLVMGetElementType(LLVMTypeOf(v)));
+    unsigned to = LLVMGetIntTypeWidth(LLVMGetElementType(type));
+    return from == to ? v : from > to ? LLVMBuildTrunc(B, v, type, "") : LLVMBuildZExt(B, v, type, "");
+}
+/* FRECPE and FRSQRTE where unary has no table path (x86 without AVX2, AArch64): of normal operands whose estimate
+   is normal (FPRecipEstimate's exponent 2*bias-1 - e at least 1; FPRSqrtEstimate's operand positive): no flag, no
+   rounding, and the result is the sign, the estimate's exponent
+   and the low 8 bits of RecipEstimate or RecipSqrtEstimate of the fraction's top bits. Those take integers a' from
+   513 to 1023 (RecipEstimate's 2a + 1, a = 1:frac<22:15>) and 257 to 1022 (RecipSqrtEstimate's: 0x101 + frac<22:16>:0
+   for an odd exponent, twice that for an even one) to (2^19 / a' + 1) / 2 and ceil(sqrt(2^28 / a')) / 2, which
+   single precision gives exactly in any rounding mode: the exact quotient and root are never closer than 0.003 to
+   an integer, a few hundred times the error of a single's rounded quotient and root of these sizes.
+   tests/llvm_vfp_lanes.c checks every a' of both, in every lane width, against the soft-float's table */
+static void fast_estimate(SnxIr* ir, unsigned op, unsigned width, V a, Fast* f) {
+    unsigned fb = width == 32 ? 23 : 52, bias = width == 32 ? 127 : 1023, lanes = ir_vec_count(a);
+    LLVMTypeRef i32v = ir_vec_type(ir, esz_of(32), lanes);
+    V e = LLVMBuildAnd(B, LLVMBuildLShr(B, a, ir_vec_like(ir, a, fb), ""), ir_vec_like(ir, a, 2 * bias + 1), "");
+    V top = LLVMBuildAnd(B, LLVMBuildLShr(B, a, ir_vec_like(ir, a, fb - 8), ""), ir_vec_like(ir, a, 0xFF), "");
+    V divisor, exponent, sign = NULL;
+    top = lanes_as(ir, top, i32v);
+    if (op == SNX_FP_RECPE) {
+        divisor = LLVMBuildAdd(B, LLVMBuildShl(B, top, ir_vec_like(ir, top, 1), ""), ir_vec_like(ir, top, 0x201), "");
+        exponent = LLVMBuildSub(B, ir_vec_like(ir, e, 2 * bias - 1), e, "");
+        sign = LLVMBuildAnd(B, a, ir_vec_like(ir, a, sign_mask(width)), "");
+        f->ok = ir_vec_all(ir, magnitude_in(ir, width, a, min_normal(width), (SnxU64)(2 * bias - 1) << fb));
+    } else {
+        V even = lanes_as(ir, LLVMBuildXor(B, LLVMBuildAnd(B, e, ir_vec_like(ir, e, 1), ""), ir_vec_like(ir, e, 1), ""),
+                          i32v);
+        divisor =
+            LLVMBuildAdd(B, LLVMBuildAnd(B, top, ir_vec_like(ir, top, 0xFE), ""), ir_vec_like(ir, top, 0x101), "");
+        divisor = LLVMBuildShl(B, divisor, even, "");
+        exponent =
+            LLVMBuildLShr(B, LLVMBuildSub(B, ir_vec_like(ir, e, 3 * bias - 1), e, ""), ir_vec_like(ir, e, 1), "");
+        V offset = LLVMBuildSub(B, a, ir_vec_like(ir, a, min_normal(width)), "");
+        f->ok = ir_vec_all(
+            ir, LLVMBuildICmp(B, LLVMIntULT, offset, ir_vec_like(ir, a, inf_bits(width) - min_normal(width)), ""));
+    }
+    V q = LLVMBuildFDiv(B, KF(ir, 32, lanes, op == SNX_FP_RECPE ? 524288.0 : 268435456.0),
+                        LLVMBuildSIToFP(B, divisor, fvec(ir, 32, lanes), ""), "");
+    if (op == SNX_FP_RSQRTE) q = ir_intrinsic(ir, "llvm.sqrt", LLVMTypeOf(q), &q, 1);
+    V estimate = LLVMBuildAdd(B, LLVMBuildFPToSI(B, q, i32v, ""), ir_vec_like(ir, top, 1), "");
+    estimate = LLVMBuildAnd(B, LLVMBuildLShr(B, estimate, ir_vec_like(ir, estimate, 1), ""),
+                            ir_vec_like(ir, estimate, 0xFF), "");
+    V r = LLVMBuildOr(B, LLVMBuildShl(B, exponent, ir_vec_like(ir, a, fb), ""),
+                      LLVMBuildShl(B, lanes_as(ir, estimate, LLVMTypeOf(a)), ir_vec_like(ir, a, fb - 8), ""), "");
+    f->value = sign ? LLVMBuildOr(B, r, sign, "") : r;
+    f->inexact = NULL;
+    f->quick = NULL;
+}
+
 static V unary(SnxIr* ir, unsigned op, unsigned width, V a) {
     LaneOp o = op_simple(H_UNARY, width);
     o.op = op;
+    if (op == SNX_FP_RECPX && width != 16) return recip_exponent(ir, width, a);
+    if ((op == SNX_FP_RSQRTE || op == SNX_FP_RECPE) && width != 16 &&
+        ir->features->x86 && ir->features->avx2) {
+        unsigned fb = width == 32 ? 23 : 52, bias = width == 32 ? 127 : 1023;
+        V exponent = LLVMBuildAnd(B, LLVMBuildLShr(B, a, ir_vec_like(ir, a, fb), ""), ir_vec_like(ir, a, 2 * bias + 1), "");
+        V offset = op == SNX_FP_RECPE ? LLVMBuildSub(B, exponent, ir_vec_like(ir, a, 1), "")
+                                    : LLVMBuildSub(B, a, ir_vec_like(ir, a, 1ull << fb), "");
+        V valid = LLVMBuildICmp(B, LLVMIntULT, offset,
+                               ir_vec_like(ir, a, op == SNX_FP_RECPE ? 2 * bias - 2 : (SnxU64)(2 * bias) << fb), "");
+        V ok = ir_vec_all(ir, valid);
+        LLVMBasicBlockRef on = ir_block(ir, "vfp_fast"), off = ir_block(ir, "vfp_slow");
+        Split s = {0};
+        s.join = ir_block(ir, "vfp_join");
+        ir_likely(ir, LLVMBuildCondBr(B, ok, on, off));
+        LLVMPositionBuilderAtEnd(B, on);
+        s.fast = op == SNX_FP_RECPE ? recip_normal(ir, a, exponent, width) : rsqrt_normal(ir, a, width);
+        s.fast_end = LLVMGetInsertBlock(B);
+        LLVMBuildBr(B, s.join);
+        LLVMPositionBuilderAtEnd(B, off);
+        V slow = op == SNX_FP_RECPE ? recip_exact(ir, a, exponent, width) : rsqrt_exact(ir, a, exponent, width);
+        return split_end(ir, &s, slow);
+    }
+    /* the other hosts, where the table's gather is not validated: fast_estimate needs no table */
+    if ((op == SNX_FP_RECPE || op == SNX_FP_RSQRTE) && width != 16 && host_native(ir)) {
+        Fast f;
+        Split s;
+        fast_estimate(ir, op, width, a, &f);
+        split_begin(ir, NULL, f.ok, f.value, NULL, &s);
+        return split_end(ir, &s, map(ir, &o, a, NULL, NULL, width));
+    }
     if (op == SNX_FP_SQRT && width != 16 && host_native(ir)) {
         Fast f;
         Split s;
         fast_sqrt(ir, width, a, &f);
-        split_begin(ir, f.ok, f.value, f.inexact, &s);
+        relax(ir, width, &f);
+        split_begin(ir, f.quick, f.ok, f.value, f.inexact, &s);
         return split_end(ir, &s, map(ir, &o, a, NULL, NULL, width));
     }
     return map(ir, &o, a, NULL, NULL, width);
@@ -463,10 +867,10 @@ static V unary(SnxIr* ir, unsigned op, unsigned width, V a) {
 enum { CMP_EQ, CMP_GE, CMP_GT };
 /* the lanes' masks from snx_fp_compare's NZCV: equal 0110, greater 0010 (GE: either, NZCV & 1011 == 0010) */
 static V compare_slow(SnxIr* ir, const LaneOp* o, unsigned cmp, V a, V b) {
-    V nzcv = map(ir, o, a, b, NULL, 32), r;
+    V nzcv = map(ir, o, a, b, NULL, 32);
     LLVMTypeRef type = LLVMTypeOf(nzcv);
     if (cmp == CMP_GE) nzcv = LLVMBuildAnd(B, nzcv, ir_vec_k(ir, type, 0xB), "");
-    r = LLVMBuildICmp(B, LLVMIntEQ, nzcv, ir_vec_k(ir, type, cmp == CMP_EQ ? 6 : 2), "");
+    V r = LLVMBuildICmp(B, LLVMIntEQ, nzcv, ir_vec_k(ir, type, cmp == CMP_EQ ? 6 : 2), "");
     return LLVMBuildSExt(B, r, LLVMTypeOf(a), "");
 }
 static V compare(SnxIr* ir, unsigned cmp, unsigned width, V a, V b, int abs) {
@@ -478,29 +882,29 @@ static V compare(SnxIr* ir, unsigned cmp, unsigned width, V a, V b, int abs) {
     o.op = cmp != CMP_EQ;
     if (width != 16) {
         static const LLVMRealPredicate predicates[] = {LLVMRealOEQ, LLVMRealOGE, LLVMRealOGT};
-        V fa = as_float(ir, a, width), fb = as_float(ir, b, width), ok, fast;
+        V fa = as_float(ir, a, width), fb = as_float(ir, b, width);
         Split s;
-        ok = both(ir, ir_vec_all(ir, LLVMBuildFCmp(B, LLVMRealORD, fa, fb, "")),
-                  both(ir, unflushed(ir, width, a), unflushed(ir, width, b)));
-        fast = LLVMBuildSExt(B, LLVMBuildFCmp(B, predicates[cmp], fa, fb, ""), LLVMTypeOf(a), "");
-        split_begin(ir, ok, fast, NULL, &s);
+        V ok = both(ir, ir_vec_all(ir, LLVMBuildFCmp(B, LLVMRealORD, fa, fb, "")),
+                    both(ir, unflushed(ir, width, a), unflushed(ir, width, b)));
+        V fast = LLVMBuildSExt(B, LLVMBuildFCmp(B, predicates[cmp], fa, fb, ""), LLVMTypeOf(a), "");
+        split_begin(ir, NULL, ok, fast, NULL, &s);
         return split_end(ir, &s, compare_slow(ir, &o, cmp, a, b));
     }
     return compare_slow(ir, &o, cmp, a, b);
 }
 
-/* FRINT[NPMZA] (rm 0-4), FRINTX and FRINTI (rm RM_FPCR; exact: FRINTX's IXC). The host's rounding instructions
-   give the encoding's modes exactly for every lane but a NaN or a flushed denormal, and raise nothing (ties away
-   from zero only on AArch64) */
+/* FRINT[NPMZA] (rm 0-4), FRINTX and FRINTI (rm RM_FPCR: FPCR's mode, ir_fp_round_value; exact: FRINTX's IXC).
+   The host's rounding (host_rint, which on x86 gives ties away from zero too) gives the modes exactly for every lane
+   but a NaN or a flushed denormal, and raises nothing. FRINTX's IXC is a lane that rounding changed */
 static V round_lanes(SnxIr* ir, unsigned width, unsigned rm, unsigned exact, V a) {
     LaneOp o = op_simple(H_ROUND, width);
     o.p1 = exact;
     o.rm = rm == RM_FPCR ? fpcr_rmode(ir) : ir_i32(ir, rm);
-    if (width != 16 && rm < RM_FPCR && host_round(ir) && (rm != 4 || ir->features->aarch64)) {
-        static const char* const names[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", "llvm.trunc", "llvm.round"};
-        V fa = as_float(ir, a, width), r = ir_intrinsic(ir, names[rm], LLVMTypeOf(fa), &fa, 1);
+    if (width != 16 && host_round(ir)) {
+        V fa = as_float(ir, a, width), r = rm == RM_FPCR ? ir_fp_round_value(ir, fa, rm) : host_rint(ir, fa, rm);
         Split s;
-        split_begin(ir, both(ir, no_nan(ir, width, a), unflushed(ir, width, a)), as_bits(ir, r, width), NULL, &s);
+        split_begin(ir, NULL, both(ir, no_nan(ir, width, a), unflushed(ir, width, a)), as_bits(ir, r, width),
+                    exact && snx_ir_fpsr_exact() ? ir_vec_any(ir, float_ne(ir, fa, r)) : NULL, &s);
         return split_end(ir, &s, map(ir, &o, a, NULL, NULL, width));
     }
     return map(ir, &o, a, NULL, NULL, width);
@@ -514,15 +918,15 @@ static V from_int(SnxIr* ir, unsigned width, unsigned uns, unsigned fbits, V v) 
     o.p2 = uns;
     o.p3 = fbits;
     if (width != 16) {
-        unsigned precision = width == 32 ? 24 : 53, lanes = lanes_of(v);
+        unsigned precision = width == 32 ? 24 : 53, lanes = ir_vec_count(v);
         LLVMTypeRef type = fvec(ir, width, lanes);
-        V f, fits, ok;
+        V f, fits;
         Split s;
         if (uns)
-            fits = LLVMBuildICmp(B, LLVMIntULT, v, K(ir, v, (SnxU64)1 << precision), "");
+            fits = LLVMBuildICmp(B, LLVMIntULT, v, ir_vec_like(ir, v, (SnxU64)1 << precision), "");
         else
-            fits = LLVMBuildICmp(B, LLVMIntULT, LLVMBuildAdd(B, v, K(ir, v, (SnxU64)1 << precision), ""),
-                                 K(ir, v, (SnxU64)1 << (precision + 1)), "");
+            fits = LLVMBuildICmp(B, LLVMIntULT, LLVMBuildAdd(B, v, ir_vec_like(ir, v, (SnxU64)1 << precision), ""),
+                                 ir_vec_like(ir, v, (SnxU64)1 << (precision + 1)), "");
         /* an unsigned lane that fits converts as a signed one: x86 before AVX-512 has no unsigned lane conversion,
            and LLVM's sum of two exact parts there is -0 for 0 when the host rounds toward minus infinity */
         if (uns)
@@ -530,8 +934,8 @@ static V from_int(SnxIr* ir, unsigned width, unsigned uns, unsigned fbits, V v) 
         else
             f = LLVMBuildSIToFP(B, v, type, "");
         if (fbits) f = LLVMBuildFMul(B, f, KF(ir, width, lanes, 1.0 / (double)((SnxU64)1 << (fbits - 1)) / 2.0), "");
-        ok = either(ir, ir_vec_all(ir, fits), both(ir, fpcr_clear(ir, FPCR_RMODE), ixc_set(ir)));
-        split_begin(ir, ok, as_bits(ir, f, width), NULL, &s);
+        V ok = either(ir, ir_vec_all(ir, fits), both(ir, fpcr_clear(ir, FPCR_RMODE), ixc_set(ir)));
+        split_begin(ir, NULL, ok, as_bits(ir, f, width), NULL, &s);
         return split_end(ir, &s, map(ir, &o, v, NULL, NULL, width));
     }
     return map(ir, &o, v, NULL, NULL, width);
@@ -545,27 +949,26 @@ static V to_int(SnxIr* ir, unsigned width, unsigned integer, unsigned uns, unsig
     o.p2 = uns;
     o.p3 = fbits;
     o.rm = ir_i32(ir, rm);
-    if (width != 16 && integer == width && (rm == 3 || (host_round(ir) && (rm != 4 || ir->features->aarch64)))) {
-        static const char* const names[] = {"llvm.roundeven", "llvm.ceil", "llvm.floor", NULL, "llvm.round"};
-        unsigned precision = width == 32 ? 24 : 53, lanes = lanes_of(a);
+    if (width != 16 && integer == width && (rm == 3 || host_round(ir))) {
+        unsigned precision = width == 32 ? 24 : 53, lanes = ir_vec_count(a);
         LLVMTypeRef type = ir_vec_type(ir, esz_of(integer), lanes);
-        V f = as_float(ir, a, width), rounded, low, high, ok, fast;
+        V f = as_float(ir, a, width), low;
         double top = (double)((SnxU64)1 << (integer - 1)) * (uns ? 2.0 : 1.0);
         Split s;
         if (fbits) f = LLVMBuildFMul(B, f, KF(ir, width, lanes, (double)((SnxU64)1 << (fbits - 1)) * 2.0), "");
-        rounded = rm == 3 ? f : ir_intrinsic(ir, names[rm], LLVMTypeOf(f), &f, 1);
+        V rounded = rm == 3 ? f : host_rint(ir, f, rm);
         if (uns)
             low = LLVMBuildFCmp(B, LLVMRealOGT, rounded, KF(ir, width, lanes, -1.0), "");
         else if (integer < precision)
             low = LLVMBuildFCmp(B, LLVMRealOGT, rounded, KF(ir, width, lanes, -top - 1.0), "");
         else
             low = LLVMBuildFCmp(B, LLVMRealOGE, rounded, KF(ir, width, lanes, -top), "");
-        high = LLVMBuildFCmp(B, LLVMRealOLT, rounded, KF(ir, width, lanes, top), "");
-        ok = both(ir, ir_vec_all(ir, both(ir, low, high)), unflushed(ir, width, a));
-        fast = uns ? LLVMBuildFPToUI(B, rounded, type, "") : LLVMBuildFPToSI(B, rounded, type, "");
+        V high = LLVMBuildFCmp(B, LLVMRealOLT, rounded, KF(ir, width, lanes, top), "");
+        V ok = both(ir, ir_vec_all(ir, both(ir, low, high)), unflushed(ir, width, a));
+        V fast = uns ? LLVMBuildFPToUI(B, rounded, type, "") : LLVMBuildFPToSI(B, rounded, type, "");
         if (rm == 3)
             rounded = uns ? LLVMBuildUIToFP(B, fast, LLVMTypeOf(f), "") : LLVMBuildSIToFP(B, fast, LLVMTypeOf(f), "");
-        split_begin(ir, ok, fast, ir_vec_any(ir, float_ne(ir, rounded, f)), &s);
+        split_begin(ir, NULL, ok, fast, ir_vec_any(ir, float_ne(ir, rounded, f)), &s);
         return split_end(ir, &s, map(ir, &o, a, NULL, NULL, integer));
     }
     return map(ir, &o, a, NULL, NULL, integer);
@@ -576,22 +979,39 @@ static V to_int(SnxIr* ir, unsigned width, unsigned integer, unsigned uns, unsig
    finite and above the smallest normal, or the double a zero */
 static V convert(SnxIr* ir, unsigned from, unsigned to, int odd, V a) {
     LaneOp o = op_simple(H_CONVERT, from);
-    unsigned lanes = lanes_of(a);
+    unsigned lanes = ir_vec_count(a);
     o.p1 = to;
     o.rm = odd ? ir_i32(ir, 5) : fpcr_rmode(ir);
+    if (from == 16 && to == 32 && ir->features->x86 && ir->features->f16c) {
+        V value = LLVMBuildFPExt(B, as_float(ir, a, 16), fvec(ir, 32, lanes), "");
+        Split s;
+        split_begin(ir, NULL, both(ir, fpcr_clear(ir, 1u << 26), no_nan(ir, 16, a)),
+                    as_bits(ir, value, 32), NULL, &s);
+        return split_end(ir, &s, map(ir, &o, a, NULL, NULL, to));
+    }
+    if (from == 32 && to == 16 && !odd && ir->features->x86 && ir->features->f16c) {
+        V value = as_float(ir, a, 32), narrow = LLVMBuildFPTrunc(B, value, fvec(ir, 16, lanes), "");
+        V bits = as_bits(ir, narrow, 16);
+        V ok = both(ir, fpcr_clear(ir, FPCR_RMODE | (1u << 26)), both(ir, unflushed(ir, 32, a),
+                    ir_vec_all(ir, either(ir, roomy(ir, 16, bits), is_zero(ir, 32, a)))));
+        Split s;
+        split_begin(ir, NULL, ok, bits, ir_vec_any(ir, float_ne(ir, value,
+                    LLVMBuildFPExt(B, narrow, fvec(ir, 32, lanes), ""))), &s);
+        return split_end(ir, &s, map(ir, &o, a, NULL, NULL, to));
+    }
     if (from == 32 && to == 64) {
         Split s;
         V wide = as_bits(ir, widen_f(ir, as_float(ir, a, 32)), 64);
-        split_begin(ir, both(ir, no_nan(ir, 32, a), unflushed(ir, 32, a)), wide, NULL, &s);
+        split_begin(ir, NULL, both(ir, no_nan(ir, 32, a), unflushed(ir, 32, a)), wide, NULL, &s);
         return split_end(ir, &s, map(ir, &o, a, NULL, NULL, to));
     }
     if (from == 64 && to == 32 && !odd) {
-        V fa = as_float(ir, a, 64), narrowed = LLVMBuildFPTrunc(B, fa, fvec(ir, 32, lanes), ""), bits, ok;
+        V fa = as_float(ir, a, 64), narrowed = LLVMBuildFPTrunc(B, fa, fvec(ir, 32, lanes), "");
         Split s;
-        bits = as_bits(ir, narrowed, 32);
-        ok = either(ir, roomy(ir, 32, bits), is_zero(ir, 64, a));
+        V bits = as_bits(ir, narrowed, 32);
+        V ok = either(ir, roomy(ir, 32, bits), is_zero(ir, 64, a));
         ok = both(ir, fpcr_clear(ir, FPCR_RMODE), ir_vec_all(ir, both(ir, not1(ir, is_nan(ir, 64, a)), ok)));
-        split_begin(ir, ok, bits, ir_vec_any(ir, float_ne(ir, widen_f(ir, narrowed), fa)), &s);
+        split_begin(ir, NULL, ok, bits, ir_vec_any(ir, float_ne(ir, widen_f(ir, narrowed), fa)), &s);
         return split_end(ir, &s, map(ir, &o, a, NULL, NULL, to));
     }
     return map(ir, &o, a, NULL, NULL, to);
@@ -599,7 +1019,9 @@ static V convert(SnxIr* ir, unsigned from, unsigned to, int odd, V a) {
 
 /* ---- the instruction forms ---- */
 
-static V sign_flip(SnxIr* ir, unsigned width, V v) { return LLVMBuildXor(B, v, K(ir, v, sign_mask(width)), ""); }
+static V sign_flip(SnxIr* ir, unsigned width, V v) {
+    return LLVMBuildXor(B, v, ir_vec_like(ir, v, sign_mask(width)), "");
+}
 
 /* the three-same arithmetic: SNX_FP_* (or one of the forms below) on n and m, d the accumulator */
 enum { F_MAX = 16, F_MIN, F_MAXNM, F_MINNM, F_MLA, F_MLS, F_CMEQ, F_CMGE, F_CMGT, F_ACGE, F_ACGT };
@@ -637,25 +1059,25 @@ static void three(SnxIr* ir, const SnxA64Args* a, unsigned op, unsigned lanes, i
 
 /* FADDP, FMAXP and the rest: the operation on the even and odd elements of Vn:Vm (vector), or on Vn's two (scalar) */
 static void pairwise(SnxIr* ir, const SnxA64Args* a, unsigned op, int scalar) {
-    unsigned width = 8u << a->esz, lanes = scalar ? 2 : ir_vec_lanes(a->q, (unsigned)a->esz), mask[2][16], i;
-    V n = reg(ir, (unsigned)a->rn, width, lanes), m = scalar ? n : reg(ir, (unsigned)a->rm, width, lanes), even, odd;
+    unsigned width = 8u << a->esz, lanes = scalar ? 2 : ir_vec_lanes(a->q, (unsigned)a->esz), mask[2][16];
+    V n = reg(ir, (unsigned)a->rn, width, lanes), m = scalar ? n : reg(ir, (unsigned)a->rm, width, lanes);
     unsigned out = scalar ? 1 : lanes;
-    for (i = 0; i < out; ++i) {
+    for (unsigned i = 0; i < out; ++i) {
         mask[0][i] = 2 * i;
         mask[1][i] = 2 * i + 1;
     }
-    even = ir_vec_shuffle(ir, n, m, mask[0], out);
-    odd = ir_vec_shuffle(ir, n, m, mask[1], out);
+    V even = ir_vec_shuffle(ir, n, m, mask[0], out);
+    V odd = ir_vec_shuffle(ir, n, m, mask[1], out);
     ir_vec_write(ir, (unsigned)a->rd, arith(ir, op, width, even, odd, NULL));
 }
 
 /* FMAXV, FMINV, FMAXNMV, FMINNMV: the Arm ARM's Reduce, halves combined recursively */
 static void reduce(SnxIr* ir, const SnxA64Args* a, unsigned minimum, unsigned numeric) {
-    unsigned width = 8u << a->esz, lanes = ir_vec_lanes(a->q, (unsigned)a->esz), mask[2][8], i;
+    unsigned width = 8u << a->esz, lanes = ir_vec_lanes(a->q, (unsigned)a->esz), mask[2][8];
     V v = reg(ir, (unsigned)a->rn, width, lanes);
     while (lanes > 1) {
         lanes /= 2;
-        for (i = 0; i < lanes; ++i) {
+        for (unsigned i = 0; i < lanes; ++i) {
             mask[0][i] = 2 * i;
             mask[1][i] = 2 * i + 1;
         }
@@ -669,7 +1091,7 @@ static void reduce(SnxIr* ir, const SnxA64Args* a, unsigned minimum, unsigned nu
 /* FCMxx (zero): n against +0, LE and LT as 0 >= n and 0 > n */
 static void compare_zero(SnxIr* ir, const SnxA64Args* a, unsigned cmp, int swap, unsigned lanes) {
     unsigned width = 8u << a->esz;
-    V n = reg(ir, (unsigned)a->rn, width, lanes), zero = K(ir, n, 0);
+    V n = reg(ir, (unsigned)a->rn, width, lanes), zero = ir_vec_like(ir, n, 0);
     ir_vec_write(ir, (unsigned)a->rd, swap ? compare(ir, cmp, width, zero, n, 0) : compare(ir, cmp, width, n, zero, 0));
 }
 
@@ -733,13 +1155,24 @@ static void fcvtn(SnxIr* ir, const SnxA64Args* a, int odd, int bf16) {
 
 /* URECPE, URSQRTE: cpu.h's estimates of 32-bit fixed-point lanes */
 static void unsigned_estimate(SnxIr* ir, const SnxA64Args* a, int rsqrt) {
-    unsigned lanes = ir_vec_lanes(a->q, 2), i;
+    unsigned lanes = ir_vec_lanes(a->q, 2);
+    if (ir->features->x86 && ir->features->avx2) {
+        V n = reg(ir, (unsigned)a->rn, 32, lanes);
+        V valid = LLVMBuildICmp(B, LLVMIntUGE, n, ir_vec_like(ir, n, rsqrt ? 0x40000000u : 0x80000000u), "");
+        V scaled = LLVMBuildLShr(B, n, ir_vec_like(ir, n, 23), "");
+        V index = rsqrt ? LLVMBuildSub(B, scaled, ir_vec_like(ir, n, 128), "") :
+                          LLVMBuildAnd(B, scaled, ir_vec_like(ir, n, 255), "");
+        index = LLVMBuildSelect(B, valid, index, ir_vec_like(ir, n, 0), "");
+        V estimate = LLVMBuildShl(B, estimate_table(ir, index, !rsqrt), ir_vec_like(ir, n, 23), "");
+        ir_vec_write(ir, (unsigned)a->rd, LLVMBuildSelect(B, valid, estimate, ir_vec_like(ir, n, 0xffffffffu), ""));
+        return;
+    }
     LLVMTypeRef param = ir->t_i32;
     V fn = ir_extern(ir, rsqrt ? "ursqrte32" : "urecpe32", ir->t_i32, &param, 1);
     V n = reg(ir, (unsigned)a->rn, 32, lanes);
     V r = LLVMGetUndef(LLVMTypeOf(n));
     ir_pure(ir, fn);
-    for (i = 0; i < lanes; ++i) {
+    for (unsigned i = 0; i < lanes; ++i) {
         V x = LLVMBuildExtractElement(B, n, ir_i32(ir, i), "");
         x = LLVMBuildCall2(B, LLVMFunctionType(ir->t_i32, &param, 1, 0), fn, &x, 1, "");
         r = LLVMBuildInsertElement(B, r, x, ir_i32(ir, i), "");
@@ -751,29 +1184,32 @@ static void unsigned_estimate(SnxIr* ir, const SnxA64Args* a, int rsqrt) {
    (float16_to_float32_by_bits: FPCR.FZ16 flushes their denormals, NaNs keep their payload), FMLSL's first
    operand negated, then a fused single multiply-add */
 static V half_to_single(SnxIr* ir, V h) {
-    V x = LLVMBuildZExt(B, h, ir_vec_type(ir, 2, lanes_of(h)), ""), sign, exp, frac, denormal, shift, normalized, r;
+    V x = LLVMBuildZExt(B, h, ir_vec_type(ir, 2, ir_vec_count(h)), "");
     V fz16 = LLVMBuildNot(B, fpcr_clear(ir, FPCR_FZ16), ""), args[2];
-    sign = LLVMBuildShl(B, LLVMBuildLShr(B, x, K(ir, x, 15), ""), K(ir, x, 31), "");
-    exp = LLVMBuildAnd(B, LLVMBuildLShr(B, x, K(ir, x, 10), ""), K(ir, x, 0x1F), "");
-    frac = LLVMBuildAnd(B, x, K(ir, x, 0x3FF), "");
+    V sign = LLVMBuildShl(B, LLVMBuildLShr(B, x, ir_vec_like(ir, x, 15), ""), ir_vec_like(ir, x, 31), "");
+    V exp = LLVMBuildAnd(B, LLVMBuildLShr(B, x, ir_vec_like(ir, x, 10), ""), ir_vec_like(ir, x, 0x1F), "");
+    V frac = LLVMBuildAnd(B, x, ir_vec_like(ir, x, 0x3FF), "");
     /* normal: rebias; infinity and NaN: all ones */
-    r = LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, exp, K(ir, x, 0x1F), ""), K(ir, x, 0xFF),
-                        LLVMBuildAdd(B, exp, K(ir, x, 127 - 15), ""), "");
-    r = LLVMBuildOr(B, LLVMBuildShl(B, r, K(ir, x, 23), ""), LLVMBuildShl(B, frac, K(ir, x, 13), ""), "");
+    V r = LLVMBuildSelect(B, LLVMBuildICmp(B, LLVMIntEQ, exp, ir_vec_like(ir, x, 0x1F), ""), ir_vec_like(ir, x, 0xFF),
+                          LLVMBuildAdd(B, exp, ir_vec_like(ir, x, 127 - 15), ""), "");
+    r = LLVMBuildOr(B, LLVMBuildShl(B, r, ir_vec_like(ir, x, 23), ""),
+                    LLVMBuildShl(B, frac, ir_vec_like(ir, x, 13), ""), "");
     /* a denormal: normalized, its msb moved to bit 10 and dropped (exponent 127 - 15 - shift + 1) */
     args[0] = frac;
     args[1] = LLVMConstInt(ir->t_i1, 0, 0);
-    shift = LLVMBuildSub(B, ir_intrinsic(ir, "llvm.ctlz", LLVMTypeOf(frac), args, 2), K(ir, x, 21), "");
-    normalized = LLVMBuildAnd(B, LLVMBuildShl(B, frac, shift, ""), K(ir, x, 0x3FF), "");
-    normalized = LLVMBuildOr(B, LLVMBuildShl(B, LLVMBuildSub(B, K(ir, x, 127 - 15 + 1), shift, ""), K(ir, x, 23), ""),
-                             LLVMBuildShl(B, normalized, K(ir, x, 13), ""), "");
-    denormal = LLVMBuildAnd(B, LLVMBuildICmp(B, LLVMIntEQ, exp, K(ir, x, 0), ""),
-                            LLVMBuildICmp(B, LLVMIntNE, frac, K(ir, x, 0), ""), "");
-    normalized = LLVMBuildSelect(B, fz16, K(ir, x, 0), normalized, "");
+    V shift = LLVMBuildSub(B, ir_intrinsic(ir, "llvm.ctlz", LLVMTypeOf(frac), args, 2), ir_vec_like(ir, x, 21), "");
+    V normalized = LLVMBuildAnd(B, LLVMBuildShl(B, frac, shift, ""), ir_vec_like(ir, x, 0x3FF), "");
+    normalized = LLVMBuildOr(B,
+                             LLVMBuildShl(B, LLVMBuildSub(B, ir_vec_like(ir, x, 127 - 15 + 1), shift, ""),
+                                          ir_vec_like(ir, x, 23), ""),
+                             LLVMBuildShl(B, normalized, ir_vec_like(ir, x, 13), ""), "");
+    V denormal = LLVMBuildAnd(B, LLVMBuildICmp(B, LLVMIntEQ, exp, ir_vec_like(ir, x, 0), ""),
+                              LLVMBuildICmp(B, LLVMIntNE, frac, ir_vec_like(ir, x, 0), ""), "");
+    normalized = LLVMBuildSelect(B, fz16, ir_vec_like(ir, x, 0), normalized, "");
     r = LLVMBuildSelect(B, denormal, normalized, r, "");
-    r = LLVMBuildSelect(B, LLVMBuildAnd(B, LLVMBuildICmp(B, LLVMIntEQ, exp, K(ir, x, 0), ""),
-                                        LLVMBuildICmp(B, LLVMIntEQ, frac, K(ir, x, 0), ""), ""),
-                        K(ir, x, 0), r, "");
+    r = LLVMBuildSelect(B, LLVMBuildAnd(B, LLVMBuildICmp(B, LLVMIntEQ, exp, ir_vec_like(ir, x, 0), ""),
+                                        LLVMBuildICmp(B, LLVMIntEQ, frac, ir_vec_like(ir, x, 0), ""), ""),
+                        ir_vec_like(ir, x, 0), r, "");
     return LLVMBuildOr(B, sign, r, "");
 }
 static void fmlal(SnxIr* ir, const SnxA64Args* a, int sub, int upper, int m_lane) {
@@ -792,15 +1228,15 @@ static void fmlal(SnxIr* ir, const SnxA64Args* a, int sub, int upper, int m_lane
 /* BFMLALB, BFMLALT (q: the odd bfloat16 elements) and by element: bfloat16s as singles, a single fused
    multiply-add under FPCR */
 static void bfmlal(SnxIr* ir, const SnxA64Args* a, int m_lane) {
-    unsigned mask[4], i;
+    unsigned mask[4];
     V n = reg(ir, (unsigned)a->rn, 16, 8), m = reg(ir, (unsigned)a->rm, 16, 8), d = reg(ir, (unsigned)a->rd, 32, 4);
-    for (i = 0; i < 4; ++i) mask[i] = 2 * i + (unsigned)a->q;
+    for (unsigned i = 0; i < 4; ++i) mask[i] = 2 * i + (unsigned)a->q;
     n = ir_vec_shuffle(ir, n, n, mask, 4);
     if (m_lane >= 0)
-        for (i = 0; i < 4; ++i) mask[i] = (unsigned)m_lane;
+        for (unsigned i = 0; i < 4; ++i) mask[i] = (unsigned)m_lane;
     m = ir_vec_shuffle(ir, m, m, mask, 4);
-    n = LLVMBuildShl(B, LLVMBuildZExt(B, n, LLVMTypeOf(d), ""), K(ir, d, 16), "");
-    m = LLVMBuildShl(B, LLVMBuildZExt(B, m, LLVMTypeOf(d), ""), K(ir, d, 16), "");
+    n = LLVMBuildShl(B, LLVMBuildZExt(B, n, LLVMTypeOf(d), ""), ir_vec_like(ir, d, 16), "");
+    m = LLVMBuildShl(B, LLVMBuildZExt(B, m, LLVMTypeOf(d), ""), ir_vec_like(ir, d, 16), "");
     ir_vec_write(ir, (unsigned)a->rd, fma_lanes(ir, 32, d, n, m));
 }
 
@@ -814,11 +1250,11 @@ static V bfdot_step(SnxIr* ir, V sum, V e1, V e2) {
 }
 /* BFDOT (vector, or by element: the pair m_lane of each 128-bit segment of Vm) */
 static void bfdot(SnxIr* ir, const SnxA64Args* a, int m_lane) {
-    unsigned lanes = ir_vec_lanes(a->q, 2), i;
+    unsigned lanes = ir_vec_lanes(a->q, 2);
     V n = reg(ir, (unsigned)a->rn, 32, lanes), m = reg(ir, (unsigned)a->rm, 32, 4);
     V d = reg(ir, (unsigned)a->rd, 32, lanes);
     V r = LLVMGetUndef(LLVMTypeOf(d));
-    for (i = 0; i < lanes; ++i) {
+    for (unsigned i = 0; i < lanes; ++i) {
         V at = ir_i32(ir, i), pick = ir_i32(ir, m_lane >= 0 ? (unsigned)m_lane : i);
         V x = bfdot_step(ir, LLVMBuildExtractElement(B, d, at, ""), LLVMBuildExtractElement(B, n, at, ""),
                          LLVMBuildExtractElement(B, m, pick, ""));
@@ -830,11 +1266,10 @@ static void bfdot(SnxIr* ir, const SnxA64Args* a, int m_lane) {
 static void bfmmla(SnxIr* ir, const SnxA64Args* a) {
     V n = reg(ir, (unsigned)a->rn, 32, 4), m = reg(ir, (unsigned)a->rm, 32, 4), d = reg(ir, (unsigned)a->rd, 32, 4);
     V r = LLVMGetUndef(LLVMTypeOf(d));
-    unsigned i, j, k;
-    for (i = 0; i < 2; ++i)
-        for (j = 0; j < 2; ++j) {
+    for (unsigned i = 0; i < 2; ++i)
+        for (unsigned j = 0; j < 2; ++j) {
             V sum = LLVMBuildExtractElement(B, d, ir_i32(ir, 2 * i + j), "");
-            for (k = 0; k < 2; ++k)
+            for (unsigned k = 0; k < 2; ++k)
                 sum = bfdot_step(ir, sum, LLVMBuildExtractElement(B, n, ir_i32(ir, 2 * i + k), ""),
                                  LLVMBuildExtractElement(B, m, ir_i32(ir, 2 * j + k), ""));
             r = LLVMBuildInsertElement(B, r, sum, ir_i32(ir, 2 * i + j), "");
@@ -845,15 +1280,15 @@ static void bfmmla(SnxIr* ir, const SnxA64Args* a) {
 /* FCADD: n plus m with each pair's elements swapped and one negated (rot 0: the real part's, for 90 degrees; 1: the
    imaginary part's, for 270) */
 static void fcadd(SnxIr* ir, const SnxA64Args* a, int rot) {
-    unsigned width = 8u << a->esz, lanes = ir_vec_lanes(a->q, (unsigned)a->esz), mask[16], i;
-    V n = reg(ir, (unsigned)a->rn, width, lanes), m = reg(ir, (unsigned)a->rm, width, lanes), negate;
+    unsigned width = 8u << a->esz, lanes = ir_vec_lanes(a->q, (unsigned)a->esz), mask[16];
+    V n = reg(ir, (unsigned)a->rn, width, lanes), m = reg(ir, (unsigned)a->rm, width, lanes);
     V signs[16];
-    for (i = 0; i < lanes; ++i) {
+    for (unsigned i = 0; i < lanes; ++i) {
         mask[i] = i ^ 1;
         SnxU64 sign = ((i & 1) == (unsigned)rot) ? sign_mask(width) : 0;
         signs[i] = LLVMConstInt(ir_vec_lane(ir, (unsigned)a->esz), sign, 0);
     }
-    negate = LLVMConstVector(signs, lanes);
+    V negate = LLVMConstVector(signs, lanes);
     m = LLVMBuildXor(B, ir_vec_shuffle(ir, m, m, mask, lanes), negate, "");
     ir_vec_write(ir, (unsigned)a->rd, binary(ir, SNX_FP_ADD, width, n, m));
 }
@@ -862,11 +1297,11 @@ static void fcadd(SnxIr* ir, const SnxA64Args* a, int rot) {
    flip] (negated per rot); by element, the pair m_pair of each 128-bit segment of Vm */
 static void fcmla(SnxIr* ir, const SnxA64Args* a, int m_pair) {
     unsigned width = 8u << a->esz, lanes = ir_vec_lanes(a->q, (unsigned)a->esz), rot = (unsigned)a->rot;
-    unsigned flip = rot & 1, neg_imag = (rot >> 1) & 1, neg_real = flip ^ neg_imag, nmask[16], mmask[16], i;
+    unsigned flip = rot & 1, neg_imag = (rot >> 1) & 1, neg_real = flip ^ neg_imag, nmask[16], mmask[16];
     unsigned segment = lanes < 128 / width ? lanes : 128 / width;
-    V n = reg(ir, (unsigned)a->rn, width, lanes), m, d = reg(ir, (unsigned)a->rd, width, lanes), signs[16];
-    m = reg(ir, (unsigned)a->rm, width, m_pair >= 0 ? 128 / width : lanes);
-    for (i = 0; i < lanes; ++i) {
+    V n = reg(ir, (unsigned)a->rn, width, lanes), d = reg(ir, (unsigned)a->rd, width, lanes), signs[16];
+    V m = reg(ir, (unsigned)a->rm, width, m_pair >= 0 ? 128 / width : lanes);
+    for (unsigned i = 0; i < lanes; ++i) {
         unsigned pair = i & ~1u, base = m_pair >= 0 ? (i / segment) * segment + 2 * (unsigned)m_pair : pair;
         nmask[i] = pair + flip;
         mmask[i] = (i & 1) ? base + 1 - flip : base + flip;
@@ -971,8 +1406,7 @@ static int fcvt_of(SnxA64Op op, unsigned* uns, int* form) {
         {SNX_A64_OP_FCVTZS_f, 3, 0, 1},      {SNX_A64_OP_FCVTZU_f, 3, 1, 1},      {SNX_A64_OP_FCVTAS_f, 4, 0, 1},
         {SNX_A64_OP_FCVTAU_f, 4, 1, 1},
     };
-    unsigned i;
-    for (i = 0; i < sizeof(table) / sizeof(table[0]); ++i)
+    for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); ++i)
         if (table[i].op == op) {
             *uns = table[i].uns;
             *form = table[i].form;

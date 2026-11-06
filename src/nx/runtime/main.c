@@ -18,13 +18,16 @@
 #include "common/utilities/common.h"
 #include "common/utilities/ini_lines.h"
 #include "nx/gpu/gpu.h"
-#include "nx/gpu/nvn_trace.h"
+#include "nx/gpu/nvn/nvn_loader.h"
+#include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/renderer.h"
 #include "nx/hle/filesystem/fs.h"
 #include "nx/hle/hle.h"
 #include "nx/hle/kernel/kernel.h"
+#include "nx/hle/hook/hook.h"
 #include "nx/hle/services/hid.h"
 #include "nx/runtime/guest_jit.h"
+#include "nx/runtime/nce/nce.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/hle/services/services.h"
 #include "nx/hle/services/vi.h"
@@ -34,10 +37,14 @@
 #include "nx/runtime/gdbstub.h"
 #include "nx/runtime/loader.h"
 #include "nx/runtime/options.h"
+#include "nx/runtime/pause.h"
+#include "nx/runtime/state.h"
 #include "nx/runtime/rtapi.h"
 #include "nx/runtime/startup.h"
 #include "nx/runtime/platform/backend.h"
+#include "nx/runtime/platform/hud.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/overlay.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/tracy.h"
@@ -76,12 +83,15 @@ const char* inkypaint_ios_assets(void) { return g_ios_bundle_assets; }
 #endif
 u64 g_addon;
 char g_addondir[1024], g_gamename[256];
+int g_program;
+char g_addonrec[256];
 char g_confdir[1024], g_statedir[1024], g_cachedir[1024];
 volatile int g_quit;
 int (*snx_menu)(const char* self);
 void (*snx_menu_run_theme)(const char* folder, SnxRunTheme* out);
 const SnxModule* g_mod;
 const SnxVariants* g_variants;
+const SnxRoutes* g_routes;
 GuestFn* g_disp;
 
 /* A build that links a game's code into the runtime defines it; none does yet (src/nx/CMakeLists.txt) */
@@ -90,6 +100,7 @@ const SnxModule* snx_module_static(void) __attribute__((weak));
 typedef const SnxModule* (*ModuleFn)(void);
 typedef const SnxArmModule* (*ArmModuleFn)(void);
 typedef const SnxVariants* (*VariantsFn)(void);
+typedef const SnxRoutes* (*RoutesFn)(void);
 
 static int is_separator(char c) { return c == '/' || c == '\\'; }
 
@@ -176,31 +187,49 @@ static const char* program_path(const char* argv0) {
 
 /* ---- the game's code ---- */
 
+/* the module's route list (snx_routes, module_abi.h): NULL for a module made before it, which routes every function it
+   exports, and for one of another version, said once */
+static void routes_load(RoutesFn get) {
+    g_routes = get();
+    if (g_routes && g_routes->version != SNX_ROUTES_VERSION) {
+        WARN("game: its route list is of version %u, where this runtime reads %u: the hooks can't tell which of their "
+             "functions it calls directly\n",
+             (unsigned)g_routes->version, (unsigned)SNX_ROUTES_VERSION);
+        g_routes = NULL;
+    }
+}
+
 #ifdef MODULE_PACK
 /* The pack's objects loaded into an arena of the JIT loader's, after the runtime library this app embeds (the pack has
-   none: its host had none for this machine). The arena holds the pack with room to spare, since the objects' sections
-   take their alignment and a GOT. The module's descriptor is its one export. A debugger the arena needs is asked for
-   by the loader, which says what to enable when there is none */
+   none: its host had none for this machine). Each of the arena's regions is what the two loads take of it
+   (snx_code_need), not a share of twice the file: a pack whose code passes five eighths of that fits, and an arena
+   whose every page is prepared (ios_arena's debugger) costs the memory the code uses. The module's descriptor is its
+   one export. A debugger the arena needs is asked for by the loader, which says what to enable when there is none */
 static const SnxModule* load_pack(const char* path) {
     SnxLinkInput rtlib, *inputs;
     SnxCodeLoader* loader;
     const char* names[1];
     SnxU64 address = 0;
     ModuleFn get;
-    size_t size = 0, count = 0, reserve;
+    size_t size = 0, count = 0, need[3], rtlib_need[3], k;
     unsigned char* data = (unsigned char*)snx_read_file(path, &size);
     char error[1024];
     if (!data) fatal("%s could not be read", path);
     inputs = snx_objects_unpack(data, size, "game code", &count);
     if (!inputs) fatal("%s is not a pack of recompiled code: recompile the game with --target ios", path);
-    /* at least 64 MiB, and twice the objects' size up to the 2 GiB an arena holds */
-    reserve = size < ((size_t)1 << 25) ? ((size_t)1 << 26) : size < ((size_t)1 << 30) ? size * 2 : ((size_t)1 << 31);
-    loader = snx_code_loader_new(reserve, error, sizeof(error));
-    if (!loader) fatal("The game's code cannot be loaded: %s", error);
     memset(&rtlib, 0, sizeof(rtlib));
     rtlib.data = snx_rtlib_object;
     rtlib.size = snx_rtlib_object_size;
     rtlib.name = "rtlib";
+    if (snx_code_need(&rtlib, 1, rtlib_need, error, sizeof(error)) ||
+        snx_code_need(inputs, count, need, error, sizeof(error)))
+        fatal("The game's code cannot be loaded: %s", error);
+    for (k = 0; k < 3; ++k) need[k] += rtlib_need[k];
+    LOG("game: a code arena of %.1f MiB of code, %.1f MiB of read-only data and %.1f MiB of data for its %.1f MB of "
+        "objects\n",
+        (double)need[0] / 1048576.0, (double)need[1] / 1048576.0, (double)need[2] / 1048576.0, (double)size / 1e6);
+    loader = snx_code_loader_new_regions(need, error, sizeof(error));
+    if (!loader) fatal("The game's code cannot be loaded: %s", error);
     names[0] = "snx_module";
     if (snx_code_load(loader, &rtlib, 1, NULL, 0, NULL, error, sizeof(error)) ||
         snx_code_load(loader, inputs, count, names, 1, &address, error, sizeof(error)))
@@ -209,12 +238,14 @@ static const SnxModule* load_pack(const char* path) {
     free(data); /* the loaded code is a copy */
     {
         SnxU64 variants = 0;
+        SnxU64 routes = 0;
         if (snx_code_lookup(loader, "snx_variants", &variants)) { /* a global of the pack, in the loader's table */
             VariantsFn get_variants = (VariantsFn)(uintptr_t)variants;
             g_variants = get_variants();
             if (!g_variants || g_variants->version != SNX_VARIANTS_VERSION)
                 fatal("%s has a runtime variant table of another version", path);
         }
+        if (snx_code_lookup(loader, "snx_routes", &routes)) routes_load((RoutesFn)(uintptr_t)routes);
     }
     get = (ModuleFn)(uintptr_t)address;
     return get();
@@ -261,11 +292,17 @@ static const SnxModule* load_module(const char* path) {
     } else
         fatal("%s is not a ScarletNX game module", path);
     if (!m) fatal("%s could not be loaded: it describes no game", path);
+    plat_crash_code_module(sym); /* the module its descriptor's function is in */
     if ((sym = plat_dl_sym(lib, "snx_variants")) != NULL) {
         memcpy(&get_variants, &sym, sizeof get_variants);
         g_variants = get_variants();
         if (!g_variants || g_variants->version != SNX_VARIANTS_VERSION)
             fatal("%s has a runtime variant table of another version", path);
+    }
+    if ((sym = plat_dl_sym(lib, "snx_routes")) != NULL) {
+        RoutesFn get_routes;
+        memcpy(&get_routes, &sym, sizeof get_routes);
+        routes_load(get_routes);
     }
     return m;
 }
@@ -359,23 +396,35 @@ static void game_dirs(void) {
     free(full);
 }
 
-/* An update of the game whose folder it is in (snx_addon_name: <folder>/<folder>_<the update's title ID>) runs as
-   that game: with its settings, ini set to the game's .ini, and its data folder, its saves the
-   game's (g_datadir, set by the caller from base). Its own .ini names only the add-on's dump, source=, and its own data
-   folder lies over the game's, both read by fs.c. base: the game's name, "" for no add-on */
+/* An update of the game whose folder it is in (snx_addon_name: <folder>/<folder>_<the update's title ID>), or another
+   program of a collection's application (<folder>_<its ID>, or its update's patch of it, <folder>_<the update's ID +
+   index>v<version>), runs as that game: with its settings, ini set to the game's .ini, and its data folder, its saves
+   the game's (g_datadir, set by the caller from base). Its own data folder lies over the game's, and an update's own
+   .ini (g_addonrec's) names only its dump, source=, both read by fs.c. base: the game's name, "" for no add-on */
 static void addon_init(char* ini, size_t ini_size, char* base, size_t base_size) {
     char* dir = snx_absolute(g_exedir[0] ? g_exedir : ".");
     size_t n = dir ? strlen(dir) : 0, cut;
+    SnxU64 id = 0;
     base[0] = 0;
     while (n > 1 && is_separator(dir[n - 1])) dir[--n] = 0;
     for (cut = n; cut && !is_separator(dir[cut - 1]); cut--) continue;
-    if (dir && snx_addon_name(dir + cut, g_exename, &g_addon)) {
+    if (dir && snx_addon_name(dir + cut, g_exename, &id)) {
         SnxU64 game = 0;
+        int kind;
         snx_title_parse(dir + cut, &game);
-        if (snx_addon_kind(game, g_addon) != SNX_ADDON_UPDATE)
+        kind = snx_addon_kind(game, id);
+        if (kind == SNX_ADDON_DLC)
             fatal("%s is a DLC's program, which an older version made: a DLC plays with its game, checked in the "
                   "game's list of updates and DLCs (addons= in its .ini). Play the DLC's dump again",
                   g_exename);
+        g_program = snx_program_index(game, id);
+        if (kind == SNX_ADDON_UPDATE || id - game > SNX_PROGRAMS_MAX) { /* the update's, or its patch of a program */
+            char entry[32];
+            g_addon = game | 0x800;
+            /* its version, after <folder>_ and the 16 digits of its ID */
+            snx_addon_entry(game, g_addon, snx_addon_version(g_exename + strlen(dir + cut) + 1), entry);
+            snprintf(g_addonrec, sizeof g_addonrec, "%s_%s", dir + cut, entry);
+        }
         snprintf(base, base_size, "%s", dir + cut);
         snprintf(g_addondir, sizeof g_addondir, "%s%s_data/", g_exedir, g_exename);
         snprintf(ini, ini_size, "%s%s.ini", g_confdir, base);
@@ -392,9 +441,11 @@ static void addons_line(char* out, size_t size) {
     u64 base = am_aoc_base_id();
     char version[16];
     out[0] = 0;
+    if (g_program) snprintf(out, size, "Program %d", g_program); /* a collection's other program */
     if (g_addon) {
+        n = strlen(out);
         am_display_version(version);
-        snprintf(out, size, "Update %s", version);
+        snprintf(out + n, size - n, "%sUpdate %s", n ? ", " : "", version);
     }
     for (i = 0; i < count && i < 4; i++) {
         n = strlen(out);
@@ -407,11 +458,47 @@ static void addons_line(char* out, size_t size) {
     if (count > 4) snprintf(out + n, size - n, " and %u more DLCs", (unsigned)(count - 4));
 }
 
+/* what the game is shown as (its log's header, its window, its loading screen), given its code's title. A title that
+   is the game's title ID names its files, not the game: the driver names a dump read in place by it, and a recompile
+   that found no name took it as the title. One that is not UTF-8 is never shown: a recompile that read a control.nacp
+   wrong made it. The name in the control.nacp of its data folder (g_datadir) is shown then, as the recompile's
+   snx_game_shown gives it; when that has none, the ID, or for a title that is not UTF-8 its program's name. name: room
+   for that name. why: the log's line on it, "" for a title shown as it is */
+static const char* game_shown(const char* title, char* name, size_t size, char* why, size_t why_size) {
+    char path[sizeof g_datadir + 16], error[256], bad[64], given[128], none[256];
+    const char* kept = title;
+    unsigned char* nacp;
+    size_t bytes = 0;
+    SnxU64 id;
+    why[0] = 0;
+    if (!snx_utf8_valid(title, strlen(title), bad, sizeof bad)) {
+        kept = g_exename;
+        snprintf(given, sizeof given, "not UTF-8 (%s)", bad);
+    } else if (snx_title_parse(title, &id))
+        snprintf(given, sizeof given, "its title ID %s", title);
+    else
+        return title;
+    snprintf(path, sizeof path, "%scontrol.nacp", g_datadir);
+    nacp = snx_read_file(path, &bytes);
+    if (!nacp)
+        snprintf(why, why_size, "shown as %s, its code's title being %s: %s cannot be read (%s)", kept, given, path,
+                 snx_os_error(error, sizeof error));
+    else if (!snx_nacp_name_why(nacp, bytes, name, size, none, sizeof none))
+        snprintf(why, why_size, "shown as %s, its code's title being %s: %s gives no name, %s", kept, given, path,
+                 none);
+    else {
+        snprintf(why, why_size, "shown as %s, the name in %s: its code's title is %s", name, path, given);
+        kept = name;
+    }
+    free(nacp);
+    return kept;
+}
+
 /* nothing is moved: a game an older version laid out beside the others (its folder named otherwise) runs where it
    is, each start saying where its folder goes */
 static void say_old_layout(void) {
     char* full;
-    if (g_addon) return; /* an update, in its game's folder */
+    if (g_addon || g_program) return; /* an update or another program, in its game's folder */
     full = snx_absolute(g_exedir[0] ? g_exedir : ".");
     size_t n = full ? strlen(full) : 0, cut;
     for (;;) { /* "games/", "games/." and "games" alike */
@@ -432,6 +519,25 @@ static void say_old_layout(void) {
 /* ---- the program's metadata ---- */
 
 static u32 rd32le(const u8* p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
+
+/* exefs/main.npdm's MMU flags (its byte at 0x0C): the address space type, which decides the layout mem_init sizes
+   its blocks in and the loader places the code at. The npdm is read through the fs, which fs_init has just brought
+   up. A 64-bit program of type 1 is the console's pre-2.0 36-bit one, and mem_layout36's comment says what the
+   layout has to guarantee for it: what its SDK marshals into an IPC buffer descriptor drops every address bit above
+   36, and the 39-bit layout's stack and heap, above 64 GiB, came back as addresses with no memory behind them */
+static void npdm_layout(void) {
+    u64 size = 0;
+    unsigned char* d = fs_read_file("exefs/main.npdm", &size);
+    if (!d) return;
+    if (size >= 0x80 && size <= 0x4000 && !memcmp(d, "META", 4)) {
+        unsigned flags = d[0x0c];
+        if ((flags & 1) && ((flags >> 1) & 7) == 1) {
+            mem_layout36();
+            LOG("npdm: a 36-bit address space: 64 GiB, the code region at a fixed 128 MiB\n");
+        }
+    }
+    free(d);
+}
 
 /* exefs/main.npdm: the system resource size (newer SDKs set up their memory allocator only with one) and the cores
    and priorities its kernel capabilities allow, from the first ThreadInfo one (svcGetInfo 0 and 1, svcCreateThread's
@@ -485,13 +591,15 @@ void snx_save_before_exit(void) {
         if (g_renderer && g_renderer->save) g_renderer->save(1);
         svc_core_exit();
         jit_report();
-        nvn_trace_report();
+        kernel_core_report();
         saved = 1;
     }
     pm_unlock(&lock);
 }
 
 /* ---- the frontend's loop ---- */
+
+static void handover_write(void); /* ExecuteProgram's hand-over, written as the program ends */
 
 /* this long without a new frame is worth a line and a dump; and without progress on the shader loading screen, a
    line (prepare_wait) */
@@ -504,9 +612,9 @@ static void write_threads(u64 second) {
     f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "second %llu, frames %d\n", (unsigned long long)second, __atomic_load_n(&g_frames, __ATOMIC_RELAXED));
-    tls_log_redirect = f; /* this thread's lines only: the others keep the log */
+    t_plat.log_redirect = f; /* this thread's lines only: the others keep the log */
     kernel_dump_threads();
-    tls_log_redirect = NULL;
+    t_plat.log_redirect = NULL;
     fclose(f);
 }
 
@@ -533,14 +641,16 @@ static void frontend_loop(void) {
     u64 tick = 0, next = plat_ns(), now, changed = next, rate_at = next;
     int frames = 0, stalls = 0, rate_frames = 0;
     while (!g_quit) {
-        int shown;
-        u64 phase = plat_ns();
+        int shown, paused;
         SNX_ZONE(z_frontend, "frontend tick");
         video_poll();
-        phase = frontend_phase("SDL events/controllers", phase);
-        hid_update();
-        vi_vsync_tick();
-        phase = frontend_phase("HID/vsync publication", phase);
+        options_tv_mode_update();
+        /* the game's input and its display's vsync are guest work, which a pause holds back with the rest */
+        paused = game_paused();
+        if (!paused) {
+            hid_update();
+            vi_vsync_tick();
+        }
         if (++tick % 60 == 0) {
             ini_poll(0);
             inkypaint_presence_tick();
@@ -566,10 +676,17 @@ static void frontend_loop(void) {
             last_ns = now_ns;
         }
 #endif
+        pause_unattended();
+        state_poll();
         /* here and not on the GPU thread, where writing the pipeline cache would hold up every channel */
-        if (tick % 300 == 0) maintenance_request();
-        if (tick % 900 == 0) write_threads(tick / VI_REFRESH_HZ);
-        frontend_phase("maintenance/thread diagnostics", phase);
+        if (tick % 300 == 0) {
+            save_hints();
+            if (g_renderer->save) g_renderer->save(0);
+            plat_crash_handler_check(); /* a driver may take the crash filter once its device is up */
+        }
+        /* Walking every guest stack is diagnostic work, not a normal frontend tick. Real stalls still dump below;
+           a verbose run explicitly opts into periodic snapshots. */
+        if (tick % 900 == 0 && g_settings.log_level >= 2) write_threads(tick / VI_REFRESH_HZ);
         now = plat_ns();
         shown = __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
         /* the pace the game is shown at, in the log every five seconds: a phone has no overlay to read it from */
@@ -586,7 +703,8 @@ static void frontend_loop(void) {
             }
 #endif
         }
-        if (shown != frames) {
+        /* a paused game shows nothing new, and isn't stalled; nor is one that waits for the keyboard's box */
+        if (shown != frames || paused || overlay_keyboard_shown()) {
             frames = shown;
             changed = now;
         } else if (now - changed >= STALL_NS && stalls < 4) {
@@ -608,6 +726,7 @@ static void frontend_loop(void) {
     ini_poll(1); /* the settings the game's menu changed, even over an edit of the file */
     inkypaint_presence_exit(); /* on the thread that writes it */
     snx_save_before_exit();
+    handover_write();
     LOG("Exit.\n");
     snx_tracy_shutdown();
     plat_exit_now(0);
@@ -808,14 +927,109 @@ static int runtime_key_options(int* argc, char** argv, char** keys, char** title
     return 0;
 }
 
+/* ---- a collection's programs: ExecuteProgram's hand-over (game_ini.h's SnxNext) */
+
+/* the hand-over this program took as it started, in g_next: 1, 0 for none (the system started it), -1 for a file that
+   is not one, g_next_why saying why */
+static SnxNext g_next;
+static int g_next_taken;
+static unsigned long g_next_serial; /* the one taken's, which the next hand-over follows */
+static char g_next_why[512];
+/* g_exedir as a folder's path, without its last separator */
+static void exe_folder(char* out, size_t size) {
+    size_t n;
+    snprintf(out, size, "%s", g_exedir[0] ? g_exedir : ".");
+    n = strlen(out);
+    while (n > 1 && is_separator(out[n - 1])) out[--n] = 0;
+}
+/* <game>.next in the game's folder, read and taken away when it names this program, before anything reads the game's
+   files: what the program that ended for it handed over. One naming another program is left for that one */
+static void handover_take(void) {
+    char folder[sizeof g_exedir], path[sizeof g_exedir + 300];
+    const char* leaf;
+    exe_folder(folder, sizeof folder);
+    for (leaf = folder + strlen(folder); leaf > folder && !is_separator(leaf[-1]); leaf--) continue;
+    if (snx_path_format(path, sizeof path, "%s/%s.next", folder, leaf)) return;
+    g_next_taken = snx_next_read(path, &g_next, g_next_why, sizeof g_next_why);
+    if (g_next_taken > 0 && strcmp(g_next.program, g_exename)) { /* another's */
+        snprintf(g_next_why, sizeof g_next_why,
+                 "%s hands over to the program %s, and this one is %s: it is left for it", path, g_next.program,
+                 g_exename);
+        snx_next_free(&g_next);
+        g_next_taken = 0;
+        return;
+    }
+    if (g_next_taken && remove(path))
+        snprintf(g_next_why + strlen(g_next_why), sizeof g_next_why - strlen(g_next_why), "%s%s could not be removed",
+                 g_next_why[0] ? "; " : "", path);
+}
+/* what the program that started this one handed over, to am and acc, before the game's first thread; said */
+static void handover_give(void) {
+    if (g_next_why[0]) WARN("game: %s\n", g_next_why);
+    if (g_next_taken > 0 && g_next.index != g_program)
+        WARN("game: the hand-over names program %d, and this program, %s, is %d: GetPreviousProgramIndex answers %d "
+             "all the same\n",
+             g_next.index, g_exename, g_program, g_next.previous);
+    am_handover_in(g_program, g_next_taken > 0 ? &g_next : NULL);
+    if (g_next_taken > 0) g_next_serial = g_next.serial;
+    if (g_next_taken > 0)
+        LOG("game: program %d, started by program %d: %u storage%s in the user channel, its open user %s\n", g_program,
+            g_next.previous, (unsigned)g_next.count, g_next.count == 1 ? "" : "s",
+            g_next.context ? "stored for it" : "not stored");
+    snx_next_free(&g_next);
+}
+/* the program of index that plays for this game: its checked update's (addons=) when made beside it, else its own;
+   1, else 0 for a game named by no title ID, which numbers no programs */
+static int program_named(int index, char* out, size_t size) {
+    SnxAddon* list = (SnxAddon*)snx_alloc(SNX_ADDONS_MAX * sizeof *list);
+    size_t count = snx_addons_parse(g_settings.game_addons, g_gamename, list, SNX_ADDONS_MAX), i;
+    char update[32] = "", code[sizeof g_exedir + 320];
+    SnxU64 own = 0;
+    snx_title_parse(g_gamename, &own);
+    for (i = 0; i < count; i++)
+        if (snx_addon_kind(own, list[i].id) == SNX_ADDON_UPDATE) memcpy(update, list[i].entry, sizeof update);
+    free(list);
+    if (update[0] && !snx_program_name(g_gamename, update, index, out, size) &&
+        !snx_path_format(code, sizeof code, "%s%s" MODULE_SUFFIX, g_exedir, out) && snx_is_file(code))
+        return 1;
+    return !snx_program_name(g_gamename, NULL, index, out, size);
+}
+void snx_program_end(void) { g_quit = 1; }
+/* The program ExecuteProgram asked for (am.c), once this one has saved what it saves at exit: its hand-over into
+   <game>.next in the game's folder, for the launcher that started this program to start it */
+static void handover_write(void) {
+    SnxNext next = {0};
+    char folder[sizeof g_exedir], *path;
+    if (am_handover_out(&next) < 0) return;
+    if (!program_named(next.index, next.program, sizeof next.program)) {
+        WARN("game: program %d is asked for, and %s is named by no title ID, which numbers an application's "
+             "programs: none starts\n",
+             next.index, g_gamename);
+        snx_next_free(&next);
+        return;
+    }
+    next.serial = g_next_serial + 1;
+    exe_folder(folder, sizeof folder);
+    path = snx_next_path(folder, g_gamename);
+    if (!snx_next_write(path, &next))
+        LOG("game: program %d hands over to program %d, %s (%u storage%s in the user channel, its open user %s), in %s: "
+            "the launcher that started this one starts it; run alone, it is %s --game=%s/%s\n",
+            next.previous, next.index, next.program, (unsigned)next.count, next.count == 1 ? "" : "s",
+            next.context ? "stored" : "not stored", path, g_gamename, folder, next.program);
+    free(path);
+    snx_next_free(&next);
+}
+
 int snx_main(int argc, char** argv) {
     char module[sizeof g_exedir + sizeof g_exename + 16], ini[sizeof g_confdir + sizeof g_exename + 8];
-    char base[sizeof g_exename];
+    char base[sizeof g_exename], shown[0x200], why[sizeof g_datadir + 0x300];
     char *keys = NULL, *title_keys = NULL;
     const char *game, *title;
     const SnxModule* mod;
+    u64 entry = 0; /* the main thread's, in the module as it runs (nce_module) */
     int status, i;
     hle_init(); /* before anything, the options included, touches g_hle */
+    nvn_init(); /* and g_nvn */
     /* The driver's dump-play options also belong to the runtime when it reads the dump in place. */
     status = runtime_key_options(&argc, argv, &keys, &title_keys);
     if (status) {
@@ -856,6 +1070,8 @@ int snx_main(int argc, char** argv) {
              "/Frameworks/InkypaintGame.framework/InkypaintGame");
 #endif
     name_game(game ? game : program_path(argv[0]));
+    handover_take(); /* before anything the program reads, its code included: a program that fails takes it all the
+                        same, and its launcher starts nothing more */
     snprintf(module, sizeof module, "%s%s%s", g_exedir, g_exename, MODULE_SUFFIX);
     if (argc == 1 && !snx_module_static && snx_menu && snx_launcher_name(g_exename) && !snx_is_file(module)) {
         status = open_menu(argv[0]);
@@ -863,6 +1079,9 @@ int snx_main(int argc, char** argv) {
     }
     /* the game's errors in its log, where a fatal's "the line before" is: a game's process on Android has no stderr */
     snx_error_sink(log_error_line);
+    /* the guest's address space before the game's code, which would take a share of a small one: a pack's arena with its
+       write alias leaves an iOS app's 13 GiB or so no run of the 5 GiB the guest needs */
+    mem_reserve();
     /* the code before anything is written: a mistyped --game leaves no .ini and no log behind */
     mod = load_module(module);
     if (mod->abi != SNX_ABI) {
@@ -896,19 +1115,28 @@ int snx_main(int argc, char** argv) {
     hints_init();
     plat_install_crash_handler();
     clock_start();
-    g_mod = mod; /* from here the log is a file, in the state folder */
-    title = mod->title && mod->title[0] ? mod->title : g_exename;
+    mod = g_mod = nce_module(mod, &entry); /* from here the log is a file, in the state folder */
+    title = game_shown(mod->title && mod->title[0] ? mod->title : g_exename, shown, sizeof shown, why, sizeof why);
 #if defined(SNX_TRACY)
     if (g_settings.tracy_profiler) g_opt_tracy_client = 1; /* the .ini's Debug section asks for the client */
 #endif
     /* the header the log summary reads (common/utilities/logscan.c): no folder in it, since players attach the log to
        public reports and the folder names their account */
     LOG("ScarletNX - %s\n", title);
-    LOG("build: %s\n", snx_build_info());
+    LOG("build: %s\n", snx_build_log_line());
     {
         char sys[384];
         plat_system_info(sys, sizeof sys);
         LOG("system: %s\n", sys);
+    }
+    {
+        char list[2048];
+        if (options_settings(list, sizeof list)) LOG("settings: %s\n", list);
+    }
+    {
+        char list[HUD_DEBUG_MAX];
+        if (options_debug(INI_CHANGED_DEFAULT, list, sizeof list))
+            LOG("debug: %s; shown at the top of the picture while the game runs\n", list);
     }
     /* after the header, so the client's own lines do not come before it and a capture that cannot start still leaves
        a log: it is asked for by a setting, and a run without it is better than no run */
@@ -923,11 +1151,20 @@ int snx_main(int argc, char** argv) {
         LOG("gdb: the code the JIT compiles is named to GDB (gdb_jit=1): it stops the game for each compile while "
             "attached\n");
     }
-    if (g_addon) LOG("game: the update of the game in %s, with its settings and saves\n", base);
-    LOG("startup: configuring LLVM\n");
+    if (g_program)
+        LOG("game: program %d of the application in %s, with the game's settings and saves%s\n", g_program, base,
+            g_addon ? ", its update's patch of it" : "");
+    else if (g_addon)
+        LOG("game: the update of the game in %s, with its settings and saves\n", base);
+    if (why[0]) LOG("game: %s\n", why);
     snx_ir_slp_vectorizer(g_settings.slp_vectorizer); /* before the JIT's first compile too */
+    snx_ir_fpsr_flags(g_settings.fpsr_flags);
+    snx_ir_volatile_memory(g_settings.volatile_load_stores);
+    snx_ir_diagnostics(g_settings.ir_stats, g_settings.ir_dump_pc);
+    snx_ir_branch_profile(g_settings.ir_branch_profile);
 
     fs_init(keys, title_keys); /* the npdm is read through it, and mem_init's layout comes before */
+    npdm_layout(); /* the address space type's layout, before mem_init sizes its blocks in it */
     free(keys);
     free(title_keys);
     keys = title_keys = NULL;
@@ -936,6 +1173,10 @@ int snx_main(int argc, char** argv) {
 #endif
     LOG("startup: reserving guest memory\n");
     mem_init();
+    if (!g_settings.memory_fit_mode) { /* Auto, before the game allocates: what the process holds is the runtime's */
+        SnxU64 available = 0, footprint = snx_footprint();
+        mem_fit(snx_memory_available(&available) && footprint, available, footprint);
+    }
     kernel_init();
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
@@ -943,11 +1184,13 @@ int snx_main(int argc, char** argv) {
     load_hints();
     LOG("startup: loading game executables\n");
     if (loader_load()) fatal("Could not load the game executables. See the .log for details.");
+    nce_init(); /* the patches of native code, before the hooks take their functions */
     kernel_load_symbols();
-    nvn_trace_init();
-    /* after the trace, which says whether calls must go through the slots it wraps. The JIT compiles A64: a 32-bit
+    hook_install(); /* before NVN, which takes what a slot holds, and the JIT, which reads the slots */
+    nvn_loader_init();
+    /* after NVN, which says whether calls must go through the slots it takes. The JIT compiles A64: a 32-bit
        game's blocks are arm.c's, and its hints are A32 block keys the JIT must not warm-compile */
-    if (!g_arm_mod) jit_init();
+    if (!g_arm_mod && !nce_on()) jit_init();
     inkypaint_display_init();
     inkypaint_graphics_init();
     inkypaint_framerate_init();
@@ -957,12 +1200,21 @@ int snx_main(int argc, char** argv) {
     inkypaint_calltrace_init(); /* last: it wraps every slot, the hooks above too */
     read_npdm();
     svc_core_init();
+    handover_give();
     {
         char version[16];
         am_display_version(version);
         LOG("game: %016llx, version %s\n", (unsigned long long)g_hle.kernel.title_id, version);
     }
     svc_fs_init();
+    { /* save_layout=global's saves, in the data folder's save/: after the users (svc_core_init) and the title */
+        char *data = snx_menu_dir(g_exedir[0] ? g_exedir : ".", SNX_USER_DATA),
+             *saves = data ? snx_path_join(data, "save") : NULL;
+        if (!saves) fatal("Out of memory finding the saves folder");
+        fs_saves_init(saves);
+        free(saves);
+        free(data);
+    }
     svc_hid_init();
     svc_vi_init();
     svc_pl_init();
@@ -975,6 +1227,8 @@ int snx_main(int argc, char** argv) {
         if (addons[0]) LOG("game: played with %s\n", addons);
         video_init(title, addons);
     }
+    /* the log's line on the host's power state, and the mode docked's Auto picks, before the game's first thread */
+    options_tv_mode_start();
     if (g_settings.profiler) {
 #if defined(_WIN32)
         plat_prof_start();
@@ -984,9 +1238,7 @@ int snx_main(int argc, char** argv) {
 #endif
     }
     prepare_wait(title);
-    if (!g_quit)
-        kernel_run_main(mod->mods[0].base + mod->mods[0].text_off, mod->main_stack, (int)mod->main_prio,
-                        (int)mod->main_core);
+    if (!g_quit) kernel_run_main(entry, mod->main_stack, (int)mod->main_prio, (int)mod->main_core);
     frontend_loop();
     status = 0;
 done:

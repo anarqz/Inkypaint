@@ -5,7 +5,9 @@
 #include "gui/main.c"
 #define SNX_SCREEN_TEST "gui_sdl.c"
 #include "gui_screen.h"
+#include "common/cpu/aarch64/cpu.h" /* SNX_ABI, which a save state names */
 #include <assert.h>
+#include <miniz.h> /* Share Log's zip, read back */
 #ifdef _WIN32
 #include "win32_crash.h"
 #include <windows.h> /* the queue's recompile's priority class */
@@ -17,7 +19,7 @@
 #include <unistd.h>       /* a cheats folder it may not write */
 #endif
 /* app.ini as the menu writes it: its head, and the Games options' lines that end [app], at their defaults */
-#define APP_INI_HEAD   "; Settings > App and Games' View in the launcher, as they were left\n[app]\n"
+#define APP_INI_HEAD "; Settings > App and Games' View in the launcher, as they were left\n[app]\n"
 #define GAMES_DEFAULTS                                                                                                 \
     "recent_games = on\ngames_dumps = on\ngames_sort = title\ngames_view = list\ngames_icons = medium\n"
 /* the default theme's colours, as the checks below name them */
@@ -25,6 +27,57 @@ static const SDL_Color normal = {220, 220, 220, 255}, yellow = {255, 255, 0, 255
                        pink = {255, 85, 255, 255}, black = {0, 0, 0, 255};
 
 /* the question's box and its choices, as the theme places them (ask_place) */
+/* the file Share Log's message names ("<file> is in <folder>, opened", or "; " and why it did not open), owned; NULL
+   for none */
+static char* shared_path(const App* app) {
+    const char *in = strstr(app->message, " is in "), *end;
+    char *leaf, *folder, *path;
+    if (!in) return NULL;
+    end = strstr(in + 7, ", opened");
+    if (!end) end = strstr(in + 7, "; ");
+    if (!end) return NULL;
+    leaf = snx_format("%.*s", (int)(in - app->message), app->message);
+    folder = snx_format("%.*s", (int)(end - in - 7), in + 7);
+    path = snx_path_join(folder, leaf);
+    free(leaf);
+    free(folder);
+    return path;
+}
+/* a run's output as the launcher keeps it in run_log: its command, then the runtime's lines, CRLF as on Windows, the
+   one naming the game log it made (SNX_LOG_WRITTEN, by its absolute path) when log is not NULL, and how it ended. 0
+   when written */
+static int run_kept(const char* run_log, const char* program, const char* log, int status) {
+    char *full = log ? snx_absolute(log) : NULL, *named = full ? snx_format(SNX_LOG_WRITTEN "%s\r\n", full) : NULL;
+    char* text = snx_format("$ scarletnx %s --fullscreen=0\nScarletNX - a game\r\n%s%s\n[ended, status %d]\n", program,
+                            named ? named : "", status ? "*** Crash: signal 11 ***\r\n" : "Exit.\r\n", status);
+    int failed = (log && !named) || !text || snx_write_file(run_log, text, strlen(text));
+    free(text);
+    free(named);
+    free(full);
+    return failed;
+}
+/* the file named name of the zip at path, as text, owned; NULL when it has none */
+static char* zip_text(const char* path, const char* name) {
+    size_t size = 0, n = 0;
+    unsigned char* bytes = path ? snx_read_file(path, &size) : NULL;
+    mz_zip_archive zip;
+    char *data = NULL, *text = NULL;
+    mz_zip_zero_struct(&zip);
+    if (bytes && mz_zip_reader_init_mem(&zip, bytes, size, 0)) {
+        data = (char*)mz_zip_reader_extract_file_to_heap(&zip, name, &n, 0);
+        mz_zip_reader_end(&zip);
+    }
+    if (data) text = snx_format("%.*s", (int)n, data);
+    mz_free(data);
+    free(bytes);
+    return text;
+}
+/* the launcher's log of today in folder (gui_log_console_name), owned */
+static char* console_in(const char* folder) {
+    char name[64];
+    gui_log_console_name(name, sizeof name);
+    return snx_path_join(folder, name);
+}
 static void ask_boxes(App* app, GuiRect* r, GuiChoices* choices) {
     ask_place(app, choices);
     *r = choices->box;
@@ -37,6 +90,61 @@ static void key(App* app, SDL_Keycode code) {
     while (SDL_PollEvent(&e)) event(app, &e);
 }
 /* a finger down at pixel x, y of the render and lifted at to_x, to_y, as SDL gives it: 0 to 1 across the window */
+/* Share Log pressed on the menu, and choice i of its box taken: 0 the zip, 1 the log, 2 the logs' folder */
+static void share_pick(App* app, int i) {
+    key(app, SDLK_RETURN);
+    assert(app->picks_shown && app->picks_of == GUI_PICKS_SHARE && app->picks.count == 3 && !app->picks.focus);
+    for (int k = 0; k < i; ++k) key(app, SDLK_DOWN);
+    key(app, SDLK_RETURN);
+    assert(!app->picks_shown);
+}
+/* Enter on a Folders row, and choice i of its box taken: 0 Open Folder, then Change Folder and Reset to Default on a
+   place; Remove from Library on an Extra (2 on a dumps one, after its Subfolders) */
+static void folder_pick(App* app, int i) {
+    int x, y;
+    key(app, SDLK_RETURN);
+    assert(app->picks_shown && app->picks_of == GUI_PICKS_FOLDER && app->pick_row == app->editor.row &&
+           i < app->picks.count && !app->picks.focus);
+    render(app); /* drawn over the form, its first choice in focus */
+    assert(find_text(app, "Open Folder", yellow, 1, &x, &y));
+    for (int k = 0; k < i; ++k) key(app, SDLK_DOWN);
+    key(app, SDLK_RETURN);
+    assert(!app->picks_shown);
+}
+/* Enter on a dumps library row, then its Subfolders taken: the box stays, drawn, the mark before it the other way */
+static void subfolders_pick(App* app) {
+    char before[96];
+    int x, y;
+    key(app, SDLK_RETURN);
+    assert(app->picks_shown && app->picks_of == GUI_PICKS_FOLDER && app->pick_row == app->editor.row);
+    key(app, SDLK_DOWN);
+    snprintf(before, sizeof before, "%s", pick_label(app, 1));
+    assert(!strcmp(before, "(*) Subfolders") || !strcmp(before, "( ) Subfolders"));
+    key(app, SDLK_RETURN);
+    assert(app->picks_shown && app->picks.focus == 1 &&
+           !strcmp(pick_label(app, 1), before[1] == '*' ? "( ) Subfolders" : "(*) Subfolders"));
+    { /* (*) while its subfolders' games are listed */
+        int at, group;
+        bool on =
+            folder_row(app, app->pick_row, &at, &group) == GUI_ROW_DUMPS ? !app->dumps_shallow : app->folders_deep[at];
+        assert(!strcmp(pick_label(app, 1), on ? "(*) Subfolders" : "( ) Subfolders"));
+    }
+    render(app);
+    assert(find_text(app, pick_label(app, 1), yellow, 1, &x, &y));
+    key(app, SDLK_ESCAPE);
+    assert(!app->picks_shown);
+}
+/* show_folder's URL, which the tests keep instead of opening a file manager on the machine */
+static char g_opened[4096];
+static bool record_url(const char* url) {
+    snprintf(g_opened, sizeof g_opened, "%s", url);
+    return true;
+}
+/* a system whose file manager does not open */
+static bool refuse_url(const char* url) {
+    (void)url;
+    return SDL_SetError("no file manager here");
+}
 static void swipe_px(App* app, int x, int y, int to_x, int to_y) {
     SDL_Event e = {0};
     float wx, wy;
@@ -51,6 +159,20 @@ static void swipe_px(App* app, int x, int y, int to_x, int to_y) {
     event(app, &e);
     e.type = SDL_EVENT_FINGER_UP;
     assert(SDL_RenderCoordinatesToWindow(app->renderer, (float)to_x + 0.5f, (float)to_y + 0.5f, &wx, &wy));
+    e.tfinger.x = wx / (float)w;
+    e.tfinger.y = wy / (float)h;
+    event(app, &e);
+}
+/* a finger's event (down, motion, up) at render pixel x, y; finger 7, as swipe_px's */
+static void finger_px(App* app, SDL_EventType type, int x, int y) {
+    SDL_Event e = {0};
+    float wx, wy;
+    int w, h;
+    layout(app);
+    SDL_GetWindowSize(app->window, &w, &h);
+    assert(SDL_RenderCoordinatesToWindow(app->renderer, (float)x + 0.5f, (float)y + 0.5f, &wx, &wy));
+    e.type = type;
+    e.tfinger.fingerID = 7;
     e.tfinger.x = wx / (float)w;
     e.tfinger.y = wy / (float)h;
     event(app, &e);
@@ -106,6 +228,20 @@ static SDL_Color pixel(App* app, float x, float y) {
     return out;
 }
 static int same_colour(SDL_Color a, SDL_Color b) { return a.r == b.r && a.g == b.g && a.b == b.b; }
+/* the scroll bar of a list (a GUI_LIST_* or a GuiChoicesOf) drawn the last frame; NULL for none */
+static const GuiBar* bar_of(const App* app, int list) {
+    for (int i = 0; i < app->nbars; ++i)
+        if (app->bars[i].list == list) return &app->bars[i];
+    return NULL;
+}
+/* the font's slots cut to n and emptied (GuiFontSlots), as a renderer of small textures leaves fewer */
+static void font_slots(App* app, int n) {
+    GuiFontSlots* f = app->glyphs;
+    f->slots = n;
+    f->tick = 0;
+    for (int i = 0; i < GUI_GLYPH_SLOTS; ++i) f->slot[i].glyph = -1, f->slot[i].used = 0;
+    memset(f->slot_of, 0, (size_t)gui_wide_letters() * sizeof *f->slot_of);
+}
 /* the menu's item i's box, as drawn (its row past the cursor); none while it is scrolled out */
 static GuiRect menu_entry_box(const App* app, const GuiMenuBoxes* m, int item) {
     size_t first = m->lists[UI_MENU_ENTRIES].first;
@@ -201,20 +337,28 @@ static GuiRect row_box(App* app, int row, bool right) {
 static void text_px_is_at(int line, App* app, int x0, int y0, const char* text, SDL_Color color, SDL_Color back) {
     SDL_Surface* image = SDL_RenderReadPixels(app->renderer, NULL);
     int half = app->half ? app->half : 2 * app->scale; /* the letters' size, in halves of a cell */
+    const char *at = text, *was = text;
+    uint32_t point;
     assert(image);
-    for (int i = 0; text[i]; ++i)
-        for (int y = 0; y < 16; ++y)
-            for (int x = 0; x < 8; ++x) {
-                Uint8 r, g, b, a;
-                int px = x0 + font_px(i * 8 + x, half), py = y0 + font_px(y, half);
-                assert(SDL_ReadSurfacePixel(image, px, py, &r, &g, &b, &a));
-                bool ink = (gui_vga_font[(unsigned char)text[i] * 16 + y] & (0x80 >> x)) != 0;
-                SDL_Color want = ink ? color : back;
-                if ((y == 15 && !ink) || (r == want.r && g == want.g && b == want.b)) continue;
-                fprintf(stderr, "gui_sdl.c:%d: \"%s\" from %d,%d: '%c' at %d,%d is %02x%02x%02x, not %02x%02x%02x\n",
-                        line, text, x0, y0, text[i], px, py, r, g, b, want.r, want.g, want.b);
-                assert(!"the text drawn");
-            }
+    /* i: the column, a wide letter's or an icon's halves two; a byte no UTF-8 character starts with is CP437's own
+       ("\xfe", which the menu draws for U+25A0) */
+    for (int i = 0; (point = gui_utf8_step(&at)) != 0; was = at)
+        for (int c = point == 0xFFFD && at == was + 1 ? (unsigned char)*was : gui_menu_glyph(point),
+                 n = gui_glyph_cols(c), half_of = 0;
+             half_of < n; ++half_of, ++i)
+            for (int y = 0; y < 16; ++y)
+                for (int x = 0; x < 8; ++x) {
+                    Uint8 r, g, b, a;
+                    int px = x0 + font_px(i * 8 + x, half), py = y0 + font_px(y, half);
+                    assert(SDL_ReadSurfacePixel(image, px, py, &r, &g, &b, &a));
+                    bool ink = (font_rows(c + half_of)[y] & (0x80 >> x)) != 0;
+                    SDL_Color want = ink ? color : back;
+                    if ((y == 15 && !ink) || (r == want.r && g == want.g && b == want.b)) continue;
+                    fprintf(stderr,
+                            "gui_sdl.c:%d: \"%s\" from %d,%d: U+%04X at %d,%d is %02x%02x%02x, not %02x%02x%02x\n",
+                            line, text, x0, y0, (unsigned)point, px, py, r, g, b, want.r, want.g, want.b);
+                    assert(!"the text drawn");
+                }
     SDL_DestroySurface(image);
 }
 /* the same in the foot's letters */
@@ -326,9 +470,7 @@ static bool same_pixels(const SDL_Surface* a, const SDL_Surface* b) {
     return true;
 }
 /* the launcher's gdbstub on or off */
-static void launcher(App* app, bool on) {
-    assert(gui_settings_set(&app->settings, "gdbstub", on ? "on" : "off"));
-}
+static void launcher(App* app, bool on) { assert(gui_settings_set(&app->settings, "gdbstub", on ? "on" : "off")); }
 /* the focus on the game of Games named name, its page shown */
 static void focus_game(App* app, const char* name) {
     size_t i = 0;
@@ -340,6 +482,11 @@ static void focus_game(App* app, const char* name) {
     app->browser.selected = app->browser.head + i % app->browser.page_size;
 }
 static void finish(App* app, int status) {
+    /* the fake driver's game run waits for this, so the menu has shown it running before it ends: without it the
+       process could exit before the test's first pump, which made compile_first fail now and then */
+    const char* argv_file = getenv("SNX_TEST_ARGV");
+    char* go = argv_file ? snx_format("%s.go", argv_file) : NULL;
+    if (go) { assert(!snx_write_file(go, "", 0)); }
     assert(app->menu.running && !app->finished && !app->aborting && !app->abnormal_exit);
     int selected = app->menu.selected;
     Uint64 until = SDL_GetTicks() + 10000;
@@ -380,6 +527,10 @@ static void finish(App* app, int status) {
     /* the item the run was started from has the focus again */
     assert(app->menu.selected == selected && setting_is(app, "fullscreen", "1"));
     render(app);
+    if (go) {
+        remove(go);
+        free(go);
+    }
 }
 /* the queue's recompile running, through to its end as pump reads it: how it ended (OK for status 0, else FAILED) on its
    row, its output kept; then ESC on the Recompile tab, back to Games, the line seen and gone with the tab, and the menu
@@ -512,6 +663,13 @@ static const SnxPadShape* drawn(const App* app, int id, int kind, int style) {
     }
     return NULL;
 }
+/* whether SDL's HIDAPI starts here at all, as it needs libudev or libusb: a reference taken and given back, which costs
+   nothing while the menu holds one (pads_hold) */
+static bool hid_starts(void) {
+    if (SDL_hid_init() < 0) return false;
+    SDL_hid_exit();
+    return true;
+}
 /* the page's events as the loop gets them, after the virtual pad's changes */
 static void pads(App* app) {
     SDL_Event e;
@@ -561,7 +719,7 @@ static void players_view(App* app) {
     assert(row_of(app, setting_row(app, "gamepad_swap_ab")) == 1 &&
            row_of(app, setting_row(app, "gamepad_p1_map")) < 0);
     render(app);
-    shows(app, "- Player", yellow); /* focused */
+    shows(app, "-    Player", yellow); /* focused */
     /* Right: player 1, its own rows and the dead zone; no every player's Swap A/B, Vibration or Button map */
     key(app, SDLK_RIGHT);
     assert(app->player == 1 && app->view_count == 5 && !strcmp(app->settings.values[setting_of(app, 0)].text, "< 1 >"));
@@ -585,7 +743,7 @@ static void players_view(App* app) {
         assert(app->device_listen && strstr(app->editor.note, "Press a button on player 1's controller"));
         key(app, SDLK_ESCAPE);
         assert(!app->device_listen && !gui_settings_value(&app->settings, "gamepad_p1_device") &&
-               app->form == GUI_FORM_GROUP && !SDL_WasInit(SDL_INIT_GAMEPAD));
+               app->form == GUI_FORM_GROUP && !SDL_WasInit(SDL_INIT_GAMEPAD) && app->hid_held == hid_starts());
         key(app, SDLK_RETURN);
         assert(SDL_InitSubSystem(SDL_INIT_JOYSTICK)); /* the pads stay between the waits, as real ones do */
         SDL_INIT_INTERFACE(&d);
@@ -615,6 +773,70 @@ static void players_view(App* app) {
         SDL_CloseJoystick(j2);
         assert(SDL_DetachVirtualJoystick(one) && SDL_DetachVirtualJoystick(two));
         SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+    }
+    /* a player's button map draws that player's pad, as the games give the pads their players: each in the order it
+       came, the player naming it, else the first naming none; one with none plugged in says so (#305's gap 8) */
+    {
+        SDL_VirtualJoystickDesc d;
+        SDL_JoystickID one, two;
+        char guid[33];
+        int map1 = setting_row(app, "gamepad_p1_map"), swap1 = setting_row(app, "gamepad_p1_swap_ab");
+        int map2 = setting_row(app, "gamepad_p2_map"), swap2 = setting_row(app, "gamepad_p2_swap_ab");
+        int row = app->editor.row;
+        assert(SDL_InitSubSystem(SDL_INIT_JOYSTICK));
+        SDL_INIT_INTERFACE(&d);
+        d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        d.vendor_id = 0x045e;
+        d.product_id = 0x02ea;
+        d.name = "One Pad";
+        one = SDL_AttachVirtualJoystick(&d);
+        d.product_id = 0x0b13;
+        d.name = "Two Pad";
+        two = SDL_AttachVirtualJoystick(&d);
+        assert(one && two);
+        open_pad_on(app, map2, map2, swap2, 2);
+        assert(app->gamepad && !strcmp(SDL_GetGamepadName(app->gamepad), "Two Pad") &&
+               !strcmp(app->pad.pad, "Two Pad"));
+        key(app, SDLK_ESCAPE);
+        open_pad_on(app, map1, map1, swap1, 1);
+        assert(app->gamepad && !strcmp(SDL_GetGamepadName(app->gamepad), "One Pad"));
+        key(app, SDLK_ESCAPE);
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(one), guid, sizeof guid);
+        assert(gui_settings_set(&app->settings, "gamepad_p2_device", guid)); /* player 2 names the first */
+        open_pad_on(app, map2, map2, swap2, 2);
+        assert(app->gamepad && !strcmp(SDL_GetGamepadName(app->gamepad), "One Pad"));
+        key(app, SDLK_ESCAPE);
+        open_pad_on(app, map1, map1, swap1, 1);
+        assert(app->gamepad && !strcmp(SDL_GetGamepadName(app->gamepad), "Two Pad"));
+        key(app, SDLK_ESCAPE);
+        { /* a second alike plugged in: the player naming its GUID with /2 takes it */
+            SDL_JoystickID three;
+            char second[40];
+            d.product_id = 0x02ea;
+            d.name = "One Pad";
+            three = SDL_AttachVirtualJoystick(&d);
+            assert(three);
+            snprintf(second, sizeof second, "%s/2", guid);
+            assert(gui_settings_set(&app->settings, "gamepad_p2_device", second));
+            open_pad_on(app, map2, map2, swap2, 2);
+            assert(app->gamepad && SDL_GetGamepadID(app->gamepad) == three);
+            key(app, SDLK_ESCAPE);
+            assert(SDL_DetachVirtualJoystick(three));
+        }
+        assert(gui_settings_set(&app->settings, "gamepad_p2_device", "03000000ffffffff0000000000000000"));
+        open_pad_on(app, map2, map2, swap2, 2);
+        assert(!app->gamepad && !strcmp(app->pad.note, "No controller plugged in is player 2's (its Controller: "
+                                                       "03000000ffffffff0000000000000000): the 2 there are other "
+                                                       "players'"));
+        key(app, SDLK_ESCAPE);
+        assert(gui_settings_set(&app->settings, "gamepad_p2_device", "") &&
+               !gui_settings_value(&app->settings, "gamepad_p2_device"));
+        assert(SDL_DetachVirtualJoystick(one) && SDL_DetachVirtualJoystick(two));
+        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+        assert(app->form == GUI_FORM_GROUP);
+        app->editor.row = row;
     }
     /* round: Left twice is 8 (no rows of its own here), Right twice back to 1 */
     app->editor.row = 0;
@@ -832,7 +1054,7 @@ static void button_map(App* app) {
         pad_start(app);
         snx_pad_screen_map(&app->pad, &shown);
         assert(app->pad.swap_ab && shown.bit[SNX_PAD_SOUTH] == 0 && shown.bit[SNX_PAD_EAST] == 1); /* A, B */
-        assert(gui_settings_set(&app->settings, "gamepad_swap_ab", ".ini"));
+        assert(gui_settings_set(&app->settings, "gamepad_swap_ab", "0")); /* its default: no pick */
         pad_start(app);
         assert(!app->pad.swap_ab);
     }
@@ -879,17 +1101,17 @@ static void button_map(App* app) {
         free(file);
         free(folder);
     }
-    /* ESC: back to the page's row, the pads closed */
+    /* ESC: back to the page's row, the pads closed and SDL's HIDAPI not (pads_hold) */
     key(app, SDLK_ESCAPE);
     assert(app->form == GUI_FORM_GROUP && app->page < 0 && app->editor.row == page - app->first);
-    assert(!app->pads_read && !SDL_WasInit(SDL_INIT_GAMEPAD));
+    assert(!app->pads_read && !SDL_WasInit(SDL_INIT_GAMEPAD) && app->hid_held == hid_starts());
     /* a map it cannot read is named, in the failure colour, and the page shows the labels' */
     assert(gui_settings_set(&app->settings, "gamepad_map", "south:Q"));
     assert(gui_settings_set(&app->settings, "gamepad_joycon_pair", "0")); /* and the Joy-Cons apart */
     key(app, SDLK_RETURN);
     assert(app->form == GUI_FORM_PAD && strstr(app->editor.note, "\"south:Q\" is not a control"));
     assert(!strcmp(SDL_GetHint(SDL_HINT_JOYSTICK_HIDAPI_COMBINE_JOY_CONS), "0"));
-    assert(gui_settings_set(&app->settings, "gamepad_joycon_pair", ".ini"));
+    assert(gui_settings_set(&app->settings, "gamepad_joycon_pair", "1")); /* its default: no pick */
     assert(app->pad.own.bit[SNX_PAD_SOUTH] == SNX_PAD_UNSET);
     render(app);
     {
@@ -918,6 +1140,54 @@ static void button_map(App* app) {
         free(db);
         free(folder);
     }
+}
+/* every section of settings.txt has its group's icon (group_icon, by group_title's name) and every page its row's
+   (page_icon), but Controllers' Player, a row that steps the player and opens none: one without is named */
+static void icons_named(void) {
+    size_t size;
+    char* text = (char*)snx_read_file(SNX_GUI_SETTINGS_TXT, &size);
+    const char* line;
+    int sections = 0, pages = 0;
+    assert(text && group_icon("App") != GUI_ICON_NONE);
+    icons_are();
+    for (line = text; line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
+        char name[64], rest[256];
+        const char* page;
+        if (sscanf(line, "section %63[^:]: %255[^\n]", name, rest) != 2) continue;
+        if (group_icon(group_title(name)) == GUI_ICON_NONE) {
+            fprintf(stderr, "settings.txt's section %s has no icon in main.c's group_icon\n", name);
+            assert(!"a group's icon");
+        }
+        ++sections;
+        for (page = strchr(rest, '/'); page; page = strchr(page + 1, '/')) {
+            char p[64];
+            assert(sscanf(page + 1, "%63[^,\t\n]", p) == 1);
+            if (strstr(p, "  ")) *strstr(p, "  ") = 0; /* the section's words after its tables: backend, launcher */
+            while (p[0] && p[strlen(p) - 1] == ' ') p[strlen(p) - 1] = 0;
+            if (!strcmp(p, "Player")) continue;
+            if (page_icon(p) == GUI_ICON_NONE) {
+                fprintf(stderr, "settings.txt's page %s of %s has no icon in main.c's page_icon\n", p, name);
+                assert(!"a page's icon");
+            }
+            ++pages;
+        }
+    }
+    assert(sections >= 10 && pages >= 3);
+    /* the User section is the users' form (users_fill), which shows its one setting: another row in its table would be
+       shown nowhere */
+    {
+        static const char head[] = "\ntable g_user_ini"; /* its line's end apart: a Windows checkout's is \r\n */
+        const char* table = strstr(text, head);
+        int rows = 0;
+        assert(table && (table[sizeof head - 1] == '\r' || table[sizeof head - 1] == '\n'));
+        for (line = strchr(table + 1, '\n') + 1; line && strncmp(line, "table ", 6) && strncmp(line, "section ", 8);
+             line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL)
+            rows += !strncmp(line, "setting ", 8);
+        if (rows != 1)
+            fprintf(stderr, "settings.txt's table g_user_ini has %d settings, where the User page shows one\n", rows);
+        assert(rows == 1);
+    }
+    free(text);
 }
 /* a running step's line ends in its progress as the theme says, a done one in OK */
 static void step_line(void) {
@@ -955,6 +1225,11 @@ static char* built_in_settings(void) {
     return snx_strdup("Display\tfullscreen\t0\tint\t0\t1\t1 = start in fullscreen\t\t0=0|1=1\n"
                       "Network\tbuilt_in\t0\tint\t0\t1\tOne the program's own list has\t\t0=Off|1=On\n");
 }
+/* a runtime's list with a Debug row, for the games run with one off its default */
+static char* debug_settings(void) {
+    return snx_strdup("Display\tfullscreen\t0\tint\t0\t1\t1 = start in fullscreen\t\t0=0|1=1\n"
+                      "Debug\tlog\t1\tint\t0\t2\tThe log's detail\tLog level\t0=0|1=1|2=2\n");
+}
 static int SDLCALL hang(void* unused) {
     (void)unused;
     for (;;) SDL_Delay(100);
@@ -982,16 +1257,31 @@ static void set_env(const char* name, const char* value) {
 #endif
     assert(!(value ? SDL_setenv_unsafe(name, value, 1) : SDL_unsetenv_unsafe(name)));
 }
-/* Settings > App's UI scale, its row in focus, made size through its box, then kept or not */
+/* name set to base/sub, base itself with no sub */
+static void set_env_path(const char* name, const char* base, const char* sub) {
+    char* path = sub ? snx_path_join(base, sub) : snx_strdup(base);
+    set_env(name, path);
+    free(path);
+}
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(SDL_PLATFORM_ANDROID) /* where the data folder is XDG's */
+/* path is base/sub, as the code joins them */
+static bool joined_is(const char* path, const char* base, const char* sub) {
+    char* expected = snx_path_join(base, sub);
+    bool same = path && !strcmp(path, expected);
+    free(expected);
+    return same;
+}
+#endif
+/* Settings > App's UI scale, its row in focus, made size through its dialog's OK, then kept or not */
 static void pick_size(App* app, int size, bool keep) {
     key(app, SDLK_RETURN);
-    assert(app->sizes_shown);
-    app->sizes.focus = size < 0 ? -size - 1 : size + 3;
+    assert(size_picking(app) && app->size_pick == app->menu.text_size);
+    app->size_pick = size;
     key(app, SDLK_RETURN);
-    assert(app->menu.text_size == size && app->confirm.shown && app->confirm.ask == GUI_ASK_TEXT);
-    if (keep) key(app, SDLK_RIGHT);
+    assert(app->menu.text_size == size && app->sizes_shown && app->size_until && app->sizes.focus == 1);
+    if (keep) key(app, SDLK_UP); /* Keep, over Back */
     key(app, SDLK_RETURN);
-    assert(!app->confirm.shown && !app->size_until && app->menu.text_size == (keep ? size : app->size_was));
+    assert(!app->sizes_shown && !app->size_until && app->menu.text_size == (keep ? size : app->size_was));
 }
 /* what the folders Games lists hold, as the watcher hashes them: a look of its own, here */
 static uint64_t stamp_now(App* app) {
@@ -1068,7 +1358,7 @@ static void view_box(App* app, const char* temporary) {
     cia = snx_path_join(app->games_dir, "gamma.cia"); /* in the dumps' group, with them */
     assert(!snx_mkdirs(dumps) && !snx_write_file(dump, "dump", 4) && !snx_write_file(cia, "cia", 3));
     app->recent = (GuiRecent){0};
-    assert(!gui_recent_add(&app->recent, game, GUI_SWITCH, 0));
+    assert(!gui_recent_add(&app->recent, game, GUI_SWITCH, 1)); /* a game, as Games opens one */
     go_tab(app, GUI_TAB_GAMES);
     assert(recent_on(app) && dumps_on(app) && app->browser.head == 1 && games_lists(app, "Dumps") &&
            games_lists(app, "beta dump.nsp") && games_lists(app, "gamma.cia") && games_lists(app, "alpha game"));
@@ -1211,6 +1501,101 @@ static void view_box(App* app, const char* temporary) {
         app->message[0] = 0;
     }
     games_defaults(app, false);
+    { /* dumps/'s subfolders: their dumps listed with dumps_subfolders on, its default, not with it off; its Folders
+         row says which */
+        char *sub = snx_path_join(dumps, "more"), *deep = snx_path_join(sub, "deep dump.nsp");
+        int row = folder_row_of(app, GUI_ROW_DUMPS, -1);
+        assert(!snx_mkdirs(sub) && !snx_write_file(deep, "dump", 4) && !app->dumps_shallow);
+        list_games(app);
+        open_folders(app, row);
+        assert(games_lists(app, "deep dump.nsp") && !strcmp(app->app_form.folder[row], "+ subfolders"));
+        app->dumps_shallow = true;
+        list_games(app);
+        open_folders(app, row);
+        assert(!games_lists(app, "deep dump.nsp") && games_lists(app, "beta dump.nsp") &&
+               !app->app_form.folder[row][0]);
+        app->dumps_shallow = false;
+        leave_editor(app);
+        assert(!snx_remove_tree(sub));
+        free(deep);
+        free(sub);
+    }
+    { /* dumps/ off the Library: Remove from Library asks first, then Games no longer lists its dumps, its row says
+         not listed, greyed, app.ini keeps it and a start makes it no more; Add to Library puts it back, made again */
+        int row = folder_row_of(app, GUI_ROW_DUMPS, -1);
+        char* kept;
+        size_t size;
+        UiRowInfo info = {0};
+        open_folders(app, row);
+        app->editor.row = row;
+        key(app, SDLK_RETURN);
+        assert(app->picks_shown && app->picks.count == 3 && !strcmp(pick_label(app, 2), "Remove from Library"));
+        key(app, SDLK_DOWN);
+        key(app, SDLK_DOWN);
+        key(app, SDLK_RETURN);
+        assert(app->confirm.shown && app->confirm.ask == GUI_ASK_FOLDER && strstr(app->ask_line, dumps) &&
+               strstr(app->ask_line, "no longer makes as it starts"));
+        key(app, SDLK_ESCAPE); /* Back: nothing changes */
+        assert(!app->confirm.shown && !app->dumps_off);
+        key(app, SDLK_DELETE); /* Del asks the same */
+        assert(app->confirm.shown && app->confirm.ask == GUI_ASK_FOLDER);
+        key(app, SDLK_DOWN);
+        key(app, SDLK_RETURN);
+        assert(!app->confirm.shown && app->dumps_off && !games_lists(app, "beta dump.nsp"));
+        assert(!strcmp(app->app_form.folder[row], "not listed") &&
+               strstr(app->editor.note, "removed from the library"));
+        assert(form_row_off(app, &app->editor, row));
+        assert(form_row_info(app, &app->editor, (size_t)row, form_labels(&app->editor), 0, &info) &&
+               (info.attr & UI_ATTR_OFF));
+        kept = (char*)snx_read_file(app->app_file, &size);
+        assert(kept && strstr(kept, "dumps_main = off\n"));
+        free(kept);
+        assert(!snx_remove_tree(dumps)); /* a start leaves it unmade */
+        dumps_make(app);
+        assert(!snx_is_dir(dumps));
+        app->editor.row = row; /* its box: Add to Library alone */
+        key(app, SDLK_RETURN);
+        assert(app->picks_shown && app->picks.count == 1 && !strcmp(pick_label(app, 0), "Add to Library"));
+        key(app, SDLK_RETURN);
+        assert(!app->dumps_off && snx_is_dir(dumps) && strstr(app->editor.note, "is in the Dumps Library again"));
+        kept = (char*)snx_read_file(app->app_file, &size);
+        assert(kept && strstr(kept, "dumps_main = on\n"));
+        free(kept);
+        leave_editor(app);
+    }
+    { /* the Recompiled Library's Main off it the same way: the fourth choice of its box, asked first; Games no longer
+         lists its games, its row says not listed, greyed, app.ini keeps it; Add to Library puts it back */
+        int row = folder_row_of(app, GUI_ROW_PLACE, GUI_PLACE_GAMES), i;
+        size_t before = 0, after = 0, size;
+        char* kept;
+        list_games(app);
+        for (i = 0; i < (int)app->games.count; ++i)
+            before += app->games.paths[i] && snx_path_within(app->games.paths[i], app->games_dir);
+        open_folders(app, row);
+        app->editor.row = row;
+        key(app, SDLK_RETURN);
+        assert(app->picks_shown && app->picks.count == 4 && !strcmp(pick_label(app, 3), "Remove from Library"));
+        for (i = 0; i < 3; ++i) key(app, SDLK_DOWN);
+        key(app, SDLK_RETURN);
+        assert(app->confirm.shown && app->confirm.ask == GUI_ASK_FOLDER && strstr(app->ask_line, app->games_dir) &&
+               strstr(app->ask_line, "new games go to an Extra of it"));
+        key(app, SDLK_DOWN);
+        key(app, SDLK_RETURN);
+        assert(!app->confirm.shown && app->recompiled_off && !strcmp(app->app_form.folder[row], "not listed"));
+        assert(strstr(app->editor.note, "new games go to an Extra") && form_row_off(app, &app->editor, row));
+        for (i = 0; i < (int)app->games.count; ++i)
+            after += app->games.paths[i] && snx_path_within(app->games.paths[i], app->games_dir);
+        assert(before && !after); /* none of its games listed */
+        kept = (char*)snx_read_file(app->app_file, &size);
+        assert(kept && strstr(kept, "recompiled_main = off\n"));
+        free(kept);
+        app->editor.row = row;
+        key(app, SDLK_RETURN);
+        assert(app->picks_shown && app->picks.count == 1 && !strcmp(pick_label(app, 0), "Add to Library"));
+        key(app, SDLK_RETURN);
+        assert(!app->recompiled_off && strstr(app->editor.note, "is in the Recompiled Library again"));
+        leave_editor(app);
+    }
     app->recent = was_recent;
     app->recent_file = was_recent_file;
     app->folder_count = was_folders;
@@ -1292,7 +1677,7 @@ static void grid_view(App* app, const char* temporary) {
         assert(!snx_write_file(icon, jpeg.data, (size_t)jpeg.size));
         free(icon);
     }
-    for (int i = 6; i >= 2; --i) assert(!gui_recent_add(&app->recent, games[i], GUI_SWITCH, 0));
+    for (int i = 6; i >= 2; --i) assert(!gui_recent_add(&app->recent, games[i], GUI_SWITCH, 1)); /* games */
     assert(!snx_mkdirs(dumps));
     for (int i = 0; i < 2; ++i) {
         char* dump = snx_format("%s/dump %c.nsp", dumps, 'x' + i);
@@ -1306,10 +1691,18 @@ static void grid_view(App* app, const char* temporary) {
     key(app, SDLK_V);
     render(app);
     shows(app, "- View          < List >", normal);
-    hides(app, "Icon size", normal); /* the grid's alone */
+    /* Icon size, the grid's: still there in the list, greyed, Enter on it saying why and changing nothing (#614) */
+    shows(app, "- Icon size     < Medium >", rgb(app->theme.soft));
     {
-        int shown_rows[GUI_VIEW_BOX_ROWS];
-        assert(view_rows(app, shown_rows) == GUI_VIEW_BOX_ROWS - 1 && shown_rows[4] == GUI_VIEW_SIDE);
+        int shown_rows[GUI_VIEW_BOX_ROWS], icons = app->options[GUI_OPTION_ICONS];
+        assert(view_rows(app, shown_rows) == GUI_VIEW_BOX_ROWS && shown_rows[GUI_OPTION_ICONS] == GUI_OPTION_ICONS &&
+               shown_rows[GUI_VIEW_BOX_ROWS - 1] == GUI_VIEW_SIDE);
+        app->options_focus = GUI_OPTION_ICONS;
+        key(app, SDLK_RETURN);
+        assert(app->options[GUI_OPTION_ICONS] == icons && !games_grid(app) &&
+               !strcmp(app->message, "Icon size is the grid's: View is List"));
+        app->options_focus = 0;
+        app->message[0] = 0;
     }
     for (int i = 0; i < 3; ++i) key(app, SDLK_DOWN);
     key(app, SDLK_RETURN);
@@ -1433,7 +1826,7 @@ static void grid_view(App* app, const char* temporary) {
     { /* F1's box says the grid's keys: the arrows go over the tiles, PgUp and PgDn by the lines */
         char said[1024];
         assert(strstr(screen_said(app, true, said, sizeof said), "Arrows: select.") &&
-               strstr(said, "PgUp/PgDown: page.") && !strstr(said, "Left/Right/PgUp/PgDown: page.") &&
+               strstr(said, "PgUp/PgDown: scroll.") && !strstr(said, "Left/Right/PgUp/PgDown: scroll.") &&
                strstr(said, "V: view."));
     }
     /* Right and Left: the row after and before, past a label; nothing past the first */
@@ -1502,15 +1895,15 @@ static void grid_view(App* app, const char* temporary) {
         SDL_Color page = rgb(app->theme.page), soft = rgb(app->theme.soft);
         SDL_SetRenderDrawColor(app->renderer, page.r, page.g, page.b, 255);
         SDL_RenderClear(app->renderer);
-        ui_draw_row(app, b, "Dumps", NULL, 0, UI_ATTR_LABEL | UI_ATTR_MORE_DOWN, false);
+        ui_draw_row(app, b, "Dumps", 0, NULL, 0, UI_ATTR_LABEL | UI_ATTR_MORE_DOWN, false);
         box = ui_row_box(app, b);
         text_px_is(app, box.x + box.w - cell_w(app), ui_text_y(app, box), "\x1f", soft, page);
         SDL_RenderClear(app->renderer);
-        ui_draw_row(app, b, "Dumps", NULL, 0, UI_ATTR_LABEL | UI_ATTR_MORE_UP | UI_ATTR_MORE_DOWN, false);
+        ui_draw_row(app, b, "Dumps", 0, NULL, 0, UI_ATTR_LABEL | UI_ATTR_MORE_UP | UI_ATTR_MORE_DOWN, false);
         text_px_is(app, box.x + box.w - 2 * cell_w(app), ui_text_y(app, box), "\x1e\x1f", soft, page);
     }
     /* big letters: the lines that show fewer than there are; the focus on the last game, the lines from a line's
-       first so it shows, the first lines scrolled out */
+       first so it shows, the first lines scrolled out, the last line at the bottom (the first cut where it is) */
     app->menu.text_size = 4;
     layout(app);
     app->browser.selected = app->browser.head + app->games.count - 1;
@@ -1519,6 +1912,8 @@ static void grid_view(App* app, const char* temporary) {
         size_t first = g.grid_lists[UI_GAMES_GRID_TILES].first, focus = g.grid_lists[UI_GAMES_GRID_TILES].focus;
         bool placed = false;
         ui_games_grid_flow(g.grid_rects, app->scale, UI_GAMES_GRID_TILES, &f);
+        f.area.y -= g.grid_lists[UI_GAMES_GRID_TILES].shift; /* as drawn */
+        f.area.h += g.grid_lists[UI_GAMES_GRID_TILES].shift;
         assert(focus == rows - 1 && first > 0);
         for (r = first; r <= focus && ui_flow_next(&f, games_row_label(app, r), &at); ++r) placed = r == focus;
         assert(placed); /* the focus fits */
@@ -1527,6 +1922,57 @@ static void grid_view(App* app, const char* temporary) {
         f.max = rows;
         for (r = 0; r < first; ++r) assert(ui_flow_next(&f, games_row_label(app, r), &at));
         assert(f.col >= f.cols || games_row_label(app, first)); /* a line's first: the one before ends its line */
+    }
+    /* the lines taller than the area: the grid's scroll bar at the list's right, the tiles beside it, its thumb at the
+       foot for the last game; pressed at the top of its track, the first lines show, the focus where it was, until
+       a key moves it */
+    render(app);
+    games_boxes(app, &g);
+    {
+        const GuiBar* bar = bar_of(app, GUI_LIST_GRID);
+        GuiRect area = g.grid_rects[UI_GAMES_GRID_TILES];
+        size_t focus = g.grid_lists[UI_GAMES_GRID_TILES].focus;
+        SDL_Event e = {0};
+        assert(bar && bar->track.x == g.place.list.x + g.place.list.w - cell_w(app) && bar->track.y == area.y &&
+               bar->track.h == area.h && area.x + area.w <= bar->track.x - app->scale);
+        assert(bar->thumb.y + bar->thumb.h == bar->track.y + bar->track.h && bar->thumb.y > bar->track.y);
+        mouse_px(app, bar->track.x + 1, bar->track.y + 1, true);
+        assert(app->bar_hold == GUI_LIST_GRID + 1);
+        e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        e.button.button = SDL_BUTTON_LEFT;
+        event(app, &e);
+        assert(!app->bar_hold);
+        render(app);
+        games_boxes(app, &g);
+        assert(!g.grid_lists[UI_GAMES_GRID_TILES].first && g.grid_lists[UI_GAMES_GRID_TILES].focus == focus);
+        assert(bar_of(app, GUI_LIST_GRID)->thumb.y == bar_of(app, GUI_LIST_GRID)->track.y);
+        app->pointed = false;
+        key(app, SDLK_LEFT);
+        games_boxes(app, &g);
+        assert(g.grid_lists[UI_GAMES_GRID_TILES].focus == focus - 1 && g.grid_lists[UI_GAMES_GRID_TILES].first > 0);
+    }
+    /* a finger's drag down on the tiles moves them with it, the first line cut where it is, the focus where it was;
+       the lift turns no page and taps nothing */
+    render(app);
+    games_boxes(app, &g);
+    {
+        GuiRect area = g.grid_rects[UI_GAMES_GRID_TILES];
+        size_t focus = g.grid_lists[UI_GAMES_GRID_TILES].focus;
+        float from = app->list_y[GUI_LIST_GRID], to = SDL_max(0.0f, from - (float)(area.h / 4));
+        int top, height, bottom;
+        assert(from > 0);
+        finger_px(app, SDL_EVENT_FINGER_DOWN, area.x + 10, area.y + area.h / 2);
+        finger_px(app, SDL_EVENT_FINGER_MOTION, area.x + 10, area.y + area.h / 2 + area.h / 4);
+        assert(app->list_held == GUI_LIST_GRID + 1 && app->list_y[GUI_LIST_GRID] == to);
+        app->clock = 5000;
+        finger_px(app, SDL_EVENT_FINGER_UP, area.x + 10, area.y + area.h / 2 + area.h / 4);
+        app->list_v[GUI_LIST_GRID] = 0;
+        render(app);
+        games_boxes(app, &g);
+        grid_extent(app, &g, g.grid_lists[UI_GAMES_GRID_TILES].first, &top, &height, &bottom);
+        assert(!app->list_held && !app->menu.running && g.grid_lists[UI_GAMES_GRID_TILES].focus == focus &&
+               (float)(top + g.grid_lists[UI_GAMES_GRID_TILES].shift) == to);
+        app->clock = 0;
     }
     /* the pointer on a tile of a line that shows moves no line, where a key puts the focus's line in the middle: at a
        size five lines show at, the focus on a game by the keys, the last tile shown hovered, then Left and Right back
@@ -1640,7 +2086,9 @@ static void add_mod(App* app, const char* temporary) {
          *file = snx_path_join(root, "x");
     char *to = snx_path_join(mods, "Better Fonts"), *to_first = snx_path_join(mods, "A first"), want[2048];
     const char* cloud = "content://com.example.cloud.documents/tree/abc%3Amods";
-    static const int tail[] = {ROW_ADD_MOD, ROW_MODS_FOLDER, ROW_ADD_CHEATS, ROW_CHEATS_FOLDER, ROW_SAVE, ROW_PLAY};
+    static const int tail[] = {ROW_ADD_MOD,     ROW_MODS_FOLDER, ROW_ADD_CHEATS,  ROW_CHEATS_FOLDER,
+                               ROW_OPEN_FOLDER, ROW_STATES,      ROW_CLEAN_CACHE, ROW_GPU_DRIVER,
+                               ROW_FREEDRENO,   ROW_SAVE,        ROW_PLAY};
     size_t index = 0;
     int i, nx, ny;
     while (index < app->games.count &&
@@ -2101,6 +2549,305 @@ static void add_cheats(App* app, const char* temporary) {
     free(cheats);
     free(root);
 }
+/* a GPU driver package's zip, as released: meta.json, an arm64 library (its ELF header) and its folder name's file */
+static char* driver_zip(const char* temporary, const char* name) {
+    mz_zip_archive z = {0};
+    void* zip = NULL;
+    size_t size = 0;
+    unsigned char lib[64] = {0};
+    const char* meta = "{\"name\": \"Turnip test\", \"vendor\": \"Mesa\", \"driverVersion\": \"Vulkan 1.4.335\", "
+                       "\"minApi\": 28, \"libraryName\": \"libvulkan_freedreno.so\"}";
+    char* path = snx_path_join(temporary, name);
+    memcpy(lib, "\177ELF\2\1\1", 7);
+    lib[18] = 183;
+    assert(mz_zip_writer_init_heap(&z, 0, 0));
+    assert(mz_zip_writer_add_mem(&z, "meta.json", meta, strlen(meta), MZ_BEST_SPEED));
+    assert(mz_zip_writer_add_mem(&z, "libvulkan_freedreno.so", lib, sizeof lib, MZ_BEST_SPEED));
+    assert(mz_zip_writer_finalize_heap_archive(&z, &zip, &size));
+    mz_zip_writer_end(&z);
+    assert(!snx_write_file(path, zip, size));
+    mz_free(zip);
+    return path;
+}
+/* Settings > App > GPU Drivers away from Android: its rows, this device said, a package added from its zip but not
+   picked (packages do not load here), its box's Use refused saying why, Remove asked first; then Freedreno Settings:
+   a preset applied, a variable Freedreno does not read refused, and Save keeping them in app.ini */
+static void gpu_drivers(App* app, const char* temporary) {
+    char *dir = snx_path_join(temporary, "gpu_drivers"), *zip = driver_zip(temporary, "Turnip_v32.zip"), *kept;
+    char *bad = snx_path_join(temporary, "not a package.zip"), *package;
+    size_t size;
+    int x, y;
+    free(app->drivers_dir);
+    app->drivers_dir = dir;
+    app->gpu_driver[0] = app->freedreno[0] = 0;
+    drivers_load(app);
+    app->editor.row = GUI_APP_DRIVERS;
+    render(app);
+    key(app, SDLK_RETURN);
+    /* System driver, picked, and Add Driver; this device's line, which says packages do not load here */
+    assert(app->form == GUI_FORM_DRIVERS && gui_editor_rows(&app->editor) == 3 && !app->editor.row);
+    assert(!strcmp(app->drivers_form.value[0], "(*)") && strstr(app->editor.note, "This device: ") &&
+           strstr(app->editor.note, "custom drivers load on Android 9 (API 28) or newer"));
+    render(app); /* drawn: its rows, the System driver's mark, Add Driver's icon */
+    /* a file that is no zip: refused, said by its name; a package's: added, not picked here */
+    assert(!snx_write_file(bad, "not a zip", 9));
+    driver_picked(app, bad, NULL, false);
+    assert(strstr(app->editor.note, "Not added: not a package.zip is not a zip (") && !app->packages_count);
+    driver_picked(app, zip, NULL, false);
+    assert(app->packages_count == 1 && !strcmp(app->packages[0].id, "Turnip_v32") && !app->gpu_driver[0]);
+    assert(strstr(app->editor.note, "Added Turnip test (Vulkan 1.4.335), in gpu_drivers/Turnip_v32. This device: "));
+    assert(gui_editor_rows(&app->editor) == 4 && !strcmp(app->drivers_form.value[1], "( )"));
+    package = snx_path_join(dir, "Turnip_v32/libvulkan_freedreno.so");
+    assert(snx_is_file(package));
+    /* its box: Use refused here, saying this device; Remove asked first, then the folder gone */
+    app->editor.row = 1;
+    key(app, SDLK_RETURN);
+    assert(app->picks_shown && app->picks_of == GUI_PICKS_DRIVER && app->picks.count == 2);
+    render(app);
+    assert(find_text(app, "Use", yellow, 1, &x, &y));
+    key(app, SDLK_RETURN);
+    assert(!app->picks_shown && !app->gpu_driver[0] && strstr(app->editor.note, "Not picked: This device: "));
+    key(app, SDLK_DELETE);
+    assert(app->confirm.shown && app->confirm.ask == GUI_ASK_DRIVER &&
+           !strcmp(app->ask_line, "Remove the driver Turnip test? Games set to it will not start until another is "
+                                  "picked."));
+    key(app, SDLK_RIGHT); /* Remove, past Cancel */
+    key(app, SDLK_RETURN);
+    assert(!app->confirm.shown);
+    assert(!snx_path_exists(package) && !app->packages_count &&
+           !strcmp(app->editor.note, "Removed gpu_drivers/Turnip_v32"));
+    free(package);
+    key(app, SDLK_ESCAPE);
+    assert(app->form == GUI_FORM_APP && app->editor.row == GUI_APP_DRIVERS &&
+           !strcmp(app->app_form.drivers, "System driver"));
+    /* Freedreno Settings: Eden's presets first, Debug - CPU Memory applied; LD_PRELOAD refused; Save kept */
+    app->editor.row = GUI_APP_FREEDRENO;
+    key(app, SDLK_RETURN);
+    assert(app->form == GUI_FORM_FREEDRENO && !app->fd_count && gui_editor_rows(&app->editor) == 9 + 4 + 1);
+    render(app);
+    key(app, SDLK_RETURN); /* the first preset */
+    assert(app->fd_count == 1 && !strcmp(app->fd_vars[0].name, "TU_DEBUG") &&
+           !strcmp(app->fd_vars[0].value, "sysmem") &&
+           !strcmp(app->editor.note, "Preset 'Debug - CPU Memory' applied") && app->editor.dirty);
+    snprintf(app->fd_form.name, sizeof app->fd_form.name, "%s", "LD_PRELOAD");
+    snprintf(app->fd_form.value, sizeof app->fd_form.value, "%s", "/x.so");
+    freedreno_action(app, 9 + app->fd_count + 2, false); /* Add Variable */
+    assert(app->fd_count == 1 && strstr(app->editor.note, "\"LD_PRELOAD\" is not one of Freedreno's variables"));
+    snprintf(app->fd_form.name, sizeof app->fd_form.name, "%s", "FD_RD_DUMP");
+    snprintf(app->fd_form.value, sizeof app->fd_form.value, "%s", "enable");
+    freedreno_action(app, 9 + app->fd_count + 2, false);
+    assert(app->fd_count == 2 && !strcmp(app->editor.note, "Variable FD_RD_DUMP added") && !app->fd_form.name[0]);
+    app->editor.row = gui_editor_rows(&app->editor) - 1; /* Save */
+    key(app, SDLK_RETURN);
+    assert(!strcmp(app->freedreno, "TU_DEBUG=sysmem;FD_RD_DUMP=enable") &&
+           !strcmp(app->editor.note, "Freedreno configuration saved") && !app->editor.dirty);
+    kept = (char*)snx_read_file(app->app_file, &size);
+    assert(kept && strstr(kept, "freedreno_env = TU_DEBUG=sysmem;FD_RD_DUMP=enable\n") && !strstr(kept, "gpu_driver"));
+    free(kept);
+    app->editor.row = 9; /* TU_DEBUG's row: Del takes it out */
+    key(app, SDLK_DELETE);
+    assert(app->fd_count == 1 && !strcmp(app->fd_vars[0].name, "FD_RD_DUMP"));
+    app->editor.row = 9 + app->fd_count + 3; /* Clear All, then Save */
+    key(app, SDLK_RETURN);
+    assert(!app->fd_count && !strcmp(app->editor.note, "All Freedreno variables cleared"));
+    app->editor.row = gui_editor_rows(&app->editor) - 1;
+    key(app, SDLK_RETURN);
+    assert(!app->freedreno[0]);
+    kept = (char*)snx_read_file(app->app_file, &size);
+    assert(kept && !strstr(kept, "freedreno_env"));
+    free(kept);
+    key(app, SDLK_ESCAPE);
+    assert(app->form == GUI_FORM_APP && app->editor.row == GUI_APP_FREEDRENO &&
+           !strcmp(app->app_form.freedreno, "None"));
+    free(zip);
+    free(bad);
+}
+/* Download Driver's network, the test's own: each repository's releases (one failing as GitHub's rate limit does),
+   and the package a release's asset is */
+static struct {
+    char* zip; /* the package's bytes */
+    size_t zip_size;
+} g_fake_net;
+static int fake_get(const char* url, const SnxHttpsOptions* o, SnxHttpsResponse* out, char* why, size_t size) {
+    const char* body = "[]";
+    memset(out, 0, sizeof *out);
+    snprintf(out->url, sizeof out->url, "%s", url);
+    out->status = 200;
+    if (strstr(url, "/repos/MrPurple666/purple-turnip/releases"))
+        body = "[{\"tag_name\": \"T30\", \"name\": \"Turnip T30\", \"prerelease\": false, \"body\": \"Notes\","
+               " \"published_at\": \"2026-08-17T12:38:01Z\", \"assets\": [{\"name\": \"turnip.zip\", \"size\": 300,"
+               " \"browser_download_url\": \"https://example.invalid/turnip.zip\"}, {\"name\": \"gone.zip\","
+               " \"size\": 300, \"browser_download_url\": \"https://example.invalid/gone.zip\"}]},"
+               " {\"tag_name\": \"T29\", \"name\": \"Turnip T29\", \"prerelease\": false, \"assets\": []},"
+               " {\"tag_name\": \"vturnip_mrpurple_T23\", \"name\": \"Turnip T23\", \"prerelease\": false,"
+               " \"assets\": []},"
+               " {\"tag_name\": \"T20\", \"name\": \"Turnip T20\", \"prerelease\": false, \"assets\": []}]";
+    else if (strstr(url, "/repos/crueter/GameHub-8Elite-Drivers/releases"))
+        body = "[{\"tag_name\": \"842.8\", \"name\": \"842.8\", \"prerelease\": false, \"body\": \"\","
+               " \"published_at\": \"2025-10-27T00:00:00Z\", \"assets\": [{\"name\": \"adreno-driver-842.8.zip\","
+               " \"size\": 13235821, \"browser_download_url\": \"https://example.invalid/blob.zip\"}]}]";
+    else if (strstr(url, "/repos/K11MCH1/")) {
+        out->status = 403;
+        body = "{\"message\": \"API rate limit exceeded\"}";
+    } else if (!strcmp(url, "https://example.invalid/turnip.zip")) {
+        out->body = (char*)malloc(g_fake_net.zip_size + 1);
+        memcpy(out->body, g_fake_net.zip, g_fake_net.zip_size);
+        out->size = g_fake_net.zip_size;
+        if (o && o->progress) o->progress(o->user, out->size, out->size);
+        return 0;
+    } else if (!strcmp(url, "https://example.invalid/gone.zip")) { /* redirected to a CDN's long link, not there */
+        memset(out->url, 'a', 2000);
+        out->status = 404;
+        body = "Not Found";
+    } else if (!strcmp(url, "https://example.invalid/blob.zip")) {
+        snprintf(why, size, "GET %s: the answer stopped coming, 0 bytes in", url);
+        return -1;
+    }
+    out->body = snx_strdup(body);
+    out->size = strlen(body);
+    return 0;
+}
+/* the events the threads push, taken until busy is false, 10 s at most */
+static void pump_until(App* app, const bool* busy) {
+    Uint64 end = SDL_GetTicks() + 10000;
+    SDL_Event e;
+    while (*busy && SDL_GetTicks() < end) {
+        while (SDL_PollEvent(&e)) event(app, &e);
+        SDL_Delay(1);
+    }
+    assert(!*busy);
+}
+/* GPU Drivers > Download Driver against the test's network: the lists fetched as the page opens, one repository's
+   failure said, a GPU maker's own marked in its release's box, a download failing said, and a package downloaded,
+   added and, as nothing loads here, not picked */
+static void download_driver(App* app, const char* temporary) {
+    char* zip = driver_zip(temporary, "turnip.zip");
+    size_t i;
+    int row = -1, blob = -1;
+    g_fake_net.zip = (char*)snx_read_file(zip, &g_fake_net.zip_size);
+    assert(g_fake_net.zip);
+    app->https_get = fake_get;
+    open_drivers(app, NULL, NULL, 0);
+    assert(app->form == GUI_FORM_DRIVERS && gui_editor_rows(&app->editor) == 3 && !app->packages_count);
+    snprintf(app->vk_gpu, sizeof app->vk_gpu, "%s", "Adreno (TM) 740"); /* Eden recommends Mr. Purple T23 */
+    app->editor.row = 1; /* Download Driver */
+    key(app, SDLK_RETURN);
+    assert(app->form == GUI_FORM_FETCH);
+    pump_until(app, &app->fetching);
+    assert(app->fetch_state[0] == GUI_FETCH_LISTED && app->fetch_lists[0].count == 4);
+    assert(app->fetch_state[2] == GUI_FETCH_FAILED && strstr(app->fetch_error[2], "HTTP 403") &&
+           strstr(app->fetch_error[2], "API rate limit exceeded"));
+    assert(app->fetch_state[4] == GUI_FETCH_LISTED && !app->fetch_lists[4].count);
+    assert(strstr(app->editor.note, "GPU: ") && strstr(app->editor.note, "Recommended: "));
+    render(app); /* as Folders: a box a repository, its title over its rows */
+    assert(grouped_entries(app) == gui_editor_rows(&app->editor) + GUI_DRIVER_REPOS);
+    for (i = 0; i < (size_t)gui_editor_rows(&app->editor); ++i) {
+        int group;
+        assert(grouped_entry_row(app, grouped_entry(app, (int)i), &group) == (int)i && group == app->fetch_repo[i]);
+        if (app->fetch_release[i] == 0 && app->fetch_repo[i] == 0) row = (int)i;
+        if (app->fetch_release[i] >= 0 && app->fetch_repo[i] == 1) blob = (int)i;
+        if (app->fetch_repo[i] == 2) /* the failed one: a row that fetches again, its failure its help */
+            assert(app->fetch_release[i] < 0 && !strcmp(app->fetch_label[i], "Fetch Again") &&
+                   !strcmp(app->fetch_form.value[i], "Failed") && strstr(app->fetch_about[i], "HTTP 403"));
+        if (app->fetch_repo[i] == 4) assert(!strcmp(app->fetch_label[i], "No releases"));
+    }
+    {
+        int group;
+        assert(grouped_entry_row(app, 0, &group) < 0 && !group); /* the first entry the first title */
+    }
+    assert(row >= 0 && blob >= 0 && strstr(app->fetch_title[0], ": 4 releases") &&
+           !strcmp(app->fetch_form.value[row], "Latest") && app->fetch_label[row][0] != ' ');
+    /* folded as Eden's fetcher: the latest, the recommended, More; More opens every release, Less folds them again */
+    assert(row == 0 && app->fetch_release[1] == 2 && !strcmp(app->fetch_form.value[1], "Recommended") &&
+           app->fetch_release[2] == GUI_FETCH_MORE && !strcmp(app->fetch_label[2], "More (2)") &&
+           app->fetch_repo[3] == 1);
+    app->editor.row = 2;
+    key(app, SDLK_RETURN);
+    assert(app->fetch_open[0] && app->editor.row == 2 && app->fetch_release[2] == 2 &&
+           !strcmp(app->fetch_form.value[2], "Recommended") && app->fetch_release[4] == GUI_FETCH_LESS &&
+           !strcmp(app->fetch_label[4], "Less"));
+    render(app);
+    app->editor.row = 4;
+    key(app, SDLK_RETURN);
+    assert(!app->fetch_open[0] && app->editor.row == 2 && app->fetch_release[2] == GUI_FETCH_MORE);
+    /* the GPU maker's own, marked; its download failing, said */
+    app->editor.row = blob;
+    key(app, SDLK_RETURN);
+    assert(app->picks_shown && app->picks_of == GUI_PICKS_ASSET && app->picks.count == 1 &&
+           strstr(pick_label(app, 0), "adreno-driver-842.8.zip, ") &&
+           strstr(pick_label(app, 0), "(proprietary, no license)"));
+    render(app);
+    key(app, SDLK_RETURN);
+    pump_until(app, &app->downloading);
+    assert(!strcmp(
+        app->editor.note + strlen(app->editor.note) -
+            strlen("Not downloaded: GET https://example.invalid/blob.zip: the answer stopped coming, 0 bytes in"),
+        "Not downloaded: GET https://example.invalid/blob.zip: the answer stopped coming, 0 bytes in"));
+    /* an asset that is not there: said with its own link, not the one it was redirected to */
+    app->editor.row = row;
+    key(app, SDLK_RETURN);
+    assert(app->picks_shown && app->picks.count == 2 && strstr(pick_label(app, 1), "gone.zip, "));
+    key(app, SDLK_DOWN);
+    key(app, SDLK_RETURN);
+    pump_until(app, &app->downloading);
+    assert(strstr(app->editor.note, "Not downloaded: GET https://example.invalid/gone.zip: HTTP 404") &&
+           !strstr(app->editor.note, "aaaa"));
+    /* a package's: downloaded and added, GPU Drivers showing it, not picked here */
+    key(app, SDLK_RETURN);
+    assert(app->picks_shown && !app->picks.focus && strstr(pick_label(app, 0), "turnip.zip, ") &&
+           !strstr(pick_label(app, 0), "proprietary"));
+    key(app, SDLK_RETURN);
+    pump_until(app, &app->downloading);
+    assert(app->form == GUI_FORM_DRIVERS && app->packages_count == 1 && !strcmp(app->packages[0].id, "turnip") &&
+           !app->gpu_driver[0]);
+    assert(strstr(app->editor.note, "Added Turnip test (Vulkan 1.4.335), in gpu_drivers/turnip. This device: "));
+    app->editor.row = 1;
+    app->driver_off = 0;
+    change_answer(app, GUI_ASK_DRIVER, true); /* back to none, for what follows */
+    assert(!app->packages_count);
+    key(app, SDLK_ESCAPE);
+    assert(app->form == GUI_FORM_APP);
+    for (i = 0; i < GUI_DRIVER_REPOS; ++i) gui_driver_releases_free(&app->fetch_lists[i]);
+    free(g_fake_net.zip);
+    free(zip);
+    app->https_get = NULL;
+}
+/* a game's box's GPU Driver: Global and the launcher's first, then the game's own pick kept in its .ini (System
+   driver, gpu_driver= with nothing), Global again taking the key out; its Freedreno Settings start with none of its
+   own; and each run's option, the game's own when it has one */
+static void game_gpu_driver(App* app) {
+    char *game = snx_strdup(app->addons_game), *ini = game_ini_of(game), *option;
+    int row;
+    for (row = 0; row < addons_rows(app) && addons_row(app, row) != ROW_GPU_DRIVER; ++row) {}
+    assert(row < addons_rows(app) && !strcmp(app->addons_driver, "GPU Driver: Global (System driver)"));
+    app->addons_focus = row;
+    key(app, SDLK_RETURN);
+    assert(!app->addons_shown && app->editing && app->form == GUI_FORM_DRIVERS && app->drivers_game &&
+           gui_editor_rows(&app->editor) == 4 && !strcmp(app->drivers_form.value[0], "(*)"));
+    assert(strstr(app->editor.note, ": its own GPU driver. This device: "));
+    app->editor.row = 1; /* System driver, its own */
+    key(app, SDLK_RETURN);
+    assert(snx_ini_has(ini, "gpu_driver") && !strcmp(app->drivers_form.value[1], "(*)") &&
+           strstr(app->editor.note, ": GPU driver System driver"));
+    option = gui_run_option("gpu_driver", ini, "Turnip_v32");
+    assert(!option); /* its own pick: the run reads it */
+    app->editor.row = 0;
+    key(app, SDLK_RETURN);
+    assert(!snx_ini_has(ini, "gpu_driver") && !strcmp(app->drivers_form.value[0], "(*)"));
+    option = gui_run_option("gpu_driver", ini, "Turnip_v32");
+    assert(option && !strcmp(option, "--gpu_driver=Turnip_v32"));
+    free(option);
+    key(app, SDLK_ESCAPE); /* back to its box */
+    assert(!app->editing && app->addons_shown && !strcmp(app->addons_game, game));
+    for (row = 0; row < addons_rows(app) && addons_row(app, row) != ROW_FREEDRENO; ++row) {}
+    app->addons_focus = row;
+    key(app, SDLK_RETURN);
+    assert(app->form == GUI_FORM_FREEDRENO && !app->fd_count && strstr(app->editor.note, ": none of its own"));
+    key(app, SDLK_ESCAPE);
+    assert(app->addons_shown);
+    free(ini);
+    free(game);
+}
 #ifdef SNX_XDG
 /* the message an answer from a picker's own thread leaves, waited for up to 5 seconds */
 static void message_waited(App* app) {
@@ -2139,6 +2886,38 @@ static void pickers_asked(App* app, const char* temporary, const char* self) {
     focus_game(app, "picker game");
     key(app, SDLK_M);
     assert(app->addons_shown && addons_row(app, 0) == ROW_ADD_MOD && !app->addons_focus);
+    /* over Games, a finger's drag on the box's rows, which all show, scrolls none of them nor moves the focus; its
+       lift neither scrolls Games nor taps a row. The wheel moves the box's focus, a row at a time, stopping at its
+       last row and its first where the keys go round */
+    {
+        SDL_Event e = {0};
+        GuiAddonsBoxes d;
+        GuiRect first;
+        int count = addons_rows(app);
+        size_t page = app->browser.page, selected = app->browser.selected;
+        float games_y;
+        render(app);
+        games_y = app->games_y; /* gliding to the focus until a frame moves it on */
+        addons_boxes(app, &d);
+        first = ui_addons_row(d.rects, app->scale, UI_ADDONS_ROWS, 0);
+        assert(count >= 3 && ui_addons_shown(d.rects, app->scale, UI_ADDONS_ROWS) >= (size_t)count);
+        finger_px(app, SDL_EVENT_FINGER_DOWN, first.x + 20, first.y + 2);
+        finger_px(app, SDL_EVENT_FINGER_MOTION, first.x + 20, first.y + 2 + 3 * first.h);
+        assert(app->addons_shown && app->addons_focus == 0 && app->list_held == GUI_LIST_ADDONS + 1);
+        finger_px(app, SDL_EVENT_FINGER_UP, first.x + 20, first.y + 2 + 3 * first.h);
+        assert(app->addons_shown && !app->addons_focus && !app->finger && !app->confirm.shown && !app->list_held);
+        assert(app->browser.page == page && app->browser.selected == selected && !app->message[0] &&
+               app->games_y == games_y && !app->list_y[GUI_LIST_ADDONS]);
+        e = (SDL_Event){0};
+        e.type = SDL_EVENT_MOUSE_WHEEL;
+        e.wheel.integer_y = count + 2;
+        event(app, &e);
+        assert(app->addons_focus == 0);
+        e.wheel.integer_y = -2;
+        event(app, &e);
+        assert(app->addons_focus == 2 && app->addons_shown);
+        app->addons_focus = 0;
+    }
     app->message[0] = 0;
     key(app, SDLK_RETURN);
     message_waited(app);
@@ -2320,7 +3099,7 @@ static void recompile_queue(App* app) {
     free(app->job_log); /* beside the games: Folders' Logs, which may have set it, are gone */
     app->job_log = snx_format("%s-last-recompile.log", app->games_dir);
     recent_open(app, snx_format("%s-recent.txt", app->games_dir)); /* R puts its game first in the recent games */
-    assert(gui_settings_set(settings, "aot_threads", "8")); /* Full: the AOT threads picked; Gentle: half */
+    assert(gui_settings_set(settings, "aot_threads", "8"));        /* Full: the AOT threads picked; Gentle: half */
     assert(!app->queue.count && tab_count(app) == GUI_TAB_RECOMPILE);
     assert(SDL_GetWindowProgressState(app->window) == SDL_PROGRESS_STATE_NONE);
     /* R on a game: the Recompile tab, a fourth, shows it, its output at the letters a half step under the text's,
@@ -2336,9 +3115,9 @@ static void recompile_queue(App* app) {
     assert(noted(&app->job_steps, line));
     assert(tab_reads(app, "Compile 25%"));
     render(app);
-    shows(app, "Compile 25%", yellow);   /* the tab, in focus */
-    shows(app, "COMPILE", normal);       /* the head's title, its first part left out beside four tabs */
-    hides(app, "RECOMPILE", normal);     /* the tab's name, not the action's */
+    shows(app, "Compile 25%", yellow); /* the tab, in focus */
+    shows(app, "COMPILE", normal);     /* the head's title, its first part left out beside four tabs */
+    hides(app, "RECOMPILE", normal);   /* the tab's name, not the action's */
     shows_half(app, "Recompiling queue game one (1 modules)", normal); /* its output, in the Output box */
     shows(app, "Output", normal);
     shows(app, "Queue", normal);
@@ -2367,7 +3146,7 @@ static void recompile_queue(App* app) {
     job_step(app, 50);
     render(app);
     shows(app, "Compile 50%", normal);
-    shows(app, "- queue game one  50%", yellow);
+    shows(app, "queue game one  50%", yellow);                        /* after its icon */
     shows(app, "Compiling: RECOMPILE: QUEUE GAME ONE 2 / 4", normal); /* the side box of its row: the theme's amount */
     assert(SDL_fabsf(SDL_GetWindowProgressValue(app->window) - 0.5f) < 0.001f);
     /* R on another game while one runs: it joins the queue, the tips saying where; one runs at a time */
@@ -2597,18 +3376,31 @@ static void recompile_queue(App* app) {
     {
         size_t size;
         char *log = (char*)snx_read_file(app->job_log, &size), *shared;
-        const char *at, *end;
         assert(log && strstr(log, "queue game one") && strstr(log, "queue game two") &&
                strstr(log, "queue game fails") && strstr(log, "[ended, status 3]"));
         free(log);
-        share_log(app);
-        assert((at = strstr(app->message, "Log saved to ")) != NULL);
-        at += 13;
-        end = strstr(at, " (path copied)");
-        shared = snx_format("%.*s", (int)(end ? (size_t)(end - at) : strlen(at)), at);
-        log = (char*)snx_read_file(shared, &size);
+        { /* in share/ of a Logs folder beside the games */
+            char* logs = app->state_dir;
+            app->state_dir = snx_format("%s-logs", app->games_dir);
+            share_log(app, true);
+            shared = shared_path(app);
+            assert(shared && snx_path_within(shared, app->state_dir));
+            free(app->state_dir);
+            app->state_dir = logs;
+        }
+        log = zip_text(shared, "summary.txt");
         snprintf(line, sizeof line, "== the last recompile of the queue: %s ==", app->job_log);
         assert(log && strstr(log, line) && strstr(log, "[ended, status 3]") && !app->log_due);
+        free(log);
+        { /* the queue's own log in the zip too, whole, with the launcher's */
+            const char* leaf = app->job_log + strlen(app->job_log);
+            char* name;
+            while (leaf > app->job_log && leaf[-1] != '/' && leaf[-1] != '\\') --leaf;
+            name = snx_format("launcher/%s", leaf);
+            log = zip_text(shared, name);
+            assert(log && strstr(log, "queue game fails") && strstr(log, "[ended, status 3]"));
+            free(name);
+        }
         app->log_due = true; /* for the checks below */
         free(log);
         free(shared);
@@ -2704,153 +3496,6 @@ static void recompile_queue(App* app) {
     }
     go_tab(app, GUI_TAB_MENU);
 }
-/* a game opened that no game of the library was made from: its first compile in the queue, the Compile tab showing it.
-   It plays once it ended while the tab still shows it; sent away from the tab first, the tips say it is ready instead
-   (DraVee's pick, 2026-10-24) */
-static void compile_first(App* app, const char* dir) {
-    char *dump = snx_path_join(dir, "first compile.nsp"), *got = snx_path_join(dir, "driver argv"), *made, *argv_got;
-    Uint64 until;
-    assert(!snx_write_file(dump, "fixture", 7) && !app->queue.count);
-    assert(gui_settings_set(&app->settings, "fullscreen", "1")); /* as finish() reads a run's */
-    go_tab(app, GUI_TAB_MENU);
-    app->menu.selected = GUI_SWITCH;
-    driver_will(got, 0, "Recompiling first compile");
-    launch(app, snx_strdup(dump), false);
-    assert(!app->menu.running && gui_queue_running(&app->queue) == 0 && app->queue.job[0].kind == GUI_JOB_COMPILE);
-    assert(app->menu.view == GUI_LOAD_RECOMPILE && tab_shown(app) == GUI_TAB_RECOMPILE && tab_reads(app, "Compile"));
-    made = made_game(app, dump, "first compile"); /* as its driver leaves it, before the menu sees it end */
-    for (until = SDL_GetTicks() + 10000; !app->menu.running && SDL_GetTicks() < until; SDL_Delay(2)) pump(app);
-    assert(app->queue.job[0].state == GUI_JOB_OK && app->menu.running && app->menu.selected == GUI_SWITCH);
-    argv_got = ran(app, 0); /* the game it made, played */
-    assert(strstr(argv_got, made) && !has_arg(argv_got, "-r", NULL));
-    free(argv_got);
-    queue_drop(app, 0);
-    assert(!snx_remove_tree(made));
-    free(made);
-    /* away from the tab before it ended: nothing plays, the tips say it is ready, Enter then plays it */
-    launch(app, snx_strdup(dump), false);
-    assert(app->queue.job[0].kind == GUI_JOB_COMPILE && app->menu.view == GUI_LOAD_RECOMPILE);
-    key(app, SDLK_TAB);
-    assert(app->menu.view != GUI_LOAD_RECOMPILE);
-    made = made_game(app, dump, "first compile");
-    for (until = SDL_GetTicks() + 10000; app->queue.job[0].state < GUI_JOB_OK && SDL_GetTicks() < until; SDL_Delay(2))
-        pump(app);
-    assert(app->queue.job[0].state == GUI_JOB_OK && !app->menu.running);
-    assert(!strcmp(app->message, "first compile: compiled, Enter on it plays it"));
-    remove(got);
-    queue_drop(app, 0);
-    made_gone(app, made);
-    /* made already in a folder of the Library's recompiled ones, where a recompile keeps it: opening the dump asks,
-       naming the game and its folder, Play first. Back does nothing, Recompile queues it as R does, Play runs it */
-    {
-        char *library = snx_path_join(dir, "library recompiled"), *games_was = app->games_dir, expected[1024];
-        app->games_dir = library; /* made_game's place, for the game alone */
-        made = made_game(app, dump, "first compile");
-        app->games_dir = games_was;
-        folder_keep(app, library, GUI_LIBRARY_RECOMPILED, false);
-        go_tab(app, GUI_TAB_MENU);
-        launch(app, snx_strdup(dump), false);
-        snprintf(expected, sizeof expected, "first compile is compiled already, in %s", made);
-        assert(app->confirm.shown && app->confirm.ask == GUI_ASK_MADE && !launched(app));
-        assert(!strcmp(app->ask_line, expected));
-        key(app, SDLK_ESCAPE);
-        assert(!app->confirm.shown && !launched(app) && !app->made_file);
-        launch(app, snx_strdup(dump), false);
-        key(app, SDLK_DOWN);
-        key(app, SDLK_RETURN); /* Recompile */
-        assert(!app->menu.running && app->queue.job[0].kind == GUI_JOB_RECOMPILE);
-        argv_got = ran(app, 0);
-        assert(has_arg(argv_got, "-r", dump));
-        free(argv_got);
-        launch(app, snx_strdup(dump), false);
-        key(app, SDLK_RETURN); /* Play: the dump, its driver playing the game made */
-        assert(app->menu.running && !app->queue.count);
-        argv_got = ran(app, 0);
-        assert(strstr(argv_got, dump) && !has_arg(argv_got, "-r", NULL));
-        free(argv_got);
-        /* made by another build (its stamp another ABI's): Play compiles the dump in the queue first, as a first
-           compile does, -r and the dump, and plays the game once it ended while the tab shows it */
-        {
-            char *base = snx_path_join(made, "first compile"), *stamp = snx_format("%s.abi", base),
-                 *other = snx_game_stamp_for(SNX_ABI + 1, ""), *program;
-            const char* job_argv[GUI_QUEUE_ARGS];
-            int n, k;
-#ifdef _WIN32
-            program = snx_format("%s.exe", base);
-#else
-            program = snx_strdup(base);
-#endif
-            assert(!snx_write_file(stamp, other, strlen(other)));
-            launch(app, snx_strdup(dump), false);
-            key(app, SDLK_RETURN); /* Play */
-            assert(!app->menu.running && app->queue.count == 1 && app->queue.job[0].kind == GUI_JOB_COMPILE);
-            assert(app->menu.view == GUI_LOAD_RECOMPILE && tab_reads(app, "Compile"));
-            n = gui_queue_argv(&app->queue, 0, job_argv);
-            for (k = 1; k + 1 < n && strcmp(job_argv[k], "-r"); ++k) continue;
-            assert(k + 1 < n && !strcmp(job_argv[k + 1], dump));
-            stamp_here(made, "first compile"); /* as the driver's -r leaves it */
-            for (until = SDL_GetTicks() + 10000; !app->menu.running && SDL_GetTicks() < until; SDL_Delay(2)) pump(app);
-            assert(app->queue.job[0].state == GUI_JOB_OK && app->menu.running && app->queue.count == 1);
-            argv_got = ran(app, 0); /* the game's program, played */
-            assert(strstr(argv_got, program) && !has_arg(argv_got, "-r", NULL));
-            free(argv_got);
-            queue_drop(app, 0);
-            free(program);
-            free(other);
-            free(stamp);
-            free(base);
-        }
-        free(app->folders[--app->folder_count]); /* off the list, no screen of Folders opened for it */
-        assert(!snx_remove_tree(library));
-        free(made);
-        free(library);
-    }
-    /* a game of the library another build made (its stamp another ABI's): opened, it compiles in the queue as a first
-       compile does, -r and its program, and plays once it ended while the tab shows it. A compile that left the stamp
-       as it was plays it all the same, once, with no second compile */
-    for (int kept = 0; kept < 2; ++kept) {
-        char *base, *stamp, *other = snx_game_stamp_for(SNX_ABI + 1, ""), *program;
-        const char* job_argv[GUI_QUEUE_ARGS];
-        int n, k;
-        made = made_game(app, dump, "first compile");
-        base = snx_path_join(made, "first compile");
-        stamp = snx_format("%s.abi", base);
-#ifdef _WIN32
-        program = snx_format("%s.exe", base);
-#else
-        program = snx_strdup(base);
-#endif
-        assert(!snx_write_file(stamp, other, strlen(other)));
-        go_tab(app, GUI_TAB_MENU);
-        app->menu.selected = GUI_SWITCH;
-        driver_will(got, 0, "Recompiling first compile");
-        launch(app, snx_strdup(program), true);
-        assert(!app->menu.running && app->queue.count == 1 && app->queue.job[0].kind == GUI_JOB_COMPILE &&
-               app->queue.job[0].native);
-        assert(app->menu.view == GUI_LOAD_RECOMPILE && tab_shown(app) == GUI_TAB_RECOMPILE &&
-               tab_reads(app, "Compile"));
-        n = gui_queue_argv(&app->queue, 0, job_argv);
-        for (k = 1; k + 1 < n && strcmp(job_argv[k], "-r"); ++k) continue;
-        assert(k + 1 < n && !strcmp(job_argv[k + 1], program));
-        if (!kept) stamp_here(made, "first compile"); /* as the driver's -r leaves it */
-        for (until = SDL_GetTicks() + 10000; !app->menu.running && SDL_GetTicks() < until; SDL_Delay(2)) pump(app);
-        assert(app->queue.job[0].state == GUI_JOB_OK && app->menu.running && app->native && app->queue.count == 1);
-        argv_got = ran(app, 0); /* the game's program, played */
-        assert(strstr(argv_got, program) && !has_arg(argv_got, "-r", NULL));
-        free(argv_got);
-        queue_drop(app, 0);
-        made_gone(app, made);
-        free(program);
-        free(other);
-        free(stamp);
-        free(base);
-    }
-    driver_will(NULL, 0, NULL);
-    assert(!remove(dump));
-    go_tab(app, GUI_TAB_MENU);
-    free(got);
-    free(dump);
-}
 /* the fake driver's wait for the test: until path is there (taken), ten seconds at most */
 static void wait_taken(const char* path) {
     for (int n = 0; n < 2000 && !snx_is_file(path); ++n) SDL_Delay(5);
@@ -2902,10 +3547,23 @@ int main(int argc, char** argv) {
         IconJpeg jpeg = {{0}, 0};
         char* to = snx_path_join(argv[6], "icon.jpg");
         int rc = 1;
-        if (strstr(argv[8], "no icon"))
+#ifndef _WIN32
+        /* started as the menu starts its drivers (gui_process.h), which works where SDL's processes do not (Android's
+           API 21): in a session of its own, the leader of its process group */
+        if (getpgrp() != getpid()) {
+            fputs("scarletnx: not started through the menu's processes\n", stderr);
+            free(to);
+            return 9;
+        }
+#endif
+        if (strstr(argv[8], "hung icon")) /* never answers: the menu stops it */
+            SDL_Delay(60000);
+        if (strstr(argv[8], "no icon")) {
+            puts("Reading the dump's Control NCA");
+            fflush(stdout);
             fprintf(stderr, "scarletnx: Games shows no icon for %s: it has no Control NCA\n",
                     argv[8]); /* as snx_error */
-        else
+        } else
             rc = snx_splash_jpeg("wimsy-fuddles", 32, 90, icon_jpeg_write, &jpeg) ||
                  snx_write_file(to, jpeg.data, (size_t)jpeg.size);
         free(to);
@@ -2913,11 +3571,11 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && !strcmp(argv[1], "--settings")) { /* as the runtime lists its settings */
         fputs("Display\tfullscreen\t0\tint\t0\t1\t1 = start in fullscreen\t\t0=0|1=1\n"
-              "Graphics\tresolution\t1\tfloat\t0.25\t4\tInternal 3D resolution\t\t\n"
+              "Graphics\tresolution\t1\tfloat\t0.25\t16\tInternal 3D resolution\t\t\n"
               "On-screen controls\tcontrols\t0\tint\t0\t1\tThe on-screen controls\tShow controls\t0=Off|1=On\n"
               "On-screen controls/Buttons\tcontrols_a_shown\t\tint\t0\t1\tA control drawn\tA\t0=Hidden|1=Shown\n"
               "On-screen controls/Buttons\tcontrols_b_shown\t\tint\t0\t1\tA control drawn\tB\t0=Hidden|1=Shown\n"
-              "User\tuser\t1\tint\t1\t8\tThe console's user the game plays as\t\t\n",
+              "User\tuser_uid\t\ttext\t\t\tThe console's user the game plays as, by its uid\tUser uid\t\n",
               stdout);
         return 0;
     }
@@ -2930,10 +3588,19 @@ int main(int argc, char** argv) {
     if (argc > 1 && getenv("SNX_TEST_ARGV")) {
         /* a driver doing what the test asked (driver_will): its argv kept, a string a line, for the test to check */
         FILE* kept = fopen(getenv("SNX_TEST_ARGV"), "wb"); /* "\n" alone, as has_arg reads, on Windows too */
+        int compiling = 0, status;
+        for (int i = 1; i < argc; ++i) compiling |= !strcmp(argv[i], "-r");
         for (int i = 0; kept && i < argc; ++i) fprintf(kept, "%s\n", argv[i]);
         assert(kept && !fclose(kept));
         puts(getenv("SNX_TEST_SAY") ? getenv("SNX_TEST_SAY") : "the fake driver ran");
-        return getenv("SNX_TEST_STATUS") ? atoi(getenv("SNX_TEST_STATUS")) : 0;
+        status = getenv("SNX_TEST_STATUS") ? atoi(getenv("SNX_TEST_STATUS")) : 0;
+        if (!compiling) { /* a game: let the menu show it running, then the test's finish lets it end */
+            char* go = snx_format("%s.go", getenv("SNX_TEST_ARGV"));
+            for (int n = 0; n < 100 && !snx_is_file(go); ++n) SDL_Delay(5);
+            remove(go);
+            free(go);
+        }
+        return status;
     }
     if (argc == 3 && !strcmp(argv[1], "--fullscreen=1") && !strcmp(argv[2], "--controls=0")) {
         puts("prepared game stdout");
@@ -2953,6 +3620,13 @@ int main(int argc, char** argv) {
         assert(strstr(argv[0], "runtime") && snx_is_file(argv[1 + r]));
         assert(!strcmp(argv[argc - 2], "--data") && argv[argc - 1][0]);
         puts("ScarletNX - an update");
+        return 0;
+    }
+    if (strstr(argv[0], "0100ABCD12350000")) { /* a game played from its save state, slot 1: its own program */
+        int i, found = 0;
+        for (i = 1; i < argc; i++) found |= !strncmp(argv[i], "--state_load=0:", 15) && strstr(argv[i], ".1.snxstate");
+        assert(found);
+        puts("ScarletNX - a save state");
         return 0;
     }
     if (argc > 2 && !strcmp(argv[1], "-r") && strstr(argv[2], "folder game")) { /* R on it: recompiled, not played */
@@ -3002,12 +3676,18 @@ int main(int argc, char** argv) {
     set_env("APPDATA", own_home);
     set_env("USERPROFILE", own_home);
     assert(getenv("APPDATA") && !strcmp(getenv("APPDATA"), own_home));
-    set_env("XDG_DATA_HOME", "/nonexistent/snx-gui-test");
-    set_env("XDG_CONFIG_HOME", "/nonexistent/snx-gui-test/config");
-    set_env("XDG_STATE_HOME", "/nonexistent/snx-gui-test/state");
-    set_env("XDG_CACHE_HOME", "/nonexistent/snx-gui-test/cache");
+    /* XDG's under a file, where no one can make a folder, root either (a CI container, a jail): the menu's writes there
+       fail for whoever runs this, and none is left for the next run's Disk count */
+    char* xdg_file = snx_path_join(own_home, "a file");
+    char* xdg_root = snx_path_join(xdg_file, "snx-gui-test");
+    assert(!snx_write_file(xdg_file, "", 0));
+    set_env_path("XDG_DATA_HOME", xdg_root, NULL);
+    set_env_path("XDG_CONFIG_HOME", xdg_root, "config");
+    set_env_path("XDG_STATE_HOME", xdg_root, "state");
+    set_env_path("XDG_CACHE_HOME", xdg_root, "cache");
     /* the menu runs Switch inputs with the runtime it is part of, the other drivers from beside it */
     assert(initialize(&app, "/nonexistent/snx-gui-test/bin/scarletnx"));
+    app.open_url = record_url; /* no file manager opens on the machine */
     assert(!strcmp(app.self, "/nonexistent/snx-gui-test/bin/scarletnx"));
     assert(!strcmp(app.drivers, "/nonexistent/snx-gui-test/bin"));
     assert(!strcmp(app.theme.id, "yorha"));    /* the menu opens in YoRHa everywhere */
@@ -3016,11 +3696,11 @@ int main(int argc, char** argv) {
     app.animations_off = true;
 #if !defined(_WIN32) && !defined(__APPLE__) && !defined(SDL_PLATFORM_ANDROID)
     /* no checkout and no games/ beside the test: recompiled/ and themes/ come from the user's data folder */
-    assert(!strcmp(app.data_dir, "/nonexistent/snx-gui-test/scarletnx"));
-    assert(!strcmp(app.games_dir, "/nonexistent/snx-gui-test/scarletnx/recompiled"));
-    assert(!strcmp(app.themes_dirs[0], "/nonexistent/snx-gui-test/scarletnx/themes"));
+    assert(joined_is(app.data_dir, xdg_root, "scarletnx"));
+    assert(joined_is(app.games_dir, xdg_root, "scarletnx/recompiled"));
+    assert(joined_is(app.themes_dirs[0], xdg_root, "scarletnx/themes"));
     /* and the keys go in it, where the driver reads them first, not in ~/.switch */
-    assert(!strcmp(app.keys_path, "/nonexistent/snx-gui-test/scarletnx/prod.keys"));
+    assert(joined_is(app.keys_path, xdg_root, "scarletnx/prod.keys"));
 #endif
     /* the themes that come with the GUI: beside it in a build tree, else in share/scarletnx beside its bin/ */
     {
@@ -3114,8 +3794,8 @@ int main(int argc, char** argv) {
     app.settings_file = snx_path_join(temporary, "config/settings.ini"); /* the Settings' picks, kept */
     app.folders_file = snx_path_join(temporary, "config/folders.txt");   /* the player's game folders */
     app.app_file = snx_path_join(temporary, "config/app.ini");           /* Settings > App's picks */
-    /* a start's failure is said in the box over the menu: /nonexistent's dumps/ cannot be made here, but a root that
-       can make it (a CI container) has none */
+    /* a start's failure is said in the box over the menu: XDG's data folder, under a file, gets no dumps/; the one in
+       the test's home (APPDATA, Application Support) does, and has none */
     while (app.confirm.shown) {
         assert(app.confirm.ask == GUI_ASK_ERROR);
         key(&app, SDLK_RETURN);
@@ -3177,8 +3857,14 @@ int main(int argc, char** argv) {
         pads_follow(&app);
         assert(app.pads.started);
         gui_steps_feed(&app.steps, "ScarletNX - pad game\n", 21, 0);
-        pads_follow(&app);
-        assert(!app.pads.started);
+        {
+            Uint64 took = SDL_GetTicks();
+            pads_follow(&app);
+            took = SDL_GetTicks() - took;
+            /* closed for the game at once, SDL's HIDAPI kept: closing it waits 4 s in FreeBSD's libusb_exit */
+            assert(!app.pads.started && !SDL_WasInit(SDL_INIT_GAMEPAD) && app.hid_held == hid_starts());
+            assert(took < 2000);
+        }
         app.menu.running = false;
         pads_follow(&app);
         assert(app.pads.started && !app.confirm.shown);
@@ -3200,22 +3886,65 @@ int main(int argc, char** argv) {
         app.message[0] = 0;
     }
     render(&app);
-    shows(&app, "- Load Switch NSP/XCI/NRO", yellow);
+    shows(&app, "- " ICON_GAMEPAD_2 " Load Switch NSP/XCI/NRO", yellow);
     assert(!app.menu.activated);
     key(&app, SDLK_DOWN);
     key(&app, SDLK_RIGHT);
     assert(app.menu.selected == GUI_3DS);
     render(&app);
-    shows(&app, "- Load 3DS CIA", yellow);
-    shows(&app, "- Load Switch NSP/XCI/NRO", normal);
+    shows(&app, "- " ICON_BOX " Load 3DS game", yellow);
+    shows(&app, "- " ICON_GAMEPAD_2 " Load Switch NSP/XCI/NRO", normal);
     key(&app, SDLK_RIGHT);
     assert(app.menu.selected == GUI_VITA);
     render(&app);
-    shows(&app, "- Load Vita VPK", yellow);
+    shows(&app, "- " ICON_PACKAGE " Load Vita VPK", yellow);
     key(&app, SDLK_RIGHT);
     assert(app.menu.selected == GUI_GBA);
     render(&app);
-    shows(&app, "- Load GBA ROM", yellow);
+    shows(&app, "- " ICON_GAMEPAD " Load GBA ROM", yellow);
+    /* a load whose driver is neither beside the menu nor on PATH (on iOS the four the app leaves out) is greyed, still
+       there, as soon as the folder or PATH it is looked for in changes, and Enter on it says which driver rather than
+       opening its screen; put back, Enter looks again and opens it; gone again, the row greys within a second (#640) */
+    {
+#ifdef _WIN32
+        char* vita = snx_path_join(app.drivers, "scarletnx-vita.exe");
+#else
+        char* vita = snx_path_join(app.drivers, "scarletnx-vita");
+#endif
+        char* aside = snx_format("%s.aside", vita);
+        char* path = SDL_strdup(getenv("PATH"));
+        assert(!rename(vita, aside));
+        set_env("PATH", "/nonexistent"); /* none of the machine's own */
+        render(&app);
+        shows(&app, "- " ICON_PACKAGE " Load Vita VPK", rgb(app.theme.soft)); /* not focused, greyed */
+        shows(&app, "- " ICON_BOX " Load 3DS game", normal);                  /* its driver there */
+        app.menu.selected = GUI_VITA;
+        key(&app, SDLK_RETURN);
+        assert(app.menu.view == GUI_LOAD_NONE && !app.menu.activated && app.menu.selected == GUI_VITA);
+        assert(!strcmp(app.message, "Cannot find scarletnx-vita beside ScarletNX or on PATH."));
+        render(&app);
+        shows(&app, "- " ICON_PACKAGE " Load Vita VPK", rgb(app.theme.soft)); /* focused, greyed */
+        hides(&app, "- " ICON_PACKAGE " Load Vita VPK", yellow);
+        assert(!rename(aside, vita));
+        key(&app, SDLK_RETURN); /* looked for again as it is pressed */
+        assert(app.menu.view == GUI_LOAD_DROP && app.menu.active == GUI_VITA);
+        key(&app, SDLK_ESCAPE);
+        /* gone again, nothing else changed: greyed once it was looked for a second ago */
+        assert(!rename(vita, aside));
+        if (SDL_GetTicks() < 1001) SDL_Delay((Uint32)(1001 - SDL_GetTicks()));
+        app.loads_at = SDL_GetTicks() - 1000;
+        render(&app);
+        shows(&app, "- " ICON_PACKAGE " Load Vita VPK", rgb(app.theme.soft));
+        assert(!rename(aside, vita));
+        set_env("PATH", path);
+        SDL_free(path);
+        free(aside);
+        free(vita);
+        app.menu.activated = false;
+        app.menu.active = GUI_SWITCH;
+        app.menu.selected = GUI_GBA;
+        app.message[0] = 0;
+    }
     key(&app, SDLK_RIGHT);
     assert(app.menu.selected == GUI_KEYS);
     /* Never touch the real user's keys: exercise installation in a private home. */
@@ -3233,7 +3962,7 @@ int main(int argc, char** argv) {
         assert(!snx_mkdirs(bare));
         set_env("HOME", bare);
         assert(!keys_red(&app, off) && keys_red(&app, on));
-        shows(&app, "- Install Keys", rgb(app.theme.page));
+        shows(&app, "- " ICON_KEY_ROUND " Install Keys", rgb(app.theme.page));
         key(&app, SDLK_DOWN);
         assert(app.menu.selected != GUI_KEYS && keys_red(&app, on) && !keys_red(&app, off));
         key(&app, SDLK_UP);
@@ -3254,7 +3983,7 @@ int main(int argc, char** argv) {
     /* the drop line waits on the user: framed, in the middle of its box, blinking at blink_ms; steady, at the left
        or the right of the box as the theme says, or plain */
     {
-        const char* waiting = "[ Pick or drop prod.keys ]";
+        const char* waiting = "[ Pick or drop a keys file ]";
         int width = (int)strlen(waiting) * 8 * app.scale;
         GuiPickBoxes k;
         GuiRect r;
@@ -3265,7 +3994,7 @@ int main(int argc, char** argv) {
         text_px_is(&app, r.x + (r.w - width) / 2, k.prompt, waiting, yellow, black);
         app.clock += app.theme.blink_ms;
         render(&app);
-        hides(&app, "Pick or drop prod.keys", yellow);
+        hides(&app, "Pick or drop a keys file", yellow);
         app.theme.prompt.blink = false; /* steady */
         render(&app);
         text_px_is(&app, r.x + (r.w - width) / 2, k.prompt, waiting, yellow, black);
@@ -3277,7 +4006,7 @@ int main(int argc, char** argv) {
         text_px_is(&app, r.x, k.prompt, waiting, yellow, black);
         app.theme.prompt.lines[GUI_PROMPT_KEYS] = false; /* plain */
         render(&app);
-        text_px_is(&app, r.x, k.prompt, "Pick or drop prod.keys    ", yellow, black);
+        text_px_is(&app, r.x, k.prompt, "Pick or drop a keys file   ", yellow, black);
         app.theme.prompt = gui_theme_builtin(app.theme.id)->prompt;
         app.clock = 0;
     }
@@ -3369,7 +4098,7 @@ int main(int argc, char** argv) {
         assert(!snx_write_file(document, "a game, not keys", 16));
         app.menu.view = GUI_LOAD_KEYS;
         install_keys_document(&app, document);
-        assert(app.menu.view == GUI_LOAD_KEYS && strstr(app.message, "is not a prod.keys"));
+        assert(app.menu.view == GUI_LOAD_KEYS && strstr(app.message, "is not prod.keys"));
         memset(big, 'a', SNX_GUI_KEYS_MAX + 1);
         memcpy(big, "header_key = 00\n", 16);
         assert(!snx_write_file(document, big, SNX_GUI_KEYS_MAX + 1));
@@ -3389,6 +4118,44 @@ int main(int argc, char** argv) {
         app.message[0] = 0;
         free(big);
         free(document);
+    }
+    /* the 3DS keys: the same Install Keys screen takes an aes_keys.txt, installed to ~/.3ds where the 3DS driver
+       reads it; the file's name says which console's, and a file of another name installs nothing */
+    {
+        char *ctr_dir = snx_path_join(temporary, ".3ds"), *ctr_keys = snx_path_join(ctr_dir, "aes_keys.txt");
+        char *source_3ds = snx_path_join(temporary, "aes_keys.txt");
+        char *wrong = snx_path_join(temporary, "game.cia");
+        free(app.keys3_path);
+        app.keys3_path = ctr_keys;
+        assert(!snx_write_file(source_3ds, "3ds keys", 8) && !snx_write_file(wrong, "game", 4));
+        SDL_Event ctr_event = {0};
+        ctr_event.type = SDL_EVENT_DROP_FILE;
+        ctr_event.drop.data = source_3ds;
+        app.menu.view = GUI_LOAD_KEYS;
+        event(&app, &ctr_event);
+        keys_data = snx_read_file(app.keys3_path, &keys_size);
+        assert(keys_data && keys_size == 8 && !memcmp(keys_data, "3ds keys", 8));
+        free(keys_data);
+        keys_outcome(&app, true);
+        /* a dropped prod.keys goes to the Switch's place, never the 3DS's */
+        assert(!snx_remove_tree(app.keys3_path));
+        ctr_event.type = SDL_EVENT_DROP_FILE;
+        ctr_event.drop.data = source_keys;
+        app.menu.view = GUI_LOAD_KEYS;
+        event(&app, &ctr_event);
+        assert(!snx_is_file(app.keys3_path) && strstr(app.message, "prod.keys installed"));
+        keys_outcome(&app, true);
+        /* a file that is not a keys file: nothing installed */
+        ctr_event.type = SDL_EVENT_DROP_FILE;
+        ctr_event.drop.data = wrong;
+        app.menu.view = GUI_LOAD_KEYS;
+        event(&app, &ctr_event);
+        assert(!snx_is_file(app.keys3_path) && strstr(app.message, "prod.keys or aes_keys.txt"));
+        keys_outcome(&app, false);
+        app.menu.view = GUI_LOAD_NONE;
+        free(wrong);
+        free(source_3ds);
+        free(ctr_dir);
     }
     free(switch_dir);
     free(source_keys);
@@ -3423,10 +4190,13 @@ int main(int argc, char** argv) {
 #endif
     key(&app, SDLK_RIGHT);
     assert(app.menu.selected == GUI_SETTINGS);
+    /* the keys screen's line for what it could not install stays in the tips once the menu is back (GUI_KEYS_FAILED_MS)
+       and ESC clears it; cleared here on every platform, so the tips say what the Settings are about */
+    app.message[0] = 0;
     render(&app);
     shows_half(&app, "The game's .ini settings,",
-               normal);                               /* what it is about, in the tips, a half step under the text's */
-    mouse_px(&app, 2, 2, true);                       /* Blank space must not activate the current selection. */
+               normal); /* what it is about, in the tips, a half step under the text's */
+    mouse_px(&app, 2, 2, true); /* Blank space must not activate the current selection. */
     assert(!app.editing);
     /* Settings: the launcher's own, then each setting the runtime lists, a row each with its help above; what the
        menu's items used to set is in them */
@@ -3476,25 +4246,26 @@ int main(int argc, char** argv) {
     assert(app.form == GUI_FORM_SETTINGS && app.groups == 6 && gui_editor_rows(&app.editor) == 6);
     shows(&app, "SETTINGS", normal);
     shows_half(&app, "The theme, the menu's", normal); /* in the tips, a half step under the text's */
-    shows(&app, "- App", yellow);
-    shows(&app, "- Launch", normal);
-    shows(&app, "- Display", normal);
-    shows(&app, "- Graphics", normal);
-    shows(&app, "- Overlay", normal); /* the runtime's On-screen controls */
+    shows(&app, "- " ICON_APP_WINDOW " App", yellow);
+    shows(&app, "- " ICON_ROCKET " Launch", normal);
+    shows(&app, "- " ICON_MONITOR " Display", normal);
+    shows(&app, "- " ICON_IMAGE " Graphics", normal);
+    shows(&app, "- " ICON_POINTER " Overlay", normal); /* the runtime's On-screen controls */
     hides(&app, "On-screen controls", normal);
-    shows(&app, "- User", normal);
-    shows(&app, "Reset to Defaults", normal); /* App's last row, beside: none among the groups */
+    shows(&app, "- " ICON_USER " User", normal);
+    /* App's last row, beside: none among the groups; greyed, every setting at its default (#614) */
+    shows(&app, "Reset to Defaults", rgb(app.theme.soft));
     hides(&app, "\x1e", rgb(app.theme.soft)); /* every row shows: no arrows */
     hides(&app, "\x1f", rgb(app.theme.soft));
     key(&app, SDLK_DOWN);
     render(&app);
     shows_half(&app, "GDB stub, Extract to tmpfs", normal); /* a group's help names its settings */
-    key(&app, SDLK_RIGHT);                            /* a group opens with Enter only */
+    key(&app, SDLK_RIGHT);                                  /* a group opens with Enter only */
     assert(app.form == GUI_FORM_SETTINGS);
     key(&app, SDLK_RETURN);
     /* a group's settings on the right, a row each with its help in the tips; the group named over them */
-    /* gdbstub, Extract to tmpfs, Extract dump, Optimization level, AOT threads, Fast pipeline, Big function size, Unit cache limit, the
-       LLVM Internals page and Tracy capture, whose row a launcher without SNX_TRACY does not list */
+    /* gdbstub, Extract to tmpfs, Extract dump, Optimization level, LLVM batch, AOT threads, Unit size, Fast pipeline, Big function size, Unit cache
+       limit, the LLVM Internals page and Tracy capture, whose row a launcher without SNX_TRACY does not list */
     int tracy = 0;
     for (int i = 0; i < app.settings.own; i++)
         if (!strcmp(app.settings.values[i].key, "tracy_capture")) tracy = 1;
@@ -3502,14 +4273,14 @@ int main(int argc, char** argv) {
     render(&app);
     shows(&app, "Launch", normal);
     shows_half(&app, "Enables gdbstub", normal); /* in the tips */
-    shows(&app, "- GDB stub ", yellow); /* its value in the column after the longest name, Optimization level's */
-    shows(&app, "- Extract to tmpfs ", normal);
+    shows(&app, "-    GDB stub ", yellow); /* its value in the column after the longest name, Optimization level's */
+    shows(&app, "-    Extract to tmpfs ", normal);
     {
         char row[64];
-        snprintf(row, sizeof row, "- %-*s off", (int)strlen("Optimization level"), "Extract dump");
+        snprintf(row, sizeof row, "-    %-*s off", (int)strlen("Optimization level"), "Extract dump");
         shows(&app, row, normal);
     }
-    if (tracy) shows(&app, "- Tracy capture", normal);
+    if (tracy) shows(&app, "-    Tracy capture", normal);
     { /* Del is said where it does something: on a setting away from its default */
         char said[512];
         assert(!strstr(screen_said(&app, true, said, sizeof said), "Del: default."));
@@ -3541,24 +4312,114 @@ int main(int argc, char** argv) {
     render(&app);
     shows(&app, "Display", normal);
     shows(&app, "- fullscreen 1", yellow); /* the launcher's choice was 0 */
+    hides(&app, "- fullscreen 1 [default]", yellow);
     /* Del puts a setting back as it started */
     key(&app, SDLK_DELETE);
+    assert(setting_is(&app, "fullscreen", "0"));
+    /* the launcher's own choice: 0 or 1, both passed, [default] on the one it starts with; no third, the .ini's */
+    render(&app);
+    shows(&app, "- fullscreen 0 [default]", yellow);
+    assert(!strcmp(form_note(&app), "For the next runs, over the game's .ini"));
+    key(&app, SDLK_RIGHT);
+    key(&app, SDLK_RIGHT);
+    assert(setting_is(&app, "fullscreen", "0"));
+    key(&app, SDLK_LEFT);
+    assert(setting_is(&app, "fullscreen", "1"));
+    key(&app, SDLK_LEFT);
     assert(setting_is(&app, "fullscreen", "0"));
     key(&app, SDLK_RIGHT);
     key(&app, SDLK_ESCAPE);
     key(&app, SDLK_DOWN);
     key(&app, SDLK_RETURN);
-    /* a number typed, and nothing typed for the .ini's again */
+    /* a number typed; one equal to a whole number as that number; nothing typed the scale's default, shown */
     render(&app);
-    shows(&app, "- resolution 1 [default]", yellow); /* not picked: the default */
+    shows(&app, "- resolution    1 [default]", yellow); /* right in its field, not picked: the default */
+    assert(!strcmp(form_note(&app), "For the next runs. [default]: as the game's .ini says"));
     key(&app, SDLK_RETURN);
     typed(&app, "0.5");
+    render(&app);
+    { /* typed in a dialog over the group, the row's label its title: the text and the cursor in its field, what the
+         row takes with its numbers, OK and Cancel; the row keeps its value until OK, ESC and a click off it leaving it
+         so, and a click on OK taking it as Enter does */
+        GuiTypedBoxes b;
+        char takes[128];
+        bool filled = app.theme.panels == GUI_PANELS_FILL;
+        int cw = cell_w(&app);
+        typed_place(&app, &b);
+        text_px_is(&app, b.c.box.x + cw, b.c.box.y + 2 * app.scale, "resolution",
+                   rgb(filled ? app.theme.page : app.theme.ink), rgb(filled ? app.theme.ink : app.theme.page));
+        text_px_is(&app, b.field.x + cw / 2, b.field.y + 2 * app.scale, "0.5_", rgb(app.theme.ink),
+                   rgb(app.theme.page));
+        gui_editor_takes(&app.editor, takes, sizeof takes);
+        assert(!strcmp(takes, "A number from 0.25 to 16, two decimals at most; empty, the default 1"));
+        shows(&app, takes, rgb(app.theme.soft));
+        shows(&app, "- OK", yellow);
+        shows(&app, "- Cancel", normal);
+        assert(SDL_TextInputActive(app.window) && !gui_settings_value(&app.settings, "resolution"));
+        key(&app, SDLK_ESCAPE);
+        assert(!app.editor.typing && !SDL_TextInputActive(app.window) &&
+               !gui_settings_value(&app.settings, "resolution"));
+        key(&app, SDLK_RETURN);
+        typed(&app, "3");
+        render(&app);
+        typed_place(&app, &b);
+        mouse_px(&app, b.c.box.x - 4, b.c.box.y + b.c.box.h / 2, true);
+        assert(!app.editor.typing && !gui_settings_value(&app.settings, "resolution"));
+        key(&app, SDLK_RETURN);
+        typed(&app, "0.5");
+        render(&app);
+    }
     key(&app, SDLK_RETURN);
-    assert(setting_is(&app, "resolution", "0.5"));
+    assert(setting_is(&app, "resolution", "0.5") && !app.editor.typing && !SDL_TextInputActive(app.window));
     key(&app, SDLK_RETURN);
     for (int i = 0; i < 3; ++i) key(&app, SDLK_BACKSPACE);
+    typed(&app, "2.0");
+    {
+        GuiTypedBoxes b;
+        render(&app);
+        typed_place(&app, &b);
+        point(&app, choice_box(&app, &b.c, 0), true); /* OK clicked */
+    }
+    assert(setting_is(&app, "resolution", "2") && !app.editor.typing);
     key(&app, SDLK_RETURN);
-    assert(!gui_settings_value(&app.settings, "resolution"));
+    key(&app, SDLK_BACKSPACE);
+    key(&app, SDLK_RETURN);
+    assert(setting_is(&app, "resolution", "1"));
+    render(&app);
+    shows(&app, "- resolution    1", yellow); /* the default itself, not [default] */
+    /* past the range: refused, OK leaving its dialog up, saying the value typed and the range, the row as it was;
+       past 4x and under 0.5x in the range: the row's own warning line */
+    key(&app, SDLK_RETURN);
+    key(&app, SDLK_BACKSPACE);
+    typed(&app, "20");
+    key(&app, SDLK_RETURN);
+    assert(app.editor.typing && setting_is(&app, "resolution", "1"));
+    assert(!strcmp(app.editor.note, "20 is not a number from 0.25 to 16, two decimals at most"));
+    render(&app);
+    shows(&app, app.editor.note, rgb(app.theme.warning)); /* in its dialog */
+    key(&app, SDLK_BACKSPACE);
+    key(&app, SDLK_BACKSPACE);
+    typed(&app, "8");
+    key(&app, SDLK_RETURN);
+    assert(!app.editor.typing && setting_is(&app, "resolution", "8") && strstr(app.editor.note, "Over 4x"));
+    render(&app); /* the row in its warning flash */
+    key(&app, SDLK_RETURN);
+    key(&app, SDLK_BACKSPACE);
+    typed(&app, "0.05");
+    key(&app, SDLK_RETURN);
+    assert(app.editor.typing && setting_is(&app, "resolution", "8") && strstr(app.editor.note, "0.05 is not a number"));
+    for (int i = 0; i < 4; ++i) key(&app, SDLK_BACKSPACE);
+    typed(&app, "0.3");
+    key(&app, SDLK_RETURN);
+    assert(setting_is(&app, "resolution", "0.3") && strstr(app.editor.note, "Under 0.5x"));
+    render(&app);
+    /* a scale that is no whole number and does not halve to 1 gets Eden's line */
+    key(&app, SDLK_RETURN);
+    for (int i = 0; i < 4; ++i) key(&app, SDLK_BACKSPACE);
+    typed(&app, "1.61");
+    key(&app, SDLK_RETURN);
+    assert(setting_is(&app, "resolution", "1.61") && strstr(app.editor.note, "Non-standard resolution"));
+    render(&app);
     key(&app, SDLK_ESCAPE);
     /* the game's menu's settings, named and worded as it shows them; a page's row opens the page, All first */
     {
@@ -3567,9 +4428,10 @@ int main(int argc, char** argv) {
         key(&app, SDLK_RETURN);
         render(&app);
         shows(&app, "Overlay", normal);
-        snprintf(line, sizeof line, "- %-13s %s", "Show controls", "Off"); /* the launcher's choice, 0 */
+        /* the rows' text past the gutter of Buttons' icon */
+        snprintf(line, sizeof line, "-    %-13s %s", "Show controls", "Off [default]"); /* the launcher's choice */
         shows(&app, line, yellow);
-        snprintf(line, sizeof line, "- %-13s %s", "Buttons", ">");
+        snprintf(line, sizeof line, "- " ICON_LAYOUT_GRID " %-13s %s", "Buttons", ">");
         shows(&app, line, normal);
         key(&app, SDLK_DOWN);
         key(&app, SDLK_RIGHT); /* a page opens with Enter only */
@@ -3615,7 +4477,7 @@ int main(int argc, char** argv) {
         app.editor.row = GUI_APP_RESET;
         assert(app.form == GUI_FORM_APP && GUI_APP_RESET == GUI_APP_ROWS - 1);
         render(&app);
-        shows(&app, "- Reset to Defaults", yellow);
+        shows(&app, "- " ICON_ROTATE_CCW " Reset to Defaults", yellow);
         key(&app, SDLK_RETURN);
         assert(app.confirm.shown && app.confirm.ask == GUI_ASK_RESET && !strcmp(app.ask_line, asked));
         render(&app);
@@ -3648,19 +4510,25 @@ int main(int argc, char** argv) {
     /* App: the theme and the letters, either way round, and the theme editor, which comes back here */
     app.editor.row = 0;
     key(&app, SDLK_RETURN);
-    assert(app.form == GUI_FORM_APP && app.editor.row == GUI_APP_THEME && GUI_APP_ROWS == 11);
+    assert(app.form == GUI_FORM_APP && app.editor.row == GUI_APP_THEME && GUI_APP_ROWS == 13);
+    gpu_drivers(&app, temporary); /* GPU Drivers and Freedreno Settings, then back to the App's first row */
+    download_driver(&app, temporary);
+    app.editor.row = GUI_APP_THEME;
     {
         char first[64], line[1024];
         snprintf(first, sizeof first, "%s", app.theme.name);
         render(&app);
-        shows(&app, "- App", yellow); /* the group open, as focused while its rows have the focus */
-        snprintf(line, sizeof line, "- %-20s %s", "Theme", first); /* past Background recompile, the longest */
+        shows(&app, "- " ICON_APP_WINDOW " App", yellow); /* the group open, as focused while its rows have the focus */
+        /* past Background recompile, the longest; after the gutter of the icons of the rows that open or do
+           something */
+        snprintf(line, sizeof line, "-    %-20s %s", "Theme", first);
         shows(&app, line, yellow);
-        shows(&app, "- UI scale             Auto", normal);
-        shows(&app, "- Language             Auto: English", normal); /* SDL_PREFERRED_LOCALES, the test's */
-        shows(&app, "- Theme Editor", normal);
+        snprintf(line, sizeof line, "-    %-20s %s", "UI scale", "2x"); /* the start's size, in its column */
+        shows(&app, line, normal);
+        shows(&app, "-    Language             Auto: English", normal); /* SDL_PREFERRED_LOCALES, the test's */
+        shows(&app, "- " ICON_PAINTBRUSH " Theme Editor", normal);
         /* under the rows, the three folders Folders moves, whole: the extractions too */
-        shows(&app, "- Folders              Defaults", normal);
+        shows(&app, "- " ICON_FOLDER " Folders              Defaults", normal);
         shows_half(&app, "Extractions:", rgb(app.theme.soft)); /* in a half step under the text's */
         { /* out of the data folder, as XDG's cache has them: without XDG (Windows) they are in it and read work/ */
             char *games = app.games_dir, *work = app.work_dir;
@@ -3681,105 +4549,327 @@ int main(int argc, char** argv) {
             app.work_dir = work;
             app_values(&app);
         }
-        shows(&app, "- Clean Old Settings", normal);
+        /* nothing to clean here: greyed (#614) */
+        shows(&app, "- " ICON_ERASER " Clean Old Settings", rgb(app.theme.soft));
         hides(&app, "- Layout", normal);
+        { /* a row with nothing to do greyed, still there (#614): Move Old Files with nothing left, Clean Old Settings
+             with nothing to clean; something to do, F5 looking again, in ink; Enter on a greyed one says why */
+            size_t size = 0;
+            char *was = (char*)snx_read_file(app.app_file, &size), *old;
+            int row = app.editor.row;
+            assert(!app.lefts);
+            shows(&app, "- " ICON_FOLDER_INPUT " Move Old Files", rgb(app.theme.soft));
+            app.editor.row = GUI_APP_CLEAN;
+            key(&app, SDLK_RETURN);
+            assert(!app.confirm.shown && strstr(app.editor.note, "Nothing to clean"));
+            app.lefts = 1;
+            old = snx_format("%s[app]\nan_old_key = 1\n", was ? was : "");
+            assert(!snx_write_file(app.app_file, old, strlen(old)));
+            app.editor.row = row; /* off them, so they read in ink */
+            key(&app, SDLK_F5);
+            render(&app);
+            shows(&app, "- " ICON_FOLDER_INPUT " Move Old Files", normal);
+            shows(&app, "- " ICON_ERASER " Clean Old Settings", normal);
+            assert(!snx_write_file(app.app_file, was ? was : "", was ? size : 0));
+            app.lefts = 0;
+            app.clean_found = -1;
+            app.editor.row = row;
+            app.editor.note[0] = 0;
+            render(&app);
+            free(old);
+            free(was);
+        }
         key(&app, SDLK_RIGHT);
         assert(strcmp(app.theme.name, first) && !strcmp(app.app_form.theme, app.theme.name));
         key(&app, SDLK_LEFT);
         assert(!strcmp(app.theme.name, first));
     }
     key(&app, SDLK_DOWN);
-    /* UI scale: its sizes in a box, Auto's parts first; the one picked is used at once and asked about: Keep keeps it,
-       Back, ESC or no answer in 15 s bring the one before it back */
-    key(&app, SDLK_RIGHT);
-    assert(app.sizes_shown && app.sizes.count == GUI_TEXT_MAX + 4 && app.sizes.focus == 3 && !app.menu.text_size);
+    const int start = app.menu.text_size; /* the start's, with no UI scale in app.ini: 2x in the test's window */
+    assert(start == 2 && app.auto_scale == 2);
+    /* UI scale: a dialog Enter opens, its slider on the size in use, a tick a step, the step picked named after it, OK
+       in focus. Left/Right pick a step and nothing else changes; OK uses it and the dialog asks there to keep it, Back
+       in focus: Keep keeps it, Back, ESC or no answer in 15 s bring the one before it back. Cancel and ESC close it
+       with nothing changed */
+    key(&app, SDLK_RETURN);
+    assert(size_picking(&app) && app.size_pick == start && app.sizes.count == 2 && !app.sizes.focus &&
+           app.menu.text_size == start);
     render(&app);
-    { /* the pointer over a size: its focus; a click off the box closes it, nothing taken */
-        GuiChoices c;
-        sizes_place(&app, &c);
-        point(&app, choice_box(&app, &c, 5), false);
-        assert(app.sizes_shown && app.sizes.focus == 5);
-        mouse_px(&app, c.box.x + c.box.w / 2, c.box.y + 2, true); /* on the box, off its rows: nothing */
-        assert(app.sizes_shown && app.sizes.focus == 5 && !app.menu.text_size);
-        mouse_px(&app, c.box.x - 4, c.box.y + c.box.h / 2, true);
-        assert(!app.sizes_shown && !app.menu.text_size && !app.confirm.shown);
+    {
+        GuiSizesBoxes b;
+        GuiRect bar, first;
+        int cw = cell_w(&app), span, scale = app.scale, k;
+        sizes_place(&app, &b);
+        bar = sizes_bar(&app, &b);
+        first = bar;
+        span = bar.w - cw;
+        assert(bar.w == GUI_SIZE_BAR * cw && b.body.h && bar.y == b.body.y &&
+               !memcmp(&app.slider_bar, &bar, sizeof bar));
+        { /* a box in the middle of the screen in every theme, as the View box is: its title on its head, the slider and
+             its step under it, above OK and Cancel */
+            bool filled = app.theme.panels == GUI_PANELS_FILL;
+            int width, height;
+            area(&app, &width, &height);
+            assert(b.c.box.x * 2 + b.c.box.w == width && b.c.box.y > 0 && b.c.box.y + b.c.box.h < height);
+            text_px_is(&app, b.c.box.x + cw, b.c.box.y + 2 * app.scale, "UI scale",
+                       rgb(filled ? app.theme.page : app.theme.ink), rgb(filled ? app.theme.ink : app.theme.page));
+            assert(b.body.y >= b.c.box.y + head_h(&app) && bar.y + bar.h <= choice_box(&app, &b.c, 0).y);
+        }
+        shows(&app, "- OK", yellow);
+        shows(&app, "- Cancel", normal);
+        assert(same_colour(
+            pixel(&app, (float)(bar.x + 1 * span / (GUI_SIZE_STEPS - 1) + cw / 2), (float)(bar.y + bar.h / 2)),
+            yellow)); /* 2x, the second step of four, its knob in the focus colour */
+        text_px_is(&app, bar.x + bar.w + cw, b.body.y, "2x", rgb(app.theme.ink), rgb(app.theme.page));
+        /* each step, 1x to 4x: the screen as it was, the bar where it was, the step's name where 2x's was */
+        assert(GUI_SIZE_STEPS == 4);
+        for (k = 0; k < GUI_SIZE_STEPS; ++k) {
+            char name[8];
+            snprintf(name, sizeof name, "%dx", k + 1);
+            app.size_pick = k + 1;
+            render(&app);
+            sizes_place(&app, &b);
+            bar = sizes_bar(&app, &b);
+            assert(!memcmp(&bar, &first, sizeof bar) && app.scale == scale && app.menu.text_size == start);
+            text_px_is(&app, bar.x + bar.w + cw, b.body.y, name, rgb(k == 3 ? app.theme.soft : app.theme.ink),
+                       rgb(app.theme.page)); /* 4x greyed: 800 pixels high are short of its 1024 */
+        }
+        app.size_pick = start;
         key(&app, SDLK_RIGHT);
-        assert(app.sizes_shown && app.sizes.focus == 3);
+        assert(app.size_pick == start + 1 && app.menu.text_size == start && app.scale == scale && size_picking(&app));
+        for (k = 0; k < 9; ++k) key(&app, SDLK_RIGHT); /* past its last: 4x, there it stays */
+        assert(app.size_pick == GUI_TEXT_MAX && app.menu.text_size == start);
+        for (k = 0; k < 9; ++k) key(&app, SDLK_LEFT); /* and 1x the first */
+        assert(app.size_pick == 1 && app.menu.text_size == start && !app.sizes.focus);
+        key(&app, SDLK_DOWN); /* Cancel: nothing changed */
+        key(&app, SDLK_RETURN);
+        assert(!app.sizes_shown && app.menu.text_size == start && !app.size_until && app.scale == scale);
+        key(&app, SDLK_RETURN);
+        assert(size_picking(&app) && app.size_pick == start); /* the size in use again */
+        key(&app, SDLK_LEFT);
+        key(&app, SDLK_ESCAPE);
+        assert(!app.sizes_shown && app.menu.text_size == start);
+        key(&app, SDLK_RETURN);
+        key(&app, SDLK_RETURN); /* OK on the size in use: nothing to ask */
+        assert(!app.sizes_shown && app.menu.text_size == start && !app.size_until);
+        /* Left/Right on the row open it too, its slider a step that way */
+        key(&app, SDLK_RIGHT);
+        assert(size_picking(&app) && app.size_pick == start + 1 && app.menu.text_size == start);
+        key(&app, SDLK_ESCAPE);
+        key(&app, SDLK_LEFT);
+        assert(size_picking(&app) && app.size_pick == start - 1 && app.menu.text_size == start);
+        key(&app, SDLK_ESCAPE);
+        assert(!app.sizes_shown && app.editor.row == GUI_APP_TEXT);
     }
-    { /* in an area too short for them: the rows that fit, from the focus's; the arrow of those hidden above in the first
-         row's box, at its right; YoRHa's rows from the area's top down to the question */
+    { /* the pointer over a choice: its focus; a click on the box off its choices and its slider does nothing, one off
+         the box is Cancel */
+        GuiSizesBoxes b;
+        key(&app, SDLK_RETURN);
+        render(&app);
+        sizes_place(&app, &b);
+        point(&app, choice_box(&app, &b.c, 1), false);
+        assert(size_picking(&app) && app.sizes.focus == 1);
+        mouse_px(&app, b.c.box.x + b.c.box.w - 2, b.c.box.y + b.c.box.h - 2, true);
+        assert(size_picking(&app) && app.sizes.focus == 1 && app.size_pick == start);
+        mouse_px(&app, b.c.box.x - 4, b.c.box.y + b.c.box.h / 2, true);
+        assert(!app.sizes_shown && app.menu.text_size == start && !app.confirm.shown);
+    }
+    { /* a question's choices in an area too short for them: the rows that fit, from the focus's; a scroll bar at their
+         right, its thumb at the foot of its track for the last row, where no arrow says the row hidden above; YoRHa's
+         rows from the area's top down to the question */
         GuiChoices c;
         GuiTheme was = app.theme;
-        GuiRect first, short_area = gui_rect(0, 0, 60 * cell_w(&app), 6 * item_h(&app));
+        GuiRect first, short_area;
         size_t rows;
         int cw = cell_w(&app);
-        choices_place(&app, GUI_CHOICES_SIZES, short_area, "UI scale", NULL, GUI_TEXT_MAX + 3, &c); /* 4x, the last */
+        key(&app, SDLK_RETURN);
+        short_area = gui_rect(0, 0, 60 * cw, cell_h(&app) + 12 * app.scale + item_h(&app) * 3 / 2);
+        choices_place(&app, GUI_CHOICES_SIZES, short_area, "UI scale", NULL, 1, &c); /* Cancel, the last */
         rows = ui_choices_shown(c.rects, app.scale, UI_CHOICES_ROWS);
-        assert(c.count == GUI_TEXT_MAX + 4 && rows > 0 && rows < (size_t)c.count);
+        assert(c.count == 2 && rows == 1);
         assert(c.lists[UI_CHOICES_ROWS].first == (size_t)c.count - rows && c.box.y + c.box.h <= short_area.h);
         SDL_SetRenderDrawColor(app.renderer, 0, 0, 0, 255);
         SDL_RenderClear(app.renderer); /* the dialog alone */
+        app.nbars = 0;
         choices_draw(&app, &c, "UI scale", NULL);
-        first = choice_box(&app, &c, c.count - (int)rows);
+        first = ui_choices_row(c.rects, app.scale, UI_CHOICES_ROWS, 0);
         {
-            int x, y;
-            assert(find_text(&app, "\x1e", rgb(app.theme.soft), 1, &x, &y));
-            assert(x == first.x + first.w - cw && y == item_text_y(&app, first));
-            hides(&app, "\x1f", rgb(app.theme.soft)); /* the last in focus: none hidden below */
+            const GuiBar* bar = &app.bars[0];
+            assert(app.nbars == 1 && bar->list == GUI_CHOICES_SIZES && bar->count == 2 && bar->shown == 1);
+            assert(bar->track.x == first.x + first.w - cw && bar->track.w == cw && bar->track.y == first.y &&
+                   bar->track.h == first.h);
+            assert(bar->thumb.y + bar->thumb.h == bar->track.y + bar->track.h); /* the last row */
+            assert(same_colour(pixel(&app, (float)bar->track.x + 1, (float)(bar->track.y + bar->track.h - 2)),
+                               rgb(app.theme.soft)));
+            hides(&app, "\x1e", rgb(app.theme.soft));
+            hides(&app, "\x1f", rgb(app.theme.soft));
         }
         app.theme = *gui_theme_builtin("yorha");
+        short_area.h = 3 * cell_h(&app) + cell_h(&app) / 2 + item_h(&app) * 3 / 2;
         choices_place(&app, GUI_CHOICES_SIZES, short_area, "UI scale", NULL, 0, &c);
         rows = ui_choices_shown(c.rects, app.scale, UI_CHOICES_ROWS);
-        assert(c.at.y == short_area.y && c.at.y + c.at.h <= c.box.y && rows > 0 && rows < (size_t)c.count);
+        assert(c.at.y == short_area.y && c.at.y + c.at.h <= c.box.y && rows == 1);
         assert(!c.lists[UI_CHOICES_ROWS].first);
         app.theme = was;
+        key(&app, SDLK_ESCAPE);
         render(&app);
     }
-    key(&app, SDLK_DOWN);
     key(&app, SDLK_RETURN);
-    assert(!app.sizes_shown && app.menu.text_size == 1 && app.scale == 1 && !strcmp(app.app_form.text, "1x"));
-    assert(app.confirm.shown && app.confirm.ask == GUI_ASK_TEXT && strstr(app.size_line, "Back to Auto in 15 s"));
+    key(&app, SDLK_LEFT);
+    key(&app, SDLK_RETURN); /* OK on 1x: in use, and asked about in the dialog, Back in focus */
+    assert(app.sizes_shown && app.size_until && app.menu.text_size == 1 && app.scale == 1 && app.sizes.focus == 1);
+    assert(!strcmp(app.app_form.text, "1x") && !app.confirm.shown && strstr(app.size_line, "Back to 2x in 15 s"));
     render(&app);
-    key(&app, SDLK_ESCAPE);
-    assert(!app.confirm.shown && !app.menu.text_size && !strcmp(app.app_form.text, "Auto"));
+    {
+        GuiSizesBoxes b;
+        GuiRect bar;
+        int cw = cell_w(&app);
+        shows(&app, app.size_line, rgb(app.theme.warning));
+        shows(&app, "- Keep", normal);
+        shows(&app, "- Back", yellow);
+        sizes_place(&app, &b);
+        bar = sizes_bar(&app, &b);
+        text_px_is(&app, bar.x + bar.w + cw, b.body.y, "1x", rgb(app.theme.ink), rgb(app.theme.page));
+        /* the slider shows what OK took, out of the pointer's and the keys' reach: Left/Right go round Keep and Back */
+        assert(same_colour(
+            pixel(&app, (float)(bar.x + 0 * (bar.w - cw) / (GUI_SIZE_STEPS - 1) + cw / 2), (float)(bar.y + bar.h / 2)),
+            rgb(app.theme.ink)));
+        mouse_px(&app, bar.x + cw / 2 + 3 * (bar.w - cw) / (GUI_SIZE_STEPS - 1), bar.y + bar.h / 2, true);
+        assert(!app.slider_drag && app.size_pick == 1 && app.menu.text_size == 1 && app.sizes_shown);
+        key(&app, SDLK_LEFT);
+        assert(!app.sizes.focus && app.size_pick == 1 && app.sizes_shown);
+        key(&app, SDLK_RIGHT);
+        assert(app.sizes.focus == 1);
+    }
+    key(&app, SDLK_RETURN); /* Back */
+    assert(!app.sizes_shown && !app.size_until && app.menu.text_size == start && !strcmp(app.app_form.text, "2x"));
+    key(&app, SDLK_RETURN);
+    key(&app, SDLK_RIGHT);
+    key(&app, SDLK_RETURN);
+    key(&app, SDLK_ESCAPE); /* ESC: Back too */
+    assert(!app.sizes_shown && app.menu.text_size == start && !app.size_until);
     app.clock = 1000;
     key(&app, SDLK_RETURN);
-    {
-        GuiChoices c;
+    { /* a press on the slider takes the step under it, and a drag follows it until the button lifts; nothing changes
+         until OK, clicked */
+        SDL_Event up = {0};
+        GuiSizesBoxes b;
+        GuiRect bar;
+        int cw = cell_w(&app), span;
         render(&app);
-        sizes_place(&app, &c);
-        point(&app, choice_box(&app, &c, 1), true); /* 0.5 of Auto clicked */
+        sizes_place(&app, &b);
+        bar = sizes_bar(&app, &b);
+        span = bar.w - cw;
+        mouse_px(&app, bar.x + cw / 2 + 3 * span / (GUI_SIZE_STEPS - 1), bar.y + bar.h / 2, true); /* 4x's step */
+        assert(app.slider_drag && app.size_pick == 4 && app.menu.text_size == start && size_picking(&app));
+        mouse_px(&app, bar.x + cw / 2 + 2 * span / (GUI_SIZE_STEPS - 1), bar.y + bar.h / 2, false);
+        assert(app.slider_drag && app.size_pick == 3 && app.menu.text_size == start);
+        mouse_px(&app, bar.x - 5 * cw, bar.y + bar.h / 2, false); /* past its left end: its first */
+        assert(app.slider_drag && app.size_pick == 1);
+        mouse_px(&app, bar.x + cw / 2 + 2 * span / (GUI_SIZE_STEPS - 1), bar.y, false);
+        mouse_px(&app, bar.x + cw / 2 + 0 * span / (GUI_SIZE_STEPS - 1), bar.y, false);
+        up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        up.button.button = SDL_BUTTON_LEFT;
+        event(&app, &up);
+        assert(!app.slider_drag && app.size_pick == 1 && app.menu.text_size == start);
+        render(&app);
+        sizes_place(&app, &b);
+        point(&app, choice_box(&app, &b.c, 0), true); /* OK clicked */
     }
-    assert(app.menu.text_size == -2 && app.scale == SDL_max(1, (app.auto_scale * 2 + 2) / 4) &&
-           strstr(app.app_form.text, "0.5 of Auto: "));
+    assert(app.menu.text_size == 1 && app.scale == 1 && !strcmp(app.app_form.text, "1x"));
     app.clock = 1000 + GUI_TEXT_KEEP_MS - 1;
     pump(&app);
-    assert(app.confirm.shown && strstr(app.size_line, "in 1 s"));
+    assert(app.sizes_shown && strstr(app.size_line, "in 1 s"));
     app.clock = 1000 + GUI_TEXT_KEEP_MS;
     pump(&app);
-    assert(!app.confirm.shown && !app.menu.text_size && !app.size_until);
+    assert(!app.sizes_shown && app.menu.text_size == start && !app.size_until);
     app.clock = 0;
-    /* a part of Auto is Auto's scale times it, rounded, never under 1x */
-    {
-        int was = app.auto_scale;
-        app.auto_scale = 4;
-        for (int q = 1; q <= 3; ++q) {
-            app.menu.text_size = -q;
-            layout(&app);
-            assert(app.scale == q);
+    render(&app);
+    { /* no slider outside the dialog: the row says the size in use alone, at its column */
+        char line[64];
+        assert(!app.slider_bar.w);
+        snprintf(line, sizeof line, "-    %-20s %s", "UI scale", "2x");
+        shows(&app, line, yellow);
+        { /* its help, what it holds now */
+            SDL_Color ink;
+            assert(!strcmp(form_about(&app, &ink), "1x to 4x. A new one asks to be kept"));
         }
-        app.auto_scale = 2;
-        app.menu.text_size = -1;
-        layout(&app);
-        assert(app.scale == 1);
-        app.menu.text_size = -3;
-        layout(&app);
-        assert(app.scale == 2);
-        app.auto_scale = was;
-        app.menu.text_size = 0;
-        layout(&app);
     }
-    assert(!app.menu.text_size && app.editor.row == GUI_APP_TEXT);
+    /* a size the window shows as a smaller one (layout keeps 16 rows) greyed in the dialog: its tick and its name, the
+       slider still going over it and saying why with the numbers, OK greyed and taking nothing; a kept one the window
+       cannot hold stays kept, App's row saying the one in use; a taller window greys none */
+    {
+        GuiSizesBoxes b;
+        GuiRect bar;
+        int w, h, width, height, cw, span, k;
+        char why[128];
+        assert(SDL_GetWindowSize(app.window, &w, &h) && SDL_SetWindowSize(app.window, 1280, 720));
+        SDL_SyncWindow(app.window);
+        render(&app);
+        area(&app, &width, &height);
+        assert(height < rows_height(GUI_LEAST_ROWS, 3) && height >= rows_height(GUI_LEAST_ROWS, 2) && app.scale == 2);
+        key(&app, SDLK_RETURN);
+        key(&app, SDLK_RIGHT);
+        key(&app, SDLK_RIGHT); /* 4x */
+        render(&app);
+        sizes_place(&app, &b);
+        bar = sizes_bar(&app, &b);
+        cw = cell_w(&app);
+        span = bar.w - cw;
+        for (k = 0; k < GUI_SIZE_STEPS - 1; ++k) /* the ticks off the knob, above the line: 1x and 2x in ink, 3x soft */
+            assert(same_colour(pixel(&app, (float)(bar.x + cw / 2 + k * span / (GUI_SIZE_STEPS - 1)),
+                                     (float)(bar.y + bar.h / 2 - 2 * app.scale)),
+                               rgb(k < 2 ? app.theme.ink : app.theme.soft)));
+        text_px_is(&app, bar.x + bar.w + cw, b.body.y, "4x", rgb(app.theme.soft), rgb(app.theme.page));
+        snprintf(why, sizeof why, "4x needs a window 1024 pixels high: this one is %d", height);
+        shows(&app, why, rgb(app.theme.warning));
+        shows(&app, "- OK", rgb(app.theme.soft)); /* greyed, in focus */
+        key(&app, SDLK_RETURN);                   /* OK: nothing taken, the dialog and why stay */
+        assert(size_picking(&app) && app.size_pick == 4 && app.menu.text_size == start && !app.size_until);
+        point(&app, choice_box(&app, &b.c, 0), true); /* clicked too */
+        assert(size_picking(&app) && app.menu.text_size == start && !app.size_until);
+        render(&app);
+        shows(&app, why, rgb(app.theme.warning));
+        key(&app, SDLK_LEFT);
+        render(&app);
+        snprintf(why, sizeof why, "3x needs a window 768 pixels high: this one is %d", height);
+        shows(&app, why, rgb(app.theme.warning));
+        key(&app, SDLK_LEFT);
+        render(&app);
+        hides(&app, "needs a window", rgb(app.theme.warning)); /* 2x, which fits */
+        sizes_place(&app, &b);
+        assert(!memcmp(&bar, &(GuiRect){sizes_bar(&app, &b).x, sizes_bar(&app, &b).y, bar.w, bar.h}, sizeof bar));
+        key(&app, SDLK_ESCAPE);
+        app.menu.text_size = 4; /* as a taller window kept it */
+        render(&app);
+        assert(app.menu.text_size == 4 && app.scale == 2 && !strcmp(app.app_form.text, "4x (2x in this window)"));
+        assert(SDL_SetWindowSize(app.window, 1280, 1024));
+        SDL_SyncWindow(app.window);
+        render(&app);
+        assert(app.scale == 4 && !strcmp(app.app_form.text, "4x"));
+        app.menu.text_size = start;
+        key(&app, SDLK_RETURN);
+        app.size_pick = 4;
+        render(&app);
+        sizes_place(&app, &b);
+        bar = sizes_bar(&app, &b);
+        cw = cell_w(&app);
+        span = bar.w - cw;
+        for (k = 0; k < GUI_SIZE_STEPS - 1; ++k)
+            assert(same_colour(pixel(&app, (float)(bar.x + cw / 2 + k * span / (GUI_SIZE_STEPS - 1)),
+                                     (float)(bar.y + bar.h / 2 - 2 * app.scale)),
+                               rgb(app.theme.ink)));
+        text_px_is(&app, bar.x + bar.w + cw, b.body.y, "4x", rgb(app.theme.ink), rgb(app.theme.page));
+        hides(&app, "needs a window", rgb(app.theme.warning));
+        key(&app, SDLK_RETURN); /* OK on 4x: in use, and asked about */
+        assert(app.menu.text_size == 4 && app.scale == 4 && app.size_until);
+        key(&app, SDLK_ESCAPE);
+        assert(!app.sizes_shown && app.menu.text_size == start);
+        assert(SDL_SetWindowSize(app.window, w, h));
+        SDL_SyncWindow(app.window);
+        render(&app);
+    }
+    assert(app.menu.text_size == start && app.editor.row == GUI_APP_TEXT);
     /* the App's picks kept at once in app.ini, which the next start reads back */
     {
         size_t size = 0;
@@ -3796,36 +4886,55 @@ int main(int argc, char** argv) {
         assert(strcmp(id, first_id));
         snprintf(expected, sizeof expected,
                  APP_INI_HEAD "theme = %s\nui_scale = 1\nlanguage = auto\n"
-                              "animations = 0\nside_box = auto\nrecompile_background = full\n" GAMES_DEFAULTS,
+                              "animations = 0\nside_box = auto\nrecompile_background = full\ndumps_subfolders = on\n"
+                              "dumps_main = on\nrecompiled_main = on\n" GAMES_DEFAULTS,
                  id);
         kept = (char*)snx_read_file(app.app_file, &size);
         assert(kept && size == strlen(expected) && !memcmp(kept, expected, size));
         free(kept);
         /* a start with them: the theme and the letters as they were left, and nothing to say */
         gui_theme_load(&app.theme, (const char* const*)app.themes_dirs, 2, first_id, NULL, 0);
-        app.menu.text_size = 0;
+        app.menu.text_size = start;
         app.message[0] = 0;
         app_load(&app);
         assert(!strcmp(app.theme.id, id) && app.menu.text_size == 1 && app.scale == 1 && !app.message[0]);
         /* back as they were, kept so */
         key(&app, SDLK_LEFT);
         key(&app, SDLK_DOWN);
-        pick_size(&app, 0, true);
-        assert(!strcmp(app.theme.id, first_id) && !app.menu.text_size && !app.editor.note[0]);
-        /* a part of Auto kept as app.ini names it, and read back */
-        pick_size(&app, -3, true);
-        kept = (char*)snx_read_file(app.app_file, &size);
-        assert(kept && strstr(kept, "\nui_scale = 0.75\n"));
-        free(kept);
-        app.menu.text_size = 0;
-        app_load(&app);
-        assert(app.menu.text_size == -3);
-        pick_size(&app, 0, true);
-        snprintf(expected, sizeof expected,
-                 APP_INI_HEAD
-                 "theme = %s\nui_scale = auto\n"
-                 "language = auto\nanimations = 0\nside_box = auto\nrecompile_background = full\n" GAMES_DEFAULTS,
-                 first_id);
+        pick_size(&app, start, true);
+        assert(!strcmp(app.theme.id, first_id) && app.menu.text_size == start && !app.editor.note[0]);
+        /* Auto, or a part of it, that an older version kept (ui_scale = auto or 0.75; text_size = 0.5 before ui_scale =
+           was named so): the number a start takes on this screen, the file written again with it and said once with
+           the value read; the next start says nothing */
+        {
+            static const char* const old[] = {"ui_scale = auto", "ui_scale = 0.75", "text_size = 0.5"};
+            for (int i = 0; i < 3; ++i) {
+                char* text = snx_format("[app]\ntheme = %s\n%s\n", first_id, old[i]);
+                assert(text && !snx_write_file(app.app_file, text, strlen(text)));
+                free(text);
+                app.menu.text_size = 1;
+                app.message[0] = 0;
+                app_load(&app);
+                snprintf(expected, sizeof expected, "%s: %s is no longer a UI scale: ui_scale = 2 now", app.app_file,
+                         old[i]);
+                assert(app.menu.text_size == start && app.scale == 2 && !strcmp(app.message, expected));
+                kept = (char*)snx_read_file(app.app_file, &size);
+                assert(kept && strstr(kept, "\nui_scale = 2\n") && !strstr(kept, "ui_scale = auto"));
+                assert(!strstr(kept, "0.75") && !strstr(kept, "0.5"));
+                assert(!strstr(kept, "text_size"));
+                free(kept);
+                app.message[0] = 0;
+                app_load(&app);
+                assert(app.menu.text_size == start && !app.message[0]);
+            }
+        }
+        snprintf(
+            expected, sizeof expected,
+            APP_INI_HEAD
+            "theme = %s\nui_scale = 2\n"
+            "language = auto\nanimations = 0\nside_box = auto\nrecompile_background = full\ndumps_subfolders = on\n"
+            "dumps_main = on\nrecompiled_main = on\n" GAMES_DEFAULTS,
+            first_id);
         kept = (char*)snx_read_file(app.app_file, &size);
         assert(kept && size == strlen(expected) && !memcmp(kept, expected, size));
         free(kept);
@@ -3846,12 +4955,11 @@ int main(int argc, char** argv) {
             app.message[0] = 0;
             app_load(&app);
             assert(app.menu.text_size == 2 && !app.message[0]);
-            pick_size(&app, 0, true);
         }
         /* a file a hand broke: what it does not know is left, named, and the menu keeps what it has */
         assert(!snx_write_file(app.app_file, broken, strlen(broken)));
         app_load(&app);
-        assert(!strcmp(app.theme.id, first_id) && !app.menu.text_size);
+        assert(!strcmp(app.theme.id, first_id) && app.menu.text_size == start);
         snprintf(expected, sizeof expected,
                  "Not used from %s: theme = gone, text_size = 9, layout = boxes, colour = red, text_size = 2x, "
                  "[other] layout = panels",
@@ -3863,9 +4971,9 @@ int main(int argc, char** argv) {
         app.app_file = snx_path_join(blocker, "app.ini");
         snprintf(expected, sizeof expected, "Not kept for the next start: %s could not be written", app.app_file);
         key(&app, SDLK_RETURN);
-        app.sizes.focus = 1 + 3;
+        key(&app, SDLK_LEFT); /* 1x */
         key(&app, SDLK_RETURN);
-        key(&app, SDLK_RIGHT);
+        key(&app, SDLK_UP);
         key(&app, SDLK_RETURN); /* kept: a box says it is not, whole, until OK; the note after */
         assert(app.confirm.shown && app.confirm.ask == GUI_ASK_ERROR && !strcmp(app.error_line, expected));
         key(&app, SDLK_RETURN);
@@ -3873,8 +4981,8 @@ int main(int argc, char** argv) {
         assert(!strcmp(app.editor.note, expected));
         free(app.app_file);
         app.app_file = kept_file;
-        pick_size(&app, 0, true);
-        assert(!app.menu.text_size);
+        pick_size(&app, start, true);
+        assert(app.menu.text_size == start);
         remove(blocker);
         free(blocker);
         app.editor.note[0] = 0;
@@ -3895,20 +5003,21 @@ int main(int argc, char** argv) {
         assert(app.language == 2 && snx_tr_language() == 1 && !strcmp(app.app_form.language, "Test\303\252s"));
         snprintf(expected, sizeof expected,
                  APP_INI_HEAD
-                 "theme = %s\nui_scale = auto\n"
-                 "language = xx\nanimations = 0\nside_box = auto\nrecompile_background = full\n" GAMES_DEFAULTS,
+                 "theme = %s\nui_scale = 2\n"
+                 "language = xx\nanimations = 0\nside_box = auto\nrecompile_background = full\ndumps_subfolders = on\n"
+                 "dumps_main = on\nrecompiled_main = on\n" GAMES_DEFAULTS,
                  app.theme.id);
         kept = (char*)snx_read_file(app.app_file, &size);
         assert(kept && size == strlen(expected) && !memcmp(kept, expected, size));
         free(kept);
         render(&app);
         /* the labels' columns as they read: xx's Language, its i accented, is 6 of them in 7 bytes (the font's one) */
-        snprintf(line, sizeof line, "- L\241ngua%14s Test", "");
+        snprintf(line, sizeof line, "-    L\241ngua%14s Test", "");
         shows(&app, line, yellow);
-        shows(&app, "- UI scale", normal);  /* not translated in xx: English */
-        shows(&app, "Ajustes", yellow);     /* the tab */
-        shows_foot(&app, "volta", normal);  /* the foot's own key, ESC alone at its left, translated */
-        hides_foot(&app, "linha", normal);  /* the keys every screen has: in F1's box alone */
+        shows(&app, "-    UI scale", normal); /* not translated in xx: English */
+        shows(&app, "Ajustes", yellow);       /* the tab */
+        shows_foot(&app, "volta", normal);    /* the foot's own key, ESC alone at its left, translated */
+        hides_foot(&app, "linha", normal);    /* the keys every screen has: in F1's box alone */
         hides_foot(&app, "tela", normal);
         hides_foot(&app, "change or open", normal);
         {
@@ -3930,9 +5039,10 @@ int main(int argc, char** argv) {
             assert(tab_rect(&app, none, GUI_TAB_MENU).w == 6 * cell_w(&app));
             assert(tab_rect(&app, none, GUI_TAB_GAMES).x == 7 * cell_w(&app));
             assert(find_letters(&app, "\xe8\x8f\x9c\xe5\x8d\x95", normal, 1, &x, &y));
-            snprintf(line, sizeof line, "- \xe4\xb8\xbb\xe9\xa2\x98%16s %.4s", "", app.app_form.theme);
+            snprintf(line, sizeof line, "-    \xe4\xb8\xbb\xe9\xa2\x98%16s %.4s", "", app.app_form.theme);
             assert(find_letters(&app, line, normal, 1, &x, &y));
-            assert(hint_width("\xe4\xb8\x8a/\xe4\xb8\x8b", "linha") == 11 && up >= 0 && down >= 0 && up != down);
+            /* its button: the keys' 5 columns, a space, "linha", a column inside either side */
+            assert(hint_width("\xe4\xb8\x8a/\xe4\xb8\x8b", "linha") == 13 && up >= 0 && down >= 0 && up != down);
             assert(hint_pick("\xe4\xb8\x8a/\xe4\xb8\x8b", 1, false) == up &&
                    hint_pick("\xe4\xb8\x8a/\xe4\xb8\x8b", 2, false) == up);
             assert(hint_pick("\xe4\xb8\x8a/\xe4\xb8\x8b", 3, false) == down &&
@@ -4056,6 +5166,34 @@ int main(int argc, char** argv) {
         assert(text_px(&app, (float)w, (float)h, menu, 3, white, 1) == (float)(3 * w));
         assert(find_letters(&app, cai, white, 1, &x, &y) && x == w && !find_letters(&app, dan, white, 1, &x, &y));
         assert(text_px(&app, (float)w, (float)h, menu, 5, white, 1) == (float)(6 * w));
+        /* the wide letters through the font's slots: six on a row over three slots, each drawn as itself though its
+           slot takes another later in the frame; six others in their place, then the first six again, drawn anew */
+        {
+            GuiFontSlots* f = app.glyphs;
+            SDL_Color black = {0, 0, 0, 255};
+            char first[32], next[32], *at = first;
+            int slots = f->slots, base = gui_wide_letters() / 2; /* letters in the middle: ideographs, all ink */
+            assert(gui_wide_letters() >= 24 && slots == GUI_GLYPH_SLOTS);
+            for (int i = 0; i < 6; ++i) at = SDL_UCS4ToUTF8(gui_wide_letter_point(base + i), at);
+            *at = 0;
+            at = next;
+            for (int i = 6; i < 12; ++i) at = SDL_UCS4ToUTF8(gui_wide_letter_point(base + i), at);
+            *at = 0;
+            font_slots(&app, 3);
+            SDL_RenderClear(app.renderer);
+            text_in(&app, gui_rect(0, 0, 20 * w, 4 * h), w, h, first, white);
+            text_px_is(&app, w, h, first, white, black);
+            assert(f->tick == 6 && !f->slot_of[base] && !f->slot_of[base + 2] && f->slot_of[base + 3] &&
+                   f->slot_of[base + 5]);
+            SDL_RenderClear(app.renderer);
+            text_in(&app, gui_rect(0, 0, 20 * w, 4 * h), w, h, next, white);
+            text_px_is(&app, w, h, next, white, black);
+            SDL_RenderClear(app.renderer);
+            text_in(&app, gui_rect(0, 0, 20 * w, 4 * h), w, 2 * h, first, white);
+            text_px_is(&app, w, 2 * h, first, white, black);
+            assert(f->tick == 18 && f->slots == 3);
+            font_slots(&app, slots);
+        }
         /* widths in columns: the cursor's margin, the user's box, a question's box */
         {
             char cursor[sizeof app.theme.cursor], name[sizeof app.user_name], room[sizeof app.room_line];
@@ -4229,6 +5367,78 @@ int main(int argc, char** argv) {
         free(moved);
         free(laid_data);
         free(laid);
+        /* save_layout=global, the Settings' default: each game's own saves, listed with where the data folder's save/
+           keeps them by user and title, and moved there; a System save, temporary storage and an empty folder stay */
+        {
+            static const char* const kept[] = {"user.0123456789abcdeffedcba9876543210/u.bin", "device/d.bin",
+                                               "cache/c.bin", "system/s.bin", "temp/t.bin"};
+            static const char* const now[] = {"user.0123456789abcdeffedcba9876543210/0100000000ABC000/u.bin",
+                                              "device/0100000000ABC000/d.bin", "cache/0100000000ABC000/0/c.bin"};
+            /* the three listed, then three not; app.left says them in the system's separators */
+            static const char* const said[] = {"0100000000ABC000_data/save/user.0123456789abcdeffedcba9876543210",
+                                               "saves data/save/user.0123456789abcdeffedcba9876543210/0100000000ABC000",
+                                               "saves data/save/cache/0100000000ABC000/0",
+                                               "/save/system",
+                                               "/save/temp",
+                                               "/save/bcat"};
+            char want[sizeof said / sizeof *said][SNX_PATH_SIZE];
+            char *data_saves = snx_path_join(temporary, "saves data"), path[SNX_PATH_SIZE];
+            char *game = snx_format("%s/0100000000ABC000", app.games_dir), *was_data = app.data_dir;
+            int had_games = snx_is_dir(app.games_dir);
+            GuiCleaned done = {0};
+            size_t i;
+            for (i = 0; i < sizeof kept / sizeof *kept; ++i) {
+                char* dir;
+                assert(!snx_path_format(path, sizeof path, "%s/0100000000ABC000_data/save/%s", game, kept[i]));
+                dir = snx_dirname(path);
+                assert(!snx_mkdirs(dir) && !snx_write_file(path, "save", 4));
+                free(dir);
+            }
+            assert(!snx_path_format(path, sizeof path, "%s/0100000000ABC000_data/save/bcat", game) &&
+                   !snx_mkdirs(path));
+            /* the notes of the user's and the Device save beside their folders (fs.c's save_note) go with them */
+            assert(!snx_path_format(path, sizeof path,
+                                    "%s/0100000000ABC000_data/save/user.0123456789abcdeffedcba9876543210.version",
+                                    game) &&
+                   !snx_write_file(path, "u", 1));
+            assert(!snx_path_format(path, sizeof path, "%s/0100000000ABC000_data/save/device.version", game) &&
+                   !snx_write_file(path, "d", 1));
+            app.data_dir = data_saves;
+            left_behind(&app);
+            for (i = 0; i < sizeof said / sizeof *said; ++i)
+                assert(!snx_path_format(want[i], sizeof want[i], "%s", said[i]));
+            assert(app.lefts == 3 && strstr(app.left, want[0]) && strstr(app.left, want[1]) &&
+                   strstr(app.left, want[2]) && !strstr(app.left, want[3]) && !strstr(app.left, want[4]) &&
+                   !strstr(app.left, want[5]));
+            assert(move_old(&app, &done, true) == 5);
+            for (i = 0; i < sizeof now / sizeof *now; ++i) {
+                assert(!snx_path_format(path, sizeof path, "%s/save/%s", data_saves, now[i]));
+                assert(snx_is_file(path));
+            }
+            assert(!snx_path_format(path, sizeof path,
+                                    "%s/save/user.0123456789abcdeffedcba9876543210/0100000000ABC000.version",
+                                    data_saves) &&
+                   snx_is_file(path));
+            assert(!snx_path_format(path, sizeof path, "%s/save/device/0100000000ABC000.version", data_saves) &&
+                   snx_is_file(path));
+            assert(!snx_path_format(path, sizeof path,
+                                    "%s/0100000000ABC000_data/save/user.0123456789abcdeffedcba9876543210.version",
+                                    game) &&
+                   !snx_path_exists(path));
+            assert(!snx_path_format(path, sizeof path, "%s/0100000000ABC000_data/save/device.version", game) &&
+                   !snx_path_exists(path));
+            assert(!snx_path_format(path, sizeof path, "%s/0100000000ABC000_data/save/system/s.bin", game) &&
+                   snx_is_file(path));
+            gui_cleaned_free(&done);
+            left_behind(&app);
+            assert(app.lefts == 0);
+            assert(!snx_remove_tree(game) && !snx_remove_tree(data_saves));
+            if (!had_games) assert(!snx_remove_tree(app.games_dir));
+            app.data_dir = was_data;
+            left_behind(&app);
+            free(game);
+            free(data_saves);
+        }
 #ifdef SNX_XDG
         /* scarletnx --migrate, the same without the menu, in the XDG folders (Linux's): each entry a line and where it
            goes, nothing touched; =yes moves them; any other value refused, naming it */
@@ -4377,6 +5587,36 @@ int main(int argc, char** argv) {
         snprintf(said, sizeof said, "Not used from %s: recompile_background = slow (it keeps gentle)", app.app_file);
         assert(app.background_gentle && strstr(app.message, said));
         free(text);
+        /* dumps_subfolders: on its default, off kept, another word said with the one in use */
+        assert(strstr(kept, "dumps_subfolders = on\n") && !app.dumps_shallow);
+        text = snx_format("%sdumps_subfolders = off\ndumps_subfolders = some\n", kept);
+        assert(!snx_write_file(app.app_file, text, strlen(text)));
+        app.message[0] = 0;
+        app_load(&app);
+        snprintf(said, sizeof said, "Not used from %s: dumps_subfolders = some (it keeps off)", app.app_file);
+        assert(app.dumps_shallow && strstr(app.message, said));
+        app.dumps_shallow = false;
+        free(text);
+        /* dumps_main: on its default, off kept, another word said with the one in use */
+        assert(strstr(kept, "dumps_main = on\n") && !app.dumps_off);
+        text = snx_format("%sdumps_main = off\ndumps_main = gone\n", kept);
+        assert(!snx_write_file(app.app_file, text, strlen(text)));
+        app.message[0] = 0;
+        app_load(&app);
+        snprintf(said, sizeof said, "Not used from %s: dumps_main = gone (it keeps off)", app.app_file);
+        assert(app.dumps_off && strstr(app.message, said));
+        app.dumps_off = false;
+        free(text);
+        /* recompiled_main: the same */
+        assert(strstr(kept, "recompiled_main = on\n") && !app.recompiled_off);
+        text = snx_format("%srecompiled_main = off\nrecompiled_main = 2\n", kept);
+        assert(!snx_write_file(app.app_file, text, strlen(text)));
+        app.message[0] = 0;
+        app_load(&app);
+        snprintf(said, sizeof said, "Not used from %s: recompiled_main = 2 (it keeps off)", app.app_file);
+        assert(app.recompiled_off && strstr(app.message, said));
+        app.recompiled_off = false;
+        free(text);
         text = snx_format(APP_INI_HEAD "theme = %s\nside_box = auto\n", app.theme.id);
         assert(!snx_write_file(app.app_file, text, strlen(text)));
         app.background_gentle = false; /* as the menu opens */
@@ -4400,20 +5640,20 @@ int main(int argc, char** argv) {
     key(&app, SDLK_ESCAPE);
     assert(app.form == GUI_FORM_APP && app.editor.row == GUI_APP_EDITOR);
     /* Folders, every folder on one screen, a box a group: the app's (Data, Settings read-only, Logs, Caches,
-       Extractions), the recompiled library (its
-       Main, recompiled/, its Extras, Add Folder), the dumps one (its Main, dumps/, its Extras, Add Folder); one
+       Extractions), the dumps library (its Main, dumps/, its Extras, Add Folder), then the recompiled one (its
+       Main, recompiled/, its Extras, Add Folder); one
        dropped on a library's row is added to it and kept, once; the picker answers none here
        (SDL_FILE_DIALOG_DRIVER=none); Del or Enter asks before an Extra is taken off, the folder staying */
     key(&app, SDLK_DOWN);
     render(&app);
-    shows(&app, "- Folders              Defaults", yellow);
+    shows(&app, "- " ICON_FOLDER " Folders              Defaults", yellow);
     key(&app, SDLK_RETURN);
     assert(app.form == GUI_FORM_FOLDERS && gui_editor_rows(&app.editor) == 10 && app.editor.row == 0);
     assert(FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_DATA) == 0 && FOLDER_ROW(GUI_ROW_CONFIG, -1) == 1 &&
            FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_STATE) == 2 && FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_CACHE) == 3 &&
-           FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_WORK) == 4 && FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_GAMES) == 5 &&
-           FOLDER_ROW(GUI_ROW_ADD, GUI_LIBRARY_RECOMPILED) == 6 && FOLDER_ROW(GUI_ROW_DUMPS, -1) == 7 &&
-           FOLDER_ROW(GUI_ROW_ADD, GUI_LIBRARY_DUMPS) == 8);
+           FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_WORK) == 4 && FOLDER_ROW(GUI_ROW_DUMPS, -1) == 5 &&
+           FOLDER_ROW(GUI_ROW_ADD, GUI_LIBRARY_DUMPS) == 6 && FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_GAMES) == 7 &&
+           FOLDER_ROW(GUI_ROW_ADD, GUI_LIBRARY_RECOMPILED) == 8);
     /* no Back row over the rows: the foot's ESC, clicked, does what the key does, back on the App's row */
     {
         GuiFormBoxes f;
@@ -4433,18 +5673,52 @@ int main(int argc, char** argv) {
             assert(ui_form_side_rows_get_row_info(&app, 9 + GUI_FOLDER_GROUPS + 1, 100, &info) &&
                    info.attr == UI_ATTR_TITLE && !strcmp(info.label, "Defaults"));
             info = (UiRowInfo){0};
-            assert(ui_form_side_rows_get_row_info(&app, 9 + GUI_FOLDER_GROUPS + 2, 100, &info) && !info.attr &&
-                   !strcmp(info.label, "Reset to Defaults"));
+            /* greyed while no folder is picked: nothing to reset (#614) */
+            assert(ui_form_side_rows_get_row_info(&app, 9 + GUI_FOLDER_GROUPS + 2, 100, &info) &&
+                   info.attr == UI_ATTR_OFF && !strcmp(info.label, "Reset to Defaults"));
             assert(!ui_form_side_rows_get_row_info(&app, 9 + GUI_FOLDER_GROUPS + 3, 100, &info));
             assert(ui_form_side_rows_get_row_info(&app, 0, 100, &info) && info.attr == UI_ATTR_TITLE &&
                    !strcmp(info.label, "App Folders"));
         }
+        { /* a row as drawn: up by its list's shift, and beside the scroll bar while its rows do not all show */
+            UiList l = f.right_lists[UI_FORM_SIDE_ROWS];
+            GuiRect row = ui_form_side_row(f.right, app.scale, UI_FORM_SIDE_ROWS, 1), drawn;
+            l.count = ui_form_side_shown(f.right, app.scale, UI_FORM_SIDE_ROWS) + 1;
+            l.shift = 3;
+            drawn = row_drawn(&app, ui_form_side_row, ui_form_side_shown, f.right, UI_FORM_SIDE_ROWS, &l, 1);
+            assert(drawn.x == row.x && drawn.y == row.y - 3 && drawn.w == row.w - bar_room(&app) && drawn.h == row.h);
+            l.count = 1;
+            drawn = row_drawn(&app, ui_form_side_row, ui_form_side_shown, f.right, UI_FORM_SIDE_ROWS, &l, 1);
+            assert(drawn.w == row.w);
+        }
+        { /* the letters at their biggest, the rows taller than the screen: a scroll bar at their right, each group's
+             box ending at the rows' end beside it */
+            int text_size = app.menu.text_size;
+            const GuiBar* bar;
+            GuiRect a;
+            app.menu.text_size = GUI_TEXT_MAX;
+            render(&app);
+            form_boxes(&app, &f);
+            bar = bar_of(&app, GUI_LIST_FORM_SIDE);
+            a = ui_form_side_row(f.right, app.scale, UI_FORM_SIDE_ROWS, 1); /* Data, under App Folders */
+            assert(bar && bar->track.w && !f.right_lists[UI_FORM_SIDE_ROWS].first);
+            assert(same_colour(pixel(&app, (float)(a.x + a.w - bar_room(&app) - 1), (float)(a.y + a.h)),
+                               rgb(app.theme.dim)));
+            app.menu.text_size = text_size;
+            render(&app);
+            form_boxes(&app, &f);
+        }
         render(&app);
         { /* each group's title: in the page's colour on a band of ink in a theme of filled boxes, else in ink */
             SDL_Color title = rgb(app.theme.panels == GUI_PANELS_FILL ? app.theme.page : app.theme.ink);
+            int ax, ay, dx, dy, rx, ry;
             shows(&app, "App Folders", title);
             shows(&app, "Recompiled Library", title);
             shows(&app, "Dumps Library", title);
+            /* the dumps' library above the recompiled one, under the app's */
+            assert(find_text(&app, "App Folders", title, 1, &ax, &ay) &&
+                   find_text(&app, "Dumps Library", title, 1, &dx, &dy) &&
+                   find_text(&app, "Recompiled Library", title, 1, &rx, &ry) && ay < dy && dy < ry);
         }
         { /* each group in a box as far as it shows, half a cell wider than its rows, in the dim colour; Reset to
              Defaults, the last row, in one of its own */
@@ -4517,7 +5791,7 @@ int main(int argc, char** argv) {
             app.theme.scroll_ms = 100; /* the default theme slides nothing */
             for (app.clock = 1; gui_slide(1000, app.clock, app.theme.scroll_ms) != 3;) app.clock += 100;
             render(&app);
-            shows(&app, "- Add Folder", normal);
+            shows(&app, "- " ICON_FOLDER_PLUS " Add Folder", normal);
             app.theme.scroll_ms = kept;
             app.clock = 0;
         }
@@ -4544,16 +5818,26 @@ int main(int argc, char** argv) {
         render(&app);
         shows_half(&app, "The recompiled games, ", normal);
         shows(&app, "- Main", yellow);
-        shows(&app, "- Add Folder", normal);
+        shows(&app, "- " ICON_FOLDER_PLUS " Add Folder", normal);
         assert(!strcmp(app.app_form.folder[app.editor.row], "default") && !strcmp(form_note(&app), app.games_dir));
         /* at its default: Del says so, no box */
         key(&app, SDLK_DELETE);
         snprintf(line, sizeof line, "Recompiled: %s, the default", app.games_dir);
         assert(!app.confirm.shown && !strcmp(app.editor.note, line) && !app.folder_count &&
                !app.place[GUI_PLACE_GAMES]);
-        /* Enter on it picks where games go: the picker's own answer first (none here), then a folder; that folder is
-           the row's, and Del asks before it puts back the default, only the setting changing */
-        key(&app, SDLK_RETURN);
+        /* the box's Reset to Default says the same; its Open Folder opens the row's folder */
+        folder_pick(&app, 2);
+        assert(!app.confirm.shown && !strcmp(app.editor.note, line));
+        g_opened[0] = 0;
+        folder_pick(&app, 0);
+        {
+            char* url = file_url(app.games_dir);
+            assert(url && !strcmp(g_opened, url));
+            free(url);
+        }
+        /* Enter on it, Change Folder, picks where games go: the picker's own answer first (none here), then a folder;
+           that folder is the row's, and Del asks before it puts back the default, only the setting changing */
+        folder_pick(&app, 1);
         assert(app.place_row == GUI_PLACE_GAMES);
         {
             SDL_Event answer;
@@ -4661,6 +5945,42 @@ int main(int argc, char** argv) {
             free(dumps);
             free(moved);
         }
+        /* a dumps row's subfolders, switched from its box: kept (an Extra in folders.txt, dumps/ in app.ini), the row
+           and its note saying which, and the games listed again */
+        {
+            int row = app.editor.row, main = FOLDER_ROW(GUI_ROW_DUMPS, -1);
+            char *dumps = snx_path_join(app.data_dir, "dumps"), *ini, *note;
+            size_t got;
+            assert(row == FOLDER_ROW(GUI_ROW_FOLDER, 0) && !app.folders_deep[0]);
+            subfolders_pick(&app); /* ( ) to (*) */
+            kept = (char*)snx_read_file(app.folders_file, &got);
+            snprintf(line, sizeof line, "dumps %s" GUI_FOLDER_DEEP "\n", kept_as);
+            note = snx_format("%s: its subfolders' games are listed too", app.folders[0]);
+            assert(kept && !strcmp(kept, line) && app.folders_deep[0] &&
+                   !strcmp(app.app_form.folder[row], "+ subfolders") && !strcmp(app.editor.note, note));
+            free(note);
+            free(kept);
+            subfolders_pick(&app); /* (*) to ( ) */
+            note = snx_format("%s: its own games alone are listed, not its subfolders'", app.folders[0]);
+            assert(!app.folders_deep[0] && !app.app_form.folder[row][0] && !strcmp(app.editor.note, note));
+            free(note);
+            app.editor.row = main; /* its value "not found" while the data folder has no dumps/ */
+            subfolders_pick(&app); /* dumps/: (*), its default, to ( ) */
+            ini = (char*)snx_read_file(app.app_file, &got);
+            note = snx_format("%s: its own games alone are listed, not its subfolders'", dumps);
+            assert(app.dumps_shallow && ini && strstr(ini, "dumps_subfolders = off\n") &&
+                   !strcmp(app.app_form.folder[main], snx_is_dir(dumps) ? "" : "not found") &&
+                   !strcmp(app.editor.note, note));
+            free(note);
+            free(ini);
+            subfolders_pick(&app); /* and (*) again */
+            ini = (char*)snx_read_file(app.app_file, &got);
+            assert(!app.dumps_shallow && ini && strstr(ini, "dumps_subfolders = on\n") &&
+                   !strcmp(app.app_form.folder[main], snx_is_dir(dumps) ? "+ subfolders" : "not found"));
+            free(ini);
+            app.editor.row = row;
+            free(dumps);
+        }
         /* a folder too long for its row: cut in its middle, its end kept, never sliding; whole under the rows. Its
            middle folder is longer than the row, so that whatever root it has (C:\ is shorter than /tmp/), the end
            kept is games alone */
@@ -4693,7 +6013,7 @@ int main(int argc, char** argv) {
         picker_box_closed(&app);
         assert(app.folder_count == 1 && (!strcmp(app.editor.note, "No folder was picked.") ||
                                          !strncmp(app.editor.note, "The folder picker could not open: ", 34)));
-        /* Enter or Del on an Extra asks before it is taken off, as the tips say; Back keeps it */
+        /* Enter's Remove from Library or Del on an Extra asks before it is taken off, as the tips say; Back keeps it */
         app.editor.row = FOLDER_ROW(GUI_ROW_FOLDER, 0);
         app.editor.note[0] = 0; /* the picker's answer above, over the tips */
         render(&app);
@@ -4701,7 +6021,7 @@ int main(int argc, char** argv) {
         {
             char *asked = snx_format("Remove %s from the Dumps Library? Its games stay in the folder.", app.folders[0]),
                  *done = snx_format("%s removed from the library. Its games stay in the folder", app.folders[0]);
-            key(&app, SDLK_RETURN);
+            folder_pick(&app, 2);
             assert(app.confirm.shown && app.confirm.ask == GUI_ASK_FOLDER && !strcmp(app.ask_line, asked));
             render(&app);
             shows(&app, "- Remove", normal);
@@ -4932,7 +6252,8 @@ int main(int argc, char** argv) {
         snprintf(line, sizeof line, "%.24s", data);
         shows_half(&app, line, rgb(app.theme.soft));
         shows(&app, "- Extractions", normal);
-        shows(&app, "- Reset to Defaults", normal);
+        /* every folder its default: greyed (#614) */
+        shows(&app, "- " ICON_ROTATE_CCW " Reset to Defaults", rgb(app.theme.soft));
         assert(!strcmp(app.place_line[GUI_PLACE_GAMES], app.games_dir) &&
                !strcmp(app.app_form.folder[FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_GAMES)], "default"));
         assert(strstr(app.place_about[GUI_PLACE_GAMES], "The recompiled games, ") &&
@@ -4949,10 +6270,10 @@ int main(int argc, char** argv) {
         kept = (char*)snx_read_file(app.app_file, &size);
         assert(!kept || !strstr(kept, "[folders]"));
         free(kept);
-        /* Enter opens the folder picker for the focused row; its answer is that row's folder at once, kept, and the
-           folder before keeps what it has */
+        /* Enter's Change Folder opens the folder picker for the focused row; its answer is that row's folder at once,
+           kept, and the folder before keeps what it has */
         assert(!snx_mkdirs(picked));
-        key(&app, SDLK_RETURN);
+        folder_pick(&app, 1);
         assert(app.place_row == GUI_PLACE_GAMES);
         {
             SDL_Event answer;
@@ -5035,8 +6356,8 @@ int main(int argc, char** argv) {
             app.editor.row = FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_STATE);
             { /* a key the focused row cannot do now is not said: Del on a default; F1's box the same */
                 char said[512];
-                assert(!strstr(screen_said(&app, true, said, sizeof said), "Del:") && strstr(said, "Enter: change.") &&
-                       strstr(said, "F5: refresh."));
+                assert(!strstr(screen_said(&app, true, said, sizeof said), "Del:") &&
+                       strstr(said, "Enter: open or change.") && strstr(said, "F5: refresh."));
             }
             place_set(&app, GUI_PLACE_STATE, logs);
             {
@@ -5094,15 +6415,18 @@ int main(int argc, char** argv) {
             assert(app.config_dir && !strcmp(folder_row_path(&app, app.editor.row), app.config_dir) &&
                    !strcmp(app.app_form.folder[app.editor.row], "read-only") &&
                    !strcmp(form_note(&app), app.config_dir));
-            key(&app, SDLK_RETURN);
-            assert(!strcmp(app.editor.note, config_row) && app.place_row == -1);
+            key(&app, SDLK_RETURN); /* says why, its one choice to open it */
+            assert(!strcmp(app.editor.note, config_row) && app.place_row == -1 && app.picks_shown &&
+                   app.picks.count == 1 && !strcmp(pick_label(&app, 0), "Open Folder"));
+            key(&app, SDLK_ESCAPE);
+            assert(!app.picks_shown && app.editing);
             { /* its foot: refresh and back, neither a pick nor Del */
                 char said[512];
                 screen_said(&app, false, said, sizeof said);
                 assert(strstr(said, "F5: refresh.") && !strstr(said, "Del:") && !strstr(said, "Add Folder"));
             }
             render(&app);
-            shows(&app, "- Settings", yellow);
+            shows(&app, "- Settings", yellow); /* no column for the icons: Folders' room is its paths' */
             app.editor.row = FOLDER_ROW(GUI_ROW_PLACE, GUI_PLACE_GAMES); /* where the checks below look */
             free(fallback);
             free(logs);
@@ -5144,8 +6468,8 @@ int main(int argc, char** argv) {
         free(kept);
         app.message[0] = 0;
         app_load(&app);
-        /* what app.ini has that it does not take, named; and first, where /nonexistent cannot be made (a root CI container
-           can), that the data folder's dumps/ could not be */
+        /* what app.ini has that it does not take, named; and first, where it cannot be made (XDG's data folder, under a
+           file), that the data folder's dumps/ could not be */
         {
             char* dumps = snx_path_join(app.data_dir, "dumps");
             char* unmade = snx_is_dir(dumps) ? snx_strdup("") : snx_format("Could not make %s ", dumps);
@@ -5334,8 +6658,8 @@ int main(int argc, char** argv) {
         assert(kept && strstr(kept, "[Display]\nfullscreen=1\n") && !strstr(kept, "controls=") &&
                !strstr(kept, "gdbstub"));
         free(kept);
-        assert(app.groups > 0);           /* the Settings' groups were made, each naming a section of the list */
-        settings_forget(&app);            /* as a new start has none read */
+        assert(app.groups > 0); /* the Settings' groups were made, each naming a section of the list */
+        settings_forget(&app);  /* as a new start has none read */
         assert(setting_is(&app, "fullscreen", NULL) && settings_of(&app) && setting_is(&app, "fullscreen", "1"));
         /* the groups went with the list: the screens drawn later (the theme editor's width) read none of its names */
         assert(app.groups == 0);
@@ -5350,7 +6674,37 @@ int main(int argc, char** argv) {
             settings_forget(&app);
             free(app.drivers);
             app.drivers = drivers;
-            assert(settings_of(&app) && setting_row(&app, "built_in") < 0 && setting_row(&app, "user") >= 0);
+            assert(settings_of(&app) && setting_row(&app, "built_in") < 0 && setting_row(&app, "user_uid") >= 0);
+            app.groups = 0;
+        }
+        /* an older version's fullscreen=.ini and controls=.ini, which passed nothing: each the launcher's choice, said
+           with it as the list is read, and settings.ini written so, the other picks kept: said once */
+        {
+            static const char older[] =
+                "[Display]\nfullscreen=.ini\n[Graphics]\nresolution=2\n[On-screen controls]\ncontrols=.ini\n";
+            char *before = (char*)snx_read_file(app.settings_file, &size), *said;
+            assert(before && !snx_write_file(app.settings_file, older, sizeof older - 1));
+            settings_forget(&app);
+            app.message[0] = 0;
+            assert(settings_of(&app) && setting_is(&app, "fullscreen", "0") && setting_is(&app, "controls", "0"));
+            assert(setting_is(&app, "resolution", "2"));
+            said = snx_format("%s: fullscreen=.ini is no longer a value of fullscreen: fullscreen=0 now; controls=.ini "
+                              "is no longer a value of Show controls: controls=0 now",
+                              app.settings_file);
+            assert(!strcmp(app.message, said));
+            free(said);
+            kept = (char*)snx_read_file(app.settings_file, &size);
+            assert(kept && strstr(kept, "[Graphics]\nresolution=2\n") && !strstr(kept, "fullscreen") &&
+                   !strstr(kept, "controls"));
+            free(kept);
+            settings_forget(&app);
+            app.message[0] = 0;
+            assert(settings_of(&app) && setting_is(&app, "fullscreen", "0") && !app.message[0]);
+            /* the picks as they were, for the runs below */
+            assert(!snx_write_file(app.settings_file, before, size = strlen(before)));
+            free(before);
+            settings_forget(&app);
+            assert(settings_of(&app) && setting_is(&app, "fullscreen", "1"));
             app.groups = 0;
         }
     }
@@ -5364,7 +6718,7 @@ int main(int argc, char** argv) {
     assert(app.menu.selected == GUI_SWITCH);
     pump(&app);
     render(&app);
-    shows(&app, "- Load Switch NSP/XCI/NRO", yellow);
+    shows(&app, "- " ICON_GAMEPAD_2 " Load Switch NSP/XCI/NRO", yellow);
     const char* screenshot = getenv("SNX_GUI_SCREENSHOT");
     if (screenshot) {
         SDL_Surface* image = SDL_RenderReadPixels(app.renderer, NULL);
@@ -5379,8 +6733,8 @@ int main(int argc, char** argv) {
     point(&app, entry_box(&app, GUI_LINUX), false);
     assert(app.menu.selected == GUI_LINUX && app.menu.active == GUI_SWITCH && app.menu.view == GUI_LOAD_NONE);
     render(&app);
-    shows(&app, "- Load Switch NSP/XCI/NRO", pink);
-    shows(&app, "- Load Linux ARM ELF", yellow);
+    shows(&app, "- " ICON_GAMEPAD_2 " Load Switch NSP/XCI/NRO", pink);
+    shows(&app, "- " ICON_SQUARE_TERMINAL " Load Linux ARM ELF", yellow);
     point(&app, entry_box(&app, GUI_SWITCH), true);
     assert(app.menu.view == GUI_LOAD_DROP && app.menu.active == GUI_SWITCH);
     {
@@ -5404,7 +6758,7 @@ int main(int argc, char** argv) {
         }
         assert(app.menu.view == GUI_LOAD_DROP && !strcmp(app.message, "No file was picked."));
     }
-    /* the NRO made already: opening it plays it, as below (a game not made compiles first: compile_first) */
+    /* the NRO made already: opening it plays it, as below (a game not made compiles first) */
     char* input_made = made_game(&app, input, "game with spaces");
     app.menu.selected = GUI_LINUX; /* a drop runs the item that opened the screen */
     SDL_Event e = {0};
@@ -5412,6 +6766,40 @@ int main(int argc, char** argv) {
     e.drop.data = "one\ntwo";
     event(&app, &e);
     assert(app.menu.view == GUI_LOAD_DROP && !app.menu.running);
+    /* a file whose name says another console's, as Android's picker hands any: refused, saying the load that opens it,
+       or the driver it needs where that is not there, looked for again at once; nothing runs or queues */
+    {
+        char* card = snx_path_join(temporary, "a card.cci");
+#ifdef _WIN32
+        char* ctr = snx_path_join(app.drivers, "scarletnx-3ds.exe");
+#else
+        char* ctr = snx_path_join(app.drivers, "scarletnx-3ds");
+#endif
+        char* aside = snx_format("%s.aside", ctr);
+        char* path = SDL_strdup(getenv("PATH"));
+        set_env("PATH", "/nonexistent"); /* none of the machine's own */
+        assert(!snx_write_file(card, "card", 4));
+        drop(&app, card, false);
+        assert(app.menu.selected == GUI_SWITCH && !app.menu.running && !app.queue.count);
+        assert(!strcmp(app.message, "a card.cci opens with Load 3DS game, not Load Switch NSP/XCI/NRO."));
+        assert(app.confirm.shown && app.confirm.ask == GUI_ASK_ERROR);
+        key(&app, SDLK_RETURN);
+        assert(!app.confirm.shown && app.menu.view == GUI_LOAD_DROP);
+        assert(!rename(ctr, aside)); /* gone within the second the loads were looked for in */
+        drop(&app, card, false);
+        assert(!app.menu.running && !app.queue.count && app.confirm.shown);
+        assert(!strcmp(app.message,
+                       "a card.cci opens with Load 3DS game: cannot find scarletnx-3ds beside ScarletNX or on PATH."));
+        key(&app, SDLK_RETURN);
+        assert(!rename(aside, ctr));
+        set_env("PATH", path);
+        SDL_free(path);
+        free(aside);
+        free(ctr);
+        remove(card);
+        free(card);
+        app.message[0] = 0;
+    }
     e.type = SDL_EVENT_DROP_FILE;
     e.drop.data = input;
     free(app.run_log);                                      /* Folders' Logs may have set one */
@@ -5451,7 +6839,10 @@ int main(int argc, char** argv) {
     key(&app, SDLK_DOWN);
     key(&app, SDLK_SPACE);
     assert(app.menu.selected == GUI_LINUX && app.menu.view == GUI_LOAD_DROP);
-    char* quoted = snx_format("\"%s\"", input);
+    /* a Linux program's name says no console (an .nro there would be the Switch's, refused above) */
+    char* program = snx_path_join(temporary, "game with spaces;literal");
+    assert(!snx_write_file(program, "1", 1));
+    char* quoted = snx_format("\"%s\"", program);
     e.type = SDL_EVENT_DROP_TEXT;
     e.drop.data = quoted;
     event(&app, &e);
@@ -5459,9 +6850,11 @@ int main(int argc, char** argv) {
     assert(app.menu.running);
     finish(&app, 7);
     size_t size;
-    unsigned char* runs = snx_read_file(input, &size);
+    unsigned char* runs = snx_read_file(program, &size);
     assert(runs && size == 1 && runs[0] == '2');
     free(runs);
+    remove(program);
+    free(program);
     char* flags_input = snx_path_join(temporary, "option flags.nro");
     assert(!snx_write_file(flags_input, "fixture", 7));
     input_made = made_game(&app, flags_input, "option flags");
@@ -5606,6 +6999,34 @@ int main(int argc, char** argv) {
         argv_got = ran(&app, 0);
         assert(has_arg(argv_got, "-r", dump) && !has_arg(argv_got, "--outdir", NULL));
         free(argv_got);
+        /* the Main off the library: a new game goes to its one Extra at once, asked among two (the Extras alone), and
+           with none the run is refused, saying how to have one */
+        app.recompiled_off = true;
+        launch(&app, snx_strdup(dump), false);
+        assert(!app.dests_shown && !launched(&app) &&
+               strstr(app.message, "Main is off and no Extra of it can take a game: Add to Library on its Main"));
+        while (app.confirm.shown) key(&app, SDLK_RETURN);
+        app.message[0] = 0;
+        folder_keep(&app, extra, GUI_LIBRARY_RECOMPILED, false);
+        launch(&app, snx_strdup(dump), false);
+        assert(!app.dests_shown && launched(&app));
+        argv_got = ran(&app, 0);
+        assert(has_arg(argv_got, "-r", dump) && has_arg(argv_got, "--outdir", extra));
+        free(argv_got);
+        {
+            char *second = snx_path_join(temporary, "recompiled extra 2"), text[700];
+            assert(!snx_mkdirs(second));
+            folder_keep(&app, second, GUI_LIBRARY_RECOMPILED, false);
+            launch(&app, snx_strdup(dump), false);
+            assert(app.dests_shown && app.dests.count == 2 && !launched(&app));
+            assert(!strstr(choice_text(&app, GUI_CHOICES_DESTS, 0, text, sizeof text), "default"));
+            key(&app, SDLK_ESCAPE);
+            free(app.folders[--app.folder_count]);
+            assert(!snx_remove_tree(second));
+            free(second);
+        }
+        free(app.folders[--app.folder_count]);
+        app.recompiled_off = false;
         driver_will(NULL, 0, NULL);
         app.animations_off = still;
         free(got);
@@ -5628,7 +7049,7 @@ int main(int argc, char** argv) {
         app.menu.selected = GUI_SWITCH;
         launcher(&app, true);
         driver_will(got, 0, "Recompiling room dump");
-        app.room_free = 2u << 20; /* 3 MB to take */
+        app.room_free = 2u << 20;              /* 3 MB to take */
         launch(&app, snx_strdup(dump), false); /* Extract dump off: read in place, it takes no room */
         assert(!app.confirm.shown && launched(&app));
         argv_got = ran(&app, 0);
@@ -5747,7 +7168,8 @@ int main(int argc, char** argv) {
                     const char* kind;
                 } unlisted[] = {{"far away.nsp", GUI_SWITCH, "A dump, prepared when it runs"},
                                 {"tool.elf", GUI_LINUX, "Linux ARM ELF, run with scarletnx-gnuabi"},
-                                {"homebrew.cia", GUI_3DS, "3DS CIA, opened with scarletnx-3ds"},
+                                {"homebrew.cia", GUI_3DS, "3DS game, opened with scarletnx-3ds"},
+                                {"card.3ds", GUI_3DS, "3DS game, opened with scarletnx-3ds"},
                                 {"homebrew.vpk", GUI_VITA, "Vita VPK, opened with scarletnx-vita"},
                                 {"homebrew.gba", GUI_GBA, "GBA ROM, played with scarletnx-agb"}};
                 GuiRecent was = app.recent;
@@ -5765,13 +7187,24 @@ int main(int argc, char** argv) {
                 app.browser.selected = 0;
                 assert(games_focus(&app, &none, &about, kind, sizeof kind) == app.recent.game[0].name &&
                        about == app.recent.game[0].path && !strcmp(kind, listed));
+                /* a dump, package or ROM not made yet stays in the list but is no recent row: opening it would compile
+                   it; a Linux program runs as it is and is one */
                 for (k = 0; k < sizeof unlisted / sizeof unlisted[0]; ++k) {
                     char* path = snx_path_join(temporary, unlisted[k].file);
+                    int shown = recent_shown(&app), count = app.recent.count;
+                    bool linux_one = unlisted[k].driver == GUI_LINUX;
                     assert(!gui_recent_add(&app.recent, path, unlisted[k].driver, 0));
                     recent_changed(&app);
                     app.browser.selected = 0;
-                    games_focus(&app, &none, &about, kind, sizeof kind);
-                    assert(!strcmp(kind, unlisted[k].kind));
+                    about = NULL;
+                    assert(games_focus(&app, &none, &about, kind, sizeof kind) && about);
+                    assert(app.recent.count == SDL_min(count + 1, GUI_RECENT_MAX) &&
+                           !strcmp(app.recent.game[0].path, path));
+                    if (linux_one)
+                        assert(!strcmp(kind, unlisted[k].kind) && !strcmp(about, path) &&
+                               recent_shown(&app) == shown + 1);
+                    else
+                        assert(strcmp(about, path) && recent_shown(&app) <= shown);
                     free(path);
                 }
                 app.recent = was;
@@ -5785,6 +7218,21 @@ int main(int argc, char** argv) {
                 SDL_Texture* drawn;
                 icons_free(&app);
                 assert(!game_icon(&app, program));
+                list_games(&app); /* none of its own: its row shows Wimsy in grey */
+                {
+                    UiRowInfo info = {0};
+                    size_t k, lead = (size_t)games_lead(&app);
+                    for (k = 0;
+                         k < app.games.count && !(app.games.paths[k] && snx_same_file(app.games.paths[k], program));
+                         ++k) {}
+                    assert(k < app.games.count && ui_games_rows_get_row_info(&app, lead + k, 300, &info) &&
+                           info.image && info.image == icon_none(&app));
+                }
+                {
+                    Uint32 coloured[2] = {0xff3366ccu, 0x80402010u};
+                    icon_grey(coloured, 2);
+                    assert(coloured[0] == 0xff626262u && coloured[1] == 0x80272727u);
+                }
                 assert(!snx_splash_jpeg("wimsy-fuddles", 32, 90, icon_jpeg_write, &jpeg));
                 assert(!snx_write_file(icon, jpeg.data, (size_t)jpeg.size));
                 assert(!game_icon(&app, program)); /* as it was drawn, until the list is read again */
@@ -5806,21 +7254,30 @@ int main(int argc, char** argv) {
                 icons_free(&app);
                 app.message[0] = 0;
                 assert(!game_icon(&app, program) && strstr(app.message, icon) &&
-                       strstr(app.message, "could not be drawn"));
+                       strstr(app.message, "could not be drawn: the game shows Wimsy in grey"));
                 icons_free(&app);
                 assert(!remove(icon));
                 free(icon);
             }
-            { /* a dump's icon, asked of the driver (-x --icon) into the menu's cache: none until it answers, once, then
-                 its row's; one it has none for keeps what the driver said and is not asked again */
+            { /* a dump's icon, asked of the driver (-x --icon, through the menu's processes) into the menu's cache: none
+                 until it answers, once, then its row's; an answer an older launcher left there (why.txt) is not read. One
+                 the driver gives none for is not asked again in the session, its kind saying why and the launcher's log
+                 what the driver said, once; on disk nothing of it, so the next start asks again. A driver that does not
+                 answer is stopped */
                 char* cache_was = getenv("XDG_CACHE_HOME") ? snx_strdup(getenv("XDG_CACHE_HOME")) : NULL;
                 char *cache = snx_path_join(temporary, "icon cache"), *with = snx_path_join(temporary, "with icon.nsp");
-                char *without = snx_path_join(temporary, "no icon.nsp"), *dir, *why;
-                char* said;
+                char *without = snx_path_join(temporary, "no icon.nsp"), *dir, *why, *old_dir, *old_why;
+                char *hung = snx_path_join(temporary, "hung icon.nsp"), *logs = snx_path_join(temporary, "icon logs");
+                char *console = console_in(logs), *said, *line, reason[160], kind[256];
                 size_t said_size = 0;
                 unsigned answered;
                 set_env("XDG_CACHE_HOME", cache);
-                assert(!snx_write_file(with, "x", 1) && !snx_write_file(without, "x", 1));
+                assert(!snx_write_file(with, "x", 1) && !snx_write_file(without, "x", 1) &&
+                       !snx_write_file(hung, "x", 1) && !snx_mkdirs(logs));
+                gui_log_folder(logs);
+                old_dir = dump_icon_dir(&app, with); /* an older launcher's answer, which no longer holds it back */
+                old_why = snx_path_join(old_dir, "why.txt");
+                assert(!snx_mkdirs(old_dir) && !snx_write_file(old_why, "That operation is not supported", 31));
                 icons_free(&app);
                 dump_icons_pass(&app.dump_icons); /* the dumps Games' rows asked for before this */
                 pump(&app);
@@ -5837,16 +7294,37 @@ int main(int argc, char** argv) {
                 pump(&app); /* an answer: the rows without one look again */
                 assert(app.dump_icons_seen == answered + 1 && game_icon(&app, with) &&
                        game_icon(&app, with) != app.icon_loading);
+                assert(!dump_icon_why(&app, with, reason, sizeof reason));
                 assert(game_icon(&app, without) == app.icon_loading);
                 dump_icons_pass(&app.dump_icons);
                 pump(&app);
                 assert(!game_icon(&app, without)); /* none, and no loading mark */
                 dir = dump_icon_dir(&app, without);
                 why = snx_path_join(dir, "why.txt");
-                said = (char*)snx_read_file(why, &said_size);
-                assert(said && strstr(said, "no icon.nsp: it has no Control NCA"));
+                assert(snx_is_dir(dir) && !snx_path_exists(why)); /* the driver's folder, nothing of the answer kept */
+                assert(dump_icon_why(&app, without, reason, sizeof reason) &&
+                       strstr(reason, "no icon.nsp: it has no Control NCA"));
+                { /* its Games row's kind says it */
+                    GuiGames listed = {0};
+                    char error[256], *folder = snx_dirname(without);
+                    size_t k;
+                    assert(folder && gui_games_add(&listed, folder, GUI_GAMES_DUMP, error, sizeof error));
+                    for (k = 0; k < listed.count && !(listed.paths[k] && snx_same_file(listed.paths[k], without));
+                         ++k) {}
+                    assert(k < listed.count);
+                    game_kind(&app, &listed, k, kind, sizeof kind);
+                    assert(strstr(kind, "No icon: ") && strstr(kind, "it has no Control NCA"));
+                    gui_games_free(&listed);
+                    free(folder);
+                }
                 icons_free(&app);
                 assert(!game_icon(&app, without) && !app.dump_icons.count); /* said once: not asked again */
+                said = (char*)snx_read_file(console, &said_size);
+                line = snx_format("] no icon for %s: ", without);
+                assert(said && strstr(said, line) && !strstr(strstr(said, line) + 1, line) &&
+                       strstr(said, "] the driver said:\n") && strstr(said, "] Reading the dump's Control NCA\n"));
+                free(line);
+                free(said);
                 { /* keys put in: a dump the driver could not read is asked again */
                     char* keys_was = app.keys_path;
                     app.keys_path = snx_path_join(temporary, "icon cache keys");
@@ -5858,10 +7336,28 @@ int main(int argc, char** argv) {
                     free(app.keys_path);
                     app.keys_path = keys_was;
                 }
+                /* a driver that does not answer, stopped once its time is up, says so */
+                app.dump_icons.wait_ms = 300;
+                icons_free(&app);
+                assert(game_icon(&app, hung) == app.icon_loading);
+                dump_icons_pass(&app.dump_icons);
+                assert(dump_icon_why(&app, hung, reason, sizeof reason) &&
+                       !strcmp(reason, "the driver gave no answer in 1 s"));
+                /* the next start: what the driver gave none for is asked again */
                 dump_icons_stop(&app);
+                icons_free(&app);
+                assert(!dump_icon_why(&app, without, reason, sizeof reason));
+                assert(game_icon(&app, without) == app.icon_loading && app.dump_icons.count == 1);
+                dump_icons_stop(&app);
+                gui_log_folder(NULL);
                 set_env("XDG_CACHE_HOME", cache_was);
                 icons_free(&app);
-                free(said);
+                assert(!snx_remove_tree(logs));
+                free(console);
+                free(logs);
+                free(hung);
+                free(old_why);
+                free(old_dir);
                 free(why);
                 free(dir);
                 free(without);
@@ -5879,7 +7375,7 @@ int main(int argc, char** argv) {
             gui_games_free(&games);
             ini = snx_game_ini(out, "0100ABCD12345000"); /* the link alone, no source= */
             assert(!remove(ini));
-            if (!snx_symlink(dump, link)) { /* Windows without the right to make one: none to test */
+            if (!snx_symlink(dump, link)) {            /* Windows without the right to make one: none to test */
                 launch(&app, snx_strdup(dump), false); /* made, an older version's way: asked as well */
                 play_made(&app);
                 assert(!app.confirm.shown && app.menu.running);
@@ -5934,32 +7430,41 @@ int main(int argc, char** argv) {
         free(argv_got);
         driver_will(NULL, 0, NULL);
         free(got);
-        assert(app.recent.count == 1 && app.browser.head == 1 && !strcmp(app.recent.game[0].name, "option flags"));
+        assert(app.recent.count == 1 && !app.browser.head && !strcmp(app.recent.game[0].name, "option flags"));
         assert(app.recent.game[0].driver == GUI_SWITCH && !app.recent.game[0].prepared);
         gui_recent_load(&kept, recent_file);
         assert(kept.count == 1 && !strcmp(kept.game[0].name, "option flags"));
         assert(!strcmp(kept.game[0].path, app.recent.game[0].path));
-        /* in Games, not the menu: a title and the game, then the games; the focus on it, first */
+        /* not made: kept in the list, but no row of Recent Games, as opening it would compile it */
         render(&app);
-        hides(&app, "Recent Games", soft); /* the game itself shows in the last output, beside the items */
+        hides(&app, "Recent Games", soft);
         go_tab(&app, GUI_TAB_GAMES);
+        render(&app);
+        hides(&app, "Recent Games", soft);
+        /* made since, by any run: its game in its place, the first row, the focus on it; Enter plays it, whatever item
+           the menu last had, with no question about compiling it */
+        again_made = made_game(&app, again, "option flags");
+        {
+            char* program = snx_path_join(again_made, "option flags");
+            assert(!snx_copy_file(self, program) && !snx_make_executable(program));
+            free(program);
+        }
+        list_games(&app);
+        assert(app.recent.count == 1 && app.recent.game[0].prepared && app.browser.head == 1 &&
+               app.browser.selected == 0);
         render(&app);
         hides(&app, "- Add Folder", normal);
         shows(&app, "Recent Games", soft);
-        assert(app.browser.selected == 0);
-        shows(&app, "option flags", yellow); /* a dump's: the loading mark between the marker and its name */
+        shows(&app, "option flags", yellow);
         {
             char start[21]; /* the tips: where it is */
             snprintf(start, sizeof start, "%s", app.recent.game[0].path);
             shows(&app, start, normal);
         }
-        /* made since, it plays from there, whatever item the menu last had: its own driver, the options of now; the
-           menu keeps its item */
-        again_made = made_game(&app, again, "option flags");
         app.menu.selected = GUI_LINUX;
         key(&app, SDLK_RETURN);
-        play_made(&app);
-        assert(app.menu.running && app.menu.selected == GUI_LINUX && app.recent.game[0].driver == GUI_SWITCH);
+        assert(!app.confirm.shown && app.menu.running && app.menu.selected == GUI_LINUX &&
+               app.recent.game[0].driver == GUI_SWITCH);
         finish(&app, 0);
         assert(app.recent.count == 1 && app.menu.view == GUI_LOAD_NONE);
         /* the mouse over the game: the focus on it */
@@ -5984,24 +7489,40 @@ int main(int argc, char** argv) {
         hides(&app, "Recent Games", soft);
         /* five: three of them, and a row that shows the rest */
         {
-            const char* names[] = {"e", "d", "c", "b", "a"}; /* added oldest first: a is the newest */
-            for (int i = 0; i < 5; ++i) {
-                char* path = snx_format("%s/%s.nro", temporary, names[i]);
-                assert(!gui_recent_add(&app.recent, path, GUI_SWITCH, 0));
+            const char* names[] = {"Echo", "Delta", "Charlie", "Bravo", "Alpha"}; /* oldest first: Alpha the newest */
+            for (int i = 0; i < 5; ++i) { /* games made: a dump not made has no row */
+                char* path = snx_format("%s/%s", temporary, names[i]);
+                assert(!gui_recent_add(&app.recent, path, GUI_SWITCH, 1));
                 free(path);
             }
             recent_changed(&app);
             assert(app.recent.count == 5 && app.browser.head == 4 && !app.recent_all);
             render(&app);
             shows(&app, "Recent Games", soft);
-            shows(&app, "- a", yellow); /* the focus, the first row */
-            shows(&app, "- c", normal);
-            shows(&app, "- Show More", normal);
-            hides(&app, "- d", normal);
+            shows(&app, "Alpha", yellow); /* the focus, the first row, after Wimsy in grey (no icon of its own) */
+            shows(&app, "Charlie", normal);
+            shows(&app, "Show More", normal); /* after its cover, a + */
+            hides(&app, "Delta", normal);
+            { /* Show More's cover, as big as a game's: a grey + on white, as Wimsy's */
+                UiRowInfo info = {0};
+                Uint32 plus[64 * 64];
+                assert(ui_games_rows_get_row_info(&app, 4, 300, &info) && !strcmp(info.label, "Show More") &&
+                       info.image == icon_more(&app) && !info.icon);
+                plus_pixels(plus, 64);
+                assert(plus[32 * 64 + 32] == 0xff626262u && plus[32 * 64 + 13] == 0xff626262u &&
+                       plus[13 * 64 + 32] == 0xff626262u && plus[28 * 64 + 32] == 0xff626262u &&
+                       plus[32 * 64 + 12] == 0xffffffffu && plus[12 * 64 + 32] == 0xffffffffu &&
+                       plus[20 * 64 + 20] == 0xffffffffu && plus[0] == 0xffffffffu);
+            }
+            {
+                UiRowInfo info = {0};
+                assert(ui_games_rows_get_row_info(&app, 1, 300, &info) && !strncmp(info.label, "Alpha", 5) &&
+                       info.image == icon_none(&app));
+            }
             app.browser.selected = 3; /* the row that shows the rest */
             app.message[0] = 0;       /* the gone game's, over the tips */
             render(&app);
-            shows(&app, "- Show More", yellow);
+            shows(&app, "Show More", yellow);
             { /* in the tips under the head, not again beside the list */
                 GuiGamesBoxes g;
                 int tx, ty;
@@ -6011,11 +7532,11 @@ int main(int argc, char** argv) {
                 app.half = half;
                 assert(found && ty >= g.place.tips.y && ty < g.place.tips.y + g.place.tips.h);
             }
-            key(&app, SDLK_RETURN);                            /* all five, the focus on the first that was hidden */
+            key(&app, SDLK_RETURN); /* all five, the focus on the first that was hidden */
             assert(!app.menu.running && app.recent_all && app.browser.head == 5 && app.browser.selected == 3);
             render(&app);
-            shows(&app, "- d", yellow);
-            shows(&app, "- e", normal);
+            shows(&app, "Delta", yellow);
+            shows(&app, "Echo", normal);
             app.recent = (GuiRecent){0};
             app.recent_all = false;
             recent_changed(&app);
@@ -6096,7 +7617,7 @@ int main(int argc, char** argv) {
         GuiRecent kept;
         gui_recent_load(&kept, recent_file);
         assert(kept.count == 1 && kept.game[0].driver == GUI_3DS && !kept.game[0].prepared);
-        open_recent(&app, 0);
+        open_recent(&app, 0, false);
         compiled_by(&app, "scarletnx-3ds", cia, 3);
         /* a CIA in games/ is one of Games', which compiles it with the 3DS driver */
         go_tab(&app, GUI_TAB_GAMES);
@@ -6496,6 +8017,12 @@ int main(int argc, char** argv) {
     assert(app.form == GUI_FORM_FOLDERS && app.folders_from_games);
     key(&app, SDLK_TAB);
     assert(!app.editing && !app.folders_from_games && app.menu.view == GUI_LOAD_NONE);
+    /* the menu's Folders, clicked: the same page from its top, and ESC is the menu again */
+    ui_menu_entries_folders_action_cb(&app, UI_HIT_CLICK);
+    assert(app.editing && app.form == GUI_FORM_FOLDERS && app.folders_from_menu && !app.folders_from_games &&
+           !app.editor.row);
+    key(&app, SDLK_ESCAPE);
+    assert(!app.editing && !app.folders_from_menu && app.menu.view == GUI_LOAD_NONE);
     go_tab(&app, GUI_TAB_GAMES);
     assert(app.menu.view == GUI_LOAD_GAMES);
     for (int i = 0; i < 35; ++i) {
@@ -6666,32 +8193,124 @@ int main(int argc, char** argv) {
         games_boxes(&app, &g);
         assert(g.place.list.w == m.place.list.w);
     }
-    key(&app, SDLK_PAGEDOWN);
-    assert(app.browser.page == 1 && app.browser.selected == 0);
-    /* the wheel goes over the pages as Up and Down do, a page's last game on to the next one's first and back, and
-       stops at the list's ends, where the keys go round */
+    /* one page of all of them, which scrolls: PgDn a screen of rows down, the list following the focus; the wheel the
+       rows alone, three a notch; the scroll bar beside them, its thumb at the top, then at the foot once dragged there
+       by the mouse; a finger's drag moves the rows with it, and let go fast they glide on, slowing, to a stop */
     {
         SDL_Event e = {0};
-        size_t pages = gui_browser_pages(&app.browser), last;
-        assert(pages >= 2);
-        e.type = SDL_EVENT_MOUSE_WHEEL;
-        app.browser.page = 0;
-        last = app.browser.head + gui_browser_items(&app.browser) - 1;
-        app.browser.selected = last;
+        GuiGamesBoxes g;
+        GuiRect track, thumb;
+        int row_h, total, view, w, h;
+        float max, at, wx, wy;
+        assert(gui_browser_pages(&app.browser) == 1 && app.browser.page_size == app.games.count);
+        render(&app);
+        games_boxes(&app, &g);
+        games_extent(&app, &g, &row_h, &total, &view);
+        max = games_max(&app, &g);
+        assert(total > view && max > 0 && app.games_y == 0 && games_bar(&app, &g, &track, &thumb) &&
+               thumb.y == track.y);
+        assert(same_colour(pixel(&app, (float)thumb.x + 1, (float)thumb.y + 1), rgb(app.theme.soft)));
+        key(&app, SDLK_PAGEDOWN);
+        assert(app.browser.selected == (size_t)(view / row_h - 1)); /* a screen of rows down, the last one shown */
+        render(&app);
+        assert(app.games_y == 0);
+        key(&app, SDLK_PAGEDOWN);
+        render(&app); /* the focus out of sight: the rows go up to show it, at once with Animations off */
+        games_boxes(&app, &g);
+        assert(app.games_y > 0 && g.lists[UI_GAMES_ROWS].focus * (size_t)row_h + (size_t)row_h <=
+                                      (size_t)(app.games_y + (float)view + 0.5f));
+        key(&app, SDLK_PAGEUP);
+        key(&app, SDLK_PAGEUP);
+        render(&app);
+        assert(app.browser.selected == 0 && app.games_y == 0);
+        e.type = SDL_EVENT_MOUSE_WHEEL; /* a notch down: three rows, the focus where it was */
         e.wheel.integer_y = -1;
         event(&app, &e);
-        assert(app.browser.page == 1 && app.browser.selected == app.browser.head);
+        render(&app);
+        assert(app.games_y == (float)(3 * row_h) && app.browser.selected == 0);
         e.wheel.integer_y = 1;
         event(&app, &e);
-        assert(app.browser.page == 0 && app.browser.selected == last);
-        app.browser.page = pages - 1;
-        last = app.browser.head + gui_browser_items(&app.browser) - 1;
-        app.browser.selected = last;
-        e.wheel.integer_y = -1;
+        render(&app);
+        assert(app.games_y == 0);
+        /* the thumb taken to the track's foot by the mouse: the last rows */
+        games_boxes(&app, &g);
+        assert(games_bar(&app, &g, &track, &thumb));
+        assert(
+            SDL_RenderCoordinatesToWindow(app.renderer, (float)track.x + 1, (float)(track.y + track.h - 1), &wx, &wy));
+        e = (SDL_Event){0};
+        e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = wx;
+        e.button.y = wy;
         event(&app, &e);
-        assert(app.browser.page == pages - 1 && app.browser.selected == last);
-        app.browser.page = 1;
+        assert(app.bar_held && app.games_y == max);
+        e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        event(&app, &e);
+        render(&app);
+        games_boxes(&app, &g);
+        assert(!app.bar_held && games_bar(&app, &g, &track, &thumb) && thumb.y + thumb.h == track.y + track.h);
+        app.games_y = app.games_to = 0;
+        /* a finger takes the thumb two letters from the bar's right edge, wider than the bar; a little further left it
+           is on the rows */
+        for (int k = 0; k < 2; ++k) {
+            float bx = (float)(track.x + track.w - 2 * cell_w(&app)) + (k ? -2.0f : 1.0f);
+            SDL_GetWindowSize(app.window, &w, &h);
+            assert(SDL_RenderCoordinatesToWindow(app.renderer, bx, (float)(track.y + track.h - 2), &wx, &wy));
+            e = (SDL_Event){0};
+            e.type = SDL_EVENT_FINGER_DOWN;
+            e.tfinger.fingerID = 6;
+            e.tfinger.x = wx / (float)w;
+            e.tfinger.y = wy / (float)h;
+            event(&app, &e);
+            assert(app.bar_held == !k && (k || app.games_y == max));
+            e.type = SDL_EVENT_FINGER_UP;
+            event(&app, &e);
+            assert(!app.bar_held && !app.finger);
+            app.games_y = app.games_to = 0;
+            app.browser.selected = 0;
+            app.addons_shown = false;
+            render(&app);
+        }
+        /* a finger: down on the rows, up by two rows' height, the rows following it; no tap at its lift */
+        SDL_GetWindowSize(app.window, &w, &h);
+        games_boxes(&app, &g);
+        assert(SDL_RenderCoordinatesToWindow(app.renderer, (float)(g.rects[UI_GAMES_ROWS].x + 20),
+                                             (float)(g.rects[UI_GAMES_ROWS].y + view - row_h), &wx, &wy));
+        app.clock = 1000;
+        e = (SDL_Event){0};
+        e.type = SDL_EVENT_FINGER_DOWN;
+        e.tfinger.fingerID = 7;
+        e.tfinger.x = wx / (float)w;
+        e.tfinger.y = wy / (float)h;
+        event(&app, &e);
+        assert(!app.games_held);
+        at = wy;
+        for (int k = 1; k <= 4; ++k) { /* half a row each 10 ms */
+            float rx, ry;
+            app.clock += 10;
+            assert(SDL_RenderCoordinatesFromWindow(app.renderer, wx, at, &rx, &ry));
+            assert(SDL_RenderCoordinatesToWindow(app.renderer, rx, ry - (float)row_h / 2, &wx, &at));
+            e.type = SDL_EVENT_FINGER_MOTION;
+            e.tfinger.y = at / (float)h;
+            event(&app, &e);
+        }
+        assert(app.games_held && SDL_fabsf(app.games_y - (float)(2 * row_h)) < 2.0f && app.games_v > 0);
+        e.type = SDL_EVENT_FINGER_UP;
+        event(&app, &e);
+        assert(!app.games_held && !app.finger && app.games_v > 0 && !app.addons_shown && !app.menu.running);
+        at = app.games_y;
+        app.clock += 50;
+        render(&app); /* gliding on */
+        assert(app.games_y > at);
+        for (int k = 0; k < 400 && app.games_v != 0; ++k) {
+            app.clock += 16;
+            render(&app);
+        }
+        assert(app.games_v == 0 && app.games_y <= max && app.games_y > at);
+        app.clock = 0;
+        app.games_y = app.games_to = 0;
         app.browser.selected = 0;
+        render(&app);
     }
     /* a group's heading has no path: the focus on it, as the pointer over it puts it, offers no AOT pack, and M on it
        says what it opens, no box (it took the launcher down); so does M on a dump, which has no data folder */
@@ -6781,12 +8400,16 @@ int main(int argc, char** argv) {
     watch_pass(&app.watch);
     pump(&app);
     assert(!app.games_fresh);
-    assert(gui_browser_pages(&app.browser) > 1);
-    key(&app, SDLK_RIGHT);
-    key(&app, SDLK_DOWN);
-    assert(app.browser.page == 1 && app.browser.selected == 1);
-    /* a game put in while the list shows joins it, the list staying on its page and file; taken out, it leaves */
+    assert(gui_browser_pages(&app.browser) == 1);
+    key(&app, SDLK_PAGEDOWN);
+    key(&app, SDLK_PAGEDOWN); /* scrolled, the focus on a row past the first screen */
+    render(&app);
     {
+        size_t on = app.browser.selected;
+        float y = app.games_y;
+        assert(y > 0 && on > 1);
+        /* a game put in while the list shows joins it, the list staying where it is, on its file; taken out, it leaves */
+        {
 #ifdef _WIN32
         char* late = snx_path_join(app.games_dir, "Game35.exe");
 #else
@@ -6799,33 +8422,47 @@ int main(int argc, char** argv) {
         assert(app.games.count == 35);
         watch_pass(&app.watch);
         pump(&app);
-        assert(app.games.count == 36 && app.browser.page == 1 && app.browser.selected == 1);
+        render(&app);
+        assert(app.games.count == 36 && app.browser.selected == on && app.games_y == y);
         assert(!snx_remove_tree(late));
         watch_pass(&app.watch);
         pump(&app);
-        assert(app.games.count == 35 && app.browser.page == 1 && app.browser.selected == 1);
+        render(&app);
+        assert(app.games.count == 35 && app.browser.selected == on && app.games_y == y);
         free(late);
+        }
     }
     render(&app);
-    shows(&app, "\x1e", rgb(app.theme.soft)); /* games on the pages before and after */
-    shows(&app, "\x1f", rgb(app.theme.soft));
+    { /* rows above it and under it: the thumb between the track's ends, and no arrows on the rows, the bar says it */
+        GuiGamesBoxes g;
+        GuiRect track, thumb;
+        games_boxes(&app, &g);
+        assert(games_bar(&app, &g, &track, &thumb) && thumb.y > track.y && thumb.y + thumb.h < track.y + track.h);
+        hides(&app, "\x1e", rgb(app.theme.soft));
+        hides(&app, "\x1f", rgb(app.theme.soft));
+    }
     screenshot = getenv("SNX_GUI_BROWSER_SCREENSHOT");
     if (screenshot) {
         SDL_Surface* image = SDL_RenderReadPixels(app.renderer, NULL);
         assert(image && SDL_SaveBMP(image, screenshot));
         SDL_DestroySurface(image);
     }
-    key(&app, SDLK_PAGEDOWN);
-    assert(app.browser.page == 2 && gui_browser_items(&app.browser) == 35 - 2 * app.browser.page_size);
+    for (int k = 0; k < 4; ++k) key(&app, SDLK_PAGEDOWN); /* the last row, nothing under it */
     render(&app);
-    shows(&app, "\x1e", rgb(app.theme.soft));
-    hides(&app, "\x1f", rgb(app.theme.soft));
-    key(&app, SDLK_PAGEUP);
-    key(&app, SDLK_LEFT);
-    assert(app.browser.page == 0 && app.browser.selected == 1); /* the focus kept from page to page */
+    assert(app.browser.selected + 1 == app.browser.head + gui_browser_items(&app.browser));
+    {
+        GuiGamesBoxes g;
+        GuiRect track, thumb;
+        games_boxes(&app, &g);
+        assert(games_bar(&app, &g, &track, &thumb) && thumb.y + thumb.h == track.y + track.h);
+    }
+    for (int k = 0; k < 4; ++k) { /* the first, nothing over it, the list following each key as it is drawn */
+        key(&app, SDLK_PAGEUP);
+        render(&app);
+    }
+    key(&app, SDLK_DOWN);
     render(&app);
-    hides(&app, "\x1e", rgb(app.theme.soft));
-    shows(&app, "\x1f", rgb(app.theme.soft));
+    assert(app.browser.selected == 1 && app.games_y == 0);
     point(&app, game_box(&app, 1, false), false);
     assert(app.browser.selected == 1 && !app.menu.running && !app.browser.activated);
     render(&app);
@@ -6934,12 +8571,66 @@ int main(int argc, char** argv) {
                 app.aot_match = 1;
                 assert(strstr(screen_said(&app, true, said, sizeof said), "B: AOT pack."));
                 /* Games' every key at once, the most parts a foot puts together: each in F1's box, none left out */
-                assert(strstr(said, "R: recompile.") && strstr(said, "M: mods.") && strstr(said, "P: folders.") &&
-                       strstr(said, "V: view.") && strstr(said, "ESC: back.") && strstr(said, "Tab: screen."));
+                assert(strstr(said, "L: play.") && strstr(said, "R: recompile.") && strstr(said, "M: mods.") &&
+                       strstr(said, "P: folders.") && strstr(said, "V: view.") && strstr(said, "ESC: back.") &&
+                       strstr(said, "Tab: screen."));
+#ifndef SDL_PLATFORM_ANDROID
+                assert(strstr(said, "S: save states."));
+#endif
                 assert(strstr(shown_keys(&app, said, sizeof said), "R: recompile.") && strstr(said, "B: AOT pack.") &&
                        strstr(said, "P: folders.") && strstr(said, "ESC: back."));
                 app.aot_state = state;
                 app.aot_match = match;
+            }
+            /* a game whose .ini has a Debug setting off its default: its row says so, as no other game's, its side
+               panel lists it in the failure colour and its Play says so too; the GDB stub on puts it on every game */
+            {
+                char *ini = snx_game_ini(folder, "folder game"), *dir = ini ? snx_dirname(ini) : NULL, row[256];
+                size_t index, other, size = 0;
+                char *was = ini ? (char*)snx_read_file(ini, &size) : NULL, *debug;
+                int nx, ny, r;
+                bool play = false;
+                debug = snx_format("%s\n[Debug]\nlog=2\n", was ? was : ""); /* beside what the folder's .ini has */
+                assert(dir && debug && !snx_mkdirs(dir) && !snx_write_file(ini, debug, strlen(debug)));
+                snx_menu_settings = debug_settings;
+                settings_forget(&app);
+                focus_game(&app, "folder game");
+                index = app.browser.page * app.browser.page_size + app.browser.selected - app.browser.head;
+                for (other = 0; other < app.games.count && (other == index || !app.games.paths[other]); ++other) {}
+                assert(other < app.games.count);
+                render(&app);
+                game_label(&app, &app.games, index, row, sizeof row);
+                assert(strstr(row, "  (Debug on)"));
+                game_label(&app, &app.games, other, row, sizeof row);
+                assert(!strstr(row, "(Debug on)"));
+                assert(!strcmp(app.debug_focus, "log=2"));
+                assert(find_text(&app, "Debug on: log=2", rgb(app.theme.failure), 1, &nx, &ny));
+                key(&app, SDLK_M);
+                assert(app.addons_shown && app.addons_debug);
+                for (r = 0; r < addons_rows(&app); ++r) {
+                    addons_label(&app, r, row, sizeof row);
+                    play = play || strstr(row, "Play  (Debug on)");
+                }
+                assert(play);
+                key(&app, SDLK_ESCAPE);
+                assert(!app.addons_shown);
+                launcher(&app, true);
+                render(&app);
+                game_label(&app, &app.games, other, row, sizeof row);
+                assert(strstr(row, "(Debug on)") && app.debug_picks);
+                launcher(&app, false);
+                assert(was ? !snx_write_file(ini, was, size) : !remove(ini));
+                settings_forget(&app);
+                snx_menu_settings = NULL;
+                list_games(&app);
+                render(&app);
+                game_label(&app, &app.games, other, row, sizeof row);
+                assert(!strstr(row, "(Debug on)") && !app.debug_picks);
+                focus_game(&app, "folder game");
+                free(debug);
+                free(was);
+                free(dir);
+                free(ini);
             }
             /* M on it, a game with no update, DLC, mod or cheat: its box all the same, for its Add rows, its mods and
                cheats folders those of its data (add_mod adds to it); ESC closes it, nothing run */
@@ -6964,6 +8655,7 @@ int main(int argc, char** argv) {
                 add_cheats(&app, temporary);
                 key(&app, SDLK_M);
                 assert(app.addons_shown && !app.mods_count && !app.cheats_count);
+                game_gpu_driver(&app);
                 key(&app, SDLK_ESCAPE);
                 assert(!app.addons_shown && !app.menu.running && app.menu.view == GUI_LOAD_GAMES);
                 { /* and on its row of the recent games: the same box, named as the run named it */
@@ -6999,6 +8691,152 @@ int main(int argc, char** argv) {
             app.menu.selected = item;
             assert(!snx_remove_tree(cia));
             free(cia);
+        }
+        /* a game's save states (S on Games): a row each, the newest first, the focused one's picture beside the box;
+           one this build can't load in the failure colour, Enter saying why; Del deletes one, asked first; Enter
+           plays the game's program with --state_load= of the state */
+        {
+            char *own = snx_path_join(app.games_dir, "0100ABCD12350000"), *program, *states, *file[3], *kept, *name;
+            static uint8_t thumb[320 * 180 * 4];
+            static const uint64_t created[3] = {1000, 2000, 500};
+            static const char* const slots[3] = {"1", "auto", "2"};
+            GuiStatesBoxes d;
+            SDL_Color c;
+            size_t size;
+            int i, k, nx, ny;
+#ifdef _WIN32
+            program = snx_path_join(own, "0100ABCD12350000.exe");
+#else
+            program = snx_path_join(own, "0100ABCD12350000");
+#endif
+            states = snx_path_join(own, "states");
+            assert(!snx_mkdirs(states));
+            assert(!snx_copy_file(self, program) && !snx_make_executable(program));
+            for (k = 0; k < 320 * 180; k++) { /* a red picture */
+                thumb[k * 4] = 255;
+                thumb[k * 4 + 3] = 255;
+            }
+            for (i = 0; i < 3; i++) {
+                SnxStateHeader h;
+                uint8_t* bytes = (uint8_t*)calloc(1, SNX_STATE_HEADER + sizeof thumb);
+                memset(&h, 0, sizeof h);
+                h.format = SNX_STATE_FORMAT;
+                h.abi = i == 2 ? SNX_ABI + 1 : SNX_ABI; /* slot 2's from another recompiled code */
+                h.title_id = 0x0100ABCD12350000ull;
+                h.created = created[i];
+                h.guest_ns = 3723000000000ull; /* 1:02:03 */
+                h.thumb_w = 320;
+                h.thumb_h = 180;
+                assert(bytes);
+                snx_state_header_write(bytes, &h, 0, 0);
+                memcpy(bytes + SNX_STATE_HEADER, thumb, sizeof thumb);
+                name = snx_format("0100ABCD12350000.%s.snxstate", slots[i]);
+                file[i] = name ? snx_path_join(states, name) : NULL; /* the system's separator, as the box joins */
+                free(name);
+                assert(file[i]);
+                assert(!snx_write_file(file[i], bytes, SNX_STATE_HEADER + sizeof thumb));
+                free(bytes);
+            }
+            app.menu.selected = GUI_SWITCH;
+            go_tab(&app, GUI_TAB_GAMES);
+            focus_game(&app, "0100ABCD12350000");
+            render(&app);
+            {
+                char said[512];
+                assert(strstr(shown_keys(&app, said, sizeof said), "S: save states.")); /* Games' foot says S */
+            }
+            key(&app, SDLK_S);
+            assert(app.states_shown && app.states_count == 3 && !app.menu.running);
+            assert(strstr(app.states[0].label, "Auto ") && strstr(app.states[1].label, "Slot 1 ") &&
+                   strstr(app.states[2].label, "Slot 2 ") && strstr(app.states[0].label, "1:02:03"));
+            assert(!app.states[0].why[0] && !app.states[1].why[0] && strstr(app.states[2].why, "SNX_ABI"));
+            { /* a pad's X opens it too, and the pad's foot says so */
+                char said[512];
+                key(&app, SDLK_ESCAPE);
+                assert(!app.states_shown);
+                app.pad_driven = true;
+                assert(strstr(shown_keys(&app, said, sizeof said), "X: save states."));
+                { /* X as pad_menu.c gives it: Del from the pads' own keyboard */
+                    SDL_Event e = {0};
+                    e.type = SDL_EVENT_KEY_DOWN;
+                    e.key.key = SDLK_DELETE;
+                    e.key.which = GUI_PAD_KEYBOARD;
+                    event(&app, &e);
+                }
+                assert(app.states_shown && app.states_count == 3 && !app.confirm.shown);
+                app.pad_driven = false;
+            }
+            { /* a finger's way: the foot's word, and the game's box (M) with its Save States row, which gives way */
+                int pick = hint_pick("Save states", 0, false), row;
+                char said_row[256], *data = snx_path_join(own, "0100ABCD12350000_data"); /* a game folder: M's box */
+                assert(pick >= 0 && hint_keys[pick].key == SDLK_S && !hint_keys[pick].mod);
+                assert(data && !snx_mkdirs(data));
+                key(&app, SDLK_ESCAPE);
+                key(&app, SDLK_M);
+                row = addons_row_of(&app, ROW_STATES);
+                assert(app.addons_shown && addons_row(&app, row) == ROW_STATES && !app.states_shown);
+                addons_label(&app, row, said_row, sizeof said_row);
+                assert(strstr(said_row, "Save States"));
+                {
+                    UiRowInfo info = {0};
+                    assert(ui_addons_rows_get_row_info(&app, (size_t)row, 0, &info) && !(info.attr & UI_ATTR_OFF));
+                }
+                app.addons_focus = row;
+                key(&app, SDLK_RETURN);
+                assert(!app.addons_shown && app.states_shown && app.states_count == 3);
+                assert(!snx_remove_tree(data)); /* the rest plays the program alone */
+                free(data);
+            }
+            render(&app);
+            assert(find_text(&app, "Slot 1", rgb(app.theme.ink), 1, &nx, &ny));
+            states_boxes(&app, &d);
+            assert(d.picture.w > 0);
+            c = pixel(&app, (float)(d.picture.x + d.picture.w / 2), (float)(d.picture.y + d.picture.h / 2));
+            assert(c.r > 200 && c.g < 40 && c.b < 40); /* the focused state's picture */
+            /* the one this build can't load: Enter says why, nothing runs */
+            key(&app, SDLK_DOWN);
+            key(&app, SDLK_DOWN);
+            key(&app, SDLK_RETURN);
+            assert(app.states_shown && !app.menu.running && strstr(app.message, "SNX_ABI"));
+            /* Del asks; Back keeps it, Delete takes it */
+            key(&app, SDLK_DELETE);
+            assert(app.confirm.shown && app.confirm.ask == GUI_ASK_STATE && strstr(app.ask_line, "Slot 2"));
+            key(&app, SDLK_ESCAPE);
+            assert(!app.confirm.shown && app.states_shown && snx_is_file(file[2]));
+            key(&app, SDLK_DELETE);
+            key(&app, SDLK_DOWN);
+            key(&app, SDLK_RETURN);
+            assert(!app.confirm.shown && app.states_shown && app.states_count == 2 && !snx_is_file(file[2]));
+            assert(app.states_focus == 1);
+            /* Enter on slot 1: the game's program, loading it */
+            launcher(&app, true);
+            key(&app, SDLK_RETURN);
+            assert(!app.states_shown && app.menu.running && !app.state_load);
+            {
+                char* ran = snx_absolute(program);
+                assert(ran && !strcmp(app.file, ran));
+                free(ran);
+            }
+            finish(&app, 0);
+            launcher(&app, false);
+            kept = (char*)snx_read_file(app.run_log, &size);
+            {
+                char* option = snx_format("--state_load=0:%s", file[0]);
+                assert(kept && option && strstr(kept, option));
+                free(option);
+            }
+            free(kept);
+            /* a game without states: S says so, no box */
+            for (i = 0; i < 2; i++) assert(!remove(file[i]));
+            go_tab(&app, GUI_TAB_GAMES);
+            focus_game(&app, "0100ABCD12350000");
+            key(&app, SDLK_S);
+            assert(!app.states_shown && strstr(app.message, "no save states"));
+            for (i = 0; i < 3; i++) free(file[i]);
+            assert(!snx_remove_tree(own));
+            free(own);
+            free(program);
+            free(states);
         }
         /* a game with two versions of its update and a DLC beside it: opening it shows its updates as a choice of one,
            the newest first, and No update, its DLC as a box to check, as the game's addons= has them; then Save and
@@ -7065,12 +8903,16 @@ int main(int argc, char** argv) {
                 8);
             key(&app, SDLK_RETURN);
             /* rows: Update 1.2.0, Update 1.0.0, No update, DLC 1, A mod, B mod, 60 FPS, Infinite HP, Speed x2|x4, Add
-               Mod, Open Mods Folder, Add Cheats, Open Cheats Folder, Save, Play */
+               Mod, Open Mods Folder, Add Cheats, Open Cheats Folder, Open Folder, Save States, Clean Cache, GPU Driver,
+               Freedreno Settings, Save, Play */
             assert(app.addons_shown && !app.menu.running && app.addons.count == 3 && app.mods_count == 2 &&
-                   app.cheats_count == 3 && addons_rows(&app) == 15);
+                   app.cheats_count == 3 && addons_rows(&app) == 20);
             assert(addons_row(&app, 9) == ROW_ADD_MOD && addons_row(&app, 10) == ROW_MODS_FOLDER &&
                    addons_row(&app, 11) == ROW_ADD_CHEATS && addons_row(&app, 12) == ROW_CHEATS_FOLDER &&
-                   addons_row(&app, 13) == ROW_SAVE && addons_row(&app, 14) == ROW_PLAY);
+                   addons_row(&app, 13) == ROW_OPEN_FOLDER && addons_row(&app, 14) == ROW_STATES &&
+                   addons_row(&app, 15) == ROW_CLEAN_CACHE && addons_row(&app, 16) == ROW_GPU_DRIVER &&
+                   addons_row(&app, 17) == ROW_FREEDRENO && addons_row(&app, 18) == ROW_SAVE &&
+                   addons_row(&app, 19) == ROW_PLAY);
             build_ids(&app, dirs);
             assert(!app.addons_checked[0] && !app.addons_checked[1] && app.addons_checked[2]);
             assert(app.mods_on[0] && !app.mods_on[1] && !strcmp(app.mods[0], "A mod"));
@@ -7159,8 +9001,9 @@ int main(int argc, char** argv) {
             assert(!app.cheats_on[0] && app.cheats_on[1] && app.addons_focus == 8 &&
                    !strcmp(app.message,
                            "\"Speed x2|x4\" always runs: a | in its name, which cheats_off= puts between two"));
-            for (i = 0; i < 5; i++) key(&app, SDLK_DOWN);
-            assert(app.addons_focus == 13);
+            /* past Open Folder, Save States, Clean Cache, GPU Driver and Freedreno Settings */
+            for (i = 0; i < 10; i++) key(&app, SDLK_DOWN);
+            assert(app.addons_focus == 18);
             key(&app, SDLK_RETURN);
             assert(!app.addons_shown && !app.menu.running && strstr(app.message, "kept"));
             checked = snx_ini_value(ini, "addons");
@@ -7186,6 +9029,126 @@ int main(int argc, char** argv) {
             }
             finish(&app, 0);
             leave_run(&app);
+            /* L, the foot's L clicked, a finger's Play tapped and a pad's right stick (its key, as pad_menu.c gives
+               it): the game played as the box's Play row plays it, from the update the box keeps (the older, which is
+               not the first listed) with its DLC, mods and cheats, the box not shown and nothing written (addons= keeps
+               a DLC not there, which a save would drop); Enter still opens the box. A recent row of the game's own
+               program plays the update kept too, where Enter plays that program. The foot says Play before Recompile
+               on a game, a pad's foot its right stick, and not on a heading or on the row that shows every recent
+               game, where L says why it plays nothing */
+            {
+                static const char* const how[3] = {"key", "L", "Play"};
+                char said[1024], *was, *now, *dump, *ran = snx_absolute(older);
+                size_t size = 0, h;
+                GuiRecent recent = app.recent;
+                bool all;
+                int k;
+                assert(ran && !snx_ini_record(ini, "addons", "0100ABCD12340800v0,0100ABCD12341001,0100ABCD12341002"));
+                was = (char*)snx_read_file(ini, &size);
+                assert(was);
+                go_tab(&app, GUI_TAB_GAMES);
+                focus_game(&app, "0100ABCD12340000");
+                assert(strstr(shown_keys(&app, said, sizeof said), "L: play.") && strstr(said, "R: recompile.") &&
+                       strstr(said, "L: play.") < strstr(said, "R: recompile."));
+                app.pad_driven = true;
+                assert(strstr(shown_keys(&app, said, sizeof said), "Right stick: play.") &&
+                       strstr(said, "Right stick: play.") < strstr(said, "Y: recompile."));
+                k = hint_pick("Right stick", 3, true);
+                assert(k >= 0 && hint_keys[k].key == SDLK_L);
+                app.pad_driven = false;
+                key(&app, SDLK_RETURN);
+                assert(app.addons_shown && !app.menu.running);
+                key(&app, SDLK_ESCAPE);
+                assert(!app.addons_shown && !app.menu.running);
+                for (k = 0; k < 4; k++) {
+                    go_tab(&app, GUI_TAB_GAMES);
+                    focus_game(&app, "0100ABCD12340000");
+                    if (k == 3) {
+                        SDL_Event e = {0};
+                        SDL_Keymod mod;
+                        bool repeats;
+                        static const int labels[4] = {SNX_PAD_LABEL_A, SNX_PAD_LABEL_B, SNX_PAD_LABEL_X,
+                                                      SNX_PAD_LABEL_Y};
+                        e.type = SDL_EVENT_KEY_DOWN;
+                        e.key.which = GUI_PAD_KEYBOARD;
+                        assert(gui_pad_key(GUI_PAD_RIGHT_STICK, labels, &e.key.key, &mod, &repeats));
+                        event(&app, &e);
+                    } else if (k)
+                        assert(hint_press(&app, how[k], 0));
+                    else
+                        key(&app, SDLK_L);
+                    assert(!app.addons_shown && app.menu.running && app.native && !app.recompile);
+                    assert(!strcmp(app.file, ran));
+                    finish(&app, 0);
+                    leave_run(&app);
+                }
+                go_tab(&app, GUI_TAB_GAMES);
+                {
+                    char* own = snx_absolute(base);
+                    assert(own && !gui_recent_add(&app.recent, own, GUI_SWITCH, true));
+                    recent_changed(&app);
+                    app.browser.page = 0;
+                    app.browser.selected = 0; /* the newest recent row: the game's own program */
+                    assert(strstr(shown_keys(&app, said, sizeof said), "L: play."));
+                    key(&app, SDLK_L);
+                    assert(!app.addons_shown && app.menu.running && !strcmp(app.file, ran));
+                    finish(&app, 0);
+                    leave_run(&app);
+                    free(own);
+                }
+                now = (char*)snx_read_file(ini, &size);
+                assert(now && !strcmp(now, was));
+                free(now);
+                free(was);
+                { /* No update kept: the game's own program */
+                    char* own = snx_absolute(base);
+                    assert(own && !snx_ini_record(ini, "addons", "0100ABCD12341001"));
+                    go_tab(&app, GUI_TAB_GAMES);
+                    focus_game(&app, "0100ABCD12340000");
+                    key(&app, SDLK_L);
+                    assert(!app.addons_shown && app.menu.running && !strcmp(app.file, own));
+                    finish(&app, 0);
+                    leave_run(&app);
+                    free(own);
+                }
+                go_tab(&app, GUI_TAB_GAMES);
+                dump = snx_path_join(app.games_dir, "play heading.cia"); /* a package beside games: their headings */
+                assert(dump && !snx_write_file(dump, "fixture", 7));
+                list_games(&app);
+                layout(&app);
+                for (h = 0; h < app.games.count && !gui_games_heading(&app.games, h); ++h) {}
+                assert(h < app.games.count);
+                app.browser.page = h / app.browser.page_size;
+                app.browser.selected = app.browser.head + h % app.browser.page_size;
+                assert(!strstr(shown_keys(&app, said, sizeof said), "L: play."));
+                key(&app, SDLK_L);
+                assert(!app.menu.running && !app.addons_shown && !strcmp(app.message, "No game in focus to play."));
+                assert(!remove(dump));
+                free(dump);
+                list_games(&app);
+                for (k = 0; k <= GUI_RECENT_SHOWN; k++) { /* more recent games than show: the row that shows them, */
+                    char* name = snx_format("%s/recent %d", app.games_dir, k);
+                    assert(name &&
+                           !gui_recent_add(&app.recent, name, k < GUI_RECENT_SHOWN ? GUI_SWITCH : GUI_LINUX, true));
+                    free(name);
+                }
+                all = app.recent_all;
+                app.recent_all = false;
+                recent_changed(&app);
+                assert(recent_shown(&app) == GUI_RECENT_SHOWN && app.browser.head == GUI_RECENT_SHOWN + 1);
+                app.browser.page = 0;
+                app.browser.selected = 0; /* and the newest a Linux program's, which plays as Enter plays it */
+                assert(strstr(shown_keys(&app, said, sizeof said), "L: play.") && !strstr(said, "R: recompile."));
+                app.browser.selected = GUI_RECENT_SHOWN;
+                assert(!strstr(shown_keys(&app, said, sizeof said), "L: play."));
+                app.message[0] = 0;
+                key(&app, SDLK_L);
+                assert(!app.menu.running && !strcmp(app.message, "No game in focus to play."));
+                app.recent = recent;
+                app.recent_all = all;
+                recent_changed(&app);
+                free(ran);
+            }
             /* R: No update picked, the game's own program recompiled, the DLC kept */
             go_tab(&app, GUI_TAB_GAMES);
             focus_game(&app, "0100ABCD12340000");
@@ -7194,8 +9157,8 @@ int main(int argc, char** argv) {
             key(&app, SDLK_DOWN);
             key(&app, SDLK_DOWN);
             key(&app, SDLK_RETURN);
-            for (i = 0; i < 12; i++) key(&app, SDLK_DOWN);
-            assert(app.addons_focus == 14);
+            for (i = 0; i < 17; i++) key(&app, SDLK_DOWN); /* Recompile, the last row */
+            assert(app.addons_focus == 19);
             key(&app, SDLK_RETURN);
             assert(!app.addons_shown && !app.menu.running && !app.recompile && gui_queue_running(&app.queue) == 0);
             {
@@ -7206,8 +9169,434 @@ int main(int argc, char** argv) {
             checked = snx_ini_value(ini, "addons");
             assert(checked && !strcmp(checked, "0100ABCD12341001"));
             free(checked);
+            /* L on the recent row of the game's own program while it compiles: its compile shows, as Enter shows it,
+               though the update kept is another program of the folder being compiled */
+            {
+                char* own = snx_absolute(base);
+                GuiRecent recent = app.recent;
+                assert(own && !snx_ini_record(ini, "addons", "0100ABCD12340800v0,0100ABCD12341001"));
+                go_tab(&app, GUI_TAB_GAMES);
+                assert(!gui_recent_add(&app.recent, own, GUI_SWITCH, true));
+                recent_changed(&app);
+                app.browser.page = 0;
+                app.browser.selected = 0;
+                key(&app, SDLK_L);
+                assert(!app.menu.running && !app.addons_shown && app.menu.view == GUI_LOAD_RECOMPILE &&
+                       gui_queue_running(&app.queue) == 0);
+                assert(!snx_ini_record(ini, "addons", "0100ABCD12341001"));
+                app.recent = recent;
+                recent_changed(&app);
+                free(own);
+            }
             job_done(&app, 0);
             launcher(&app, false);
+            { /* how a game's code was made, as the side panel says it: its -O and the share of the code made ahead of
+                 time from its stamp's made line, JIT only, and ? for what a stamp from before it does not say */
+                char line[128];
+                SnxGameMade m = {0, -1, 0, 0};
+                made_text(&m, line, sizeof line);
+                assert(!strcmp(line, "Made with: ?"));
+                m = (SnxGameMade){'3', 1, 812345, 1003210};
+                made_text(&m, line, sizeof line);
+                assert(!strcmp(line, "Made with: O3, AOT 80%"));
+                m = (SnxGameMade){'2', 1, 1, 1000};
+                made_text(&m, line, sizeof line);
+                assert(!strcmp(line, "Made with: O2, AOT <1%"));
+                m = (SnxGameMade){'2', 1, 0, 0}; /* a 32-bit game's */
+                made_text(&m, line, sizeof line);
+                assert(!strcmp(line, "Made with: O2, AOT ?"));
+                m = (SnxGameMade){'0', 0, 0, 4096};
+                made_text(&m, line, sizeof line);
+                assert(!strcmp(line, "Made with: O0, JIT only"));
+            }
+            { /* the focused game's side panel: made with what its stamp says; once its stamp is another ABI's (Play
+                 compiles it first, as made_here says), Needs Recompile in the failure colour in that line's place */
+                char *stamp = snx_path_join(own, "0100ABCD12340000.abi"), /* beside the program, .exe or not */
+                    *text = snx_format("%u\nmade opt=3 aot=1 found=1 code=2\n", (unsigned)SNX_ABI);
+                assert(!snx_write_file(stamp, text, strlen(text)));
+                go_tab(&app, GUI_TAB_GAMES);
+                focus_game(&app, "0100ABCD12340000");
+                aot_clear_focus(&app);
+                render(&app);
+                assert(app.made.opt == '3' && app.made.aot == 1 && app.made.code == 2 && app.made_here);
+                assert(find_text(&app, "Made with: O3", rgb(app.theme.soft), 1, &nx, &ny));
+                assert(!find_text(&app, "Needs Recompile", rgb(app.theme.failure), 1, &nx, &ny));
+                free(text);
+                text = snx_format("%u", (unsigned)SNX_ABI + 1);
+                assert(!snx_write_file(stamp, text, strlen(text)));
+                aot_clear_focus(&app);
+                render(&app);
+                assert(!app.made.opt && !app.made_here);
+                assert(find_text(&app, "Needs Recompile", rgb(app.theme.failure), 1, &nx, &ny));
+                assert(!find_text(&app, "Made with", rgb(app.theme.soft), 1, &nx, &ny)); /* a line: what goes */
+                stamp_here(own, "0100ABCD12340000");
+                aot_clear_focus(&app);
+                free(text);
+                free(stamp);
+            }
+            { /* Recent Games has a game once (#924): L on its row plays its checked update's program, which the run
+                 leaves in the list; once it ends that entry is the game's own row again, not a second one beside it */
+                char *row = snx_absolute(base), *played = snx_absolute(older),
+                     *got = snx_path_join(temporary, "recent-once.argv"),
+                     *list = snx_path_join(temporary, "recent-once.txt"), *argv;
+                GuiRecent recent = app.recent;
+                assert(row && played && !snx_ini_record(ini, "addons", "0100ABCD12340800v0,0100ABCD12341001"));
+                recent_open(&app, snx_strdup(list)); /* a list kept, which runs are written into */
+                app.recent = (GuiRecent){0};
+                assert(!gui_recent_add(&app.recent, row, GUI_SWITCH, true));
+                recent_changed(&app);
+                go_tab(&app, GUI_TAB_GAMES);
+                app.browser.page = 0;
+                app.browser.selected = 0;
+                driver_will(got, 0, NULL);
+                key(&app, SDLK_L);
+                assert(app.menu.running);
+                argv = ran(&app, 0);
+                assert(has_arg(argv, played, NULL));
+                free(argv);
+                driver_will(NULL, 0, NULL);
+                assert(recent_games(&app) == 1 && !strcmp(app.recent.game[0].path, row));
+                /* a list an older version kept with both, the update's the newer: one row, the game's, in its place */
+                app.recent = (GuiRecent){0};
+                assert(!gui_recent_add(&app.recent, row, GUI_SWITCH, true));
+                assert(!gui_recent_add(&app.recent, played, GUI_SWITCH, true));
+                recent_as_games(&app);
+                assert(recent_games(&app) == 1 && !strcmp(app.recent.game[0].path, row));
+                assert(!snx_ini_record(ini, "addons", "0100ABCD12341001"));
+                free(app.recent_file); /* the rest runs with no list again */
+                app.recent_file = NULL;
+                assert(!remove(list));
+                app.recent = recent;
+                recent_changed(&app);
+                free(list);
+                free(got);
+                free(played);
+                free(row);
+            }
+            { /* a game made again from a copy of its dump elsewhere, the first dump gone: the made list has a game
+                 once, by its folder, its source= the copy's; its recent rows, the first dump's and the copy's, are
+                 one, its program's (#924) */
+                char *first = snx_path_join(temporary, "moved first.nsp"),
+                     *second = snx_path_join(temporary, "moved second.nsp"), *folder, *program;
+                GuiRecent recent = app.recent;
+                assert(!snx_write_file(first, "x", 1) && !snx_write_file(second, "x", 1));
+                folder = made_game(&app, first, "moved game");
+                program = gui_folder_game(app.games_dir, "moved game");
+                assert(program);
+                app.recent = (GuiRecent){0};
+                assert(!gui_recent_add(&app.recent, first, GUI_SWITCH, false));
+                recent_as_games(&app);
+                assert(recent_games(&app) == 1 && snx_same_file(app.recent.game[0].path, program));
+                assert(!remove(first) && !snx_record_source(folder, "moved game", second)); /* as its recompile does */
+                assert(!gui_recent_add(&app.recent, second, GUI_SWITCH, false));
+                recent_as_games(&app);
+                assert(app.recent.count == 1 && recent_games(&app) == 1 &&
+                       snx_same_file(app.recent.game[0].path, program));
+                app.recent = recent;
+                recent_changed(&app);
+                assert(!remove(second));
+                free(program);
+                free(second);
+                free(first);
+                made_gone(&app, folder);
+            }
+            { /* an update checked: Play runs the update's program (addons_play), so the side panel says how that one was
+                 made and whether Play compiles it first, whatever the game's own stamp. The box's Recompile with an
+                 update checked remakes the update's program alone: the game's own may still be an older build's */
+                char *game = snx_path_join(own, "0100ABCD12340000.abi"),
+                     *update = snx_path_join(own, "0100ABCD12340000_0100ABCD12340800v0.abi"),
+                     *other = snx_format("%u", (unsigned)SNX_ABI + 1),
+                     *made = snx_format("%u\nmade opt=3 aot=1 found=1 code=2\n", (unsigned)SNX_ABI),
+                     *ran = snx_absolute(older);
+                assert(ran && !snx_ini_record(ini, "addons", "0100ABCD12340800v0,0100ABCD12341001"));
+                assert(!snx_write_file(game, other, strlen(other)) && !snx_write_file(update, made, strlen(made)));
+                go_tab(&app, GUI_TAB_GAMES);
+                focus_game(&app, "0100ABCD12340000");
+                aot_clear_focus(&app);
+                render(&app);
+                assert(app.made_here && app.made.opt == '3' && app.made.code == 2);
+                assert(find_text(&app, "Made with: O3", rgb(app.theme.soft), 1, &nx, &ny));
+                assert(!find_text(&app, "Needs Recompile", rgb(app.theme.failure), 1, &nx, &ny));
+                /* the update's stamp another build's, the game's this one's: Needs Recompile, and Play compiles the
+                   update's program first */
+                assert(!snx_write_file(update, other, strlen(other)));
+                stamp_here(own, "0100ABCD12340000");
+                aot_clear_focus(&app);
+                render(&app);
+                assert(!app.made_here && !app.made.opt);
+                assert(find_text(&app, "Needs Recompile", rgb(app.theme.failure), 1, &nx, &ny));
+                key(&app, SDLK_L);
+                assert(!app.menu.running && app.menu.view == GUI_LOAD_RECOMPILE && gui_queue_running(&app.queue) == 0 &&
+                       !strcmp(gui_queue_file(&app.queue, 0), ran));
+                go_tab(&app, GUI_TAB_GAMES); /* away from its compile: once made, it waits for Enter (job_play) */
+                job_done(&app, 0);
+                /* No update checked: the game's own program, made here */
+                assert(!snx_ini_record(ini, "addons", "0100ABCD12341001"));
+                go_tab(&app, GUI_TAB_GAMES);
+                focus_game(&app, "0100ABCD12340000");
+                aot_clear_focus(&app);
+                render(&app);
+                assert(app.made_here);
+                assert(!find_text(&app, "Needs Recompile", rgb(app.theme.failure), 1, &nx, &ny));
+                stamp_here(own, "0100ABCD12340000_0100ABCD12340800v0");
+                aot_clear_focus(&app);
+                free(ran);
+                free(made);
+                free(other);
+                free(update);
+                free(game);
+            }
+            { /* what R makes is what Play runs: on the recent row of the game's own program, an update checked and
+                 both programs another build's, R recompiles the update's program, as the box's Recompile does; once
+                 it is made, L and Enter on that row play it as it is, with no compile first (#923) */
+                char *game = snx_path_join(own, "0100ABCD12340000.abi"),
+                     *update = snx_path_join(own, "0100ABCD12340000_0100ABCD12340800v0.abi"),
+                     *other = snx_format("%u", (unsigned)SNX_ABI + 1), *row = snx_absolute(base),
+                     *played = snx_absolute(older), *got = snx_path_join(temporary, "recent-r.argv"), *argv;
+                GuiRecent recent = app.recent;
+                int k, shown;
+                assert(row && played && !snx_ini_record(ini, "addons", "0100ABCD12340800v0,0100ABCD12341001"));
+                assert(!snx_write_file(game, other, strlen(other)) && !snx_write_file(update, other, strlen(other)));
+                go_tab(&app, GUI_TAB_GAMES);
+                assert(!gui_recent_add(&app.recent, row, GUI_SWITCH, true));
+                recent_changed(&app);
+                app.browser.page = 0;
+                app.browser.selected = 0;
+                driver_will(got, 0, NULL);
+                key(&app, SDLK_R);
+                assert(gui_queue_running(&app.queue) == 0);
+                argv = ran(&app, 0);
+                { /* the program its -r names made by this build, as the driver leaves it; the other stays */
+                    const char* made = strstr(argv, "-r\n");
+                    char *program, *leaf;
+                    assert(made);
+                    program = snx_strdup(made + 3);
+                    *strchr(program, '\n') = 0;
+                    leaf = program + strlen(program);
+                    while (leaf > program && leaf[-1] != '/' && leaf[-1] != '\\') --leaf;
+#ifdef _WIN32
+                    leaf[strlen(leaf) - 4] = 0;
+#endif
+                    stamp_here(own, leaf);
+                    free(program);
+                }
+                free(argv);
+                for (k = 0; k < 2; k++) {
+                    go_tab(&app, GUI_TAB_GAMES);
+                    for (shown = 0;
+                         shown < recent_shown(&app) && strcmp(app.recent.game[recent_index(&app, shown)].path, row);
+                         ++shown) {}
+                    assert(shown < recent_shown(&app));
+                    app.browser.page = 0;
+                    app.browser.selected = shown;
+                    key(&app, k ? SDLK_RETURN : SDLK_L);
+                    assert(app.menu.running && !app.queue.count);
+                    argv = ran(&app, 0);
+                    assert(!has_arg(argv, "-r", NULL) && has_arg(argv, played, NULL));
+                    free(argv);
+                }
+                driver_will(NULL, 0, NULL);
+                stamp_here(own, "0100ABCD12340000");
+                assert(!snx_ini_record(ini, "addons", "0100ABCD12341001"));
+                app.recent = recent;
+                recent_changed(&app);
+                free(got);
+                free(played);
+                free(row);
+                free(other);
+                free(update);
+                free(game);
+            }
+            { /* its box's Open Folder: the game's folders a row each, on every system; one not known or not there
+                 greyed, and pressed it says why and opens nothing; Back goes back to the box's rows, at Open Folder.
+                 Saves is the user playing's where the game's run keeps them: with save_layout=global (the default) in
+                 save/user.<uid>/<title ID> of the data folder the game is in, else the user's (as here), the game's own
+                 save/ while only that is there (an older version's, played there until moved) */
+                char why[1024], want[2048], *saves, *root, *every, *url, uid[33], *user, *mine;
+                char *own_saves = snx_path_join(dirs[0], "save"), *home = snx_path_join(temporary, "saves home");
+                char* data_home = getenv("XDG_DATA_HOME") ? SDL_strdup(getenv("XDG_DATA_HOME")) : NULL;
+                UiRowInfo info;
+                set_env("XDG_DATA_HOME", home); /* a data folder it can make, Linux's; elsewhere the test's home's */
+                /* the data folder of the game's run (the runtime's fs_saves_init), here the user's: the game's folder
+                   is in none; and the user playing */
+                root = snx_menu_dir(own, SNX_USER_DATA);
+                assert(root);
+                snx_users_uid_text(snx_users_selected()->uid, uid);
+                every = snx_path_join(root, "save");
+                user = snx_format("user.%s", uid);
+                mine = snx_path_join(every, user);
+                saves = snx_path_join(mine, "0100ABCD12340000");
+#if defined(SNX_XDG)
+                { /* where this test keeps the user's data folder, and user 1's fixed uid, with no users.ini */
+                    char* xdg = snx_path_join(home, "scarletnx");
+                    assert(!strcmp(root, xdg) && !strcmp(uid, "0123456789abcdeffedcba9876543210"));
+                    free(xdg);
+                }
+#endif
+                assert(!snx_path_exists(every));
+                go_tab(&app, GUI_TAB_GAMES);
+                focus_game(&app, "0100ABCD12340000");
+                key(&app, SDLK_RETURN);
+                assert(app.addons_shown && addons_row(&app, 13) == ROW_OPEN_FOLDER);
+                assert(addons_icon(&app, 13) == GUI_ICON_FOLDER_OPEN && addons_icon(&app, 14) == GUI_ICON_SAVE &&
+                       addons_icon(&app, 15) == GUI_ICON_ERASER);
+                app.addons_focus = 13;
+                key(&app, SDLK_RETURN);
+                assert(app.addons_folders_shown && addons_rows(&app) == GUI_GAME_FOLDERS && !app.addons_focus);
+                assert(!app.addons_folders[GUI_FOLDER_DUMP]);                    /* made with no source= */
+                assert(snx_same_file(app.addons_folders[GUI_FOLDER_GAME], own)); /* in the system's separators */
+                /* the two said when they differ: a system's CI log shows which side it was */
+                if (strcmp(app.addons_folders[GUI_FOLDER_SAVES], saves))
+                    fprintf(stderr, "Saves is %s, not %s (%s %s)\n", app.addons_folders[GUI_FOLDER_SAVES], saves,
+                            own_saves, snx_path_exists(own_saves) ? "there" : "not there");
+                assert(!strcmp(app.addons_folders[GUI_FOLDER_SAVES], saves) && !snx_path_exists(saves));
+                for (i = 0; i < GUI_GAME_FOLDERS; ++i) { /* greyed exactly when it says why */
+                    info = (UiRowInfo){0};
+                    assert(ui_addons_rows_get_row_info(&app, (size_t)i, 0, &info));
+                    addons_folder_off(&app, i, why, sizeof why);
+                    assert(!(info.attr & UI_ATTR_OFF) == !why[0]);
+                    assert(info.icon == GUI_ICON_NONE); /* the page's title says what its rows do */
+                }
+                info = (UiRowInfo){0};
+                assert(ui_addons_rows_get_row_info(&app, GUI_FOLDER_GAME, 0, &info) && !(info.attr & UI_ATTR_OFF));
+                info = (UiRowInfo){0};
+                assert(ui_addons_rows_get_row_info(&app, GUI_FOLDER_SAVES, 0, &info) && (info.attr & UI_ATTR_OFF));
+                render(&app);
+                assert(find_text(&app, "Dump", rgb(app.theme.soft), 1, &nx, &ny)); /* in focus, greyed all the same */
+                assert(find_text(&app, "Game", rgb(app.theme.ink), 1, &nx, &ny));
+                assert(find_text(&app, "Saves", rgb(app.theme.soft), 1, &nx, &ny));
+                app.message[0] = 0;
+                key(&app, SDLK_RETURN); /* Dump */
+                assert(!strcmp(app.message,
+                               "Dump: its dump is not known: the game was made before the recompile named it"));
+                app.addons_focus = GUI_FOLDER_SAVES;
+                key(&app, SDLK_RETURN);
+                snprintf(want, sizeof want, "Saves: %s is not there yet", saves);
+                assert(!strcmp(app.message, want) && !snx_path_exists(saves)); /* nothing made */
+                key(&app, SDLK_ESCAPE);
+                assert(app.addons_shown && !app.addons_folders_shown && app.addons_focus == 13);
+                assert(!app.addons_folders[GUI_FOLDER_GAME]);
+                /* only the game's own save/ there: that one, opened */
+                assert(!snx_mkdirs(own_saves));
+                key(&app, SDLK_RETURN);
+                assert(app.addons_folders_shown && !strcmp(app.addons_folders[GUI_FOLDER_SAVES], own_saves));
+                app.addons_focus = GUI_FOLDER_SAVES;
+                g_opened[0] = 0;
+                key(&app, SDLK_RETURN);
+                url = file_url(own_saves);
+                assert(!strcmp(g_opened, url));
+                free(url);
+                key(&app, SDLK_ESCAPE);
+                /* both there: the data folder's, which the game plays */
+                assert(!snx_mkdirs(saves));
+                key(&app, SDLK_RETURN);
+                assert(app.addons_folders_shown && !strcmp(app.addons_folders[GUI_FOLDER_SAVES], saves));
+                app.addons_focus = GUI_FOLDER_SAVES;
+                g_opened[0] = 0;
+                key(&app, SDLK_RETURN);
+                url = file_url(saves);
+                assert(!strcmp(g_opened, url));
+                free(url);
+                key(&app, SDLK_ESCAPE);
+                /* save_layout=game, read from settings.ini before the Settings are listed (this driver lists no
+                   save_layout): the game's own, the data folder's there all the same */
+                {
+                    GuiSettings listed = app.settings;
+                    char *file = app.settings_file, *ini = snx_path_join(temporary, "saves settings.ini");
+                    app.settings = (GuiSettings){0};
+                    app.settings_file = ini;
+                    for (i = 0; i < 2; ++i) {
+                        assert(
+                            !snx_write_file(ini, i ? "save_layout = game\n" : "save_layout = global\n", i ? 19 : 21));
+                        url = addons_saves(&app, own, "0100ABCD12340000", dirs[0]);
+                        assert(!strcmp(url, i ? own_saves : saves));
+                        free(url);
+                    }
+                    assert(!app.settings.keys); /* nothing listed them meanwhile */
+                    app.settings = listed;
+                    app.settings_file = file;
+                    assert(!snx_remove_tree(ini));
+                    free(ini);
+                }
+                /* a game with no title ID of its own (a homebrew's) keeps its own, which would share one */
+                url = addons_saves(&app, own, "homebrew", dirs[0]);
+                assert(!strcmp(url, own_saves));
+                free(url);
+#ifdef SNX_XDG
+                /* no home to find a data folder by, where the game does not run: not known, and pressed it says so */
+                char* was_home = getenv("HOME") ? SDL_strdup(getenv("HOME")) : NULL;
+                set_env("XDG_DATA_HOME", NULL);
+                set_env("HOME", NULL);
+                key(&app, SDLK_RETURN);
+                assert(app.addons_folders_shown && !app.addons_folders[GUI_FOLDER_SAVES]);
+                app.addons_focus = GUI_FOLDER_SAVES;
+                key(&app, SDLK_RETURN);
+                assert(!strcmp(app.message, "Saves: not known"));
+                key(&app, SDLK_ESCAPE);
+                set_env("HOME", was_home);
+                SDL_free(was_home);
+#endif
+                set_env("XDG_DATA_HOME", data_home);
+                SDL_free(data_home);
+                assert(!snx_remove_tree(own_saves) && !snx_remove_tree(every));
+                if (snx_is_dir(home)) assert(!snx_remove_tree(home)); /* Linux's data folder */
+                free(own_saves);
+                free(home);
+                free(saves);
+                free(mine);
+                free(user);
+                free(every);
+                free(root);
+            }
+            { /* Clean Cache: greyed with no cache, saying where it looked; with them, asked first with each one's
+                 size, Back keeping them; Delete takes both, the saves and the game staying */
+                char *caches[2], *shader, *saves = snx_path_join(dirs[0], "save"), *keep, *dir, want[2048], size[32];
+                UiRowInfo info;
+                char bytes[3000] = {0};
+                game_caches(&app, caches);
+                assert(caches[0] && caches[1] && !snx_path_exists(caches[0]) && !snx_path_exists(caches[1]));
+                assert(snx_path_within(caches[0], own) && snx_path_within(caches[1], own)); /* the test's own */
+                info = (UiRowInfo){0};
+                assert(ui_addons_rows_get_row_info(&app, 15, 0, &info) && addons_row(&app, 15) == ROW_CLEAN_CACHE &&
+                       (info.attr & UI_ATTR_OFF));
+                app.addons_focus = 15;
+                key(&app, SDLK_RETURN);
+                snprintf(want, sizeof want, "%s has no cache to delete: no %s, no %s", app.addons_title, caches[0],
+                         caches[1]);
+                assert(!app.confirm.shown && !strcmp(app.message, want));
+                shader = snx_path_join(caches[0], "vk_pipelines.bin");
+                dir = snx_dirname(caches[1]);
+                assert(!snx_mkdirs(caches[0]) && !snx_write_file(shader, bytes, sizeof bytes));
+                assert(!snx_mkdirs(dir) && !snx_write_file(caches[1], bytes, 100));
+                keep = snx_path_join(saves, "user.1");
+                assert(!snx_mkdirs(saves) && !snx_write_file(keep, "save", 4));
+                info = (UiRowInfo){0};
+                assert(ui_addons_rows_get_row_info(&app, 15, 0, &info) && !(info.attr & UI_ATTR_OFF));
+                key(&app, SDLK_RETURN);
+                gui_size_text(size, sizeof size, sizeof bytes);
+                assert(app.confirm.shown && app.confirm.ask == GUI_ASK_CACHE && strstr(app.ask_line, size) &&
+                       strstr(app.ask_line, caches[0]) && strstr(app.ask_line, caches[1]) &&
+                       strstr(app.ask_line, "its saves, settings and dump stay"));
+                key(&app, SDLK_ESCAPE);
+                assert(!app.confirm.shown && app.addons_shown && snx_is_file(shader) && snx_is_file(caches[1]));
+                key(&app, SDLK_RETURN);
+                key(&app, SDLK_DOWN);
+                key(&app, SDLK_RETURN);
+                gui_size_text(size, sizeof size, sizeof bytes + 100);
+                snprintf(want, sizeof want, "Deleted the caches of %s: %s", app.addons_title, size);
+                assert(!app.confirm.shown && app.addons_shown && !strcmp(app.message, want));
+                assert(!snx_path_exists(caches[0]) && !snx_path_exists(caches[1]));
+                assert(snx_is_file(keep) && snx_is_file(base));
+                key(&app, SDLK_ESCAPE);
+                assert(!app.addons_shown);
+                go_tab(&app, GUI_TAB_MENU); /* off Games, which lists its folders again as it shows next */
+                free(dir);
+                free(keep);
+                free(shader);
+                free(saves);
+                free(caches[0]);
+                free(caches[1]);
+            }
             assert(!snx_remove_tree(own));
             free(own);
             free(base);
@@ -7236,15 +9625,19 @@ int main(int argc, char** argv) {
     assert(app.games.count == 34);
     key(&app, SDLK_ESCAPE);
     assert(app.menu.view == GUI_LOAD_NONE && !app.confirm.shown);
-    /* Compact and spacious layouts share the renderer's mouse hit coordinates. UI scale Auto keeps the letters of
-       the window it opened in (1280x800: 2x), however the window is resized, and the window keeps 16 rows of them */
+    /* Compact and spacious layouts share the renderer's mouse hit coordinates. A start with no UI scale in app.ini
+       takes the letters of the window it opened in (1280x800: 2x), a number from then on however the window is
+       resized, and the window keeps 16 rows of them */
     const int sizes[][4] = {{2560, 1440, 45, 160}, {1280, 960, 30, 80}, {800, 480, 16, 50}, {1280, 800, 25, 80}};
     assert(app.auto_scale == 2);
-    /* Auto is twice the display's scale, as far as 16 rows fit on a computer: 100%, 125%, 150% and 200%; a phone keeps
-       20, so the Poco F8 (408 dpi, 1156 rows of pixels) and the Pixel 9 (420 dpi, 1080) get 3x, with 24 and 22 rows */
+    /* a start's is twice the display's scale, as far as 16 rows fit on a computer: 100%, 125%, 150% and 200%; a phone
+       keeps 30, so the Poco F8 (408 dpi, 1156 rows of pixels) and the Pixel 9 (420 dpi, 1080) get 2x, with 36 and 33
+       rows */
     assert(pick_auto_scale(1.0f, 800, 16) == 2 && pick_auto_scale(1.25f, 1000, 16) == 2);
     assert(pick_auto_scale(1.5f, 1200, 16) == 3 && pick_auto_scale(2.0f, 1600, 16) == 4);
-    assert(pick_auto_scale(408.0f / 160, 1156, 20) == 3 && pick_auto_scale(420.0f / 160, 1080, 20) == 3);
+    assert(GUI_AUTO_ROWS_PHONE == 30);
+    assert(pick_auto_scale(408.0f / 160, 1156, GUI_AUTO_ROWS_PHONE) == 2 &&
+           pick_auto_scale(420.0f / 160, 1080, GUI_AUTO_ROWS_PHONE) == 2);
     assert(pick_auto_scale(408.0f / 160, 1156, 16) == 4);
     assert(pick_auto_scale(1.0f, 480, 16) == 1 && pick_auto_scale(0.5f, 800, 16) == 1 &&
            pick_auto_scale(3.0f, 2400, 16) == 6);
@@ -7256,11 +9649,11 @@ int main(int argc, char** argv) {
         app.menu.selected = app.rows == 16 ? GUI_LOG : GUI_SWITCH; /* 16 rows: the list scrolls to its focus */
         render(&app);
         point(&app, entry_box(&app, GUI_LOG), false);
-        assert(app.menu.selected == GUI_LOG && !app.menu.text_size);
+        assert(app.menu.selected == GUI_LOG && app.menu.text_size == 2);
         app.clock = 1; /* a description too long for its box rests before it slides */
         render(&app);
-        shows(&app, "- Share Log", yellow);
-        shows_half(&app, "Saves the last run", normal);
+        shows(&app, "- " ICON_SHARE_2 " Share Log", yellow);
+        shows_half(&app, "Saves the logs as", normal);
         app.clock = 0;
         {
             GuiMenuBoxes m;
@@ -7269,14 +9662,15 @@ int main(int argc, char** argv) {
             assert(l->focus >= l->first && l->focus < l->first + ui_menu_shown(m.rects, app.scale, UI_MENU_ENTRIES));
         }
     }
-    /* a text size too big for the window (800x1024 at 4x: the foot's keys over more rows): the list scrolls as the focus goes down, then back, an arrow where boxes
-       are hidden, and a size that would leave fewer than 16 rows falls back */
+    /* a text size too big for the window (800x1024 at 4x: the foot's keys over more rows): the list scrolls as the
+       focus goes down, then back, its scroll bar's thumb where the rows shown are and no arrow, the thumb taken by the
+       mouse and a finger; a size that would leave fewer than 16 rows falls back */
     {
         GuiMenuBoxes m;
         SDL_Color soft = rgb(app.theme.soft);
         int shown;
         /* Install Keys blinks, no keys being in use: the clock on a half where it has its usual look, so an
-           arrow in its row is drawn soft wherever the row lands */
+           arrow in its row would be drawn soft wherever the row lands */
         assert(app.theme.blink_ms);
         app.clock = app.theme.blink_ms;
         assert(SDL_SetWindowSize(app.window, 800, 1024));
@@ -7296,14 +9690,18 @@ int main(int argc, char** argv) {
         shown = (int)ui_menu_shown(m.rects, app.scale, UI_MENU_ENTRIES);
         assert(app.scale == GUI_TEXT_MAX && app.rows == 16 && shown < GUI_ITEM_COUNT &&
                !m.lists[UI_MENU_ENTRIES].first);
+        {
+            const GuiBar* bar = bar_of(&app, GUI_LIST_MENU);
+            GuiRect top = ui_menu_row(m.rects, app.scale, UI_MENU_ENTRIES, 0),
+                    last = ui_menu_row(m.rects, app.scale, UI_MENU_ENTRIES, (size_t)shown - 1);
+            assert(bar && bar->count == GUI_ITEM_COUNT && bar->shown == (size_t)shown);
+            assert(bar->track.x == top.x + top.w - cell_w(&app) && bar->track.y == top.y &&
+                   bar->track.y + bar->track.h == last.y + last.h && bar->thumb.y == bar->track.y);
+            assert(same_colour(pixel(&app, (float)bar->thumb.x + 1, (float)bar->thumb.y + 1), soft));
+        }
         hides(&app, "\x1e", soft);
-        shows(&app, "\x1f", soft); /* items below the last row */
+        hides(&app, "\x1f", soft);           /* the bar says the items below the last row */
         assert(shown + 2 <= GUI_ITEM_COUNT); /* room to hide rows above and below the ones shown */
-        app.clock = 2 * app.theme.blink_ms; /* the arrow as the last row's text: page on a failing one, else soft */
-        render(&app);
-        shows(&app, "\x1f",
-              rgb(ui_menu_entries_attr_cb(&app, shown - 1) & UI_ATTR_FAILURE ? app.theme.page : app.theme.soft));
-        app.clock = app.theme.blink_ms;
         /* ui.txt's scroll, center: each focus the keys put in the middle of the rows shown, the ends where the list
            has no more to move */
         app.pointed = false;
@@ -7317,18 +9715,108 @@ int main(int argc, char** argv) {
         render(&app);
         menu_boxes(&app, &m);
         assert(m.lists[UI_MENU_ENTRIES].first == 1 && 1 + shown < GUI_ITEM_COUNT); /* hidden above and below */
-        shows(&app, "\x1e", soft);
-        shows(&app, "\x1f", soft);
+        {
+            const GuiBar* bar = bar_of(&app, GUI_LIST_MENU);
+            assert(bar && bar->thumb.y > bar->track.y && bar->thumb.y + bar->thumb.h < bar->track.y + bar->track.h);
+        }
+        hides(&app, "\x1e", soft);
+        hides(&app, "\x1f", soft);
         app.menu.selected = GUI_EXIT;
         render(&app);
         menu_boxes(&app, &m);
         assert((int)m.lists[UI_MENU_ENTRIES].first + shown == GUI_ITEM_COUNT && m.lists[UI_MENU_ENTRIES].first > 0);
-        shows(&app, "\x1e", soft);
+        assert(bar_of(&app, GUI_LIST_MENU)->thumb.y + bar_of(&app, GUI_LIST_MENU)->thumb.h ==
+               bar_of(&app, GUI_LIST_MENU)->track.y + bar_of(&app, GUI_LIST_MENU)->track.h);
+        hides(&app, "\x1e", soft);
         hides(&app, "\x1f", soft);
         app.menu.selected = GUI_SWITCH;
         render(&app);
         menu_boxes(&app, &m);
         assert(!m.lists[UI_MENU_ENTRIES].first);
+        { /* the thumb pressed at its track's foot and held up to its top: the rows follow it, the focus where it was
+             (off the rows shown, which stay), lit while held; the button up lets it go, and a key's focus shows again */
+            const GuiBar* bar = bar_of(&app, GUI_LIST_MENU);
+            GuiRect track = bar->track;
+            assert(!app.bar_hold);
+            mouse_px(&app, track.x + 1, track.y + track.h - 1, true);
+            assert(app.bar_hold == GUI_LIST_MENU + 1 && app.menu.selected == GUI_SWITCH);
+            render(&app);
+            menu_boxes(&app, &m);
+            assert((int)m.lists[UI_MENU_ENTRIES].first + shown == GUI_ITEM_COUNT);
+            bar = bar_of(&app, GUI_LIST_MENU);
+            assert(same_colour(pixel(&app, (float)bar->thumb.x + 1, (float)bar->thumb.y + 1), rgb(app.theme.focus)));
+            mouse_px(&app, track.x + 1, track.y + 1, false); /* moved, the button held */
+            render(&app);
+            menu_boxes(&app, &m);
+            assert(!m.lists[UI_MENU_ENTRIES].first && app.menu.selected == GUI_SWITCH);
+            mouse_px(&app, track.x + 1, track.y + track.h - 1, false);
+            {
+                SDL_Event e = {0};
+                e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+                e.button.button = SDL_BUTTON_LEFT;
+                event(&app, &e);
+            }
+            assert(!app.bar_hold);
+            render(&app);
+            render(&app);
+            menu_boxes(&app, &m);
+            assert((int)m.lists[UI_MENU_ENTRIES].first + shown == GUI_ITEM_COUNT && app.menu.selected == GUI_SWITCH);
+            mouse_px(&app, track.x + 1, track.y + track.h / 2, false); /* the button up: a move takes nothing */
+            menu_boxes(&app, &m);
+            assert((int)m.lists[UI_MENU_ENTRIES].first + shown == GUI_ITEM_COUNT);
+            app.pointed = false;
+            key(&app, SDLK_DOWN);
+            menu_boxes(&app, &m);
+            assert(app.menu.selected == GUI_SWITCH + 1 && m.lists[UI_MENU_ENTRIES].first <= (size_t)GUI_SWITCH + 1);
+            key(&app, SDLK_UP);
+            render(&app);
+            menu_boxes(&app, &m);
+            assert(app.menu.selected == GUI_SWITCH && !m.lists[UI_MENU_ENTRIES].first);
+        }
+        { /* a finger takes the thumb two letters from the bar's right edge, wider than the bar, a little further left
+             it is on a row; its lift taps nothing */
+            const GuiBar* bar = bar_of(&app, GUI_LIST_MENU);
+            GuiRect track = bar->track;
+            int w, h;
+            float wx, wy;
+            SDL_GetWindowSize(app.window, &w, &h);
+            for (int k = 0; k < 2; ++k) {
+                SDL_Event e = {0};
+                float bx = (float)(track.x + track.w - 2 * cell_w(&app)) + (k ? -2.0f : 1.0f);
+                assert(SDL_RenderCoordinatesToWindow(app.renderer, bx, (float)(track.y + track.h - 2), &wx, &wy));
+                e.type = SDL_EVENT_FINGER_DOWN;
+                e.tfinger.fingerID = 6;
+                e.tfinger.x = wx / (float)w;
+                e.tfinger.y = wy / (float)h;
+                event(&app, &e);
+                assert(app.bar_hold == (k ? 0 : GUI_LIST_MENU + 1));
+                if (!k) {
+                    e.type = SDL_EVENT_FINGER_UP;
+                    event(&app, &e);
+                    assert(!app.bar_hold && !app.finger && !app.menu.running && app.menu.view == GUI_LOAD_NONE);
+                    render(&app);
+                    menu_boxes(&app, &m);
+                    assert((int)m.lists[UI_MENU_ENTRIES].first + shown == GUI_ITEM_COUNT);
+                    app.pointed = false;
+                    app.bar_focus[GUI_LIST_MENU] = 0;
+                    render(&app);
+                } else {
+                    e.type = SDL_EVENT_FINGER_CANCELED; /* no tap on the row */
+                    event(&app, &e);
+                }
+            }
+            app.menu.selected = GUI_SWITCH;
+            render(&app);
+            menu_boxes(&app, &m);
+            assert(!m.lists[UI_MENU_ENTRIES].first);
+        }
+        /* a box over the screen: the screen's bar, under its shade, is no press's */
+        app.users_shown = true;
+        render(&app);
+        assert(!bar_of(&app, GUI_LIST_MENU));
+        app.users_shown = false;
+        render(&app);
+        assert(bar_of(&app, GUI_LIST_MENU));
         app.clock = 0;
         /* the pointer on a row that shows moves nothing, where a key puts the focus in the middle: the last row shown
            hovered, then Up and Down back to it */
@@ -7348,87 +9836,175 @@ int main(int argc, char** argv) {
         }
         app.menu.selected = GUI_SWITCH;
         render(&app);
-        /* a drag down moves the focus down row by row while the finger goes, not all at once when it lifts */
+        menu_boxes(&app, &m);
+        /* a drag up moves the rows with the finger, the focus where it was, the first one cut where it is; let go
+           fast they glide on, slowing, and stop. The pointer on a row that shows takes the focus and moves nothing;
+           a key's focus brings the list to it again */
         {
-            SDL_Event e = {0};
-            float row = drag_row(&app); /* a row of the menu's */
-            e.tfinger.fingerID = 7;
-            e.tfinger.x = 0.5f;
-            e.tfinger.y = 0.2f;
-            e.type = SDL_EVENT_FINGER_DOWN;
-            event(&app, &e);
-            e.type = SDL_EVENT_FINGER_MOTION;
-            e.tfinger.y = 0.2f + 1.5f * row;
-            event(&app, &e);
-            assert(app.menu.selected == GUI_LINUX);
-            e.tfinger.y = 0.2f + 3.2f * row;
-            event(&app, &e);
-            assert(app.menu.selected == GUI_VITA);
-            e.type = SDL_EVENT_FINGER_UP;
-            event(&app, &e);
-            assert(app.menu.selected == GUI_VITA && !app.finger);
-            app.menu.selected = GUI_SWITCH;
+            GuiRect r0 = ui_menu_row(m.rects, app.scale, UI_MENU_ENTRIES, 0),
+                    r1 = ui_menu_row(m.rects, app.scale, UI_MENU_ENTRIES, 1);
+            int step = r1.y - r0.y, x = r0.x + 20, y = r0.y + 3 * step + 2;
+            float glided;
+            assert(!m.lists[UI_MENU_ENTRIES].first && !app.list_held);
+            /* sideways, farther across than up, a drag scrolls nothing */
+            finger_px(&app, SDL_EVENT_FINGER_DOWN, x, y);
+            finger_px(&app, SDL_EVENT_FINGER_MOTION, x + 3 * step, y - step);
+            assert(!app.list_held && !app.list_y[GUI_LIST_MENU]);
+            finger_px(&app, SDL_EVENT_FINGER_CANCELED, x + 3 * step, y - step);
+            app.clock = 1000;
+            finger_px(&app, SDL_EVENT_FINGER_DOWN, x, y);
+            app.clock = 1016;
+            finger_px(&app, SDL_EVENT_FINGER_MOTION, x, y - step - step / 2);
+            assert(app.list_held == GUI_LIST_MENU + 1 && app.list_y[GUI_LIST_MENU] == (float)(step + step / 2));
             render(&app);
+            menu_boxes(&app, &m);
+            assert(m.lists[UI_MENU_ENTRIES].first == 1 && m.lists[UI_MENU_ENTRIES].shift == step / 2 &&
+                   app.menu.selected == GUI_SWITCH);
+            finger_px(&app, SDL_EVENT_FINGER_UP, x, y - step - step / 2); /* at once: flung, no tap */
+            assert(!app.list_held && !app.finger && app.list_v[GUI_LIST_MENU] > 0 && !app.menu.running &&
+                   app.menu.view == GUI_LOAD_NONE);
+            { /* a finger down on the gliding rows stops them, and its lift taps nothing */
+                float speed = app.list_v[GUI_LIST_MENU];
+                finger_px(&app, SDL_EVENT_FINGER_DOWN, x, y);
+                assert(!app.list_v[GUI_LIST_MENU]);
+                finger_px(&app, SDL_EVENT_FINGER_CANCELED, x, y);
+                assert(!app.finger && !app.menu.running && app.menu.view == GUI_LOAD_NONE);
+                app.list_v[GUI_LIST_MENU] = speed;
+            }
+            app.clock = 1100;
+            render(&app);
+            glided = app.list_y[GUI_LIST_MENU];
+            assert(glided > (float)(step + step / 2));
+            for (int i = 0; i < 100 && app.list_v[GUI_LIST_MENU] != 0; ++i) {
+                app.clock += 50;
+                render(&app);
+            }
+            assert(app.list_v[GUI_LIST_MENU] == 0 && app.list_y[GUI_LIST_MENU] >= glided &&
+                   app.list_y[GUI_LIST_MENU] <= app.list_max[GUI_LIST_MENU] && app.menu.selected == GUI_SWITCH);
+            /* the list glided to its last rows or near: its top row that shows whole hovered, nothing moves */
+            app.list_y[GUI_LIST_MENU] = (float)(step + step / 2);
+            render(&app);
+            menu_boxes(&app, &m);
+            {
+                GuiRect b = ui_menu_row(m.rects, app.scale, UI_MENU_ENTRIES, 1);
+                b.y -= m.lists[UI_MENU_ENTRIES].shift;
+                mouse_px(&app, b.x + b.w / 2, b.y + b.h / 2, false);
+                render(&app);
+                menu_boxes(&app, &m);
+                assert(app.menu.selected == GUI_SWITCH + 2 && m.lists[UI_MENU_ENTRIES].first == 1 &&
+                       m.lists[UI_MENU_ENTRIES].shift == step / 2);
+            }
+            app.clock = 0;
+            app.menu.selected = GUI_SWITCH;
+            app.pointed = false;
+            render(&app);
+            menu_boxes(&app, &m);
+            assert(!m.lists[UI_MENU_ENTRIES].first && !m.lists[UI_MENU_ENTRIES].shift);
         }
         app.side_box = GUI_SIDE_AUTO;
         assert(SDL_SetWindowSize(app.window, 1280, 1024)); /* back to the window the checks below were made for */
         SDL_SyncWindow(app.window);
         render(&app);
-        /* its rows all fitting, the focus follows a drag too, a row of the menu's, not of text, each time */
+        /* its rows all fitting, a drag scrolls nothing, moves no focus and taps nothing */
         {
-            SDL_Event e = {0};
             GuiMenuBoxes all;
+            GuiRect r0;
             int text_size = app.menu.text_size;
-            float row;
-            app.menu.text_size = 2; /* a row past the 5% of the window a drag starts at */
+            app.menu.text_size = 2;
+            app.menu.selected = GUI_SWITCH;
             render(&app);
             menu_boxes(&app, &all);
             assert(ui_menu_shown(all.rects, app.scale, UI_MENU_ENTRIES) >= GUI_ITEM_COUNT);
-            row = drag_row(&app);
-            assert(row > 1.0f / (float)app.rows);
-            e.tfinger.fingerID = 7;
-            e.tfinger.x = 0.5f;
-            e.tfinger.y = 0.2f;
-            e.type = SDL_EVENT_FINGER_DOWN;
-            event(&app, &e);
-            e.type = SDL_EVENT_FINGER_MOTION;
-            e.tfinger.y = 0.2f + 2.9f * row; /* 2 of the menu's rows, which 3 of text would make 3 */
-            event(&app, &e);
-            assert(app.menu.selected == GUI_3DS);
-            e.type = SDL_EVENT_FINGER_UP;
-            event(&app, &e);
-            assert(app.menu.selected == GUI_3DS && !app.finger);
-            /* on the Settings a row of the list the keys move in: the groups', then an open group's */
+            r0 = ui_menu_row(all.rects, app.scale, UI_MENU_ENTRIES, 0);
+            swipe_px(&app, r0.x + 20, r0.y + 2 * r0.h, r0.x + 20, r0.y + 5 * r0.h);
+            menu_boxes(&app, &all);
+            assert(app.menu.selected == GUI_SWITCH && !all.lists[UI_MENU_ENTRIES].first && !app.finger &&
+                   !app.menu.running && app.menu.view == GUI_LOAD_NONE);
+            /* on the Settings, the side panel a list: a finger's drag onto it opens the group in focus, its rows
+               taking the focus and the drag; back onto the groups, they take them back, the group still in focus,
+               which the panel shows again. The lift taps nothing */
             open_settings(&app);
-            for (int open = 0; open < 2; ++open) {
+            for (app.editor.row = 1; app.editor.row < app.groups && app.group_rows[app.editor.row] < 4;
+                 ++app.editor.row) {}
+            assert(app.editor.row < app.groups);
+            {
                 GuiFormBoxes f;
-                GuiRect first, second;
-                int width, height;
+                GuiRect side, groups;
+                int group = app.editor.row;
                 render(&app);
                 form_boxes(&app, &f);
-                area(&app, &width, &height);
-                first = form_row_box(&app, &f, open, 0);
-                second = form_row_box(&app, &f, open, 1);
-                row = drag_row(&app);
-                assert(row == (float)(second.y - first.y) / (float)height && row > 1.0f / (float)app.rows);
-                assert(app.editor.row == 0 && gui_editor_rows(&app.editor) > 3);
-                e.type = SDL_EVENT_FINGER_DOWN;
-                e.tfinger.y = 0.2f;
-                event(&app, &e);
-                e.type = SDL_EVENT_FINGER_MOTION;
-                e.tfinger.y = 0.2f + 2.9f * row; /* 2 of its rows, which 3 of text would make 3 */
-                event(&app, &e);
-                assert(app.editor.row == 2);
-                e.type = SDL_EVENT_FINGER_UP;
-                event(&app, &e);
-                assert(app.editor.row == 2 && !app.finger);
-                if (!open) {
-                    for (app.editor.row = 1; app.editor.row < app.groups && app.group_rows[app.editor.row] < 4;
-                         ++app.editor.row) {}
-                    assert(app.editor.row < app.groups);
-                    key(&app, SDLK_RETURN); /* a group of 4 rows or more */
-                    assert(app.form == GUI_FORM_GROUP);
+                side = form_row_box(&app, &f, true, 0);
+                groups = form_row_box(&app, &f, false, group);
+                assert(side.h && groups.h && app.form == GUI_FORM_SETTINGS);
+                finger_px(&app, SDL_EVENT_FINGER_DOWN, side.x + 20, side.y + 2);
+                finger_px(&app, SDL_EVENT_FINGER_MOTION, side.x + 20, side.y + 2 + 2 * side.h);
+                assert(app.form == GUI_FORM_GROUP && app.group == group && app.list_held == GUI_LIST_FORM_SIDE + 1);
+                render(&app);
+                finger_px(&app, SDL_EVENT_FINGER_MOTION, groups.x + 20, side.y + 2 + 2 * side.h);
+                assert(app.form == GUI_FORM_SETTINGS && app.editor.row == group &&
+                       app.list_held == GUI_LIST_FORM_LIST + 1);
+                finger_px(&app, SDL_EVENT_FINGER_UP, groups.x + 20, side.y + 2 + 2 * side.h);
+                assert(app.form == GUI_FORM_SETTINGS && app.editor.row == group && !app.finger && !app.list_held);
+                { /* big letters in a short window (3x, 16 rows), the biggest group's rows past the side panel's
+                     height: its scroll bar there, which a press opens the group from, as a finger's drag does */
+                    int was = app.menu.text_size, biggest = 0;
+                    const GuiBar* bar;
+                    SDL_Event up = {0};
+                    for (int g = 1; g < app.groups; ++g)
+                        if (app.group_rows[g] > app.group_rows[biggest]) biggest = g;
+                    app.editor.row = biggest;
+                    app.menu.text_size = GUI_TEXT_MAX - 1;
+                    assert(SDL_SetWindowSize(app.window, 1280, 768));
+                    SDL_SyncWindow(app.window);
+                    render(&app);
+                    bar = bar_of(&app, GUI_LIST_FORM_SIDE);
+                    assert(app.form == GUI_FORM_SETTINGS && bar && bar->track.w);
+                    mouse_px(&app, bar->track.x + 1, bar->track.y + 1, true);
+                    assert(app.form != GUI_FORM_SETTINGS && app.group == biggest && app.bar_hold);
+                    up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+                    up.button.button = SDL_BUTTON_LEFT;
+                    event(&app, &up);
+                    key(&app, SDLK_ESCAPE);
+                    assert(app.form == GUI_FORM_SETTINGS && app.editor.row == biggest);
+                    app.editor.row = group;
+                    app.menu.text_size = was;
+                    assert(SDL_SetWindowSize(app.window, 1280, 1024));
+                    SDL_SyncWindow(app.window);
+                    render(&app);
                 }
+                { /* the groups and the side panel beside them one screen: going between them no new screen's fade
+                     (which blinked as a finger crossed); with the side box off the group's rows take the screen,
+                     which fades in */
+                    int was = app.side_box;
+                    app.clock = 5000;
+                    app.switch_ms = 0;
+                    key(&app, SDLK_RETURN);
+                    render(&app);
+                    assert(app.form == GUI_FORM_GROUP && app.form_beside && !app.switch_ms);
+                    key(&app, SDLK_ESCAPE);
+                    render(&app);
+                    assert(app.form == GUI_FORM_SETTINGS && !app.switch_ms);
+                    key(&app, SDLK_DOWN); /* another group's rows, the same screen */
+                    render(&app);
+                    key(&app, SDLK_RETURN);
+                    render(&app);
+                    assert(app.form != GUI_FORM_SETTINGS && app.group == group + 1 && !app.switch_ms);
+                    key(&app, SDLK_ESCAPE);
+                    key(&app, SDLK_UP);
+                    render(&app);
+                    assert(app.form == GUI_FORM_SETTINGS && app.editor.row == group && !app.switch_ms);
+                    app.side_box = GUI_SIDE_OFF;
+                    render(&app);
+                    key(&app, SDLK_RETURN);
+                    render(&app);
+                    assert(app.form == GUI_FORM_GROUP && !app.form_beside && app.switch_ms == 5000);
+                    key(&app, SDLK_ESCAPE);
+                    app.side_box = was;
+                    app.clock = 0;
+                    render(&app);
+                }
+                key(&app, SDLK_RETURN); /* the group, of 4 rows or more */
+                assert(app.form == GUI_FORM_GROUP);
             }
             /* a group open, wide enough for the side box (3x): the groups beside its rows, the open one in the
                focus's look. Below 45 columns its rows take the whole column (ui.txt's Screen); a list too long for
@@ -7529,9 +10105,9 @@ int main(int argc, char** argv) {
         render(&app);
         page = rgb(app.theme.page);
         ink = rgb(app.theme.ink);
-        shows_big(&app, "SCARLETNX  /  MENU", ink, 2); /* its head plain, as NieR's titles */
-        shows(&app, "\xfe Settings", page);            /* the focused box on a band */
-        shows(&app, "\xfe Exit", ink);
+        shows_big(&app, "SCARLETNX  /  MENU", ink, 2);        /* its head plain, as NieR's titles */
+        shows(&app, "\xfe " ICON_SETTINGS " Settings", page); /* the focused box on a band */
+        shows(&app, "\xfe " ICON_LOG_OUT " Exit", ink);
         shows_half(&app, "Working folder: ", ink);
         {
             GuiMenuBoxes
@@ -7563,8 +10139,8 @@ int main(int argc, char** argv) {
         page.g = 0x20;
         page.b = 0x30;
         shows_big(&app, "TEST  /  MENU", ink, 2);
-        shows(&app, "> Settings", page);
-        shows(&app, "> Exit", ink);
+        shows(&app, "> " ICON_SETTINGS " Settings", page);
+        shows(&app, "> " ICON_LOG_OUT " Exit", ink);
         app_select(&app, GUI_APP_THEME);
         assert(!strcmp(app.theme.id, "default") && !strcmp(app.app_form.theme, "Default"));
         free(custom_ini);
@@ -7585,24 +10161,72 @@ int main(int argc, char** argv) {
             render(&app);
             shows(&app, "THEME EDITOR  /  mytheme", normal);
             shows(&app, "- Save", yellow); /* its first row */
-            /* more rows than the box holds: an arrow down at first, both in the middle, up at the end */
+            /* more rows than the box holds: its scroll bar's thumb at the top at first, between the ends in the
+               middle, at the foot at the end, and no arrows */
             form_boxes(&app, &f);
             assert(app.editor.row == 0 && form_shown(&app, &f, false) < (size_t)gui_editor_rows(&app.editor));
+            assert(bar_of(&app, GUI_LIST_FORM_LIST) &&
+                   bar_of(&app, GUI_LIST_FORM_LIST)->count == (size_t)gui_editor_rows(&app.editor) &&
+                   bar_of(&app, GUI_LIST_FORM_LIST)->thumb.y == bar_of(&app, GUI_LIST_FORM_LIST)->track.y);
             hides(&app, "\x1e", soft);
-            shows(&app, "\x1f", soft);
+            hides(&app, "\x1f", soft);
             app.editor.row = gui_editor_rows(&app.editor) / 2;
             render(&app);
             form_boxes(&app, &f);
             assert(form_first(&f, false) > 0);
-            shows(&app, "\x1e", soft);
-            shows(&app, "\x1f", soft);
+            {
+                const GuiBar* bar = bar_of(&app, GUI_LIST_FORM_LIST);
+                assert(bar->thumb.y > bar->track.y && bar->thumb.y + bar->thumb.h < bar->track.y + bar->track.h);
+            }
+            hides(&app, "\x1e", soft);
+            hides(&app, "\x1f", soft);
             app.editor.row = gui_editor_rows(&app.editor) - 1;
             render(&app);
-            shows(&app, "\x1e", soft);
+            {
+                const GuiBar* bar = bar_of(&app, GUI_LIST_FORM_LIST);
+                assert(bar->thumb.y + bar->thumb.h == bar->track.y + bar->track.h);
+            }
+            hides(&app, "\x1e", soft);
             hides(&app, "\x1f", soft);
             app.editor.row = 0;
             render(&app);
             form_boxes(&app, &f);
+            { /* the keys scrolled between two rows (a finger's): a colour row's swatch up with its row, in a colour
+                 nothing else on the screen has */
+                const UiList* l;
+                const GuiThemeKey* key_of = NULL;
+                GuiRgb *colour, was, unique = {0x12, 0x9a, 0x56};
+                GuiRect row, b;
+                int k, cw = cell_w(&app), half = cell_h(&app) / 2, x, shown;
+                char line[700];
+                shown = (int)ui_form_list_shown(f.left, app.scale, UI_FORM_LIST_ROWS);
+                for (k = 0;
+                     k < shown && (!(key_of = gui_editor_key_of(&app.editor, k)) || key_of->type != GUI_KEY_COLOUR);
+                     ++k) {}
+                assert(k < shown && key_of);
+                colour =
+                    (GuiRgb*)((char*)(app.editor.object ? app.editor.object : (char*)&app.editor.theme) + key_of->at);
+                was = *colour;
+                *colour = unique;
+                app.list_y[GUI_LIST_FORM_LIST] = (float)half;
+                app.bar_focus[GUI_LIST_FORM_LIST] = SIZE_MAX;
+                render(&app);
+                form_boxes(&app, &f);
+                l = &f.left_lists[UI_FORM_LIST_ROWS];
+                assert(!l->first && l->shift == half);
+                row = row_drawn(&app, ui_form_list_row, ui_form_list_shown, f.left, UI_FORM_LIST_ROWS, l, (size_t)k);
+                b = ui_row_box(&app, row);
+                form_line(&app, &app.editor, k, form_labels(&app.editor), form_room(&app, row.w), line, sizeof line);
+                x = b.x + cw / 2 + gui_text_cols(line) * cw + cw;
+                assert(x + 2 * cw <= b.x + b.w - cw);
+                assert(same_colour(pixel(&app, (float)(x + cw), (float)(ui_text_y(&app, b) + 3 * app.scale)),
+                                   rgb(unique)));
+                *colour = was;
+                app.list_y[GUI_LIST_FORM_LIST] = 0;
+                app.bar_focus[GUI_LIST_FORM_LIST] = 0;
+                render(&app);
+                form_boxes(&app, &f);
+            }
             preview = inner(&app, f.place.side);
             preview.y += head_h(&app) + 2 * app.scale; /* under the pane's head */
             /* page = #102030, picked: Enter opens the picker over the keys, Left/Right and the pages step a channel,
@@ -7670,6 +10294,13 @@ int main(int argc, char** argv) {
                 key(&app, SDLK_RETURN);
                 mouse_px(&app, pk.rows[GUI_PICK_HEX].x + 4, pk.rows[GUI_PICK_HEX].y + 4, true);
                 assert(app.editor.typing && app.editor.channel == GUI_PICK_HEX && SDL_TextInputActive(app.window));
+                { /* typed in the dialog, over the picker */
+                    char takes[64];
+                    render(&app);
+                    gui_editor_takes(&app.editor, takes, sizeof takes);
+                    assert(!strcmp(takes, "A color: #RRGGBB, as #1A2B3C"));
+                    shows(&app, takes, rgb(app.theme.soft));
+                }
                 for (int i = 0; i < 7; ++i) key(&app, SDLK_BACKSPACE);
                 typed(&app, "#102030");
                 key(&app, SDLK_RETURN);
@@ -7757,7 +10388,7 @@ int main(int argc, char** argv) {
             assert(app.editing && app.form == GUI_FORM_APP && app.editor.row == GUI_APP_EDITOR);
             leave_editor(&app);
             render(&app);
-            shows(&app, "- Share Log", normal); /* on its own page */
+            shows(&app, "- " ICON_SHARE_2 " Share Log", normal); /* on its own page */
             assert(same_colour(pixel(&app, 2, 2), night));
             /* opened on a theme of themes/, it saves there under its own name */
             app_select(&app, GUI_APP_EDITOR);
@@ -8072,24 +10703,47 @@ int main(int argc, char** argv) {
         assert(focus >= 0 && (int)m.lists[UI_MENU_ENTRIES].focus == focus && exit_entry > focus && !m.place.stacked);
         b = menu_entry_box(&app, &m, focus);
         assert(same_colour(pixel(&app, (float)b.x, (float)(b.y + b.h / 2)), yellow)); /* framed in the focus colour */
-        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- Install Keys", yellow, black);
+        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- " ICON_KEY_ROUND " Install Keys", yellow, black);
         b = menu_entry_box(&app, &m, exit_entry);
         assert(same_colour(pixel(&app, (float)b.x, (float)(b.y + b.h / 2)), dim)); /* the others in the dim one */
-        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- Exit", normal, black);
+        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- " ICON_LOG_OUT " Exit", normal, black);
         /* the load activated last in the active colour, the focus kept where it is */
         app.menu.activated = true;
         app.menu.active = GUI_3DS;
         render(&app);
         b = menu_entry_box(&app, &m, GUI_3DS);
-        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- Load 3DS CIA", rgb(app.theme.active), black);
+        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- " ICON_BOX " Load 3DS game", rgb(app.theme.active),
+                   black);
         app.menu.activated = false;
         render(&app);
-        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- Load 3DS CIA", normal, black);
+        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- " ICON_BOX " Load 3DS game", normal, black);
         /* a row taller than a cell and a pixel, as Android's 40px: its text in the middle, not at its top */
         b = gui_rect(b.x, b.y, b.w, 40 * s);
         fill_rect(&app, b, app.theme.page); /* the rows it covers, gone */
-        ui_draw_row(&app, b, "Exit", NULL, UI_COLOR_NONE, 0, false);
+        ui_draw_row(&app, b, "Exit", 0, NULL, UI_COLOR_NONE, 0, false);
         text_px_is(&app, b.x + cw / 2, b.y + (40 * s - 16 * s + s) / 2, "- Exit", normal, black); /* not b.y + s */
+        { /* a row with an icon: the marker, the icon's two columns of the font, a column, then the text */
+            char glyph[4], line[32];
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, "Exit", GUI_ICON_LOG_OUT, NULL, UI_COLOR_NONE, 0, false);
+            snprintf(line, sizeof line, "- %s Exit", gui_icon_utf8(GUI_ICON_LOG_OUT, glyph));
+            text_px_is(&app, b.x + cw / 2, b.y + (40 * s - 16 * s + s) / 2, line, normal, black);
+            assert(gui_text_cols(line) == 9);
+        }
+        { /* a game's title in the CJK and Hangul blocks: Unifont's glyphs, two columns each but the halfwidth form, and
+             none a ? (titles.h) */
+            static const char title[] =
+                "\xe3\x81\x82\xe6\x97\xa5\xea\xb0\x80\xef\xbd\xb1 2"; /* U+3042 U+65E5 U+AC00 U+FF71 */
+            char line[32];
+            const char* at = title;
+            uint32_t point;
+            while ((point = gui_utf8_step(&at)) != 0) assert(gui_menu_glyph(point) != '?');
+            assert(gui_text_cols(title) == 2 + 2 + 2 + 1 + 2);
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, title, 0, NULL, UI_COLOR_NONE, 0, false);
+            snprintf(line, sizeof line, "- %s", title);
+            text_px_is(&app, b.x + cw / 2, b.y + (40 * s - 16 * s + s) / 2, line, normal, black);
+        }
         { /* a row with an image: the marker, the image as big as the head's user picture, then the text */
             SDL_Texture* red =
                 SDL_CreateTexture(app.renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, 4, 4);
@@ -8098,12 +10752,95 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 16; ++k) pixels[k] = 0xffff0000u;
             assert(red && SDL_UpdateTexture(red, NULL, pixels, 16));
             fill_rect(&app, b, app.theme.page);
-            ui_draw_row(&app, b, "Exit", red, UI_COLOR_NONE, 0, false);
+            ui_draw_row(&app, b, "Exit", 0, red, UI_COLOR_NONE, 0, false);
             text_px_is(&app, b.x + cw / 2, b.y + (40 * s - 16 * s + s) / 2, "- ", normal, black);
             assert(near_colour(pixel(&app, x + side / 2.0f, ui_row_box(&app, b).y + 2 * s + side / 2.0f),
                                (SDL_Color){255, 0, 0, 255}, 8));
             text_px_is(&app, x + side + cw / 2, b.y + (40 * s - 16 * s + s) / 2, "Exit", normal, black);
             SDL_DestroyTexture(red);
+        }
+        { /* a text too long for its row: the focused row's slides where the theme slides, and only it; any other's
+             start shows, "..." where it is cut, never its start slid out of sight; where the theme slides nothing the
+             focused one's is cut so too. A tile (Games' grid) the same */
+            static const char name[] = "A name far longer than the row it is drawn in, past its right edge";
+            char line[128], want[128];
+            int ty = b.y + (40 * s - 16 * s + s) / 2, room = (b.w - cw - cw / 2) / cw; /* text_in's, half a cell in */
+            Uint32 kept = app.theme.scroll_ms;
+            Uint64 clock = app.clock;
+            snprintf(line, sizeof line, "- %s", name);
+            assert(gui_text_cols(line) > room + 3 && room > 6);
+            app.theme.scroll_ms = 100; /* the default theme slides nothing */
+            for (app.clock = 1; gui_slide(gui_text_cols(line) - room, app.clock, app.theme.scroll_ms) != 3;)
+                app.clock += 100;
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, name, 0, NULL, UI_COLOR_NONE, 0, false);
+            gui_text_fit(line, room, want, sizeof want);
+            assert(gui_text_cols(want) <= room && !strncmp(want, "- A name", 8) &&
+                   !strcmp(want + strlen(want) - 3, "..."));
+            text_px_is(&app, b.x + cw / 2, ty, want, normal, black);
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, name, 0, NULL, UI_COLOR_NONE, 0, true); /* 3 columns on, as the clock has it */
+            snprintf(want, sizeof want, "%.*s", (int)gui_cols_fit(line + 3, room), line + 3);
+            text_px_is(&app, b.x + cw / 2, ty, want, yellow, black);
+            app.theme.scroll_ms = 0;
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, name, 0, NULL, UI_COLOR_NONE, 0, true);
+            gui_text_fit(line, room, want, sizeof want);
+            text_px_is(&app, b.x + cw / 2, ty, want, yellow, black);
+            { /* a tile 12 columns wide: 11 for its text, from half a cell in */
+                GuiRect tile = gui_rect(b.x, b.y, 12 * cw, 4 * 16 * s + 8 * s);
+                int tty = tile.y + tile.h - 16 * s - 2 * s;
+                app.theme.scroll_ms = 100;
+                for (app.clock = 1; gui_slide(gui_text_cols(name) - 11, app.clock, app.theme.scroll_ms) != 3;)
+                    app.clock += 100;
+                fill_rect(&app, tile, app.theme.page);
+                ui_draw_tile(&app, tile, name, NULL, UI_COLOR_NONE, 0, false);
+                text_px_is(&app, tile.x + cw / 2, tty, "A name f...", normal, black);
+                fill_rect(&app, tile, app.theme.page);
+                ui_draw_tile(&app, tile, name, NULL, UI_COLOR_NONE, 0, true);
+                text_px_is(&app, tile.x + cw / 2, tty, "ame far lon", yellow, black);
+                fill_rect(&app, tile, app.theme.page);
+            }
+            app.theme.scroll_ms = kept;
+            app.clock = clock;
+        }
+        { /* a row with nothing to do now (UI_ATTR_OFF): greyed, still there, its text in the soft colour, focused or
+             not, activated or not; framed in the focus colour while focused; a failure's look over it */
+            int ty = b.y + (40 * s - 16 * s + s) / 2;
+            GuiRect in;
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, "Exit", 0, NULL, UI_COLOR_NONE, UI_ATTR_OFF, false);
+            text_px_is(&app, b.x + cw / 2, ty, "- Exit", rgb(app.theme.soft), black);
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, "Exit", 0, NULL, UI_COLOR_NONE, UI_ATTR_OFF | UI_ATTR_ACTIVE, true);
+            text_px_is(&app, b.x + cw / 2, ty, "- Exit", rgb(app.theme.soft), black);
+            assert(same_colour(pixel(&app, (float)b.x, (float)(b.y + b.h / 2)), yellow));
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, "Exit", 0, NULL, UI_COLOR_NONE, UI_ATTR_OFF | UI_ATTR_FAILURE, false);
+            text_px_is(&app, b.x + cw / 2, ty, "- Exit", black, rgb(app.theme.failure));
+            /* where the focus inverts (YoRHa's bar), on the soft colour rather than the focus's; unfocused, on its box */
+            app.theme = *gui_theme_builtin("yorha");
+            assert(app.theme.focus_bar && app.theme.panels == GUI_PANELS_FILL);
+            in = ui_row_box(&app, b);
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, "Exit", 0, NULL, UI_COLOR_NONE, UI_ATTR_OFF, true);
+            in.x += cw / 2 + gui_text_cols(app.theme.marker) * cw; /* the text after the marker */
+            text_px_is(&app, in.x, ty, "Exit", rgb(app.theme.page), rgb(app.theme.soft));
+            fill_rect(&app, b, app.theme.page);
+            ui_draw_row(&app, b, "Exit", 0, NULL, UI_COLOR_NONE, UI_ATTR_OFF, false);
+            text_px_is(&app, in.x, ty, "Exit", rgb(app.theme.soft), rgb(app.theme.dim));
+            { /* a tile (Games' grid) the same */
+                GuiRect tile = gui_rect(b.x, b.y, 12 * cw, 4 * 16 * s + 8 * s);
+                int tx = tile.x + (tile.w - 4 * cw) / 2, tty = tile.y + tile.h - 16 * s - 2 * s;
+                fill_rect(&app, tile, app.theme.page);
+                ui_draw_tile(&app, tile, "Exit", NULL, UI_COLOR_NONE, UI_ATTR_OFF, true);
+                text_px_is(&app, tx, tty, "Exit", rgb(app.theme.page), rgb(app.theme.soft));
+                fill_rect(&app, tile, app.theme.page);
+                ui_draw_tile(&app, tile, "Exit", NULL, UI_COLOR_NONE, UI_ATTR_OFF, false);
+                text_px_is(&app, tx, tty, "Exit", rgb(app.theme.soft), rgb(app.theme.dim));
+            }
+            app.theme = *gui_theme_builtin("default");
+            render(&app);
         }
         /* the side box: the focus's name over a rule and the keys in use, what it does left to the tips; the status
            box under it */
@@ -8150,16 +10887,21 @@ int main(int argc, char** argv) {
            focus colour; the default's on the page, no box */
         r = m.place.keys;
         assert(r.y > m.place.list.y + m.place.list.h && r.y + r.h == 800 - 8 * s);
-        { /* the keys in the foot's letters, a size under the rest's: ESC alone against the left edge of the first row,
-             F1's the last key, against the right edge of the keys' last row */
-            int fs = foot_scale(&app), rows;
+        { /* the keys in the foot's letters, a size under the rest's, each sentence a button as a tab is (a box a cell
+             and 4 pixels of its letters high, the sentence a column inside, a column between two, the rows 2 pixels
+             apart): ESC alone against the left edge of the first row, F1's the last key, against the right edge of the
+             keys' last row */
+            int fs = foot_scale(&app), rows, pitch = 20 * fs;
             assert(fs == s - 1);
-            rows = (r.h - 4 * fs) / (16 * fs);
-            assert(rows >= 1 && r.h == rows * 16 * fs + 4 * fs);
-            foot_px_is(&app, r.x, r.y + 2 * fs, "ESC", yellow, black);
+            rows = r.h / pitch;
+            assert(rows >= 1 && r.h == rows * pitch); /* one row as tall as before the buttons: 16 and 4 pixels */
+            foot_px_is(&app, r.x + 8 * fs, r.y + 2 * fs, "ESC", yellow, black);
+            assert(
+                same_colour(pixel(&app, (float)r.x, (float)(r.y + 10 * fs)), rgb(app.theme.dim))); /* its box's edge */
+            assert(same_colour(pixel(&app, (float)(r.x + 4 * fs), (float)r.y), rgb(app.theme.dim)));
             shows_foot(&app, "exit", normal);
             hides(&app, "ESC", yellow);
-            foot_px_is(&app, r.x + r.w - 7 * 8 * fs, r.y + 2 * fs + (rows - 1) * 16 * fs, "F1", yellow, black);
+            foot_px_is(&app, r.x + r.w - 8 * 8 * fs, r.y + 2 * fs + (rows - 1) * pitch, "F1", yellow, black);
             app.menu.text_size = 1; /* 1x: the foot's too, never under it */
             render(&app);
             assert(app.scale == 1 && foot_scale(&app) == 1);
@@ -8189,6 +10931,33 @@ int main(int argc, char** argv) {
         r = tab_rect(&app, m.place.tabs, GUI_TAB_MENU);
         mouse_px(&app, r.x + 4, r.y + 4, true);
         assert(!app.editing && app.menu.view == GUI_LOAD_NONE);
+        { /* a finger's row is ui.txt's phones' rows, every list's */
+            size_t size = 0;
+            char *text = (char*)snx_read_file(SNX_GUI_UI_TXT, &size), *at;
+            int rows = 0, px;
+            assert(text);
+            for (at = text; (at = strstr(at, "android.row_height = ")) != NULL; ++at, ++rows)
+                assert(sscanf(at, "android.row_height = %dpx", &px) == 1 && px == GUI_FINGER_ROW);
+            assert(rows >= 13);
+            free(text);
+        }
+        /* on a screen of fingers (Android, iOS) the tabs are a finger's row high, as the lists' rows there, their names
+           in their middle, and so are the foot's keys' buttons, in the text's letters; a tap low on a tab opens it */
+        app.fingers = true;
+        render(&app);
+        menu_boxes(&app, &m);
+        r = tab_rect(&app, m.place.tabs, GUI_TAB_GAMES);
+        assert(m.place.tabs.h == GUI_FINGER_ROW * s && r.h == m.place.tabs.h && r.y + r.h <= m.place.list.y);
+        text_px_is(&app, r.x + cw, r.y + (r.h - 16 * s) / 2, "Games", normal, black);
+        assert(button_h(&app) == GUI_FINGER_ROW * s && hint_pitch(&app) == (GUI_FINGER_ROW - 4) * s &&
+               foot_scale(&app) == s);
+        mouse_px(&app, r.x + 4, r.y + r.h - 4, true);
+        assert(app.menu.view == GUI_LOAD_GAMES);
+        key(&app, SDLK_ESCAPE);
+        assert(app.menu.view == GUI_LOAD_NONE);
+        app.fingers = false;
+        render(&app);
+        menu_boxes(&app, &m);
         app.menu.selected = GUI_KEYS;
         render(&app);
         r = m.place.tips;
@@ -8208,8 +10977,8 @@ int main(int argc, char** argv) {
         assert(app.menu.view == GUI_LOAD_KEYS);
         key(&app, SDLK_ESCAPE);
         assert(app.menu.view == GUI_LOAD_NONE && app.menu.selected == GUI_KEYS);
-        /* Games: Add Folder, then as many of a page's games as the list's box holds, the focused one's path beside
-           them and in the bar; Right turns the page, ESC goes back */
+        /* Games: all the games on one page, as many as the list's box holds shown, the focused one's path beside them
+           and in the bar; Right a screen of rows down, ESC goes back */
         {
             GuiGamesBoxes g;
             size_t page;
@@ -8218,11 +10987,13 @@ int main(int argc, char** argv) {
             render(&app);
             games_boxes(&app, &g);
             page = games_page(&app);
-            assert(app.browser.page_size == page &&
-                   ui_games_shown(g.rects, app.scale, UI_GAMES_ROWS) >= (size_t)g.lead + page);
+            assert(app.browser.page_size == page && page == app.games.count &&
+                   ui_games_shown(g.rects, app.scale, UI_GAMES_ROWS) < (size_t)g.lead + page);
             b = games_row_box(&app, &g, g.lead); /* the focus, first: the page's first game */
             text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- ", yellow, black);
-            text_px_is(&app, b.x + cw / 2 + 2 * cw, item_text_y(&app, b), app.games.names[0], yellow, black);
+            /* after its icon, Wimsy in grey without one of its own (ui_draw_row) */
+            text_px_is(&app, b.x + cw / 2 + 2 * cw + user_side(&app, b.h) + cw / 2, item_text_y(&app, b),
+                       app.games.names[0], yellow, black);
             text_px_is(&app, g.place.side.x + cw, g.place.side.y + 2 * s, app.games.names[0], normal, black);
             { /* its kind in the tips, its path in the box under its name, from a drive's letter on Windows */
                 char start[9], kind[96];
@@ -8235,10 +11006,14 @@ int main(int argc, char** argv) {
                 text_px_is(&app, g.place.side.x + cw, g.place.side.y + head_h(&app) + 2 * s, start, normal, black);
             }
             key(&app, SDLK_RIGHT);
-            assert(app.browser.page == 1);
+            {
+                int row_h, total, view;
+                games_extent(&app, &g, &row_h, &total, &view);
+                assert(!app.browser.page && app.browser.selected == (size_t)(view / row_h - 1));
+            }
             render(&app);
             games_boxes(&app, &g);
-            assert(g.start == page);
+            assert(!g.start);
             key(&app, SDLK_ESCAPE);
             assert(app.menu.view == GUI_LOAD_NONE && app.menu.selected == GUI_KEYS);
         }
@@ -8248,7 +11023,7 @@ int main(int argc, char** argv) {
             GuiPickBoxes k;
             SDL_Event answer;
             Uint64 until;
-            const char* waiting = "[ Pick or drop prod.keys ]";
+            const char* waiting = "[ Pick or drop a keys file ]";
             app.menu.selected = GUI_KEYS;
             key(&app, SDLK_RETURN);
             assert(app.menu.view == GUI_LOAD_KEYS);
@@ -8276,7 +11051,7 @@ int main(int argc, char** argv) {
         {
             GuiFormBoxes f;
             int launch, row;
-            char last[80];
+            char last[80], glyph[4];
             open_settings(&app);
             assert(app.editing && app.form == GUI_FORM_SETTINGS && !app.editor.row && app.groups > 3);
             render(&app);
@@ -8294,9 +11069,10 @@ int main(int argc, char** argv) {
             b = form_row_box(&app, &f, false, 1);
             assert(b.y - form_row_box(&app, &f, false, 0).y == item_h(&app) + 2 * s && b.h == item_h(&app));
             b = form_row_box(&app, &f, false, 0);
-            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- App", yellow, black);
+            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- " ICON_APP_WINDOW " App", yellow, black);
             b = form_row_box(&app, &f, false, app.groups - 1); /* the last group, whole */
-            snprintf(last, sizeof last, "- %s", app.group_keys[app.groups - 1].key);
+            snprintf(last, sizeof last, "- %s %s", gui_icon_utf8(group_icon(app.group_keys[app.groups - 1].key), glyph),
+                     app.group_keys[app.groups - 1].key);
             text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), last, normal, black);
             text_px_is(&app, f.place.side.x + cw, f.place.side.y + 2 * s, "App", normal, black);
             /* the note at the foot of the rows whole, wrapped to the box, a half step under the text's letters: at 2x
@@ -8333,7 +11109,7 @@ int main(int argc, char** argv) {
             render(&app);
             form_boxes(&app, &f);
             b = form_row_box(&app, &f, true, GUI_APP_THEME);
-            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- Theme", normal,
+            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "-    Theme", normal,
                        black); /* no focus on the right yet */
             for (launch = 0; launch < app.groups && strcmp(app.group_keys[launch].key, "Launch"); ++launch) {}
             assert(launch < app.groups);
@@ -8353,7 +11129,7 @@ int main(int argc, char** argv) {
             form_boxes(&app, &f);
             text_px_is(&app, f.place.side.x + cw, f.place.side.y + 2 * s, "Launch", normal, black);
             b = form_row_box(&app, &f, true, 0);
-            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- GDB stub", normal, black);
+            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "-    GDB stub", normal, black);
             /* a click on one of those rows opens the group on it */
             b = form_row_box(&app, &f, true, 1);
             mouse_px(&app, b.x + 4, b.y + 4, true);
@@ -8365,9 +11141,10 @@ int main(int argc, char** argv) {
             render(&app);
             form_boxes(&app, &f);
             b = form_row_box(&app, &f, false, launch);
-            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- Launch", yellow, black); /* the group open */
+            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- " ICON_ROCKET " Launch", yellow,
+                       black); /* the group open */
             b = form_row_box(&app, &f, true, 0);
-            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "- GDB stub", yellow, black);
+            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "-    GDB stub", yellow, black);
             {
                 char start[16]; /* in the tips, its first row, under the head */
                 snprintf(start, sizeof start, "%s", app.settings.keys[0].about);
@@ -8465,20 +11242,25 @@ int main(int argc, char** argv) {
             assert(app.editor.typing);
             typed(&app, "a theme name long enough to run past its box's right edge");
             render(&app);
-            form_boxes(&app, &f);
-            b = form_row_box(&app, &f, false, row);
             {
-                int room = (b.w - cw * 3 / 2) / cw, end = b.x + cw / 2 + (room - 2) * cw, x, y;
-                text_px_is(&app, end, item_text_y(&app, b), "e_", yellow, black); /* its end, and the cursor */
-                /* wide letters typed in its place (tests/po/xx.po's Menu, 52 columns in 78 bytes): the end still in
-                   view, the last letter's two columns and the cursor's within the box, a column short of it at most */
+                GuiTypedBoxes tb;
+                int room, end, x, y, top;
+                typed_place(&app, &tb);
+                room = (tb.field.w - cw) / cw;
+                end = tb.field.x + cw / 2 + (room - 2) * cw;
+                top = tb.field.y + 2 * app.scale;
+                assert(room < 57);
+                text_px_is(&app, end, top, "e_", normal, black); /* in its dialog's field: its end, and the cursor */
+                /* wide letters typed (tests/po/xx.po's Menu, 52 columns in 78 bytes): the end still in view, the last
+                   letter's two columns and the cursor's within the field, a column short of it at most */
                 for (x = 0; x < 80; ++x) key(&app, SDLK_BACKSPACE);
                 assert(!app.editor.text[0]);
                 for (x = 0; x < 13; ++x) typed(&app, "\xe8\x8f\x9c\xe5\x8d\x95");
                 assert(strlen(app.editor.text) == 78);
                 render(&app);
-                assert(find_letters(&app, "\xe5\x8d\x95_", yellow, 1, &x, &y) && y == item_text_y(&app, b));
-                assert(x <= b.x + cw / 2 + (room - 3) * cw && x >= b.x + cw / 2 + (room - 4) * cw);
+                typed_place(&app, &tb);
+                assert(find_letters(&app, "\xe5\x8d\x95_", normal, 1, &x, &y) && y == top);
+                assert(x <= tb.field.x + cw / 2 + (room - 3) * cw && x >= tb.field.x + cw / 2 + (room - 4) * cw);
             }
             key(&app, SDLK_ESCAPE);
             key(&app, SDLK_ESCAPE);
@@ -8644,9 +11426,10 @@ int main(int argc, char** argv) {
                 menu_boxes(&app, &mb);
                 room = foot_room(&app, mb.place.keys, app.theme.footer_box);
                 app.scale = foot_scale(&app);
-                assert(find_text(&app, "ESC", yellow, 1, &x, &y) && x == room.x);
+                /* each in its button, a column inside its edges */
+                assert(find_text(&app, "ESC", yellow, 1, &x, &y) && x == room.x + GUI_BUTTON_PAD * 8 * app.scale);
                 assert(find_text(&app, "F1", yellow, 1, &x, &y) &&
-                       x + (int)(strlen("F1 help") * 8) * app.scale == room.x + room.w);
+                       x + (int)(strlen("F1 help") + GUI_BUTTON_PAD) * 8 * app.scale == room.x + room.w);
                 app.scale = scale;
                 hides_foot(&app, "Arrows/mouse", yellow);
                 hides_foot(&app, "Tab", yellow);
@@ -8713,25 +11496,30 @@ int main(int argc, char** argv) {
                 event(&app, &left);
                 assert(!app.hovering);
             }
-            /* Games, where each word of Left/Right/PgUp/PgDown turns the page its way, and its text, of words two ways,
-               none; Up/Down's each move the focus */
+            /* Games, where each word of Left/Right/PgUp/PgDown moves a screen of rows its way, and its text, of words two
+               ways, none; Up/Down's each move the focus */
             key(&app, SDLK_TAB);
-            assert(app.menu.view == GUI_LOAD_GAMES && app.browser.page == 0 && gui_browser_pages(&app.browser) > 1);
-            assert(hint_press(&app, "Left/Right/PgUp/PgDown", 18) && app.browser.page == 1);  /* PgDown */
-            assert(!hint_press(&app, "Left/Right/PgUp/PgDown", 24) && app.browser.page == 1); /* page */
-            assert(hint_press(&app, "Left/Right/PgUp/PgDown", 12) && app.browser.page == 0);  /* PgUp */
-            assert(hint_press(&app, "Left/Right/PgUp/PgDown", 10) && app.browser.page == 1);  /* Right's slash */
-            assert(hint_press(&app, "Left/Right/PgUp/PgDown", -1) &&
-                   app.browser.page == 0); /* the margin before Left */
+            assert(app.menu.view == GUI_LOAD_GAMES && gui_browser_pages(&app.browser) == 1);
             app.browser.selected = 0;
+            {
+                size_t screen;
+                assert(hint_press(&app, "Left/Right/PgUp/PgDown", 18) && app.browser.selected > 1); /* PgDown */
+                screen = app.browser.selected;
+                assert(!hint_press(&app, "Left/Right/PgUp/PgDown", 24) && app.browser.selected == screen); /* scroll */
+                assert(hint_press(&app, "Left/Right/PgUp/PgDown", 12) && !app.browser.selected);           /* PgUp */
+                assert(hint_press(&app, "Left/Right/PgUp/PgDown", 10) &&
+                       app.browser.selected == screen);                                          /* Right's / */
+                assert(hint_press(&app, "Left/Right/PgUp/PgDown", -1) && !app.browser.selected); /* before Left */
+            }
             assert(hint_press(&app, "Up/Down", 3) && app.browser.selected == 1);
             assert(hint_press(&app, "Up/Down", 0) && app.browser.selected == 0);
             press_key(&app, "ESC", 0, false, yellow); /* Games' own ESC, to the menu */
             assert(app.menu.view == GUI_LOAD_NONE);
             key(&app, SDLK_TAB);
-            /* Android's words: a swipe turns the page, Back goes back as ESC, a tap selects; Tap outside, the
-               picker's, presses nothing (a tap off the picker keeps the colour) */
-            assert(hint_press(&app, "Swipe", 0) && app.browser.page == 1);
+            /* Android's words: Drag, the finger's, presses nothing (the rows follow the finger), Back goes back as ESC, a
+               tap selects; Tap outside, the picker's, presses nothing (a tap off the picker keeps the colour) */
+            app.browser.selected = 0;
+            assert(!hint_press(&app, "Drag", 0) && !app.browser.selected);
             assert(!hint_press(&app, "Tap outside", 0));
             go_tab(&app, GUI_TAB_MENU);
             assert(hint_press(&app, "Back", 0) && app.confirm.shown && app.confirm.ask == GUI_ASK_EXIT);
@@ -8834,10 +11622,12 @@ int main(int argc, char** argv) {
         render(&app);
         menu_boxes(&app, &m);
         b = menu_entry_box(&app, &m, (int)m.lists[UI_MENU_ENTRIES].focus);
-        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "\xfe Install Keys", page, rgb(app.theme.focus));
+        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "\xfe " ICON_KEY_ROUND " Install Keys", page,
+                   rgb(app.theme.focus));
         text_px_is(&app, m.rects[UI_MENU_ENTRIES].x, item_text_y(&app, b), "\x10", rgb(app.theme.focus), page);
         b = menu_entry_box(&app, &m, GUI_EXIT);
-        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "\xfe Exit", ink, dim = rgb(app.theme.dim));
+        text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "\xfe " ICON_LOG_OUT " Exit", ink,
+                   dim = rgb(app.theme.dim));
         r = m.place.side;
         text_px_is(&app, r.x + cw, r.y + 2 * s, "Install Keys", page, ink);
         assert(m.place.tips.y < m.place.list.y); /* the tips in their box under the head, off the band */
@@ -8922,15 +11712,16 @@ int main(int argc, char** argv) {
                 render(&app);
                 shows(&app, "User 2", rgb(app.theme.ink)); /* the focused group's rows beside it */
                 key(&app, SDLK_RETURN);
-                assert(app.form == GUI_FORM_USERS && gui_editor_rows(&app.editor) == 3 &&
+                assert(app.form == GUI_FORM_USERS && gui_editor_rows(&app.editor) == 5 &&
                        !strcmp(app.users_form.plays, "User 1: Aogo"));
                 render(&app);
                 shows(&app, "Current user User 1: Aogo", rgb(app.theme.page)); /* focused: on YoRHa's bar */
                 shows(&app, "Xuji", rgb(app.theme.ink));
                 key(&app, SDLK_RIGHT);
-                assert(setting_is(&app, "user", "2") && !strcmp(app.users_form.plays, "User 2: Xuji") && app.user == 2);
+                assert(setting_is(&app, "user_uid", "5f3c0d9e8a7b41c2963e0f1a2b3c4d5e") &&
+                       !strcmp(app.users_form.plays, "User 2: Xuji") && app.user == 2);
                 key(&app, SDLK_LEFT);
-                assert(setting_is(&app, "user", "1") && app.user == 1);
+                assert(setting_is(&app, "user_uid", "0123456789abcdeffedcba9876543210") && app.user == 1);
                 key(&app, SDLK_DOWN);
                 key(&app, SDLK_RETURN);
                 assert(app.editor.typing);
@@ -8946,15 +11737,51 @@ int main(int argc, char** argv) {
                 free(kept);
                 key(&app, SDLK_RETURN);
                 for (int i = 0; i < 8; ++i) key(&app, SDLK_BACKSPACE);
-                typed(&app, "Ab");
-                key(&app, SDLK_RETURN);
-                assert(!strcmp(app.editor.note, "Ab is not a nickname: nickname 4 to 20 of A-Z a-z 0-9 space . _ -") &&
-                       !strcmp(app.users_form.nick[0], "Aogo 55"));
-                key(&app, SDLK_RETURN); /* back as the tests below know it */
-                for (int i = 0; i < 8; ++i) key(&app, SDLK_BACKSPACE);
+                typed(&app, "Ab ");
+                key(&app, SDLK_RETURN); /* refused in its dialog, which goes on */
+                assert(!strcmp(app.editor.note,
+                               "Ab  is not a nickname: nickname of 1 to 32 bytes, no control character, "
+                               "no space at either end") &&
+                       !strcmp(app.users_form.nick[0], "Aogo 55") && app.editor.typing);
+                for (int i = 0; i < 8; ++i) key(&app, SDLK_BACKSPACE); /* back as the tests below know it */
                 typed(&app, "Aogo");
                 key(&app, SDLK_RETURN);
                 assert(!strcmp(app.user_name, "Aogo"));
+                /* one that cannot be written: said by the user's number, never a nickname, for the note goes to the
+                   launcher's log too, which players attach to public reports; the row shows the one users.ini has */
+                {
+                    char* users_dir = app.users_dir;
+                    app.users_dir = NULL;
+                    key(&app, SDLK_RETURN);
+                    typed(&app, "x"); /* Aogox */
+                    key(&app, SDLK_RETURN);
+                    app.users_dir = users_dir;
+                    assert(!strcmp(app.editor.note, "User 1's new nickname is not written: no users/ folder"));
+                    assert(app.confirm.shown && app.confirm.ask == GUI_ASK_ERROR &&
+                           !strcmp(app.error_line, app.editor.note));
+                    key(&app, SDLK_RETURN); /* OK */
+                    assert(!app.confirm.shown && !strcmp(app.users_form.nick[0], "Aogo") &&
+                           !strcmp(app.user_name, "Aogo"));
+                }
+                /* each user's Mii under its nickname, Baguette without one, Left and Right round the Mii database's:
+                   users.ini's mii= written; the head's picture stays Wimsy (no picture=mii, no picture file) */
+                assert(app.users_form.mii[0] == 0 && app.user_mii == -1);
+                key(&app, SDLK_DOWN);
+                assert(app.editor.row == 2);
+                render(&app);
+                shows(&app, "User 1 Mii", rgb(app.theme.page));
+                shows(&app, "Baguette", rgb(app.theme.page));
+                key(&app, SDLK_RIGHT);
+                assert(!strcmp(app.editor.note, "User 1's Mii is Leek Girl now") && g_users[0].mii == 1 &&
+                       app.user_mii == -1);
+                kept = (char*)snx_read_file(ini, &size);
+                assert(kept && strstr(kept, "[user1]\nnickname=Aogo\nmii=Leek Girl\n[user2]"));
+                free(kept);
+                render(&app);
+                shows(&app, "Leek Girl", rgb(app.theme.page));
+                key(&app, SDLK_LEFT);
+                assert(!strcmp(app.editor.note, "User 1's Mii is Baguette now") && g_users[0].mii == 0);
+                key(&app, SDLK_UP);
                 key(&app, SDLK_ESCAPE);
                 assert(app.form == GUI_FORM_SETTINGS && app.editor.row == g);
                 key(&app, SDLK_ESCAPE);
@@ -9071,7 +11898,7 @@ int main(int argc, char** argv) {
             {
                 size_t size;
                 char* kept = (char*)snx_read_file(app.settings_file, &size);
-                assert(kept && strstr(kept, "[User]\nuser=2\n"));
+                assert(kept && strstr(kept, "[User]\nuser_uid=5f3c0d9e8a7b41c2963e0f1a2b3c4d5e\n"));
                 free(kept);
             }
             /* ESC closes it, as does a click off it, the user kept; Up and Return pick Aogo again, kept as picked */
@@ -9107,6 +11934,20 @@ int main(int argc, char** argv) {
                        !same_colour(
                            pixel(&app, (float)(xuji.x + xuji.w - 2 * s - side / 2), (float)(xuji.y + 2 * s + side / 2)),
                            rgb(app.theme.dim)));
+                { /* the rows scrolled between two rows, as a finger leaves a box with more users than it shows: each
+                     picture up with its row (list_max as such a box's, which this frame's drawing puts back) */
+                    int up = 6 * s;
+                    app.list_max[GUI_LIST_USERS] = 100.0f;
+                    app.list_y[GUI_LIST_USERS] = (float)up;
+                    app.bar_focus[GUI_LIST_USERS] = SIZE_MAX;
+                    render(&app);
+                    assert(!same_colour(
+                        pixel(&app, (float)(xuji.x + xuji.w - 2 * s - side / 2), (float)(xuji.y + 2 * s - up + 1)),
+                        rgb(app.theme.dim)));
+                    app.list_y[GUI_LIST_USERS] = 0;
+                    app.bar_focus[GUI_LIST_USERS] = 0;
+                    render(&app);
+                }
                 point(&app, xuji, false);
                 assert(app.users_shown && app.users_focus == 1 && app.user == 1);
                 render(&app);
@@ -9126,15 +11967,58 @@ int main(int argc, char** argv) {
             {
                 size_t size;
                 char* kept = (char*)snx_read_file(app.settings_file, &size);
-                assert(kept && strstr(kept, "[User]\nuser=1\n"));
+                assert(kept && strstr(kept, "[User]\nuser_uid=0123456789abcdeffedcba9876543210\n"));
                 free(kept);
-                /* back to no pick, as the runs below were written for: theirs has no --user */
-                gui_settings_reset(&app.settings, setting_row(&app, "user"));
+                /* back to no pick, as the runs below were written for: theirs has no --user_uid */
+                gui_settings_reset(&app.settings, setting_row(&app, "user_uid"));
                 gui_settings_sync(&app.settings);
                 assert(!gui_settings_save(&app.settings, app.settings_file));
                 kept = (char*)snx_read_file(app.settings_file, &size);
-                assert(!kept || !strstr(kept, "user="));
+                assert(!kept || !strstr(kept, "user_uid="));
                 free(kept);
+                /* settings.ini of an older version, user=2 (the deprecated number) and no user_uid: Xuji plays, and
+                   user_uid is written in its place once, said by the uid and the number, never the nickname, for the
+                   launcher's log takes it and players attach that to public reports; read again, user_uid names them */
+                {
+                    FILE* f = fopen(app.settings_file, "ab");
+                    assert(f && fputs("\n[User]\nuser=2\n", f) >= 0 && !fclose(f));
+                    settings_forget(&app);
+                    app.message[0] = 0;
+                    users_read(&app);
+                    assert(app.user == 2 && !strcmp(app.user_name, "Xuji"));
+                    assert(!strstr(app.message, "Xuji"));
+                    assert(!strcmp(
+                        app.message,
+                        "user=2 is deprecated: user_uid=5f3c0d9e8a7b41c2963e0f1a2b3c4d5e, [user2]'s, replaces it"));
+                    kept = (char*)snx_read_file(app.settings_file, &size);
+                    assert(kept && strstr(kept, "user_uid=5f3c0d9e8a7b41c2963e0f1a2b3c4d5e"));
+                    free(kept);
+                    app.message[0] = 0;
+                    users_read(&app);
+                    assert(app.user == 2 && !app.message[0]);
+                    gui_settings_reset(&app.settings, setting_row(&app, "user_uid"));
+                    gui_settings_sync(&app.settings);
+                    assert(!gui_settings_save(&app.settings, app.settings_file));
+                    kept = (char*)snx_read_file(app.settings_file, &size);
+                    if (kept) { /* the unread user=2 out too, as Clean Old Settings takes it */
+                        char *line = kept, *out = kept;
+                        while (*line) {
+                            char* end = strchr(line, '\n');
+                            size_t n = end ? (size_t)(end - line) + 1 : strlen(line);
+                            if (strncmp(line, "user=", 5)) {
+                                memmove(out, line, n);
+                                out += n;
+                            }
+                            line += n;
+                        }
+                        *out = 0;
+                        assert(!snx_write_file(app.settings_file, kept, strlen(kept)));
+                        free(kept);
+                    }
+                    settings_forget(&app);
+                    users_read(&app);
+                    assert(app.user == 1 && settings_of(&app));
+                }
             }
             /* the theme editor's preview is the menu in the theme, drawn on a copy of the app put back after it: the
                box of users opened from the editor's head is not on it, as the pictures the copy made for it would go
@@ -9256,6 +12140,7 @@ int main(int argc, char** argv) {
                 snprintf(app.recent.game[n].name, sizeof app.recent.game[n].name, "Game %d", n);
                 snprintf(app.recent.game[n].path, sizeof app.recent.game[n].path, "/games/Game %d", n);
                 app.recent.game[n].driver = GUI_SWITCH;
+                app.recent.game[n].prepared = 1; /* games: a dump not made has no row */
             }
             app.recent_all = false;
             recent_changed(&app);
@@ -9269,13 +12154,13 @@ int main(int argc, char** argv) {
                 games_boxes(&app, &g);
                 assert(g.lead == 5 && ui_games_shown(g.rects, app.scale, UI_GAMES_ROWS) > (size_t)g.lead);
                 shows(&app, "Recent Games", rgb(app.theme.soft));
-                shows(&app, "\xfe Show More", rgb(app.theme.ink));
+                shows(&app, "Show More", rgb(app.theme.ink));
             }
             go_tab(&app, GUI_TAB_MENU);
             app.recent = kept;
             recent_changed(&app);
         }
-        /* letters too big for the screen: the list scrolls, the focus in view, an arrow where entries are hidden. At
+        /* letters too big for the screen: the list scrolls, the focus in view, its scroll bar beside the rows. At
            768 high the menu takes 3x, its foot's letters 2x; 960 wide is under 45 columns (ui.txt's narrow_below),
            where side_box = on (F2) puts the side box under the list, three fifths of the height left to the list */
         assert(SDL_SetWindowSize(app.window, 960, 768));
@@ -9295,8 +12180,13 @@ int main(int argc, char** argv) {
             assert(shown < GUI_ITEM_COUNT && l->first > 0 && l->focus < l->first + shown);
             b = menu_entry_box(&app, &m, (int)l->first);
         }
-        text_px_is(&app, b.x + b.w - 8 * app.scale, item_text_y(&app, b), "\x1e", rgb(app.theme.soft),
-                   rgb(app.theme.panels == GUI_PANELS_FILL ? app.theme.dim : app.theme.page)); /* in its box */
+        {
+            const GuiBar* bar = bar_of(&app, GUI_LIST_MENU);
+            GuiRect row = ui_menu_row(m.rects, app.scale, UI_MENU_ENTRIES, 0);
+            assert(bar && bar->track.x == row.x + row.w - cell_w(&app) && bar->track.y == row.y &&
+                   bar->thumb.y + bar->thumb.h == bar->track.y + bar->track.h); /* Exit, the last */
+            hides(&app, "\x1e", rgb(app.theme.soft));
+        }
         app.side_box = GUI_SIDE_AUTO;
         /* and with side_box = auto, the list alone: no side box, no status */
         render(&app);
@@ -9331,8 +12221,7 @@ int main(int argc, char** argv) {
     app.menu.quit = false;
     app.closing_ms = 0;
     /* fingers: a tap takes an entry anywhere across its row, the cursor's margin too, as a click does (the cursor is
-       drawn inside the row); a drag is no tap, nor a second finger; a swipe across turns the games' pages; back is
-       ESC */
+       drawn inside the row); a drag is no tap, nor a second finger; back is ESC */
     {
         GuiMenuBoxes m;
         GuiRect b;
@@ -9376,82 +12265,169 @@ int main(int argc, char** argv) {
         key(&app, SDLK_AC_BACK);
         assert(app.menu.view == GUI_LOAD_NONE);
         app.menu.view = GUI_LOAD_GAMES;
-        app.browser = (GuiBrowser){.count = 1000};
+        app.browser = (GuiBrowser){.count = app.games.count, .page_size = app.games.count};
+        app.games_y = app.games_to = app.games_v = 0;
         layout(&app);
-        swipe_px(&app, 60 * 8 * app.scale, 10 * ch, 10 * 8 * app.scale, 11 * ch);
-        assert(app.browser.page == 1);
-        swipe_px(&app, 10 * 8 * app.scale, 10 * ch, 60 * 8 * app.scale, 10 * ch);
-        assert(app.browser.page == 0);
-        { /* up or down too, as a phone's lists scroll: up to the next page, down back; a short one turns none */
+        { /* Games' list: a finger's drag up or down moves its rows with it, a sideways one nothing, a short one (a tap's
+             reach) nothing either; the focus stays */
             int h, w;
+            float y;
             area(&app, &w, &h); /* the render's pixels, as swipe_px takes them */
-            swipe_px(&app, 30 * 8 * app.scale, 3 * h / 4, 31 * 8 * app.scale, h / 4);
-            assert(app.browser.page == 1);
-            swipe_px(&app, 30 * 8 * app.scale, h / 4, 30 * 8 * app.scale, 3 * h / 4);
-            assert(app.browser.page == 0);
-            swipe_px(&app, 30 * 8 * app.scale, h / 2, 30 * 8 * app.scale, h / 2 - h / 20);
-            assert(app.browser.page == 0);
+            swipe_px(&app, 20 * 8 * app.scale, 10 * ch, 5 * 8 * app.scale, 10 * ch); /* on the rows, far from the bar */
+            assert(app.games_y == 0 && !app.browser.selected);
+            swipe_px(&app, 20 * 8 * app.scale, 3 * h / 4, 20 * 8 * app.scale, h / 2);
+            y = app.games_y;
+            assert(y > 0 && !app.browser.selected && !app.games_held);
+            app.games_v = 0;
+            swipe_px(&app, 20 * 8 * app.scale, h / 2, 20 * 8 * app.scale, h / 2 + h / 8);
+            assert(app.games_y < y && !app.browser.selected);
+            y = app.games_y;
+            app.games_v = 0;
+            swipe_px(&app, 20 * 8 * app.scale, h / 2, 20 * 8 * app.scale, h / 2 - ch / 4);
+            assert(app.games_y == y);
+            app.games_y = app.games_to = 0;
             (void)w;
         }
         app.menu.view = GUI_LOAD_NONE;
         app.browser = (GuiBrowser){0};
         app.theme = *gui_theme_builtin("default");
     }
-    /* Share Log off Android: scarletnx.log with the message and the last run's output, in the state folder of a data
-       folder that keeps its kinds apart, else in the working folder */
+    /* Share Log's logs from a line's start (log_tail): a cut inside one would leave part of a home folder's path, which
+       the tilde no longer knows as one, and the account's name with it. A log within max whole; past it, from the first
+       line that starts in its last max bytes to its end, nothing when none does; CRs before LFs gone */
     {
-        char *saved = snx_path_join(temporary, "scarletnx.log"), *installed_dir = app.data_dir;
-        char *portable = snx_path_join(temporary, ".scarletnx"), *kept = snx_path_join(portable, "state/scarletnx.log");
-        size_t size = 0;
+        static const char lines[] = "[   0.10] first\r\n"
+                                    "[   0.20] fs: sdmc in C:\\Users\\Some One\\AppData\\Roaming\r\n"
+                                    "[   0.30] last\r\n";
+        char *path = snx_path_join(temporary, "tail.log"), *tail;
+        size_t cut = (size_t)(strstr(lines, "sers\\") - lines), size = sizeof lines - 1;
+        assert(!snx_write_file(path, lines, size));
+        tail = log_tail(path, size);
+        assert(!strcmp(
+            tail, "[   0.10] first\n[   0.20] fs: sdmc in C:\\Users\\Some One\\AppData\\Roaming\n[   0.30] last\n"));
+        free(tail);
+        tail = log_tail(path, size - cut); /* cut after "C:\U": the next line on */
+        assert(!strcmp(tail, "[   0.30] last\n"));
+        free(tail);
+        tail = log_tail(path, sizeof "[   0.30] last\r\n" - 1); /* cut where a line starts: from it */
+        assert(!strcmp(tail, "[   0.30] last\n"));
+        free(tail);
+        tail = log_tail(path, 3); /* inside the last line */
+        assert(!strcmp(tail, ""));
+        free(tail);
+        assert(!remove(path));
+        free(path);
+    }
+    /* Share Log, on every system: share/ of Folders' Logs emptied of what was shared before, scarletnx-logs-<when>.zip
+       in it (its summary.txt with the message and the last run's output), and that folder opened */
+    {
+        char *installed_dir = app.data_dir, *own_state = app.state_dir, *share, *stale, *zip, *url, *want, *run_was;
+        size_t size = 0, run_was_size = 0;
         char* text;
         SDL_free(app.cwd);
         app.cwd = SDL_strdup(temporary);
+        app.state_dir = snx_path_join(temporary, "shared logs");
+        share = snx_path_join(app.state_dir, "share");
+        stale = snx_path_join(share, "shared before.log");
+        assert(!snx_mkdirs(share) && !snx_write_file(stale, "old", 3));
         snprintf(app.message, sizeof(app.message), "before the log");
         app.menu.selected = GUI_LOG;
-#ifdef SNX_XDG
-        /* an installed build's in its state folder, as the working folder is the home folder from the desktop */
-        {
-            char *state = snx_path_join(temporary, "state"), *logged = snx_path_join(state, "scarletnx/scarletnx.log");
-            set_env("XDG_STATE_HOME", state);
-            key(&app, SDLK_RETURN);
-            assert(strstr(app.message, logged) && !snx_path_exists(saved));
-            text = (char*)snx_read_file(logged, &size);
-            assert(text && strstr(text, "Message: before the log"));
-            free(text);
-            free(logged);
-            free(state);
-        }
-#endif
-        /* a portable copy's .scarletnx/: its state/, on every system */
-        app.data_dir = snx_strdup(portable);
-        snprintf(app.message, sizeof(app.message), "before the log");
-        key(&app, SDLK_RETURN);
-        assert(strstr(app.message, "scarletnx.log") && snx_is_file(kept) && !snx_path_exists(saved));
-        text = (char*)snx_read_file(kept, &size);
+        g_opened[0] = 0;
+        share_pick(&app, 0);
+        zip = shared_path(&app);
+        url = file_url(share);
+        want = snx_format(" is in %s, opened", share);
+        assert(zip && snx_path_within(zip, share) && snx_is_file(zip) && !snx_path_exists(stale) && url &&
+               !strcmp(g_opened, url) && !strncmp(app.message, "scarletnx-logs-", 15) && strstr(app.message, want));
+        text = zip_text(zip, "summary.txt");
         assert(text && strstr(text, "Message: before the log"));
         free(text);
-        /* any other build's (a checkout) in the working folder, with the newest game log's summary at its top: how the
-           run ended, demangled, before the run's output and the log itself */
-        free(app.data_dir);
+        free(zip);
+        free(want);
+        free(url);
+        /* with the last run's game log's summary at its top: how the run ended, demangled, before the run's output and
+           the log itself */
         app.data_dir = snx_strdup(temporary);
+        /* the runs below say which game log each names, in the last run's log, which gets its own back after them: the
+           zip's entries stay the launcher's own (two of its launcher/ names are alike here, a name of the run log's
+           more would change which one a lookup by name reads) */
+        assert(app.run_log);
+        run_was = (char*)snx_read_file(app.run_log, &run_was_size);
         {
             char *game = snx_path_join(app.games_dir, "Some Game"), *log = snx_path_join(game, "Some Game.log");
+            /* the run wrote its log at yesterday's noon (UTC), 2.32 s after it began, with a build of a commit made
+               two days before: the summary says how much older the build is than the run, by the run's own time */
+            time_t ran = (time(NULL) / 86400 - 1) * 86400 + 43200, made = ran - 2 * 86400;
+            char committed[16], *crashed, *built;
+            assert(strftime(committed, sizeof committed, "%Y-%m-%d", gmtime(&made)) == 10);
             /* with CRLF lines, as a game log is on Windows (plat.c writes it in text mode) */
-            static const char crashed[] =
-                "[   0.00] ScarletNX - Some Game\r\n"
-                "[   0.00] build: ScarletNX main 1234abc (clang 23.1.3, Windows x86_64)\r\n"
-                "[   2.25] \r\n*** The game called svcBreak (reason 0, info 1300100df8, 4 bytes) ***\r\n"
-                "[   2.25]    #0 163d18d8 <_ZN2nn4diag6detail10VAbortImplEv+d8>\r\n"
-                "[   2.25]    #1 1683a358 <_ZN2nn3hid18GetNpadJoyHoldTypeEv+38>\r\n"
-                "[   2.32] FATAL: The game stopped (svcBreak, reason 0). See the .log for details.\r\n";
-            assert(!snx_mkdirs(game) && !snx_write_file(log, crashed, sizeof crashed - 1));
-            snprintf(app.message, sizeof(app.message), "before the log");
+            crashed =
+                snx_format("[   0.00] ScarletNX - Some Game\r\n"
+                           "[   0.00] build: ScarletNX main 1234abc, committed %s (clang 23.1.3, Windows x86_64)\r\n"
+                           "[   2.25] \r\n*** The game called svcBreak (reason 0, info 1300100df8, 4 bytes) ***\r\n"
+                           "[   2.25]    #0 163d18d8 <_ZN2nn4diag6detail10VAbortImplEv+d8>\r\n"
+                           "[   2.25]    #1 1683a358 <_ZN2nn3hid18GetNpadJoyHoldTypeEv+38>\r\n"
+                           "[   2.32] FATAL: The game stopped (svcBreak, reason 0). See the .log for details.\r\n",
+                           committed);
+            built = snx_format("**Build:** `main 1234abc`, committed %s, 2 days before this run\n", committed);
+            /* the launcher's log: a failure written once however often it is said, shown in its box or not; a fatal
+               error in the other log too; both in the shared file under their paths, after the recompile's */
+            char *logs = snx_path_join(temporary, "launcher logs"), *console = console_in(logs);
+            char *errors = snx_path_join(logs, SNX_ERROR_LOG), *line, *mine;
+            assert(!snx_mkdirs(logs));
+            gui_log_folder(logs);
+            say_failure(&app, "a failure the log keeps");
+            assert(app.confirm.shown && app.confirm.ask == GUI_ASK_ERROR);
             key(&app, SDLK_RETURN);
-            assert(!strncmp(app.message, "Log saved to ", 13) && strstr(app.message, "scarletnx.log"));
-            text = (char*)snx_read_file(saved, &size);
+            say_failure(&app, "a failure the log keeps"); /* not shown again, nor written */
+            assert(!app.confirm.shown);
+            gui_log_fatal("a fatal error the log keeps");
+            text = (char*)snx_read_file(console, &size);
+            assert(text && (line = strstr(text, "] a failure the log keeps\n")) &&
+                   !strstr(line + 1, "] a failure the log"));
+            assert(strstr(text, "] a fatal error the log keeps\n"));
+            free(text);
+            assert(!snx_mkdirs(game) && !snx_write_file(log, crashed, strlen(crashed)));
+            assert(!snx_set_file_time(log, (SnxU64)ran));
+            free(crashed);
+            assert(!run_kept(app.run_log, game, log, 1)); /* the run that wrote it, which named it */
+            snprintf(app.message, sizeof(app.message), "before the log");
+            share_pick(&app, 0);
+            zip = shared_path(&app);
+            assert(zip && snx_path_within(zip, temporary) && snx_is_file(zip));
+            { /* beside the summary: the launcher's logs whole, and the game's log under its game and its date */
+                char stamp[32], *name, *inside;
+                inside = zip_text(zip, "launcher/" SNX_ERROR_LOG);
+                assert(inside && strstr(inside, "] a fatal error the log keeps\n"));
+                free(inside);
+                name = snx_format("launcher/%s", console + strlen(logs) + 1);
+                inside = zip_text(zip, name);
+                assert(inside && strstr(inside, "] a failure the log keeps\n"));
+                free(inside);
+                free(name);
+                log_stamp(snx_file_time(log), stamp, sizeof stamp);
+                name = snx_format("games/Some Game/%s.log", stamp);
+                inside = zip_text(zip, name);
+                assert(inside && strstr(inside, "*** The game called svcBreak (reason 0"));
+                free(inside);
+                free(name);
+            }
+            text = zip_text(zip, "summary.txt");
+            free(zip);
             assert(text && strstr(text, "Message: before the log") && strstr(text, "== the last run: "));
-            assert(strstr(text, "== summary ==\n### `Some Game`") &&
-                   strstr(text, "**Build:** `ScarletNX main 1234abc (clang 23.1.3, Windows x86_64)`") &&
+            mine = snx_format("== the launcher's log: %s ==\n", console);
+            assert((line = strstr(text, mine)) && strstr(line, "] a failure the log keeps\n") &&
+                   line > strstr(text, "== the last recompile of the queue: "));
+            free(mine);
+            mine = snx_format("== fatal errors: %s ==\n", errors);
+            assert((line = strstr(text, mine)) && strstr(line, "] a fatal error the log keeps\n"));
+            free(mine);
+            gui_log_folder(NULL);
+            assert(!snx_remove_tree(logs));
+            free(errors);
+            free(console);
+            free(logs);
+            assert(strstr(text, "== summary ==\n### `Some Game`") && strstr(text, built) &&
                    strstr(text, "**Signature:** `svcBreak in _ZN2nn3hid18GetNpadJoyHoldTypeEv`") &&
                    strstr(text, "**In:** `nn::hid::GetNpadJoyHoldType()+38`"));
             assert(strstr(text, "== summary ==") < strstr(text, "== the last run: ") &&
@@ -9459,30 +12435,271 @@ int main(int argc, char** argv) {
             /* the log's copy, CR gone: no line ends in the '?' a CR would have become */
             assert(strstr(text, "ScarletNX - Some Game\n") && !strstr(text, "?\n"));
             free(text);
+            free(built);
+            { /* the box's other two: the one log of before, alone, the zip gone, and the logs' folder opened; Back does
+                 neither. The one log has each home folder as ~, as the zip: the account's name, spaces and all, is the
+                 player's, Windows' and a POSIX system's alike */
+                static const char homes[] =
+                    "[   2.40] fs: sdmc in C:\\Users\\Some One\\AppData\\Roaming\\scarletnx\\sdmc\r\n"
+                    "[   2.40] fs: saves in /home/some one/.local/share/scarletnx/saves\r\n";
+                char *one = snx_path_join(share, "scarletnx.log"), *want, *url, *before = shared_path(&app);
+                char* homed = snx_format("%s%s", crashed, homes);
+                assert(!snx_write_file(log, homed, strlen(homed)));
+                free(homed);
+                snprintf(app.message, sizeof(app.message), "before the one log");
+                assert(before && snx_is_file(before));
+                share_pick(&app, 1);
+                want = snx_format("scarletnx.log is in %s, opened", share);
+                assert(!strcmp(app.message, want) && !app.log_due && !snx_path_exists(before));
+                free(before);
+                text = (char*)snx_read_file(one, &size);
+                assert(text && strstr(text, "Message: before the one log") && strstr(text, "== the last run: "));
+                assert(strstr(text, "] fs: sdmc in ~\\AppData\\Roaming\\scarletnx\\sdmc\n") &&
+                       strstr(text, "] fs: saves in ~/.local/share/scarletnx/saves\n") && !strstr(text, "Some One") &&
+                       !strstr(text, "some one"));
+                free(text);
+                free(want);
+                assert(!remove(one));
+                g_opened[0] = 0;
+                {
+                    /* a Logs folder no one can make, under a file, root too: said, nothing opened */
+                    char *kept_state = app.state_dir, *file = snx_path_join(temporary, "a file");
+                    assert(!snx_write_file(file, "x", 1));
+                    app.state_dir = snx_path_join(file, "logs");
+                    share_pick(&app, 2);
+                    want = snx_format("Cannot make %s: ", app.state_dir);
+                    assert(!strncmp(app.message, want, strlen(want)) && !g_opened[0]);
+                    free(want);
+                    free(app.state_dir);
+                    assert(!remove(file));
+                    free(file);
+                    app.state_dir = snx_path_join(temporary, "logs place");
+                    share_pick(&app, 2);
+                    url = file_url(app.state_dir);
+                    want = snx_format("Opened %s", app.state_dir);
+                    assert(url && !strcmp(g_opened, url) && !strcmp(app.message, want) && snx_is_dir(app.state_dir));
+                    assert(!snx_remove_tree(app.state_dir));
+                    free(want);
+                    free(url);
+                    free(app.state_dir);
+                    app.state_dir = kept_state;
+                }
+                g_opened[0] = 0;
+                snprintf(app.message, sizeof(app.message), "before Back");
+                key(&app, SDLK_RETURN);
+                assert(app.picks_shown);
+                key(&app, SDLK_ESCAPE);
+                assert(!app.picks_shown && !g_opened[0] && !strcmp(app.message, "before Back") &&
+                       !snx_path_exists(one));
+                free(one);
+            }
             assert(!snx_remove_tree(game));
             free(log);
             free(game);
         }
-        /* a working folder that is gone: the file it was to be and the system's reason */
+        /* the last run's game log as its output names it, never another game's: the run of an update's program, whose
+           log the runtime names after that program, beside the game's own older one, with another game's log written
+           after it; a run that crashed before its game's code loaded names none: no game log and why, neither game's
+           attached; one it names that is gone, said; with no run kept the newest, an update's too. The zip has the
+           game's logs, its update's beside its own, the second of one second as -2. Not where a game plays outside
+           the menu's runs (share_game_log) */
+#if !defined(SDL_PLATFORM_ANDROID) && !defined(SDL_PLATFORM_IOS)
         {
-            char *cwd = app.cwd, *gone = snx_path_join(temporary, "gone"), *log = snx_path_join(gone, "scarletnx.log");
-            char* said = snx_format("The log could not be saved to %s: ", log);
-            app.cwd = gone;
-            key(&app, SDLK_RETURN);
-            assert(!strncmp(app.message, said, strlen(said)) && app.message[strlen(said)] && !snx_path_exists(log));
+            static const char base_text[] = "[   0.00] ScarletNX - the game's own run\r\n";
+            static const char update_text[] = "[   0.00] ScarletNX - the update's run\r\n";
+            static const char other_text[] = "[   0.00] ScarletNX - another game's run\r\n";
+            SnxU64 now = (SnxU64)time(NULL);
+            char *own = snx_path_join(app.games_dir, "0100FEED00010000"), *other;
+            char *base_log = snx_path_join(own, "0100FEED00010000.log"), *other_log, *update, *update_log;
+            char *one = snx_path_join(share, "scarletnx.log"), *full, *header, *gone, *said, stamp[32];
+            other = snx_path_join(app.games_dir, "0100FEED00020000");
+            other_log = snx_path_join(other, "0100FEED00020000.log");
+            update = snx_path_join(own, "0100FEED00010000_0100FEED00010800v65536.exe");
+            update_log = snx_path_join(own, "0100FEED00010000_0100FEED00010800v65536.log");
+            assert(!snx_mkdirs(own) && !snx_mkdirs(other));
+            assert(!snx_write_file(base_log, base_text, sizeof base_text - 1) &&
+                   !snx_set_file_time(base_log, now - 3000));
+            assert(!snx_write_file(update_log, update_text, sizeof update_text - 1) &&
+                   !snx_set_file_time(update_log, now - 2000));
+            assert(!snx_write_file(other_log, other_text, sizeof other_text - 1) &&
+                   !snx_set_file_time(other_log, now - 1000));
+            full = snx_absolute(update_log);
+            header = snx_format("== %s ==\n", full);
+            assert(!run_kept(app.run_log, update, update_log, 0));
+            share_pick(&app, 1);
+            text = (char*)snx_read_file(one, &size);
+            assert(text && strstr(text, header) && strstr(text, "ScarletNX - the update's run\n"));
+            assert(!strstr(text, "another game's run") && !strstr(text, "the game's own run"));
+            free(text);
+            assert(!run_kept(app.run_log, update, NULL, 3)); /* crashed before its log */
+            share_pick(&app, 1);
+            text = (char*)snx_read_file(one, &size);
+            assert(text && strstr(text, "== no game log ==\nthe last run's output names none: ") &&
+                   !strstr(text, "== summary =="));
+            assert(!strstr(text, "another game's run") && !strstr(text, "the game's own run") &&
+                   !strstr(text, "the update's run"));
+            free(text);
+            gone = snx_path_join(own, "0100FEED00010000_0100FEED00010800v0.log");
+            assert(!run_kept(app.run_log, update, gone, 0));
+            free(gone);
+            gone = snx_absolute(own);
+            said = snx_format("== no game log ==\n%s", gone); /* named by its absolute path */
+            share_pick(&app, 1);
+            text = (char*)snx_read_file(one, &size);
+            assert(text && strstr(text, said) &&
+                   strstr(text, "0100FEED00010800v0.log, which the last run's output names, is not there\n"));
+            assert(!strstr(text, "another game's run") && !strstr(text, "the update's run"));
+            free(text);
+            free(said);
+            free(gone);
+            /* no run kept: the newest, the update's (by the path the state folder's listing gives, \ on Windows) */
+            assert(!snx_write_file(app.run_log, "", 0) && !snx_set_file_time(update_log, now + 600));
+            share_pick(&app, 1);
+            text = (char*)snx_read_file(one, &size);
+            assert(text && strstr(text, "0100FEED00010000_0100FEED00010800v65536.log ==\n") &&
+                   strstr(text, "ScarletNX - the update's run\n") && !strstr(text, "another game's run"));
+            free(text);
+            /* the zip: the game's own log and its update's, last written in the same second */
+            assert(!snx_set_file_time(base_log, now - 100) && !snx_set_file_time(update_log, now - 100));
+            assert(!run_kept(app.run_log, update, update_log, 0));
+            share_pick(&app, 0);
+            zip = shared_path(&app);
+            log_stamp(now - 100, stamp, sizeof stamp);
+            {
+                char *first = snx_format("games/0100FEED00010000/%s.log", stamp), *inside[2];
+                char* second = snx_format("games/0100FEED00010000/%s-2.log", stamp);
+                inside[0] = zip_text(zip, first);
+                inside[1] = zip_text(zip, second);
+                assert(inside[0] && inside[1] && strcmp(inside[0], inside[1]));
+                for (int k = 0; k < 2; ++k)
+                    assert(strstr(inside[k], "the game's own run") || strstr(inside[k], "the update's run"));
+                free(inside[0]);
+                free(inside[1]);
+                free(second);
+                free(first);
+            }
+            text = zip_text(zip, "summary.txt");
+            assert(text && strstr(text, header) && strstr(text, "ScarletNX - the update's run\n"));
+            free(text);
+            free(zip);
+            assert(!snx_remove_tree(own) && !snx_remove_tree(other));
+            free(header);
+            free(full);
+            free(one);
+            free(update_log);
+            free(update);
+            free(other_log);
+            free(base_log);
+            free(other);
+            free(own);
+        }
+#endif
+        { /* a file manager that does not open: where the file is, and why */
+            char* said = snx_format("scarletnx.log is in %s; Could not open %s: no file manager here", share, share);
+            app.open_url = refuse_url;
+            share_pick(&app, 1);
+            app.open_url = record_url;
+            assert(!strcmp(app.message, said) && !app.confirm.shown);
+            free(said);
+            said = snx_path_join(share, "scarletnx.log");
+            assert(!remove(said)); /* share/ holds the stuck one alone below */
+            free(said);
+        }
+#ifndef _WIN32
+        { /* a file shared before that cannot be deleted, share/ read-only (not as root): it, and nothing saved */
+            char *stuck = snx_path_join(share, "stuck.log"), *probe = snx_path_join(share, "probe"), *said;
+            bool held;
+            assert(!snx_write_file(stuck, "old", 3) && !chmod(share, 0555));
+            held = snx_write_file(probe, "x", 1) != 0; /* root writes there all the same */
+            if (!held) assert(!remove(probe));
+            said =
+                snx_format("The logs could not be saved: %s, of what was shared before, could not be deleted: ", stuck);
+            g_opened[0] = 0;
+            share_pick(&app, 1);
+            assert(!held || (!strncmp(app.message, said, strlen(said)) && app.message[strlen(said)] && !g_opened[0] &&
+                             snx_is_file(stuck) && app.confirm.shown));
+            if (app.confirm.shown) key(&app, SDLK_RETURN);
+            assert(!chmod(share, 0755));
+            free(said);
+            free(probe);
+            free(stuck);
+        }
+#endif
+        /* a Logs folder no one can make, under a file: the share folder it was to be and the system's reason */
+        {
+            char *logs = app.state_dir, *file = snx_path_join(temporary, "a file"), *gone, *said;
+            assert(!snx_write_file(file, "x", 1));
+            app.state_dir = snx_path_join(file, "logs");
+            gone = snx_path_join(app.state_dir, "share");
+            said = snx_format("The logs could not be saved: cannot make %s: ", gone);
+            g_opened[0] = 0;
+            share_pick(&app, 0);
+            assert(!strncmp(app.message, said, strlen(said)) && app.message[strlen(said)] && !g_opened[0]);
             assert(app.confirm.shown && app.confirm.ask == GUI_ASK_ERROR && !strcmp(app.error_line, app.message));
             key(&app, SDLK_RETURN); /* in the box too, whole, until OK */
-            app.cwd = cwd;
+            free(app.state_dir);
+            app.state_dir = logs;
+            assert(!remove(file));
             free(said);
-            free(log);
             free(gone);
+            free(file);
         }
         free(app.data_dir);
         app.data_dir = installed_dir;
-        assert(!snx_remove_tree(portable));
-        free(kept);
-        free(portable);
-        free(saved);
+        assert(run_was ? !snx_write_file(app.run_log, run_was, run_was_size) : !remove(app.run_log));
+        free(run_was);
+        assert(!snx_remove_tree(app.state_dir));
+        free(app.state_dir);
+        app.state_dir = own_state;
+        free(stale);
+        free(share);
+    }
+    /* two launchers open on one Logs folder: the first holds last-run.log and last-recompile.log, the next takes
+       last-run-2.log and last-recompile-2.log, its log saying so; the first gone, the pair is free again (#675) */
+    {
+        char *run_was = app.run_log, *job_was = app.job_log, *place_was = app.place[GUI_PLACE_STATE];
+        char *state = snx_path_join(temporary, "two launchers"), *first = snx_path_join(state, "last-run.log");
+        char *second = snx_path_join(state, "last-run-2.log"),
+             *second_job = snx_path_join(state, "last-recompile-2.log");
+        char *console = console_in(state), *said, *line;
+        size_t size = 0;
+        intptr_t other, third;
+        bool locked_was = app.run_locked;
+        intptr_t lock_was = app.run_lock;
+        assert(!snx_mkdirs(state));
+        app.run_log = app.job_log = NULL;
+        app.run_locked = false;
+        app.place[GUI_PLACE_STATE] = snx_strdup(state);
+        assert(!snx_lock_file(first, &other)); /* the launcher opened first */
+        run_log_follow(&app);
+        assert(app.run_locked && !strcmp(app.run_log, second) && !strcmp(app.job_log, second_job));
+        said = (char*)snx_read_file(console, &size);
+        line = snx_format("] its runs' logs %s and %s\n", second, second_job);
+        assert(said && strstr(said, line));
+        free(line);
+        free(said);
+        assert(snx_lock_file(second, &third) == 1); /* this one's, which a third would leave */
+        snx_unlock_file(other);
+        run_log_follow(&app); /* Logs taken again: the first pair, free now, the second let go */
+        assert(app.run_locked && !strcmp(app.run_log, first) && snx_lock_file(first, &other) == 1);
+        assert(!snx_lock_file(second, &third));
+        snx_unlock_file(third);
+        snx_unlock_file(app.run_lock);
+        free(app.run_log);
+        free(app.job_log);
+        free(app.place[GUI_PLACE_STATE]);
+        app.place[GUI_PLACE_STATE] = place_was;
+        app.run_log = run_was;
+        app.job_log = job_was;
+        app.run_locked = locked_was;
+        app.run_lock = lock_was;
+        gui_log_folder(NULL);
+        assert(!snx_remove_tree(state));
+        free(console);
+        free(second_job);
+        free(second);
+        free(first);
+        free(state);
     }
     /* Android's menu: its own files in its data folder's config/ and state/ (.scarletnx/ in the app's own files, which
        the Files app shows). An older version's, in the app's own files, are neither moved nor read: the menu starts
@@ -9498,7 +12715,7 @@ int main(int argc, char** argv) {
         char *old = snx_path_join(temporary, "own files"), *data = snx_path_join(old, SNX_PORTABLE_DIR);
         char *home = app.home_dir, *data_dir = app.data_dir, *full, *config, *state, *path, *text, *expected;
         char *settings_file = app.settings_file, *folders_file = app.folders_file, *app_file = app.app_file;
-        char *recent_file = app.recent_file, *run_log = app.run_log;
+        char *recent_file = app.recent_file, *run_log = app.run_log, *job_log = app.job_log;
         GuiRecent recent = app.recent;
         size_t head = app.browser.head, size;
         int i, j, text_size = app.menu.text_size, folder_count = app.folder_count;
@@ -9522,6 +12739,7 @@ int main(int argc, char** argv) {
         app.menu_old = old;
         free(app.users_dir); /* the users test's: open_files names the new data folder's */
         app.users_dir = NULL;
+        app.run_log = app.job_log = NULL; /* kept for after: open_files takes the folder's own, and its log */
         open_files(&app);
         config = menu_folder(&app, SNX_USER_CONFIG, false);
         state = menu_folder(&app, SNX_USER_STATE, false);
@@ -9565,13 +12783,19 @@ int main(int argc, char** argv) {
         app.log_due = true; /* a crash's log: Share Log blinks in the failure colour until it is saved */
         assert((ui_menu_entries_attr_cb(&app, GUI_LOG) & (UI_ATTR_FAILURE | UI_ATTR_BLINK)) ==
                (UI_ATTR_FAILURE | UI_ATTR_BLINK));
-        share_log(&app);
-        assert(!app.log_due && !(ui_menu_entries_attr_cb(&app, GUI_LOG) & UI_ATTR_FAILURE));
-        path = snx_path_join(state, "scarletnx.log");
-        text = (char*)snx_read_file(path, &size);
-        assert(text && strstr(text, SAY_LEFT_CLEAR "\n"));
-        free(text);
-        free(path);
+        { /* in share/ of Logs, at its default the folder's own state/ */
+            char *logs = app.state_dir, *share = snx_path_join(state, "share");
+            app.state_dir = state;
+            share_log(&app, true);
+            app.state_dir = logs;
+            assert(!app.log_due && !(ui_menu_entries_attr_cb(&app, GUI_LOG) & UI_ATTR_FAILURE));
+            path = shared_path(&app);
+            text = zip_text(path, "summary.txt");
+            assert(path && snx_path_within(path, share) && text && strstr(text, SAY_LEFT_CLEAR "\n"));
+            free(text);
+            free(path);
+            free(share);
+        }
         /* every older file where it was, as it was */
         for (i = 0; i < 6; ++i) {
             path = snx_path_join(old, olds[i][0]);
@@ -9589,11 +12813,16 @@ int main(int argc, char** argv) {
         free(app.app_file);
         free(app.recent_file);
         free(app.run_log);
+        free(app.job_log);
+        if (app.run_locked) snx_unlock_file(app.run_lock);
+        app.run_locked = false;
+        gui_log_folder(NULL);
         app.settings_file = settings_file;
         app.folders_file = folders_file;
         app.app_file = app_file;
         app.recent_file = recent_file;
         app.run_log = run_log;
+        app.job_log = job_log;
         app.recent = recent;
         app.browser.head = head;
         app.message[0] = 0;
@@ -9615,6 +12844,7 @@ int main(int argc, char** argv) {
         char *run = snx_path_join(old, "last-run.log"), *folder, *expected = snx_path_join(state, "scarletnx"), *now;
         assert(!snx_mkdirs(old) && !snx_write_file(recent, "recent", 6) && !snx_write_file(run, "run", 3));
         set_env("XDG_DATA_HOME", data);
+        set_env("XDG_STATE_HOME", state);
         folder = menu_folder(&app, SNX_USER_STATE, true);
         assert(folder && !strcmp(folder, expected) && snx_file_size(recent) == 6 && snx_file_size(run) == 3);
         now = snx_path_join(folder, "recent.txt");
@@ -9865,8 +13095,8 @@ int main(int argc, char** argv) {
                     app.drivers = drivers;
                 }
             }
-            set_env("XDG_CONFIG_HOME", "/nonexistent/snx-gui-test/config");
-            set_env("XDG_CACHE_HOME", "/nonexistent/snx-gui-test/cache");
+            set_env_path("XDG_CONFIG_HOME", xdg_root, "config");
+            set_env_path("XDG_CACHE_HOME", xdg_root, "cache");
             free(app.recent_file);
             app.recent_file = NULL;
             free(app.games_dir);
@@ -9887,7 +13117,7 @@ int main(int argc, char** argv) {
         folder = menu_folder(&app, SNX_USER_STATE, true);
         assert(folder && snx_is_dir(folder));
         free(folder);
-        set_env("XDG_DATA_HOME", "/nonexistent/snx-gui-test");
+        set_env_path("XDG_DATA_HOME", xdg_root, NULL);
         free(expected);
         free(run);
         free(recent);
@@ -9961,7 +13191,65 @@ int main(int argc, char** argv) {
         leave_editor(&app);
     }
     players_view(&app);
+    icons_named();
     step_line();
+    /* a row too long for its box with the labels' column gives the column up first, and is cut only past that: 1280x720
+       at 2x leaves a group's rows fewer columns than Vulkan Video's label and a value, and Shadows ends its row whole and
+       still beside it, where Vulkan Video's ends in "..." beside the groups and slides once its group is open, the focus
+       on it */
+    {
+        static const char list[] =
+            "Graphics\tvideo\t0\tint\t0\t1\tVulkan Video\tVulkan Video decode (experimental)\t0=Off|1=On\n"
+            "Graphics\tshadows\t1\tint\t0\t1\tShadows\tShadows\t0=Off|1=On\n";
+        GuiFormBoxes f;
+        UiRowInfo info = {0};
+        char line[200], full[200], shadows[200];
+        int w, h, row, room;
+        assert(SDL_GetWindowSize(app.window, &w, &h) && SDL_SetWindowSize(app.window, 1280, 720));
+        SDL_SyncWindow(app.window);
+        app.menu.text_size = 2;
+        settings_forget(&app);
+        assert(!gui_settings_read(&app.settings, list));
+        gui_settings_mark(&app.settings);
+        open_settings(&app);
+        for (row = 0; row < app.groups && strcmp(app.group_keys[row].key, "Graphics"); ++row) {}
+        app.editor.row = row;      /* its rows beside the groups */
+        app.theme.scroll_ms = 120; /* YoRHa's: Default cuts a row too long */
+        for (app.clock = 0; !gui_slide(1, app.clock, app.theme.scroll_ms); app.clock += app.theme.scroll_ms) {}
+        render(&app);
+        assert(app.scale == 2);
+        form_boxes(&app, &f);
+        room = form_room(&app, ui_form_side_row(f.right, app.scale, UI_FORM_SIDE_ROWS, 1).w);
+        assert(room < 2 + 34 + 1 + 12 && room >= 2 + 7 + 1 + 12); /* the labels' column too wide, Shadows' row not */
+        snprintf(line, sizeof line, "- Shadows%*s On [default]", room - (2 + 7 + 1 + 12), "");
+        shows(&app, line, normal);
+        assert(ui_form_side_rows_get_row_info(&app, 1, ui_form_side_row(f.right, app.scale, UI_FORM_SIDE_ROWS, 1).w,
+                                              &info) &&
+               !strcmp(info.label, line + 2));
+        snprintf(shadows, sizeof shadows, "%s", line);
+        assert(ui_form_side_rows_get_row_info(&app, 0, ui_form_side_row(f.right, app.scale, UI_FORM_SIDE_ROWS, 0).w,
+                                              &info));
+        snprintf(full, sizeof full, "%s%s", app.theme.marker, info.label);
+        assert(gui_text_cols(full) > room && !strncmp(info.label, "Vulkan Video decode (experimental)", 34));
+        gui_text_fit(full, room, line, sizeof line);
+        shows(&app, line, normal); /* its start, still: the focus is on the groups */
+        hides(&app, " Vulkan Video decode (experimental) Off", normal);
+        key(&app, SDLK_RETURN);
+        assert(app.form == GUI_FORM_GROUP && app.editor.row == 0);
+        render(&app);
+        hides(&app, "- Vulkan Video", yellow); /* a column on */
+        shows(&app, " Vulkan Video decode (experimental) Off", yellow);
+        shows(&app, shadows, normal); /* whole, not focused */
+        key(&app, SDLK_ESCAPE);
+        assert(app.form == GUI_FORM_SETTINGS);
+        app.theme.scroll_ms = gui_theme_builtin("default")->scroll_ms;
+        app.clock = 0;
+        app.menu.text_size = 0;
+        assert(SDL_SetWindowSize(app.window, w, h));
+        SDL_SyncWindow(app.window);
+        leave_editor(&app);
+        render(&app);
+    }
     /* YoRHa's Settings: its groups' column wide enough for the last row with its cursor; a page of a group open, its
        name over its rows */
     {
@@ -9981,8 +13269,10 @@ int main(int argc, char** argv) {
         form_boxes(&app, &f);
         b = form_row_box(&app, &f, false, app.groups - 1);
         {
-            char last[80];
-            snprintf(last, sizeof last, "\xfe %s", app.group_keys[app.groups - 1].key);
+            char last[80], glyph[4];
+            snprintf(last, sizeof last, "\xfe %s %s",
+                     gui_icon_utf8(group_icon(app.group_keys[app.groups - 1].key), glyph),
+                     app.group_keys[app.groups - 1].key);
             text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), last, rgb(app.theme.page), rgb(app.theme.focus));
         }
         for (row = 0; row < app.groups && strcmp(app.group_keys[row].key, "Display"); ++row) {}
@@ -10004,9 +13294,26 @@ int main(int argc, char** argv) {
             assert(!strcmp(app.theme.cursor, "\xe2\x96\xba ") && app.theme.focus_bar);
             text_px_is(&app, b.x - 2 * cw, item_text_y(&app, b), "\x10 ", rgb(app.theme.focus), rgb(app.theme.page));
             b = form_row_box(&app, &f, false, row);
-            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "\xfe Display", rgb(app.theme.page),
+            text_px_is(&app, b.x + cw / 2, item_text_y(&app, b), "\xfe " ICON_MONITOR " Display", rgb(app.theme.page),
                        rgb(app.theme.focus));
             text_px_is(&app, b.x - 2 * cw, item_text_y(&app, b), "  ", rgb(app.theme.focus), rgb(app.theme.page));
+        }
+        /* a game's setting goes round its values alone: the default's no pick, [default] on it, no third the .ini's
+           (settings.ini left as the runs below have it) */
+        {
+            char shown[96], *file = app.settings_file;
+            app.settings_file = NULL;
+            key(&app, SDLK_RIGHT);
+            gui_settings_shown(&app.settings, app.first, shown, sizeof shown);
+            assert(!strcmp(shown, "On") && setting_is(&app, "fullscreen", "1"));
+            key(&app, SDLK_RIGHT);
+            gui_settings_shown(&app.settings, app.first, shown, sizeof shown);
+            assert(!strcmp(shown, "Off [default]") && setting_is(&app, "fullscreen", NULL));
+            key(&app, SDLK_LEFT);
+            assert(setting_is(&app, "fullscreen", "1"));
+            key(&app, SDLK_LEFT);
+            assert(setting_is(&app, "fullscreen", NULL));
+            app.settings_file = file;
         }
         key(&app, SDLK_DOWN);
         key(&app, SDLK_RETURN);
@@ -10018,7 +13325,6 @@ int main(int argc, char** argv) {
         leave_editor(&app);
         app.theme = *gui_theme_builtin("default");
     }
-    compile_first(&app, temporary);
     recompile_queue(&app);
 #ifdef SNX_XDG /* the last of the test: SDL keeps the picker it found from then on */
     pickers_asked(&app, temporary, self);
@@ -10029,9 +13335,12 @@ int main(int argc, char** argv) {
     event(&app, &e);
     assert(app.menu.quit);
     cleanup(&app);
+    assert(!app.hid_held);
     assert(!snx_remove_tree(temporary));
     free(temporary);
-    assert(!snx_remove_tree(own_home));
+    assert(!snx_remove_tree(own_home)); /* the file over XDG's too */
+    free(xdg_root);
+    free(xdg_file);
     free(own_home);
     free(self);
     free(input);

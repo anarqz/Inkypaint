@@ -3,6 +3,7 @@
 #include "nx/runtime/platform/fatal_screen.h"
 #include "common/utilities/common.h"
 #include "common/utilities/font.h"
+#include "common/utilities/logscan.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,19 +11,26 @@
 int fatal_share_log(const char* folder, const char* build, const char* msg, const char* game_log, char* saved,
                     size_t size) {
     enum { TAIL = 4 << 20 };
-    size_t n = 0;
-    char *log = game_log ? (char*)snx_read_file(game_log, &n) : NULL, *path, *text;
+    size_t n = 0, shown = 0;
+    char *log = game_log ? (char*)snx_read_file(game_log, &n) : NULL, *path, *text, *tilde, why[256];
     const char* from = log && n > TAIL ? log + n - TAIL : log;
     int failed;
+    /* from a line's start: a home folder cut in two is no longer one to the tilde, and its account's name would stay */
+    while (from > log && from < log + n && from[-1] != '\n') ++from;
     if (size) saved[0] = 0;
     path = folder ? snx_path_join(folder, "scarletnx.log") : NULL;
     text = snx_format("%s\nMessage: %s\n\n== %s ==\n%s\n", build ? build : "", msg ? msg : "",
                       game_log ? game_log : "no game log", log ? from : "(not written yet)");
-    failed = !path || !text || snx_write_file(path, text, strlen(text));
-    if (path && size) snprintf(saved, size, "%s", path);
-    free(text);
-    free(path);
     free(log);
+    tilde = snx_logscan_tilde(text, strlen(text), &shown);
+    free(text);
+    failed = !path || !tilde || snx_write_file(path, tilde, shown);
+    if (path && size && failed)
+        snprintf(saved, size, "%s: %s", path, tilde ? snx_os_error(why, sizeof why) : "out of memory");
+    else if (path && size)
+        snprintf(saved, size, "%s", path);
+    free(tilde);
+    free(path);
     return failed;
 }
 
@@ -110,6 +118,24 @@ int fatal_wrap(const char* text, int cols, char (*rows)[FATAL_ROW], int max) {
         text = end;
     }
     return count;
+}
+
+int fatal_cut(const char* text, int cols, char (*rows)[FATAL_ROW], int max) {
+    const char *s, *end;
+    int total = 0, skip, row, k;
+    if (cols < 1) cols = 1;
+    for (s = text; *s; ++total)
+        for (k = 0; *s && k < cols; ++k) s += step(s);
+    skip = total > max ? total - max : 0;
+    for (s = text, row = 0; *s; ++row, s = end) {
+        size_t n;
+        for (end = s, k = 0; *end && k < cols; ++k) end += step(end);
+        if (row < skip) continue;
+        n = (size_t)(end - s) < FATAL_ROW ? (size_t)(end - s) : FATAL_ROW - 1;
+        memcpy(rows[row - skip], s, n);
+        rows[row - skip][n] = 0;
+    }
+    return total - skip;
 }
 
 void fatal_cp437(const char* text, char* out, size_t size) {

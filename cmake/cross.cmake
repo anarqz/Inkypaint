@@ -14,34 +14,33 @@
 #     so the configure checks (the libraries' among them) compile for the same CPU and ABI. RISC-V builds rv64gc and
 #     LoongArch LA64 v1.0, as the recompiler's modules are (ir.c), and both without linker relaxation: the runtime
 #     library is merged into each module with its functions' own target features, and the module's linker (link_elf.c)
-#     moves no code.
-#   - for a Linux cross build with Clang (the linux-*-cross presets): the target triple and the sysroot, which CMake
-#     passes to its own compiles from CMAKE_C_COMPILER_TARGET and CMAKE_SYSROOT and the others don't get from the
-#     compiler's path. SNX_TARGET_LDFLAGS adds what their links need: LLD, as the build machine's ld only knows its
-#     own architecture.
+#     moves no code. MIPS64 builds MIPS64 Release 2 with the n64 ABI, in either byte order, and s390x z13: before
+#     it LLVM makes the runtime library's 128-bit shifts calls to libgcc's __ashlti3 and __lshrti3, which a module
+#     links no library to have.
+#   - for a Linux or NetBSD cross build with Clang (the linux-*-cross and netbsd-*-cross presets): the target triple
+#     and the sysroot, which CMake passes to its own compiles from CMAKE_C_COMPILER_TARGET and CMAKE_SYSROOT and the
+#     others don't get from the compiler's path, and the GCC toolchain whose runtime (crt files, libgcc, libstdc++) Clang links where it isn't
+#     in the sysroot (CMAKE_C_COMPILER_EXTERNAL_TOOLCHAIN: gnu-cross's buildroots, docs/MIPS64.md).
+#     SNX_TARGET_LDFLAGS adds what their links need: LLD, as the build machine's ld only knows its own architecture,
+#     or the target's GNU ld.
 # All are empty for the other hosts and builds.
 include_guard(GLOBAL)
-option(SNX_PPC64_ELFV2 "Build big-endian PowerPC64 glibc for ELFv2 (Arch POWER), not ELFv1 (Debian ports)" OFF)
-set(SNX_PPC64_CPU "power8" CACHE STRING "The PowerPC64 CPU the build runs on at least: power8, or for big-endian power7, power6, power5, power4 or 970 (the PowerPC G5)")
-set_property(CACHE SNX_PPC64_CPU PROPERTY STRINGS power8 power7 power6 power5 power4 970)
+option(SNX_PPC64_ELFV2 "Build big-endian PowerPC64 glibc for ELFv2 (Arch POWER), not ELFv1 (Debian ports)" ON)
 set(SNX_ARCH_FLAGS "")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|ppc64le|powerpc64|powerpc64le)$")
-    if(NOT SNX_PPC64_CPU MATCHES "^(power[4-8]|970)$")
-        message(FATAL_ERROR "SNX_PPC64_CPU=${SNX_PPC64_CPU}: one of power8, power7, power6, power5, power4 and 970")
-    endif()
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "le$" AND NOT SNX_PPC64_CPU STREQUAL "power8")
-        message(FATAL_ERROR "SNX_PPC64_CPU=${SNX_PPC64_CPU}: little-endian PowerPC64 starts at POWER8")
-    endif()
-    set(SNX_ARCH_FLAGS -mcpu=${SNX_PPC64_CPU})
     if(SNX_PPC64_ELFV2)
         list(APPEND SNX_ARCH_FLAGS -mabi=elfv2)
     endif()
-    string(REPLACE "power" "pwr" snx_llvm_cpu "${SNX_PPC64_CPU}")
-    add_compile_definitions(SNX_PPC64_LLVM_CPU="${snx_llvm_cpu}")
 elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
     set(SNX_ARCH_FLAGS -march=rv64gc -mno-relax)
 elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "loongarch64")
     set(SNX_ARCH_FLAGS -march=la64v1.0 -mno-relax)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(mips64|mips64el)$")
+    # n64 is the ABI Clang takes for the mips64 triples; with -mabi=64 named it finds no GCC runtime in gnu-cross's
+    # buildroots (-print-libgcc-file-name prints a bare libgcc.a)
+    set(SNX_ARCH_FLAGS -march=mips64r2)
+elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "s390x")
+    set(SNX_ARCH_FLAGS -march=z13)
 endif()
 list(JOIN SNX_ARCH_FLAGS " " snx_arch_flags)
 string(APPEND CMAKE_C_FLAGS " ${snx_arch_flags}")
@@ -55,18 +54,25 @@ endif()
 
 set(SNX_TARGET_FLAGS "")
 set(SNX_TARGET_LDFLAGS "")
-if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|NetBSD)$" AND NOT ANDROID)
     if(NOT CMAKE_C_COMPILER_TARGET)
-        message(FATAL_ERROR "A Linux cross build names its target in CMAKE_C_COMPILER_TARGET (e.g. "
-                            "powerpc64le-linux-gnu), which FFmpeg, OpenSSL and the runtime library are built for.")
+        message(FATAL_ERROR "A ${CMAKE_SYSTEM_NAME} cross build names its target in CMAKE_C_COMPILER_TARGET (e.g. "
+                            "powerpc64le-linux-gnu, x86_64-unknown-netbsd11.1), which FFmpeg, OpenSSL and the "
+                            "runtime library are built for.")
     endif()
     list(APPEND SNX_TARGET_FLAGS --target=${CMAKE_C_COMPILER_TARGET})
     if(CMAKE_SYSROOT)
         list(APPEND SNX_TARGET_FLAGS --sysroot=${CMAKE_SYSROOT})
     endif()
+    if(CMAKE_C_COMPILER_EXTERNAL_TOOLCHAIN)
+        list(APPEND SNX_TARGET_FLAGS --gcc-toolchain=${CMAKE_C_COMPILER_EXTERNAL_TOOLCHAIN})
+    endif()
     # LLD links no ELFv1 object, the ABI of big-endian PowerPC64 glibc on Debian ports: GNU ld does
-    # (binutils-powerpc64-linux-gnu). Big-endian musl and Arch POWER's glibc are ELFv2, as LLD takes it
-    if(CMAKE_C_COMPILER_TARGET MATCHES "^(powerpc64|ppc64)-([a-z]+-)?linux-gnu$" AND NOT SNX_PPC64_ELFV2)
+    # (binutils-powerpc64-linux-gnu). Big-endian musl and Arch POWER's glibc are ELFv2, as LLD takes it. MIPS64 links
+    # with GNU ld too, the linux-mips64*-cross presets': gnu-cross's libgcc.a has absolute .eh_frame pointers (its
+    # 128-bit division, __divti3), which LLD refuses in a position-independent program and GNU ld makes relative
+    if((CMAKE_C_COMPILER_TARGET MATCHES "^(powerpc64|ppc64)-([a-z]+-)?linux-gnu$" AND NOT SNX_PPC64_ELFV2) OR
+       CMAKE_SYSTEM_PROCESSOR MATCHES "^(mips64|mips64el)$")
         set(SNX_TARGET_LDFLAGS -fuse-ld=bfd)
     else()
         set(SNX_TARGET_LDFLAGS -fuse-ld=lld)
@@ -80,8 +86,8 @@ list(APPEND SNX_TARGET_FLAGS ${SNX_ARCH_FLAGS})
 set(SNX_TARGET_C_COMPILER "${CMAKE_C_COMPILER}")
 if(SNX_TARGET_LDFLAGS)
     string(REPLACE ";" " " snx_cross_flags "${SNX_TARGET_FLAGS};${SNX_TARGET_LDFLAGS}")
-    file(WRITE "${CMAKE_BINARY_DIR}/target-cc" "#!/bin/sh\nexec '${CMAKE_C_COMPILER}' ${snx_cross_flags} \"$@\"\n")
-    file(CHMOD "${CMAKE_BINARY_DIR}/target-cc" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ
+    file(WRITE "${PROJECT_BINARY_DIR}/target-cc" "#!/bin/sh\nexec '${CMAKE_C_COMPILER}' ${snx_cross_flags} \"$@\"\n")
+    file(CHMOD "${PROJECT_BINARY_DIR}/target-cc" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ
          GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
-    set(SNX_TARGET_C_COMPILER "${CMAKE_BINARY_DIR}/target-cc")
+    set(SNX_TARGET_C_COMPILER "${PROJECT_BINARY_DIR}/target-cc")
 endif()

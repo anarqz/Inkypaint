@@ -5,8 +5,11 @@
    options (seconds, frames, shot, shot_every, press_len, script: platform/unattended.c). */
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
+#include "nx/runtime/pause.h"
+#include "nx/runtime/state.h"
 #include "nx/hle/hle.h" /* g_hle.hid: the players and the touch screen hid samples */
 #include "nx/hle/services/hid.h"
+#include "nx/hle/services/services.h" /* am_keyboard_answered: the keyboard's box's answer */
 #include "nx/hle/kernel/kernel.h"
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/log.h"
@@ -15,10 +18,8 @@
 #include "nx/runtime/platform/unattended.h"
 #include "nx/runtime/platform/overlay.h"
 #include "nx/runtime/platform/fatal_screen.h"
+#include "nx/runtime/platform/gpu_driver_load.h"
 #include "nx/runtime/platform/touch.h"
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
 #include "nx/runtime/platform/ui.h"
 #include "nx/runtime/platform/vpad.h"
 #include "nx/runtime/platform/mobile_motion.h"
@@ -38,6 +39,9 @@
 #include "common/utilities/window_icon.h"
 #include "nx/runtime/platform/controls_png.h"
 #include "common/utilities/build_info.h"
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #ifdef __ANDROID__
 #include <jni.h>
 #endif
@@ -62,6 +66,13 @@ static u64 g_menu_held_extra[SNX_GAMEPADS - 1];
 static int g_fullscreen;
 static void set_fullscreen(int on);
 static int g_shot_req;
+/* SDL's text input for the keyboard's box (overlay.h): the box it is on for (0: off), the system's keyboard asked for
+   again (a tap on the box's line), and the box's line SDL was last given, in window points */
+static struct {
+    u32 ticket;
+    int again;
+    SDL_Rect area;
+} g_typing;
 static int g_audio_ready;
 static int g_hidden;      /* the app is in the background (Android) */
 static int g_given_up;    /* the window went to a fatal error's screen: the renderer presents nothing more */
@@ -107,9 +118,19 @@ PAudio* plat_audio_open(u32 rate, u32 channels) {
         return NULL;
     }
     a->stream = stream;
-    const char* name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream));
-    LOG("audio: SDL %s output opened on %s (%u Hz, %u channels, signed 16-bit PCM)\n", SDL_GetCurrentAudioDriver(),
-        name ? name : "the system default", rate, channels);
+    /* the device by its format, never its name: the system names a headset after its owner ("<name>'s headphones"), and
+       players attach the log to public reports */
+    SDL_AudioSpec device;
+    int frames = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &device, &frames))
+        LOG("audio: SDL %s output opened on the system default, which plays %s at %d Hz, %d channels, %d-frame "
+            "buffer; the game gives %u Hz, %u channels, signed 16-bit PCM\n",
+            SDL_GetCurrentAudioDriver(), SDL_GetAudioFormatName(device.format), device.freq, device.channels, frames,
+            rate, channels);
+    else
+        LOG("audio: SDL %s output opened on the system default, whose format SDL does not give (%s); the game gives "
+            "%u Hz, %u channels, signed 16-bit PCM\n",
+            SDL_GetCurrentAudioDriver(), SDL_GetError(), rate, channels);
     return a;
 }
 
@@ -180,14 +201,14 @@ static u64 g_touch_ids[SNX_HID_TOUCHES]; /* the finger in each slot of g_hle.hid
    the touch screen under (hid_take_input) */
 enum { TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP };
 static void touch_set(int how, u64 id, const int picture[4], float px, float py) {
-    pm_lock(&g_hle.hid.input_lock);
+    pm_lock(&g_host.hid.input_lock);
     if (how == TOUCH_DOWN)
         touch_down(&g_hle.hid.touch, g_touch_ids, id, picture, px, py);
     else if (how == TOUCH_MOVE)
         touch_move(&g_hle.hid.touch, g_touch_ids, id, picture, px, py);
     else
         touch_up(&g_hle.hid.touch, g_touch_ids, id);
-    pm_unlock(&g_hle.hid.input_lock);
+    pm_unlock(&g_host.hid.input_lock);
 }
 
 /* the touch screen's setting changed (the .ini's setter, on the main thread): the fingers or the mouse it no longer
@@ -228,6 +249,19 @@ int backend_ini(const char* k, const char* v) {
 static void wsize_set(int w, int h) {
     if (w > 0 && h > 0) __atomic_store_n(&g_wsize, (u64)(u32)w | (u64)(u32)h << 32, __ATOMIC_RELAXED);
 }
+/* the window's display's refresh period in ns (0 not known), set on the main thread when the window opens or moves
+   to another display, read by the renderer's threads */
+static u64 g_refresh_ns;
+static void refresh_set(void) {
+    const SDL_DisplayMode* m = g_win ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_win)) : NULL;
+    u64 ns = 0;
+    if (m && m->refresh_rate_numerator > 0 && m->refresh_rate_denominator > 0)
+        ns = (u64)1000000000u * (u64)m->refresh_rate_denominator / (u64)m->refresh_rate_numerator;
+    else if (m && m->refresh_rate > 0)
+        ns = (u64)(1e9 / m->refresh_rate);
+    __atomic_store_n(&g_refresh_ns, ns, __ATOMIC_RELAXED);
+}
+u64 backend_display_refresh_ns(void) { return g_opt_headless ? 0 : __atomic_load_n(&g_refresh_ns, __ATOMIC_RELAXED); }
 /* the window's part clear of the system's bars, in pixels, x | y << 16 | w << 32 | h << 48, or 0 for all of it: set
    on the main thread with the size, read by the renderer on its own */
 static u64 g_wsafe;
@@ -289,6 +323,18 @@ void backend_window_size(int* w, int* h) {
     *w = (int)(u32)s;
     *h = (int)(u32)(s >> 32);
 }
+int backend_keyboard_show(const OverlayKeyboard* k) {
+    if (g_opt_headless || !g_win) return -1;
+    ui_lock();
+    overlay_keyboard_show(k);
+    ui_unlock();
+    return 0;
+}
+void backend_keyboard_hide(u32 ticket) {
+    ui_lock();
+    overlay_keyboard_hide(ticket);
+    ui_unlock();
+}
 
 /* the on-screen controls' sprites, decoded from the PNG compiled in, to the atlas the renderer uploads */
 static void controls_atlas(void) {
@@ -325,11 +371,17 @@ static void buzzer_open(void) {
 #endif
 }
 
+/* the renderer's start failed: what it says of why, with its values, else the log has it */
+static void renderer_failed(const char* what) {
+    const char* why = g_renderer->start_failure ? g_renderer->start_failure() : "";
+    if (why && why[0]) fatal("%s: %s.", what, why);
+    fatal("%s (see the log). ScarletNX needs a GPU and driver with Vulkan 1.3.", what);
+}
 void video_init(const char* title, const char* addons) {
     if (g_opt_headless) {
         /* No SDL video subsystem: this also works without DISPLAY, WAYLAND_DISPLAY or a seat. */
         unattended_start();
-        if (!g_renderer->start()) fatal("Headless Vulkan could not start (see the log). Vulkan 1.3 is required.");
+        if (!g_renderer->start()) renderer_failed("Headless Vulkan could not start");
         LOG("renderer: Vulkan headless (no window, surface or swapchain)\n");
         return;
     }
@@ -342,16 +394,15 @@ void video_init(const char* title, const char* addons) {
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
 #ifdef __APPLE__
-    { /* the apps carry their MoltenVK (scripts/apple-app.sh), in the bundle's Frameworks, which SDL does not search:
-         macOS's beside Resources/ (SDL's base folder), iOS's in the bundle itself. Elsewhere the system's loader */
-        const char* base = SDL_GetBasePath();
-        const char* const own[] = {"../Frameworks/libMoltenVK.dylib", "Frameworks/MoltenVK.framework/MoltenVK"};
-        size_t i;
-        for (i = 0; base && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY) && i < sizeof own / sizeof *own; i++) {
-            char* path = snx_format("%s%s", base, own[i]);
-            if (snx_is_file(path)) SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, path);
-            free(path);
+    { /* the app's MoltenVK, or the copy deployed beside a game's runtime, which is outside the bundle: SDL's own search
+         finds neither there, and the system may have no loader (docs/APPLE.md). Elsewhere the system's loader */
+        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
+        if (driver && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY)) {
+            SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, driver);
+            LOG("vulkan: the Vulkan driver at %s\n", driver);
         }
+        free(self);
+        free(driver);
     }
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) fatal("SDL could not start its video: %s", SDL_GetError());
@@ -384,8 +435,8 @@ void video_init(const char* title, const char* addons) {
     SDL_GetWindowSizeInPixels(g_win, &w, &h);
     wsize_set(w, h);
     wsafe_set();
-    if (!g_renderer->start())
-        fatal("Vulkan could not start (see the log). ScarletNX needs a GPU and driver with Vulkan 1.3.");
+    refresh_set();
+    if (!g_renderer->start()) renderer_failed("Vulkan could not start");
     LOG("renderer: Vulkan\n");
     /* not for an unattended run: nobody is at the screen, and it would cover the desktop of whoever is */
     if (g_settings.fullscreen && !unattended_active()) set_fullscreen(1);
@@ -395,14 +446,48 @@ void video_init(const char* title, const char* addons) {
 #endif
 }
 
-void* backend_vk_loader(void) { return (void*)SDL_Vulkan_GetVkGetInstanceProcAddr(); }
+void* backend_vk_loader(void) {
+    void* own = gpu_driver_open();
+    return own ? own : (void*)SDL_Vulkan_GetVkGetInstanceProcAddr();
+}
+void* backend_vk_driver(void) {
+    void* own = gpu_driver_open();
+    if (own) return own;
+#ifdef __APPLE__
+    /* The library the program's folders carry (snx_vulkan_driver), for a run with no window: SDL's own search of the
+       bundle needs its video subsystem, and a game's runtime copy is outside the bundle. It stays loaded for the run,
+       as SDL's does */
+    static void* module;
+    static int looked;
+    if (!looked) {
+        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
+        looked = 1;
+        if (driver && (module = dlopen(driver, RTLD_NOW | RTLD_LOCAL)) != NULL)
+            LOG("vulkan: the Vulkan driver at %s\n", driver);
+        free(self);
+        free(driver);
+    }
+    return module ? (void*)dlsym(module, "vkGetInstanceProcAddr") : NULL;
+#else
+    return NULL;
+#endif
+}
 const char* const* backend_vk_extensions(u32* n) {
     Uint32 c = 0;
     const char* const* e = SDL_Vulkan_GetInstanceExtensions(&c);
     *n = c;
     return e;
 }
+void backend_vk_check(void) { gpu_driver_check(); }
 int backend_vk_surface(VkInstance instance, VkSurfaceKHR* surface) {
+#ifdef SDL_PLATFORM_ANDROID
+    /* a package's instance: SDL would ask the system's loader for its surface */
+    if (gpu_driver_custom())
+        return gpu_driver_surface(
+            instance,
+            SDL_GetPointerProperty(SDL_GetWindowProperties(g_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL),
+            surface);
+#endif
     if (SDL_Vulkan_CreateSurface(g_win, instance, NULL, surface)) return 1;
     LOG("video: no Vulkan surface: %s\n", SDL_GetError());
     return 0;
@@ -427,10 +512,15 @@ static const char* HELP =
     "  F4  turn the FPS limit off or back on\n"
     "  F5  write every thread's state to the log\n"
     "  F6  turn showcase mode on or off\n"
+    "  F7  save the game's state to the selected slot\n"
+    "  F8  load the selected slot's state\n"
+    "  F9  select the next save state slot\n"
 #if defined(SNX_TRACY)
-    "  F7  record a 60 second Tracy capture\n"
+    "  F10 record a 60 second Tracy capture\n"
 #endif
+    "  Pause  pause the whole game, and resume it\n"
     "  F11 or Alt+Enter  switch fullscreen\n"
+    "  F12  turn the stats on or off\n"
     "  Esc  quit the game";
 
 static PadKind gamepad_kind(int type) {
@@ -505,7 +595,7 @@ static int android_share(const char* path) {
 static void fatal_share(const char* msg, const char* game_log, char* saved, size_t saved_size, char* said,
                         size_t size) {
     char made[1300], *folder = snx_dirname(game_log);
-    int ok = folder && !fatal_share_log(folder, snx_build_info(), msg, game_log, made, sizeof made);
+    int ok = folder && !fatal_share_log(folder, snx_build_log_line(), msg, game_log, made, sizeof made);
     if (!ok) snprintf(said, size, "The log could not be saved: %s", folder ? made : game_log);
 #ifdef __ANDROID__
     else if (!android_share(made))
@@ -713,18 +803,33 @@ static int fatal_screen(const char* msg) {
    thread doesn't come (held up elsewhere), Windows' own box (it takes any thread) and none on Linux: the error is in
    the log and on stderr. Nothing for an unattended run, where nobody would close it */
 void win_fatal_box(const char* msg) {
-#ifdef SDL_PLATFORM_IOS
-    /* a phone shows no stderr and no log of the app's: the Files app shows this file, in the app's Documents */
+    /* beside the launcher's log (docs/USAGE.md#folders), whose Share Log sends it, for a game of a data folder: in that
+       folder's state folder; another folder's game beside its own log, or before it has one in its folder; on iOS in
+       the app's Documents' logs/, which the Files app shows, since a phone shows no stderr */
     {
-        FILE* file;
-        mkdir("logs", 0755);
-        file = fopen("logs/scarletnx-error.log", "a");
-        if (file) {
-            fprintf(file, "%s\n", msg);
-            fclose(file);
-        }
-    }
+#ifdef SDL_PLATFORM_IOS
+        char* folder = snx_strdup("logs");
+#else
+        char here[sizeof g_exedir], *moved, *folder;
+        size_t n = strlen(g_exedir);
+        snprintf(here, sizeof here, "%.*s", (int)(n ? n - 1 : 0), g_exedir); /* without its separator */
+        moved = snx_user_path(here[0] ? here : ".", SNX_USER_STATE);
+        folder = moved && strcmp(moved, here[0] ? here : ".") ? snx_menu_dir(here[0] ? here : ".", SNX_USER_STATE)
+                 : g_statedir[0]                              ? snx_strdup(g_statedir)
+                 : here[0]                                    ? snx_strdup(here)
+                                                              : NULL; /* nothing known yet: stderr has it */
+        free(moved);
 #endif
+        char* path = folder && !snx_mkdirs(folder) ? snx_path_join(folder, SNX_ERROR_LOG) : NULL;
+        char* line = snx_format("%s: %s", g_exename[0] ? g_exename : "scarletnx", msg);
+        if (path && snx_log_lines(path, line)) {
+            char why[256];
+            fprintf(stderr, "%s could not be written (%s)\n", path, snx_os_error(why, sizeof why));
+        }
+        free(line);
+        free(path);
+        free(folder);
+    }
     if (g_opt_headless || unattended_active()) return;
     if (SDL_IsMainThread()) {
         /* an error another thread left first: this one followed from it */
@@ -758,6 +863,18 @@ void win_fatal_box(const char* msg) {
 #endif
 }
 
+/* the window's title says so while the player has the game paused */
+static void title_paused(int paused) {
+    static const char mark[] = " (paused)";
+    const char* t = g_win ? SDL_GetWindowTitle(g_win) : NULL;
+    char title[1024];
+    size_t n;
+    if (!t) return;
+    n = strlen(t);
+    if (n >= sizeof mark - 1 && !strcmp(t + n - (sizeof mark - 1), mark)) n -= sizeof mark - 1;
+    snprintf(title, sizeof title, "%.*s%s", (int)n, t, paused ? mark : "");
+    SDL_SetWindowTitle(g_win, title);
+}
 static void hotkey(SDL_Keycode k) {
     switch (k) {
         case SDLK_F1: {
@@ -799,17 +916,34 @@ static void hotkey(SDL_Keycode k) {
                 LOG("showcase: off\n");
             break;
         }
+        case SDLK_F7: state_ask(STATE_SAVE, -1); break;
+        case SDLK_F8: state_ask(STATE_LOAD, -1); break;
+        case SDLK_F9: state_slot_next(); break;
+        case SDLK_F12: {
+            int on = !__atomic_load_n(&g_settings.stats, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_settings.stats, on, __ATOMIC_RELAXED);
+            ini_set("stats", on ? "1" : "0");
+            if (on)
+                LOG("stats: on, stats_corner=%s\n", g_settings.stats_corner);
+            else
+                LOG("stats: off\n");
+            break;
+        }
 #if defined(SNX_TRACY)
-        case SDLK_F7: snx_tracy_capture_now(); break;
+        case SDLK_F10: snx_tracy_capture_now(); break;
 #endif
         case SDLK_F9: inkypaint_ui_census_request(); break;
         case SDLK_F11: set_fullscreen(!g_fullscreen); break;
+        case SDLK_PAUSE:
+            game_pause_toggle();
+            title_paused(game_paused());
+            break;
     }
 }
 
-/* The game's menu takes the keys, the buttons, the fingers and the mouse while it is open. Back, Home and F2 open
-   and close it, and they and Esc end the on-screen controls' edit mode. Under ui_lock: the renderer draws them on its
-   thread */
+/* The game's menu takes the keys, the buttons, the fingers and the mouse while it is open, and the keyboard's box
+   while it shows and the menu doesn't. Back, Home and F2 open and close the menu, and they and Esc end the on-screen
+   controls' edit mode. Under ui_lock: the renderer draws them on its thread */
 /* a finger's id, the pen's apart: SDL gives a pen's touch the id 1 on every platform, the id Android and Wayland
    give a first finger and any finger may have, and no real finger's id sets bit 63 */
 static u64 finger_id(const SDL_TouchFingerEvent* f) {
@@ -824,11 +958,47 @@ static void menu_open(int open) {
 }
 static void overlay_do(int action) {
     if (action == OVERLAY_EXIT) g_quit = 1;
+    if (action == OVERLAY_TYPE) g_typing.again = 1; /* a tap on the box's line: the system's keyboard again */
     if (action == OVERLAY_CLOSE) menu_open(0);
+    /* the frontend's loop does them (state_poll), the menu closed first for a load: the game it goes back to shows */
+    if (action == OVERLAY_SAVE) state_ask(STATE_SAVE, overlay_slot());
+    if (action == OVERLAY_DELETE) state_ask(STATE_DELETE, overlay_slot());
+    if (action == OVERLAY_LOAD) {
+        menu_open(0);
+        state_ask(STATE_LOAD, overlay_slot());
+    }
     if (action == OVERLAY_EDIT) {
         menu_open(0);
         vpad_edit(1);
     }
+}
+/* the keyboard's box, under no menu: the text typed, Backspace, Return and Esc, a paste (Ctrl+V, the system key's V
+   on a Mac), and no other key, which would reach the game or a hotkey; Alt+Return still switches fullscreen */
+static int keyboard_event(const SDL_Event* e) {
+    if (e->type == SDL_EVENT_TEXT_INPUT) {
+        overlay_keyboard_type(e->text.text);
+        return 1;
+    }
+    switch (e->key.key) {
+        case SDLK_BACKSPACE: overlay_keyboard_key(OVERLAY_KEY_BACKSPACE); break;
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER:
+            if (e->key.mod & SDL_KMOD_ALT) return 0;
+            if (!e->key.repeat) overlay_keyboard_key(OVERLAY_KEY_ENTER);
+            break;
+        case SDLK_ESCAPE:
+            if (!e->key.repeat) overlay_keyboard_key(OVERLAY_KEY_CANCEL);
+            break;
+        case SDLK_V:
+            if (e->key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) {
+                char* paste = SDL_GetClipboardText();
+                if (paste) overlay_keyboard_type(paste);
+                SDL_free(paste);
+            }
+            break;
+        default: break;
+    }
+    return 1;
 }
 static int menu_event(const SDL_Event* e) {
     int w, h;
@@ -845,7 +1015,9 @@ static int menu_event(const SDL_Event* e) {
         vpad_edit(0);
         return 1;
     }
-    if (!overlay_shown()) return 0;
+    if (!overlay_shown() && !overlay_keyboard_shown()) return 0;
+    if (!overlay_shown() && (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_TEXT_INPUT))
+        return keyboard_event(e);
     if (e->type == SDL_EVENT_KEY_DOWN) {
         switch (e->key.key) {
             case SDLK_UP: overlay_move(-1); break;
@@ -870,7 +1042,7 @@ static int menu_event(const SDL_Event* e) {
                (e->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) {
         overlay_press(e->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? SNX_PAD_LT : SNX_PAD_RT);
     } else if (e->type == SDL_EVENT_MOUSE_WHEEL) { /* a notch up is a row up, as the system turns the wheel */
-        overlay_scroll(-e->wheel.integer_y);
+        if (overlay_shown()) overlay_scroll(-e->wheel.integer_y);
     } else if (e->type == SDL_EVENT_FINGER_DOWN || e->type == SDL_EVENT_FINGER_MOTION ||
                e->type == SDL_EVENT_FINGER_UP) {
         /* a finger on an on-screen control stays the controls': their presses move the menu */
@@ -1254,6 +1426,51 @@ static u64 ui_pointer(int menu_had) {
     last_y = my;
     return inkypaint_ui_pointer(nx * 1920.0f - 960.0f, 540.0f - ny * 1080.0f, inside, moved, click && inside);
 }
+/* SDL's text input on while the keyboard's box shows with no menu over it, for the kind of text it asks, at its line:
+   where an input method puts its window, and what the system's keyboard leaves in view (Android and iOS move the
+   window for it). The box's answer goes to am once no lock of the UI's is held, as am shows the box under its own */
+static void keyboard_sync(void) {
+    char text[OVERLAY_KB_TEXT];
+    OverlayTyping t;
+    u32 ticket = 0;
+    int shown, answer, w, h;
+    backend_window_size(&w, &h);
+    ui_lock();
+    shown = !overlay_shown() && overlay_keyboard_typing(w, h, &t);
+    answer = overlay_keyboard_take(&ticket, text, sizeof text);
+    ui_unlock();
+    if (shown) {
+        float d = SDL_GetWindowPixelDensity(g_win);
+        SDL_Rect r;
+        if (d <= 0) d = 1;
+        r.x = (int)(t.line.x / d);
+        r.y = (int)(t.line.y / d);
+        r.w = (int)(t.line.w / d);
+        r.h = (int)(t.line.h / d);
+        if (r.x != g_typing.area.x || r.y != g_typing.area.y || r.w != g_typing.area.w || r.h != g_typing.area.h) {
+            SDL_SetTextInputArea(g_win, &r, 0);
+            g_typing.area = r;
+        }
+    }
+    if (shown && (t.ticket != g_typing.ticket || g_typing.again)) {
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_TextInputType type = t.numbers && t.password ? SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_HIDDEN
+                                 : t.numbers             ? SDL_TEXTINPUT_TYPE_NUMBER
+                                 : t.password            ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN
+                                                         : SDL_TEXTINPUT_TYPE_TEXT;
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, type);
+        SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false); /* Return gives the line */
+        if (!SDL_StartTextInputWithProperties(g_win, props))
+            WARN_LIMIT(4, "input: SDL could not start text input for the keyboard's box: %s\n", SDL_GetError());
+        SDL_DestroyProperties(props);
+        g_typing.ticket = t.ticket;
+        g_typing.again = 0;
+    } else if (!shown && g_typing.ticket) {
+        SDL_StopTextInput(g_win);
+        g_typing.ticket = 0;
+    }
+    if (answer >= 0) am_keyboard_answered(ticket, answer, text);
+}
 void video_poll(void) {
     SDL_Event e;
     char* left = __atomic_load_n(&g_fatal_left, __ATOMIC_ACQUIRE);
@@ -1262,8 +1479,9 @@ void video_poll(void) {
         if (!fatal_screen(left)) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "ScarletNX", left, g_win);
         plat_exit_now(1);
     }
-    /* the menu had the controls when this poll began: the press that closes it (B) is in this poll's state */
-    int menu_had = overlay_shown() || vpad_editing();
+    /* the menu, or the keyboard's box, had the controls when this poll began: the press that closes it (B, or A that
+       gives the box's line) is in this poll's state */
+    int menu_had = overlay_shown() || vpad_editing() || overlay_keyboard_shown();
     SDL_PumpEvents();
     gamepad_set_context(inkypaint_ui_menu_active(), inkypaint_ui_interaction_active());
     input_priority();
@@ -1304,6 +1522,8 @@ void video_poll(void) {
                 wsafe_set();
                 break;
             case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED: wsafe_set(); break;
+            case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED: refresh_set(); break;
             case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
                 overlay_set_display_scale(SDL_GetWindowDisplayScale(g_win));
                 break;
@@ -1368,6 +1588,13 @@ void video_poll(void) {
     input_priority();
     u64 ui = ui_pointer(menu_had);
     u64 s = unattended_buttons(), k = kbm_buttons() | s | ui;
+    static u64 script_was;
+    if (s & ~script_was & SNX_SCRIPT_HOME) {
+        ui_lock();
+        menu_open(!overlay_shown());
+        ui_unlock();
+    }
+    script_was = s;
     u64 nonpad = (k & 0xFFFFull) | (s & 0xFF0000ull), b;
     i32 st[4], pad[4], pad0[4];
     u64 pb;
@@ -1376,7 +1603,7 @@ void video_poll(void) {
     /* Opening CoreMotion sensors must not hold the HID lock through system work. */
     PadMotion phone_motion = {0};
     mobile_motion_sample(g_win, !gamepad_slot_id(0) && !g_hidden, &phone_motion);
-    pm_lock(&g_hle.hid.input_lock);
+    pm_lock(&g_host.hid.input_lock);
     touch_lift();
     /* Each SDL slot is one guest Npad. Keyboard, scripted and on-screen input also drive No1. */
     static u32 previous_ids[SNX_GAMEPADS];
@@ -1440,7 +1667,7 @@ void video_poll(void) {
         acts = vpad_actions();
         if (acts & SNX_VPAD_DO_MENU) menu_open(1);
         /* with the menu open, the pads move it: the on-screen controls' and the connected ones', sticks too */
-        overlay_do(overlay_controls(vb | pb, vs[0] || vs[1] ? vs : pad, SDL_GetTicks()));
+        overlay_do(overlay_controls(vb | pb | (s & 0xFFFFFull), vs[0] || vs[1] ? vs : pad, SDL_GetTicks()));
         ui_unlock();
         nonpad |= vb;
         if (vs[0] || vs[1]) {
@@ -1460,7 +1687,8 @@ void video_poll(void) {
         g_menu_held_pad0 |= g_hle.hid.pad1.buttons;
         for (int i = 0; i < SNX_GAMEPADS - 1; i++) g_menu_held_extra[i] |= g_hle.hid.pad_extra[i].buttons;
     }
-    if (menu_had || overlay_shown() || vpad_editing()) { /* the game's menu, or the controls' edit mode, has them */
+    /* the game's menu, the controls' edit mode or the keyboard's box has them */
+    if (menu_had || overlay_shown() || vpad_editing() || overlay_keyboard_shown()) {
         g_menu_held = nonpad;
         g_menu_held_pad0 = g_hle.hid.pad1.buttons;
         b = 0;
@@ -1494,7 +1722,8 @@ void video_poll(void) {
         vpad_showcase_input(b, shown);
         ui_unlock();
     }
-    pm_unlock(&g_hle.hid.input_lock);
+    pm_unlock(&g_host.hid.input_lock);
+    keyboard_sync();
 }
 
 char* backend_launcher_folder(void) {
@@ -1528,11 +1757,21 @@ const char* backend_pressed(void) {
 }
 void frontend_frame(void) {
     char p[1200];
+    int full = log_full_take();
     g_press.listening = 0; /* the game's first thread runs: its presses are its own */
     g_press.kind = PRESS_NONE;
-    /* the controls and the menu stay on the window while the game shows nothing new */
+    if (full) { /* the log's first cut (plat.c), said over the game once */
+        snprintf(p, sizeof p, "Log full at %d MiB: older lines cut (Debug > Log size limit)", full);
+        ui_lock();
+        overlay_toast(p, plat_ns());
+        ui_unlock();
+    }
+    /* the controls and the menu stay on the window while the game shows nothing new, and so does its last frame while
+       it is paused */
     if (g_renderer->refresh &&
-        (overlay_shown() || vpad_shown() || __atomic_load_n(&g_settings.showcase, __ATOMIC_RELAXED)))
+        (overlay_shown() || overlay_keyboard_shown() || vpad_shown() || game_paused() || overlay_toasting(plat_ns()) ||
+         __atomic_load_n(&g_settings.showcase, __ATOMIC_RELAXED) ||
+         __atomic_load_n(&g_settings.stats, __ATOMIC_RELAXED)))
         g_renderer->refresh();
     if (g_shot_req) {
         g_shot_req = 0;
@@ -1548,6 +1787,9 @@ void frontend_frame(void) {
         snprintf(p, sizeof p, "%scaptures/screenshot_%04d%02d%02d_%02d%02d%02d", g_exedir, t.tm_year + 1900,
                  t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec);
         g_renderer->screenshot(p);
+        ui_lock();
+        overlay_toast("Screenshot saved in captures", plat_ns());
+        ui_unlock();
     }
     if (unattended_periodic_shot(p, sizeof p)) g_renderer->screenshot(p);
     if (unattended_done()) {

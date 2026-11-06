@@ -65,12 +65,12 @@ enum {
    x86 fields are only ever set when the target is x86-64 and the arm ones when it is AArch64, so an emitter gated
    on them is gated on the architecture */
 typedef struct {
-    int x86;                                          /* x86-64 target: x86 intrinsics are available at all */
-    int sse42, crc32, pclmul, aes, sha_ni, gfni, fma; /* x86 extensions */
-    int avx2, avx512bw, avx512vl, avx512bitalg;
-    int aarch64;           /* AArch64 target: AArch64 intrinsics are available at all */
-    int arm_aes, arm_sha2; /* AArch64 crypto extensions (PMULL comes with AES) */
-    int arm_crc;           /* AArch64 CRC32 extension */
+    unsigned x86 : 1; /* x86-64 target: x86 intrinsics are available at all */
+    unsigned sse42 : 1, crc32 : 1, pclmul : 1, aes : 1, sha_ni : 1, gfni : 1, fma : 1, f16c : 1; /* x86 extensions */
+    unsigned avx2 : 1, avx512bw : 1, avx512vl : 1, avx512bitalg : 1;
+    unsigned aarch64 : 1;                /* AArch64 target: AArch64 intrinsics are available at all */
+    unsigned arm_aes : 1, arm_sha2 : 1; /* AArch64 crypto extensions (PMULL comes with AES) */
+    unsigned arm_crc : 1;                /* AArch64 CRC32 extension */
 } SnxIrFeatures;
 extern SnxIrFeatures snx_ir_host;
 
@@ -82,31 +82,63 @@ typedef struct {
     uint32_t valid;
 } SnxIrRegisterCache;
 
+/* Low scalar lanes in guest numeric order. A write to any vector register, an unknown call or a new block drops
+   the snapshots. No architectural store is removed, and this does not cache guest memory. */
+typedef struct {
+    LLVMValueRef low[32][4];
+    LLVMBasicBlockRef block;
+    uint32_t valid[4];
+} SnxIrVectorCache;
+
 /* SSA flags are a per-block forwarding table, not a second CPU state.
-   Every write still commits to the architectural structure immediately. */
+   Every write still commits to the architectural structure immediately. When all four come from a compare (SUBS,
+   ADDS of a constant, ANDS), origin keeps its operands: a condition on them is that compare (ir_flags_cond), which
+   the host's own flags give, not the NZCV values */
+enum { SNX_IR_FLAGS_SOME, SNX_IR_FLAGS_SUB, SNX_IR_FLAGS_ADD, SNX_IR_FLAGS_LOGIC };
 typedef struct {
     LLVMValueRef value[4];
     LLVMBasicBlockRef block;
     unsigned valid;
+    unsigned origin;          /* SNX_IR_FLAGS_*: what all four came from, in this block (SOME: anything) */
+    LLVMValueRef left, right; /* SUB: left - right; ADD: left + right; LOGIC: left, the result */
 } SnxIrFlags;
 
 /* Block-local LLVM SSA snapshots, never guest architectural state. */
 typedef struct {
     SnxIrRegisterCache registers;
+    SnxIrVectorCache vectors;
     SnxIrFlags flags;
 } SnxIrBlockState;
 
+/* what ir_clean_function runs over each function as it is emitted, and what llvm_batch=ipo runs over a unit after it
+   in place of default<O?>: the inliner, and a cleanup of what it inlined */
+#define SNX_IR_CLEAN_PASSES "sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg"
+#define SNX_IR_IPO_PASSES                                                                                              \
+    "cgscc(inline),globaldce,function(instcombine<no-verify-fixpoint>,simplifycfg),function(sink,simplifycfg)"
+
 /* the AOT recompile's LLVM settings (nx/runtime/settings_llvm.h): the pipeline run in place of default<O?>, NULL for
-   that one, and what is set on the pass builder's options and on the target machine, NULL for nothing. Without one
-   (the runtime JIT's, the recompiler library's) LLVM keeps its own */
+   that one, the passes each function runs as it is emitted, NULL for none, and what is set on the pass builder's
+   options and on the target machine, NULL for nothing. Without one (the runtime JIT's, the recompiler library's)
+   LLVM keeps its own, and each function runs SNX_IR_CLEAN_PASSES */
 typedef struct SnxIrTuning {
     const char* pipeline;
     char opt; /* the level pipeline is for: a unit at another (a big function's O1) runs that level's default<O?> */
+    const char* clean;
     void (*builder)(LLVMPassBuilderOptionsRef options);
     void (*machine)(LLVMTargetMachineRef machine);
     /* every value the three above are made from, as text: what the unit cache keys objects with (unit_cache.c) */
     const char* text;
 } SnxIrTuning;
+
+/* Compile-time IR statistics. Counts describe emitted IR before LLVM's machine optimizations, not dynamic work. */
+typedef struct {
+    unsigned enabled : 1; /* the setting ir_stats (snx_ir_diagnostics) */
+    SnxU64 functions, promoted_functions, call_sites, fp_calls, vector_calls, guest_calls, indirect_calls;
+    SnxU64 sync_stores, sync_reloads, call_stores, store_bytes, reload_bytes;
+    SnxU64 edge_stores; /* stores of a block's first site made on the ways in the register is dirty on */
+    SnxU64 promoted_slots, memory_slots; /* registers a function accesses: made locals, left in the CPU structure */
+    SnxU64 lookups, polls, stale_checks, return_checks;
+} SnxIrStats;
 
 typedef struct SnxIr {
     LLVMContextRef ctx;
@@ -114,7 +146,23 @@ typedef struct SnxIr {
     LLVMBuilderRef b;
     LLVMTargetMachineRef tm;
     int windows;
+    int promote; /* ir_promote_registers at this level (O1 and above): at O0 SROA and mem2reg leave its slots on
+                    the stack */
     const SnxIrFeatures* features;
+    SnxIrStats stats;
+    SnxU64 dump_pc, dump_instruction_pc;
+    unsigned dump_function : 1, dump_active : 1; /* the setting ir_dump_pc's host diagnostics, never generated code */
+    /* tests and tools: snx_ir_emit runs ir_check_promoted on each function it promotes, which counts the problems it
+       finds in check_failures and describes the first in check_why */
+    unsigned check : 1;
+    unsigned long check_failures;
+    char check_why[256];
+    /* ir_promote.c's summaries of the guest functions this SnxIr promoted (an open-addressed table of summary_cap,
+       keyed by the function: one deleted from mod would have to leave it first, or a new function could take its
+       address), and the block of the function being emitted a direct call never runs (its entry at another address) */
+    void* summaries;
+    size_t summary_count, summary_cap;
+    LLVMBasicBlockRef entry_mismatch;
     LLVMTypeRef t_void, t_i1, t_i8, t_i16, t_i32, t_i64, t_i128, t_ptr, t_guest;
     /* the function being emitted: its CPU* and the guest memory base (u8* const M=c->mem) */
     LLVMValueRef fn, c, M;
@@ -147,6 +195,7 @@ typedef struct SnxIr {
 } SnxIr;
 
 void ir_state_invalidate(SnxIr* ir);
+void ir_vectors_invalidate(SnxIr* ir);
 void ir_registers_invalidate(SnxIr* ir);
 void ir_flags_invalidate(SnxIr* ir);
 LLVMValueRef ir_flag_read(SnxIr* ir, unsigned index);
@@ -163,6 +212,21 @@ int snx_ir_init(char* error, size_t error_size);
 void snx_ir_slp_vectorizer(int on);
 /* whether it runs: LLVM's own, on, until snx_ir_slp_vectorizer. The caches' keys carry it */
 int snx_ir_slp(void);
+/* Whether the generated code keeps FPSR's cumulative flags (IOC, DZC, OFC, UFC, IXC and QC) as the console raises
+   them (the setting fpsr_flags, on by default): off, the FP fast paths give the console's results and nothing else,
+   the host's IEEE arithmetic wherever the result is not a NaN, the flags only where the helpers run, and saturating
+   instructions leave QC alone. Once per process, before
+   any module is made; the caches' keys carry it */
+void snx_ir_fpsr_flags(int exact);
+int snx_ir_fpsr_exact(void);
+/* the settings ir_stats (each code unit's static IR counts in a recompile's log) and ir_dump_pc (hex: the function
+   there printed, its IR before and after the promotion), for the SnxIr made after */
+void snx_ir_diagnostics(int stats, const char* dump_pc);
+/* Whether the guest's loads and stores are volatile (the setting volatile_memory, off by default): on, LLVM keeps
+   each where the guest has it (ir_state.c's ir_rd). Once per process, before any module is made; the caches' keys
+   carry it */
+void snx_ir_volatile_memory(int on);
+int snx_ir_volatile(void);
 /* opt is the -O letter: 0,1,2,3,s,z */
 SnxIr* snx_ir_new(const char* name, char opt, char* error, size_t error_size);
 /* the same for code the JIT loader loads into this process (code_loader.h): the host's target, CPU and calling
@@ -183,12 +247,16 @@ int snx_ir_object(SnxIr* ir, char opt, unsigned char** data, size_t* size, char*
 /* What makes an object of a module besides its IR, LLVM, the target machine's triple, CPU and features, the -O letter
    and the tuning: new_ir's other target machine settings and what snx_ir_module_object does around LLVM's passes. The
    unit cache's key holds it (unit_cache.c), so a change there that changes the object of the same IR bumps it */
-#define SNX_IR_OBJECT_VERSION 1
+#define SNX_IR_OBJECT_VERSION 4
 /* The same for another module of the SnxIr's context, made with its target and data layout (the A32 executor's
    blocks, common/cpu/arm/exec.c): verified, optimized and compiled with its target machine. The module stays the
    caller's */
 int snx_ir_module_object(SnxIr* ir, LLVMModuleRef module, char opt, unsigned char** data, size_t* size, char* error,
                          size_t error_size);
+/* snx_ir_module_object's passes alone: the module verified and optimized as its object would be, and no code made
+   (tests/llvm_lowering.c reads what the emitters' IR becomes on targets this LLVM can't make code for with their
+   features). 0, or -1 with the reason in error */
+int snx_ir_module_optimize(SnxIr* ir, LLVMModuleRef module, char opt, char* error, size_t error_size);
 /* The runtime library (rtlib.c) as a host object file (malloc'd): its bitcode, embedded when the recompiler was
    built, compiled for this machine like the generated code */
 int snx_ir_rtlib_object_target(char opt, const char* triple, unsigned char** data, size_t* size,
@@ -206,6 +274,19 @@ void snx_ir_emit(SnxIr* ir, SnxCodegen* codegen, const SnxFunction* function);
 /* u64 name(CPU* c): one instruction at pc, for a guest with these A64 features (0: the Switch's; tests and audit
    tools) */
 LLVMValueRef snx_ir_static_step(SnxIr* ir, SnxU32 word, SnxU64 pc, SnxU64 features, const char* name);
+/* the emitted function's accesses to the registers in the CPU structure onto locals, which the CPU structure gets
+   back around every call and return (ir_promote.c). snx_ir_emit runs it at O1 and above */
+void ir_promote_registers(SnxIr* ir, LLVMValueRef fn);
+/* Checks a function ir_promote_registers promoted, before its cleanup (the locals still allocas), along every path:
+   every site finds each register it can see held in the CPU structure, and every read of a register finds its value
+   (ir_promote.c). Counts the problems in ir->check_failures, the first described in ir->check_why */
+void ir_check_promoted(SnxIr* ir, LLVMValueRef fn);
+/* the summaries ir_promote_registers made, freed (snx_ir_free does it) */
+void ir_summaries_free(SnxIr* ir);
+/* the promoted function's slots made SSA values and what that leaves trivial removed, as it is emitted (ir.c) */
+void ir_clean_function(SnxIr* ir, LLVMValueRef fn);
+/* Accumulates one emitted function's call counts when stats.enabled is set. */
+void ir_stats_function(SnxIr* ir, LLVMValueRef fn);
 /* Starts a function body: entry block, c and M */
 void snx_ir_begin(SnxIr* ir, LLVMValueRef function);
 
@@ -227,6 +308,8 @@ void ir_store(SnxIr* ir, LLVMValueRef value, LLVMValueRef pointer);
 LLVMValueRef ir_tag_cpu(SnxIr* ir, LLVMValueRef access);
 LLVMValueRef ir_tag_guest(SnxIr* ir, LLVMValueRef access);
 LLVMValueRef ir_cpu_load(SnxIr* ir, LLVMTypeRef type, size_t offset);
+/* iN */
+static inline LLVMTypeRef ir_int_type(SnxIr* ir, unsigned bits) { return LLVMIntTypeInContext(ir->ctx, bits); }
 void ir_cpu_store(SnxIr* ir, LLVMValueRef value, size_t offset);
 size_t ir_off_x(unsigned n);
 size_t ir_off_v(unsigned n);
@@ -262,6 +345,8 @@ LLVMValueRef ir_call(SnxIr* ir, LLVMValueRef function, LLVMValueRef* args, unsig
 LLVMValueRef ir_call_helper(SnxIr* ir, int id, LLVMValueRef* args, unsigned count);
 /* an out-of-line function of the runtime library (cpu_helpers.c, rtlib.c), declared on first use */
 LLVMValueRef ir_extern(SnxIr* ir, const char* name, LLVMTypeRef ret, LLVMTypeRef* params, unsigned count);
+/* the enum attribute name (no value) at index of function */
+void ir_attribute(SnxIr* ir, LLVMValueRef function, LLVMAttributeIndex index, const char* name);
 /* c->rt-><field>(args...) */
 LLVMValueRef ir_rt_call(SnxIr* ir, size_t offset, LLVMTypeRef ret, LLVMTypeRef* params, LLVMValueRef* args,
                         unsigned count);
@@ -284,6 +369,9 @@ void ir_yield(SnxIr* ir);                         /* YIELD() */
 /* Optional offline branch profile: entries are keyed by guest PC and exact word.
    No profile means the existing LLVM branch prediction stays unchanged. */
 void ir_profile_branch(SnxIr* ir, LLVMValueRef branch, SnxU64 pc, SnxU32 word);
+/* the setting ir_branch_profile: the file ir_profile_branch reads, once, at the first branch of a module made after
+   (NULL or "": none). Before any module is made */
+void snx_ir_branch_profile(const char* path);
 void ir_unlikely(SnxIr* ir, LLVMValueRef branch);
 void ir_likely(SnxIr* ir, LLVMValueRef branch);
 /* a call to an LLVM intrinsic, overloaded on type (NULL: not overloaded) */
@@ -291,6 +379,15 @@ LLVMValueRef ir_intrinsic(SnxIr* ir, const char* name, LLVMTypeRef type, LLVMVal
 /* memory effects of a declared function: none (pure), or only memory reached through its pointer arguments */
 void ir_pure(SnxIr* ir, LLVMValueRef function);
 void ir_argmem(SnxIr* ir, LLVMValueRef function);
+/* memory(none) alone: a call whose effect is invisible to this module but which must not be deleted, unlike
+   ir_pure's, whose willreturn lets LLVM remove it when its result goes unused (snx_fp_env) */
+void ir_no_memory(SnxIr* ir, LLVMValueRef function);
+/* a helper that takes c but touches none of its registers (X, SP, NZCV, V), only FPCR, FPSR or the exclusive
+   monitor: ir_promote_registers needs the CPU structure to hold none of them around its calls */
+void ir_noregs(SnxIr* ir, LLVMValueRef function);
+/* a helper that is not given c and reaches no part of the CPU structure, only guest memory through M (DC ZVA's):
+   ir_promote_registers makes no site of its calls, as of a guest store */
+void ir_nocpu(SnxIr* ir, LLVMValueRef function);
 /* if (condition) { then() } else { otherwise() }: blocks positioned by the caller */
 LLVMBasicBlockRef ir_block(SnxIr* ir, const char* name);
 /* a stack slot in the entry block, as a C local whose address is taken */

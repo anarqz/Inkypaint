@@ -8,6 +8,7 @@
 #include "common/cpu/recompiler/codegen.h"
 #include "nx/loader/codegen_view.h"
 #include <fenv.h>
+#include <llvm/Config/llvm-config.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -275,7 +276,11 @@ static const SnxU32 g_words[] = {
     0x4E22CC20UL, /* FMLA V0.4S,V1.4S,V2.4S: QNaN addend with inf*0, fused overflow cancelled; FPSR's NZCV, QC kept. */
     0x6E20D400UL, /* FADDP V0.4S,V0.4S,V0.4S: tie to even, SNaN priority, the destination its own source. */
     0x6E61D820UL, /* UCVTF V0.2D,V1.2D: lanes that fit, 0 is +0 under round toward minus infinity. */
-    0x6E21D820UL  /* UCVTF V0.4S,V1.4S: the same for singles. */
+    0x6E21D820UL, /* UCVTF V0.4S,V1.4S: the same for singles. */
+    0x7EA1D820UL, /* FRSQRTE S0,S1: an even exponent's estimate, the upper lanes cleared. */
+    0x4EA1D820UL, /* FRECPE V0.4S,V1.4S under FZ: the estimates of normals, the smallest normal's of 2^126. */
+    0x6E218820UL, /* FRINTA V0.4S,V1.4S: ties away from zero, a tie's neighbours, -0.5 to -1. */
+    0x1E664020UL  /* FRINTA D0,D1: the half's predecessor rounds to +0. */
 };
 #define WORDS (sizeof(g_words) / sizeof(g_words[0]))
 
@@ -501,6 +506,26 @@ static void setup(unsigned i, CPU* c, unsigned char* memory) {
             SNX_VSET_S(c->v[1], 2, 0xFFFFFF);
             SNX_VSET_S(c->v[1], 3, 0x800000);
             break;
+        /* FRSQRTE and FRECPE's fast paths, which must not depend on the host's rounding mode */
+        case 51:
+            SNX_VSET_S(c->v[0], 2, 0x12345678);
+            SNX_VSET_S(c->v[1], 0, 0x40800001);
+            break;
+        case 52:
+            c->fpcr = 0x1000000;
+            SNX_VSET_S(c->v[1], 0, 0x3FC00000);
+            SNX_VSET_S(c->v[1], 1, 0xC2F6E979);
+            SNX_VSET_S(c->v[1], 2, 0x00800000);
+            SNX_VSET_S(c->v[1], 3, 0x7E7FFFFF);
+            break;
+        /* FRINTA's, the same */
+        case 53:
+            SNX_VSET_S(c->v[1], 0, 0xC0200000);
+            SNX_VSET_S(c->v[1], 1, 0x3EFFFFFF);
+            SNX_VSET_S(c->v[1], 2, 0x4AFFFFFF);
+            SNX_VSET_S(c->v[1], 3, 0xBF000000);
+            break;
+        case 54: SNX_VSET_D(c->v[1], 0, 0x3FDFFFFFFFFFFFFFULL); break;
         default: break;
     }
 }
@@ -604,6 +629,14 @@ static int verify(unsigned i, const CPU* c, const unsigned char* memory) {
         case 50:
             ok = SNX_VD(c->v[0], 0) == 0x3F80000000000000ULL && SNX_VD(c->v[0], 1) == 0x4B0000004B7FFFFFULL && !c->fpsr;
             break;
+        case 51: ok = SNX_VD(c->v[0], 0) == 0x3EFF8000ULL && !SNX_VD(c->v[0], 1) && !c->fpsr; break;
+        case 52:
+            ok = SNX_VD(c->v[0], 0) == 0xBC0500003F2A8000ULL && SNX_VD(c->v[0], 1) == 0x008000007E7F8000ULL && !c->fpsr;
+            break;
+        case 53:
+            ok = SNX_VD(c->v[0], 0) == 0x00000000C0400000ULL && SNX_VD(c->v[0], 1) == 0xBF8000004B000000ULL && !c->fpsr;
+            break;
+        case 54: ok = !SNX_VD(c->v[0], 0) && !SNX_VD(c->v[0], 1) && !c->fpsr; break;
         default: break;
     }
     return ok;
@@ -666,7 +699,8 @@ static void semantics_test(void) {
 }
 
 /* A loop of generated code runs with CPU.poll set: its backward branch calls rt->poll, the runtime's chance to take
-   the core from a thread that makes no SVC, and the loop still runs to its end; without the flag it never polls */
+   the core from a thread that makes no SVC, then calls the function again at the loop's head (its entry mismatch and
+   dispatch block), and the loop still runs to its end with the registers it had; without the flag it never polls */
 static void on_poll(CPU* c) {
     ++g_polls;
     __atomic_store_n(&c->poll, 0, __ATOMIC_RELAXED);
@@ -684,12 +718,14 @@ static int run_loop(GuestFn f, u64 count, u32 flag) {
     c.poll = flag;
     g_polls = 0;
     f(&c, SNX_CODE_BASE);
-    return c.x[0] == 0 && c.pc == 0x2000 ? g_polls : -1;
+    return c.x[0] == 0 && c.x[1] == count && c.pc == 0x2000 ? g_polls : -1;
 }
 
 static void poll_test(void) {
-    static const SnxU32 words[] = {0xF1000400UL,  /* SUBS X0,X0,#1 */
-                                   0x54FFFFE1UL,  /* B.NE back to it */
+    static const SnxU32 words[] = {0xD2800001UL,  /* MOV X1,#0 */
+                                   0x91000421UL,  /* ADD X1,X1,#1: the loop's head, not the function's start */
+                                   0xF1000400UL,  /* SUBS X0,X0,#1 */
+                                   0x54FFFFC1UL,  /* B.NE back to the ADD */
                                    0xD65F03C0UL}; /* RET */
     unsigned char image[sizeof(words)];
     SnxProgram program;
@@ -730,6 +766,185 @@ static void poll_test(void) {
     snx_codegen_free(&codegen);
 }
 
+/* the allocas left in fn (the registers' slots, until ir_clean_function makes them SSA values), or with named the blocks
+   and instructions that keep a name (whose order in the bitcode SROA's names leave different from run to run) */
+static int left_over(LLVMValueRef fn, int named) {
+    int count = 0;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        size_t length = 0;
+        (void)LLVMGetValueName2(LLVMBasicBlockAsValue(bb), &length);
+        count += named && length;
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            length = 0;
+            (void)LLVMGetValueName2(inst, &length);
+            if (named ? length != 0 : LLVMIsAAllocaInst(inst) != NULL) ++count;
+        }
+    }
+    return count;
+}
+
+/* A function comes out of snx_ir_emit at O2 cleaned: its registers' slots SSA values, and no local name in it. The loop's
+   head is not its start, so it has a dispatch block and a poll */
+static void clean_test(void) {
+    static const SnxU32 words[] = {0xD2800062UL,  /* MOV X2,#3 */
+                                   0x91000421UL,  /* ADD X1,X1,#1, the loop's head */
+                                   0xF1000400UL,  /* SUBS X0,X0,#1 */
+                                   0x54FFFFC1UL,  /* B.NE back to the ADD */
+                                   0x8B020021UL,  /* ADD X1,X1,X2 */
+                                   0xD65F03C0UL}; /* RET */
+    unsigned char image[sizeof(words)];
+    SnxProgram program;
+    SnxModuleImage module;
+    SnxCodegen codegen;
+    SnxFde range;
+    const SnxFunction* function;
+    LlvmSteps steps;
+    char error[1024];
+    size_t i, index;
+    int left;
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); ++i) put32(image, i * 4, words[i]);
+    setup_program(&program, &module, image, sizeof(image));
+    range.start = 0;
+    range.size = sizeof(image);
+    module.fde = &range;
+    module.fde_count = 1;
+    check(!snx_nx_codegen_analyze(&codegen, &program, NULL, 0, 1), "analyze the counting loop");
+    function = snx_codegen_function(&codegen, SNX_CODE_BASE);
+    check(function != NULL && function->leader_count > 1, "the counting loop is one function, entered by dispatch");
+    if (function && !llvm_steps_begin(&steps, 1, 0, error, sizeof(error))) {
+        index = llvm_steps_add_function(&steps, &codegen, function);
+        left = left_over(steps.fns[index], 0);
+#if LLVM_VERSION_MAJOR >= 20
+        if (left) fprintf(stderr, "clean: %d allocas left in the emitted function\n", left);
+        check(left == 0, "the function is emitted with its registers' slots made SSA values");
+#else /* no LLVMRunPassesOnFunction: the slots are the unit pipeline's to make SSA values */
+        printf("clean: LLVM %s, %d allocas left in the emitted function for its unit's pipeline\n", LLVM_VERSION_STRING,
+               left);
+        check(left > 0, "before LLVM 20 the function is emitted as it was promoted");
+#endif
+        left = left_over(steps.fns[index], 1);
+        if (left) fprintf(stderr, "clean: %d named blocks and instructions in the emitted function\n", left);
+        check(left == 0, "the emitted function keeps no local name, its bitcode the same in every run");
+        llvm_steps_end(&steps);
+    } else if (function) {
+        fprintf(stderr, "%s\n", error);
+        check(0, "start the counting loop's module");
+    }
+    snx_codegen_free(&codegen);
+}
+
+/* the loads and stores of a promoted register (X, SP, NZCV, V, FPCR, FPSR) of the CPU structure in the blocks of fn
+   that call callee: the copies ir_promote_registers puts around a site */
+static int copies_around(LLVMValueRef fn, const char* callee) {
+    LLVMValueRef c = LLVMGetParam(fn, 0);
+    size_t want = strlen(callee);
+    int count = 0;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        int calls = 0, copies = 0;
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            if (LLVMIsACallInst(inst)) {
+                LLVMValueRef f = LLVMGetCalledValue(inst);
+                size_t n = 0;
+                const char* name = f && LLVMIsAFunction(f) ? LLVMGetValueName2(f, &n) : "";
+                calls += n == want && !memcmp(name, callee, n);
+            } else if (LLVMIsALoadInst(inst) || LLVMIsAStoreInst(inst)) {
+                LLVMValueRef p = LLVMGetOperand(inst, LLVMIsAStoreInst(inst) ? 1 : 0);
+                size_t at;
+                if (p == c)
+                    at = 0;
+                else if (LLVMIsAGetElementPtrInst(p) && LLVMGetOperand(p, 0) == c && LLVMGetNumOperands(p) == 2 &&
+                         LLVMIsAConstantInt(LLVMGetOperand(p, 1)))
+                    at = (size_t)LLVMConstIntGetZExtValue(LLVMGetOperand(p, 1));
+                else
+                    continue;
+                copies += at < offsetof(CPU, tpidr) && (at < offsetof(CPU, pc) || at >= offsetof(CPU, n));
+            }
+        }
+        if (calls) count += copies;
+    }
+    return count;
+}
+
+/* DC ZVA's helper touches no register (it takes M and the address), so a memset loop of DC ZVA keeps its registers
+   in SSA values: no copy to or from the CPU structure around the helper's call. The loop then zeroes the blocks and
+   leaves the registers and flags as the instructions say */
+static void zva_test(void) {
+    static const SnxU32 words[] = {0xD2820001UL,  /* MOV X1,#0x1000 */
+                                   0xD2800065UL,  /* MOV X5,#3 */
+                                   0xD50B7421UL,  /* DC ZVA,X1: the loop's head */
+                                   0x91010021UL,  /* ADD X1,X1,#64 */
+                                   0x92403821UL,  /* AND X1,X1,#0x7FFF */
+                                   0xCA0100A5UL,  /* EOR X5,X5,X1 */
+                                   0x8B0500C6UL,  /* ADD X6,X6,X5 */
+                                   0xF1000400UL,  /* SUBS X0,X0,#1 */
+                                   0x54FFFF41UL,  /* B.NE back to the DC ZVA */
+                                   0xD65F03C0UL}; /* RET */
+    unsigned char memory[0x8000], expected[0x8000], image[sizeof(words)];
+    SnxProgram program;
+    SnxModuleImage module;
+    SnxCodegen codegen;
+    SnxFde range;
+    const SnxFunction* function;
+    LlvmSteps steps;
+    char error[1024];
+    size_t i, index;
+    int copies;
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); ++i) put32(image, i * 4, words[i]);
+    setup_program(&program, &module, image, sizeof(image));
+    range.start = 0;
+    range.size = sizeof(image);
+    module.fde = &range;
+    module.fde_count = 1;
+    check(!snx_nx_codegen_analyze(&codegen, &program, NULL, 0, 1), "analyze the DC ZVA loop");
+    function = snx_codegen_function(&codegen, SNX_CODE_BASE);
+    check(function != NULL, "the DC ZVA loop is one function");
+    if (function && !llvm_steps_begin(&steps, 1, 0, error, sizeof(error))) {
+        index = llvm_steps_add_function(&steps, &codegen, function);
+        copies = copies_around(steps.fns[index], "dc_zva");
+        if (copies) fprintf(stderr, "dc zva: %d register copies in the blocks that call its helper\n", copies);
+        check(copies == 0, "a DC ZVA loop keeps its registers out of the CPU structure around the helper");
+        if (!llvm_steps_load(&steps, error, sizeof(error))) {
+            GuestFn f = (GuestFn)(void (*)(void))steps.steps[index];
+            CPU c = {0};
+            RtAPI rt = {0};
+            u64 x1 = 0x1000, x5 = 3, x6 = 7, n;
+            rt.poll = on_poll;
+            rt.undef = undefined;
+            memset(memory, 0xA5, sizeof(memory));
+            memset(expected, 0xA5, sizeof(expected));
+            c.rt = &rt;
+            c.mem = memory;
+            c.x[0] = 1000; /* more blocks than the 0x8000 bytes hold: the address wraps */
+            c.x[6] = x6;
+            c.x[30] = 0x2000;
+            for (n = 0; n < 1000; ++n) {
+                memset(expected + (x1 & ~(u64)63), 0, 64);
+                x1 = (x1 + 64) & 0x7FFF;
+                x5 ^= x1;
+                x6 += x5;
+            }
+            f(&c, SNX_CODE_BASE);
+            if (c.x[1] != x1 || c.x[5] != x5 || c.x[6] != x6 || c.x[0] != 0)
+                fprintf(stderr, "dc zva: x0 %llx x1 %llx x5 %llx x6 %llx, expected 0 %llx %llx %llx\n",
+                        (unsigned long long)c.x[0], (unsigned long long)c.x[1], (unsigned long long)c.x[5],
+                        (unsigned long long)c.x[6], (unsigned long long)x1, (unsigned long long)x5,
+                        (unsigned long long)x6);
+            check(c.x[0] == 0 && c.x[1] == x1 && c.x[5] == x5 && c.x[6] == x6 && c.pc == 0x2000,
+                  "the DC ZVA loop ends with the registers its instructions give");
+            check(c.n == 0 && c.z == 1 && c.cf == 1 && c.vf == 0, "the DC ZVA loop ends with SUBS 1-1's flags");
+            check(!memcmp(memory, expected, sizeof(memory)), "the DC ZVA loop zeroes its blocks and nothing else");
+        } else {
+            fprintf(stderr, "%s\n", error);
+            check(0, "compile and load the DC ZVA loop");
+        }
+        llvm_steps_end(&steps);
+    } else if (function) {
+        fprintf(stderr, "%s\n", error);
+        check(0, "start the DC ZVA loop's module");
+    }
+    snx_codegen_free(&codegen);
+}
+
 int main(void) {
     decoder_test();
     analysis_test();
@@ -738,6 +953,8 @@ int main(void) {
     large_range_test();
     semantics_test();
     poll_test();
+    clean_test();
+    zva_test();
     printf("Native codegen: %s\n", failures ? "FAILED" : "passed");
     return failures != 0;
 }

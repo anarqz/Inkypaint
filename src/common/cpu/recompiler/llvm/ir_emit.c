@@ -12,7 +12,11 @@ LLVMValueRef ir_i32(SnxIr* ir, SnxU32 v) { return LLVMConstInt(ir->t_i32, v, 0);
 LLVMValueRef ir_i64(SnxIr* ir, SnxU64 v) { return LLVMConstInt(ir->t_i64, v, 0); }
 
 LLVMValueRef ir_cast(SnxIr* ir, LLVMValueRef v, LLVMTypeRef to, int is_signed) {
-    unsigned from = LLVMGetIntTypeWidth(LLVMTypeOf(v)), width = LLVMGetIntTypeWidth(to);
+    LLVMTypeRef source = LLVMTypeOf(v);
+    if (source == to) return v;
+    LLVMTypeRef source_lane = LLVMGetTypeKind(source) == LLVMVectorTypeKind ? LLVMGetElementType(source) : source;
+    LLVMTypeRef target_lane = LLVMGetTypeKind(to) == LLVMVectorTypeKind ? LLVMGetElementType(to) : to;
+    unsigned from = LLVMGetIntTypeWidth(source_lane), width = LLVMGetIntTypeWidth(target_lane);
     if (from == width) return v;
     if (from > width) return LLVMBuildTrunc(ir->b, v, to, "");
     return is_signed ? LLVMBuildSExt(ir->b, v, to, "") : LLVMBuildZExt(ir->b, v, to, "");
@@ -23,7 +27,7 @@ LLVMValueRef ir_bool32(SnxIr* ir, LLVMValueRef condition) { return LLVMBuildZExt
 
 /* ---- functions and calls ---- */
 
-static void attribute(SnxIr* ir, LLVMValueRef function, LLVMAttributeIndex index, const char* name) {
+void ir_attribute(SnxIr* ir, LLVMValueRef function, LLVMAttributeIndex index, const char* name) {
     unsigned kind = LLVMGetEnumAttributeKindForName(name, strlen(name));
     LLVMAddAttributeAtIndex(function, index, LLVMCreateEnumAttribute(ir->ctx, kind, 0));
 }
@@ -39,7 +43,7 @@ LLVMValueRef ir_extern(SnxIr* ir, const char* name, LLVMTypeRef ret, LLVMTypeRef
     function = LLVMAddFunction(ir->mod, name, LLVMFunctionType(ret, params, count, 0));
     /* -fvisibility=hidden: everything the module links is local to it */
     LLVMSetVisibility(function, LLVMHiddenVisibility);
-    attribute(ir, function, LLVMAttributeFunctionIndex, "nounwind");
+    ir_attribute(ir, function, LLVMAttributeFunctionIndex, "nounwind");
     return function;
 }
 
@@ -56,9 +60,9 @@ size_t ir_off_poll(void) { return offsetof(CPU, poll); }
 
 LLVMValueRef ir_rt_call(SnxIr* ir, size_t offset, LLVMTypeRef ret, LLVMTypeRef* params, LLVMValueRef* args,
                         unsigned count) {
-    LLVMValueRef index = ir_i64(ir, offset), slot, callee;
-    slot = LLVMBuildInBoundsGEP2(ir->b, ir->t_i8, rt_pointer(ir), &index, 1, "");
-    callee = ir_load(ir, ir->t_ptr, slot);
+    LLVMValueRef index = ir_i64(ir, offset);
+    LLVMValueRef slot = LLVMBuildInBoundsGEP2(ir->b, ir->t_i8, rt_pointer(ir), &index, 1, "");
+    LLVMValueRef callee = ir_load(ir, ir->t_ptr, slot);
     ir_state_invalidate(ir);
     return LLVMBuildCall2(ir->b, LLVMFunctionType(ret, params, count, 0), callee, args, count, "");
 }
@@ -149,6 +153,40 @@ static void memory_effects(SnxIr* ir, LLVMValueRef function, unsigned value) {
 }
 void ir_pure(SnxIr* ir, LLVMValueRef function) { memory_effects(ir, function, 0); }
 void ir_argmem(SnxIr* ir, LLVMValueRef function) { memory_effects(ir, function, 3); }
+void ir_no_memory(SnxIr* ir, LLVMValueRef function) {
+    unsigned kind = LLVMGetEnumAttributeKindForName("memory", 6);
+    LLVMAddAttributeAtIndex(function, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(ir->ctx, kind, 0));
+}
+void ir_noregs(SnxIr* ir, LLVMValueRef function) {
+    LLVMAddAttributeAtIndex(function, LLVMAttributeFunctionIndex,
+                            LLVMCreateStringAttribute(ir->ctx, "snx-noregs", 10, "", 0));
+}
+void ir_nocpu(SnxIr* ir, LLVMValueRef function) {
+    LLVMAddAttributeAtIndex(function, LLVMAttributeFunctionIndex,
+                            LLVMCreateStringAttribute(ir->ctx, "snx-nocpu", 9, "", 0));
+}
+
+void ir_stats_function(SnxIr* ir, LLVMValueRef fn) {
+    if (!ir->stats.enabled) return;
+    ++ir->stats.functions;
+    for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(fn); block; block = LLVMGetNextBasicBlock(block))
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst; inst = LLVMGetNextInstruction(inst)) {
+            if (!LLVMIsACallInst(inst)) continue;
+            LLVMValueRef callee = LLVMGetCalledValue(inst);
+            if (LLVMIsAFunction(callee) && LLVMGetIntrinsicID(callee)) continue;
+            ++ir->stats.call_sites;
+            if (!LLVMIsAFunction(callee)) {
+                ++ir->stats.indirect_calls;
+                continue;
+            }
+            size_t length;
+            const char* name = LLVMGetValueName2(callee, &length);
+            if (length >= 7 && !memcmp(name, "snx_fp_", 7)) ++ir->stats.fp_calls;
+            else if (length >= 8 && !memcmp(name, "snx_vec_", 8)) ++ir->stats.vector_calls;
+            else if ((length >= 2 && !memcmp(name, "F_", 2)) ||
+                     (length >= 8 && !memcmp(name, "snx_aot_", 8))) ++ir->stats.guest_calls;
+        }
+}
 
 LLVMBasicBlockRef ir_block(SnxIr* ir, const char* name) { return LLVMAppendBasicBlockInContext(ir->ctx, ir->fn, name); }
 
@@ -162,18 +200,18 @@ LLVMBasicBlockRef ir_block(SnxIr* ir, const char* name) { return LLVMAppendBasic
    loads the old value again. Every emitter writes all of a local before reading it, so the zero folds away */
 LLVMValueRef ir_local(SnxIr* ir, LLVMTypeRef type) {
     LLVMBasicBlockRef here = LLVMGetInsertBlock(ir->b), entry = LLVMGetEntryBasicBlock(ir->fn);
-    LLVMValueRef first = LLVMGetFirstInstruction(entry), slot, zero;
+    LLVMValueRef first = LLVMGetFirstInstruction(entry);
     unsigned long size = (unsigned long)LLVMABISizeOfType(LLVMGetModuleDataLayout(ir->mod), type);
     char name[32];
     if (first)
         LLVMPositionBuilderBefore(ir->b, first);
     else
         LLVMPositionBuilderAtEnd(ir->b, entry);
-    slot = LLVMBuildAlloca(ir->b, type, "");
+    LLVMValueRef slot = LLVMBuildAlloca(ir->b, type, "");
     LLVMSetAlignment(slot, 8);
     LLVMPositionBuilderAtEnd(ir->b, here);
     sprintf(name, "snx_zero%lu", size); /* one per size in each module */
-    zero = LLVMGetNamedGlobal(ir->mod, name);
+    LLVMValueRef zero = LLVMGetNamedGlobal(ir->mod, name);
     if (!zero) {
         LLVMTypeRef bytes = LLVMArrayType(ir->t_i8, (unsigned)size);
         zero = LLVMAddGlobal(ir->mod, bytes, name);

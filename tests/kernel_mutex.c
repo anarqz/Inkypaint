@@ -19,7 +19,18 @@ void logf_(int lvl, const char* fmt, ...) {
 }
 u64 plat_ns(void) { return 0; }
 void kobj_ref(KObj* o) { (void)o; }
+/* a restored thread's wait (sync_resume), which nothing here does */
+const SnxArmModule* g_arm_mod;
+u64 guest_ns(void) { return 0; }
+KObj* kobj_at(u32 id) {
+    (void)id;
+    return NULL;
+}
 void kobj_unref(KObj* o) { (void)o; }
+/* kernel.c's, for the threads a join waits on: signaled once exited */
+int kobj_waitable(const KObj* o) { return o->type == KO_EVENT || o->type == KO_THREAD || o->type == KO_PROCESS; }
+int kobj_signaled(const KObj* o) { return o->type == KO_THREAD && ((const KThread*)o)->state == 2; }
+u32 kobj_id(const KObj* o) { return (u32)(size_t)o; } /* tells the test's objects apart */
 void waiter_add(KObj* o, KThread* t) {
     (void)o;
     (void)t;
@@ -30,10 +41,13 @@ void waiter_del(KObj* o, KThread* t) {
 }
 static unsigned g_slept;
 static u64 g_joining;
+static KThread* g_ends[2]; /* the threads a join's sleep sees exit */
 int sleep_nl(KThread* t, i64 timeout) {
     (void)timeout;
     g_slept++;
     g_joining = t->wait_tid;
+    for (int i = 0; i < 2; i++)
+        if (g_ends[i]) g_ends[i]->state = 2;
     return 1;
 }
 /* the word at g_watch when a thread is woken */
@@ -45,19 +59,17 @@ void wake(KThread* t, int result) {
     if (g_watch) g_watched = snx_ld_le32(g_mem + g_watch);
 }
 void core_set_prio(KThread* t, int prio) { t->prio = prio; }
+void klock_unlock(void) {}
 
 enum { SNX_KMT_THREADS = 6, SNX_KMT_HANDLE = 0x100 };
-static KThread snx_kmt_thread[SNX_KMT_THREADS];
+/* the threads are the pool's first slots, where the kernel's lists find them (kt_at) */
+#define snx_kmt_thread (g_hle.thread.threads)
 KObj* h_get_nl(u32 h) {
     u32 i = h - SNX_KMT_HANDLE;
     return i < SNX_KMT_THREADS ? &snx_kmt_thread[i].o : NULL;
 }
 static u32 handle(KThread* t) { return SNX_KMT_HANDLE + (u32)(t - snx_kmt_thread); }
 /* ends once the waiter sleeps, like a joined thread */
-static int ended_after_a_sleep(KObj* o) {
-    (void)o;
-    return g_slept > 0;
-}
 
 static unsigned checks, failures;
 #define CHECK(expr, ...)                                                                                               \
@@ -77,7 +89,9 @@ static const int start_prio[] = {46, 44, 45, 40, 50, 30};
 static KThread* reset(const int* prio) {
     memset(snx_kmt_thread, 0, sizeof snx_kmt_thread);
     memset(g_mem, 0, 0x1000);
-    g_hle.sync.mwait = NULL;
+    memset(g_host.thread.handed, 0, sizeof g_host.thread.handed);
+    g_hle.sync.mwait = 0;
+    memset(g_hle.sync.cvwait, 0, sizeof g_hle.sync.cvwait);
     for (int i = 0; i < SNX_KMT_THREADS; i++) {
         snx_kmt_thread[i].o.type = KO_THREAD;
         snx_kmt_thread[i].prio = snx_kmt_thread[i].base_prio = prio[i];
@@ -94,10 +108,6 @@ static void lock(KThread* t, KThread* owner, u64 addr) {
     CHECK(svc_arbitrate_lock(t, handle(owner), addr, handle(t)) == 0, "lock");
 }
 
-int kobj_never_signaled(KObj* o) {
-    (void)o;
-    return 0;
-}
 void pm_init(PMutex* m) { (void)m; }
 
 int main(void) {
@@ -126,7 +136,7 @@ int main(void) {
     svc_arbitrate_unlock(SNX_KMT_M);
     CHECK(e->woken && !b->woken && word(SNX_KMT_M) == (handle(e) | HANDLE_WAIT), "40 takes it, 44 still waits: word %x",
           word(SNX_KMT_M));
-    CHECK(b->lock_owner == e && a->prio == 46 && e->prio == 40, "44 now waits for 40; old owner at %d", a->prio);
+    CHECK(b->lock_owner == kt_ix(e) && a->prio == 46 && e->prio == 40, "44 now waits for 40; old owner at %d", a->prio);
 
     /* a chain: the owner waits on a mutex of its own, so its owner inherits too */
     t = reset((const int[]){46, 44, 45, 40, 50, 30});
@@ -156,7 +166,7 @@ int main(void) {
     u32 held = handle(a);
     snx_st_le32(g_mem + SNX_KMT_M, held);
     svc_signal_cv(SNX_KMT_CV, 1);
-    CHECK(b->wait_kind == 2 && b->lock_owner == a && a->prio == 44, "signalled into a held mutex: owner at %d",
+    CHECK(b->wait_kind == 2 && b->lock_owner == kt_ix(a) && a->prio == 44, "signalled into a held mutex: owner at %d",
           a->prio);
 
     /* the condition variable is marked before its mutex changes hands */
@@ -169,11 +179,67 @@ int main(void) {
           "the mutex went to its waiter (word %x) with the condition variable at %u", word(SNX_KMT_M), g_watched);
     g_watch = 0;
 
+    /* A mutex the kernel handed to a thread that has yet to run: a thread that comes for it then (late) would on the
+       console have come after that owner's turn, so a waiter a condition variable's signal moves here goes ahead of
+       it, and a pool that signals one waiter only when it gets back its first free item loses no wake. w waits on the
+       condition variable; x gets the mutex from s's unlock; d comes while x has yet to run; x runs, signals w and
+       unlocks */
+    t = reset((const int[]){46, 46, 46, 46, 50, 30});
+    KThread *s = &t[0], *x = &t[1], *dl = &t[2], *w = &t[3];
+    mine = handle(w);
+    snx_st_le32(g_mem + SNX_KMT_M, mine);
+    CHECK(svc_wait_cv(w, SNX_KMT_M, SNX_KMT_CV, handle(w), -1) == 0, "w waits on the condition variable");
+    held = handle(s);
+    snx_st_le32(g_mem + SNX_KMT_M, held);
+    lock(x, s, SNX_KMT_M);
+    svc_arbitrate_unlock(SNX_KMT_M);
+    CHECK(x->woken && word(SNX_KMT_M) == handle(x), "s hands the mutex to x: word %x", word(SNX_KMT_M));
+    lock(dl, x, SNX_KMT_M);
+    sync_owner_runs(x);
+    svc_signal_cv(SNX_KMT_CV, 1);
+    CHECK(w->wait_kind == 2 && w->lock_owner == kt_ix(x), "w signalled into the mutex x holds: kind %d", w->wait_kind);
+    svc_arbitrate_unlock(SNX_KMT_M);
+    CHECK(w->woken && !dl->woken && word(SNX_KMT_M) == (handle(w) | HANDLE_WAIT) && dl->lock_owner == kt_ix(w),
+          "the signalled waiter first, the late one after it: word %x", word(SNX_KMT_M));
+
+    /* one that came while the owner ran keeps its place ahead of a waiter signalled after it, as on the console */
+    t = reset((const int[]){46, 46, 46, 46, 50, 30});
+    s = &t[0], x = &t[1], dl = &t[2], w = &t[3];
+    mine = handle(w);
+    snx_st_le32(g_mem + SNX_KMT_M, mine);
+    CHECK(svc_wait_cv(w, SNX_KMT_M, SNX_KMT_CV, handle(w), -1) == 0, "w waits on the condition variable");
+    held = handle(s);
+    snx_st_le32(g_mem + SNX_KMT_M, held);
+    lock(x, s, SNX_KMT_M);
+    svc_arbitrate_unlock(SNX_KMT_M);
+    sync_owner_runs(x);
+    lock(dl, x, SNX_KMT_M);
+    svc_signal_cv(SNX_KMT_CV, 1);
+    svc_arbitrate_unlock(SNX_KMT_M);
+    CHECK(dl->woken && !w->woken && word(SNX_KMT_M) == (handle(dl) | HANDLE_WAIT), "the earlier waiter first: word %x",
+          word(SNX_KMT_M));
+
+    /* and priority still comes first: a late waiter of better priority goes ahead of a signalled one */
+    t = reset((const int[]){46, 46, 44, 46, 50, 30});
+    s = &t[0], x = &t[1], dl = &t[2], w = &t[3];
+    mine = handle(w);
+    snx_st_le32(g_mem + SNX_KMT_M, mine);
+    CHECK(svc_wait_cv(w, SNX_KMT_M, SNX_KMT_CV, handle(w), -1) == 0, "w waits on the condition variable");
+    held = handle(s);
+    snx_st_le32(g_mem + SNX_KMT_M, held);
+    lock(x, s, SNX_KMT_M);
+    svc_arbitrate_unlock(SNX_KMT_M);
+    lock(dl, x, SNX_KMT_M);
+    sync_owner_runs(x);
+    svc_signal_cv(SNX_KMT_CV, 1);
+    svc_arbitrate_unlock(SNX_KMT_M);
+    CHECK(dl->woken && !w->woken, "44 late ahead of 46 signalled: %d %d", dl->woken, w->woken);
+
     /* a join: the thread dump names the thread waited for */
     t = reset(start_prio);
     a = &t[0], b = &t[1];
     b->id = 82;
-    b->o.is_signaled = ended_after_a_sleep;
+    g_ends[0] = b;
     u32 joined = handle(b), at = 9;
     snx_st_le32(g_mem + 0x400, joined);
     g_slept = 0;
@@ -185,13 +251,14 @@ int main(void) {
     t = reset(start_prio);
     a = &t[0], b = &t[1];
     b->id = 83;
-    b->o.is_signaled = ended_after_a_sleep;
-    t[2].o.is_signaled = ended_after_a_sleep;
+    g_ends[0] = b;
+    g_ends[1] = &t[2];
     u32 two[2] = {handle(b), handle(&t[2])};
     snx_st_le32(g_mem + 0x400, two[0]), snx_st_le32(g_mem + 0x404, two[1]);
     g_slept = 0;
     CHECK(svc_wait_sync(a, 0x400, 2, -1, &at) == 0 && at == 0 && g_joining == 83, "join of two: thread %lu",
           (unsigned long)g_joining);
+    g_ends[0] = g_ends[1] = NULL;
 
     /* ArbitrateLock answers as the console: a word that changed meanwhile succeeds without a wait, an owner handle
        that names no thread (the current-thread pseudo-handle, a closed handle) is InvalidHandle, and the address must
@@ -252,6 +319,38 @@ int main(void) {
         t[0].woken = 0;
         CHECK(svc_signal_addr(SNX_KMT_ARB, 2, 5, 1) == R_BADSTATE && !t[0].woken && word(SNX_KMT_ARB) == 7,
               "another value: InvalidState, nobody woken");
+    }
+
+    /* WaitIfEqual64 (type 3): the 8-byte-aligned doubleword against all 64 bits of the value, then the wait and the wakes
+       of WaitIfEqual. The console checks the address, its alignment (8 for type 3), then the type */
+    {
+        enum { SNX_KMT_ARB64 = 0x600 };
+        u64 word64 = 0x100000005ull;
+        t = reset(start_prio);
+        memset(g_hle.sync.arbwait, 0, sizeof g_hle.sync.arbwait);
+        snx_st_le64(g_mem + SNX_KMT_ARB64, word64);
+        CHECK(svc_wait_addr(&t[0], SNX_KMT_ARB64, 3, 5, -1) == R_BADSTATE && !g_hle.sync.arbwait[bucket(SNX_KMT_ARB64)],
+              "the low half equal, the high half not: InvalidState");
+        CHECK(svc_wait_addr(&t[0], SNX_KMT_ARB64, 3, 0x100000005ll, 0) == R_TIMEOUT, "equal, no timeout: TimedOut");
+        CHECK(svc_wait_addr(&t[0], SNX_KMT_ARB64 + 4, 3, 0x100000005ll, -1) == R_BADADDR,
+              "4-byte aligned: InvalidAddress");
+        CHECK(svc_wait_addr(&t[0], SNX_KMT_ARB64 + 4, 2, 1, -1) == 0, "4-byte aligned is enough for WaitIfEqual");
+        memset(g_hle.sync.arbwait, 0, sizeof g_hle.sync.arbwait);
+        CHECK(svc_wait_addr(&t[0], AS_SIZE - 4, 3, 0, -1) == R_BADMEMSTATE,
+              "past the address space: InvalidCurrentMemory");
+        CHECK(svc_wait_addr(&t[0], SNX_KMT_ARB64, 4, 0, -1) == R_BADENUM, "type 4: InvalidEnumValue");
+        CHECK(svc_wait_addr(&t[0], SNX_KMT_ARB64 + 2, 4, 0, -1) == R_BADADDR, "the alignment before the type");
+        CHECK(svc_wait_addr(&t[0], SNX_KMT_ARB64, 3, 0x100000005ll, -1) == 0 && t[0].wait_kind == 4 &&
+                  t[0].wait_addr == SNX_KMT_ARB64,
+              "equal: it waits on the address (kind %d)", t[0].wait_kind);
+        CHECK(svc_wait_addr(&t[1], SNX_KMT_ARB64, 3, 0x100000005ll, -1) == 0, "a second waiter");
+        t[0].woken = t[1].woken = 0;
+        CHECK(svc_signal_addr(SNX_KMT_ARB64, 0, 0, 1) == 0 && t[1].woken && !t[0].woken,
+              "a Signal wakes the best waiter (44) of the two");
+        CHECK(svc_signal_addr(SNX_KMT_ARB64, 1, 5, 1) == 0 && t[0].woken && word(SNX_KMT_ARB64) == 6 &&
+                  snx_ld_le64(g_mem + SNX_KMT_ARB64) == 0x100000006ull,
+              "SignalAndIncrementIfEqual on its low word wakes the other: %llx",
+              (unsigned long long)snx_ld_le64(g_mem + SNX_KMT_ARB64));
     }
 
     printf("%u checks, %u failed\n", checks, failures);

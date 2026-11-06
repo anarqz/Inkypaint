@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "common/filesystem/tree.h"
+#include "common/utilities/ascii.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -22,8 +23,6 @@
 
 /* Bound recursive initialization/deletion without silently omitting a deeper subtree. */
 #define FS_TREE_DEPTH_MAX 256
-
-static int separator(char c) { return c == '/' || c == '\\'; }
 
 static FsNode* node_new(const char* name, int is_dir) {
     FsNode* n = calloc(1, sizeof *n);
@@ -129,7 +128,7 @@ void fs_tree_destroy(FsTree* tree) {
 static int valid_name(const char* s, size_t len) {
     if (!len || len >= FS_TREE_PATH_MAX) return 0;
     for (size_t i = 0; i < len; i++) {
-        if (separator(s[i]) || s[i] == ':') return 0;
+        if (snx_is_any_separator(s[i]) || s[i] == ':') return 0;
 #if defined(_WIN32)
         if ((unsigned char)s[i] < 32 || strchr("<>\"|?*", s[i])) return 0;
 #endif
@@ -172,7 +171,7 @@ FsTreeResult fs_tree_path(FsTree* tree, const FsNode* node, char* out, size_t ca
     while (top != tree->root && !top->host) top = top->parent;
     const char* base = top->host ? top->host : tree->base;
     size_t base_len = strlen(base), size = base_len;
-    int base_slash = base_len && separator(base[base_len - 1]);
+    int base_slash = base_len && snx_is_any_separator(base[base_len - 1]);
     for (const FsNode* n = node; n != top; n = n->parent) {
         size_t add = strlen(n->name) + !(n->parent == top && base_slash);
         if (add >= FS_TREE_PATH_MAX || size >= FS_TREE_PATH_MAX - add) return FS_TREE_TOOLONG;
@@ -203,27 +202,27 @@ static FsTreeResult parse_path(FsTree* tree, FsNode* scope, const char* path, Fs
     if (!scope) {
         const char* colon = strchr(p, ':');
         const char* slash = p;
-        while (*slash && !separator(*slash)) slash++;
+        while (*slash && !snx_is_any_separator(*slash)) slash++;
         if (colon && colon < slash) {
             size_t len = (size_t)(colon - p);
-            if (!valid_name(p, len) || (colon[1] && !separator(colon[1]))) return FS_TREE_INVALID;
+            if (!valid_name(p, len) || (colon[1] && !snx_is_any_separator(colon[1]))) return FS_TREE_INVALID;
             char drive[FS_TREE_PATH_MAX];
             memcpy(drive, p, len);
             drive[len] = 0;
             base = child_find(tree->root, drive);
             if (!base || !base->is_dir) return FS_TREE_NOTFOUND;
             p = colon + 1;
-        } else if (separator(*p)) {
+        } else if (snx_is_any_separator(*p)) {
             base = child_find(tree->root, "root");
             if (!base || !base->is_dir) return FS_TREE_NOTFOUND;
         }
     }
     size_t used = 0;
     while (*p) {
-        while (separator(*p)) p++;
+        while (snx_is_any_separator(*p)) p++;
         if (!*p) break;
         const char* e = p;
-        while (*e && !separator(*e)) e++;
+        while (*e && !snx_is_any_separator(*e)) e++;
         size_t len = (size_t)(e - p);
         if (len == 1 && p[0] == '.') {
             /* nothing */
@@ -294,7 +293,7 @@ static FsTreeResult child_path(FsTree* tree, FsNode* parent, const char* name, c
     FsTreeResult rc = fs_tree_path(tree, parent, out, FS_TREE_PATH_MAX);
     if (rc) return rc;
     size_t len = strlen(out), add = strlen(name);
-    int slash = len && !separator(out[len - 1]);
+    int slash = len && !snx_is_any_separator(out[len - 1]);
     if (len + slash + add >= FS_TREE_PATH_MAX) return FS_TREE_TOOLONG;
     if (slash) out[len++] = '/';
     memcpy(out + len, name, add + 1);
@@ -445,7 +444,7 @@ FsTreeResult fs_tree_create(FsTree* tree, FsNode* scope, const char* path, int i
 
 FsTreeResult fs_tree_mkdirs(FsTree* tree, const char* relative_path, FsNode** out) {
     if (out) *out = NULL;
-    if (!relative_path || separator(*relative_path) || strchr(relative_path, ':')) return FS_TREE_INVALID;
+    if (!relative_path || snx_is_any_separator(*relative_path) || strchr(relative_path, ':')) return FS_TREE_INVALID;
     char norm[FS_TREE_PATH_MAX];
     FsNode* parent;
     FsTreeResult rc = parse_path(tree, tree ? tree->root : NULL, relative_path, &parent, norm);
@@ -578,7 +577,7 @@ FsTreeResult fs_tree_rename(FsTree* tree, FsNode* scope, const char* src, const 
 FsTreeResult fs_tree_add_virtual(FsTree* tree, const char* relative_path, const void* data, uint64_t size,
                                  FsNode** out) {
     if (out) *out = NULL;
-    if (!relative_path || separator(*relative_path) || strchr(relative_path, ':') || size > SIZE_MAX ||
+    if (!relative_path || snx_is_any_separator(*relative_path) || strchr(relative_path, ':') || size > SIZE_MAX ||
         size > INT64_MAX || (size && !data))
         return FS_TREE_INVALID;
     char norm[FS_TREE_PATH_MAX];
@@ -675,26 +674,48 @@ FsTreeResult fs_tree_mtime(FsTree* tree, const FsNode* node, uint64_t* unix_ms) 
 #endif
     return FS_TREE_OK;
 }
-FsTreeResult fs_tree_share(FsTree* tree, FsNode* node, unsigned* shared, unsigned* failed) {
+/* node, a regular file, mapped within share's limits: FS_TREE_OK whether it was or not (counted in share), else the
+   error of its path. fd stored last, with release order, for fs_tree_mapped */
+static FsTreeResult share_file(FsTree* tree, FsNode* node, FsShare* share) {
+    const uint8_t* map;
+    int fd;
+    if ((share->files && share->shared >= share->files) ||
+        (share->bytes && node->size > share->bytes - share->mapped_bytes)) {
+        share->skipped++;
+        return FS_TREE_OK;
+    }
+    char path[FS_TREE_PATH_MAX];
+    FsTreeResult rc = fs_tree_path(tree, node, path, sizeof path);
+    if (rc) return rc;
+    if (plat_file_share(path, node->size, &fd, &map))
+        share->failed++;
+    else {
+        node->map = map;
+        __atomic_store_n(&node->fd, fd, __ATOMIC_RELEASE);
+        share->shared++;
+        share->mapped_bytes += node->size;
+    }
+    return FS_TREE_OK;
+}
+FsTreeResult fs_tree_share(FsTree* tree, FsNode* node, FsShare* share) {
     if (!belongs_to(tree, node)) return FS_TREE_NOTFOUND;
     node->readonly = 1;
     if (node->is_dir) {
         for (FsNode* child = node->children; child; child = child->next) {
-            FsTreeResult rc = fs_tree_share(tree, child, shared, failed);
+            FsTreeResult rc = fs_tree_share(tree, child, share);
             if (rc) return rc;
         }
         return FS_TREE_OK;
     }
-    if (node->is_virtual || node->fd >= 0) return FS_TREE_OK;
-    char path[FS_TREE_PATH_MAX];
-    FsTreeResult rc = fs_tree_path(tree, node, path, sizeof path);
-    if (rc) return rc;
-    if (plat_file_share(path, node->size, &node->fd, &node->map))
-        (*failed)++;
-    else
-        (*shared)++;
-    return FS_TREE_OK;
+    if (node->is_virtual || node->fd >= 0 || share->lazy) return FS_TREE_OK;
+    return share_file(tree, node, share);
 }
+int fs_tree_map(FsTree* tree, FsNode* node, FsShare* share) {
+    if (node->fd >= 0) return 0;
+    if (node->is_dir || node->is_virtual || !node->readonly || !node->attached || !belongs_to(tree, node)) return -1;
+    return share_file(tree, node, share) || node->fd < 0 ? -1 : 0;
+}
+int fs_tree_mapped(const FsNode* node) { return __atomic_load_n(&node->fd, __ATOMIC_ACQUIRE) >= 0; }
 
 FsTreeResult fs_tree_seal(FsTree* tree, FsNode* node) {
     if (!belongs_to(tree, node)) return FS_TREE_NOTFOUND;
@@ -712,8 +733,8 @@ static int named(const char* const* names, const char* name) {
         if (!strcmp(names[i], name)) return 1;
     return 0;
 }
-/* The initial scan uses native directory APIs because PDir cannot distinguish end-of-directory from failures,
-   and its POSIX implementation follows symlinks and skips failed stats. Neither behavior can build a full index.
+/* The initial scan uses native directory APIs: a full index has to tell the end of a folder from a failure to read
+   it, and must not follow symlinks or skip entries whose stat failed.
    host's entries named in skipped are left out, as if they weren't there; its folders' are all scanned */
 static FsTreeResult scan_directory(FsTree* tree, FsNode* parent, char* host, unsigned depth,
                                    const char* const* skipped) {
@@ -870,7 +891,9 @@ static void make_readonly(FsNode* n) {
     for (FsNode* child = n->children; child; child = child->next) make_readonly(child);
 }
 
-FsTreeResult fs_tree_graft(FsTree* tree, const char* name, const char* directory) {
+/* name, a child of the data directory, for the host folder directory: its entries indexed when scan (a folder there
+   before), else none (one made now), and readonly or not */
+static FsTreeResult graft(FsTree* tree, const char* name, const char* directory, int scan, int readonly) {
     if (!tree || !tree->root || !name || !directory || !valid_name(name, strlen(name))) return FS_TREE_INVALID;
     if (child_find(tree->root, name)) return FS_TREE_EXISTS;
     char absolute[FS_TREE_PATH_MAX];
@@ -884,14 +907,37 @@ FsTreeResult fs_tree_graft(FsTree* tree, const char* name, const char* directory
         return FS_TREE_NOMEM;
     }
     n->attached = 1;
-    rc = scan_directory(tree, n, absolute, 1, NULL);
+    rc = scan ? scan_directory(tree, n, absolute, 1, NULL) : FS_TREE_OK;
     if (rc) {
         subtree_discard(n);
         return rc;
     }
-    make_readonly(n);
+    if (readonly) make_readonly(n);
     node_attach(tree->root, n);
     return FS_TREE_OK;
+}
+FsTreeResult fs_tree_graft(FsTree* tree, const char* name, const char* directory) {
+    return graft(tree, name, directory, 1, 1);
+}
+FsTreeResult fs_tree_graft_writable(FsTree* tree, const char* name, const char* directory) {
+    return graft(tree, name, directory, 1, 0);
+}
+FsTreeResult fs_tree_forget(FsTree* tree, const char* path) {
+    FsNode* n;
+    FsTreeResult rc = fs_tree_lookup(tree, NULL, path, &n);
+    if (rc) return rc;
+    if (n == tree->root || (n->parent == tree->root && !strcmp(n->name, "root"))) return FS_TREE_NOTDELETABLE;
+    subtree_discard(n);
+    return FS_TREE_OK;
+}
+FsTreeResult fs_tree_graft_new(FsTree* tree, const char* name, const char* directory) {
+    if (!tree || !tree->root || !name || !directory || !valid_name(name, strlen(name))) return FS_TREE_INVALID;
+    if (child_find(tree->root, name)) return FS_TREE_EXISTS;
+    char absolute[FS_TREE_PATH_MAX];
+    if (plat_mkdir(directory)) return host_directory(directory, absolute) ? FS_TREE_IO : FS_TREE_EXISTS;
+    FsTreeResult rc = graft(tree, name, directory, 0, 0);
+    if (rc) host_unlink(directory, 1); /* nothing made stays */
+    return rc;
 }
 
 /* src's children (an overlay's scan, host its host folder) laid over dst's: see fs_tree_overlay. src is left empty */
@@ -985,7 +1031,7 @@ FsTreeResult fs_tree_overlay_directory(FsTree* tree, const char* name, const cha
 FsTreeResult fs_tree_init(FsTree* tree, const char* directory) { return fs_tree_init_skipping(tree, directory, NULL); }
 FsTreeResult fs_tree_init_skipping(FsTree* tree, const char* directory, const char* const* skipped) {
     if (!tree || !directory || !*directory) return FS_TREE_INVALID;
-    memset(tree, 0, sizeof *tree);
+    *tree = (FsTree){0};
     pm_init(&tree->lock);
     char absolute[FS_TREE_PATH_MAX];
     FsTreeResult rc = host_directory(directory, absolute);

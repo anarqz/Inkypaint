@@ -5,7 +5,7 @@
    bcat/bcat_result.h, bcat/backend/backend.cpp, bcat/delivery_cache_file_service.cpp,
    aoc/purchase_event_manager.cpp, src/core/file_sys/common_funcs.h, mii/mii_result.h, mii/types/store_data.cpp,
    mii/types/char_info.h, mii/types/char_info.cpp, mii/types/core_data.h, mii/types/core_data.cpp, mii/mii.cpp,
-   mii/mii_manager.cpp,
+   mii/mii_manager.cpp, nim/nim.cpp,
    ptm/psm.cpp, lm/lm.cpp, audio/errors.h):
    SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
    SPDX-FileCopyrightText: Copyright 2018, 2019, 2020, 2022, 2023 yuzu Emulator Project (GPL-2.0-or-later)
@@ -14,13 +14,15 @@
    src/Ryujinx.HLE/HOS/Services/Mii/Helper.cs and Types/StoreData.cs:
    SPDX-FileCopyrightText: Ryujinx Team and Contributors (MIT) */
 /* The smaller services: apm, lm, pctl, ns, prepo, caps, ectx, psm, fatal, csrng, spl, mm, nfp, nfc, bcat,
-   aoc, irs, mii, btm and audin, each as a console offline, with no NFC device or microphone, and the add-on
+   nim, aoc, irs, mii, btm and audin, each as a console offline, with no NFC device or microphone, and the add-on
    content the data folder holds */
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/hle.h"
 #include "nx/hle/filesystem/fs.h"
 #include "nx/hle/services/network/grid0.h"
 #include <openssl/evp.h>
+#include "common/utilities/mii_db.h"
+#include "common/utilities/users.h"
 #include <openssl/rand.h>
 #include <stdio.h>
 
@@ -65,7 +67,7 @@ static int nn_apm_IManager_OpenSession(SvcObj* self, SvcObj** session) {
 /* Boost when docked, Normal in handheld mode */
 static int nn_apm_IManager_GetPerformanceMode(SvcObj* self, nn_apm_PerformanceMode* mode) {
     (void)self;
-    *mode = g_settings.tv_mode ? 1 : 0;
+    *mode = snx_tv_mode() ? 1 : 0;
     R_SUCCEED();
 }
 static int nn_apm_ISession_SetPerformanceConfiguration(SvcObj* self, nn_apm_PerformanceMode mode,
@@ -158,6 +160,24 @@ static int nn_pctl_detail_ipc_IParentalControlService_GetPlayTimerEventToRequest
 static int nn_pctl_detail_ipc_IParentalControlService_GetUnlinkedEvent(SvcObj* self, u32* event) {
     (void)self;
     return new_event(event, "pctl unlinked", 0);
+}
+/* the play timer's display as nobody configured it: NotConfigured in its first byte. Zeros read as TimesUp, and a
+   game that believes it stops the person playing */
+#define SNX_PCTL_PLAY_TIMER_NOT_CONFIGURED 7
+static int pctl_play_timer(nn_pctl_PlayTimerRemainingTimeDisplayInfo* info) {
+    memset(info->v, 0, sizeof info->v);
+    info->v[0] = SNX_PCTL_PLAY_TIMER_NOT_CONFIGURED;
+    return 0;
+}
+static int nn_pctl_detail_ipc_IParentalControlService_GetPlayTimerRemainingTimeDisplayInfo(
+    SvcObj* self, nn_pctl_PlayTimerRemainingTimeDisplayInfo* info) {
+    (void)self;
+    return pctl_play_timer(info);
+}
+static int nn_pctl_detail_ipc_IParentalControlService_Unknown1460(SvcObj* self, u8 unknown,
+                                                                  nn_pctl_PlayTimerRemainingTimeDisplayInfo* info) {
+    (void)self, (void)unknown;
+    return pctl_play_timer(info);
 }
 
 /* ============================================================ ns */
@@ -302,7 +322,7 @@ static int nn_spl_detail_IGeneralInterface_GenerateRandomBytes(SvcObj* self, Ipc
 /* ============================================================ mm:u */
 /* the clock requests of a session: each Initialize a new one, by request id (from 1) or, in the old commands, by
    module. Setting one keeps its minimum, which is the clock it gets; one never set reads 0. A session's are an Mm
-   (services_int.h), guarded by g_hle.misc.mm_lock */
+   (services_int.h), guarded by g_host.misc.mm_lock */
 
 static MmRequest* mm_find(SvcObj* self, int by_module, u32 key) {
     Mm* mm = (Mm*)self->data;
@@ -315,7 +335,7 @@ static u32 mm_initialize(SvcObj* self, u32 module) {
     Mm* mm = (Mm*)self->data;
     u32 id;
     int i;
-    pm_lock(&g_hle.misc.mm_lock);
+    pm_lock(&g_host.misc.mm_lock);
     id = ++mm->next_id; /* the client gets its id even when the request can't be kept: it reads back 0 */
     for (i = 0; i < MM_REQUESTS && mm->req[i].used; i++) {
     }
@@ -326,30 +346,30 @@ static u32 mm_initialize(SvcObj* self, u32 module) {
         mm->req[i].current = 0;
     } else
         WARN_LIMIT(4, "mm:u: more than %d clock requests, request %u isn't kept\n", MM_REQUESTS, id);
-    pm_unlock(&g_hle.misc.mm_lock);
+    pm_unlock(&g_host.misc.mm_lock);
     return id;
 }
 static void mm_finalize(SvcObj* self, int by_module, u32 key) {
     MmRequest* r;
-    pm_lock(&g_hle.misc.mm_lock);
+    pm_lock(&g_host.misc.mm_lock);
     r = mm_find(self, by_module, key);
     if (r) r->used = 0;
-    pm_unlock(&g_hle.misc.mm_lock);
+    pm_unlock(&g_host.misc.mm_lock);
 }
 static void mm_set(SvcObj* self, int by_module, u32 key, u32 min) {
     MmRequest* r;
-    pm_lock(&g_hle.misc.mm_lock);
+    pm_lock(&g_host.misc.mm_lock);
     r = mm_find(self, by_module, key);
     if (r) r->current = min;
-    pm_unlock(&g_hle.misc.mm_lock);
+    pm_unlock(&g_host.misc.mm_lock);
 }
 static u32 mm_get(SvcObj* self, int by_module, u32 key) {
     MmRequest* r;
     u32 v;
-    pm_lock(&g_hle.misc.mm_lock);
+    pm_lock(&g_host.misc.mm_lock);
     r = mm_find(self, by_module, key);
     v = r ? r->current : 0;
-    pm_unlock(&g_hle.misc.mm_lock);
+    pm_unlock(&g_host.misc.mm_lock);
     return v;
 }
 static int nn_mmnv_IRequest_InitializeOld(SvcObj* self, nn_mmnv_Module module, nn_mmnv_Priority priority,
@@ -404,7 +424,7 @@ static u32 nfc_state(SvcObj* self) { return __atomic_load_n(&((NfcUser*)self->da
 static void nfc_set_state(SvcObj* self, u32 state) {
     __atomic_store_n(&((NfcUser*)self->data)->state, state, __ATOMIC_RELEASE);
 }
-static void nfc_user_destroy(SvcObj* o) { kobj_unref(&((NfcUser*)o->data)->availability->o); }
+static void nfc_user_destroy(SvcObj* o) { kobj_unref(kobj_at(((NfcUser*)o->data)->availability)); }
 static SvcObj* nfc_user(SvcObj* o, const char* name) {
     ((NfcUser*)o->data)->availability = owned_event(name);
     o->destroy = nfc_user_destroy;
@@ -765,6 +785,19 @@ static int nn_bcat_detail_ipc_INotifierService_GetEvent(SvcObj* self, u32* event
     return new_event(event, "bcat storage update", 0);
 }
 
+/* ============================================================ nim:eca: the shop, never reached */
+static int nn_nim_detail_IShopServiceAccessServerInterface_CreateServerInterface(SvcObj* self, u64 pid, u64 size,
+                                                                                 u32 transfer_memory, SvcObj** server) {
+    (void)self, (void)pid, (void)size, (void)transfer_memory;
+    *server = nn_nim_detail_IShopServiceAccessServer_new();
+    R_SUCCEED();
+}
+static int nn_nim_detail_IShopServiceAccessServer_CreateAccessorInterface(SvcObj* self, u8 type, SvcObj** accessor) {
+    (void)self, (void)type;
+    *accessor = nn_nim_detail_IShopServiceAccessor_new();
+    R_SUCCEED();
+}
+
 /* ============================================================ aoc:u: the add-on content in system/archives */
 #define AOC_NO_PURCHASED_PRODUCT RC(164, 400) /* nim's shop: NoPurchasedProductInfoAvailable */
 #define AOC_NOT_CONNECTED        RC(110, 300) /* nifm's: the token needs the network */
@@ -784,7 +817,7 @@ static void aoc_scan(void) {
     char path[64];
     FILE* f;
     i32 i;
-    pm_lock(&g_hle.misc.aoc_lock);
+    pm_lock(&g_host.misc.aoc_lock);
     if (!g_hle.misc.aoc_scanned) {
         for (i = 1; i <= AOC_MAX; i++) {
             /* Extracted add-ons use snx_title_text's uppercase spelling. The
@@ -802,7 +835,7 @@ static void aoc_scan(void) {
         }
         g_hle.misc.aoc_scanned = 1;
     }
-    pm_unlock(&g_hle.misc.aoc_lock);
+    pm_unlock(&g_host.misc.aoc_lock);
 }
 /* the running game's; another application has none here */
 static i32 aoc_count_of(u64 application_id) {
@@ -913,13 +946,13 @@ static int nn_ec_IPurchaseEventManager_PopPurchasedProductInfoWithUid(SvcObj* se
 #define IRS_SHM_SIZE 0x8000
 static int nn_irsensor_IIrSensorServer_GetIrsensorSharedMemoryHandle(SvcObj* self, u64 aruid, u32* shared_memory) {
     (void)self, (void)aruid;
-    pm_lock(&g_hle.misc.irs_lock);
+    pm_lock(&g_host.misc.irs_lock);
     if (!g_hle.misc.irs_shm) {
-        g_hle.misc.irs_shm = kshmem_new(IRS_SHM_SIZE, "irs");
-        kobj_ref(&g_hle.misc.irs_shm->o); /* the service's, for as long as the process runs */
+        g_hle.misc.irs_shm = kobj_id(&kshmem_new(IRS_SHM_SIZE, "irs")->o);
+        kobj_ref(kobj_at(g_hle.misc.irs_shm)); /* the service's, for as long as the process runs */
     }
-    pm_unlock(&g_hle.misc.irs_lock);
-    *shared_memory = h_new(&g_hle.misc.irs_shm->o);
+    pm_unlock(&g_host.misc.irs_lock);
+    *shared_memory = h_new(kobj_at(g_hle.misc.irs_shm));
     R_SUCCEED();
 }
 
@@ -933,120 +966,28 @@ static int nn_irsensor_IIrSensorServer_GetIrsensorSharedMemoryHandle(SvcObj* sel
 #define MII_NAME                  0x10 /* CharInfo's nickname, UTF-16, after the create id */
 #define MII_TYPE                  0x2b /* CharInfo's type: a special Mii's differs */
 
-/* nn::mii's DefaultMii, the fields in this order (colors in the 3DS's numbering): face type, color, wrinkle, makeup;
-   hair type, color, flip; eye type, color, scale, aspect, rotate, x, y; eyebrow type, color, scale, aspect, rotate,
-   x, y; nose type, scale, y; mouth type, color, scale, aspect, y; mustache type, beard type, beard color, mustache
-   scale, mustache y; glasses type, color, scale, y; mole type, scale, x, y; height, weight, gender, favorite color,
-   region move, font region, type. Each is called "no name" */
-#define MII_FIELDS 49
-static const u8 mii_defaults[6][MII_FIELDS] = {
-    {0, 4, 0, 0, 68, 0, 0, 2, 0, 4, 3, 4, 2, 12, 6, 0, 4, 3, 6, 2, 10, 1, 4, 9, 23,
-     0, 4, 3, 13, 0, 0, 0, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 64, 64, 0, 4, 0, 0, 0},
-    {0, 0, 0, 0, 55, 6, 0, 2, 4, 4, 3, 4, 2, 12, 6, 6, 4, 3, 6, 2, 10, 1, 4, 9, 23,
-     0, 4, 3, 13, 0, 0, 0, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 64, 64, 0, 5, 0, 0, 0},
-    {0, 1, 0, 0, 33, 1, 0, 2, 0, 4, 3, 4, 2, 12, 6, 1, 4, 3, 6, 2, 10, 1, 4, 9, 23,
-     0, 4, 3, 13, 0, 0, 0, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 64, 64, 0, 0, 0, 0, 0},
-    {0, 2, 0, 0, 24, 0, 0, 4, 0, 4, 3, 3, 2, 12, 0, 0, 4, 3, 6, 2, 10, 1, 4, 9, 23,
-     0, 4, 3, 13, 0, 0, 0, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 64, 64, 1, 2, 0, 0, 0},
-    {0, 0, 0, 0, 14, 7, 0, 4, 5, 4, 3, 3, 2, 12, 0, 7, 4, 3, 6, 2, 10, 1, 4, 9, 23,
-     0, 4, 3, 13, 0, 0, 0, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 64, 64, 1, 6, 0, 0, 0},
-    {0, 0, 0, 0, 12, 1, 0, 4, 0, 4, 3, 3, 2, 12, 0, 1, 4, 3, 6, 2, 10, 1, 4, 9, 23,
-     0, 4, 3, 13, 0, 0, 0, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 64, 64, 1, 7, 0, 0, 0},
-};
-/* The database the console keeps in its system save, here pre-baked and never changed: what a game asks of source
-   Database is these eight, before the defaults. Their fields are the defaults' with other parts, each in the range
-   CharInfo::Verify takes, and their create ids are fixed, so a Mii a game saved is found again on the next run */
-#define MII_DATABASE_COUNT 8
-static const struct {
-    u8 create_id[16];
-    char name[11];
-    u8 f[MII_FIELDS];
-} mii_database[MII_DATABASE_COUNT] = {
-    {{0x5d, 0xb8, 0xe6, 0x89, 0xf3, 0xad, 0x4a, 0xb8, 0xa6, 0x4b, 0xa4, 0x92, 0xce, 0xb8, 0xf7, 0xed},
-     "Alex",
-     {1, 1, 0, 0, 33, 1, 0, 2, 4, 4, 3, 4, 2, 12, 6, 1, 4, 3, 6, 2, 10, 1, 4, 9, 23,
-      0, 4, 3, 13, 0, 0, 1, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 72, 60, 0, 0, 0, 0, 0}},
-    {{0xd8, 0xb0, 0x80, 0x1e, 0xea, 0xc1, 0x45, 0xd0, 0xb3, 0xd9, 0x4f, 0xb2, 0x36, 0x22, 0xc8, 0xe5},
-     "Sam",
-     {0, 0, 0, 0, 12, 6, 1, 4, 5, 4, 3, 3, 2, 12, 0, 6, 4, 3, 6, 2, 10, 1, 4, 9, 23,
-      1, 4, 3, 13, 0, 0, 6, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 58, 56, 1, 6, 0, 0, 0}},
-    {{0xf6, 0x70, 0x42, 0x18, 0x0e, 0xef, 0x41, 0x2a, 0x9e, 0xc1, 0xad, 0xeb, 0xb4, 0x93, 0xa2, 0xc4},
-     "Kai",
-     {2, 2, 0, 0, 7, 0, 0, 0, 0, 4, 3, 4, 2, 12, 3, 0, 4, 3, 6, 2, 10, 5, 4, 9, 11,
-      0, 4, 3, 13, 1, 2, 0, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 80, 76, 0, 8, 0, 0, 0}},
-    {{0x8e, 0x0b, 0x19, 0x1d, 0xb3, 0xcb, 0x4c, 0x75, 0xb8, 0xe1, 0x36, 0xee, 0xe5, 0x53, 0x6e, 0xad},
-     "Robin",
-     {3, 3, 0, 0, 90, 4, 0, 13, 1, 4, 3, 3, 2, 12, 10, 4, 4, 3, 6, 2, 10, 2, 4, 9, 1,
-      2, 4, 3, 13, 0, 0, 4, 4, 10, 1, 1, 4, 10, 0, 4, 2, 20, 50, 64, 1, 10, 0, 0, 0}},
-    {{0xfc, 0xb5, 0xd0, 0xc8, 0xe4, 0x2e, 0x42, 0x56, 0xa4, 0xb7, 0x7e, 0x52, 0x2c, 0x4f, 0x2a, 0x2f},
-     "Jamie",
-     {4, 5, 0, 0, 112, 3, 1, 19, 2, 4, 3, 4, 2, 12, 15, 3, 4, 3, 6, 2, 10, 8, 4, 9, 6,
-      0, 4, 3, 13, 0, 0, 3, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 96, 40, 0, 3, 0, 0, 0}},
-    {{0x19, 0x23, 0xeb, 0xb3, 0xf1, 0xa5, 0x4a, 0x70, 0xac, 0x40, 0xdc, 0xc1, 0x55, 0x56, 0x30, 0xd2},
-     "Taylor",
-     {5, 4, 0, 0, 45, 2, 0, 27, 3, 4, 3, 3, 2, 12, 20, 2, 4, 3, 6, 2, 10, 3, 4, 9, 30,
-      3, 4, 3, 13, 0, 0, 2, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 64, 64, 1, 1, 0, 0, 0}},
-    {{0xc0, 0x2c, 0x74, 0x19, 0xbe, 0xd2, 0x43, 0x9e, 0x9d, 0x51, 0xd4, 0x31, 0xe8, 0x29, 0xe0, 0x30},
-     "Morgan",
-     {6, 0, 0, 0, 128, 7, 0, 40, 5, 4, 3, 4, 2, 12, 22, 7, 4, 3, 6, 2, 10, 12, 4, 9, 17,
-      0, 4, 3, 13, 2, 0, 7, 4, 10, 5, 3, 4, 10, 0, 4, 2, 20, 40, 88, 0, 5, 0, 0, 0}},
-    {{0xaf, 0x62, 0x27, 0xb5, 0xcb, 0x66, 0x46, 0x1a, 0x92, 0x34, 0x58, 0x88, 0x3a, 0x0e, 0x16, 0xe0},
-     "Riley",
-     {8, 1, 0, 0, 77, 5, 1, 50, 2, 4, 3, 3, 2, 12, 12, 5, 4, 3, 6, 2, 10, 6, 4, 9, 34,
-      4, 4, 3, 13, 0, 0, 5, 4, 10, 0, 0, 4, 10, 0, 4, 2, 20, 70, 52, 1, 9, 0, 0, 0}},
-};
-/* where each field goes in nn::mii::CharInfo, and the table that turns its 3DS color into the Switch's (0 none) */
-static const u8 mii_char_offset[MII_FIELDS] = {
-    0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d,
-    0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4c, 0x4b, 0x4a, 0x4d, 0x4e,
-    0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x29, 0x2a, 0x28, 0x27, 0x2c, 0x26, 0x2b};
-enum { MII_FACE = 1, MII_HAIR, MII_EYE, MII_MOUTH, MII_GLASS };
-static const u8 mii_color_kind[MII_FIELDS] = {
-    0, MII_FACE, 0, 0, 0, MII_HAIR, 0, 0, MII_EYE, 0, 0, 0, 0, 0, 0, MII_HAIR, 0, 0, 0, 0, 0, 0, 0, 0, 0, MII_MOUTH,
-    0, 0, 0, 0, 0, MII_HAIR, 0, 0, 0, MII_GLASS, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-static u8 mii_color(int kind, u8 v) {
-    static const u8 face[8] = {0x0, 0x1, 0x2, 0x3, 0x4, 0x5};
-    static const u8 hair[8] = {0x8, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7};
-    static const u8 eye[6] = {0x8, 0x9, 0xa, 0xb, 0xc, 0xd};
-    static const u8 mouth[5] = {0x13, 0x14, 0x15, 0x16, 0x17};
-    static const u8 glass[7] = {0x8, 0xe, 0xf, 0x10, 0x11, 0x12, 0x0};
-    switch (kind) {
-        case MII_FACE: return v < 8 ? face[v] : 0;
-        case MII_HAIR: return v < 8 ? hair[v] : 0;
-        case MII_EYE: return v < 6 ? eye[v] : 0;
-        case MII_MOUTH: return v < 5 ? mouth[v] : 0;
-        case MII_GLASS: return v < 7 ? glass[v] : 0;
-    }
-    return v;
+/* the Mii database (common/utilities/mii_db.c), listed with the user playing's Mii (users.ini's mii=) first and the
+   others after it in their order: a game that takes the database's first Mii as the player's takes theirs */
+#define MII_DATABASE_COUNT SNX_MII_DB_COUNT
+#define MII_FIELDS         SNX_MII_FIELDS
+static u32 mii_user(void) { return snx_users_selected()->mii; }
+/* the database Mii at listed place k */
+static u32 mii_listed(u32 k) { return k == 0 ? mii_user() : k <= mii_user() ? k - 1 : k; }
+/* a random create id (a version 4 UUID), never zero in its first byte, so no check of it reads it as the invalid
+   all-zero id */
+static void mii_random_id(u8 id[16]) {
+    do {
+        if (RAND_bytes(id, 16) != 1) fatal("The host's random number generator failed");
+    } while (!id[0]);
+    id[6] = (u8)(0x40 | (id[6] & 0x0f));
+    id[8] = (u8)(0x80 | (id[8] & 0x3f));
 }
-/* a CharInfo of those fields and that name (ASCII, as UTF-16), under a new random create id (a version 4 UUID) when
-   none is given; never zero in its first byte, so no check of it reads it as the invalid all-zero id. What is not
-   built is nought: Get builds over the last one, not a zeroed reply */
-static void mii_build(nn_mii_CharInfo* info, const u8* create_id, const char* name, const u8* f) {
-    u8* c = info->v;
-    int i;
-    memset(c, 0, sizeof info->v);
-    if (create_id)
-        memcpy(c, create_id, 16);
-    else {
-        do {
-            if (RAND_bytes(c, 16) != 1) fatal("The host's random number generator failed");
-        } while (!c[0]);
-        c[6] = (u8)(0x40 | (c[6] & 0x0f));
-        c[8] = (u8)(0x80 | (c[8] & 0x3f));
-    }
-    for (i = 0; name[i]; i++) c[MII_NAME + 2 * i] = (u8)name[i];
-    for (i = 0; i < MII_FIELDS; i++) c[mii_char_offset[i]] = mii_color(mii_color_kind[i], f[i]);
-}
-static void mii_build_database(nn_mii_CharInfo* info, u32 index) {
-    mii_build(info, mii_database[index].create_id, mii_database[index].name, mii_database[index].f);
-}
-/* the database Mii with that CharInfo's create id, or -1 */
+static void mii_build_database(nn_mii_CharInfo* info, u32 listed) { snx_mii_db_charinfo(mii_listed(listed), info->v); }
+/* the listed place of the database Mii with that CharInfo's create id, or -1 */
 static int mii_find(const nn_mii_CharInfo* info) {
-    int i;
-    for (i = 0; i < MII_DATABASE_COUNT; i++)
-        if (!memcmp(info->v, mii_database[i].create_id, 16)) return i;
-    return -1;
+    int d = snx_mii_db_find_id(info->v);
+    if (d < 0) return -1;
+    return (u32)d == mii_user() ? 0 : (u32)d < mii_user() ? d + 1 : d;
 }
 
 /* ------------------------------------------------------------ StoreData */
@@ -1112,7 +1053,9 @@ static int nn_mii_detail_IStaticService_GetDatabaseService(SvcObj* self, i32 key
 static int nn_mii_detail_IDatabaseService_BuildDefault(SvcObj* self, u32 index, nn_mii_CharInfo* info) {
     (void)self;
     R_UNLESS(index < 6, MII_INVALID_ARGUMENT);
-    mii_build(info, NULL, "no name", mii_defaults[index]);
+    u8 id[16];
+    mii_random_id(id);
+    snx_mii_default_charinfo(index, id, info->v);
     R_SUCCEED();
 }
 static int nn_mii_detail_IDatabaseService_GetCount(SvcObj* self, i32 source_flag, i32* count) {
@@ -1201,16 +1144,29 @@ static u32 mii_random(u32 max) {
 /* one of a table row's values. Eden draws the index from 0 to the count, both included, so one draw in count + 1
    reads the zero past the row's values; here it is one of them */
 static u8 mii_pick(const u8* row) { return row[1 + mii_random(row[0] - 1u)]; }
+/* Of the random Miis a game asks for that our own three fit (a woman, not old, of the faces White and Asian take),
+   one in ten is one of them, each as likely: a game that builds a crowd of a dozen shows about one, rarely two, and
+   the rest are as varied as the console's. draw is in [0, MII_OWN_ODDS): the own Mii it picks, or -1 */
+#define MII_OWN_ODDS 30
+static int mii_own_pick(u32 draw) { return draw < SNX_MII_DB_OWN ? (int)draw : -1; }
 /* a random Mii of that age, gender and race (any where it says All), as Eden's CoreData::BuildRandom makes one and
-   CharInfo::SetFromStoreData lays it out */
+   CharInfo::SetFromStoreData lays it out; sometimes one of our own (mii_own_pick), under a create id of its own */
 static int nn_mii_detail_IDatabaseService_BuildRandom(SvcObj* self, u32 age, u32 gender, u32 race,
                                                       nn_mii_CharInfo* info) {
     static const char name[] = "no name";
-    u8 f[MII_FIELDS], *c = info->v;
+    u8 f[MII_FIELDS], *c = info->v, id[16];
     u32 axis_y = 0, index, r, eyebrow_y, flag;
     int i;
     (void)self;
     if (age > MII_AGE_ALL || gender > MII_GENDER_ALL || race > MII_RACE_ALL) R_THROW(MII_INVALID_ARGUMENT);
+    if (gender != 0 /* Male */ && age != 2 /* Old */ && race != 0 /* Black */) {
+        int own = mii_own_pick(mii_random(MII_OWN_ODDS - 1));
+        if (own >= 0) {
+            mii_random_id(id);
+            snx_mii_db_charinfo_as((u32)own, id, info->v);
+            R_SUCCEED();
+        }
+    }
     if (gender == MII_GENDER_ALL) gender = mii_random(1);
     if (age == MII_AGE_ALL) {
         r = mii_random(10);
@@ -1279,14 +1235,8 @@ static int nn_mii_detail_IDatabaseService_BuildRandom(SvcObj* self, u32 age, u32
     f[43] = 64;
     f[44] = (u8)gender;
     f[45] = (u8)mii_random(11);
-    memset(c, 0, sizeof info->v);
-    do {
-        if (RAND_bytes(c, 16) != 1) fatal("The host's random number generator failed");
-    } while (!c[0]);
-    c[6] = (u8)(0x40 | (c[6] & 0x0f));
-    c[8] = (u8)(0x80 | (c[8] & 0x3f));
-    for (i = 0; name[i]; i++) c[MII_NAME + 2 * i] = (u8)name[i];
-    for (i = 0; i < MII_FIELDS; i++) c[mii_char_offset[i]] = f[i];
+    mii_random_id(id);
+    snx_mii_charinfo(c, id, name, f, 1);
     R_SUCCEED();
 }
 static int nn_mii_detail_IDatabaseService_SetInterfaceVersion(SvcObj* self, u32 version) {
@@ -1400,6 +1350,13 @@ static int nn_ngct_detail_IService_Filter(SvcObj* self, IpcBuf text, IpcBuf filt
     R_SUCCEED();
 }
 
+/* prepo's queue has nothing to send: the console's status when it is empty, as Eden answers */
+static int nn_prepo_detail_ipc_IPrepoService_GetTransmissionStatus(SvcObj* self, i32* status) {
+    (void)self;
+    *status = 0;
+    R_SUCCEED();
+}
+
 /* ============================================================ the services' objects */
 SvcObj* new_apm(void) { return nn_apm_IManager_new(); }
 SvcObj* new_lm(void) { return nn_lm_ILogService_new(); }
@@ -1414,6 +1371,7 @@ SvcObj* new_nfp(void) { return nn_nfp_detail_IUserManager_new(); }
 SvcObj* new_nfc(void) { return nn_nfc_detail_IUserManager_new(); }
 SvcObj* new_caps(void) { return nn_capsrv_sf_IAlbumApplicationService_new(); }
 SvcObj* new_bcat(void) { return nn_bcat_detail_ipc_IServiceCreator_new(); }
+SvcObj* new_nim(void) { return nn_nim_detail_IShopServiceAccessServerInterface_new(); }
 SvcObj* new_aoc(void) { return nn_aocsrv_detail_IAddOnContentManager_new(); }
 SvcObj* new_irs(void) { return nn_irsensor_IIrSensorServer_new(); }
 SvcObj* new_mii(void) { return nn_mii_detail_IStaticService_new(); }
@@ -1423,3 +1381,6 @@ SvcObj* new_btmu(void) { return nn_btm_IBtmUser_new(); }
 SvcObj* new_audin(void) { return nn_audio_detail_IAudioInManager_new(); }
 SvcObj* new_ngc(void) { return nn_ngc_detail_IService_new(); }
 SvcObj* new_ngct(void) { return nn_ngct_detail_IService_new(); }
+/* the functions a save state may hold of this file (state_fns.h) */
+STATE_FN_TABLE(g_misc_state_fns,
+               STATE_FN("misc", nfc_user_destroy));

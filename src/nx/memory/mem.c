@@ -12,7 +12,10 @@
 #include "nx/gpu/gpu.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/runtime/nce/nce.h"
+#include "nx/runtime/nce/nce_host.h"
 #include "nx/runtime/platform/tracy.h"
+#include "snx_settings.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -23,12 +26,14 @@
 
 /* The 39-bit layout of a 64-bit application without ASLR, as Eden's KPageTableBase::InitializeForProcess lays it out
    from k_address_space_info.cpp's sizes: code at 0x8000000, then the 64 GiB alias region, the 8 GiB heap region and
-   the 2 GiB stack region. The console's address space is 512 GiB; the host reservation is AS_SIZE (128 GiB), so the
-   address space (the ASLR region of GetInfo 12 and 13) ends there, and the kernel map region, 64 GiB on the console,
-   is the 1 GiB the kernel's own pages (TLS) need. The alias region starts at 4 GiB, which leaves the code below it
-   up to 3.9 GiB, as the end of the code isn't known yet when the layout is made */
-MemLayout g_layout = {0x8000000ull,  AS_MAX,      0x1100000000ull, 8 * GIB, 0x100000000ull, 64 * GIB,
-                      0x1300000000ull, 2 * GIB, 0x1380000000ull, 0x13C0000000ull};
+   the 2 GiB stack region. The address space (the ASLR region of GetInfo 12 and 13) ends where the host reservation
+   does, AS_SIZE: the console's 512 GiB where the host gives that much. The kernel map region, 64 GiB on the console,
+   is the 1 GiB the kernel's own pages (TLS) need. The alias region starts at 4 GiB, which leaves the code below it up
+   to 3.9 GiB, as the end of the code isn't known yet when the layout is made */
+#define LAYOUT39                                                                                                       \
+    {0x8000000ull, AS_MAX,          0x1100000000ull, 8 * GIB,         0x100000000ull,                                  \
+     64 * GIB,     0x1300000000ull, 2 * GIB,         0x1380000000ull, 0x13C0000000ull}
+MemLayout g_layout = LAYOUT39;
 u64 g_as_size = AS_MAX;
 u8* g_mem;
 u64 g_heap_size, g_phys_mapped, g_heap_max, g_code_memory, g_main_stack_size;
@@ -101,10 +106,55 @@ static void ev_remove(u64 addr, u64 size) {
 #define ev_remove(addr, size) ((void)0)
 #endif
 
+/* NCE on Android moves the whole layout up (mem_reserve_identity): mem_moved is how far, 0 elsewhere */
+static u64 g_mem_moved;
+u64 mem_moved(void) { return g_mem_moved; }
+void mem_layout_move(u64 by) {
+    g_layout.base += by;
+    g_layout.end += by;
+    g_layout.heap += by;
+    g_layout.alias += by;
+    g_layout.stack += by;
+    g_layout.kern += by;
+    g_layout.kern_end += by;
+    g_as_size = g_layout.end;
+    g_mem_moved += by;
+}
+/* a layout of fixed addresses, which a moved address space cannot take: the game was recompiled for NCE elsewhere */
+static void layout_fixed(const char* which) {
+    if (g_mem_moved)
+        fatal("NCE: the game's address space is %s, and the guest's addresses start at %#llx here, where NCE "
+              "moved them. Recompile the game on this device, which makes its code ahead of time",
+              which, (unsigned long long)g_layout.base);
+}
+
+/* The 36-bit layout of a 64-bit application built before 2.0, the NPDM's address space type 1 (Eden's
+   "AddressSpace64BitDeprecated", Ryujinx's of the same name, the bit_width 36 entries of their
+   k_address_space_info): the console's 64 GiB, the code region at a fixed 128 MiB (no ASLR moves it), the stack
+   region its bounds, a 6 GiB alias region and an 8 GiB heap region above it, and the kernel's pages in the last GiB.
+   What the layout has to guarantee is that every address the game holds fits in 36 bits: the SDK marshals an IPC
+   buffer descriptor's address into 4 bits above 32 and 22 above 36 and drops the rest, so an address of the 39-bit
+   layout comes back to the runtime as that address's low 36 bits, which nothing was ever mapped at. Zelda: Breath
+   of the Wild's main stack, at 78 GiB above, came back as 12 GiB and its first RomFS read wrote the header there */
+void mem_layout36(void) {
+    layout_fixed("the 36-bit one, which lies below 64 GiB with its code at 128 MiB");
+    g_layout.base = 0x8000000ull;
+    g_layout.end = AS36;
+    g_layout.alias = 2 * GIB;
+    g_layout.alias_size = 6 * GIB;
+    g_layout.heap = 8 * GIB;
+    g_layout.heap_size = 8 * GIB;
+    g_layout.stack = 0x8000000ull; /* the console's stack region is the code region's for these */
+    g_layout.stack_size = 2 * GIB - 0x8000000ull;
+    g_layout.kern = AS36 - GIB;
+    g_layout.kern_end = AS36;
+}
+
 /* The 32-bit layouts (Eden's 32-bit entries in k_address_space_info.cpp): the code region from 2 MiB to 1 GiB, which
    is the stack region too, then from 1 GiB the 1 GiB alias region and the 1 GiB heap region, or a 2 GiB heap region
    without an alias region. The kernel's pages go in the last GiB, above both */
 void mem_layout32(unsigned aspace) {
+    layout_fixed("a 32-bit one, which lies below 4 GiB");
     g_layout.base = AS32_CODE_BASE;
     g_layout.end = 4 * GIB;
     g_layout.stack = AS32_CODE_BASE;
@@ -134,18 +184,6 @@ static PMutex g_mem_lk = PMUTEX_INIT;
 static u64 g_host_page = PAGE; /* plat_vm_page: set by mem_init, before other threads */
 static MemBlock* g_blk;
 static u32 g_nblk, g_capblk;
-/* whether this thread holds g_mem_lk: a crash inside mem.c is reported by the thread that holds it, and the report's
-   queries (mem_query) read the list without taking the lock again */
-static __thread int t_mem_held;
-static void mem_lock(void) {
-    pm_lock(&g_mem_lk);
-    t_mem_held = 1;
-}
-static void mem_unlock(void) {
-    t_mem_held = 0;
-    pm_unlock(&g_mem_lk);
-}
-
 /* bumped under g_mem_lk before guest pages lose their host memory or turn free or inaccessible, and by mem_init:
    until it moves, a run mem_mapped_run found mapped stays mapped, so each thread keeps the runs it found, one per
    megabyte granule of the address they were found for (direct mapped). The GPU thread asks this of every buffer and
@@ -154,10 +192,24 @@ static void mem_unlock(void) {
 static u64 g_unmap_gen = 1;
 #define MEM_RUNS 64
 #define MEM_RUN_SLOT(a) (((a) >> 20) & (MEM_RUNS - 1))
-static __thread struct {
-    u64 lo[MEM_RUNS], hi[MEM_RUNS], gen;
-} t_runs;
+/* this thread's state */
+static _Thread_local struct {
+    /* whether this thread holds g_mem_lk: a crash inside mem.c is reported by the thread that holds it, and the
+       report's queries (mem_query) read the list without taking the lock again */
+    int held;
+    struct {
+        u64 lo[MEM_RUNS], hi[MEM_RUNS], gen;
+    } runs;
+} t_mem;
 static void runs_stale_nl(void) { __atomic_add_fetch(&g_unmap_gen, 1, __ATOMIC_RELEASE); }
+static void mem_lock(void) {
+    pm_lock(&g_mem_lk);
+    t_mem.held = 1;
+}
+static void mem_unlock(void) {
+    t_mem.held = 0;
+    pm_unlock(&g_mem_lk);
+}
 
 static void (*g_code_invalidate)(u64, u64); /* the runtime's JIT: what was compiled in the range is stale now */
 void mem_set_code_invalidate(void (*fn)(u64, u64)) { g_code_invalidate = fn; }
@@ -166,6 +218,24 @@ static void code_invalidate(u64 addr, u64 size) {
     if (g_code_invalidate) g_code_invalidate(addr, size);
 }
 
+/* the renderer's: host pages under guest memory [a, a + size) are other pages now, or none (its imports of guest memory,
+   gpu/vk/uma.c, hold the old ones). Called under g_mem_lk */
+static void (*g_pages_replaced)(u64, u64);
+void mem_set_pages_replaced(void (*fn)(u64, u64)) { __atomic_store_n(&g_pages_replaced, fn, __ATOMIC_RELEASE); }
+static void pages_replaced_nl(u64 a, u64 size) {
+    void (*fn)(u64, u64) = __atomic_load_n(&g_pages_replaced, __ATOMIC_ACQUIRE);
+    if (fn) fn(a, size);
+}
+/* the renderer's GPU memory under the heap (mem_set_placed): set once, as the device is made, before the game's
+   threads */
+static const MemPlaced* g_placed;
+void mem_set_placed(const MemPlaced* p) { g_placed = p; }
+static int placed_nl(u64 a, u64 size) { return g_placed && size && g_placed->held(a, size); }
+/* the end of the window of MEM_PLACED bytes a is in, or end when sooner */
+static u64 window_end(u64 a, u64 end) {
+    u64 hi = (a | (MEM_PLACED - 1)) + 1;
+    return hi < end && hi > a ? hi : end;
+}
 static u64 blk_end(const MemBlock* b) { return b->addr + b->size; }
 /* b follows a: they join when alike, the pool's pages continuing from a's when they are the pool's */
 static int blk_same(const MemBlock* a, const MemBlock* b) {
@@ -234,11 +304,14 @@ typedef struct {
     u32 state, perm, attr_mask, attr;
     u64 pool;
 } Change;
+static void aliases_stale_nl(void);
 static void blk_change_nl(u64 a, u64 size, const Change* c) {
     u32 i = blk_split_nl(a), j = blk_split_nl(a + size), k;
+    int pooled = c->set_pool && c->pool; /* pool pages behind an address change: views may come or go */
     if (c->set_state && (c->state == MS_FREE || c->state == MS_INACCESSIBLE)) runs_stale_nl();
     for (k = i; k < j; k++) {
         MemBlock* b = &g_blk[k];
+        if (b->pool && (c->set_pool || (c->set_state && c->state == MS_FREE))) pooled = 1;
         if (c->set_pool) b->pool = c->pool ? c->pool + (b->addr - a) : 0;
         if (c->set_state) {
             b->state = c->state;
@@ -247,6 +320,7 @@ static void blk_change_nl(u64 a, u64 size, const Change* c) {
         if (c->set_perm) b->perm = c->perm;
         b->attr = (b->attr & ~c->attr_mask) | (c->attr & c->attr_mask);
     }
+    if (pooled) aliases_stale_nl();
     blk_merge_nl(i, j);
 }
 static void blk_set_nl(u64 a, u64 size, u32 state, u32 perm, u32 attr) {
@@ -270,20 +344,131 @@ static int range_is_nl(u64 a, u64 size, u32 state, u32 perm, u32 attr) {
     }
     return 1;
 }
+/* a state whose pages hold the guest's data: code and its aliases are the code's, I/O and the kernel's aren't the
+   guest's */
+static int data_state(u32 st) {
+    return st != MS_FREE && st != MS_CODE && st != MS_ALIASCODE && st != MS_SHAREDCODE && st != MS_GENCODE &&
+           st != MS_CODEOUT && st != MS_IO && st != MS_KERNEL && st != MS_INACCESSIBLE && st != MS_TLS;
+}
+/* [a, a + size) is all the guest's data on the reservation's own pages: not the pool's, which other mappings share, nor
+   a placed window's, which are the renderer's memory already */
+static int movable_nl(u64 a, u64 size) {
+    u64 end = a + size;
+    u32 i;
+    if (!g_nblk || placed_nl(a, size)) return 0;
+    for (i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++)
+        if (g_blk[i].pool || !data_state(g_blk[i].state)) return 0;
+    return 1;
+}
+/* Guest memory whose pages are a buffer a GPU shares (mem_migrate): runs sorted and disjoint, under g_mem_lk */
+typedef struct {
+    u64 a, b;
+} ExtRun;
+static struct {
+    ExtRun* run;
+    u32 n, cap;
+} g_ext;
+/* room for more runs: 0, or -1 */
+static int ext_room_nl(u32 more) {
+    u32 cap = g_ext.cap ? g_ext.cap : 16;
+    ExtRun* v;
+    while (cap < g_ext.n + more) cap *= 2;
+    if (cap == g_ext.cap) return 0;
+    v = (ExtRun*)realloc(g_ext.run, sizeof *v * (size_t)cap);
+    if (!v) return -1;
+    g_ext.run = v;
+    g_ext.cap = cap;
+    return 0;
+}
+/* whether a page of [a, b) is a buffer's */
+static int ext_meets_nl(u64 a, u64 b) {
+    for (u32 i = 0; i < g_ext.n; i++)
+        if (g_ext.run[i].a < b && a < g_ext.run[i].b) return 1;
+    return 0;
+}
+/* [a, b) isn't a buffer's any more: the runs over it cut around it */
+static void ext_cut_nl(u64 a, u64 b) {
+    for (u32 i = 0; i < g_ext.n; i++) {
+        ExtRun r = g_ext.run[i];
+        if (r.b <= a || b <= r.a) continue;
+        if (r.a < a && b < r.b) { /* split in two */
+            if (ext_room_nl(1)) fatal("Out of memory noting guest memory a GPU shares");
+            memmove(&g_ext.run[i + 2], &g_ext.run[i + 1], sizeof *g_ext.run * (size_t)(g_ext.n - i - 1));
+            g_ext.run[i] = (ExtRun){r.a, a};
+            g_ext.run[i + 1] = (ExtRun){b, r.b};
+            g_ext.n++;
+            return;
+        }
+        if (r.a < a)
+            g_ext.run[i].b = a;
+        else if (b < r.b)
+            g_ext.run[i].a = b;
+        else {
+            memmove(&g_ext.run[i], &g_ext.run[i + 1], sizeof *g_ext.run * (size_t)(g_ext.n - i - 1));
+            g_ext.n--;
+            i--;
+        }
+    }
+}
+/* [a, a + size) decommitted: where its pages are a buffer's, fresh inaccessible ones are mapped over them instead, as
+   decommitting shared pages keeps their bytes */
+static void give_back_nl(u64 a, u64 size) {
+    u64 end = a + size, at = a;
+    for (u32 i = 0; i < g_ext.n && at < end; i++) {
+        u64 lo = g_ext.run[i].a > at ? g_ext.run[i].a : at, hi = g_ext.run[i].b < end ? g_ext.run[i].b : end;
+        if (lo >= hi) continue;
+        if (lo > at) plat_vm_decommit(GP(at), lo - at);
+        if (plat_alias_unmap(GP(lo), hi - lo))
+            fatal("Could not give back %llu KiB of guest memory a GPU shared", (unsigned long long)((hi - lo) >> 10));
+        at = hi;
+    }
+    if (at < end) plat_vm_decommit(GP(at), end - at);
+    ext_cut_nl(a, end);
+}
 /* host memory under [a, a + size): the host pages it touches committed, whole */
 static int commit_nl(u64 a, u64 size) {
     u64 mask = g_host_page - 1, lo = a & ~mask, hi = (a + size + mask) & ~mask;
     return plat_vm_commit(GP(lo), hi - lo);
 }
+static void decommit_nl(u64 a, u64 size);
+/* the heap's and physical memory's: the renderer's GPU memory where it takes the window (mem_set_placed), host pages
+   elsewhere. Nothing of it stays committed when it fails */
+static int commit_heap_nl(u64 a, u64 size) {
+    const MemPlaced* p = g_placed;
+    u64 end = a + size, at = a;
+    if (!p) return commit_nl(a, size);
+    while (at < end) {
+        u64 hi = window_end(at, end), wlo = at & ~(MEM_PLACED - 1);
+        if ((ext_meets_nl(wlo, wlo + MEM_PLACED) || p->commit(at, hi - at)) && commit_nl(at, hi - at)) {
+            if (at > a) decommit_nl(a, at - a);
+            return -1;
+        }
+        at = hi;
+    }
+    return 0;
+}
 /* [a, a + size), free in the block list now, given back: the host pages left with no mapped guest page decommitted,
    and in a host page a neighbour still maps, the range's part zeroed, as fresh pages read when mapped again */
+static void decommit_host_nl(u64 a, u64 size);
 static void decommit_nl(u64 a, u64 size) {
+    runs_stale_nl();
+    pages_replaced_nl(a, size);
+    own_drop(a, size);
+    if (placed_nl(a, size)) { /* the renderer's windows go back to it, the rest as host pages */
+        const MemPlaced* p = g_placed;
+        for (u64 at = a, end = a + size, hi; at < end; at = hi) {
+            hi = window_end(at, end);
+            if (!p->decommit(at, hi - at)) decommit_host_nl(at, hi - at);
+        }
+        return;
+    }
+    decommit_host_nl(a, size);
+}
+static void decommit_host_nl(u64 a, u64 size) {
     u64 mask = g_host_page - 1, end = a + size, first = a & ~mask, last = (end - 1) & ~mask, edge[2];
     int i, n = 0;
-    runs_stale_nl();
-    own_drop(a, size);
     if (!((a | end) & mask)) { /* whole host pages, all of them free */
-        plat_vm_decommit(GP(a), size);
+        give_back_nl(a, size);
         return;
     }
     edge[n++] = first;
@@ -291,13 +476,13 @@ static void decommit_nl(u64 a, u64 size) {
     for (i = 0; i < n; i++) {
         u64 lo = edge[i] > a ? edge[i] : a, hi = edge[i] + g_host_page < end ? edge[i] + g_host_page : end;
         if (range_is_nl(edge[i], g_host_page, MS_FREE, ANY, ANY))
-            plat_vm_decommit(GP(edge[i]), g_host_page);
+            give_back_nl(edge[i], g_host_page);
         else {
             own_acquire(edge[i], g_host_page); /* a neighbour's bytes the GPU holds land before the page is written */
             memset(GP(lo), 0, (size_t)(hi - lo));
         }
     }
-    if (last > first + g_host_page) plat_vm_decommit(GP(first + g_host_page), last - first - g_host_page);
+    if (last > first + g_host_page) give_back_nl(first + g_host_page, last - first - g_host_page);
 }
 /* [a, a + size) widened to whole pages, inside the address space [AS_BASE, AS_END) and not empty: 0 when it can't be */
 static int page_range(u64* a, u64* size) {
@@ -308,8 +493,9 @@ static int page_range(u64* a, u64* size) {
     *size = end - lo;
     return 1;
 }
-static void mapping_begin(void) {
-    if (g_gpu_mapping_begin) g_gpu_mapping_begin(0, 0, 1);
+/* guest memory [a, a + size) (size ~0: any of it) is about to change */
+static void mapping_begin(u64 a, u64 size) {
+    if (g_gpu_mapping_begin) g_gpu_mapping_begin(a, size, 1);
 }
 static void mapping_end(void) {
     if (g_gpu_mapping_end) g_gpu_mapping_end();
@@ -330,6 +516,133 @@ static u64 find_free_nl(u64 lo, u64 hi, u64 size, u64 align, u64 guard) {
         if (a < end && size + guard <= end - a && size <= hi - a) return a;
     }
     return 0;
+}
+
+/* ============================================================ pages with two addresses */
+/* Guest ranges whose pool pages another guest range maps too (a view and its source, shared memory mapped twice),
+   by address, each with its pool offset: a write through one of them is a write at every other (mem_alias_peers),
+   which the renderer's write tracking, reading each address's own pages, doesn't see by itself. Built from the
+   blocks under g_mem_lk when their pool pages moved since (g_alias.gen moves with each such change, g_alias.built is
+   it at the last build). The grains of address space they are on (g_alias.at) answer without the lock for the rest:
+   a game's views are its thread stacks, a few pages each */
+typedef struct {
+    u64 addr, size, off;
+} AliasRange;
+#define ALIAS_GRAIN  22 /* 4 MiB */
+#define ALIAS_GRAINS (AS_TOP >> ALIAS_GRAIN)
+/* the map: its ranges (r, room for cap) and what is read without the lock. All of it written under g_mem_lk, when a
+   mapping changes and at the next query's rebuild, so its atomics share a cache line */
+static struct {
+    AliasRange* r;
+    u32 cap;
+    u32 n;                     /* atomic: the last build's ranges */
+    u64 gen;                   /* atomic: moves with every change of the pool pages behind an address */
+    u64 built;                 /* atomic: gen at the last build */
+    u64 at[ALIAS_GRAINS / 64]; /* atomic: a bit a grain, set where a range of the last build is */
+} g_alias = {.gen = 1};
+static void aliases_stale_nl(void) { __atomic_add_fetch(&g_alias.gen, 1, __ATOMIC_RELEASE); }
+static int alias_by_off(const void* x, const void* y) {
+    const AliasRange *a = (const AliasRange*)x, *b = (const AliasRange*)y;
+    return a->off < b->off ? -1 : a->off > b->off;
+}
+static int alias_by_addr(const void* x, const void* y) {
+    const AliasRange *a = (const AliasRange*)x, *b = (const AliasRange*)y;
+    return a->addr < b->addr ? -1 : a->addr > b->addr;
+}
+/* the grains of [a, end) */
+static void alias_grains(u64 a, u64 end, u64* g, u64* last) {
+    *g = a >> ALIAS_GRAIN;
+    *last = (end - 1) >> ALIAS_GRAIN;
+    if (*last >= ALIAS_GRAINS) *last = ALIAS_GRAINS - 1;
+}
+/* g_alias from the blocks: every mapped run of pool pages, by offset, keeping those whose pages another run maps too
+   (marked by the overlap's sweep), then by address, and their grains. A block is kept whole when any of its pages
+   has two addresses. The release fence first: a reader that sees a grain this build changed sees g_alias.gen past
+   g_alias.built too (alias_clear) */
+static void aliases_build_nl(void) {
+    u64 gen = __atomic_load_n(&g_alias.gen, __ATOMIC_ACQUIRE), g, last;
+    u32 n = 0, i, j, k = 0;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (i = 0; i < g_nblk; i++) n += g_blk[i].pool && g_blk[i].state != MS_FREE;
+    if (n > g_alias.cap) {
+        AliasRange* r = (AliasRange*)realloc(g_alias.r, sizeof *r * (size_t)n);
+        if (!r) fatal("Out of memory for the alias pool's map of views (%u runs)", n);
+        g_alias.r = r;
+        g_alias.cap = n;
+    }
+    for (i = 0; i < g_alias.n; i++) /* the last build's grains */
+        for (alias_grains(g_alias.r[i].addr, g_alias.r[i].addr + g_alias.r[i].size, &g, &last); g <= last; g++)
+            __atomic_store_n(&g_alias.at[g >> 6], 0, __ATOMIC_RELAXED);
+    n = 0;
+    for (i = 0; i < g_nblk; i++)
+        if (g_blk[i].pool && g_blk[i].state != MS_FREE)
+            g_alias.r[n++] = (AliasRange){g_blk[i].addr, g_blk[i].size, g_blk[i].pool - 1};
+    qsort(g_alias.r, n, sizeof *g_alias.r, alias_by_off);
+    /* the size's top bit marks a run another one overlaps in the pool */
+    for (i = 0; i < n; i++)
+        for (j = i + 1; j < n && g_alias.r[j].off < g_alias.r[i].off + (g_alias.r[i].size & ~(1ull << 63)); j++) {
+            g_alias.r[i].size |= 1ull << 63;
+            g_alias.r[j].size |= 1ull << 63;
+        }
+    for (i = 0; i < n; i++)
+        if (g_alias.r[i].size >> 63) {
+            g_alias.r[k] = (AliasRange){g_alias.r[i].addr, g_alias.r[i].size & ~(1ull << 63), g_alias.r[i].off};
+            for (alias_grains(g_alias.r[k].addr, g_alias.r[k].addr + g_alias.r[k].size, &g, &last); g <= last; g++)
+                __atomic_store_n(&g_alias.at[g >> 6],
+                                 __atomic_load_n(&g_alias.at[g >> 6], __ATOMIC_RELAXED) | 1ull << (g & 63),
+                                 __ATOMIC_RELAXED);
+            k++;
+        }
+    qsort(g_alias.r, k, sizeof *g_alias.r, alias_by_addr);
+    __atomic_store_n(&g_alias.n, k, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_alias.built, gen, __ATOMIC_RELEASE);
+}
+/* whether no other address maps a page of [a, end), known without the lock: the last build is current, and none of
+   its ranges is on the grains of [a, end). Read as a sequence lock: the build is checked current again after */
+static int alias_clear(u64 a, u64 end) {
+    u64 built = __atomic_load_n(&g_alias.built, __ATOMIC_ACQUIRE), g, last;
+    if (built != __atomic_load_n(&g_alias.gen, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&g_alias.n, __ATOMIC_RELAXED))
+        for (alias_grains(a, end, &g, &last); g <= last; g++) {
+            u64 w = __atomic_load_n(&g_alias.at[g >> 6], __ATOMIC_RELAXED);
+            if (w >> (g & 63) & 1) return 0;
+            if (!w) g |= 63; /* the word's other grains */
+        }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_alias.gen, __ATOMIC_RELAXED) == built;
+}
+int mem_alias_any(void) {
+    return __atomic_load_n(&g_alias.built, __ATOMIC_ACQUIRE) != __atomic_load_n(&g_alias.gen, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_alias.n, __ATOMIC_RELAXED);
+}
+void mem_alias_peers(u64 a, u64 size, void (*fn)(void* user, u64 at, u64 n), void* user) {
+    u64 end = a + size;
+    u32 lo = 0, hi, i, j;
+    int held = t_mem.held;
+    if (!size || end < a || alias_clear(a, end)) return;
+    if (!held) mem_lock();
+    if (__atomic_load_n(&g_alias.built, __ATOMIC_RELAXED) != __atomic_load_n(&g_alias.gen, __ATOMIC_RELAXED))
+        aliases_build_nl();
+    hi = g_alias.n;
+    while (lo < hi) { /* the first range ending past a */
+        u32 mid = lo + (hi - lo) / 2;
+        if (g_alias.r[mid].addr + g_alias.r[mid].size <= a)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (i = lo; i < g_alias.n && g_alias.r[i].addr < end; i++) {
+        const AliasRange* r = &g_alias.r[i];
+        u64 at = r->addr > a ? r->addr : a, to = r->addr + r->size < end ? r->addr + r->size : end;
+        u64 plo = r->off + (at - r->addr), phi = plo + (to - at);
+        for (j = 0; j < g_alias.n; j++) { /* every other range over those pool pages */
+            const AliasRange* q = &g_alias.r[j];
+            u64 olo = q->off > plo ? q->off : plo, ohi = q->off + q->size < phi ? q->off + q->size : phi;
+            if (j == i || olo >= ohi) continue;
+            fn(user, q->addr + (olo - q->off), ohi - olo);
+        }
+    }
+    if (!held) mem_unlock();
 }
 
 /* ============================================================ the alias pool */
@@ -437,6 +750,7 @@ static void unmap_nl(u64 a, u64 size) {
     u64 end = a + size;
     u32 i;
     runs_stale_nl(); /* before the pages go, not with the state after them */
+    pages_replaced_nl(a, size);
     own_drop(a, size); /* what the GPU held there goes with the mapping */
     for (i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];
@@ -446,8 +760,16 @@ static void unmap_nl(u64 a, u64 size) {
             if (plat_alias_unmap(GP(lo), hi - lo))
                 fatal("Could not unmap %llu KiB of guest memory from the alias pool",
                       (unsigned long long)((hi - lo) >> 10));
-        } else if (g_host_page == PAGE)
-            plat_vm_decommit(GP(lo), hi - lo);
+        } else if (g_host_page == PAGE) {
+            const MemPlaced* p = g_placed;
+            if (!placed_nl(lo, hi - lo))
+                give_back_nl(lo, hi - lo);
+            else /* the renderer's windows go back to it */
+                for (u64 at = lo, w; at < hi; at = w) {
+                    w = window_end(at, hi);
+                    if (!p->decommit(at, w - at)) give_back_nl(at, w - at);
+                }
+        }
     }
     blk_set_nl(a, size, MS_FREE, PERM_NONE, 0);
     if (g_host_page != PAGE) decommit_nl(a, size); /* no pool with larger pages (mem_init) */
@@ -457,6 +779,7 @@ static void unmap_nl(u64 a, u64 size) {
    even this leaves nothing to run on */
 static void unpool_nl(u64 a, u64 size, const u64* off) {
     runs_stale_nl();
+    pages_replaced_nl(a, size);
     if (plat_alias_unmap(GP(a), size) || (off && (commit_nl(a, size) || plat_alias_read(*off, GP(a), size))))
         fatal("Could not put %llu KiB of guest memory back from the alias pool", (unsigned long long)(size >> 10));
 }
@@ -469,7 +792,8 @@ static int host_view_nl(u64 off, u64 size);
 static int promote_nl(u64 a, u64 size) {
     u64 end = a + size, off;
     u32 i;
-    if (!g_pool_on || pool_run_nl(a, size)) return 0;
+    /* the renderer's GPU memory stays where it is: views of it are copies, as without a pool */
+    if (!g_pool_on || pool_run_nl(a, size) || placed_nl(a, size)) return 0;
     for (i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];
         u64 lo, hi, boff;
@@ -488,6 +812,8 @@ static int promote_nl(u64 a, u64 size) {
         pool_free_nl(off, size);
         return MEM_NOMEM;
     }
+    pages_replaced_nl(a, size); /* the pool's pages over the reservation's */
+    ext_cut_nl(a, end);         /* and over a buffer's, or fresh ones when that fails */
     if (plat_alias_map(GP(a), off, size)) {
         unpool_nl(a, size, &off);
         pool_free_nl(off, size);
@@ -536,7 +862,9 @@ static int alias_map_nl(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
         unpool_nl(dst, size, NULL);
         return MEM_NOMEM;
     }
-    if (!p) {
+    if (!p && placed_nl(src, size) && !g_placed->view(dst, src, size))
+        ; /* the renderer's GPU memory, mapped at dst too */
+    else if (!p) {
         if (commit_nl(dst, size)) return MEM_NOMEM;
         memcpy(GP(dst), GP(src), size);
     }
@@ -550,16 +878,20 @@ static int alias_map_nl(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
     return 0;
 }
 
-#ifdef SNX_IOS
-#include <mach/mach.h>
-#include <mach/vm_map.h>
-/* The layout in size bytes of address space, smaller than the console's: the alias and heap regions shrink, in the
-   same order and below the stack, with the kernel's pages in the last GiB. The game finds the sizes it asks of
-   GetInfo (the alias region 4 GiB to 32 GiB, the heap region 4 GiB to 8 GiB) */
+/* The layout in size bytes of address space. From AS_MAX up, the console's regions, with the address space ending
+   where the reservation does. Smaller: the alias and heap regions shrink, in the same order and below the stack, with
+   the kernel's pages in the last GiB. The game finds the sizes it asks of GetInfo (the alias region 4 GiB to 32 GiB,
+   the heap region 4 GiB to 8 GiB) */
 static void layout_for(u64 size) {
+    if (size >= AS_MAX) {
+        static const MemLayout console = LAYOUT39;
+        g_layout = console;
+        g_layout.end = size;
+        return;
+    }
     g_layout.end = size;
     if (size >= 16 * GIB) {
-        u64 alias = size >= 64 * GIB ? 32 * GIB : size >= 32 * GIB ? 8 * GIB : 4 * GIB;
+        u64 alias = size >= 64 * GIB ? 32 * GIB : size >= 32 * GIB ? 16 * GIB : 4 * GIB;
         u64 heap = size >= 24 * GIB ? 8 * GIB : 4 * GIB;
         g_layout.alias = 4 * GIB;
         g_layout.alias_size = alias;
@@ -589,6 +921,9 @@ static void layout_for(u64 size) {
     }
     g_layout.kern_end = size;
 }
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/vm_map.h>
 /* The largest run of address space in the task that nothing maps, from its range (TASK_VM_INFO) and its regions
    (vm_region): what a reservation can be at most, whatever the system would say to a bigger one */
 static u64 largest_hole(void) {
@@ -609,64 +944,139 @@ static u64 largest_hole(void) {
         if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&region, &n,
                          &object) != KERN_SUCCESS)
             break;
-        if (at > end && at - end > best) best = at - end, best_at = end;
+        {
+            /* a run ends where the task's range does, not at a region past it */
+            u64 stop = (u64)at < hi ? (u64)at : hi;
+            if (stop > end && stop - end > best) best = stop - end, best_at = end;
+        }
         end = (u64)at + size;
         at += size;
         if (end >= hi) break;
     }
     if (hi > end && hi - end > best) best = hi - end, best_at = end;
-    fprintf(stderr, "memory: the task's address space is %#llx to %#llx, its largest free run %llu MiB at %#llx\n",
-            (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)(best >> 20),
-            (unsigned long long)best_at);
+    LOG("memory: the task's address space is %#llx to %#llx, its largest free run %llu MiB at %#llx\n",
+        (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)(best >> 20), (unsigned long long)best_at);
     return best;
 }
-/* An app without the paid extended-virtual-addressing entitlement may reserve less than the console's layout wants:
-   the largest of these that the system gives is the guest's address space */
-static u8* reserve_ios(void) {
-    static const u64 tiers[] = {128 * GIB, 64 * GIB, 48 * GIB, 32 * GIB, 24 * GIB, 16 * GIB, 12 * GIB, 8 * GIB, 7 * GIB, 6 * GIB, 5 * GIB};
-    const char* cap = getenv("SNX_ADDRESS_SPACE_GIB"); /* a smaller layout on purpose, to try one on a host with room */
-    u64 hole = largest_hole(), most = cap ? (u64)strtoull(cap, NULL, 10) * GIB : AS_MAX;
-    size_t i;
-    for (i = 0; i < sizeof tiers / sizeof *tiers; ++i) {
-        int skipped = tiers[i] > most || tiers[i] > hole;
-        u8* p = skipped ? NULL : plat_vm_reserve(tiers[i]);
-        fprintf(stderr, "memory: %llu GiB of address space: %s%s\n", (unsigned long long)(tiers[i] >> 30),
-                tiers[i] > most ? "skipped (SNX_ADDRESS_SPACE_GIB)"
-                : tiers[i] > hole ? "skipped (no free run that large)"
-                : p ? "reserved" : "refused: ",
-                !p && !skipped ? strerror(errno) : "");
-        if (!p) continue;
-        g_as_size = tiers[i];
-        if (tiers[i] < AS_MAX) layout_for(tiers[i]);
-        return p;
+#else
+/* elsewhere the reservation's own answer says whether a run that large is free */
+static u64 largest_hole(void) { return UINT64_MAX; }
+#endif
+/* The largest of these the system gives is the guest's address space: the console's 512 GiB where it can, else a
+   smaller layout (a kernel of 39 bits of address space, as a Raspberry Pi 4's, has less than that free; a process
+   RLIMIT_AS holds to less; an iOS app without the extended virtual addressing entitlement). NCE's reservation takes
+   them up to AS_MAX */
+static const u64 tiers[] = {512 * GIB, 256 * GIB, 128 * GIB, 64 * GIB, 48 * GIB, 32 * GIB, 24 * GIB,
+                            16 * GIB,  12 * GIB,  8 * GIB,   7 * GIB,  6 * GIB,  5 * GIB};
+/* Windows makes the written-page tracking with the reservation (plat_vm_reserve), and a reservation without it leaves
+   the caches comparing guest memory's contents: so every tier with it comes before any without. Elsewhere the tracking
+   comes after the reservation (plat_vm_track), plat_vm_reserve_unwatched answers ENOSYS, and the first pass is all */
+static u8* reserve_tiers(void) {
+    u64 hole = largest_hole();
+    for (int watched = 1; watched >= 0; watched--) {
+        for (size_t i = 0; i < sizeof tiers / sizeof *tiers; ++i) {
+            u8* p;
+            if (tiers[i] > hole) {
+                if (watched)
+                    LOG("memory: %llu GiB of address space skipped: no free run that large\n",
+                        (unsigned long long)(tiers[i] >> 30));
+                continue;
+            }
+            p = watched ? plat_vm_reserve(tiers[i]) : plat_vm_reserve_unwatched(tiers[i]);
+            if (!p) {
+                if (!watched && errno == ENOSYS) return NULL;
+                LOG("memory: %llu GiB of address space%s refused: %s\n", (unsigned long long)(tiers[i] >> 30),
+                    watched ? "" : " without the write watch", strerror(errno));
+                continue;
+            }
+            g_as_size = tiers[i];
+            layout_for(tiers[i]);
+            if (!watched)
+                WARN("memory: %llu GiB of address space reserved without the write watch, as no tier from %llu GiB "
+                     "down was given with it: the caches compare guest memory's contents to find what changed\n",
+                     (unsigned long long)(tiers[i] >> 30), (unsigned long long)(tiers[0] >> 30));
+            return p;
+        }
     }
     return NULL;
 }
+
+/* NCE (runtime/nce/nce.h): the guest's code runs on the host's CPU, so the guest's addresses are the host's, and g_mem
+   stays 0. The address space is reserved from the code region's base (each layout of a 64-bit game has it there),
+   moved up by from or more. Linux: from is 0, the guest's own addresses: an executable that is position independent,
+   and the libraries, lie far above them on a host with 39 bits of address space or more. Android: the app's process
+   holds the low 4 GiB (ART's heap and boot image), so the whole layout moves to the first base from 64 GiB, in 2 MiB
+   steps, where a tier is free, as Eden's host_memory.cpp takes its base above 36 bits. The tiers go up to the
+   console's layout (AS_MAX), with its 64 GiB alias region, and the guest's addresses stay below AS_TOP, which the
+   tables indexed by them are sized for: the console's layout fits from any base up to 384 GiB */
+#define IDENTITY_LO   0x8000000ull
+#define IDENTITY_STEP (2ull << 20)
+static int g_mem_identity;
+#if !defined(_WIN32)
+int mem_reserve_identity(u64 from) {
+    for (size_t i = 0; i < sizeof tiers / sizeof *tiers; ++i) {
+        if (tiers[i] > AS_MAX || tiers[i] > AS_TOP - from) continue;
+        for (u64 by = from; by <= AS_TOP - tiers[i]; by += IDENTITY_STEP) {
+            if (plat_vm_reserve_at(by + IDENTITY_LO, tiers[i] - IDENTITY_LO)) {
+                g_as_size = tiers[i];
+                if (tiers[i] < AS_MAX) layout_for(tiers[i]);
+                if (by) mem_layout_move(by);
+                g_mem_identity = 1;
+                LOG("memory: %llu GiB of address space reserved at the guest's own addresses, for NCE: the code region "
+                    "from %#llx, the address space to %#llx\n",
+                    (unsigned long long)(tiers[i] >> 30), (unsigned long long)AS_BASE, (unsigned long long)AS_END);
+                return 1;
+            }
+            if (!from) break; /* the guest's own addresses, or none */
+        }
+    }
+    WARN("memory: the guest's addresses from %#llx up are taken in the host's process (%s), so its code cannot run "
+         "natively\n",
+         (unsigned long long)(from + IDENTITY_LO), strerror(errno));
+    return 0;
+}
 #endif
+int mem_identity(void) { return g_mem_identity; }
+/* where the written-page tracking starts (plat_vm_track): g_mem, or under NCE the code region's base */
+static u8* tracked_base(void) { return g_mem_identity ? (u8*)(uintptr_t)(IDENTITY_LO + g_mem_moved) : g_mem; }
+int mem_ww_probe(void (*cb)(u8* p, u64 size)) { return plat_ww_scan(tracked_base(), 4096, cb); }
+int mem_reserved(void) { return g_mem || g_mem_identity; }
+
+void mem_reserve(void) {
+    if (mem_reserved()) return;
+#if SNX_NCE_HOST
+    if (nce_wanted() && mem_reserve_identity(SNX_NCE_MOVE_FROM)) return;
+#endif
+    g_mem = reserve_tiers();
+    if (!g_mem) fatal("Could not reserve even 5 GiB of address space for the game's memory");
+    if (g_as_size == AS_TOP)
+        LOG("memory: %llu GiB of address space reserved, the console's\n", (unsigned long long)(g_as_size >> 30));
+    else
+        LOG("memory: %llu GiB of address space reserved, of the console's %llu: the game's address space ends "
+            "there%s\n",
+            (unsigned long long)(g_as_size >> 30), (unsigned long long)(AS_TOP >> 30),
+            g_as_size < AS_MAX ? ", in a smaller layout" : "");
+}
 
 void mem_init(void) {
     pm_lock_announce(&g_mem_lk, "guest memory"); /* every thread's reads and writes of the game's memory */
     g_host_page = plat_vm_page();
-#ifdef SNX_IOS
-    g_mem = reserve_ios();
-    if (!g_mem) fatal("Could not reserve even 5 GiB of address space for the game's memory");
-    LOG("memory: %llu GiB of address space reserved%s\n", (unsigned long long)(g_as_size >> 30),
-        g_as_size < AS_MAX ? " (a smaller layout: this app has no extended virtual addressing)" : "");
-#else
-    g_mem = plat_vm_reserve(AS_SIZE);
-    if (!g_mem) fatal("Could not reserve %llu GiB of address space for the game's memory",
-                      (unsigned long long)(AS_SIZE >> 30));
-#endif
+    mem_reserve();
+    /* the settings are read by now, which mem_reserve may have run before. NCE's reservation is the guest's own
+       addresses, from the code region's base, which mem_layout_move moved up by g_mem_moved */
+    plat_vm_track(tracked_base(), g_mem_identity ? g_as_size - IDENTITY_LO - g_mem_moved : g_as_size);
     mem_lock();
     blk_reserve_nl(1);
     memset(&g_blk[0], 0, sizeof *g_blk);
     g_blk[0].size = AS_END;
     g_nblk = 1;
     runs_stale_nl();
+    aliases_stale_nl();
     mem_unlock();
     /* a view shares pages only at the same place in a host page as its source, which a game picking addresses in
-       4 KiB steps leaves to chance with larger pages: they copy, as hosts without a pool do */
-    g_pool_on = g_host_page == PAGE && !plat_alias_init(g_pool_size);
+       4 KiB steps leaves to chance with larger pages: they copy, as hosts without a pool do. Alias pool off asks for
+       the copy path on a host that has a pool, as Windows runs it (tests, and a player's diagnosis) */
+    g_pool_on = g_settings.alias_pool && g_host_page == PAGE && !plat_alias_init(g_pool_size);
     LOG("memory: %llu KiB host pages, %s\n", (unsigned long long)(g_host_page >> 10),
         g_pool_on ? "views share their source's pages (alias pool)" : "views are copies (no alias pool)");
 }
@@ -675,7 +1085,7 @@ void mem_init(void) {
 int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
     int r = 0;
     if (!page_range(&addr, &size)) return -1;
-    mapping_begin();
+    mapping_begin(addr, size);
     mem_lock();
     if (!range_is_nl(addr, size, MS_FREE, ANY, ANY))
         r = -1;
@@ -692,7 +1102,7 @@ int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
 /* whatever is mapped in the range goes, and reads as zero when mapped again */
 int mem_unmap(u64 addr, u64 size) {
     if (!page_range(&addr, &size)) return -1;
-    mapping_begin();
+    mapping_begin(addr, size);
     mem_lock();
     unmap_nl(addr, size);
     ev_remove(addr, size);
@@ -711,7 +1121,7 @@ void mem_query(u64 addr, MemBlock* out) {
         out->state = MS_INACCESSIBLE;
         return;
     }
-    if (t_mem_held) {
+    if (t_mem.held) {
         *out = g_blk[blk_index_nl(addr)];
         return;
     }
@@ -722,11 +1132,11 @@ void mem_query(u64 addr, MemBlock* out) {
 u64 mem_mapped_run(u64 addr, u64 size) {
     u64 end, lo, lim = addr, run, gen;
     u32 i;
-    int mine;
+    int mine = !t_mem.held; /* a crash report's queries come from the thread that holds the lock */
     if (!size) return 0;
     i = MEM_RUN_SLOT(addr);
-    if (__atomic_load_n(&g_unmap_gen, __ATOMIC_ACQUIRE) == t_runs.gen && addr >= t_runs.lo[i] &&
-        addr < t_runs.hi[i] && size <= t_runs.hi[i] - addr)
+    if (__atomic_load_n(&g_unmap_gen, __ATOMIC_ACQUIRE) == t_mem.runs.gen && addr >= t_mem.runs.lo[i] &&
+        addr < t_mem.runs.hi[i] && size <= t_mem.runs.hi[i] - addr)
         return size;
     /* after the kept runs: each thread-local is a call on macOS (_tlv_get_addr), on a path taken millions of times a
        second. A crash report's queries come from the thread that holds the lock */
@@ -750,12 +1160,12 @@ u64 mem_mapped_run(u64 addr, u64 size) {
         }
         run = (lim < end ? lim : end) - addr;
         if (lim > addr) {
-            if (t_runs.gen != gen) { /* the runs kept are of an older generation */
-                memset(&t_runs, 0, sizeof t_runs);
-                t_runs.gen = gen;
+            if (t_mem.runs.gen != gen) { /* the runs kept are of an older generation */
+                memset(&t_mem.runs, 0, sizeof t_mem.runs);
+                t_mem.runs.gen = gen;
             }
-            t_runs.lo[i] = lo;
-            t_runs.hi[i] = lim;
+            t_mem.runs.lo[i] = lo;
+            t_mem.runs.hi[i] = lim;
         }
     }
     if (mine) mem_unlock();
@@ -824,13 +1234,16 @@ u64 kmem_alloc(u64 size, u32 state, u32 perm) {
 }
 
 /* ============================================================ views and the pool's own pages */
+/* whether a view of mapped memory shares its source's pages: the pool is on, so mem_alias_begin moved the source into
+   it and mem_alias_map maps the same pages. Without the pool a view is a copy (mem_alias_unmap writes it back) */
+int mem_pool_active(void) { return g_pool_on; }
 /* All under the renderer's lock and g_mem_lk, as every change of host memory. A promotion or demotion copies the
    source while it is mapped again: a guest thread writing it meanwhile loses the write, as it would race the lock the
    caller is about to take on the console. The renderer is told of every range whose pages changed underneath */
 int mem_alias_begin(u64 src, u64 size) {
     int r;
     if (!page_range(&src, &size)) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(src, size);
     own_acquire(src, size); /* owned memory has one mapping: what the GPU holds of src lands before views come */
     mem_lock();
     r = promote_nl(src, size);
@@ -841,7 +1254,7 @@ int mem_alias_begin(u64 src, u64 size) {
 }
 void mem_alias_end(u64 src, u64 size) {
     if (!page_range(&src, &size)) return;
-    mapping_begin();
+    mapping_begin(src, size);
     mem_lock();
     demote_nl(src, size);
     mem_unlock();
@@ -852,7 +1265,7 @@ int mem_alias_map(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
     int r;
     u64 n = size;
     if (!page_range(&dst, &size) || !page_range(&src, &n) || n != size) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(dst, size);
     mem_lock();
     r = alias_map_nl(dst, src, size, state, perm);
     mem_unlock();
@@ -862,12 +1275,12 @@ int mem_alias_map(u64 dst, u64 src, u64 size, u32 state, u32 perm) {
 }
 int mem_alias_unmap(u64 dst, u64 size, u64 back) {
     if (!page_range(&dst, &size) || (back && (back >= AS_END || size > AS_END - back))) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(dst, size);
     /* what the GPU holds of back lands before the copy writes it (an alias that is a copy leaves back mapped alone,
        so an engine may own it), with the producer's lock held but not mem.c's */
     if (back) own_acquire(back, size);
     mem_lock();
-    if (back && !any_pool_nl(dst, size)) memcpy(GP(back), GP(dst), size);
+    if (back && !any_pool_nl(dst, size) && !placed_nl(dst, size)) memcpy(GP(back), GP(dst), size); /* a copy's */
     unmap_nl(dst, size);
     mem_unlock();
     mapping_end();
@@ -923,13 +1336,10 @@ int mem_own_prepare(u64 a, u64 size, MemPoolRun* runs, u32 max, u32* n) {
     *n = 0;
     if (!g_pool_on || (a | size) & (PAGE - 1) || !size || a < AS_BASE || end > AS_END) return -1;
     mem_lock();
+    if (placed_nl(a, size)) goto out; /* the renderer's GPU memory isn't trapped: what it gets lands at once */
     for (i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];
-        u32 st = b->state;
-        /* data only: code and its aliases are the code's, I/O and the kernel's aren't the guest's */
-        if (st == MS_FREE || st == MS_CODE || st == MS_ALIASCODE || st == MS_SHAREDCODE || st == MS_GENCODE ||
-            st == MS_CODEOUT || st == MS_IO || st == MS_KERNEL || st == MS_INACCESSIBLE || st == MS_TLS)
-            goto out;
+        if (!data_state(b->state)) goto out;
         if (b->pool) { /* pool pages already: only when mapped here alone */
             u64 lo = b->addr > a ? b->addr : a, hi = blk_end(b) < end ? blk_end(b) : end;
             u64 boff = b->pool - 1 + (lo - b->addr);
@@ -980,6 +1390,69 @@ out:
     mem_unlock();
     return r;
 }
+int mem_movable(u64 a, u64 size) {
+    int r;
+    if (!size || (a | size) & (g_host_page - 1) || a < AS_BASE || a + size > AS_END || a + size < a) return 0;
+    mem_lock();
+    r = movable_nl(a, size);
+    mem_unlock();
+    return r;
+}
+int mem_migrate(u64 a, u64 size, int fd) {
+    u64 end = a + size;
+    u32 at;
+    int r = 0, s;
+    if (!size || (a | size) & (g_host_page - 1) || a < AS_BASE || end > AS_END || end < a) return MEM_BADSTATE;
+    mem_lock();
+    if (!movable_nl(a, size)) {
+        r = MEM_BADSTATE;
+        goto out;
+    }
+    if (ext_room_nl(2)) { /* a run cut in two, and this one */
+        r = MEM_NOMEM;
+        goto out;
+    }
+    plat_freeze(GP(a), size);
+    s = plat_vm_share(GP(a), fd, size);
+    plat_thaw();
+    if (s == -2) fatal("Could not move %llu KiB of guest memory to a GPU's buffer", (unsigned long long)(size >> 10));
+    if (s) {
+        r = MEM_NOMEM;
+        goto out;
+    }
+    ext_cut_nl(a, end); /* pages another buffer had are this one's now */
+    for (at = 0; at < g_ext.n && g_ext.run[at].a < a; at++) {}
+    memmove(&g_ext.run[at + 1], &g_ext.run[at], sizeof *g_ext.run * (size_t)(g_ext.n - at));
+    g_ext.run[at] = (ExtRun){a, end};
+    g_ext.n++;
+out:
+    mem_unlock();
+    return r;
+}
+int mem_unmigrate(u64 a, u64 size) {
+    u64 end = a + size, at = a;
+    int r = 0;
+    mem_lock();
+    for (;;) {
+        u32 i = 0;
+        while (i < g_ext.n && g_ext.run[i].b <= at) i++;
+        if (i == g_ext.n || g_ext.run[i].a >= end) break;
+        u64 lo = g_ext.run[i].a > at ? g_ext.run[i].a : at, hi = g_ext.run[i].b < end ? g_ext.run[i].b : end;
+        plat_freeze(GP(lo), hi - lo);
+        int u = plat_vm_unshare(GP(lo), hi - lo);
+        plat_thaw();
+        if (u == -2)
+            fatal("Could not move %llu KiB of guest memory back from a GPU's buffer",
+                  (unsigned long long)((hi - lo) >> 10));
+        if (u)
+            r = MEM_NOMEM;
+        else
+            ext_cut_nl(lo, hi);
+        at = hi;
+    }
+    mem_unlock();
+    return r;
+}
 int mem_pool_offset(u64 a, u64* off) {
     int r = -1;
     u32 i;
@@ -1022,7 +1495,7 @@ void mem_pool_host_free(u8* p, u64 off, u64 size) {
 int mem_map_pool(u64 addr, u64 off, u64 size, u32 state, u32 perm) {
     int r = 0;
     if (!page_range(&addr, &size)) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(addr, size);
     mem_lock();
     if (!range_is_nl(addr, size, MS_FREE, ANY, ANY))
         r = MEM_BADSTATE;
@@ -1048,7 +1521,7 @@ int mem_map_pool(u64 addr, u64 off, u64 size, u32 state, u32 perm) {
 int mem_unmap_pool(u64 addr, u64 off, u64 size, u32 state) {
     int r = MEM_BADSTATE;
     if (!page_range(&addr, &size)) return r;
-    mapping_begin();
+    mapping_begin(addr, size);
     mem_lock();
     if (range_is_nl(addr, size, state, ANY, ANY) && pool_run_nl(addr, size) == off + 1) {
         unmap_nl(addr, size);
@@ -1073,7 +1546,7 @@ int mem_heap_set(u64 size, u64 budget) {
     int r = 0;
     if (size == __atomic_load_n(&g_heap_size, __ATOMIC_ACQUIRE)) return 0;
     if (size > HEAP_SIZE) return MEM_NOMEM;
-    mapping_begin();
+    mapping_begin(0, ~0ull);
     mem_lock();
     cur = g_heap_size;
     if (size > cur) {
@@ -1082,7 +1555,7 @@ int mem_heap_set(u64 size, u64 budget) {
             r = MEM_LIMIT;
         else if (!range_is_nl(a, grow, MS_FREE, ANY, ANY))
             r = MEM_BADSTATE;
-        else if (commit_nl(a, grow))
+        else if (commit_heap_nl(a, grow))
             r = MEM_NOMEM;
         else {
             blk_set_nl(a, grow, MS_NORMAL, PERM_RW, 0);
@@ -1111,7 +1584,7 @@ int mem_map_physical(u64 addr, u64 size, u64 budget) {
     u32 i;
     int r = 0;
     if (!size || addr >= AS_END || size > AS_END - addr) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(addr, size);
     mem_lock();
     for (i = blk_index_nl(addr); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];
@@ -1129,7 +1602,7 @@ int mem_map_physical(u64 addr, u64 size, u64 budget) {
         while (a < end && !r) {
             u32 k = blk_index_nl(a);
             u64 hi = blk_end(&g_blk[k]) < end ? blk_end(&g_blk[k]) : end;
-            if (g_blk[k].state == MS_FREE && commit_nl(a, hi - a)) r = MEM_NOMEM;
+            if (g_blk[k].state == MS_FREE && commit_heap_nl(a, hi - a)) r = MEM_NOMEM;
             if (!r) done = hi;
             a = hi;
         }
@@ -1161,7 +1634,7 @@ int mem_unmap_physical(u64 addr, u64 size) {
     u32 i;
     int r = 0;
     if (!size || addr >= AS_END || size > AS_END - addr) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(addr, size);
     mem_lock();
     for (i = blk_index_nl(addr); i < g_nblk && g_blk[i].addr < end; i++) {
         const MemBlock* b = &g_blk[i];
@@ -1264,7 +1737,7 @@ int mem_map_code(MemCodeMap* m) {
         m->bss > AS_END - m->bss_size || m->bss_size > ~m->size || (m->source & (PAGE - 1)) ||
         (m->bss_size && (m->bss & (PAGE - 1))))
         return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(0, ~0ull);
     mem_lock();
     if (!code_source_nl(m->source, m->size) ||
         (m->bss_size && (!code_source_nl(m->bss, m->bss_size) ||
@@ -1296,7 +1769,7 @@ int mem_unmap_code(const MemCodeMap* m) {
     u32 i;
     int r = 0;
     if (!m->base || m->base >= AS_END || total > AS_END - m->base) return MEM_BADSTATE;
-    mapping_begin();
+    mapping_begin(0, ~0ull);
     mem_lock();
     for (i = blk_index_nl(m->base); i < g_nblk && g_blk[i].addr < end; i++)
         if (g_blk[i].state != MS_ALIASCODE && g_blk[i].state != MS_ALIASCODEDATA) r = MEM_BADSTATE;
@@ -1325,4 +1798,142 @@ int mem_unmap_code(const MemCodeMap* m) {
         if (m->bss_size) gpu_mem_changed(m->bss, m->bss_size);
     }
     return r;
+}
+
+/* ============================================================ save states */
+u32 mem_blocks(MemBlock* out, u32 max) {
+    u32 n;
+    mem_lock();
+    n = g_nblk;
+    if (out) memcpy(out, g_blk, sizeof *out * (size_t)(n < max ? n : max));
+    mem_unlock();
+    return n;
+}
+/* each run of g_run cut where a host view begins or ends inside it, under g_mem_lk: the count, out filled up to max */
+static u32 spans_nl(MemSpan* out, u32 max) {
+    u32 i, k, n = 0;
+    for (i = 0; i < g_nrun; i++) {
+        u64 at = g_run[i].off, end = at + g_run[i].size;
+        while (at < end) {
+            u64 cut = end;
+            int host = 0;
+            for (k = 0; k < g_nhostrun; k++) {
+                u64 lo = g_hostrun[k].off, hi = lo + g_hostrun[k].size;
+                if (lo <= at && at < hi) {
+                    host = 1;
+                    cut = hi < cut ? hi : cut;
+                } else if (lo > at && lo < cut)
+                    cut = lo;
+            }
+            if (out && n < max) {
+                out[n].off = at;
+                out[n].size = cut - at;
+                out[n].host = host;
+            }
+            n++;
+            at = cut;
+        }
+    }
+    return n;
+}
+u32 mem_spans(MemSpan* out, u32 max) {
+    u32 n;
+    mem_lock();
+    n = spans_nl(out, max);
+    mem_unlock();
+    return n;
+}
+int mem_pool_read(u64 off, void* dst, u64 size) { return g_pool_on ? plat_alias_read(off, dst, size) : -1; }
+
+int mem_restore_begin(void) {
+    u32 i, n;
+    MemSpan* s;
+    OwnRange own[64];
+    mapping_begin(0, ~0ull);
+    /* without landing: the state's bytes replace it all. Range by range: own_drop over the whole address space would
+       let go of the traps on all of it, page by page */
+    while ((n = own_lookup(AS_BASE, AS_END - AS_BASE, own, 64)) != 0)
+        for (i = 0; i < n && i < 64; i++) own_drop(own[i].addr, own[i].size);
+    mem_lock();
+    if (!g_pool_on) return -1;
+    /* everything mapped goes but the modules' code, from the top so the indices below stay put */
+    for (i = g_nblk; i-- > 0;)
+        if (g_blk[i].state != MS_FREE && g_blk[i].state != MS_CODE) unmap_nl(g_blk[i].addr, g_blk[i].size);
+    /* and the pool's pages but the services' host views */
+    n = spans_nl(NULL, 0);
+    s = (MemSpan*)malloc(sizeof *s * (size_t)(n ? n : 1));
+    if (!s) return -1;
+    spans_nl(s, n);
+    for (i = 0; i < n; i++)
+        if (!s[i].host) pool_free_nl(s[i].off, s[i].size);
+    free(s);
+    return 0;
+}
+u64 mem_restore_alloc(u64 size) {
+    u64 off;
+    return pool_alloc_nl(size, &off) ? ~0ull : off;
+}
+int mem_restore_write(u64 off, const void* p, u64 size) { return plat_alias_write(off, p, size) ? -1 : 0; }
+/* the state's list covers the address space in order, and its code is the code mapped now: 0, or -1. Under the lock */
+static int restore_check_nl(const MemBlock* blk, u32 n) {
+    u32 i, k;
+    u64 at = 0;
+    for (i = 0; i < n; i++) {
+        if (blk[i].addr != at || !blk[i].size || (blk[i].addr & (PAGE - 1)) || (blk[i].size & (PAGE - 1)) ||
+            blk[i].size > AS_END - at)
+            return -1;
+        at += blk[i].size;
+    }
+    if (at != AS_END) return -1;
+    for (i = 0, k = 0;;) {
+        while (i < g_nblk && g_blk[i].state != MS_CODE) i++;
+        while (k < n && blk[k].state != MS_CODE) k++;
+        if ((i < g_nblk) != (k < n)) return -1;
+        if (i == g_nblk) break;
+        if (g_blk[i].addr != blk[k].addr || g_blk[i].size != blk[k].size || g_blk[i].perm != blk[k].perm) return -1;
+        i++;
+        k++;
+    }
+    return 0;
+}
+int mem_restore_check(const MemBlock* blk, u32 n) {
+    int r;
+    mem_lock();
+    r = restore_check_nl(blk, n);
+    mem_unlock();
+    return r;
+}
+int mem_restore_blocks(const MemBlock* blk, u32 n) {
+    u32 i;
+    if (restore_check_nl(blk, n)) return -1;
+    pages_replaced_nl(0, ~0ull);
+    for (i = 0; i < n; i++) {
+        const MemBlock* b = &blk[i];
+        if (b->state == MS_FREE || b->state == MS_CODE) continue;
+        if (b->pool ? plat_alias_map(GP(b->addr), b->pool - 1, b->size) != 0 : commit_nl(b->addr, b->size) != 0)
+            return -1;
+    }
+    if (n > g_nblk) blk_reserve_nl(n - g_nblk);
+    memcpy(g_blk, blk, sizeof *blk * (size_t)n);
+    g_nblk = n;
+    aliases_stale_nl();
+    return 0;
+}
+void mem_restore_end(u64 heap_size, u64 phys_mapped) {
+    MemBlock* b;
+    u32 i, n;
+    __atomic_store_n(&g_heap_size, heap_size, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_phys_mapped, phys_mapped, __ATOMIC_RELEASE);
+    runs_stale_nl();
+    n = g_nblk;
+    b = (MemBlock*)malloc(sizeof *b * (size_t)n);
+    if (b) memcpy(b, g_blk, sizeof *b * (size_t)n);
+    mem_unlock();
+    mapping_end();
+    /* what the JIT compiled and the renderer keeps of every block is stale: not the modules' code, whose entries the
+       game module filled in once (dispatch_init) */
+    for (i = 0; b && i < n; i++)
+        if (b[i].state != MS_FREE && b[i].state != MS_CODE) code_invalidate(b[i].addr, b[i].size);
+    free(b);
+    gpu_mem_changed(AS_BASE, AS_END - AS_BASE);
 }

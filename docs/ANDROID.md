@@ -7,6 +7,7 @@
 * [Keys](#keys)
 * [Building](#building)
   * [Signing](#signing)
+  * [Tests](#tests)
 
 The app is the [GUI](GUI.md) and the runtime, each in SDL's activity (`dist/android`): the menu extracts and
 recompiles on the phone, then the game opens.
@@ -16,7 +17,7 @@ recompiles on the phone, then the game opens.
   (`/data/data/org.scarletnx/files`): `games/` goes there, the extractions in its `cache/work/`, the games' logs in
   its `state/` and the menu's own files in its `config/` and `state/` ([USAGE](USAGE.md#folders)). It needs no permission and nothing slows it down as the shared storage's
   FUSE does; it goes with the app, which Android 10 and later ask about before uninstalling it. The system's Files app
-  shows it as *ScarletNX*, to copy dumps, keys and saves in and out, and the menu's *Open Data Folder* opens it there.
+  shows it as *ScarletNX*, to copy dumps, keys and saves in and out, and the Data row's *Open Folder* in the menu's *Folders* (Settings > App > Folders) opens it there.
   Settings > App > Folders may move the data, the games or the extractions to the shared storage; it asks first, as
   games may run slower there, and takes the folder at a second tap.
   `HOME` stays the app's own files, for `.switch/prod.keys`. An older version kept the data in `/sdcard/ScarletNX`
@@ -37,7 +38,7 @@ recompiles on the phone, then the game opens.
   A game of *Games* goes through it too, recompiled first when another version of the app made it.
 - **Behind other apps** the driver keeps going: a notification shows the game, its step and a bar, and a tap on it
   returns to the menu. A run that ends there leaves a notification saying so, and its game opens once the menu shows.
-  The queue's recompiles (R, B: [GUI](GUI.md#the-recompile-tab)) go on the same way, the notification following the
+  The queue's recompiles (R, B: [GUI](GUI.md#the-compile-tab)) go on the same way, the notification following the
   one running once no run of the menu's does, and saying *Recompiled* or *Failed* at the end; while a game started
   from the menu plays, until the menu shows again, they go gently.
   The first run asks to show it (Android 13) and to lift the battery limit; on a phone whose maker adds its own limit
@@ -49,9 +50,22 @@ recompiles on the phone, then the game opens.
   game's menu over it, in the menu's look (a gamepad's Home does on every system): the on-screen controls'
   settings, the touch screen's, and *Exit*; back again returns to the game. Leaving it for the home screen keeps it:
   its window is made anew when it comes back.
-- **Share Log**, in the menu, saves the message on the screen, the last run's output (`last-run.log`, which the
-  menu keeps on every system) and the newest game log to `scarletnx.log` in the data folder's `state/`, then opens
-  the share sheet with that file.
+- **GPU drivers**: on arm64 with an Adreno GPU, from Android 9, a game can run with a Vulkan driver package the
+  player added (Turnip's releases, as Eden takes them) in place of the system's, picked for every game or for one in
+  Settings > App > GPU Drivers ([GUI](GUI.md)). libadrenotools loads it: `libadrenotools.so`, opened only by a game
+  that picked a package, and the hooks it loads by name, `libhook_impl.so` and `libmain_hook.so`, are in the app's
+  libraries folder. The packages are unpacked into the app's own storage (`gpu_drivers/` of the user's data folder),
+  as the linker loads libraries from there alone. A game's log says the package it asked for and, after the Vulkan
+  instance, `vulkan: GPU driver <name> runs: its libraries are mapped`; one the system's driver took the place of (the
+  hook falls back to it on its own) stops the game, saying so. On Android 16 the system's `vulkan.adreno.so` is in the
+  process as the app starts, so a package of that soname, Qualcomm's own, loads from a renamed copy
+  (`cmake/adrenotools-unique-soname.patch`). Download Driver fetches them over HTTPS through libcurl, trusting the Mozilla
+  root certificates the build carries (curl's extract of them, `cmake/cacert.cmake`), as Eden does with its own OpenSSL.
+- **Share Log**, in the menu, asks how; its Share Zip saves the message on the screen, the last run's output (`last-run.log`, which the
+  menu keeps on every system), the menu's own log and fatal errors (`scarletnx-console-<date>.log`, `scarletnx-error.log`,
+  [GUI](GUI.md)) and the newest game log, none when it is older than the game played last, as `summary.txt` of
+  `scarletnx-logs-<date>.zip` in the data folder's `state/share/`, the logs themselves beside it, then opens that folder
+  in the Files app, to share from there.
 
 The app runs on arm64 phones and on x86_64 Android (the emulator, some tablets and Chromebooks): the recompiler makes
 the code of the device it runs on. It installs from Android 5.0 (API 21). A game needs Vulkan 1.3: on a device without
@@ -116,3 +130,19 @@ shared storage stays.
 
 The Android emulator runs it on an x86_64 image; `-gpu swiftshader_indirect` gives it SwiftShader's Vulkan 1.3. Its
 ARM translation runs the arm64 build too (an APK with arm64 alone, or an arm64 program from `adb shell`), slowly.
+
+### Tests
+
+The app's unit tests (`dist/android/src/test`) run on the computer, from the stage `android-apk.sh` made: the app's
+classes build against SDL's Java there.
+
+```sh
+gradle -p dist/android testDebugUnitTest -Pscarletnx.stage=$HOME/android-build/stage
+```
+
+JUnit alone checks what needs nothing of Android: the setting a maker's phone gets, that each method the native code
+calls by name is in the app and that each native method is in the native code. Robolectric runs the rest on Android's
+own classes: the data folder's provider, what the menu hands the Files app and the share sheet, a game's arguments and
+the recompile's notification. Its first run fetches those classes for the app's `targetSdk` from Maven Central (about
+210 MB, into `~/.m2`). The CI runs the tests at the end of its Android job: one that fails fails the job, with the APKs
+already uploaded.

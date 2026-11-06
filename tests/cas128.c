@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* RtAPI.cas128 (common/runtime/cas128.c): the host's 16-byte compare-and-swap, and the locked one the RISC-V and
-   LoongArch machines without it take. Both store only a pair that matches, leave it as it is otherwise (the locked
-   one puts back the half it swapped), and, under threads adding to a pair {n, ~n} through it, end on the sum with the
-   halves still of one pair */
+/* RtAPI.cas128 (common/runtime/cas128.c): the host's 16-byte compare-and-swap, and the locked one the RISC-V,
+   LoongArch and MIPS64 machines without it take. Both store only a pair that matches, leave it as it is otherwise (the
+   locked one puts back the half it swapped), and, under threads adding to a pair {n, ~n} through it, end on the sum
+   with the halves still of one pair */
 #include "common/runtime/interface.h"
 #include <assert.h>
 #include <stdio.h>
@@ -14,7 +14,7 @@
 typedef uint32_t (*Cas)(uint64_t*, uint64_t, uint64_t, uint64_t, uint64_t);
 
 static void one(Cas cas) {
-    uint64_t p[2] __attribute__((aligned(16)));
+    _Alignas(16) uint64_t p[2];
     p[0] = 1;
     p[1] = 2;
     assert(cas(p, 1, 2, 3, 4) && p[0] == 3 && p[1] == 4);  /* both match: both stored */
@@ -26,7 +26,7 @@ static void one(Cas cas) {
 #ifndef _WIN32
 #define THREADS 4
 #define ADDS    20000
-static uint64_t g_pair[2] __attribute__((aligned(16)));
+static _Alignas(16) uint64_t g_pair[2];
 static Cas g_cas;
 static void* adder(void* unused) {
     int i;

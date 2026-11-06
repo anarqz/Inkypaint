@@ -2,10 +2,10 @@
 # Copyright 2026 the ScarletNX contributors
 if(WIN32)
     set(gui_process process_win32.c)
-elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD|Android|Darwin|iOS)$")
+elseif(CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD|NetBSD|Android|Darwin|iOS)$")
     set(gui_process process_posix.c)
 else()
-    message(FATAL_ERROR "scarletnx-gui currently supports Linux, FreeBSD, macOS, iOS and Windows")
+    message(FATAL_ERROR "scarletnx-gui currently supports Linux, FreeBSD, NetBSD, macOS, iOS and Windows")
 endif()
 include("${PROJECT_SOURCE_DIR}/cmake/gui_themes.cmake")
 # The menu's languages (i18n.h): snx_tr and the catalogs' reader, strict ISO C99 as the build info; each po/*.po a
@@ -22,37 +22,42 @@ function(snx_gui_languages target folder out)
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/build-languages.py" --out "${out}" ${pos}
         DEPENDS "${PROJECT_SOURCE_DIR}/scripts/build-languages.py" "${PROJECT_SOURCE_DIR}/po/scarletnx.pot" ${pos}
                 "${PROJECT_SOURCE_DIR}/scripts/build-glyphs.py" "${CMAKE_CURRENT_SOURCE_DIR}/unifont-latin.hex"
-                "${CMAKE_CURRENT_SOURCE_DIR}/unifont-wide.hex" "${PROJECT_SOURCE_DIR}/src/common/utilities/font.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/unifont-wide.hex" "${CMAKE_CURRENT_SOURCE_DIR}/unifont-titles.hex"
+                "${PROJECT_SOURCE_DIR}/src/common/utilities/font.c"
         COMMENT "The menu's languages from ${folder}" VERBATIM)
     add_library(${target} STATIC "${out}")
 endfunction()
-snx_gui_languages(snx_gui_languages "${PROJECT_SOURCE_DIR}/po" "${CMAKE_BINARY_DIR}/generated/gui_languages.c")
-# The letters past the VGA font's CP437: GNU Unifont's, the Latin ones (latin.h) kept in unifont-latin.hex and the wide
-# ones the languages show (wide.h) in unifont-wide.hex
-add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/generated/gui_glyphs.c"
+snx_gui_languages(snx_gui_languages "${PROJECT_SOURCE_DIR}/po" "${PROJECT_BINARY_DIR}/generated/gui_languages.c")
+# The letters past the VGA font's CP437: GNU Unifont's, the Latin ones (latin.h) kept in unifont-latin.hex, the CJK and
+# Hangul blocks of game titles (titles.h) in unifont-titles.hex and the other wide ones the languages show (wide.h) in
+# unifont-wide.hex
+add_custom_command(OUTPUT "${PROJECT_BINARY_DIR}/generated/gui_glyphs.c" "${PROJECT_BINARY_DIR}/generated/gui_titles.c"
     COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/build-glyphs.py"
-            --out "${CMAKE_BINARY_DIR}/generated/gui_glyphs.c"
+            --out "${PROJECT_BINARY_DIR}/generated/gui_glyphs.c"
+            --titles-out "${PROJECT_BINARY_DIR}/generated/gui_titles.c"
     DEPENDS "${PROJECT_SOURCE_DIR}/scripts/build-glyphs.py" "${CMAKE_CURRENT_SOURCE_DIR}/unifont-latin.hex"
-            "${CMAKE_CURRENT_SOURCE_DIR}/unifont-wide.hex"
-    COMMENT "The menu's Latin and wide glyphs" VERBATIM)
+            "${CMAKE_CURRENT_SOURCE_DIR}/unifont-wide.hex" "${CMAKE_CURRENT_SOURCE_DIR}/unifont-titles.hex"
+    COMMENT "The menu's Latin, wide and titles' glyphs" VERBATIM)
 # the launcher's scenes, generated from ui.txt by tools/uigen: gui/ui.h and gui/ui.c, whose drawing and callbacks
 # main.c defines, so they go into what compiles main.c
 include("${PROJECT_SOURCE_DIR}/cmake/ui.cmake")
-add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/generated/gui/ui.h" "${CMAKE_BINARY_DIR}/generated/gui/ui.c"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_BINARY_DIR}/generated/gui"
-    COMMAND snx-uigen --out "${CMAKE_BINARY_DIR}/generated" "${CMAKE_CURRENT_SOURCE_DIR}/ui.txt"
+add_custom_command(OUTPUT "${PROJECT_BINARY_DIR}/generated/gui/ui.h" "${PROJECT_BINARY_DIR}/generated/gui/ui.c"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${PROJECT_BINARY_DIR}/generated/gui"
+    COMMAND snx-uigen --out "${PROJECT_BINARY_DIR}/generated" "${CMAKE_CURRENT_SOURCE_DIR}/ui.txt"
     DEPENDS snx-uigen "${CMAKE_CURRENT_SOURCE_DIR}/ui.txt"
     COMMENT "Generating the launcher's scenes from src/gui/ui.txt" VERBATIM)
-add_library(snx_gui_ui OBJECT "${CMAKE_BINARY_DIR}/generated/gui/ui.c")
-target_include_directories(snx_gui_ui PUBLIC "${CMAKE_BINARY_DIR}/generated")
+add_library(snx_gui_ui OBJECT "${PROJECT_BINARY_DIR}/generated/gui/ui.c")
+target_include_directories(snx_gui_ui PUBLIC "${PROJECT_BINARY_DIR}/generated")
 target_link_libraries(snx_gui_ui PRIVATE SDL3::SDL3) # its platform macros and keycodes
 set_target_properties(snx_gui_ui PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(snx_gui_ui PRIVATE -Wall -Wextra -Werror=missing-prototypes)
 add_library(snx_gui_support STATIC aot.c model.c browser.c steps.c theme.c recent.c editor.c settings.c place.c clean.c
-            queue.c latin.c wide.c ${gui_process}
-            "${CMAKE_BINARY_DIR}/generated/gui_themes.c" "${CMAKE_BINARY_DIR}/generated/gui_glyphs.c")
-target_link_libraries(snx_gui_support PUBLIC scarletnx-common snx_setup snx_i18n snx_settings)
-target_include_directories(snx_gui_support PRIVATE "${CMAKE_BINARY_DIR}/generated")
+            queue.c latin.c wide.c log.c logzip.c gpu_driver.c gpu_driver_fetch.c ${gui_process}
+            "${PROJECT_BINARY_DIR}/generated/gui_themes.c" "${PROJECT_BINARY_DIR}/generated/gui_glyphs.c"
+            "${PROJECT_BINARY_DIR}/generated/gui_titles.c")
+target_link_libraries(snx_gui_support PUBLIC scarletnx-common snx_setup snx_i18n snx_settings snx_miniz PRIVATE snx_libdeflate)
+target_link_libraries(snx_gui_support PRIVATE snx_yyjson) # Download Driver's GitHub lists (gpu_driver_fetch.c)
+target_include_directories(snx_gui_support PRIVATE "${PROJECT_BINARY_DIR}/generated")
 set_target_properties(snx_gui_support PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_options(snx_gui_support PRIVATE -Wall -Wextra -Werror=missing-prototypes)
 if(WIN32)
@@ -90,7 +95,7 @@ else()
 endif()
 if(APPLE)
     # the iOS and macOS frontend (docs/APPLE.md), as Android's is MainActivity and android.c: apple.m is the menu's
-    # side, dist/apple/Frontend.swift the system's (iOS's document picker and share sheet, the Finder on macOS)
+    # side, dist/apple/Frontend.swift the system's (iOS's document picker)
     add_library(snx_apple_frontend STATIC "${PROJECT_SOURCE_DIR}/dist/apple/Frontend.swift")
     # Swift 5's checks: the functions apple.m calls run on the main thread, which Swift 6 would want them to prove
     set_target_properties(snx_apple_frontend PROPERTIES Swift_LANGUAGE_VERSION 5)
@@ -111,16 +116,29 @@ if(APPLE)
     set_source_files_properties(apple.m PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     # PUBLIC: the link folders above go with it to the program that links the menu
     target_link_libraries(scarletnx-gui PUBLIC snx_apple_frontend "-framework Foundation")
+    if(IOS)
+        target_link_libraries(scarletnx-gui PUBLIC "-framework UIKit") # the battery state notification
+    endif()
     # not Swift's, which linking a Swift library made CMake pick: the archive was made by swiftc, given the C flags.
     # C++: the menu alone (no Switch runtime) is a program, and links the splash's C++ (lunasvg)
     set_target_properties(scarletnx-gui PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 set_target_properties(scarletnx-gui PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 target_compile_options(scarletnx-gui PRIVATE -Wall -Wextra -Werror=missing-prototypes)
-target_compile_definitions(scarletnx-gui PRIVATE SNX_SOURCE_DIR="${CMAKE_SOURCE_DIR}" SNX_BUILD_DIR="${CMAKE_BINARY_DIR}")
+target_compile_definitions(scarletnx-gui PRIVATE SNX_SOURCE_DIR="${PROJECT_SOURCE_DIR}" SNX_BUILD_DIR="${PROJECT_BINARY_DIR}")
 target_link_libraries(scarletnx-gui PUBLIC snx_gui_support PRIVATE snx_gui_ui scarletnx-common SDL3::SDL3
                       snx_window_icon snx_build_info snx_pad_sdl snx_gui_pad snx_splash snx_gui_languages snx_demangle)
+# GPU Drivers' Download Driver, where the build has OpenSSL (common/network/https.h)
+if(TARGET snx_https)
+    target_link_libraries(scarletnx-gui PRIVATE snx_https)
+    target_compile_definitions(scarletnx-gui PRIVATE SNX_GUI_HTTPS)
+endif()
+# GPU Drivers' System driver row asks the system's Vulkan loader for its driver, where the build has Vulkan's headers
+if(TARGET Vulkan::Headers)
+    target_link_libraries(scarletnx-gui PRIVATE Vulkan::Headers)
+    target_compile_definitions(scarletnx-gui PRIVATE SNX_GUI_VULKAN VK_NO_PROTOTYPES)
+endif()
 if(WIN32 AND NOT SNX_BUILD_NX)
     enable_language(RC)
     target_sources(scarletnx-gui PRIVATE ../common/platform/runtime.rc)
@@ -137,7 +155,7 @@ install(FILES FONT-NOTICE.txt MUSL-NOTICE.txt DESTINATION ${CMAKE_INSTALL_DATADI
 # looks for them
 file(GLOB_RECURSE gui_themes RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" CONFIGURE_DEPENDS themes/*/theme.ini)
 foreach(theme IN LISTS gui_themes)
-    configure_file(${theme} "${CMAKE_BINARY_DIR}/${theme}" COPYONLY)
+    configure_file(${theme} "${PROJECT_BINARY_DIR}/${theme}" COPYONLY)
 endforeach()
 install(DIRECTORY themes DESTINATION ${CMAKE_INSTALL_DATADIR}/scarletnx)
 if(BUILD_TESTING)
@@ -158,6 +176,14 @@ if(BUILD_TESTING)
     add_executable(snx-test-gui-cia-browser "${PROJECT_SOURCE_DIR}/tests/gui_cia_browser.c")
     target_link_libraries(snx-test-gui-cia-browser PRIVATE snx_gui_support scarletnx-common)
     add_test(NAME gui_cia_browser COMMAND snx-test-gui-cia-browser)
+    # a GPU driver package's zip added, refused, listed and removed, and the driver a game's run is passed
+    add_executable(snx-test-gui-gpu-driver "${PROJECT_SOURCE_DIR}/tests/gui_gpu_driver.c")
+    target_link_libraries(snx-test-gui-gpu-driver PRIVATE snx_gui_support scarletnx-common)
+    add_test(NAME gui_gpu_driver COMMAND snx-test-gui-gpu-driver)
+    # Download Driver's lists: GitHub's releases of Eden's repositories, the marks, the recommendation by model
+    add_executable(snx-test-gui-gpu-driver-fetch "${PROJECT_SOURCE_DIR}/tests/gui_gpu_driver_fetch.c")
+    target_link_libraries(snx-test-gui-gpu-driver-fetch PRIVATE snx_gui_support scarletnx-common)
+    add_test(NAME gui_gpu_driver_fetch COMMAND snx-test-gui-gpu-driver-fetch)
     add_executable(snx-test-gui-recent "${PROJECT_SOURCE_DIR}/tests/gui_recent.c")
     target_link_libraries(snx-test-gui-recent PRIVATE snx_gui_support scarletnx-common)
     add_test(NAME gui_recent COMMAND snx-test-gui-recent)
@@ -174,7 +200,7 @@ if(BUILD_TESTING)
     target_link_libraries(snx-test-gui-theme PRIVATE snx_gui_support scarletnx-common)
     target_compile_definitions(snx-test-gui-theme PRIVATE SNX_GUI_THEMES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/themes")
     target_compile_definitions(snx-test-gui-theme PRIVATE SNX_GUI_DOCS="${PROJECT_SOURCE_DIR}/docs/GUI.md")
-    target_include_directories(snx-test-gui-theme PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    target_include_directories(snx-test-gui-theme PRIVATE "${PROJECT_BINARY_DIR}/generated")
     add_test(NAME gui_theme COMMAND snx-test-gui-theme)
     add_executable(snx-test-gui-theme-write "${PROJECT_SOURCE_DIR}/tests/gui_theme_write.c")
     target_link_libraries(snx-test-gui-theme-write PRIVATE snx_gui_support scarletnx-common)
@@ -204,10 +230,19 @@ if(BUILD_TESTING)
         add_test(NAME uigen COMMAND "${CMAKE_COMMAND}" "-DUIGEN=$<TARGET_FILE:snx-uigen>"
                  "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/uigen-test" -P "${PROJECT_SOURCE_DIR}/tests/uigen.cmake")
     endif()
-    # unifont-latin.hex holds the Latin letters CP437 lacks, unifont-wide.hex the wide ones the languages show, each
-    # once, in order
+    # unifont-latin.hex holds the Latin letters CP437 lacks, unifont-titles.hex every code point of the titles' blocks,
+    # unifont-wide.hex the other wide ones the languages show, each once, in order
     add_test(NAME gui_glyphs_kept COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/build-glyphs.py" --check)
     add_test(NAME gui_glyphs_script COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/glyphs_test.py")
+    add_executable(snx-test-gui-log "${PROJECT_SOURCE_DIR}/tests/gui_log.c")
+    target_link_libraries(snx-test-gui-log PRIVATE snx_gui_support scarletnx-common)
+    add_test(NAME gui_log COMMAND snx-test-gui-log)
+    add_executable(snx-test-gui-logzip "${PROJECT_SOURCE_DIR}/tests/gui_logzip.c")
+    target_link_libraries(snx-test-gui-logzip PRIVATE snx_gui_support scarletnx-common)
+    add_test(NAME gui_logzip COMMAND snx-test-gui-logzip)
+    # cmake/gui_icons.cmake compiles icons.hex, and refuses a glyph missing, blank or out of its place by its icon
+    add_test(NAME gui_icons COMMAND "${CMAKE_COMMAND}" "-DSOURCE=${PROJECT_SOURCE_DIR}"
+             "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/gui-icons-test" -P "${PROJECT_SOURCE_DIR}/tests/gui_icons.cmake")
     add_executable(snx-test-gui-process "${PROJECT_SOURCE_DIR}/tests/gui_process.c")
     target_link_libraries(snx-test-gui-process PRIVATE snx_gui_support scarletnx-common)
     add_test(NAME gui_process_tree COMMAND snx-test-gui-process)
@@ -222,14 +257,22 @@ if(BUILD_TESTING)
     endif()
     # a language of its own (tests/po), not the menu's: the screens' checks hold whatever po/ has
     snx_gui_languages(snx_gui_languages_test "${PROJECT_SOURCE_DIR}/tests/po"
-                      "${CMAKE_BINARY_DIR}/generated/gui_languages_test.c")
+                      "${PROJECT_BINARY_DIR}/generated/gui_languages_test.c")
+    # ui.txt read back: its phones' rows a finger's, as main.c's GUI_FINGER_ROW
+    target_compile_definitions(snx-test-gui-sdl PRIVATE SNX_GUI_UI_TXT="${PROJECT_SOURCE_DIR}/src/gui/ui.txt")
     target_link_libraries(snx-test-gui-sdl PRIVATE snx_gui_support snx_gui_ui scarletnx-common SDL3::SDL3
                           snx_window_icon snx_build_info snx_pad_sdl snx_gui_pad snx_splash snx_gui_languages_test snx_demangle)
     if(APPLE) # it compiles main.c itself, which calls the frontend (apple.m and its Swift), as scarletnx-gui links it
         target_sources(snx-test-gui-sdl PRIVATE apple.m)
         target_link_libraries(snx-test-gui-sdl PRIVATE snx_apple_frontend "-framework Foundation")
+        if(IOS)
+            target_link_libraries(snx-test-gui-sdl PRIVATE "-framework UIKit")
+        endif()
         set_target_properties(snx-test-gui-sdl PROPERTIES LINKER_LANGUAGE CXX)
     endif()
+    # the runtime's sections and pages, each of which has an icon in the Settings
+    target_compile_definitions(snx-test-gui-sdl PRIVATE
+                               SNX_GUI_SETTINGS_TXT="${PROJECT_SOURCE_DIR}/src/nx/runtime/settings.txt")
     # TODO: fix this
     if (NOT APPLE)
         add_test(NAME gui_sdl_events COMMAND snx-test-gui-sdl)
@@ -244,6 +287,9 @@ if(BUILD_TESTING)
     if(APPLE)
         target_sources(snx-test-gui-setup PRIVATE apple.m)
         target_link_libraries(snx-test-gui-setup PRIVATE snx_apple_frontend "-framework Foundation")
+        if(IOS)
+            target_link_libraries(snx-test-gui-setup PRIVATE "-framework UIKit")
+        endif()
         set_target_properties(snx-test-gui-setup PROPERTIES LINKER_LANGUAGE CXX)
     else()
         add_test(NAME gui_setup COMMAND snx-test-gui-setup)

@@ -4,6 +4,14 @@
    first start goes through and what each writes (a portable copy, the language, the games and dumps folders, the keys,
    the first user), what it refuses, the user's page with users.ini there, the fixed uid kept for its saves, a notice
    alone after an update, --debug, the question's place as options-dialog says, and Skip */
+#include <SDL3/SDL.h>
+/* the keyboards main.c asks for: SDL keeps no count, and one asked for and dropped in a frame stays up on Android */
+static int keyboards;
+static bool keyboard_asked(SDL_Window* window) {
+    ++keyboards;
+    return SDL_StartTextInput(window);
+}
+#define SDL_StartTextInput keyboard_asked
 #define SNX_GUI_NO_MAIN
 #include "gui/main.c"
 #define SNX_SCREEN_TEST "gui_setup.c"
@@ -117,7 +125,13 @@ static void test_first(App* app) {
     shows_big(app, "SETUP", rgb(app->theme.ink), title_size(app));
     shows(app, "Changed in older versions", rgb(app->theme.page)); /* YoRHa's: in the box of ink at the foot */
     shows(app, "Notice", rgb(app->theme.page));                    /* the tab shown, inverted */
-    shows(app, "1 Appearance", rgb(app->theme.ink));
+    shows(app, ICON_PALETTE " Appearance", rgb(app->theme.ink));
+    hides(app, "1 " ICON_PALETTE " Appearance", rgb(app->theme.ink));
+    { /* each tab its icon and its name, no number: the six fit a 1280 window at 2x, as before their icons */
+        int i, cols = 0;
+        for (i = 0; i < app->setup_count; ++i) cols += tab_cols(app, i) + 3;
+        assert((cols + 1) * 16 <= 1280);
+    }
     /* the notices one a page, 1/n, read to the last before the setup goes on: Next, Back past the first (the focus
        kept on it while pressed), and OK on the last only; ESC asks to exit, as the menu's */
     {
@@ -188,13 +202,27 @@ static void test_first(App* app) {
         assert(x == row.x + cell_w(app) / 2 + appearance_column(app) * cell_w(app) && y > row.y);
     }
     shows(app, "< YoRHa >", rgb(app->theme.ink));
-    {
-        char line[64];
-        snprintf(line, sizeof line, "  Auto (%dx)  ...", app->auto_scale);
-        shows(app, line, rgb(app->theme.ink));
+    { /* UI scale: the start's number, as App's row has it, lined up with the text of the others' values; its slider
+         is its dialog's */
+        GuiSetupBoxes c;
+        GuiAppearanceBoxes a;
+        GuiRect row;
+        int x, y;
+        assert(app->menu.text_size == 2 && app->auto_scale == 2); /* the test's window's */
+        setup_boxes(app, &c);
+        appearance_boxes(app, c.content, &a);
+        row = appearance_row_box(app, &a, GUI_APPEARANCE_TEXT);
+        assert(find_text(app, "2x", rgb(app->theme.ink), 1, &x, &y));
+        assert(x == row.x + cell_w(app) / 2 + (appearance_column(app) + 2) * cell_w(app) && y > row.y);
+        {
+            UiRowInfo info = {0};
+            assert(ui_appearance_rows_get_row_info(app, GUI_APPEARANCE_TEXT, row.w, &info) &&
+                   !strstr(info.label, "Auto"));
+        }
+        assert(!app->slider_bar.w);
     }
-    hides(app, "Next", rgb(app->theme.page));      /* drawn, not in focus */
-    key(app, SDLK_RETURN); /* as Settings > App's Enter: the language a step on, the page kept */
+    hides(app, "Next", rgb(app->theme.page)); /* drawn, not in focus */
+    key(app, SDLK_RETURN);                    /* as Settings > App's Enter: the language a step on, the page kept */
     assert(page(app) == SNX_SETUP_LANGUAGE && app->setup_row == GUI_APPEARANCE_LANGUAGE && app->language == 2);
     key(app, SDLK_LEFT);
     assert(!app->language);
@@ -241,7 +269,10 @@ static void test_first(App* app) {
         assert(app->setup_row == GUI_APPEARANCE_NEXT && page(app) == SNX_SETUP_LANGUAGE);
         point(app, appearance_row_box(app, &a, GUI_APPEARANCE_THEME), false);
         assert(app->setup_row == GUI_APPEARANCE_THEME);
-        point(app, appearance_row_box(app, &a, GUI_APPEARANCE_TEXT), true); /* UI scale clicked: its box */
+        { /* UI scale clicked: its dialog */
+            GuiRect text = appearance_row_box(app, &a, GUI_APPEARANCE_TEXT);
+            mouse_px(app, text.x + 2 * cell_w(app), text.y + text.h / 2, true);
+        }
         assert(app->sizes_shown && app->setup_row == GUI_APPEARANCE_TEXT && app->language == 2);
         key(app, SDLK_ESCAPE);
         assert(!app->sizes_shown);
@@ -277,24 +308,82 @@ static void test_first(App* app) {
     assert(app->setup_row == GUI_APPEARANCE_TEXT);
     render(app);
     shows_foot(app, "open", rgb(head_ink(app)));
-    key(app, SDLK_RETURN); /* its box, over the page */
-    assert(app->sizes_shown && app->sizes.focus == 3 && page(app) == SNX_SETUP_LANGUAGE);
+    key(app, SDLK_RETURN); /* its dialog, over the page, as App's */
+    assert(size_picking(app) && app->size_pick == 2 && page(app) == SNX_SETUP_LANGUAGE);
+    key(app, SDLK_RIGHT);
     render(app);
-    shows(app, "0.5 of Auto", rgb(app->theme.ink));
-    key(app, SDLK_DOWN);
-    key(app, SDLK_RETURN);
-    assert(!app->sizes_shown && app->menu.text_size == 1 && app->confirm.shown && app->confirm.ask == GUI_ASK_TEXT);
+    assert(app->size_pick == 3 && app->menu.text_size == 2);
+    { /* in YoRHa too a box in the middle of the screen, as the View box is, not its foot: its title on its head, then
+         the slider and the step picked, above OK and Cancel */
+        GuiSizesBoxes b;
+        GuiRect bar;
+        int width, height, x, y;
+        sizes_place(app, &b);
+        bar = sizes_bar(app, &b);
+        area(app, &width, &height);
+        assert(app->theme.dialog == GUI_DIALOG_YORHA && app->theme.panels == GUI_PANELS_FILL);
+        assert(b.c.box.x * 2 + b.c.box.w == width && b.c.box.y + b.c.box.h < height - cell_h(app));
+        assert(find_text(app, "UI scale", rgb(app->theme.page), 1, &x, &y)); /* on the head's band of ink */
+        assert(x == b.c.box.x + cell_w(app) && y == b.c.box.y + 2 * app->scale);
+        assert(b.body.y >= b.c.box.y + head_h(app) && bar.y + bar.h <= choice_box(app, &b.c, 0).y);
+        assert(find_text(app, "3x", rgb(app->theme.ink), 1, &x, &y) && x == bar.x + bar.w + cell_w(app));
+    }
+    key(app, SDLK_LEFT);
+    key(app, SDLK_LEFT);
+    key(app, SDLK_LEFT);   /* 1x, the first: it stays */
+    key(app, SDLK_RETURN); /* OK on 1x */
+    assert(app->sizes_shown && app->size_until && app->menu.text_size == 1 && !app->confirm.shown);
     render(app);
-    key(app, SDLK_RIGHT); /* Keep */
+    shows(app, app->size_line, rgb(app->theme.warning));
+    key(app, SDLK_UP); /* Keep */
     key(app, SDLK_RETURN);
-    assert(!app->confirm.shown && app->menu.text_size == 1 && app->setup_on && page(app) == SNX_SETUP_LANGUAGE);
+    assert(!app->sizes_shown && app->menu.text_size == 1 && app->setup_on && page(app) == SNX_SETUP_LANGUAGE);
     path = join(home, ".config/scarletnx/app.ini");
     assert(!snx_is_file(path)); /* kept for the setup's end, in the folders Install picks */
     free(path);
-    key(app, SDLK_LEFT); /* UI scale's box again, closed by ESC */
+    key(app, SDLK_RIGHT); /* its dialog, its slider a step on: 2x, used on OK and asked about, ESC bringing 1x back */
+    assert(size_picking(app) && app->size_pick == 2 && app->menu.text_size == 1);
+    key(app, SDLK_RETURN);
+    assert(app->menu.text_size == 2 && app->size_until);
+    key(app, SDLK_ESCAPE);
+    assert(!app->sizes_shown && app->menu.text_size == 1 && app->setup_row == GUI_APPEARANCE_TEXT);
+    key(app, SDLK_RETURN); /* its dialog again, closed by ESC */
     assert(app->sizes_shown);
     key(app, SDLK_ESCAPE);
     assert(!app->sizes_shown && app->setup_on && page(app) == SNX_SETUP_LANGUAGE);
+    /* the Side panel, and Games' View and Icon size, as Settings > App and the View box have them, their words: a step
+       either way, kept for the setup's end; Icon size the grid's, greyed in the list, a step there saying why (#614) */
+    key(app, SDLK_DOWN);
+    assert(app->setup_row == GUI_APPEARANCE_SIDE && app->side_box == GUI_SIDE_AUTO);
+    render(app);
+    shows(app, "< Auto >", rgb(app->theme.page)); /* in focus, inverted */
+    key(app, SDLK_RIGHT);
+    assert(app->side_box == GUI_SIDE_ON && app->setup_save);
+    key(app, SDLK_DOWN);
+    assert(app->setup_row == GUI_APPEARANCE_VIEW && !games_grid(app));
+    render(app);
+    shows(app, "< List >", rgb(app->theme.page));
+    shows(app, "< Medium >", rgb(app->theme.soft)); /* Icon size, greyed */
+    key(app, SDLK_DOWN);
+    assert(app->setup_row == GUI_APPEARANCE_ICONS);
+    key(app, SDLK_RIGHT);
+    assert(app->options[GUI_OPTION_ICONS] == 1 && !strcmp(app->message, "Icon size is the grid's: View is List"));
+    app->message[0] = 0;
+    key(app, SDLK_UP);
+    key(app, SDLK_RETURN); /* Grid */
+    assert(games_grid(app) && app->setup_row == GUI_APPEARANCE_VIEW);
+    key(app, SDLK_DOWN);
+    key(app, SDLK_RIGHT);
+    assert(app->options[GUI_OPTION_ICONS] == 2);
+    render(app);
+    shows(app, "< Large >", rgb(app->theme.page));
+    key(app, SDLK_UP);
+    key(app, SDLK_LEFT); /* the list again */
+    assert(!games_grid(app));
+    path = join(home, ".config/scarletnx/app.ini");
+    assert(!snx_is_file(path)); /* still for the setup's end */
+    free(path);
+    key(app, SDLK_DOWN);
     key(app, SDLK_DOWN);
     assert(app->setup_row == GUI_APPEARANCE_NEXT);
     render(app);
@@ -405,8 +494,10 @@ static void test_first(App* app) {
     typed(app, "da");
     render(app);
     shows(app, "Nickname: Ada_", rgb(app->theme.page));
+    typed(app, " "); /* a space at its end, which the account service does not keep */
     key(app, SDLK_RETURN);
-    assert(app->setup_on && app->setup_failed && strstr(app->message, "Ada is not a nickname"));
+    assert(app->setup_on && app->setup_failed && strstr(app->message, "Ada  is not a nickname"));
+    key(app, SDLK_BACKSPACE);
     typed(app, "m");
     key(app, SDLK_RETURN);
     /* done: setup.ini and users.ini in the portable copy, the language in its app.ini, the menu with its user */
@@ -420,6 +511,9 @@ static void test_first(App* app) {
     }
     holds(config, "app.ini", "language = xx\n");
     holds(config, "app.ini", "theme = yorha\nui_scale = 1\n");
+    holds(config, "app.ini", "side_box = on\n");
+    holds(config, "app.ini", "games_view = list\n");
+    holds(config, "app.ini", "games_icons = large\n");
     path = join(home, ".config/scarletnx/setup.ini");
     assert(!snx_is_file(path)); /* nothing in the user's folders */
     free(path);
@@ -566,6 +660,41 @@ static void test_places(App* app) {
     assert(b.content.y + b.content.h <= b.choices.at.y && b.content.h > 0);
     assert(!strcmp(b.tab, "ScarletNX  2/5"));
     shows(app, "ScarletNX  2/5", rgb(app->theme.ink));
+    { /* where the choices leave the page's boxes too few rows above them (a phone's, a finger's row each: here the
+         largest letters, a phone held wide's 2340 pixels), the boxes go beside them, down to the question: a notice
+         there to its "now" line, which the rows above the choices cut */
+        int h, above = 0, list[SNX_NOTICES];
+        char now[64], pad[32];
+        const SnxNotice* notice;
+        app->setup_page = 0;
+        setup_enter(app);
+        assert(page(app) == SETUP_NOTICE);
+        app->menu.text_size = GUI_TEXT_MAX;
+        for (h = 1080; h > 200; h -= 10) {
+            assert(SDL_SetWindowSize(app->window, 2340, h));
+            SDL_SyncWindow(app->window);
+            render(app);
+            setup_boxes(app, &b);
+            above = b.choices.at.y - cell_h(app) / 2 - b.place.list.y;
+            if (above < GUI_SETUP_CONTENT_ROWS * cell_h(app)) break;
+        }
+        assert(h > 200 && app->scale == GUI_TEXT_MAX);
+        assert(b.content.x + b.content.w < b.choices.at.x && b.content.h > above &&
+               b.content.y + b.content.h == b.choices.tab.y - cell_h(app) / 2);
+        assert(setup_notices(app, list) > 0);
+        notice = &snx_notices[list[0]];
+        snprintf(now, sizeof now, "%s%.3s",
+                 setup_pad(pad, sizeof pad, "now", setup_cols((const char* const[]){"before", "now"}, 2, 2)),
+                 notice->now);
+        shows(app, now, rgb(app->theme.ink));
+        app->menu.text_size = 0;
+        assert(SDL_SetWindowSize(app->window, width, height));
+        SDL_SyncWindow(app->window);
+        app->setup_page = 2;
+        setup_enter(app);
+        render(app);
+        setup_boxes(app, &b);
+    }
     app->theme = *gui_theme_builtin("default");
     render(app);
     setup_boxes(app, &b);
@@ -587,7 +716,8 @@ static void test_places(App* app) {
         app->theme.tips_wrap = true;
         render(app);
         setup_boxes(app, &b);
-        assert(b.place.keys.h == 2 * 16 * fs + 4 * fs && b.place.tips.h == b.place.keys.h);
+        /* two, four pixels between them for the keys' buttons (hints_h) */
+        assert(b.place.keys.h == 2 * 16 * fs + 4 * fs + 4 * fs && b.place.tips.h == b.place.keys.h);
         app->theme.tips_wrap = false;
     }
     assert(SDL_SetWindowSize(app->window, 800, 1024));
@@ -642,8 +772,11 @@ static void test_skip(App* app) {
     assert(!strcmp(choice_label(app), "Skip"));
     render(app);
     shows(app, "\xfe Skip", rgb(app->theme.page)); /* in focus, on YoRHa's band */
+    keyboards = 0;
     key(app, SDLK_RETURN);
+    pump(app);
     assert(!app->setup_on && !app->setup_failed && !app->confirm.shown && !app->message[0]);
+    assert(!keyboards && !SDL_TextInputActive(app->window)); /* the nickname typed and taken: no keyboard asked for */
     holds(config, "setup.ini", seen);
     holds(app->users_dir, "users.ini", "nickname=Player\n"); /* the nickname's page took its Player */
     now = text_of(config, "app.ini");
@@ -689,8 +822,11 @@ static void test_skip(App* app) {
         setup_start(app);
         key(app, SDLK_UP);
         assert(page(app) == SNX_SETUP_LANGUAGE && !strcmp(choice_label(app), "Skip"));
+        keyboards = 0;
         key(app, SDLK_RETURN);
-        assert(app->setup_on && page(app) == SNX_SETUP_USER && app->setup_failed && app->setup_typing);
+        assert(app->setup_on && page(app) == SNX_SETUP_USER && app->setup_failed && app->setup_typing && !keyboards);
+        pump(app); /* the page stays on its nickname, whose keyboard comes up with the next frame */
+        assert(keyboards == 1 && SDL_TextInputActive(app->window));
         assert(strstr(app->message, "No user written: ") && app->confirm.shown && app->confirm.ask == GUI_ASK_ERROR);
         key(app, SDLK_RETURN);
         free(app->users_dir);
@@ -705,6 +841,32 @@ static void test_skip(App* app) {
     free(file);
     free(config);
     puts("PASS Skip on the first page, every page's defaults taken, and where a default fails");
+}
+
+/* a start whose app.ini has no UI scale (an older version's, or a hand's): the number a start takes in its window,
+   written there at once when the setup has nothing to ask, with nothing to say */
+static void test_start_scale(App* app) {
+    size_t size = 0;
+    char *was = (char*)snx_read_file(app->app_file, &size), *now, line[64];
+    assert(was && strstr(was, "ui_scale = "));
+    put(app->app_file, "[app]\ntheme = yorha\n");
+    app->menu.text_size = 0;
+    layout(app); /* as a start measures its window */
+    assert(app->menu.text_size == app->auto_scale && app->auto_scale == 2);
+    app->message[0] = 0;
+    app_load(app);
+    now = (char*)snx_read_file(app->app_file, &size);
+    assert(app->menu.text_size == 2 && app->scale_new && !app->message[0] && now && !strstr(now, "ui_scale"));
+    free(now);
+    setup_start(app); /* setup.ini done: no page to ask */
+    assert(!app->setup_on && !app->scale_new && !app->message[0]);
+    snprintf(line, sizeof line, "theme = yorha\nui_scale = %d\n", app->auto_scale);
+    now = (char*)snx_read_file(app->app_file, &size);
+    assert(now && strstr(now, line));
+    free(now);
+    put(app->app_file, was);
+    free(was);
+    puts("PASS a start without a UI scale in app.ini writes the one it takes");
 }
 
 /* name set (NULL: unset) where getenv reads it as well as SDL: on Windows the C runtime keeps a copy of its own, which
@@ -751,6 +913,7 @@ int main(void) {
     test_translated(&app);
     test_places(&app);
     test_skip(&app);
+    test_start_scale(&app);
     cleanup(&app);
     assert(!snx_remove_tree(root));
     free(home);

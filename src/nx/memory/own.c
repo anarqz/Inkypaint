@@ -16,12 +16,14 @@
    lock wait for it (own_begin, every mapping change), so mem.c lands what it touches first (own_acquire). Nor may one
    holding the producer's lock, on an owned page (its landing needs the lock): own_fault ends the process with the
    address, as that is a bug in the runtime. Its fault on a page no entry is on any more goes on */
+#include "common/utilities/bits.h"
 #include <stdlib.h>
 #include <string.h>
 #include "nx/memory/own.h"
 #include "nx/memory/mem.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "snx_settings.h"
 
 typedef struct {
     u64 lo, hi;   /* guest bytes */
@@ -259,6 +261,13 @@ static void land_pages(u64 lo, u64 hi) {
         pm_unlock(&g_own_lk);
         g_hooks.land(r, dst, n);
         __atomic_add_fetch(&g_own_lands, 1, __ATOMIC_RELAXED);
+        /* the landed pages through the mirror, still trapped: no thread can write them before let_go below. An entry is
+           a run of pool pages, so its pages lie in the mirror as they do in guest memory, the edges' CPU bytes too */
+        if (g_hooks.landed)
+            for (i = 0; i < n; i++) {
+                u64 plo = r[i].addr & ~(g_page - 1), phi = (r[i].addr + r[i].size + g_page - 1) & ~(g_page - 1);
+                g_hooks.landed(plo, phi - plo, dst[i] - (r[i].addr - plo));
+            }
         pm_lock(&g_own_lk);
         for (i = 0; i < n; i++) cut_nl(r[i].addr, r[i].addr + r[i].size, &rel);
         pc_broadcast(&g_own_cv);
@@ -274,9 +283,34 @@ static void land_pages(u64 lo, u64 hi) {
 }
 
 /* ---------------------------------------------------------------- traps */
+static void report_owned_fault(u64 a, int write, u32 tid, int fault_state) {
+    Own owners[16];
+    u64 page = a & ~(g_page - 1);
+    u32 i, n = 0, total = 0;
+    /* Snapshot metadata only: no guest reads, renderer lock, or logging under the map lock. */
+    pm_lock(&g_own_lk);
+    for (i = first_after_nl(page); i < g_nown && g_own[i].lo < page + g_page; i++) {
+        if (n < sizeof owners / sizeof *owners) owners[n++] = g_own[i];
+        total++;
+    }
+    pm_unlock(&g_own_lk);
+    log_crash_mode();
+    WARN("ownership-fault: thread=%u renderer-holder=%u access=%s guest-page=%llx page-size=%llu "
+         "host-page=%p wait=%s\n",
+         tid, tid, write ? "write" : "read", (unsigned long long)page, (unsigned long long)g_page, (void*)GP(page),
+         fault_state == 1 ? "confirmed" : "unknown");
+    for (i = 0; i < n; i++) {
+        const Own* o = &owners[i];
+        WARN("ownership-fault: owner guest=[%llx,%llx) pool=%llx resource=%p resource-offset=%llx landing=%d\n",
+             (unsigned long long)o->lo, (unsigned long long)o->hi, (unsigned long long)o->pool, o->res,
+             (unsigned long long)o->res_off, o->landing);
+    }
+    if (total > n) WARN("ownership-fault: %u additional owners omitted\n", total - n);
+    plat_dump_fault_thread(tid);
+}
+
 static void own_fault(u8* p, int write, u32 tid) {
     u64 a = (u64)(p - g_mem), page = a & ~(g_page - 1);
-    (void)write;
     if (p < g_mem || a >= AS_SIZE) { /* not the guest's memory: nothing of ours, let it go */
         plat_trap_continue(p, g_page);
         return;
@@ -296,10 +330,16 @@ static void own_fault(u8* p, int write, u32 tid) {
            holder is asked now, not when it faulted: a late message's thread may have taken the lock since, and
            republished the page, so it ends the process only when that thread is waiting in a fault (or it can't be
            told); otherwise the landing waits for the lock as any other */
-        if (tid && g_hooks.busy_tid && tid == g_hooks.busy_tid() && plat_thread_in_fault(tid) != 0)
-            fatal("Thread %u touched GPU-owned guest memory at %llx while it held the renderer: the runtime must call "
-                  "own_acquire first",
-                  tid, (unsigned long long)a);
+        if (tid && g_hooks.busy_tid && tid == g_hooks.busy_tid()) {
+            int fault_state = plat_thread_in_fault(tid);
+            if (fault_state != 0) {
+                report_owned_fault(a, write, tid, fault_state);
+                fatal(
+                    "Thread %u touched GPU-owned guest memory at %llx while it held the renderer: the runtime must call "
+                    "own_acquire first",
+                    tid, (unsigned long long)a);
+            }
+        }
         /* never under g_trap_lk: the landing takes the producer's lock. A page owned again by the time it is done (a
            republish) lands again */
         land_pages(page, page + g_page);
@@ -310,8 +350,12 @@ int own_init(const OwnHooks* h) {
     g_hooks = *h;
     g_page = plat_vm_page();
     pc_init(&g_own_cv);
-    if (!plat_alias_mirror() || plat_trap_init(own_fault)) {
-        LOG("memory: no traps on this host: GPU engines land their results in guest memory at their fence\n");
+    /* memory_traps=2: as a host without traps (Windows, macOS), to measure and test that path here */
+    if (g_settings.memory_traps == 2 || !plat_alias_mirror() || plat_trap_init(own_fault)) {
+        LOG("memory: no traps (%s): GPU engines land their results in guest memory at their fence\n",
+            g_settings.memory_traps == 2   ? "memory_traps=2"
+            : g_settings.memory_traps == 1 ? "memory_traps=1, page protection, has none on this host"
+                                           : "none on this host");
         return -1;
     }
     g_traps = 1;
@@ -373,10 +417,27 @@ u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
     return n;
 }
 
+/* the CPU's bytes of [a, b) into dst at a - addr: page by page, a page an owner is on through the mirror (its CPU
+   bytes are in the pool), the others as they are. A page landed meanwhile reads the same through either */
+static void stage_cpu(u64 addr, u64 a, u64 b, u8* dst, const u8* mirror) {
+    while (a < b) {
+        u64 end = (a & ~(g_page - 1)) + g_page, off;
+        int owned;
+        if (end > b) end = b;
+        pm_lock(&g_own_lk);
+        owned = page_owned_nl(a & ~(g_page - 1));
+        pm_unlock(&g_own_lk);
+        if (owned && !mem_pool_offset(a, &off))
+            memcpy(dst + (a - addr), mirror + off, (size_t)(end - a));
+        else
+            memcpy(dst + (a - addr), GP(a), (size_t)(end - a));
+        a = end;
+    }
+}
+
 u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) {
-    u64 lo = addr & ~(g_page - 1), hi = (addr + size + g_page - 1) & ~(g_page - 1), a;
-    u8* mirror;
-    u32 n = own_lookup(addr, size, out, max);
+    u64 lo = addr & ~(g_page - 1), hi = (addr + size + g_page - 1) & ~(g_page - 1), at = addr;
+    u32 n = own_lookup(addr, size, out, max), i;
     int trapped;
     if (n > max) return n;
     trapped = region_owned(lo, hi);
@@ -392,21 +453,13 @@ u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) {
         memcpy(dst, GP(addr), (size_t)size);
         return n;
     }
-    /* page by page: a page an owner is on through the mirror (its CPU bytes are in the pool), the others as they are.
-       A page landed meanwhile reads the same through either */
-    mirror = plat_alias_mirror();
-    for (a = addr; a < addr + size;) {
-        u64 end = (a & ~(g_page - 1)) + g_page, off;
-        int owned;
-        if (end > addr + size) end = addr + size;
-        pm_lock(&g_own_lk);
-        owned = page_owned_nl(a & ~(g_page - 1));
-        pm_unlock(&g_own_lk);
-        if (owned && !mem_pool_offset(a, &off))
-            memcpy(dst + (a - addr), mirror + off, (size_t)(end - a));
-        else
-            memcpy(dst + (a - addr), GP(a), (size_t)(end - a));
-        a = end;
+    /* only the gaps between the owned parts (sorted, apart, clipped to the range): the caller copies those from
+       their resources over dst. Copying them too made the CPU copy every target a publish staged (55 of the 58 GB
+       the CPU staged in 40 s of one game) for the GPU to overwrite */
+    for (i = 0; i <= n; i++) {
+        u64 end = i < n ? out[i].addr : addr + size;
+        if (end > at) stage_cpu(addr, at, end, dst, plat_alias_mirror());
+        if (i < n) at = out[i].addr + out[i].size;
     }
     return n;
 }
@@ -420,12 +473,11 @@ int own_hash(u64 addr, u64 size, u64* h) {
     for (i = first_after_nl(lo); i < g_nown && g_own[i].lo < hi; i++) {
         const Own* o = &g_own[i];
         u64 v[4];
-        u32 k;
         v[0] = o->lo;
         v[1] = o->hi;
         v[2] = (u64)(uintptr_t)o->res;
         v[3] = o->res_off;
-        for (k = 0; k < 4; k++) *h = (*h ^ v[k]) * 1099511628211ull;
+        for (u32 k = 0; k < 4; k++) *h = snx_fnv_step(*h, v[k]);
         any = 1;
     }
     pm_unlock(&g_own_lk);
@@ -442,9 +494,20 @@ void own_drop(u64 addr, u64 size) {
     if (!size || !__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) return;
     pm_lock(&g_own_lk);
     while (landing_nl(addr, addr + size)) pc_wait(&g_own_cv, &g_own_lk, -1);
+    u32 first = first_after_nl(addr);
+    if (first == g_nown || g_own[first].lo >= addr + size) {
+        pm_unlock(&g_own_lk);
+        return;
+    }
+    /* The caller holds the producer's lock, so a landing cannot leave an entry removed but its trap still armed.
+       Only pages of entries cut here can need opening. Continuing an unrelated unmap faults its whole range into
+       userfaultfd's mappings just before mem.c releases those pages again. */
+    u64 lo = g_own[first].lo > addr ? g_own[first].lo : addr, hi = g_own[first].hi;
+    for (u32 i = first + 1; i < g_nown && g_own[i].lo < addr + size; i++) hi = g_own[i].hi;
+    if (hi > addr + size) hi = addr + size;
     cut_nl(addr, addr + size, &rel);
     pm_unlock(&g_own_lk);
-    let_go(addr & ~(g_page - 1), (addr + size + g_page - 1) & ~(g_page - 1)); /* before the release, as land_pages */
+    let_go(lo & ~(g_page - 1), (hi + g_page - 1) & ~(g_page - 1)); /* before the release, as land_pages */
     res_release(&rel);
 }
 u64 own_landings(void) { return __atomic_load_n(&g_own_lands, __ATOMIC_RELAXED); }

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* g_settings' LLVM Internals for the recompile (module_llvm.h's snx_llvm_tuning): opt's pipeline for the level with
-   the passes turned off cut out of it, and the options set on the pass builder and the target machine */
+/* g_settings' LLVM Internals for the recompile (module_llvm.h's snx_llvm_tuning): opt's pipeline for the level, or
+   llvm_batch=ipo's, and the cleanup each function runs as it is emitted, with the passes turned off cut out of them,
+   and the options set on the pass builder and the target machine */
 #include "nx/loader/module_llvm.h"
 #include "common/cpu/recompiler/llvm/ir.h"
 #include "nx/runtime/settings_llvm.h"
@@ -65,19 +66,22 @@ static int cut_list(Cut* c) {
 static struct {
     SnxIrTuning tuning;
     char pipeline[1 << 16];
+    char clean[sizeof SNX_IR_CLEAN_PASSES];
     char text[1 << 17]; /* tuning.text: the pipeline that runs, then each LLVM Internals key and its value */
 } g_llvm_tuning;
 static void builder(LLVMPassBuilderOptionsRef options) { settings_llvm_builder(&g_settings, options); }
 static void machine(LLVMTargetMachineRef target) { settings_llvm_machine(&g_settings, target); }
 
 /* tuning.text, a line each: "pipeline=" the one that runs (default: LLVM's own for the level), whether the SLP
-   vectorizer runs (snx_ir_slp), then every key of the llvm table with its value. 0, or -1 with why */
+   vectorizer runs (snx_ir_slp), whether FPSR's flags are kept (snx_ir_fpsr_exact), whether guest accesses are volatile (snx_ir_volatile),
+   then every key of the llvm table with its value. 0, or -1 with why */
 static int describe(char* error, size_t error_size) {
     char* text = g_llvm_tuning.text;
     size_t size = sizeof g_llvm_tuning.text, at;
     const IniOpt* o;
-    int n = snprintf(text, size, "pipeline=%s\nslp_vectorizer=%d\n",
-                     g_llvm_tuning.tuning.pipeline ? g_llvm_tuning.tuning.pipeline : "default", snx_ir_slp());
+    int n = snprintf(text, size, "pipeline=%s\nslp_vectorizer=%d\nfpsr_flags=%d\nvolatile_memory=%d\n",
+                     g_llvm_tuning.tuning.pipeline ? g_llvm_tuning.tuning.pipeline : "default", snx_ir_slp(),
+                     snx_ir_fpsr_exact(), snx_ir_volatile());
     for (at = (size_t)n, o = g_llvm_ini; n >= 0 && at < size && o->key; o++, at += (size_t)n) {
         char value[64];
         ini_format(o, value, sizeof value);
@@ -104,8 +108,10 @@ static const char fast_pipeline[] =
 const struct SnxIrTuning* snx_llvm_tuning(char opt, char* error, size_t error_size) {
     SnxIrTuning* tuning = &g_llvm_tuning.tuning;
     char* pipeline = g_llvm_tuning.pipeline;
-    int fast = opt == '2' && g_settings.fast_pipeline;
-    const char* text = fast ? fast_pipeline : settings_llvm_pipeline(opt);
+    int ipo = !strcmp(g_settings.llvm_batch, "ipo"); /* recompile.c refused any other value but full */
+    int fast = !ipo && opt == '2' && g_settings.fast_pipeline;
+    const char* text = ipo ? SNX_IR_IPO_PASSES : fast ? fast_pipeline : settings_llvm_pipeline(opt);
+    Cut clean;
     tuning->pipeline = NULL;
     tuning->opt = opt;
     tuning->builder = builder;
@@ -138,7 +144,12 @@ const struct SnxIrTuning* snx_llvm_tuning(char opt, char* error, size_t error_si
         }
         pipeline[c.at] = 0;
         /* opt's own text when nothing was cut: default<O?> runs the same, and doesn't depend on the text */
-        if (fast || strcmp(pipeline, text)) tuning->pipeline = pipeline;
+        if (ipo || fast || strcmp(pipeline, text)) tuning->pipeline = pipeline;
     }
+    clean.p = SNX_IR_CLEAN_PASSES;
+    clean.out = g_llvm_tuning.clean;
+    clean.at = 0;
+    tuning->clean = cut_list(&clean) ? g_llvm_tuning.clean : NULL;
+    g_llvm_tuning.clean[clean.at] = 0;
     return describe(error, error_size) ? NULL : tuning;
 }

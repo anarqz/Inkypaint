@@ -9,6 +9,7 @@
 * [Host pages larger than 4 KiB](#host-pages-larger-than-4-kib)
 * [What differs from the other hosts](#what-differs-from-the-other-hosts)
 * [Big-endian hosts](#big-endian-hosts)
+  * [The Switch runtime](#the-switch-runtime)
 * [The PowerPC 970 and POWER4](#the-powerpc-970-and-power4)
 
 ScarletNX builds for 64-bit PowerPC Linux from POWER8 on, and big-endian builds from the PowerPC 970 (the PowerMac
@@ -53,9 +54,8 @@ ctest --preset linux-ppc64le-cross -j"$(nproc)"
 ```
 
 The target's `llvm-config` is a PowerPC program, so `scripts/cross-llvm-config.sh` runs it under qemu. The presets
-point pkg-config at the sysroot and set `QEMU_LD_PREFIX` for the tests. Three tests are skipped under the emulator:
-`3ds_static_pipeline` and `3ds_extract` link with the compiler path built into the driver, which is the build
-machine's, and `gui_process_tree` reads a resident size that qemu reports as zero.
+point pkg-config at the sysroot and set `QEMU_LD_PREFIX` for the tests. One test is skipped under the emulator:
+`gui_process_tree` reads a resident size that qemu reports as zero.
 
 ## Running a game under qemu
 
@@ -83,15 +83,16 @@ when mapped again, as on the console. The differences from a 4 KiB host:
 - The Linux runtime (`src/gnuabi/`) protects each host page as the most permissive of its guest pages, so a write to
   compiled code beside writable data in one host page isn't seen.
 
-`SNX_HOST_PAGE=16384` or `65536` in the environment makes any machine work in those pages, which is how the tests
-and CI check these paths on 4 KiB hosts (`ldr_service_64k_pages`, `gnuabi_memory_64k_pages`,
-`nx_runtime_homebrew_64k_pages`); `memory_accounting` runs as on 16 and 64 KiB hosts by itself.
+The runtime's setting `host_page=16384` or `65536` (`scarletnx-gnuabi --host-page=N`) makes any machine work in those
+pages, which is how the tests and CI check these paths on 4 KiB hosts (`ldr_service_64k_pages`,
+`nx_runtime_homebrew_64k_pages`, `gnuabi_memory_64k_pages`); `memory_accounting` runs as on 16 and 64 KiB hosts by
+itself.
 
 ## What differs from the other hosts
 
-- **The baseline is POWER8** unless a big-endian build names an older machine (`SNX_PPC64_CPU` in
-  `cmake/cross.cmake`, [below](#the-powerpc-970-and-power4)). Before it there is no `lqarx`/`stqcx.`, and the 128-bit
-  compare-and-swap that STXP becomes would be a libatomic call, which a module doesn't link.
+- **The baseline is POWER4** but see [below](#the-powerpc-970-and-power4). Before it there is
+  no `lqarx`/`stqcx.`, and the 128-bit compare-and-swap that STXP becomes would be a libatomic call,
+  which a module doesn't link.
 - **Guest tail calls go through stubs.** Without POWER10's PC-relative code, LLVM refuses a guaranteed tail call to a
   function it can't see shares the caller's TOC: another unit's function, or a pointer. A module has one TOC, so the
   jump is safe, and `ppc_tail_calls` in `src/common/cpu/recompiler/llvm/ir.c` sends those calls to a naked stub of the
@@ -142,9 +143,12 @@ root is Debian ports' unstable:
 ```bash
 scripts/ppc64-sysroot.sh ppc64 .cache/sysroot-ppc64
 export SNX_SYSROOT=$PWD/.cache/sysroot-ppc64
-cmake --preset linux-ppc64-cross -DSNX_BUILD_NX=OFF -DSNX_BUILD_3DS=OFF -DSNX_BUILD_GUI=OFF
-cmake --build --preset linux-ppc64-cross --target scarletnx-gnuabi-run
+cmake --preset linux-ppc64-cross -DSNX_BUILD_NX=OFF -DSNX_BUILD_3DS=OFF -DSNX_BUILD_VITA=OFF -DSNX_BUILD_AGB=OFF \
+    -DSNX_BUILD_GUI=OFF
+cmake --build --preset linux-ppc64-cross --target scarletnx
 ```
+
+`scarletnx` is then the Linux runtime alone, and `scarletnx-gnuabi` a link to it.
 
 CI's `linux-ppc64` job builds it this way against that system root, made weekly, and runs the Linux runtime's tests
 (`gnuabi_*`, `endian`, `cas128`) under qemu-ppc64. Debian ports' unstable can break for a day, so the job may fail
@@ -194,6 +198,15 @@ cmake --build --preset linux-ppc64-elfv2-cross
 ctest --preset linux-ppc64-elfv2-cross -j"$(nproc)"
 ```
 
+The Vita and Game Boy Advance runtimes are ported the same way. Their guests are little-endian Arm, and what reads or
+writes guest memory as a number goes through endian.h: `vita_read16`, `vita_read32` and their writes
+(`vita/runtime/process.h`) for a guest address, and `snx_ld_le32` and its kin for the loader's files, GXP programs,
+the HLE's structures and the GBA's bus, video memory and wave RAM. Network order and the trophy pack stay big-endian
+(`snx_ld_be32`). The Vita renderer's push constants are swapped to little-endian for the device, and the GBA's frame
+is a texture of packed 0xAABBGGRR words (`SDL_PIXELFORMAT_ABGR8888`) in either order. Their tests pass under
+qemu-ppc64, jsmolka's GBA test ROMs among them: their modules are linked by the backend's linker, as the Switch's are.
+No Vita or GBA game has run on a big-endian machine yet.
+
 The 3DS runtime is built too, as the AppImage carries every runtime, but it isn't ported: its board, services and
 GPU read the guest's memory as host numbers, so it doesn't run 3DS games on a big-endian host.
 
@@ -203,8 +216,7 @@ build machine's Wayland and DRM.
 
 ## The PowerPC 970 and POWER4
 
-`SNX_PPC64_CPU` names the oldest CPU a big-endian build runs on: `power8` (the default), `power7` to `power4`, or
-`970` for the PowerPC 970 of the PowerMac G5. The `linux-ppc64-g5-cross` preset is the ELFv2 build for the 970.
+For the PowerPC 970 of the PowerMac G5. The `linux-ppc64-g5-cross` preset is the ELFv2 build for the 970.
 Clang, FFmpeg and the recompiler's runtime library are built for it, and the recompiler builds a game's module for
 the host's CPU, or for this one where the host's name isn't known. What changes before POWER8:
 

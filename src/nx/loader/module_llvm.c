@@ -3,13 +3,17 @@
 #include "nx/loader/module_ir.h"
 #include "nx/loader/module_variants.h"
 #include "common/cpu/recompiler/codegen.h"
+#include "common/cpu/recompiler/compile_thread.h"
 #include "nx/loader/codegen_view.h"
 #include "common/cpu/recompiler/llvm/ir.h"
 #include "common/cpu/recompiler/llvm/link.h"
 #include "common/cpu/recompiler/llvm/objects_pack.h"
 #include "nx/loader/module_abi.h"
+#include "nx/loader/hook_routes.h"
+#include "common/utilities/bits.h"
 #include "nx/loader/unit_cache.h"
 #include "common/cpu/recompiler/llvm/rtlib_object.h"
+#include "snx_settings.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +30,13 @@ typedef struct {
     size_t size;
     int reused; /* the object came from the unit cache */
     char opt;   /* the build's optimization level, or O1 for a function too big for it alone (unit_plan) */
+    SnxIrStats stats;
+    /* a pack's unit the unit cache holds whole: its key, which the pack's write reads the object back by (object NULL
+       until then). Empty for one in memory */
+    char key[65];
 } Unit;
+
+#define NO_RANK ((size_t)-1)
 
 typedef struct {
     SnxCodegen* codegen;
@@ -34,6 +44,7 @@ typedef struct {
     SnxUnitCache* cache; /* NULL: every unit compiled */
     Unit* units;
     size_t* order; /* the units by their estimated compile time, the longest first (unit_plan) */
+    size_t* rank; /* per function: its place in the --layout order, or NO_RANK. NULL without one */
     size_t count, next, done;
     int failed;
     char error[1024];
@@ -68,36 +79,137 @@ static int save_ir(SnxIr* ir, const char* dir, const char* name) {
     return rc;
 }
 
+/* The pack's write (snx_objects_pack_write) of inputs, units[0] the first-th of them: each unit's object read back
+   from the unit cache when it is there, freed once written */
+typedef struct {
+    Unit* units;
+    size_t first, count;
+    const SnxUnitCache* cache;
+} PackUnits;
+static unsigned char* read_unit(void* arg, size_t index, size_t* size, char* why, size_t why_size) {
+    const PackUnits* p = (const PackUnits*)arg;
+    unsigned char* object;
+    char reason[640];
+    if (index < p->first || index - p->first >= p->count || !p->units[index - p->first].key[0]) {
+        snprintf(why, why_size, "input %zu is no unit the unit cache holds", index);
+        return NULL;
+    }
+    object = snx_unit_cache_read(p->cache, p->units[index - p->first].key, size, reason, sizeof reason);
+    if (!object) snprintf(why, why_size, "code_%03zu: %s", index - p->first, reason);
+    return object;
+}
+static void written_unit(void* arg, size_t index) {
+    PackUnits* p = (PackUnits*)arg;
+    if (index < p->first || index - p->first >= p->count) return;
+    free(p->units[index - p->first].object);
+    p->units[index - p->first].object = NULL;
+}
+
 static SnxIr* new_ir(const SnxLlvmBuild* build, const char* name, char* error, size_t error_size) {
     return build->triple ? snx_ir_new_target(name, build->opt, build->triple, error, error_size)
                          : snx_ir_new(name, build->opt, error, error_size);
 }
 
-/* one chunk of functions, as module.c's code_NNN.c */
+/* The unit's functions [first, last) in an order that emits each one after the functions of the unit it calls
+   directly (BL) or jumps to (B): a post-order of those calls, so ir_promote.c has a callee's summary when it promotes
+   the calls of it. In a cycle of calls the first one reached goes before the callers it summarizes, which then call
+   it as they call any other function. NULL out of memory (the address order then) */
+static size_t* callees_first(SnxCodegen* codegen, size_t first, size_t last) {
+    size_t n = last - first, top = 0, done = 0;
+    size_t *order = (size_t*)malloc((n ? n : 1) * sizeof(size_t)),
+           *stack = (size_t*)malloc((n ? n : 1) * sizeof(size_t));
+    size_t* next = (size_t*)calloc(n ? n : 1, sizeof(size_t));   /* the instruction each function's walk goes on from */
+    unsigned char* state = (unsigned char*)calloc(n ? n : 1, 1); /* 1 on the walk, 2 placed */
+    if (!order || !stack || !next || !state) {
+        free(order);
+        order = NULL;
+        goto end;
+    }
+    for (size_t root = 0; root < n; ++root) {
+        if (state[root]) continue;
+        state[root] = 1;
+        stack[top++] = root;
+        while (top) {
+            size_t f = stack[top - 1];
+            const SnxFunction* fn = &codegen->functions[first + f];
+            size_t callee = n;
+            while (next[f] < fn->count && callee == n) {
+                SnxU64 address = snx_function_address(fn, next[f]++), target;
+                SnxU32 word = 0;
+                SnxA64Insn insn;
+                const SnxFunction* to;
+                if (snx_codegen_word(codegen, address, &word)) continue;
+                snx_a64_decode_word(word, codegen->features, &insn);
+                if (insn.flow != SNX_A64_FLOW_BL && insn.flow != SNX_A64_FLOW_B) continue;
+                target = snx_a64_branch_target(&insn, address);
+                to = snx_codegen_function(codegen, target);
+                if (!to || to->start != target) continue;
+                if ((size_t)(to - codegen->functions) < first || (size_t)(to - codegen->functions) >= last) continue;
+                if (!state[(size_t)(to - codegen->functions) - first])
+                    callee = (size_t)(to - codegen->functions) - first;
+            }
+            if (callee < n) {
+                state[callee] = 1;
+                stack[top++] = callee;
+            } else {
+                state[f] = 2;
+                order[done++] = first + f;
+                --top;
+            }
+        }
+    }
+end:
+    free(stack);
+    free(next);
+    free(state);
+    return order;
+}
+
+/* one chunk of functions, as module.c's code_NNN.c. A function of the --layout order gets its own code section, which
+   the linker places by its rank: the function's code is the same, only where it goes changes */
 static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) {
     Unit* u = &q->units[index];
     char name[32];
     size_t i;
     SnxIr* ir;
     int rc;
+    size_t* order;
     sprintf(name, "code_%03lu", (unsigned long)index);
     ir = new_ir(q->build, name, error, error_size);
     if (!ir) return -1;
     snx_ir_tune(ir, q->build->tuning);
     snx_ir_stale_checks(ir);
-    for (i = u->first; i < u->last; ++i) snx_ir_emit(ir, q->codegen, &q->codegen->functions[i]);
+    order = callees_first(q->codegen, u->first, u->last);
+    for (size_t k = u->first; k < u->last; ++k) {
+        i = order ? order[k - u->first] : k;
+        snx_ir_emit(ir, q->codegen, &q->codegen->functions[i]);
+        if (q->rank && q->rank[i] != NO_RANK) {
+            char section[sizeof(SNX_LINK_HOT_TEXT) + 24];
+            sprintf(section, SNX_LINK_HOT_TEXT "%lu", (unsigned long)q->rank[i]);
+            LLVMSetSection(snx_ir_guest_function(ir, q->codegen->functions[i].start), section);
+        }
+    }
+    free(order);
     if (u->opt != q->build->opt) {
         /* the unit cache's key is the IR's: the same IR at another level is another object */
         LLVMValueRef level = LLVMConstInt(ir->t_i32, (unsigned char)u->opt, 0);
         LLVMAddModuleFlag(ir->mod, LLVMModuleFlagBehaviorOverride, "snx.unit_opt", 12, LLVMValueAsMetadata(level));
     }
+    u->stats = ir->stats;
     rc = q->build->keep_ir && save_ir(ir, q->build->keep_ir, name);
     if (rc) snprintf(error, error_size, "cannot save the IR of %s", name);
     if (!rc && q->cache)
-        rc = snx_unit_cache_object(q->cache, ir, u->opt, &u->object, &u->size, &u->reused, error, error_size);
+        rc = snx_unit_cache_object(q->cache, ir, u->opt, &u->object, &u->size, &u->reused, q->build->triple ? u->key : NULL,
+                                   error, error_size);
     else if (!rc)
         rc = snx_ir_object(ir, u->opt, &u->object, &u->size, error, error_size);
     snx_ir_free(ir);
+    /* a pack is written a record at a time: an object the cache holds is read back then, not kept in memory with every
+       other unit's until the last is compiled */
+    if (!rc && u->key[0]) {
+        free(u->object);
+        u->object = NULL;
+    }
     return rc;
 }
 
@@ -108,6 +220,11 @@ static void worker(Queue* q) {
         size_t i;
         int rc;
         lock(q);
+        if (snx_abort_requested() && !q->failed) {
+            q->failed = 1;
+            snprintf(q->error, sizeof(q->error), "aborted by the player, %zu of %zu code units compiled", q->done,
+                     q->count);
+        }
         if (q->failed || q->next == q->count) {
             unlock(q);
             return;
@@ -134,6 +251,22 @@ static void worker(Queue* q) {
             /* every unit: a line every few seconds or minutes, whichever the machine manages */
             sprintf(name, "code_%03lu", (unsigned long)i);
             snx_report_unit(q->done, q->count + 1, name, label, q->units[i].reused, seconds); /* + the descriptor */
+            const SnxIrStats* s = &q->units[i].stats;
+            if (s->enabled)
+                printf(
+                    "  IR stats %s: %llu functions (%llu promoted), %llu registers made locals (%llu left in the CPU "
+                    "structure), %llu calls (%llu FP, %llu vector, %llu guest, %llu indirect), %llu sync stores "
+                    "(%llu at calls, %llu on edges, %llu bytes), %llu reloads (%llu bytes), %llu lookups, "
+                    "%llu polls, %llu stale checks, %llu return checks\n",
+                    name, (unsigned long long)s->functions, (unsigned long long)s->promoted_functions,
+                    (unsigned long long)s->promoted_slots, (unsigned long long)s->memory_slots,
+                    (unsigned long long)s->call_sites, (unsigned long long)s->fp_calls,
+                    (unsigned long long)s->vector_calls, (unsigned long long)s->guest_calls,
+                    (unsigned long long)s->indirect_calls, (unsigned long long)s->sync_stores,
+                    (unsigned long long)s->call_stores, (unsigned long long)s->edge_stores,
+                    (unsigned long long)s->store_bytes, (unsigned long long)s->sync_reloads,
+                    (unsigned long long)s->reload_bytes, (unsigned long long)s->lookups, (unsigned long long)s->polls,
+                    (unsigned long long)s->stale_checks, (unsigned long long)s->return_checks);
         }
         unlock(q);
         free(label);
@@ -165,11 +298,11 @@ static void run(Queue* q, unsigned jobs) {
     threads = snx_alloc(jobs * sizeof(*threads));
     for (i = 1; i < jobs; ++i) {
 #ifdef _WIN32
-        HANDLE h = CreateThread(NULL, 0, thread_main, q, 0, NULL);
+        HANDLE h = snx_compile_thread(thread_main, q);
         if (!h) break;
         threads[created++] = h;
 #else
-        if (pthread_create(&threads[created], NULL, thread_main, q)) break;
+        if (snx_compile_thread(&threads[created], thread_main, q)) break;
         ++created;
 #endif
     }
@@ -433,6 +566,44 @@ static int emit_module(SnxIr* ir, const SnxCodegen* codegen, const SnxCodegenOpt
     return 0;
 }
 
+/* SNX_EXPORT const SnxRoutes* snx_routes(void): the route list the module's calls were compiled with (module_abi.h),
+   for hook_install to say which hook of the runtime's the module calls directly */
+static int emit_routes(SnxIr* ir, int all, char* error, size_t error_size) {
+    size_t count = snx_hook_route_count();
+    SnxU64* hashes = (SnxU64*)snx_alloc((count ? count : 1) * sizeof(*hashes));
+    LLVMValueRef* values = (LLVMValueRef*)snx_alloc((count ? count : 1) * sizeof(*values));
+    for (size_t i = 0; i < count; ++i) hashes[i] = snx_hook_route_hash(snx_hook_route_name(i));
+    qsort(hashes, count, sizeof(*hashes), snx_compare_u64);
+    for (size_t i = 0; i < count; ++i) values[i] = ir_i64(ir, hashes[i]);
+    LLVMValueRef names = global(ir, LLVMArrayType(ir->t_i64, (unsigned)count), "ROUTE_NAMES",
+                                LLVMConstArray(ir->t_i64, values, (unsigned)count), 1);
+    free(values);
+    free(hashes);
+    LLVMTypeRef fields[6] = {ir->t_i32, ir->t_i32, ir->t_i64, ir->t_ptr, ir->t_i32, ir->t_i32};
+    LLVMTypeRef type = LLVMStructTypeInContext(ir->ctx, fields, 6, 0);
+    LLVMTargetDataRef layout = LLVMGetModuleDataLayout(ir->mod);
+    if (LLVMABISizeOfType(layout, type) != sizeof(SnxRoutes) ||
+        LLVMOffsetOfElement(layout, type, 2) != offsetof(SnxRoutes, list) ||
+        LLVMOffsetOfElement(layout, type, 3) != offsetof(SnxRoutes, names) ||
+        LLVMOffsetOfElement(layout, type, 4) != offsetof(SnxRoutes, all)) {
+        snprintf(error, error_size, "SnxRoutes layout differs between the recompiler and the LLVM target");
+        return -1;
+    }
+    LLVMValueRef f[6] = {ir_i32(ir, SNX_ROUTES_VERSION),
+                         ir_i32(ir, (SnxU32)count),
+                         ir_i64(ir, snx_hook_route_list_hash()),
+                         names,
+                         ir_i32(ir, all != 0),
+                         ir_i32(ir, 0)};
+    LLVMValueRef routes = global(ir, type, "ROUTES", LLVMConstStructInContext(ir->ctx, f, 6, 0), 1);
+    LLVMValueRef fn = LLVMAddFunction(ir->mod, "snx_routes", LLVMFunctionType(ir->t_ptr, NULL, 0, 0));
+    if (ir->windows) LLVMSetDLLStorageClass(fn, LLVMDLLExportStorageClass);
+    ir->fn = fn;
+    LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, fn, "entry"));
+    LLVMBuildRet(ir->b, routes);
+    return 0;
+}
+
 unsigned snx_module_abi(void) { return SNX_ABI; }
 static const char* base_name(const char* path) {
     const char *name = path, *p;
@@ -443,26 +614,14 @@ static const char* base_name(const char* path) {
 
 /* the unit cache's line, then the folder held to its limit */
 static void report_units(const Queue* q, const SnxLlvmBuild* build, int quiet) {
-    SnxUnitTrim trim;
     SnxU64 bytes = 0;
     size_t i, reused = 0;
-    char error[512];
     for (i = 0; i < q->count; ++i)
         if (q->units[i].reused) {
             ++reused;
             bytes += q->units[i].size;
         }
-    if (!quiet)
-        printf("unit cache: %zu of %zu units reused (%.1f MB) from %s\n", reused, q->count, (double)bytes / 1000000.0,
-               build->unit_cache);
-    if (!build->unit_cache_limit) return;
-    if (snx_unit_cache_trim(build->unit_cache, build->unit_cache_limit, &trim, error, sizeof error))
-        snx_error("unit cache: %s: not cut to its %.1f MB limit", error, (double)build->unit_cache_limit / 1000000.0);
-    else if (trim.removed && !quiet)
-        printf("unit cache: %zu files held %.1f MB, over the limit of %.1f MB: the %zu oldest removed (%.1f MB), %.1f "
-               "MB left\n",
-               trim.files, (double)trim.held / 1000000.0, (double)build->unit_cache_limit / 1000000.0, trim.removed,
-               (double)trim.removed_bytes / 1000000.0, (double)(trim.held - trim.removed_bytes) / 1000000.0);
+    snx_unit_cache_report(stdout, build->unit_cache, build->unit_cache_limit, reused, q->count, bytes, quiet);
 }
 
 /* ---- the units ---- */
@@ -549,7 +708,7 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     unsigned char *module_object = NULL, *rtlib_object = NULL;
     size_t module_size = 0, rtlib_size = 0, limit, i, entry_count = 0, wrapped = 0, n = 0;
     size_t cache_count = 0, variant_count = 0, export_count = 1;
-    const char* exports[2];
+    const char* exports[3];
     char error[1024], *tmp = NULL;
     double start;
     int rc = -1;
@@ -579,15 +738,37 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     if (!options->interp_only &&
         snx_nx_codegen_analyze(&codegen, loaded, options->hints, options->hint_count, options->quiet))
         goto done;
+    if (build->found) *build->found = codegen.instruction_count;
     codegen.direct_svc = 1; /* the runtime's RtAPI.svcs (svc.c's g_svc64) */
     codegen.hook_direct_calls = options->hook_direct_calls;
     /* chunks of whole functions, as module.c splits the C */
-    limit = options->chunk_instrs ? options->chunk_instrs : SNX_CHUNK_INSTRUCTIONS;
+    limit = options->chunk_instrs ? options->chunk_instrs : (size_t)g_settings.unit_size;
     q.units = (Unit*)snx_alloc((codegen.function_count + 1) * sizeof(*q.units));
     memset(q.units, 0, (codegen.function_count + 1) * sizeof(*q.units));
     unit_plan(&q, &codegen, limit, options->big_function, build->opt);
     q.codegen = &codegen;
     q.build = build;
+    if (build->layout_count) {
+#if defined(_WIN32) || defined(__APPLE__)
+        int elf = 0;
+#else
+        int elf = !build->triple;
+#endif
+        size_t placed = 0;
+        if (!elf)
+            fprintf(stderr, "--layout: only an ELF module for this host takes an order: the code keeps its own\n");
+        else if (codegen.function_count) {
+            q.rank = (size_t*)snx_alloc(codegen.function_count * sizeof(*q.rank));
+            for (i = 0; i < codegen.function_count; ++i) q.rank[i] = NO_RANK;
+            for (i = 0; i < build->layout_count; ++i) {
+                const SnxFunction* f = snx_codegen_function(&codegen, build->layout[i]);
+                if (f && q.rank[f - codegen.functions] == NO_RANK) q.rank[f - codegen.functions] = placed++;
+            }
+        }
+        if (elf && !options->quiet)
+            printf("layout: %lu functions first, in the order of %lu addresses\n", (unsigned long)placed,
+                   (unsigned long)build->layout_count);
+    }
     if (build->unit_cache) {
         char llvm[128];
         SnxUnitIdentity identity;
@@ -623,6 +804,10 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         goto done;
     }
     if (build->wrappers) *build->wrappers = wrapped;
+    if (emit_routes(ir, options->hook_direct_calls, error, sizeof(error))) {
+        snx_error("LLVM backend: %s", error);
+        goto done;
+    }
     if (cache_count &&
         snx_module_variants_emit(ir, cache, &variant_count, error, sizeof(error))) {
         snx_error("LLVM backend: %s", error);
@@ -672,24 +857,41 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         inputs[n++].name = record->name;
     }
     exports[0] = "snx_module";
+    exports[export_count++] = "snx_routes";
     if (variant_count) exports[export_count++] = "snx_variants";
+    tmp = snx_format("%s.tmp", build->output);
     if (build->triple && !build->native_library) {
-        linked.data = snx_objects_pack(inputs, n, &linked.size);
-        if (!linked.data) {
-            snx_error("packing failed: out of memory");
+        /* the pack to its file a record at a time, the code generator's tables gone first: a game of hundreds of
+           thousands of functions has them, its objects and a copy of them as one pack in memory otherwise */
+        PackUnits pack;
+        char reason[256];
+        pack.units = q.units;
+        pack.first = n - q.count - cache_count;
+        pack.count = q.count;
+        pack.cache = unit_cache;
+        snx_codegen_free(&codegen);
+        if (snx_objects_pack_write(inputs, n, tmp, &linked.size, read_unit, written_unit, &pack, error,
+                                   sizeof(error))) {
+            snx_error("packing failed: %s", error);
+            if (snx_is_file(tmp)) snx_remove_tree(tmp);
             goto done;
         }
-    } else if (snx_link(inputs, n, exports, export_count,
-                        build->native_library ? "@rpath/InkypaintGame.framework/InkypaintGame" : base_name(build->output),
-                        &linked, error, sizeof(error))) {
-        snx_error("linking failed: %s", error);
-        goto done;
-    }
-    tmp = snx_format("%s.tmp", build->output);
-    if (snx_write_file(tmp, linked.data, linked.size) || snx_replace(tmp, build->output)) {
-        snx_error("linking failed: cannot write %s", build->output);
-        if (snx_is_file(tmp)) snx_remove_tree(tmp);
-        goto done;
+        if (snx_replace(tmp, build->output)) {
+            snx_error("packing failed: cannot rename %s to %s: %s", tmp, build->output,
+                      snx_os_error(reason, sizeof reason));
+            snx_remove_tree(tmp);
+            goto done;
+        }
+    } else {
+        if (snx_link(inputs, n, exports, export_count, build->native_library ? "@rpath/InkypaintGame.framework/InkypaintGame" : base_name(build->output), &linked, error, sizeof(error))) {
+            snx_error("linking failed: %s", error);
+            goto done;
+        }
+        if (snx_write_file(tmp, linked.data, linked.size) || snx_replace(tmp, build->output)) {
+            snx_error("linking failed: cannot write %s", build->output);
+            if (snx_is_file(tmp)) snx_remove_tree(tmp);
+            goto done;
+        }
     }
     if (!options->quiet) {
         printf("LLVM module: %.1f MB, %lu entries\n", (double)linked.size / 1000000.0, (unsigned long)entry_count);
@@ -700,6 +902,7 @@ done:
     for (i = 0; i < q.count; ++i) free(q.units[i].object);
     free(q.units);
     free(q.order);
+    free(q.rank);
     free(inputs);
     free(module_object);
     free(rtlib_object);

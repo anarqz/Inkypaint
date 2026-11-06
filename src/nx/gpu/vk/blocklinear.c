@@ -6,6 +6,7 @@
    and from images take. One pipeline serves both directions; it is made on first use and kept for the device's
    lifetime, like the other internal pipelines. Uses are on g_vk.gfx, under vk_lock() */
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/texture/blocklinear_spv.h" /* compiled from blocklinear.comp by the build (cmake/glsl.cmake) */
 #include "nx/runtime/platform/log.h"
 
@@ -13,6 +14,7 @@
 typedef struct {
     u32 runs, rows, lin_runs, y0, gob_y0, z0, bh, hmask, bd, dmask, bsh, block_row, slab, bl_bias, lin_bias, to_bl;
     u32 sanitize, linear_input;
+    u32 tail_mask[4];
 } BlParams;
 
 static VkDescriptorSetLayout g_bl_ds;
@@ -72,7 +74,7 @@ VkBuffer vk_bl_scratch(u64 size, u64* cap_out) {
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                              .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    if (!VK_OK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &g_bl_scratch, &g_bl_mem, NULL))) {
+    if (!VK_OK(vk_buffer_create(g_vk.vma, &bi, &ai, &g_bl_scratch, &g_bl_mem, NULL))) {
         g_bl_scratch = VK_NULL_HANDLE;
         *cap_out = 0;
         return VK_NULL_HANDLE;
@@ -83,7 +85,9 @@ VkBuffer vk_bl_scratch(u64 size, u64* cap_out) {
 }
 
 /* bytes from a row of blocks to the next, and from 2^bd slices to the next (gpu.c's bl_yz) */
-static u64 block_row_bytes(const VkBlMove* m) { return (u64)((m->row_bytes + 63) >> 6) << (9 + m->bh + m->bd); }
+static u64 block_row_bytes(const VkBlMove* m) {
+    return (m->gobs_x ? (u64)m->gobs_x : (u64)(m->row_bytes + 63) >> 6) << (9 + m->bh + m->bd);
+}
 static u64 slab_bytes(const VkBlMove* m) {
     return (((((u64)m->height + 7) >> 3) + (1u << m->bh) - 1) >> m->bh) * block_row_bytes(m);
 }
@@ -168,6 +172,11 @@ static int bl_move(VkCommandBuffer cb, const VkBlMove* m, int to_bl, VkBuffer bl
                   .to_bl = (u32)to_bl,
                   .sanitize = sanitize,
                   .linear_input = (u32)linear_input};
+    for (u32 i = 0; i < 4; i++) {
+        u32 tail = m->row_bytes & 15;
+        u32 bytes = !tail ? 4 : tail > 4 * i ? tail - 4 * i : 0;
+        p.tail_mask[i] = bytes >= 4 ? ~0u : (1u << (bytes * 8)) - 1;
+    }
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bl_pipe);
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bl_layout, 0, 1, &set, 0, NULL);
     rec_CmdPushConstants(cb, g_bl_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);

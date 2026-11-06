@@ -20,7 +20,10 @@
 
 /* ============================================================ events */
 /* a handle to e for a reply: the handle takes its own reference */
-u32 ev_handle(KEvent* e) { return h_new(&e->o); }
+u32 ev_handle(u32 ev) {
+    KEvent* e = kev(ev);
+    return e ? h_new(&e->o) : 0; /* no handle: the game's wait on 0 is refused as an invalid handle */
+}
 
 int new_event(u32* event, const char* name, int signaled) {
     KEvent* e = kevent_new(name);
@@ -33,10 +36,10 @@ int new_event(u32* event, const char* name, int signaled) {
     R_SUCCEED();
 }
 
-KEvent* owned_event(const char* name) {
+u32 owned_event(const char* name) {
     KEvent* e = kevent_new(name);
     kobj_ref(&e->o);
-    return e;
+    return kobj_id(&e->o);
 }
 
 /* ============================================================ registration */
@@ -62,6 +65,8 @@ void svc_core_init(void) {
     svc_register("time:u", new_time_user);
     nn_ntc_detail_service_IStaticService_register(new_ntc);
     nn_account_IAccountServiceForApplication_register(new_acc);
+    nn_account_IAccountServiceForSystemService_register(new_acc_system);
+    nn_account_IAccountServiceForAdministrator_register(new_acc_admin);
     /* one interface, two kinds of session (ldr.c) */
     svc_register("ldr:ro", new_ldr);
     svc_register("ro:1", new_ro1);
@@ -95,6 +100,7 @@ void svc_core_init(void) {
     nn_nfp_detail_IUserManager_register(new_nfp);
     nn_nfc_detail_IUserManager_register(new_nfc);
     nn_bcat_detail_ipc_IServiceCreator_register(new_bcat);
+    nn_nim_detail_IShopServiceAccessServerInterface_register(new_nim);
     nn_aocsrv_detail_IAddOnContentManager_register(new_aoc);
     nn_irsensor_IIrSensorServer_register(new_irs);
     nn_mii_detail_IStaticService_register(new_mii);

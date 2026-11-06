@@ -22,9 +22,13 @@ This file holds the rules sessions get wrong and points to the skills that carry
 
 ## Rules
 
-- **Nothing of the game goes into git or anywhere outside this machine.** Keys, dumps (XCI, NSP, NCA), `work/`,
-  `recompiled/` (code, data, saves, logs) and shader or texture dumps stay local. Commit messages and docs may quote
-  addresses, symbol names and short disassembly, never extracted files. `.claude/hooks/guard.py` blocks the
+- **Claude files and agent messages use ASD-STE100.** CLAUDE.md, the Markdown files in `.claude/` and the memory
+  files use Simplified Technical English. The prompts to subagents and the final reports of subagents also use it.
+  The `ste100` skill gives the rules. Its checker runs in hooks on each edit, prompt and report, and in the ctest
+  `claude_ste100`.
+- **Nothing of the game goes into git or to a place outside this machine.** Keys, dumps (XCI, NSP, NCA), `work/`,
+  `recompiled/` (code, data, saves, logs) and shader or texture dumps stay local. Commit messages and docs can quote
+  addresses, symbol names and short disassembly, but never extracted files. `.claude/hooks/guard.py` blocks the
   obvious ways.
 - **A build is not a test.** A runtime change is verified by running the game (`snx-run` skill) through the scene
   it affects, and the commit says what was run. A change meant to fix a crash is run enough times to show the crash
@@ -50,45 +54,62 @@ This file holds the rules sessions get wrong and points to the skills that carry
 
 ## Environment
 
-- The Bash tool runs **zsh**: `$t:s` is a zsh modifier, so write `"${t}:s"`. Scripts in the repo use bash shebangs.
-- Temporary files go in the session scratchpad, never in the repo root. Long runs use `run_in_background`.
-- Never `pkill`/`killall`, or a `kill $(pgrep -f PATTERN)` loop: they match the shell running the command, whose
-  command line contains the pattern (twice that killed the session's own shell). List with `pgrep -a NAME` (or
-  `pgrep -x cc1`, by process name), then `kill PID` with the numbers in a separate command. The same goes for waiting:
-  `until ! pgrep -f PATTERN` matches its own shell and never ends. Wait on a file the job writes, or `pgrep -x NAME`.
-- Don't build while a timing-sensitive test runs: the build deploys a new runtime into the data folder's `recompiled/` and loads the CPU.
-- No `sudo` and no system packages: the user installs those.
-- Context is scarce. Never print a whole log (a game's `<id>.log` grows to megabytes), a whole disassembly or a
-  ninja log. Use `grep -n`, `tail`, `tools/disasm.py` on one function.
+- The Bash tool runs **zsh**. `$t:s` is a zsh modifier, so write `"${t}:s"`. The scripts in the repo use bash
+  shebangs.
+- Put temporary files in the session scratchpad, never in the repo root. Use `run_in_background` for long runs.
+- Never use `pkill`, `killall` or a `kill $(pgrep -f PATTERN)` loop. They match the shell that runs the command,
+  because its command line contains the pattern. Two times, that killed the shell of the session.
+
+  List the processes with `pgrep -a NAME` (or `pgrep -x cc1`, by process name). Then run `kill PID` with the numbers
+  in a separate command. The same applies to a wait: `until ! pgrep -f PATTERN` matches its own shell and never
+  ends. Wait for a file that the job writes, or use `pgrep -x NAME`.
+- Do not build while a test that is sensitive to time runs. The build deploys a new runtime into `recompiled/` of
+  the data folder, and it loads the CPU.
+- Do not use `sudo` or install system packages. The user installs them.
+- The context is small. Never print a whole log, a whole disassembly or a ninja log. A game log (`<id>.log`) grows to
+  megabytes. Use `grep -n`, `tail`, or `tools/disasm.py` on one function.
 
 ## Build and run
 
 | Task | Command |
 | --- | --- |
-| Build the runtime (hactool inside its driver) and the third-party libraries (deploys to every game in the data folder's `recompiled/`, `~/.local/share/scarletnx/` on Linux: `SNX_RECOMPILED_DIR`) | `cmake --preset default -B build && cmake --build build` (Windows: `scripts\bootstrap.ps1` once, `Set-ExecutionPolicy -Scope Process Bypass` and `. scripts\env.ps1` per window) |
+| Build the runtime (with hactool in its driver) and the third-party libraries. The build deploys to each game in `recompiled/` of the data folder (`~/.local/share/scarletnx/` on Linux, `SNX_RECOMPILED_DIR`). | `cmake --preset default -B build && cmake --build build`. On Windows, run `scripts\bootstrap.ps1` one time, and `Set-ExecutionPolicy -Scope Process Bypass` and `. scripts\env.ps1` in each window. |
 | Cross-build for Windows (llvm-mingw on PATH) | `cmake --preset windows-cross && cmake --build --preset windows-cross` |
 | Extract a dump | `build/scarletnx -x "Game.xci" --name Game [--update u.nsp]` |
-| Recompile a game (into the data folder's `recompiled/<id>/`, named by its title ID, or by a name given after the folder) | `build/scarletnx -r work/Game` |
-| Run with scripted input and a screenshot | `cd ~/.local/share/scarletnx/recompiled/<id> && ./<id> --seconds=60 --shot=/path/out --script=ms:hexbuttons,...` |
-| Name addresses / disassemble game code | `tools/symbols.py work/Game ADDR...` / `tools/disasm.py work/Game FUNC` |
-| Summarize a log (a player's too) / the game reports on GitHub | `build/scarletnx --scan-log LOG [--format markdown]` / `scripts/game-reports.py index [--title-id ID]`; the `scarletnx` MCP server (`build/scarletnx --mcp`, `.mcp.json`) has both and the game's code, and its GDB tools (`mcp_gdb.c`) debug a game started with `-S` or `-s` |
+| Recompile a game into `recompiled/<id>/` of the data folder. The folder has the title ID as its name, or the name that you give after the folder. | `build/scarletnx -r work/Game` |
+| Run with a script of inputs and a screenshot | `cd ~/.local/share/scarletnx/recompiled/<id> && ./<id> --seconds=60 --shot=/path/out --script=ms:hexbuttons,...` |
+| Name addresses or disassemble game code | `tools/symbols.py work/Game ADDR...` / `tools/disasm.py work/Game FUNC` |
+| Summarize a log (also the log of a player), or the game reports on GitHub | `build/scarletnx --scan-log LOG [--format markdown]` / `scripts/game-reports.py index [--title-id ID]`. The `scarletnx` MCP server (`build/scarletnx --mcp`, `.mcp.json`) has both, and the code of the game. Its GDB tools (`mcp_gdb.c`) debug a game that starts with `-S` or `-s`. |
 | Run the tests | `ctest --test-dir build` (`-R swipc` for the IPC generator) |
 
-Clang is the only compiler: the configure stops on any other; the recompiler builds game code with LLVM (required), its
-only backend. The third-party libraries are CPM packages pinned in `cmake/dependencies.cmake`, downloaded once into `.cache/cpm`, and
-built in the same tree as the runtime.
+Clang is the only compiler. The configure step stops on any other compiler. The recompiler builds game code with LLVM,
+its only backend, and the build must have LLVM. The third-party libraries are CPM packages, with their versions in
+`cmake/dependencies.cmake`. The build downloads them one time into `.cache/cpm`, and builds them in the same tree as
+the runtime.
 
-The runtime finds its game module by its own file name, so each game has a copy of the runtime named after it, made
-by the build's deploy step. The A64 decoder is generated by `tools/a64dec` from QEMU's `a64.decode` and ScarletNX's
-`a64.profile` (`src/common/cpu/aarch64/decode/`), and the LLVM emitters (`src/common/cpu/recompiler/llvm/ir_int.c`,
-`ir_ldst.c`, `ir_fpu.c`, `ir_vec*.c`) are ported from QEMU's `translate-a64.c`. A change to either is checked against
-`qemu-aarch64` with `ctest --test-dir build -R llvm_qemu_differential` (`--sweep` on the binary for more words and
-states). The groups still known to differ are in `tests/llvm_qemu_expected.txt`: a new one fails the test, and so
-does a listed one that no longer differs. Game code (`_code.so`) only needs recompiling when `src/common/cpu/recompiler/codegen.c`, the decoder (`src/common/cpu/aarch64/decode/`, `a64_decoder.c`),
-`loader.c`, the backend (`src/common/cpu/recompiler/llvm/`, `src/nx/loader/module_*.c`) or anything in
-`src/common/cpu/aarch64/` changes (the
-ABI between generated code and runtime). A change there that keeps `SNX_ABI` (`cpu.h`) loads and runs the old code
-silently. Bumping `SNX_ABI` makes the runtime refuse every module built before it, so every game needs recompiling.
+The runtime finds its game module by its own file name. For this reason, each game has its own copy of the runtime,
+with the name of the game. The deploy step of the build makes these copies. `tools/a64dec` generates the A64 decoder
+from `a64.decode` of QEMU and `a64.profile` of ScarletNX (`src/common/cpu/aarch64/decode/`). The LLVM emitters
+(`src/common/cpu/recompiler/llvm/ir_int.c`, `ir_ldst.c`, `ir_fpu.c`, `ir_vec*.c`) come from `translate-a64.c` of
+QEMU.
+
+Check a change to the decoder or the emitters against `qemu-aarch64` with
+`ctest --test-dir build -R llvm_qemu_differential`. Give `--sweep` to the binary for more words and states.
+`tests/llvm_qemu_expected.txt` lists the groups that still differ. A new group that differs makes the test fail. A
+group in the list that no longer differs also makes the test fail.
+
+Recompile the game code (`_code.so`) only when one of these changes. Together they make the ABI between the generated
+code and the runtime:
+
+- `src/common/cpu/recompiler/codegen.c`
+- the decoder (`src/common/cpu/aarch64/decode/`, `a64_decoder.c`)
+- `loader.c`
+- the backend (`src/common/cpu/recompiler/llvm/`, `src/nx/loader/module_*.c`)
+- anything in `src/common/cpu/aarch64/`.
+
+If a change there keeps `SNX_ABI` (`cpu.h`), the runtime loads and runs the old code and gives no warning. If you
+increase `SNX_ABI`, the runtime refuses each module that a build made before the change. Then you must recompile
+each game.
 
 ## Where things are
 
@@ -108,39 +129,52 @@ silently. Bumping `SNX_ABI` makes the runtime refuse every module built before i
 | Video | `src/nx/gpu/video/`: `host1x.c` (IOVA, ioctls, a channel per nvdrv NVDEC or VIC fd, each NVDEC one with its own decoder), `nvdec.c` (H.264 and VP9 with FFmpeg's libavcodec, the picture laid out in the surface its job names on the GPU), `vic.c` (the jobs VIC composes on the GPU, `vic_compose.glsl`); their CPU references for the tests are `tests/support/nvdec_ref.c` and `vic_ref.c` |
 | Platform | `src/nx/runtime/platform/`: `plat.c` (logging, fatal), `plat_posix.c` and `plat_win32.c` (threads, locks, time, memory, files per OS), `profiler_win32.c`, `unattended.c` (scripted input, timed exit, screenshots, shared by both backends), `overlay.c` (the in-game menu, drawn with the renderer's UI quads), `prepare_screen.c` (the shader loading screen before the game, drawn the same way), `backend/sdl3.c` (Linux and Windows, windowed or headless), `backend/gamepad.c` (SDL gamepads, each player's mapping and settings); `src/common/platform/runtime.rc` and `runtime.manifest`, every Windows program's resources (the UTF-8 code page, the icon) |
 
-The NX runtime components are CMake object libraries in `src/nx/CMakeLists.txt`: `core`, `kernel`, `hle`, `video`,
-`gpu`, `platform`, `shader` and `vk`. Game modules compile the ABI helpers separately. Includes are written
-from `src/` (`#include "nx/gpu/vk/vk.h"`). A function or global that another file uses is
-declared once, in the header next to the file that defines it (`hle/kernel/kernel.c` and `hle/kernel/kernel.h`), and
-everything else is static. The build enforces it: `-Werror=missing-prototypes` and `missing-variable-declarations`.
+The components of the NX runtime are CMake object libraries in `src/nx/CMakeLists.txt`: `core`, `kernel`, `hle`,
+`video`, `gpu`, `platform`, `shader` and `vk`. Game modules compile the ABI helpers separately. Write includes from
+`src/` (`#include "nx/gpu/vk/vk.h"`).
+
+Declare a function or a global that another file uses one time. Put the declaration in the header next to the file
+that defines it (`hle/kernel/kernel.c` and `hle/kernel/kernel.h`). Make everything else static. The build enforces
+this with `-Werror=missing-prototypes` and `missing-variable-declarations`.
 
 ## Skills and agents
 
-Skills in `.claude/skills/`:
-- `snx-build`: building the runtime and games, the deploy step, the Clang presets, and what fails silently.
-- `snx-run`: running the game unattended: scripted input, screenshots, logs, repeat runs for intermittent bugs.
+The skills in `.claude/skills/`:
+
+- `snx-build`: how to build the runtime and the games, the deploy step, the Clang presets, and what fails with no
+  message.
+- `snx-run`: how to run the game with no user: scripted input, screenshots, logs, and repeat runs for intermittent
+  bugs.
 - `snx-crash`: from a crash report or `svcBreak` to the mechanism, with the symbol and disassembly tools.
-- `snx-service`: implementing or fixing an HLE service against what the game's SDK code expects.
-- `snx-code-quality`: RFC #142's C rules (strict ISO C99, no redundant state, one allocation per owner) for C in `src/`.
-- `snx-gpu-shader`: writing and optimizing our compute shaders (constant tables, bit twiddling, uniform branches,
-  fewer fetches, workgroup structure) and proving they give the CPU reference's bytes.
-- `record-lesson`: where a lesson goes so the next session finds it.
-- `code-audit`: the multi-pass audit-and-fix loop, with the `snx-*-reviewer` agents in `.claude/agents/review/`.
+- `snx-service`: how to implement or fix an HLE service for what the SDK code of the game expects.
+- `snx-code-quality`: the C rules of RFC #142 (strict ISO C99, no redundant state, one allocation for each owner)
+  for C in `src/`.
+- `snx-gpu-shader`: how to write and optimize our compute shaders (constant tables, bit operations, uniform branches,
+  fewer fetches, workgroup structure). It also tells how to prove that they give the bytes of the CPU reference.
+- `record-lesson`: where a lesson goes, so that the next session finds it.
+- `code-audit`: the audit and fix loop in many passes, with the `snx-*-reviewer` agents in `.claude/agents/review/`.
+- `ste100`: the ASD-STE100 rules for the Claude files and for agent prompts and reports, and the checker that the
+  hooks run.
 
-Agents in `.claude/agents/`, to keep disassembly and logs out of the main context:
+The agents in `.claude/agents/` keep disassembly and logs out of the main context:
+
 - `crash-triage` (read-only): symbolizes and disassembles a crash, and reports the mechanism with its evidence.
-- `sdk-scout` (read-only): works out what a game or SDK function does and expects from the runtime.
+- `sdk-scout` (read-only): finds what a function of a game or of the SDK does, and what it expects from the runtime.
 
-Domain experts in `.claude/agents/experts/`, for consulting, design or implementation (the prompt says which, and
-whether the agent may build and run: only one at a time can):
+The domain experts in `.claude/agents/experts/` give advice, design or implementation. The prompt says which, and if
+the agent can build and run. Only one agent at a time can build and run.
+
 - `snx-c-expert`: ISO C, undefined behavior, `__atomic` and the memory model, C99 as #142 requires, LLP64.
 - `snx-kernel-expert`: the Horizon kernel (SVCs, threads, sync, memory) and the Linux and Windows kernels under it.
-- `snx-arm64-expert`: exact ARMv8-A userspace (EL0) semantics for the recompiler's decoder profile and IR emitters.
-- `snx-emu-expert`: how Ryujinx, the yuzu family, Citra, Cemu and others solved a problem, with the license of the code.
-- `snx-vulkan-expert`: Vulkan 1.3 and SPIR-V, synchronization, lifetimes, Maxwell state onto Vulkan.
-- `snx-perf-expert`: profiling and judging optimizations with perf, bpftrace, heaptrack and llvm-mca.
-- `snx-gamemath-expert`: math, algorithms and physics in the runtime, HLE services, shader translator and renderer
-  (numerics, linear algebra, DSP, sensors, color, time), and the poor algorithms to reject there.
+- `snx-arm64-expert`: the exact semantics of ARMv8-A userspace (EL0) for the decoder profile and the IR emitters of
+  the recompiler.
+- `snx-emu-expert`: how Ryujinx, the yuzu family, Citra, Cemu and others solved a problem, with the license of the
+  code.
+- `snx-vulkan-expert`: Vulkan 1.3 and SPIR-V, synchronization, lifetimes, and how Maxwell state maps onto Vulkan.
+- `snx-perf-expert`: how to profile and judge optimizations with perf, bpftrace, heaptrack and llvm-mca.
+- `snx-gamemath-expert`: math, algorithms and physics in the runtime, the HLE services, the shader translator and
+  the renderer. Examples are numerics, linear algebra, DSP, sensors, color and time. It also knows the poor
+  algorithms to reject there.
 
 ## Git
 
@@ -158,36 +192,48 @@ whether the agent may build and run: only one at a time can):
   staged, including a `git mv` or `git rm` from earlier in the session. Commits end with the `Co-Authored-By` line
   the session's instructions give.
 
-## User-facing text
+## Text for users
 
-README, ROADMAP, commit messages, and messages the runtime prints for players read as plain prose: no em-dash
-splicing clauses, no semicolons joining sentences, no spaced hyphen as a dash, no rule-of-three flourishes. Code
-comments and developer docs under `.claude/` are out of scope.
+README, ROADMAP, commit messages, and the messages that the runtime prints for players are plain prose. They have no
+em dash between clauses, no semicolon between sentences, and no spaced hyphen as a dash. They have no rule-of-three
+flourishes. This rule does not apply to code comments. The Claude files follow ASD-STE100 (the first rule above).
 
 ## Lessons that cost a session
 
-- NVIDIA's stream library sizes its per-syncpoint tables at 128 (`NvRmChannelNumSyncPoints` is a stub that fails).
-  Every syncpoint comes from `syncpt_alloc()` in `hle/services/nvdrv.c`.
-- The SDK asserts (`svcBreak`) when a service answers in a way real hardware never does, like an npad reporting two
-  styles. Look for the assert's condition in the caller before changing anything else.
-- Services that "do nothing" can still stall a game: CRI's movie player waits for released audio buffers.
-- NVN dual vertex programs: VertexA (slot 0) writes the position, VertexB the varyings. Missing A means a black
-  screen with every draw call succeeding.
-- The recompiler's old runtime build dropped the H.264 decoder (then OpenH264) silently when the library was missing,
-  and movies stayed black. The runtime is only built by CMake now, which fetches FFmpeg with the other libraries.
-- SPIR-V lets the driver assume a shader has no infinities or NaNs unless it declares SignedZeroInfNanPreserve, and
-  Maxwell shaders rely on them (NVIDIA's compiler makes -inf with `MUFU.LG2` of zero). Without it, lighting came out
-  as NaN blocks. The direct SPIR-V emitter declares the float controls requested by `spirv_translate.c` for
-  supported shader modules.
-- Nothing in a draw's setup should submit or wait for the GPU (`vk_finish`, a readback like `vk_rt_flush`). A frame's
-  descriptor pools and staging live until its next present now, but a wait lands storage results into guest memory
-  the setup may already have read, so the draw starts its setup over when `vk_submit_number()` changed. Copy on the
-  GPU instead.
-- A render target with a wrong guest extent is a memory corruptor, not a local bug. A 3D color target taken as an
-  array (its volume bit read from the wrong register) spanned 63 MB: its write-backs replaced a game's movie frames
-  and its temporal-upscaler history, and its flushes cost 24 GPU waits a frame. When rendering breaks in places that
-  share nothing and the frame rate collapses with it, log rt_bytes() of the targets being flushed first.
-- Submodule pins went wrong for a week of commits (a `git submodule add` records the default branch's tip, not the
-  tag checked out afterwards). The libraries are CPM packages now (`cmake/dependencies.cmake`), each a release URL with
-  its SHA-256: a bump changes both, and the hash is checked against the download. CPM's `OPTIONS` become cache
-  variables of the whole build.
+- The stream library of NVIDIA has tables of 128 entries, one entry for each syncpoint
+  (`NvRmChannelNumSyncPoints` is a stub that fails). Each syncpoint comes from `syncpt_alloc()` in
+  `hle/services/nvdrv.c`.
+- The SDK asserts (`svcBreak`) when a service answers in a way that real hardware never does. An example is an npad
+  that reports two styles. Look for the condition of the assert in the caller before you change anything else.
+- A service that "does nothing" can still stop a game. The movie player of CRI waits until the audio service
+  releases the audio buffers.
+- In NVN dual vertex programs, VertexA (slot 0) writes the position, and VertexB writes the varyings. Without
+  VertexA, the screen is black, and each draw call succeeds.
+- The old runtime build of the recompiler dropped the H.264 decoder (OpenH264 at that time) with no message. This
+  occurred when the library was not there, and movies stayed black. Now only CMake builds the runtime, and it fetches
+  FFmpeg with the other libraries.
+- SPIR-V lets the driver assume that a shader has no infinities or NaNs, unless the shader declares
+  SignedZeroInfNanPreserve. Maxwell shaders use infinities and NaNs (the compiler of NVIDIA makes -inf with
+  `MUFU.LG2` of zero). Without the declaration, the lighting showed NaN blocks. The direct SPIR-V emitter declares the
+  float controls that `spirv_translate.c` requests for supported shader modules.
+- The setup of a draw must not submit to the GPU or wait for it (`vk_finish`, or a readback like `vk_surf_flush`). The
+  descriptor pools and staging of a frame now live until its next present. But a wait lands storage results into
+  guest memory that the setup possibly read before. So the draw starts its setup again when `vk_submit_number()`
+  changed. Copy on the GPU instead.
+- A render target with a wrong guest extent corrupts memory. It is not a local bug. The renderer took a 3D color
+  target as an array, because the old Maxwell decoder read the volume bit from the wrong register (now `nvn_draw.c`).
+  The target spanned 63 MB. Its
+  write-backs replaced the movie frames of a game and the history of its temporal upscaler. Its flushes cost 24 GPU
+  waits in each frame.
+
+  Look for this when the image breaks in places that share nothing, and the frame rate falls too. Then first log
+  `rt_bytes()` of the targets that the renderer flushes.
+- The submodule pins were wrong for a week of commits. A `git submodule add` records the tip of the default branch,
+  not the tag that you check out after it. The libraries are now CPM packages (`cmake/dependencies.cmake`), each a
+  release URL with its SHA-256. A bump changes both, and the build checks the hash against the download. The
+  `OPTIONS` of CPM become cache variables of the whole build.
+- A check of `tests/gui_sdl.c` can fail on Windows alone because of the state that an `#ifdef SNX_XDG` block
+  leaves. Those blocks run on Linux only. One of them presses ESC on the Keys page, and ESC clears `app->message`
+  before the next check reads the tips. CMake registers `gui_sdl_events` only when `NOT APPLE`, so the Mac builds
+  `snx-test-gui-sdl` and runs it in no test. Run it by hand (`snx-build`, "The screen tests"). Then look at the frame
+  that the check failed on.

@@ -7,8 +7,10 @@
    are bare KThreads; each one that has to wait for a core waits on a host thread of its own */
 #include "nx/hle/kernel/thread.c"
 #include "nx/hle/hle.c"
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <sched.h>
 #include <time.h>
 
 u8* g_mem;
@@ -20,17 +22,35 @@ const RtAPI g_rtapi;
 const SnxArmModule* g_arm_mod; /* a 64-bit game */
 const SnxArmRt g_arm_rt;
 void arm_thread_run(KThread* t) { (void)t; }
-__thread void* tls_thread;
+/* nce.c, whose NCE no game here is of: thread_run asks it, and a flagged core kicks its thread */
+int nce_on(void) { return 0; }
+void nce_thread_run(KThread* t, u64 pc) { (void)t, (void)pc; }
+void nce_kick(KThread* t) { (void)t; }
+/* guest_stats.c, which no core here counts for: a thread's start and end */
+void guest_stats_thread_start(u32 ix) { (void)ix; }
+void guest_stats_thread_end(u32 ix) { (void)ix; }
+/* fatal ends the test, but where the test catches it (fatal_jump set): its message kept, back to the test; the last
+   line logged kept too */
+static jmp_buf* fatal_jump;
+static char fatal_said[256], logged[256];
 void fatal(const char* fmt, ...) {
     va_list a;
     va_start(a, fmt);
+    if (fatal_jump) {
+        vsnprintf(fatal_said, sizeof fatal_said, fmt, a);
+        va_end(a);
+        longjmp(*fatal_jump, 1);
+    }
     vfprintf(stderr, fmt, a);
     va_end(a);
     abort();
 }
 void logf_(int lvl, const char* fmt, ...) {
+    va_list a;
     (void)lvl;
-    (void)fmt;
+    va_start(a, fmt);
+    vsnprintf(logged, sizeof logged, fmt, a);
+    va_end(a);
 }
 u32 h_new(KObj* o) {
     (void)o;
@@ -60,13 +80,38 @@ int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
 u64 mem_total(void) { return 0; }
 u64 used_memory(void) { return 0; }
 void plat_exit_now(int code) { exit(code); }
+/* a guest thread's host thread, never run here: the stack it was asked with; thread_fails makes the system refuse
+   it, as one out of room does */
+static size_t started_stack;
+static int starts, thread_fails;
 int plat_thread(PThreadFn fn, void* arg, size_t stack) {
     (void)fn;
     (void)arg;
-    (void)stack;
-    return -1;
+    started_stack = stack;
+    ++starts;
+    if (thread_fails) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return 0;
+}
+int plat_address_space(u64* mapped, u64* largest_free) {
+    *mapped = (u64)1000 << 20;
+    *largest_free = (u64)20 << 20;
+    return 1;
 }
 void plat_thread_exit(void) { pthread_exit(NULL); }
+/* a game pause's clock, and its report of a thread that didn't stop */
+u64 plat_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (u64)t.tv_sec * 1000000000u + (u64)t.tv_nsec;
+}
+void plat_sleep_ns(i64 ns) {
+    struct timespec t = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
+    nanosleep(&t, NULL);
+}
+void kernel_dump_threads(void) {}
 void save_hints(void) {}
 void snx_save_before_exit(void) {}
 void snx_fpcr_apply(CPU* c) { (void)c; }
@@ -74,15 +119,32 @@ void pm_init(PMutex* m) { pthread_mutex_init(&m->l, NULL); }
 void pm_lock(PMutex* m) { pthread_mutex_lock(&m->l); }
 void pm_unlock(PMutex* m) { pthread_mutex_unlock(&m->l); }
 void pc_init(PCond* c) { pthread_cond_init(&c->c, NULL); }
+void plat_yield(void) { sched_yield(); }
 void pc_signal(PCond* c) { pthread_cond_signal(&c->c); }
 void pc_broadcast(PCond* c) { pthread_cond_broadcast(&c->c); }
+/* a service's wait (kthread_wait) */
 int pc_wait(PCond* c, PMutex* m, i64 ns) {
     int r;
-    (void)ns; /* the core model only waits without a timeout */
+    (void)ns; /* the test's service waits have no timeout */
     /* a failed wait (EINVAL on macOS for a condition variable never initialized) returns at once without
        releasing the lock, and the caller's loop would spin holding it */
     if ((r = pthread_cond_wait(&c->c, &m->l)) != 0) fatal("pthread_cond_wait: %d\n", r);
     return r;
+}
+/* a thread waits on its word, polled here until the word moves: a wait the word never ends fails the test after 2 s
+   instead of hanging it, and each wake of a word is counted (snx_kct_woken, by the word's thread) */
+static unsigned snx_kct_woken[KTHREAD_MAX];
+void plat_wait_word(u32* w, u32 v, i64 ns) {
+    struct timespec pause = {0, 100000};
+    (void)ns; /* the waits here have no timeout */
+    for (int i = 0; i < 20000 && __atomic_load_n(w, __ATOMIC_ACQUIRE) == v; i++) nanosleep(&pause, NULL);
+    if (__atomic_load_n(w, __ATOMIC_ACQUIRE) == v) fatal("a wait on a thread's word was never ended\n");
+}
+void plat_wake_word(u32* w) { __atomic_add_fetch(&snx_kct_woken[w - g_host.thread.wword], 1u, __ATOMIC_SEQ_CST); }
+void pm_wait_note(const void* m, const void* at, int cond) {
+    (void)m;
+    (void)at;
+    (void)cond;
 }
 
 static unsigned checks, failures;
@@ -104,7 +166,7 @@ enum { SNX_KCT_THREADS = 4 };
 static int snx_kct_host[256] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, snx_kct_nhost = 12;
 static char snx_kct_moved[256], snx_kct_moved_by[SNX_KCT_THREADS + 1][256];
 static int snx_kct_moves;
-static __thread int snx_kct_who = SNX_KCT_THREADS;
+static _Thread_local int snx_kct_who = SNX_KCT_THREADS;
 static pthread_mutex_t snx_kct_lk = PTHREAD_MUTEX_INITIALIZER;
 int plat_cpus(int* ids, int max) {
     int n = snx_kct_nhost < max ? snx_kct_nhost : max;
@@ -121,14 +183,12 @@ void plat_thread_cpus(const int* ids, int n) {
     snx_kct_moves++;
     pthread_mutex_unlock(&snx_kct_lk);
 }
-static KThread snx_kct_thread[SNX_KCT_THREADS];
+/* the threads are the pool's first slots, where the cores' lists find them (kt_at) */
+#define snx_kct_thread (g_hle.thread.threads)
 /* thread i at this priority, on this core, with this core mask; nobody holds or waits for a core */
 static KThread* thread(int i, int prio, int core, u64 mask) {
     KThread* t = &snx_kct_thread[i];
     memset(t, 0, sizeof *t);
-    /* a thread waits for its core on its own cv, as kthread_create sets it up: all zeros is a valid condition
-       variable on glibc but not on macOS */
-    pc_init(&t->cv);
     t->prio = t->base_prio = prio;
     t->core = core;
     t->affinity = mask;
@@ -138,15 +198,15 @@ static KThread* thread(int i, int prio, int core, u64 mask) {
 }
 static void reset(void) {
     for (int k = 0; k < NCORES; k++) {
-        g_hle.thread.core_owner[k] = NULL;
-        g_hle.thread.core_wait[k] = NULL;
+        g_hle.thread.core_owner[k] = 0;
+        g_hle.thread.core_wait[k] = 0;
         g_hle.thread.core_best[k] = 64;
     }
 }
 static int on_core(KThread* t) {
-    pm_lock(&g_hle.thread.core_lk);
+    pm_lock(&g_host.thread.core_lk);
     int k = t->on_core;
-    pm_unlock(&g_hle.thread.core_lk);
+    pm_unlock(&g_host.thread.core_lk);
     return k;
 }
 /* until t holds a core, or waits for one (-2), for up to 2 s; the core it ends on */
@@ -181,6 +241,33 @@ static void* enter_body(void* p) {
     core_enter((KThread*)p);
     return NULL;
 }
+/* a thread for a game pause: mode 0 runs game code that polls (counting steps), 1 game code that never polls, 2 is
+   blocked in a service's wait until signaled, then takes a step */
+typedef struct {
+    KThread* t;
+    int mode, stop, signaled;
+    u64 steps;
+    PMutex m;
+    PCond cv;
+} SnxKctGame;
+static void* game_body(void* p) {
+    SnxKctGame* g = (SnxKctGame*)p;
+    t_hle.thread.cur = g->t;
+    if (g->mode == 2) {
+        pm_lock(&g->m);
+        while (!g->signaled) kthread_wait(&g->cv, &g->m, -1);
+        pm_unlock(&g->m);
+        __atomic_add_fetch(&g->steps, 1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    core_enter(g->t);
+    while (!__atomic_load_n(&g->stop, __ATOMIC_SEQ_CST)) {
+        __atomic_add_fetch(&g->steps, 1, __ATOMIC_SEQ_CST);
+        if (g->mode == 0 && __atomic_load_n(&g->t->cpu.poll, __ATOMIC_RELAXED)) core_poll(g->t);
+    }
+    core_leave(g->t);
+    return NULL;
+}
 typedef struct {
     KThread* t;
     int migrate;
@@ -192,15 +279,11 @@ static void* yield_body(void* p) {
     return NULL;
 }
 
-int kobj_never_signaled(KObj* o) {
-    (void)o;
-    return 0;
-}
 void kobj_ref(KObj* o) {
     if (o) o->refs++;
 }
 void kobj_unref(KObj* o) {
-    if (o && --o->refs == 0 && o->destroy) o->destroy(o);
+    if (o && --o->refs == 0 && o->type == KO_THREAD) kthread_destroy(o);
 }
 
 int main(void) {
@@ -254,10 +337,10 @@ int main(void) {
     CHECK(settle(b, -2) == -2 && b->core == 0, "cores 0 and 1 busy: on core %d", b->on_core);
     core_leave(c);
     CHECK(settle(b, 1) == 1 && b->core == 1, "core 1 fell idle: 46 on core %d", on_core(b));
-    pm_lock(&g_hle.thread.core_lk);
+    pm_lock(&g_host.thread.core_lk);
     CHECK(!g_hle.thread.core_wait[0] && g_hle.thread.core_best[0] == 64 && !a->cpu.poll, "core 0 still has a waiter, best %d",
           g_hle.thread.core_best[0]);
-    pm_unlock(&g_hle.thread.core_lk);
+    pm_unlock(&g_host.thread.core_lk);
     core_leave(a);
     pthread_join(h, NULL);
     core_leave(b);
@@ -306,6 +389,47 @@ int main(void) {
     pthread_join(h2, NULL);
     pthread_join(h, NULL); /* 50's own move, into core 0's CPUs, is the third: done once its enter returns */
     CHECK(moved(0, "1 4 7 10", 3), "yield -1: 44 on core 1's CPUs");
+    core_leave(w);
+    core_leave(a);
+
+    /* with nobody waiting for its core, svcSleepThread(-1) takes a thread of its priority waiting for a busy core its
+       core is in the mask of, and waits behind it (Mesosphère's YieldWithCoreMigration) */
+    reset();
+    a = thread(0, 44, 0, 7), c = thread(2, 44, 2, 4), w = thread(3, 44, 2, 5);
+    core_enter(a);
+    core_enter(c);
+    pthread_create(&h, NULL, enter_body, w);
+    CHECK(settle(w, -2) == -2 && w->core == 2, "44 behind 44 on core 2: on core %d", on_core(w));
+    y.t = a, y.migrate = 2;
+    pthread_create(&h2, NULL, yield_body, &y);
+    CHECK(settle(w, 0) == 0 && settle(a, -2) == -2 && a->core == 0, "pull: 44 of core 2 on %d, the yielder on %d",
+          on_core(w), on_core(a));
+    pthread_join(h, NULL);
+    core_leave(w);
+    pthread_join(h2, NULL);
+    CHECK(a->on_core == 0, "pull: the yielder back on core %d", a->on_core);
+    core_leave(a);
+    core_leave(c);
+
+    /* but not one of worse priority, and svcSleepThread(0) takes none */
+    reset();
+    a = thread(0, 44, 0, 7), c = thread(2, 44, 2, 4), w = thread(3, 45, 2, 5);
+    core_enter(a);
+    core_enter(c);
+    pthread_create(&h, NULL, enter_body, w);
+    CHECK(settle(w, -2) == -2, "45 behind 44 on core 2: on core %d", on_core(w));
+    y.t = a, y.migrate = 2;
+    pthread_create(&h2, NULL, yield_body, &y);
+    pthread_join(h2, NULL); /* at once: nothing to take */
+    CHECK(a->on_core == 0 && on_core(w) == -2, "yield -1 took 45: 44 on %d, 45 on %d", a->on_core, on_core(w));
+    core_set_prio(w, 44);
+    y.migrate = 0;
+    pthread_create(&h2, NULL, yield_body, &y);
+    pthread_join(h2, NULL);
+    CHECK(a->on_core == 0 && on_core(w) == -2, "yield 0 took 44: 44 on %d, 44 on %d", a->on_core, on_core(w));
+    core_leave(c);
+    pthread_join(h, NULL);
+    CHECK(w->on_core == 2, "the waiter got core %d", w->on_core);
     core_leave(w);
     core_leave(a);
 
@@ -384,9 +508,30 @@ int main(void) {
     core_leave(a);
     core_leave(b);
 
+    /* a host thread the system refuses: the fatal says why, and the log the stack it asked and what the address space
+       holds */
+    {
+        KThread* t = kthread_create(0x1000, 0, 0x2000, 44, 0);
+        jmp_buf here;
+        g_settings.thread_stack_mb = 16;
+        thread_fails = 1;
+        fatal_jump = &here;
+        if (!setjmp(here)) kthread_start(t);
+        fatal_jump = NULL;
+        thread_fails = 0;
+        CHECK(strstr(fatal_said, strerror(EAGAIN)) != NULL, "the fatal says the reason: %s", fatal_said);
+        CHECK(strstr(logged, "a 16 MiB stack (thread_stack_mb) could not start, 1000 MiB of the address space mapped, "
+                             "its largest free run 20 MiB") != NULL,
+              "the log says the address space: %s", logged);
+        t->state = 2; /* exited, as one that started would be */
+        kthread_destroy(&t->o);
+    }
+
     /* the thread pool: KTHREAD_MAX (256) slots, filled by as many threads; an exited thread keeps its slot (the live
        count leaves it out) until its last reference goes, and then a new thread takes that slot. A full pool is a bound
-       below what a game uses, asserted, so no thread is left out */
+       below what a game uses, asserted, so no thread is left out. The tests above used the first slots */
+    reset();
+    memset(g_hle.thread.threads, 0, sizeof g_hle.thread.threads);
     {
         KThread* first[KTHREAD_MAX];
         KThread* t;
@@ -397,11 +542,172 @@ int main(void) {
               kthread_live_count());
         first[7]->state = 2;
         CHECK(kthread_live_count() == KTHREAD_MAX - 1, "one exited: %d live", kthread_live_count());
-        thread_destroy(&first[7]->o); /* its last reference */
+        kthread_destroy(&first[7]->o); /* its last reference */
         CHECK(first[7]->o.type == 0 && kthread_live_count() == KTHREAD_MAX - 1, "the exited thread's slot is free");
         t = kthread_create(0x1000, 0, 0x2000, 44, 0);
         CHECK(t == first[7] && t->id == first[KTHREAD_MAX - 1]->id + 1 && kthread_live_count() == KTHREAD_MAX,
               "the freed slot holds the new thread, %llu", (unsigned long long)t->id);
+        /* its host thread starts on thread_stack_mb's stack */
+        int before = starts;
+        g_settings.thread_stack_mb = 8;
+        kthread_start(t);
+        CHECK(starts == before + 1 && started_stack == (size_t)8 << 20, "%d started, a stack of %zu bytes",
+              starts - before, started_stack);
+    }
+
+    /* a game pause: two threads running game code on one core both stop at a poll, the second once the first lets go
+       of the core it waits for; a thread blocked in a service's wait counts as stopped, and when its wait ends during
+       the pause it runs nothing until the pause ends. Nothing moves while the pause holds, and everything goes on
+       after it */
+    {
+        static SnxKctGame g[4];
+        pthread_t gh[4];
+        u64 seen[3];
+        reset();
+        /* the pool test above started a thread that has no host thread: only these four count for the pause */
+        for (int i = 4; i < KTHREAD_MAX; i++) g_hle.thread.threads[i].state = 0;
+        for (int i = 0; i < 4; i++) {
+            g[i].t = &g_hle.thread.threads[i];
+            g[i].t->state = 1; /* started: the pause counts it */
+            pm_init(&g[i].m);
+            pc_init(&g[i].cv);
+        }
+        g[2].mode = 2;
+        pthread_create(&gh[0], NULL, game_body, &g[0]);
+        CHECK(settle(g[0].t, 0) == 0, "the first runs on core 0: %d", on_core(g[0].t));
+        pthread_create(&gh[1], NULL, game_body, &g[1]);
+        CHECK(settle(g[1].t, -2) == -2, "the second waits for core 0: %d", on_core(g[1].t));
+        pthread_create(&gh[2], NULL, game_body, &g[2]);
+        while (!__atomic_load_n(&g[2].t->stopped, __ATOMIC_SEQ_CST)) sched_yield();
+        g[3].t->state = 0; /* the fourth isn't started yet */
+        CHECK(kernel_hold(2000) == 0, "the pause holds");
+        CHECK(g[0].t->stopped == 2 && g[1].t->stopped == 2 && g[2].t->stopped == 1,
+              "stopped at a poll, at a poll, blocked: %d %d %d", g[0].t->stopped, g[1].t->stopped, g[2].t->stopped);
+        for (int i = 0; i < 3; i++) seen[i] = __atomic_load_n(&g[i].steps, __ATOMIC_SEQ_CST);
+        pm_lock(&g[2].m); /* the blocked one's wait ends */
+        g[2].signaled = 1;
+        pc_broadcast(&g[2].cv);
+        pm_unlock(&g[2].m);
+        /* its host thread gets to the hold point once the host runs it, which a loaded host may put off past any fixed
+           wait: it has 2 s. Then 30 ms more for a thread that ran on to show its steps */
+        for (int i = 0; i < 2000 && __atomic_load_n(&g[2].t->stopped, __ATOMIC_SEQ_CST) != 2; i++) {
+            struct timespec pause = {0, 1000000};
+            nanosleep(&pause, NULL);
+        }
+        {
+            struct timespec pause = {0, 30000000};
+            nanosleep(&pause, NULL);
+        }
+        CHECK(seen[0] && seen[1] && seen[0] == g[0].steps && seen[1] == g[1].steps && !g[2].steps,
+              "nothing ran while paused: %llu %llu %llu", (unsigned long long)g[0].steps,
+              (unsigned long long)g[1].steps, (unsigned long long)g[2].steps);
+        CHECK(g[2].t->stopped == 2, "the woken one waits at a hold point: %d", g[2].t->stopped);
+        kernel_release();
+        for (int i = 0; i < 2000 && !(__atomic_load_n(&g[2].steps, __ATOMIC_SEQ_CST) &&
+                                      __atomic_load_n(&g[0].steps, __ATOMIC_SEQ_CST) +
+                                              __atomic_load_n(&g[1].steps, __ATOMIC_SEQ_CST) >
+                                          seen[0] + seen[1]);
+             i++) {
+            struct timespec pause = {0, 1000000};
+            nanosleep(&pause, NULL);
+        }
+        CHECK(g[2].steps == 1 && g[0].steps + g[1].steps > seen[0] + seen[1], "everything goes on after the pause");
+        for (int i = 0; i < 3; i++) __atomic_store_n(&g[i].stop, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 3; i++) pthread_join(gh[i], NULL);
+        for (int i = 0; i < 3; i++) g[i].t->state = 2;
+
+        /* a thread that never polls: the pause gives up, and the game goes on */
+        g[3].t->state = 1;
+        g[3].mode = 1;
+        pthread_create(&gh[3], NULL, game_body, &g[3]);
+        CHECK(settle(g[3].t, 0) == 0, "it runs on core 0: %d", on_core(g[3].t));
+        CHECK(kernel_hold(50) == -1 && !g_hle.thread.hold, "the pause gives up and lets go");
+        seen[0] = __atomic_load_n(&g[3].steps, __ATOMIC_SEQ_CST);
+        /* a loaded host may not run it within any fixed wait: it has 2 s to take a step */
+        for (int i = 0; i < 2000 && __atomic_load_n(&g[3].steps, __ATOMIC_SEQ_CST) == seen[0]; i++) {
+            struct timespec pause = {0, 1000000};
+            nanosleep(&pause, NULL);
+        }
+        CHECK(__atomic_load_n(&g[3].steps, __ATOMIC_SEQ_CST) > seen[0], "it goes on");
+        __atomic_store_n(&g[3].stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(gh[3], NULL);
+        g[3].t->state = 2;
+    }
+
+    /* without emulated cores (emulated_cores off) the threads run at once, holding no core, so a pause asks each one
+       that runs itself; the poll that leaves set is cleared at its first poll after the pause */
+    {
+        static SnxKctGame g[2];
+        pthread_t gh[2];
+        u64 seen[2];
+        reset();
+        g_settings.emulated_cores = 0;
+        for (int i = 0; i < 2; i++) {
+            g[i].t = &g_hle.thread.threads[i];
+            g[i].t->state = 1;
+            g[i].t->stopped = 0;
+            g[i].t->cpu.poll = 0;
+            pthread_create(&gh[i], NULL, game_body, &g[i]);
+        }
+        for (int i = 0; i < 2000 && !(__atomic_load_n(&g[0].steps, __ATOMIC_SEQ_CST) &&
+                                      __atomic_load_n(&g[1].steps, __ATOMIC_SEQ_CST));
+             i++) {
+            struct timespec pause = {0, 1000000};
+            nanosleep(&pause, NULL);
+        }
+        CHECK(g[0].steps && g[1].steps && on_core(g[0].t) == -1 && on_core(g[1].t) == -1,
+              "both of core 0 run, holding no core: %d %d", on_core(g[0].t), on_core(g[1].t));
+        CHECK(kernel_hold(2000) == 0, "the pause holds without cores");
+        CHECK(g[0].t->stopped == 2 && g[1].t->stopped == 2, "both stopped at a poll: %d %d", g[0].t->stopped,
+              g[1].t->stopped);
+        for (int i = 0; i < 2; i++) seen[i] = __atomic_load_n(&g[i].steps, __ATOMIC_SEQ_CST);
+        {
+            struct timespec pause = {0, 10000000};
+            nanosleep(&pause, NULL);
+        }
+        CHECK(seen[0] == g[0].steps && seen[1] == g[1].steps, "nothing ran while paused without cores");
+        kernel_release();
+        for (int i = 0; i < 2000 && (__atomic_load_n(&g[0].t->cpu.poll, __ATOMIC_RELAXED) ||
+                                     __atomic_load_n(&g[1].t->cpu.poll, __ATOMIC_RELAXED));
+             i++) {
+            struct timespec pause = {0, 1000000};
+            nanosleep(&pause, NULL);
+        }
+        CHECK(!g[0].t->cpu.poll && !g[1].t->cpu.poll, "their polls are cleared after the pause: %u %u",
+              g[0].t->cpu.poll, g[1].t->cpu.poll);
+        for (int i = 0; i < 2; i++) __atomic_store_n(&g[i].stop, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 2; i++) pthread_join(gh[i], NULL);
+        CHECK(g[0].steps > seen[0] && g[1].steps > seen[1], "both went on after the pause");
+        for (int i = 0; i < 2; i++) g[i].t->state = 2;
+        g_settings.emulated_cores = 1;
+    }
+
+    /* a wake under g_klock: the woken thread's word moves at once, so a wait that read the word before the wake
+       returns, but its host thread is woken only once its waker lets go of the lock (klock_unlock), where it would
+       otherwise wake to wait for that lock. Past the list's room the wakes go out at once */
+    {
+        KThread* s = thread(0, 44, 0, 1);
+        u32 seq = kt_seq(s);
+        unsigned before = snx_kct_woken[0];
+        pm_lock(&g_host.kernel.klock);
+        kt_notify_later(s);
+        CHECK(kt_seq(s) != seq && snx_kct_woken[0] == before, "moved, not yet woken: %u %u", kt_seq(s) - seq,
+              snx_kct_woken[0] - before);
+        kt_wait(s, seq, &g_host.kernel.klock, -1); /* returns: the word moved after it was read */
+        CHECK(snx_kct_woken[0] == before + 1, "the wait woke the thread its caller owed a wake: %u",
+              snx_kct_woken[0] - before);
+        kt_notify_later(s);
+        klock_unlock();
+        CHECK(snx_kct_woken[0] == before + 2, "the unlock woke it: %u", snx_kct_woken[0] - before);
+        unsigned was[18];
+        for (int i = 1; i <= 17; i++) was[i] = snx_kct_woken[i];
+        pm_lock(&g_host.kernel.klock);
+        for (int i = 1; i <= 17; i++) kt_notify_later(thread(i, 44, 0, 1));
+        CHECK(snx_kct_woken[17] == was[17] + 1 && snx_kct_woken[1] == was[1], "the seventeenth at once, the first "
+              "later: %u %u", snx_kct_woken[17] - was[17], snx_kct_woken[1] - was[1]);
+        klock_unlock();
+        CHECK(snx_kct_woken[1] == was[1] + 1 && snx_kct_woken[16] == was[16] + 1 && snx_kct_woken[17] == was[17] + 1,
+              "the rest at the unlock");
     }
 
     printf("%u checks, %u failed\n", checks, failures);

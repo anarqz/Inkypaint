@@ -10,7 +10,16 @@ msgstr ""
 "X-Language-Name: \n"
 
 #: src/gui/android.c
+msgid "an exception that says nothing"
+msgstr ""
+
+#: src/gui/android.c
 msgid "No Android activity to ask."
+msgstr ""
+
+#: src/gui/android.c
+#, c-format
+msgid "MainActivity.%s did not run: %s"
 msgstr ""
 
 #: src/gui/android.c
@@ -24,11 +33,6 @@ msgstr ""
 
 #: src/gui/apple.m
 msgid "No window to show the picker over."
-msgstr ""
-
-#: src/gui/apple.m
-#, c-format
-msgid "The log could not be shown: it is at %s"
 msgstr ""
 
 #: src/gui/browser.c
@@ -154,6 +158,16 @@ msgid "Removed: it was empty"
 msgstr ""
 
 #: src/gui/editor.c
+#, c-format
+msgid "Select to type it: a whole number from %.0f to %.0f"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "Select to type it: a number from %g to %g, three digits and two decimals at most"
+msgstr ""
+
+#: src/gui/editor.c
 msgid "Select to pick it, or type it as #RRGGBB"
 msgstr ""
 
@@ -166,12 +180,51 @@ msgid "Select to type it: #RRGGBB"
 msgstr ""
 
 #: src/gui/editor.c
-msgid "A folder name: letters, digits, spaces, - _ and ., not starting with ."
+#, c-format
+msgid "%s is not a folder name: letters, digits, spaces, - _ and ., not starting with ."
 msgstr ""
 
 #: src/gui/editor.c
 #, c-format
-msgid "At most %u bytes"
+msgid "%s is not a color #RRGGBB, as #1A2B3C"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "%s is not a whole number from 0 to %lu"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "%s is not a whole number from %.0f to %.0f"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "%s is not a number from %g to %g, two decimals at most"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "%s is more than %u bytes"
+msgstr ""
+
+#: src/gui/editor.c
+msgid "Not saved: ESC again leaves without it, Save keeps it"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "Only the digits of a whole number from %.0f to %.0f"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "Only the digits of a number from %g to %g, three digits and two decimals at most"
+msgstr ""
+
+#: src/gui/editor.c
+msgid "A folder name: letters, digits, spaces, - _ and ., not starting with ."
 msgstr ""
 
 #: src/gui/editor.c
@@ -179,11 +232,33 @@ msgid "A color: #RRGGBB, as #1A2B3C"
 msgstr ""
 
 #: src/gui/editor.c
-msgid "A whole number, 0 to 10000"
+#, c-format
+msgid "A whole number from 0 to %lu"
 msgstr ""
 
 #: src/gui/editor.c
-msgid "Not saved: ESC again leaves without it, Save keeps it"
+#, c-format
+msgid "A whole number from %.0f to %.0f; empty, the default %s"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "A whole number from %.0f to %.0f"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "A number from %g to %g, two decimals at most; empty, the default %s"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "A number from %g to %g, two decimals at most"
+msgstr ""
+
+#: src/gui/editor.c
+#, c-format
+msgid "Text, up to %u bytes"
 msgstr ""
 
 #: src/gui/editor.c
@@ -208,6 +283,233 @@ msgstr ""
 msgid "Saved in %s"
 msgstr ""
 
+#: src/gui/gpu_driver.c
+msgid "Debug - CPU Memory"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Use CPU memory (slower but more stable)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Debug - No UBWC"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Disable UBWC compression for debugging"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Debug - No Binning"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Disable binning optimization"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Capture - Renderpass"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Capture command stream data for debugging"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Capture - First 100 Frames"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Capture command stream for first 100 frames only"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Shader Debug"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Enable IR3 shader compiler debugging"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "GPU Hang Trace"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Trace GPU progress for debugging hangs"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Dev - UBWC Flag Hint"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Enable TP UBWC flag hint for development"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Performance - Default"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "Clear all debug options for performance"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s is not a zip (%s)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s's entry %u does not read (%s)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s's %s is %s; a driver's files are at the zip's top"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "a folder"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "not a file at the zip's top"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s unpacks to %llu bytes, over the %llu a driver takes"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s has no meta.json at its top"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s's meta.json is %llu bytes, over the %d a driver's takes"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s's meta.json does not unpack (%s)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s: %s"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s has no %s, the library its meta.json names"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s needs Android API %d; this device has API %d"
+msgstr ""
+
+#: src/gui/gpu_driver.c src/gui/main.c
+#, c-format
+msgid "Not added: %s"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Already added: %s (%s/%s)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s/%s holds %s %s already; remove it first"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "a package whose meta.json does not read,"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: no memory for %s's paths"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s could not be made (%s)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s's %s does not unpack (%s)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s's %s %s"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s could not be written (%s)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not added: %s could not become %s (%s)"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Added %s (%s), in %s/%s"
+msgstr ""
+
+#: src/gui/gpu_driver.c src/gui/main.c
+msgid "no driverVersion"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Removed %s/%s"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not removed: %s is no driver's folder name"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not removed: %s is not there"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+#, c-format
+msgid "Not removed: %s could not be deleted (%s)"
+msgstr ""
+
+#: src/gui/gpu_driver_fetch.c
+#, c-format
+msgid "GitHub says of %s: %s"
+msgstr ""
+
+#: src/gui/gpu_driver_fetch.c
+#, c-format
+msgid "%s's releases are not GitHub's list of them (%zu bytes)"
+msgstr ""
+
+#: src/gui/gpu_driver_fetch.c
+#, c-format
+msgid "no memory for %s's %zu releases and %zu assets"
+msgstr ""
+
+#: src/gui/gpu_driver_fetch.c
+msgid "Unsupported"
+msgstr ""
+
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
@@ -223,13 +525,19 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Tap: open. Swipe: page. Refresh. Back."
+msgid "Tap: open. Drag: scroll. Refresh. Back."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Tap: open. Swipe: page. Refresh."
+msgid "Tap: open. Drag: scroll. Refresh."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Play."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -253,17 +561,23 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
+msgid "Save states."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
 msgid "Back."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Pick the prod.keys file."
+msgid "Pick a keys file."
 msgstr ""
 
 #: src/gui/main.c
-msgid "Pick prod.keys"
+msgid "Pick a keys file"
 msgstr ""
 
 #: src/gui/main.c
@@ -337,7 +651,13 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Tap: delete."
+msgid "Tap: open or change."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Tap: open or remove."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -374,6 +694,42 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "Tap: rename."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Tap: use, add or remove. Back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Tap: downloads, or fetch again. Back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Tap: apply, type, remove or save. Back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Tap: use, add or remove."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Tap: downloads, or fetch again."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Tap: apply, type, remove or save."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -423,13 +779,19 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Up/Down: select. Enter/Space: open. Left/Right/PgUp/PgDown: page. F5: refresh."
+msgid "Up/Down: select. Enter/Space: open. Left/Right/PgUp/PgDown: scroll. F5: refresh."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Arrows: select. Enter/Space: open. PgUp/PgDown: page. F5: refresh."
+msgid "Arrows: select. Enter/Space: open. PgUp/PgDown: scroll. F5: refresh."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "L: play."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -450,6 +812,12 @@ msgstr ""
 msgid "B: AOT pack."
 msgstr ""
 
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "S: save states."
+msgstr ""
+
 #: src/gui/main.c
 msgid "click the box (or Enter) to open the file picker"
 msgstr ""
@@ -461,7 +829,7 @@ msgid "Ctrl+V: paste. ESC: back."
 msgstr ""
 
 #: src/gui/main.c
-msgid "Pick or drop prod.keys"
+msgid "Pick or drop a keys file"
 msgstr ""
 
 #: src/gui/main.c
@@ -525,13 +893,25 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Enter: change."
+msgid "Enter: open or change."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
 msgid "Del: delete."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Enter: open or remove."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Enter: open."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -556,6 +936,24 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "Up/Down: user. Left/Right: current user. Enter: rename. ESC: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Up/Down: row. Enter: use, add or remove. Del: remove. ESC: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Up/Down: row. Enter: downloads, or fetch again. ESC: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Up/Down: row. Enter: apply, type, remove or save. Del: remove. ESC: back."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -611,7 +1009,13 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "D-pad: select. A: open. LT/RT: page. Start: refresh. B: back."
+msgid "D-pad: select. A: open. LT/RT: scroll. Start: refresh. B: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Right stick: play."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -630,6 +1034,12 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "R3: AOT pack."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "X: save states."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -683,7 +1093,19 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "A: change."
+msgid "A: open or change."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "A: open or remove."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "A: open."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -708,6 +1130,24 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "D-pad: user, current user. A: rename. B: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "D-pad: row. A: use, add or remove. X: remove. B: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "D-pad: row. A: downloads, or fetch again. B: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "D-pad: row. A: apply, type, remove or save. X: remove. B: back."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -893,6 +1333,11 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "%s: text_size = %s is now ui_scale = %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: %s is no longer a UI scale: ui_scale = %d now"
 msgstr ""
 
 #: src/gui/main.c
@@ -1084,14 +1529,6 @@ msgid "Run Anyway"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Revert"
-msgstr ""
-
-#: src/gui/main.c
-msgid "Keep"
-msgstr ""
-
-#: src/gui/main.c
 msgid "Clean"
 msgstr ""
 
@@ -1108,6 +1545,12 @@ msgid "Move"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Delete"
+msgstr ""
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
 msgid "Play"
 msgstr ""
 
@@ -1131,7 +1574,45 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid "user=%d is deprecated, and the Settings have no user_uid to write %s in"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "user=%d is deprecated: user_uid=%s, [user%d]'s, replaces it"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "No user shown: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s cannot be made: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Cannot start the run: out of memory"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "the driver gave no answer in %d s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "the driver ended with status %d"
+msgstr ""
+
+#: src/gui/main.c
+msgid "the driver ended without one"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Cannot find %s beside ScarletNX or on PATH."
 msgstr ""
 
 #: src/gui/main.c
@@ -1141,7 +1622,7 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "%s could not be drawn: the game shows no icon"
+msgid "%s could not be drawn: the game shows Wimsy in grey"
 msgstr ""
 
 #: src/gui/main.c
@@ -1177,6 +1658,74 @@ msgid "out of memory"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Dump"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Game"
+msgstr ""
+
+#: src/gui/main.c src/common/utilities/setup.c
+msgid "Saves"
+msgstr ""
+
+#: src/gui/main.c src/gui/ui.txt
+msgid "Settings"
+msgstr ""
+
+#: src/gui/main.c
+msgid "its dump is not known: the game was made before the recompile named it"
+msgstr ""
+
+#: src/gui/main.c
+msgid "not known"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is not there yet"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is out of the Files app's reach, which shows the app's Documents alone"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s has no cache to delete: no %s, no %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Delete the caches of %s? The shader cache, %s (%s), and the code cache, %s (%s). The game makes them again as it runs; its saves, settings and dump stay."
+msgstr ""
+
+#: src/gui/main.c
+msgid "none"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Could not delete %s: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Deleted the caches of %s: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "GPU Driver: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Global (%s)"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "Mod %s"
 msgstr ""
@@ -1184,6 +1733,11 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "Cheat %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Play Program %d"
 msgstr ""
 
 #: src/gui/main.c
@@ -1204,6 +1758,26 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Open Cheats Folder"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Open Folder"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Clean Cache"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Save States"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Freedreno Settings"
+msgstr ""
+
+#: src/gui/main.c
+msgid "  (Debug on)"
 msgstr ""
 
 #: src/gui/main.c
@@ -1249,11 +1823,6 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "Not added: cannot make %s: %s"
-msgstr ""
-
-#: src/gui/main.c
-#, c-format
-msgid "Not added: %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -1354,6 +1923,16 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid "%s is a dump: its recompiled game keeps its own GPU driver and Freedreno variables"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is a dump: its recompiled game keeps the save states"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "\"%s\" always runs: a | in its name, which cheats_off= puts between two"
 msgstr ""
 
@@ -1363,7 +1942,50 @@ msgid "%s: its updates, DLCs, mods and cheats kept"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Icon size is the grid's: View is List"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Side panel"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: save states"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Slot %s  %s  %u:%02u:%02u"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Auto  %s  %u:%02u:%02u"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s has no save states: F7 saves one while it plays, the menu's Save states page too."
+msgstr ""
+
+#: src/gui/main.c
+msgid "S lists the save states of a recompiled Switch game in focus."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "It can't be played from that state: %s."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Delete the save state %s?"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not deleted: %s could not be removed"
 msgstr ""
 
 #: src/gui/main.c
@@ -1398,6 +2020,18 @@ msgid "SCARLETNX  /  SETTINGS  /  FOLDERS"
 msgstr ""
 
 #: src/gui/main.c
+msgid "SCARLETNX  /  SETTINGS  /  GPU DRIVERS"
+msgstr ""
+
+#: src/gui/main.c
+msgid "SCARLETNX  /  SETTINGS  /  GPU DRIVERS  /  DOWNLOAD"
+msgstr ""
+
+#: src/gui/main.c
+msgid "SCARLETNX  /  SETTINGS  /  FREEDRENO SETTINGS"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "Background recompile: %s"
 msgstr ""
@@ -1415,10 +2049,6 @@ msgstr ""
 #: src/gui/main.c src/common/utilities/setup.c
 #, snx-key
 msgid "Games"
-msgstr ""
-
-#: src/gui/main.c src/gui/ui.txt
-msgid "Settings"
 msgstr ""
 
 #: src/gui/main.c
@@ -1447,7 +2077,7 @@ msgid "Install"
 msgstr ""
 
 #. A key of the foot's sentences, which a click finds by this word
-#: src/gui/main.c
+#: src/gui/main.c src/gui/ui.txt
 #, snx-key
 msgid "Folders"
 msgstr ""
@@ -1477,7 +2107,7 @@ msgid "Runs a Linux ARM program, 64 or 32-bit"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Recompiles a 3DS .cia, then runs it"
+msgid "Recompiles a 3DS game, then runs it"
 msgstr ""
 
 #: src/gui/main.c
@@ -1506,10 +2136,6 @@ msgid "In use: %s"
 msgstr ""
 
 #: src/gui/main.c
-msgid "none"
-msgstr ""
-
-#: src/gui/main.c
 msgid "Show More"
 msgstr ""
 
@@ -1531,11 +2157,16 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid ". No icon: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "Ready to run, with %zu update(s), DLC(s), mod(s) or cheat(s) to pick from"
 msgstr ""
 
 #: src/gui/main.c
-msgid "3DS CIA, opened with scarletnx-3ds"
+msgid "3DS game, opened with scarletnx-3ds"
 msgstr ""
 
 #: src/gui/main.c
@@ -1601,17 +2232,41 @@ msgid "R on another game: it joins the queue"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Made with: ?"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Made with: O%c, JIT only"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Made with: O%c, AOT %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Debug on: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Needs Recompile"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "JIT cache: %s, O%c"
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "AOT build: O%c%s"
+msgid "AOT build: O%c"
 msgstr ""
 
 #: src/gui/main.c
-msgid " (levels differ)"
+#, c-format
+msgid "AOT build: O%c, its JIT cache O%c: a pack needs one level"
 msgstr ""
 
 #: src/gui/main.c
@@ -1629,16 +2284,16 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "Page %zu/%zu, %zu game(s)"
-msgstr ""
-
-#: src/gui/main.c
-#, c-format
 msgid "Installs to: %s"
 msgstr ""
 
 #: src/gui/main.c
 msgid "No home folder"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "3DS keys to: %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -1707,10 +2362,6 @@ msgid "Queue"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Cannot start the run: out of memory"
-msgstr ""
-
-#: src/gui/main.c
 msgid "Theme"
 msgstr ""
 
@@ -1723,7 +2374,7 @@ msgid "UI scale"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Auto fits the screen. A new scale asks to be kept"
+msgid "1x to 4x. A new one asks to be kept"
 msgstr ""
 
 #: src/gui/main.c
@@ -1767,6 +2418,18 @@ msgid "The data and the extractions, and the libraries Games lists: recompiled g
 msgstr ""
 
 #: src/gui/main.c
+msgid "GPU Drivers"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Vulkan drivers for Adreno GPUs on Android, Turnip among them: add, remove, and the one games use"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Mesa's Freedreno and Turnip variables every game starts with (TU_DEBUG...), and their presets"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Clean Old Settings"
 msgstr ""
 
@@ -1792,7 +2455,7 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "%s of Auto: %dx"
+msgid "%dx (%dx in this window)"
 msgstr ""
 
 #: src/gui/main.c
@@ -1817,6 +2480,15 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Defaults"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%d set"
+msgstr ""
+
+#: src/gui/main.c
+msgid "None"
 msgstr ""
 
 #: src/gui/main.c
@@ -1851,7 +2523,7 @@ msgid "%s: each folder of an older version's lines is in a library now: %s"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Dumps put here are listed, its subfolders' too: .nsp, .xci and .nro files. It stays on the list"
+msgid "Dumps put here are listed (.nsp, .xci and .nro), its subfolders' too with + subfolders. Remove from Library takes it off, its files kept"
 msgstr ""
 
 #: src/gui/main.c
@@ -1861,6 +2533,11 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "(none)"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is the dumps library's Main row, taken off it: its Add to Library puts it back"
 msgstr ""
 
 #: src/gui/main.c
@@ -1902,6 +2579,41 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "%s removed from the library. Its games stay in the folder"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s removed from the library. Its games stay in the folder; new games go to an Extra"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is in the Dumps Library again, but could not be made"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is in the Recompiled Library again, but could not be made"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is in the Dumps Library again: Games lists its games"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is in the Recompiled Library again: Games lists its games"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Remove %s from the Dumps Library? Its games stay in the folder, which ScarletNX no longer makes as it starts."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Remove %s from the Recompiled Library? Its games stay in the folder, and new games go to an Extra of it."
 msgstr ""
 
 #: src/gui/main.c
@@ -1984,11 +2696,11 @@ msgid "App Folders"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Recompiled Library"
+msgid "Dumps Library"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Dumps Library"
+msgid "Recompiled Library"
 msgstr ""
 
 #: src/gui/main.c
@@ -2005,6 +2717,10 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Main"
+msgstr ""
+
+#: src/gui/main.c
+msgid "not listed"
 msgstr ""
 
 #: src/gui/main.c
@@ -2052,6 +2768,11 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "Used, not kept for the next start: %s could not be written"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%d launchers hold the run logs of %s: this one's runs keep none"
 msgstr ""
 
 #: src/gui/main.c
@@ -2125,7 +2846,7 @@ msgid "The settings of All, or of player 1 to 8"
 msgstr ""
 
 #: src/gui/main.c
-msgid "nickname 4 to 20 of A-Z a-z 0-9 space . _ -"
+msgid "nickname of 1 to 32 bytes, no control character, no space at either end"
 msgstr ""
 
 #: src/gui/main.c
@@ -2151,17 +2872,389 @@ msgid "User %d"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Its nickname, as the games and Eden rooms show it: 4 to 20 of A-Z a-z 0-9 space . _ -"
+msgid "Its nickname, as the games show it: 1 to 32 bytes, no control character, no space at either end"
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "%s is not a nickname: %s"
+msgid "User %d Mii"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Its Mii, which the games get as the user's and its picture shows unless it has a picture file"
+msgstr ""
+
+#: src/gui/main.c
+msgid "System driver"
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "User %d keeps %s: %s"
+msgid "No Vulkan loader: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Vulkan did not start: VkResult %d"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Vulkan lists no GPU"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s, Vulkan %u.%u.%u, driver %08x"
+msgstr ""
+
+#: src/gui/main.c
+msgid "This build of the launcher reads no Vulkan driver"
+msgstr ""
+
+#: src/gui/main.c
+msgid "The GPU driver Settings > App > GPU Drivers picks for every game"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "The system's own: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s/%s does not read: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s, %s, by %s, package %s, Android API %d or newer, in %s/%s. %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "no vendor"
+msgstr ""
+
+#: src/gui/main.c
+msgid "no author"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Download Driver"
+msgstr ""
+
+#: src/gui/main.c
+msgid "The releases of the driver repositories Eden lists, from GitHub: one picked is downloaded and added as Add Driver adds a zip. A GPU maker's own drivers are marked proprietary, no license"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Add Driver"
+msgstr ""
+
+#: src/gui/main.c
+msgid "A driver package's zip, a meta.json and the driver's libraries at its top as Turnip's releases are: unpacked into gpu_drivers/ of the user's data folder"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: its own GPU driver. %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid " %zu more packages are not listed."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not picked: %s/%s does not read: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not picked: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "GPU driver for every game: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not kept: %s could not be written"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: the GPU driver for every game (%s)"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: GPU driver %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Remove the driver %s? Games set to it will not start until another is picked."
+msgstr ""
+
+#: src/gui/main.c
+msgid "; the GPU driver for every game is the System driver now"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Driver package"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Add Driver: the file picker could not open: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "No file was picked."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not added: %s is %lld bytes, over the %llu a driver takes"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not added: %s does not read: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "GET %s: HTTP %d, %.200s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "GET %s: HTTP %d"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Download Driver: no thread: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s, %zu downloads. %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Latest, Recommended"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Recommended"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Latest"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Prerelease"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: %zu release"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: %zu releases"
+msgstr ""
+
+#: src/gui/main.c
+msgid "No releases"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Fetch Again"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Loading..."
+msgstr ""
+
+#: src/gui/main.c
+msgid "Failed"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Less"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Only its latest and the recommended release"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "More (%zu)"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "GPU: %s. Recommended: %s."
+msgstr ""
+
+#: src/gui/main.c
+msgid "This build of the launcher has no HTTPS client: Add Driver takes a zip downloaded by hand"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s has no download"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s, %s (proprietary, no license)"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s downloads already: one at a time"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Downloading %s..."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Downloading %s: %s of %s (%d%%)"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Downloading %s: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not downloaded: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "every variable cleared"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s=%s. A press removes it"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Variable Name (e.g., TU_DEBUG)"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Capitals, digits and _, starting TU_, FD_ or IR3_"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Variable Value"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Its value, without ;"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Add Variable"
+msgstr ""
+
+#: src/gui/main.c
+msgid "The name and value typed above, set"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Clear All"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Every variable taken out"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "freedreno_env does not read: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: its own Freedreno variables"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: none of its own, the launcher's go"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Mesa's Freedreno and Turnip read these as a game starts (docs.mesa3d.org/drivers/freedreno.html). Save keeps them"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not saved: the variables take over %d bytes"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Freedreno configuration saved"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Preset '%s' applied"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Variable %s removed"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Variable name cannot be empty"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s's value \"%s\" has a ;, which ends it"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not added: the variables take %d bytes at most"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Variable %s added"
+msgstr ""
+
+#: src/gui/main.c
+msgid "All Freedreno variables cleared"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "User %d's Mii is not written: %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -2170,19 +3263,32 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid "User %d's Mii is %s now"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "User %d's new nickname is not written: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "User %d is %s now"
 msgstr ""
 
 #: src/gui/main.c
-msgid "0.25 of Auto"
+msgid "Keep"
+msgstr ""
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "Back"
 msgstr ""
 
 #: src/gui/main.c
-msgid "0.5 of Auto"
-msgstr ""
-
-#: src/gui/main.c
-msgid "0.75 of Auto"
+#, c-format
+msgid "%dx needs a window %d pixels high: this one is %d"
 msgstr ""
 
 #: src/gui/main.c
@@ -2238,6 +3344,23 @@ msgid "Looking for controllers..."
 msgstr ""
 
 #: src/gui/main.c
+msgid "Over 4x: this takes a lot of GPU memory, and a game may slow down or crash. Beyond this, severe graphical issues may occur"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Under 0.5x: the picture may look very low quality. Beyond this, severe graphical issues may occur"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Non-standard resolution, experimental."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is not a nickname: %s"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Paste one local folder's path"
 msgstr ""
 
@@ -2250,11 +3373,19 @@ msgid "Data, Logs, Caches, Extractions and the recompiled library's Main"
 msgstr ""
 
 #: src/gui/main.c
-msgid "For the next runs. [default]: as the game's .ini says"
+msgid "The runtime listed no settings"
 msgstr ""
 
 #: src/gui/main.c
-msgid "The runtime listed no settings"
+msgid "For the next runs, over the game's .ini"
+msgstr ""
+
+#: src/gui/main.c
+msgid "For the next runs. [default]: as the game's .ini says"
+msgstr ""
+
+#: src/gui/main.c src/gui/settings.c
+msgid "[default]"
 msgstr ""
 
 #: src/gui/main.c
@@ -2275,6 +3406,10 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Ctrl+S saves too"
+msgstr ""
+
+#: src/gui/main.c
+msgid "A nickname, 1 to 32 bytes, no control character, no space at either end"
 msgstr ""
 
 #: src/gui/main.c
@@ -2365,13 +3500,13 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Up/Down: row. Enter: open. ESC: back."
+msgid "Up/Down: row. Left/Right: change. Enter: open. ESC: back."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Up/Down: row. Enter: open. ESC: exit."
+msgid "Up/Down: row. Left/Right: change. Enter: open. ESC: exit."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -2438,6 +3573,11 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid "; aes_keys.txt to %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "This copy is portable: to install it, first move away %s"
 msgstr ""
 
@@ -2475,12 +3615,6 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Next"
-msgstr ""
-
-#. A key of the foot's sentences, which a click finds by this word
-#: src/gui/main.c
-#, snx-key
-msgid "Back"
 msgstr ""
 
 #: src/gui/main.c
@@ -2539,12 +3673,7 @@ msgid "Tip: Menu > Install Keys changes them"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Tip: nickname 4 to 20 of A-Z a-z 0-9 space . _ -"
-msgstr ""
-
-#: src/gui/main.c
-#, c-format
-msgid "Auto (%dx)"
+msgid "Tip: nickname of 1 to 32 bytes, no control character, no space at either end"
 msgstr ""
 
 #: src/gui/main.c
@@ -2644,6 +3773,10 @@ msgid "beside the program, made then"
 msgstr ""
 
 #: src/gui/main.c
+msgid " (not listed)"
+msgstr ""
+
+#: src/gui/main.c
 msgid " + subfolders"
 msgstr ""
 
@@ -2653,6 +3786,10 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "only some .nsp need it"
+msgstr ""
+
+#: src/gui/main.c
+msgid "only encrypted 3DS games need it"
 msgstr ""
 
 #: src/gui/main.c
@@ -2685,6 +3822,25 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Nothing to keep: no file of the menu's"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "The game starts its program %d, %s, which is not made: Recompile the game to make its programs"
+msgstr ""
+
+#: src/gui/main.c
+msgid "the game wrote no log"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "the game wrote no log since it started; the newest is %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "The game stopped: %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -2804,10 +3960,6 @@ msgid "The run ended with status %d."
 msgstr ""
 
 #: src/gui/main.c
-msgid "Failed"
-msgstr ""
-
-#: src/gui/main.c
 msgid "Ready"
 msgstr ""
 
@@ -2832,6 +3984,61 @@ msgid "  default, %s free"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Share Zip"
+msgstr ""
+
+#: src/gui/main.c src/gui/ui.txt
+msgid "Share Log"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Open Logs Folder"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Change Folder"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Reset to Default"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Remove from Library"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Subfolders"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Add to Library"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Use"
+msgstr ""
+
+#: src/gui/main.c
+msgid "How to share the logs?"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: its subfolders' games are listed too"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: its own games alone are listed, not its subfolders'"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s has no folder to open"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "%s is compiled already, in %s"
 msgstr ""
@@ -2846,12 +4053,11 @@ msgid "%s is compiling (%d%%): the game plays once the queue ends"
 msgstr ""
 
 #: src/gui/main.c
-#, c-format
-msgid "Cannot find %s beside ScarletNX or on PATH."
+msgid "the selected driver"
 msgstr ""
 
 #: src/gui/main.c
-msgid "the selected driver"
+msgid "The Recompiled Library's Main is off and no Extra of it can take a game: Add to Library on its Main, or add a folder to it, in Settings > App > Folders"
 msgstr ""
 
 #: src/gui/main.c
@@ -2987,6 +4193,10 @@ msgid "R recompiles games: a Linux program runs as it is."
 msgstr ""
 
 #: src/gui/main.c
+msgid "No game in focus to play."
+msgstr ""
+
+#: src/gui/main.c
 msgid "B builds an AOT pack for a prepared Switch game in focus."
 msgstr ""
 
@@ -3000,11 +4210,23 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "The JIT cache is O%c, but the game's AOT optimization is O%c. They must match: set Optimization level to O%c before building, or set JIT optimization to O%c and play once to make a matching cache."
+msgid "The JIT cache's level (JIT optimization O%c) and the game's AOT optimization O%c differ. An AOT pack needs them equal: set Optimization level to O%c before building, or set JIT optimization to O%c and play once to make a matching cache."
 msgstr ""
 
 #: src/gui/main.c
 msgid "M opens the mods and cheats of a recompiled Switch game in focus."
+msgstr ""
+
+#: src/gui/main.c
+msgid "Cannot install aes_keys.txt: neither USERPROFILE nor HOME is set"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Cannot install aes_keys.txt: HOME is not set"
+msgstr ""
+
+#: src/gui/main.c
+msgid "aes_keys.txt installed: encrypted 3DS games can be decrypted now."
 msgstr ""
 
 #: src/gui/main.c
@@ -3017,17 +4239,17 @@ msgid "Cannot install %s: %s"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Please drop a readable file named prod.keys."
+msgid "Please drop a readable file named prod.keys or aes_keys.txt."
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "This file could not be read. Pick prod.keys again, from the device's storage (%s)."
+msgid "This file could not be read. Pick prod.keys or aes_keys.txt again, from the device's storage (%s)."
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "This file is not a prod.keys. Pick the prod.keys file (%s)."
+msgid "This file is not prod.keys or aes_keys.txt. Pick the keys file (%s)."
 msgstr ""
 
 #: src/gui/main.c
@@ -3037,12 +4259,12 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "The picked file could not be read as prod.keys (%s)."
+msgid "The picked file could not be read as prod.keys or aes_keys.txt (%s)."
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "The picked file is not a prod.keys (%s)."
+msgid "The picked file is not prod.keys or aes_keys.txt (%s)."
 msgstr ""
 
 #: src/gui/main.c
@@ -3051,11 +4273,40 @@ msgid "Pick the file from this computer's storage (%s)."
 msgstr ""
 
 #: src/gui/main.c
+#, c-format
+msgid "%s opens with %s: cannot find %s beside ScarletNX or on PATH."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s opens with %s, not %s."
+msgstr ""
+
+#: src/gui/main.c
 msgid "Drop one local file path, not a list or remote URL."
 msgstr ""
 
 #: src/gui/main.c
-msgid "The log could not be saved: no working folder"
+msgid "the launcher's log has no folder in Documents"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Settings > App > Folders' Logs names no folder"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "The logs could not be saved: cannot make %s: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "The logs could not be saved: %s, of what was shared before, could not be deleted: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "The logs could not be saved: %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -3065,12 +4316,12 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "Log saved to %s"
+msgid "%s is in %s, opened"
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "Log saved to %s (path copied)"
+msgid "%s is in %s; %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -3188,6 +4439,12 @@ msgstr ""
 #. A key of the foot's sentences, which a click finds by this word
 #: src/gui/main.c
 #, snx-key
+msgid "Right stick"
+msgstr ""
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
 msgid "ESC"
 msgstr ""
 
@@ -3266,12 +4523,6 @@ msgstr ""
 #. A key of the foot's sentences, which a click finds by this word
 #: src/gui/main.c
 #, snx-key
-msgid "Swipe"
-msgstr ""
-
-#. A key of the foot's sentences, which a click finds by this word
-#: src/gui/main.c
-#, snx-key
 msgid "Del"
 msgstr ""
 
@@ -3279,6 +4530,12 @@ msgstr ""
 #: src/gui/main.c
 #, snx-key
 msgid "Take out"
+msgstr ""
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "L"
 msgstr ""
 
 #. A key of the foot's sentences, which a click finds by this word
@@ -3315,6 +4572,18 @@ msgstr ""
 #: src/gui/main.c
 #, snx-key
 msgid "V"
+msgstr ""
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "S"
+msgstr ""
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "Save states"
 msgstr ""
 
 #. A key of the foot's sentences, which a click finds by this word
@@ -3357,10 +4626,6 @@ msgstr ""
 #: src/gui/main.c
 #, snx-key
 msgid "Refresh"
-msgstr ""
-
-#: src/gui/main.c
-msgid "No file was picked."
 msgstr ""
 
 #: src/gui/main.c
@@ -3432,15 +4697,11 @@ msgid "The game's .ini settings, the launcher's for the next runs, and its theme
 msgstr ""
 
 #: src/gui/model.c
-msgid "Saves the last run's output and game log to scarletnx.log in the data folder, then shares it"
+msgid "Saves the logs as one zip or as scarletnx.log in a folder it opens to share from, or opens their folder"
 msgstr ""
 
 #: src/gui/model.c
-msgid "Saves the last run's output and game log to scarletnx.log and copies its path"
-msgstr ""
-
-#: src/gui/model.c
-msgid "Opens the data folder, recompiled/ and the keys in it, in the system's Files app"
+msgid "Where the app keeps each kind of its files, and the libraries: each folder opened or changed"
 msgstr ""
 
 #: src/gui/process_posix.c
@@ -3508,11 +4769,17 @@ msgid "Every row of this page at once"
 msgstr ""
 
 #: src/gui/settings.c
-msgid "Mixed"
+#, c-format
+msgid "%s=.ini is no longer a value of %s: %s=%s now"
 msgstr ""
 
 #: src/gui/settings.c
-msgid "[default]"
+#, c-format
+msgid "%s=%s is the default of %s: no run is given it over the game's .ini"
+msgstr ""
+
+#: src/gui/settings.c
+msgid "Mixed"
 msgstr ""
 
 #: src/gui/steps.c
@@ -3894,7 +5161,7 @@ msgid "Load Linux ARM ELF"
 msgstr ""
 
 #: src/gui/ui.txt
-msgid "Load 3DS CIA"
+msgid "Load 3DS game"
 msgstr ""
 
 #: src/gui/ui.txt
@@ -3907,14 +5174,6 @@ msgstr ""
 
 #: src/gui/ui.txt
 msgid "Install Keys"
-msgstr ""
-
-#: src/gui/ui.txt
-msgid "Share Log"
-msgstr ""
-
-#: src/gui/ui.txt
-msgid "Open Data Folder"
 msgstr ""
 
 #: src/common/utilities/setup.c
@@ -4073,6 +5332,62 @@ msgstr ""
 msgid "off, as LLVM 23 can break a module with it: Settings > Debug turns it on"
 msgstr ""
 
+#: src/common/utilities/setup.c
+msgid "The launcher's UI scale"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "Auto, and 0.25, 0.5 and 0.75 of it"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "1x to 4x: the number Auto gave that screen"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "each game's own, in its <id>_data/save/"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "the data folder's save/, by user and title: Move Old Files moves them"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "Environment variables"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "SNX_WW, SNX_HOST_PAGE, VITA_LOCKSTEP and others set for a run"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "settings and the drivers' options; a variable still set works, and the run says so"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "Fullscreen and Show controls"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "Off, On, or each game's .ini, shown as Off [default]"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "Off or On, given to every run: Off on a computer, On on a phone"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "A setting's default"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "a value of its own, [default], beside the same value picked"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "[default] on that value, which no run is given: the game's .ini keeps it"
+msgstr ""
+
 #: src/nx/runtime/settings.txt
 msgid "gdbstub"
 msgstr ""
@@ -4110,7 +5425,7 @@ msgid "Tracy capture"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
-msgid "Records Switch runs to captures/ beside the game, and opens the trace in the profiler when the run ends. Off, the client does not start; F7 starts a 60-second capture. tracy-capture must be on PATH, and the runtime must be built with SNX_TRACY"
+msgid "Records Switch runs to captures/ beside the game, and opens the trace in the profiler when the run ends. Off, the client does not start; F10 starts a 60-second capture. tracy-capture must be on PATH, and the runtime must be built with SNX_TRACY"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
@@ -4118,7 +5433,15 @@ msgid "Optimization level"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
-msgid "LLVM's optimization of the game's code when it is recompiled: 0 none, 3 the most, z the smallest. A game made already keeps its code until it is recompiled"
+msgid "LLVM's optimization of the game's code when it is recompiled: 0 none, 3 the most, z the smallest. A game made already keeps its code until it is recompiled. Only an AOT pack built from the game's JIT cache needs it to match JIT optimization"
+msgstr ""
+
+#: src/nx/runtime/settings.txt
+msgid "LLVM batch"
+msgstr ""
+
+#: src/nx/runtime/settings.txt
+msgid "What LLVM runs over each code unit once its functions are cleaned, when the game is recompiled: full, the passes of the optimization level; ipo, only inlining and a cleanup after it, which recompiles in about two thirds of the time for slightly bigger code, up to a third faster or slower than full's depending on the code (a 64-bit game's). Not at -O0. A game made already keeps its code until it is recompiled"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
@@ -4126,7 +5449,15 @@ msgid "AOT threads"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
-msgid "The threads compiling the game's code when it is recompiled: 0 = one for each of the computer's cores"
+msgid "The threads compiling the game's code when it is recompiled: 0 (Auto) = the cores with the last quarter left free, so the machine stays responsive; N = that many"
+msgstr ""
+
+#: src/nx/runtime/settings.txt
+msgid "Unit size"
+msgstr ""
+
+#: src/nx/runtime/settings.txt
+msgid "The instructions a code unit takes, whole functions at a time, when the game is recompiled: each is compiled on its own, and a smaller one takes less memory at once, which a phone needs (Android's allocator ran out at 90000 on several threads, and iOS ends an app at its limit). A game made already keeps its units until it is recompiled"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
@@ -4150,7 +5481,7 @@ msgid "Unit cache limit"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
-msgid "The most the cache of compiled code units may hold, in GB: units/ of the cache folder, where every recompile finds the units it compiled before. Past it the units reused longest ago are removed. 0 = no limit. Either way the cache always leaves a tenth of its disk free, removing its oldest units for a new one"
+msgid "The most the cache of compiled code units may hold, in GB: units/ of the cache folder, where every recompile finds the units it compiled before. Past it the units reused longest ago are removed. 0 = no limit. Either way the cache always leaves a tenth of its disk free, at most 10 GB, removing its oldest units for a new one"
 msgstr ""
 
 #: src/nx/runtime/settings.txt

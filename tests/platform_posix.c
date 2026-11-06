@@ -1,14 +1,26 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The POSIX platform layer (platform/plat_posix.c): written-page tracking, decommit zeroing, pread, file maps,
-   replace, folders, timed waits and threads. Written-page tracking needs Linux 6.7; without it the scan must say -1 */
+/* The POSIX platform layer (platform/plat_posix.c, with plat_sdl.c): written-page tracking, decommit zeroing, pread,
+   file maps, replace, folders, timed waits and threads. Written-page tracking needs Linux 6.7 for userfaultfd's;
+   write_tracking=1 (and every host without it) tracks by protection, and write_tracking=2 must make the scan say -1.
+   The arguments: the folder for its files, then Debug settings as the runtime takes them, --key=value */
 #include "nx/runtime/platform/plat_posix.c"
+#include "nx/runtime/ini.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/wait.h>
 
+static char g_log[1024]; /* the log's lines while g_log_on, as far as they fit */
+static int g_log_on;
 void logf_(int lvl, const char* fmt, ...) {
     va_list ap;
+    size_t n = g_log_on ? strlen(g_log) : 0;
     (void)lvl;
+    if (g_log_on) {
+        va_start(ap, fmt);
+        vsnprintf(g_log + n, sizeof g_log - n, fmt, ap);
+        va_end(ap);
+    }
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
@@ -21,6 +33,11 @@ void fatal(const char* fmt, ...) {
     exit(2);
 }
 void log_crash_mode(void) {}
+/* nce.c, whose NCE no game here is of: the crash handler gives it the signal's context */
+void nce_crash_context(const void* context, const void* fault) {
+    (void)context;
+    (void)fault;
+}
 static int g_reports;     /* crash reports made */
 static int g_report_exit; /* a child's: a report ends it with 42, which its parent checks */
 void crash_report(void* host_pc, void* fault, int sig) {
@@ -53,6 +70,178 @@ static u64 scan(void) {
     return plat_ww_scan(g_base, 64 * 4096, on_written) ? ~0ull : g_written;
 }
 
+/* ---- written-page tracking by protection (SNX_WW=signal, or a host without Linux's): mapping changes, the freeze,
+   and writers on other threads racing the scans */
+static u64 g_seen; /* bit n: page n reported by a scan since the last check */
+static void on_seen(u8* p, u64 size) {
+    u64 a;
+    for (a = (u64)(p - g_base) >> 12; a < (u64)(p - g_base + size) >> 12; a++)
+        if (a < 64) __atomic_fetch_or(&g_seen, 1ull << a, __ATOMIC_RELAXED);
+}
+#define WRITERS 4
+static int g_writers_run = 1, g_writers_stop, g_writer_idle[WRITERS];
+static u64 g_writes;
+static void* writer(void* arg) {
+    int id = (int)(intptr_t)arg;
+    u32 x = 0x9e3779b9u * (u32)(id + 1);
+    while (!__atomic_load_n(&g_writers_stop, __ATOMIC_SEQ_CST)) {
+        if (!__atomic_load_n(&g_writers_run, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&g_writer_idle[id], 1, __ATOMIC_SEQ_CST);
+            while (!__atomic_load_n(&g_writers_run, __ATOMIC_SEQ_CST) &&
+                   !__atomic_load_n(&g_writers_stop, __ATOMIC_SEQ_CST))
+                sched_yield();
+            __atomic_store_n(&g_writer_idle[id], 0, __ATOMIC_SEQ_CST);
+            continue;
+        }
+        x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+        /* pages 32 to 63, each writer its own bytes of them, and one counter they all add to: the threads fault on
+           its page at once, again and again, and only one of them opens it each time */
+        __atomic_fetch_add(&g_base[(32 + (x & 31)) * 4096 + ((x >> 5) & 1023) * 4 + (u32)id], 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add((u32*)(void*)&g_base[33 * 4096 + 4092], 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&g_writes, 1, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_writer_idle[id], 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+static void writers_pause(void) {
+    int i;
+    __atomic_store_n(&g_writers_run, 0, __ATOMIC_SEQ_CST);
+    for (i = 0; i < WRITERS; i++)
+        while (!__atomic_load_n(&g_writer_idle[i], __ATOMIC_SEQ_CST)) sched_yield();
+}
+/* system calls that write guest memory while another thread scans it: the pages plat_ww_open opened stay writable
+   until plat_ww_close, so the kernel's write never meets a page a scan protected again (EFAULT, a short read) */
+static int g_kernel_fd = -1, g_kernel_stop;
+static u64 g_kernel_reads, g_kernel_failed;
+static void* kernel_reader(void* arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_kernel_stop, __ATOMIC_SEQ_CST)) {
+        u8* at = g_base + 16 * 4096 + (g_kernel_reads % 8) * 4096 + 4000; /* over two pages */
+        plat_ww_open(at, 1000);
+        if (pread(g_kernel_fd, at, 1000, 0) != 1000) g_kernel_failed++;
+        plat_ww_close(at, 1000);
+        g_kernel_reads++;
+    }
+    return NULL;
+}
+static void test_kernel_writes(const char* dir) {
+    static u8 data[1000];
+    char path[1200];
+    pthread_t t;
+    u64 scans = 0;
+    printf("written-page tracking by protection: the kernel's writes against scans\n");
+    snprintf(path, sizeof path, "%s/platform_posix.kernel", dir);
+    g_kernel_fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(g_kernel_fd >= 0 && write(g_kernel_fd, data, sizeof data) == (ssize_t)sizeof data, "no file to read");
+    unlink(path);
+    CHECK(!pthread_create(&t, NULL, kernel_reader, NULL), "no reader");
+    while (__atomic_load_n(&g_kernel_reads, __ATOMIC_RELAXED) < 20000) {
+        plat_ww_scan(g_base + 16 * 4096, 16 * 4096, on_seen);
+        scans++;
+    }
+    __atomic_store_n(&g_kernel_stop, 1, __ATOMIC_SEQ_CST);
+    pthread_join(t, NULL);
+    close(g_kernel_fd);
+    CHECK(g_kernel_failed == 0, "a read into opened guest memory failed");
+    printf("  %llu reads, %llu failed, %llu scans\n", (unsigned long long)g_kernel_reads,
+           (unsigned long long)g_kernel_failed, (unsigned long long)scans);
+}
+/* a system call into memory being moved (plat_freeze) waits for the move: opened before it, the kernel would write
+   the old pages, which the move has copied already */
+static int g_open_done;
+static void* frozen_opener(void* arg) {
+    (void)arg;
+    plat_ww_open(g_base + 12 * 4096, 100);
+    __atomic_store_n(&g_open_done, 1, __ATOMIC_SEQ_CST);
+    g_base[12 * 4096] = 7; /* as the kernel's write would */
+    plat_ww_close(g_base + 12 * 4096, 100);
+    return NULL;
+}
+static void test_open_frozen(void) {
+    pthread_t t;
+    printf("written-page tracking by protection: a system call into memory being moved\n");
+    scan();
+    plat_freeze(g_base + 12 * 4096, 2 * 4096);
+    CHECK(!pthread_create(&t, NULL, frozen_opener, NULL), "no opener");
+    plat_sleep_ns(50000000);
+    CHECK(!__atomic_load_n(&g_open_done, __ATOMIC_SEQ_CST), "plat_ww_open did not wait for the thaw");
+    plat_thaw();
+    pthread_join(t, NULL);
+    CHECK(g_open_done && g_base[12 * 4096] == 7, "the write after the thaw did not land");
+    CHECK(scan() == 3ull << 12, "the thawed and written pages were not reported");
+}
+/* a protection change that fails for want of mappings lets every held page go (wp_shed): writable without a fault,
+   written for the next scan, and the budget halved */
+static void test_shed(void) {
+    u64 budget = __atomic_load_n(&g_wp_budget, __ATOMIC_RELAXED);
+    printf("written-page tracking by protection: letting every page go\n");
+    scan();
+    g_base[0] = 1;
+    g_base[2 * 4096] = 1;
+    scan();
+    CHECK(__atomic_load_n(&g_wp_held, __ATOMIC_RELAXED) >= 64, "a scan held no pages");
+    wp_shed();
+    CHECK(__atomic_load_n(&g_wp_held, __ATOMIC_RELAXED) == 0, "pages still held after the shed");
+    CHECK(scan() == ~0ull >> (64 - 64), "the pages let go were not reported written");
+    __atomic_store_n(&g_wp_budget, budget, __ATOMIC_RELAXED); /* as it was, for what follows */
+}
+static void test_protection_tracking(void) {
+    static u8 before[32 * 4096];
+    pthread_t t[WRITERS];
+    u64 missed = 0, reported = 0, scans = 0, iter, k;
+    int i;
+    printf("written-page tracking by protection\n");
+    scan();
+    /* a page written, decommitted and committed again reads as written, and takes writes */
+    g_base[4 * 4096] = 1;
+    plat_vm_decommit(g_base + 4 * 4096, 2 * 4096);
+    CHECK(!plat_vm_commit(g_base + 4 * 4096, 2 * 4096), "commit failed");
+    CHECK(scan() == (3ull << 4), "pages committed again were not reported");
+    g_base[5 * 4096] = 1;
+    CHECK(scan() == 1ull << 5, "a write after the commit was not reported");
+    /* a frozen range reads as written after the thaw, and a write waits for it */
+    plat_freeze(g_base + 8 * 4096, 2 * 4096);
+    CHECK(g_base[8 * 4096] == 0, "a frozen page could not be read");
+    plat_thaw();
+    CHECK(scan() == (3ull << 8), "a thawed range was not reported");
+    g_base[9 * 4096] = 1;
+    CHECK(scan() == 1ull << 9, "a write after the thaw was not reported");
+    /* writers race scans: every page whose bytes changed between two checks was reported by a scan in between */
+    scan();
+    memcpy(before, g_base + 32 * 4096, sizeof before);
+    g_seen = 0;
+    for (i = 0; i < WRITERS; i++) CHECK(!pthread_create(&t[i], NULL, writer, (void*)(intptr_t)i), "no writer");
+    for (iter = 0; iter < 200; iter++) {
+        u64 from = __atomic_load_n(&g_writes, __ATOMIC_RELAXED);
+        /* scans while the writers write some thousands of times */
+        while (__atomic_load_n(&g_writes, __ATOMIC_RELAXED) - from < 4000) {
+            u64 had = g_seen;
+            g_seen = 0;
+            plat_ww_scan(g_base + 32 * 4096, 32 * 4096, on_seen);
+            reported += snx_popcount64(g_seen); /* each a page the scan protected, written again */
+            g_seen |= had;
+            scans++;
+        }
+        writers_pause();
+        plat_ww_scan(g_base + 32 * 4096, 32 * 4096, on_seen);
+        for (k = 0; k < 32; k++)
+            if (memcmp(before + k * 4096, g_base + (32 + k) * 4096, 4096) && !(g_seen >> (32 + k) & 1)) missed++;
+        memcpy(before, g_base + 32 * 4096, sizeof before);
+        g_seen = 0;
+        __atomic_store_n(&g_writers_run, 1, __ATOMIC_SEQ_CST);
+        for (i = 0; i < WRITERS; i++) /* every writer going again before the next check */
+            while (__atomic_load_n(&g_writer_idle[i], __ATOMIC_SEQ_CST)) sched_yield();
+    }
+    __atomic_store_n(&g_writers_stop, 1, __ATOMIC_SEQ_CST);
+    for (i = 0; i < WRITERS; i++) pthread_join(t[i], NULL);
+    CHECK(missed == 0, "a scan missed a page another thread wrote");
+    CHECK(__atomic_load_n(&g_wp_held, __ATOMIC_RELAXED) <= g_wp_pages, "the held pages' count went wrong");
+    CHECK(reported > 32 * iter, "the writers' pages were not reported again and again");
+    printf("  %llu writes, %llu scans reporting %llu pages, %llu checks: %llu pages missed\n",
+           (unsigned long long)g_writes, (unsigned long long)scans, (unsigned long long)reported,
+           (unsigned long long)iter, (unsigned long long)missed);
+}
+
 static int g_ran; /* the sum of what the threads read: both must finish before main returns, since they read its arg */
 static void thread_fn(void* arg) { __atomic_fetch_add(&g_ran, *(int*)arg, __ATOMIC_RELEASE); }
 
@@ -65,8 +254,10 @@ static void test_guest_memory(const char* dir) {
     printf("written-page tracking\n");
     g_base = plat_vm_reserve((u64)1 << 30);
     CHECK(g_base != NULL, "no reservation");
+    CHECK(!((uintptr_t)g_base & (SNX_PLAT_PAGE_MAX - 1)), "the reservation is not aligned to SNX_PLAT_PAGE_MAX");
+    plat_vm_track(g_base, (u64)1 << 30);
     CHECK(!plat_vm_commit(g_base, 64 * 4096), "commit failed");
-    if (getenv("SNX_NO_WW") || plat_ww_scan(g_base, 4096, on_written) < 0) {
+    if (g_settings.write_tracking == 2 || plat_ww_scan(g_base, 4096, on_written) < 0) {
         printf("written-page tracking unavailable here: only checking that it says so\n");
         CHECK(scan() == ~0ull, "a scan without tracking did not fail");
     } else {
@@ -79,20 +270,84 @@ static void test_guest_memory(const char* dir) {
         (void)g_base[20 * 4096]; /* a read is no write */
         g_base[5 * 4096] = 3;
         CHECK(scan() == 1ull << 5, "page 5 not reported alone after a read elsewhere");
-        /* the kernel writing guest memory (read() into it) counts too */
+        /* the kernel writing guest memory (read() into it) counts too, once the runtime opened it for the kernel */
         snprintf(path, sizeof path, "%s/platform_posix.bin", dir);
         f = fopen(path, "wb");
         fwrite("0123456789", 1, 10, f);
         fclose(f);
         fd = open(path, O_RDONLY);
-        CHECK(read(fd, g_base + 7 * 4096, 10) == 10, "read into guest memory failed");
+        if (g_wp) /* the protected page fails the system call: it doesn't fault into the handler */
+            CHECK(read(fd, g_base + 7 * 4096, 10) == -1 && errno == EFAULT, "read() into a protected page worked");
+        plat_ww_open(g_base + 7 * 4096, 10);
+        CHECK(pread(fd, g_base + 7 * 4096, 10, 0) == 10, "read into guest memory failed");
+        plat_ww_close(g_base + 7 * 4096, 10);
         close(fd);
         CHECK(scan() == 1ull << 7, "a read() into page 7 was not reported");
+        if (g_wp) {
+            test_protection_tracking();
+            test_kernel_writes(dir);
+            test_open_frozen();
+            test_shed();
+        }
     }
     printf("decommit\n");
     g_base[9 * 4096] = 9;
     plat_vm_decommit(g_base, 64 * 4096);
     CHECK(!plat_vm_commit(g_base, 64 * 4096) && g_base[9 * 4096] == 0, "memory not zero after decommit");
+
+    printf("a GPU's buffer\n");
+    {
+        void* handle;
+#if defined(__linux__) && !defined(__ANDROID__) /* a memfd, and its pages mapped: what a driver imports here */
+        u8* g = g_base + (1u << 20);
+        CHECK(!plat_gpu_buffer(2u << 20, &fd, &handle) && fd >= 0 && handle, "no memfd buffer");
+        u8* v = (u8*)handle;
+        CHECK(lseek(fd, 0, SEEK_END) == 2 << 20, "the buffer isn't 2 MiB");
+        CHECK(!plat_vm_commit(g, 2u << 20), "commit failed");
+        g[12345] = 0x5A;
+        CHECK(!plat_vm_share(g, fd, 2u << 20) && v[12345] == 0x5A, "guest memory did not move into it with its bytes");
+        g[777] = 0x11;
+        v[778] = 0x22;
+        CHECK(v[777] == 0x11 && g[778] == 0x22, "guest memory moved into it and its mapping aren't one memory");
+        CHECK(!plat_vm_unshare(g, 2u << 20) && g[12345] == 0x5A && g[778] == 0x22, "guest memory did not move back");
+        g[999] = 0x33;
+        CHECK(v[999] != 0x33, "guest memory moved back is still the buffer's");
+        plat_vm_decommit(g, 2u << 20);
+        plat_gpu_buffer_free(fd, handle, 2u << 20);
+#elif !defined(__ANDROID__)
+        CHECK(plat_gpu_buffer(2u << 20, &fd, &handle) == -1 && errno == ENOSYS && fd == -1 && !handle,
+              "a buffer this host can't make");
+#endif
+    }
+}
+
+/* host_page: the host's page, or a larger power of two up to SNX_PLAT_PAGE_MAX; another value is said once, with the
+   page the runtime works in instead */
+static void test_host_page(void) {
+    u64 host = (u64)sysconf(_SC_PAGESIZE);
+    int given = g_settings.host_page_size;
+    char want[256];
+    printf("host_page\n");
+    g_settings.host_page_size = 0;
+    CHECK(plat_vm_page() == host, "host_page=0 is not the host's page");
+    g_settings.host_page_size = (int)host;
+    CHECK(plat_vm_page() == host, "host_page as the host's page is not that page");
+    if (host * 16 <= SNX_PLAT_PAGE_MAX) {
+        g_settings.host_page_size = (int)(host * 16);
+        CHECK(plat_vm_page() == host * 16, "a larger power of two is not the page");
+    }
+    g_log_on = 1;
+    g_settings.host_page_size = (int)(host * 3);
+    CHECK(plat_vm_page() == host, "a page of three host pages is taken");
+    snprintf(want, sizeof want,
+             "memory: host_page=%llu is not a power of two from the host's page, %llu bytes, to 1048576: the runtime "
+             "works in %llu-byte pages\n",
+             (unsigned long long)host * 3, (unsigned long long)host, (unsigned long long)host);
+    CHECK(!strcmp(g_log, want), "host_page's refusal does not name the value given and the page in effect");
+    g_log[0] = 0;
+    CHECK(plat_vm_page() == host && !g_log[0], "host_page's refusal is said again");
+    g_log_on = 0;
+    g_settings.host_page_size = given;
 }
 
 int main(int argc, char** argv) {
@@ -101,13 +356,28 @@ int main(int argc, char** argv) {
     u8 buf[64];
     FILE* f;
     PFileMap m;
-    PDir d;
+    struct stat st;
     PCond c;
     PMutex mu = PMUTEX_INIT;
-    int i, seen, arg = 7;
+    int i, arg = 7;
     u64 t;
 
     setvbuf(stdout, NULL, _IONBF, 0); /* each section says it started, so a crash shows where it happened */
+    for (i = 2; i < argc; i++) {
+        const char* eq = strchr(argv[i], '=');
+        char key[64];
+        if (strncmp(argv[i], "--", 2) || !eq || (size_t)(eq - argv[i] - 2) >= sizeof key) {
+            printf("not --key=value: %s\n", argv[i]);
+            return 2;
+        }
+        snprintf(key, sizeof key, "%.*s", (int)(eq - argv[i] - 2), argv[i] + 2);
+        if (!ini_find(g_debug_ini, key)) {
+            printf("not a Debug setting: %s\n", argv[i]);
+            return 2;
+        }
+        ini_read(ini_find(g_debug_ini, key), eq + 1);
+    }
+    test_host_page();
     if (sysconf(_SC_PAGESIZE) == 4096)
         test_guest_memory(dir);
     else /* plat_vm_reserve refuses the host: guest memory needs 4 KiB pages, and Apple silicon's are 16 KiB */
@@ -138,31 +408,15 @@ int main(int argc, char** argv) {
 
     printf("replace\n");
     /* replace: dst gets tmp's contents; a failing replace removes tmp */
-    CHECK(!plat_replace_file(tmp, path) && plat_file_size(path) == 0 && !fopen(tmp, "rb"), "replace");
+    CHECK(!plat_replace_file(tmp, path) && !stat(path, &st) && st.st_size == 0 && !fopen(tmp, "rb"), "replace");
     fclose(fopen(tmp, "wb"));
     snprintf(sub, sizeof sub, "%s/platform_posix.none/x", dir);
     CHECK(plat_replace_file(tmp, sub) == -1 && !fopen(tmp, "rb"), "a failed replace kept tmp");
 
     printf("folders\n");
-    /* folders: a path too long for the iteration's buffer is refused */
     snprintf(sub, sizeof sub, "%s/platform_posix.dir", dir);
     plat_mkdir(sub);
-    snprintf(tmp, sizeof tmp, "%s/inner", sub);
-    plat_mkdir(tmp);
     CHECK(plat_is_dir(sub) && !plat_is_dir(path), "plat_is_dir");
-    seen = 0;
-    if (!plat_dir_open(&d, sub)) {
-        while (plat_dir_next(&d)) seen += !strcmp(d.name, "inner") && d.is_dir;
-        plat_dir_close(&d);
-    }
-    CHECK(seen == 1, "the folder's entry not listed once");
-    {
-        char longpath[1100];
-        memset(longpath, 'a', sizeof longpath - 1);
-        longpath[sizeof longpath - 1] = 0;
-        longpath[0] = '/';
-        CHECK(plat_dir_open(&d, longpath) == -1 && !d.h, "a path too long was opened");
-    }
 
     printf("timed waits and threads\n");
     /* a timed wait times out, roughly on time */

@@ -9,6 +9,9 @@
 #endif
 #include "common/cpu/recompiler/llvm/code_loader_int.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
+#include "common/cpu/recompiler/llvm/link_internal.h"
+#include "common/utilities/bits.h"
+#include "common/utilities/endian.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -106,14 +109,13 @@ static int windows_arena(SnxCodeLoader* loader, char* error, size_t error_size) 
     VirtualAlloc2Fn alloc2 = kernelbase ? (VirtualAlloc2Fn)(void*)GetProcAddress(kernelbase, "VirtualAlloc2") : NULL;
     MapViewOfFile3Fn map3 = kernelbase ? (MapViewOfFile3Fn)(void*)GetProcAddress(kernelbase, "MapViewOfFile3") : NULL;
     static const ULONG protection[REGIONS] = {PAGE_EXECUTE_READ, PAGE_READONLY, 0};
-    unsigned char* base;
-    int i;
     if (!alloc2 || !map3) {
         snprintf(error, error_size,
                  "the JIT's code arena needs Windows 10 1803 or later (VirtualAlloc2, MapViewOfFile3)");
         return -1;
     }
-    base = (unsigned char*)alloc2(NULL, NULL, loader->reserved, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+    unsigned char* base = (unsigned char*)alloc2(NULL, NULL, loader->reserved, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                                 PAGE_NOACCESS,
                                   NULL, 0);
     if (!base) {
         snprintf(error, error_size, "cannot reserve %lu MiB of address space for code",
@@ -128,7 +130,7 @@ static int windows_arena(SnxCodeLoader* loader, char* error, size_t error_size) 
         snprintf(error, error_size, "cannot divide the code arena's reservation (%lu)", (unsigned long)GetLastError());
         return -1;
     }
-    for (i = CODE; i <= RODATA; ++i) {
+    for (int i = CODE; i <= RODATA; ++i) {
         size_t size = loader->region[i].size;
         HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE,
                                             (DWORD)((uint64_t)size >> 32), (DWORD)size, NULL);
@@ -163,13 +165,12 @@ static int windows_arena(SnxCodeLoader* loader, char* error, size_t error_size) 
    until then). Every thread runs code from it, and only the loading thread sees it writable, while it writes a load
    (snx_code_writable): to the others the read-only data stays read-only, and no thread can write and run the code at
    once. Data is ordinary private memory mapped over the mapping's end, made read-write as loads reach it. An app
-   without the hardened runtime, as the ad hoc signed ScarletNX.app is (scripts/apple-app.sh), needs no entitlement for
+   without the hardened runtime, as the ad hoc signed ScarletNX.app is (cmake/apple_package.cmake), needs no entitlement for
    MAP_JIT and may have several such mappings, one per loader; with it, com.apple.security.cs.allow-jit allows one. 0,
    or -1 with the reason in error */
 static int apple_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
     void* base =
         mmap(NULL, loader->reserved, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    int i;
     if (base == MAP_FAILED) {
         snprintf(error, error_size, "cannot map %lu MiB of JIT memory for code",
                  (unsigned long)(loader->reserved >> 20));
@@ -181,7 +182,7 @@ static int apple_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
         snprintf(error, error_size, "cannot map the code arena's data");
         return -1;
     }
-    for (i = CODE; i < REGIONS; ++i) loader->region[i].write = loader->base + loader->region[i].start;
+    for (int i = CODE; i < REGIONS; ++i) loader->region[i].write = loader->base + loader->region[i].start;
     return 0;
 }
 #elif defined(IOS_JIT)
@@ -197,9 +198,8 @@ __attribute__((noinline, optnone, naked)) static void* ios_jit_prepare(void* add
 /* P_TRACED: a debugger is attached now. CS_DEBUGGED stays set after it lets go, so it says nothing about the brk */
 static int debugger_attached(void) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid()};
-    struct kinfo_proc kp;
+    struct kinfo_proc kp = {0};
     size_t n = sizeof(kp);
-    memset(&kp, 0, sizeof(kp));
     return sysctl(mib, 4, &kp, &n, NULL, 0) == 0 && (kp.kp_proc.p_flag & P_TRACED);
 }
 
@@ -211,11 +211,8 @@ static int debugger_attached(void) {
    prepared pages stay executable, and what is written into them later runs. 0, or -1 with the reason in error */
 static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
     size_t code = loader->region[DATA].start; /* CODE and RODATA */
-    vm_address_t alias = 0, data;
+    vm_address_t alias = 0;
     vm_prot_t cur, max;
-    kern_return_t kr;
-    unsigned char* base;
-    int i;
     if (!debugger_attached()) {
         snprintf(error, error_size,
                  "iOS makes memory executable only for an attached debugger: enable JIT for this app (StikDebug, with "
@@ -225,7 +222,7 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
     fprintf(stderr, "jit arena: debugger attached, asking it for %lu MiB (CODE %lu, RODATA %lu, DATA %lu MiB)\n",
             (unsigned long)(loader->reserved >> 20), (unsigned long)(loader->region[CODE].size >> 20),
             (unsigned long)(loader->region[RODATA].size >> 20), (unsigned long)(loader->region[DATA].size >> 20));
-    base = (unsigned char*)ios_jit_prepare(NULL, loader->reserved);
+    unsigned char* base = (unsigned char*)ios_jit_prepare(NULL, loader->reserved);
     fprintf(stderr, "jit arena: the debugger answered %p\n", (void*)base);
     if (!base || base == (unsigned char*)(size_t)-1 || (size_t)base % loader->page) {
         snprintf(error, error_size, "the debugger did not prepare %lu MiB of code memory",
@@ -233,7 +230,8 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
         return -1;
     }
     loader->base = base;
-    kr = vm_remap(mach_task_self(), &alias, code, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (vm_address_t)base, FALSE,
+    kern_return_t kr = vm_remap(mach_task_self(), &alias, code, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                                (vm_address_t)base, FALSE,
                   &cur, &max, VM_INHERIT_NONE);
     if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), alias, code, FALSE, VM_PROT_READ | VM_PROT_WRITE);
     if (kr != KERN_SUCCESS) {
@@ -241,8 +239,8 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
         return -1;
     }
     fprintf(stderr, "jit arena: write alias at %p (current %d, maximum %d)\n", (void*)alias, (int)cur, (int)max);
-    for (i = CODE; i <= RODATA; ++i) loader->region[i].write = (unsigned char*)alias + loader->region[i].start;
-    data = (vm_address_t)(base + loader->region[DATA].start);
+    for (int i = CODE; i <= RODATA; ++i) loader->region[i].write = (unsigned char*)alias + loader->region[i].start;
+    vm_address_t data = (vm_address_t)(base + loader->region[DATA].start);
     /* the tail as read-write where it is first (it drops the execute right only), and when the system refuses, given
        back and mapped again as ordinary memory. The pages are zeroed: the debugger touched each one */
     kr = vm_protect(mach_task_self(), data, loader->region[DATA].size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
@@ -274,9 +272,9 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
 /* Shared memory of size bytes, mapped at at (in the arena's reservation) readable, and executable when asked, and once
    more read-write where the system puts it: that view, or NULL with the reason in error */
 static unsigned char* map_views(unsigned char* at, size_t size, int executable, char* error, size_t error_size) {
-    void *view, *write = MAP_FAILED;
+    void* write = MAP_FAILED;
     int fd;
-#if defined(__sun__) || defined(__HAIKU__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)
+#if defined(__sun__) || defined(__HAIKU__) || defined(__DragonFly__) || defined(__OpenBSD__)
     fd = shm_open_anon(O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 #elif defined(__FreeBSD__)
     fd = shm_open(SHM_ANON, O_RDWR, 0600);
@@ -298,7 +296,7 @@ static unsigned char* map_views(unsigned char* at, size_t size, int executable, 
         return NULL;
     }
     if (!ftruncate(fd, (off_t)size)) {
-        view = mmap(at, size, PROT_READ | (executable ? PROT_EXEC : 0), MAP_SHARED | MAP_FIXED, fd, 0);
+        void* view = mmap(at, size, PROT_READ | (executable ? PROT_EXEC : 0), MAP_SHARED | MAP_FIXED, fd, 0);
         if (view == (void*)at) write = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     }
     close(fd); /* the mappings keep the memory */
@@ -350,11 +348,24 @@ SnxCodeLoader* snx_code_loader_new(size_t reserve, char* error, size_t error_siz
     return snx_code_loader_new_machine(reserve, HOST_MACHINE, error, error_size);
 }
 
-static SnxCodeLoader* new_loader(size_t reserve, unsigned machine, uint64_t toc, int shared, char* error,
-                                 size_t error_size);
+static SnxCodeLoader* new_loader(size_t reserve, const size_t* sizes, unsigned machine, uint64_t toc, int shared,
+                                 char* error, size_t error_size);
 
 SnxCodeLoader* snx_code_loader_new_machine(size_t reserve, unsigned machine, char* error, size_t error_size) {
-    return new_loader(reserve, machine, 0, 0, error, error_size);
+    return new_loader(reserve, NULL, machine, 0, 0, error, error_size);
+}
+
+SnxCodeLoader* snx_code_loader_new_regions(const size_t size[3], char* error, size_t error_size) {
+    if (!HOST_MACHINE) {
+        snprintf(error, error_size, "the JIT loader runs on x86-64, AArch64 and PowerPC64 hosts");
+        return NULL;
+    }
+    return snx_code_loader_new_regions_machine(size, HOST_MACHINE, error, error_size);
+}
+
+SnxCodeLoader* snx_code_loader_new_regions_machine(const size_t size[3], unsigned machine, char* error,
+                                                   size_t error_size) {
+    return new_loader(0, size, machine, 0, 0, error, error_size);
 }
 
 #if defined(__powerpc64__)
@@ -363,19 +374,18 @@ SnxCodeLoader* snx_code_loader_new_machine(size_t reserve, unsigned machine, cha
    there is none */
 static unsigned char* reserve_near(size_t reserve, uint64_t toc) {
     const uint64_t step = (uint64_t)1 << 26, reach = ((uint64_t)1 << 31) - step;
-    uint64_t centre = toc / step * step, k;
-    int flags = MAP_PRIVATE | MAP_ANONYMOUS, side;
+    uint64_t centre = toc / step * step;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
 #ifdef MAP_NORESERVE
     flags |= MAP_NORESERVE;
 #endif
-    for (k = 1; k * step <= reach; ++k)
-        for (side = 0; side < 2; ++side) {
-            uint64_t want = side ? centre - k * step - reserve : centre + k * step, got;
-            void* p;
+    for (uint64_t k = 1; k * step <= reach; ++k)
+        for (int side = 0; side < 2; ++side) {
+            uint64_t want = side ? centre - k * step - reserve : centre + k * step;
             if ((side && centre < k * step + reserve) || want + reach < toc || want + reserve > toc + reach) continue;
-            p = mmap((void*)(size_t)want, reserve, PROT_NONE, flags, -1, 0);
+            void* p = mmap((void*)(size_t)want, reserve, PROT_NONE, flags, -1, 0);
             if (p == MAP_FAILED) continue;
-            got = (uint64_t)(size_t)p; /* the hint is only a hint: anywhere in reach will do */
+            uint64_t got = (uint64_t)(size_t)p; /* the hint is only a hint: anywhere in reach will do */
             if (got + reach >= toc && got + reserve <= toc + reach) return (unsigned char*)p;
             munmap(p, reserve);
         }
@@ -393,7 +403,7 @@ SnxCodeLoader* snx_code_loader_new_toc(size_t reserve, SnxU64 toc, char* error, 
     if (!reserve) reserve = SNX_CODE_ARENA_DEFAULT;
     /* the module and what the system mapped near it may leave less room in reach: a smaller arena then */
     for (; !loader && reserve >= ((size_t)1 << 26); reserve /= 2)
-        loader = new_loader(reserve, HOST_MACHINE, toc, 1, error, error_size);
+        loader = new_loader(reserve, NULL, HOST_MACHINE, toc, 1, error, error_size);
     return loader;
 #else
     (void)toc;
@@ -401,30 +411,56 @@ SnxCodeLoader* snx_code_loader_new_toc(size_t reserve, SnxU64 toc, char* error, 
 #endif
 }
 
-static SnxCodeLoader* new_loader(size_t reserve, unsigned machine, uint64_t toc, int shared, char* error,
-                                 size_t error_size) {
+/* The arena of sizes' regions (snx_code_loader_new_regions), or of reserve bytes in snx_code_loader_new's shares when
+   sizes is NULL */
+static SnxCodeLoader* new_loader(size_t reserve, const size_t* sizes, unsigned machine, uint64_t toc, int shared,
+                                 char* error, size_t error_size) {
 #ifdef SNX_IOS_AOT_ONLY
     snprintf(error, error_size, "runtime executable-memory loading is disabled in the signed iOS AOT build");
     return NULL;
 #endif
     SnxCodeLoader* loader;
-    size_t page = snx_vm_page_size();
+    size_t page = snx_vm_page_size(), size[REGIONS];
     int i;
-    if (!reserve) {
-        reserve = SNX_CODE_ARENA_DEFAULT;
+    if (sizes) {
+        /* whole pages, at Windows' 64 KiB allocation granularity, where views of a section go (windows_arena); a region
+           of none still maps one unit */
+        size_t unit = page > ((size_t)1 << 16) ? page : (size_t)1 << 16;
+        reserve = 0;
+        for (i = 0; i < REGIONS && sizes[i] <= (size_t)1 << 31; ++i) {
+            size[i] = (sizes[i] ? (size_t)snx_div_up(sizes[i], unit) : 1) * unit;
+            reserve += size[i];
+        }
+        if (i < REGIONS || reserve > (size_t)1 << 31) {
+            snprintf(error, error_size,
+                     "a code arena holds at most 2 GiB, so 32-bit displacements reach across it: %.1f MiB of code, "
+                     "%.1f MiB of read-only data and %.1f MiB of data asked",
+                     (double)sizes[CODE] / 1048576.0, (double)sizes[RODATA] / 1048576.0,
+                     (double)sizes[DATA] / 1048576.0);
+            return NULL;
+        }
+    } else {
+        if (!reserve) {
+            reserve = SNX_CODE_ARENA_DEFAULT;
 #ifdef IOS_JIT
-        /* address space and the debugger's preparing time (4 s a GiB) are scarce on a device, and the code the JIT
-           adds to a game's is small (17 KiB in a minute of one game) */
-        reserve = (size_t)1 << 27;
+            /* address space and the debugger's preparing time (4 s a GiB) are scarce on a device, and the code the JIT
+               adds to a game's is small (17 KiB in a minute of one game) */
+            reserve = (size_t)1 << 27;
 #endif
-    }
-    if (reserve <= (size_t)1 << 31) reserve = (reserve + 8 * page - 1) / (8 * page) * (8 * page); /* whole pages */
-    if (reserve > (size_t)1 << 31) {
-        snprintf(error, error_size, "a code arena holds at most 2 GiB, so 32-bit displacements reach across it");
-        return NULL;
+        }
+        if (reserve <= (size_t)1 << 31) reserve = (size_t)snx_align_up(reserve, 8 * page); /* whole pages */
+        if (reserve > (size_t)1 << 31) {
+            snprintf(error, error_size, "a code arena holds at most 2 GiB, so 32-bit displacements reach across it");
+            return NULL;
+        }
+        /* code is most of what a unit holds. Read-only data is its jump tables, constants, function table and GOT,
+           and generated code writes no data of its own (nor does the runtime library) */
+        size[CODE] = reserve / 8 * 5;
+        size[RODATA] = reserve / 8 * 2;
+        size[DATA] = reserve - size[CODE] - size[RODATA];
     }
     if (!can_publish(machine, error, error_size)) return NULL;
-    loader = (SnxCodeLoader*)calloc(1, sizeof(*loader));
+    SnxCodeLoader* loader = (SnxCodeLoader*)calloc(1, sizeof(*loader));
     if (!loader) {
         snprintf(error, error_size, "out of memory");
         return NULL;
@@ -432,13 +468,11 @@ static SnxCodeLoader* new_loader(size_t reserve, unsigned machine, uint64_t toc,
     loader->reserved = reserve;
     loader->page = page;
     loader->machine = machine;
-    /* code is most of what a unit holds. Read-only data is its jump tables, constants, function table and GOT, and
-       generated code writes no data of its own (nor does the runtime library) */
-    loader->region[CODE].size = reserve / 8 * 5;
-    loader->region[RODATA].start = loader->region[CODE].size;
-    loader->region[RODATA].size = reserve / 8 * 2;
-    loader->region[DATA].start = loader->region[RODATA].start + loader->region[RODATA].size;
-    loader->region[DATA].size = reserve - loader->region[DATA].start;
+    loader->region[CODE].size = size[CODE];
+    loader->region[RODATA].start = size[CODE];
+    loader->region[RODATA].size = size[RODATA];
+    loader->region[DATA].start = size[CODE] + size[RODATA];
+    loader->region[DATA].size = size[DATA];
 #ifdef _WIN32
     (void)i;
     if (windows_arena(loader, error, error_size)) {
@@ -493,20 +527,18 @@ void snx_code_loader_free(SnxCodeLoader* loader) {
 #ifdef _WIN32
     /* each part of the arena goes as it was made: the views, the data reservation, a placeholder left over */
     {
-        int i;
-        for (i = CODE; i <= RODATA; ++i)
+        for (int i = CODE; i <= RODATA; ++i)
             if (loader->region[i].write) {
                 UnmapViewOfFile(loader->region[i].write);
                 UnmapViewOfFile(loader->base + loader->region[i].start);
             }
         if (loader->base)
-            for (i = CODE; i < REGIONS; ++i) VirtualFree(loader->base + loader->region[i].start, 0, MEM_RELEASE);
+            for (int i = CODE; i < REGIONS; ++i) VirtualFree(loader->base + loader->region[i].start, 0, MEM_RELEASE);
     }
 #else
     /* the read-write views, where they are mappings of their own (macOS writes the arena itself: apple_arena) */
     {
-        int i;
-        for (i = CODE; i <= RODATA; ++i)
+        for (int i = CODE; i <= RODATA; ++i)
             if (loader->region[i].write && loader->region[i].write != loader->base + loader->region[i].start)
                 munmap(loader->region[i].write, loader->region[i].size);
         if (loader->base) snx_vm_release(loader->base, loader->reserved); /* the arena's views with it */
@@ -523,17 +555,16 @@ int snx_code_loader_unshare(SnxCodeLoader* loader, char* error, size_t error_siz
     snprintf(error, error_size, "a code arena is unshared only on Linux and the BSDs");
     return -1;
 #else
-    int i;
-    for (i = CODE; i <= RODATA; ++i) {
+    for (int i = CODE; i <= RODATA; ++i) {
         Region* r = &loader->region[i];
-        unsigned char *copy = (unsigned char*)malloc(r->used ? r->used : 1), *write;
+        unsigned char* copy = (unsigned char*)malloc(r->used ? r->used : 1);
         if (!copy) {
             snprintf(error, error_size, "out of memory");
             return -1;
         }
         /* the loads' bytes kept aside, since the new memory goes in the old's place empty */
         memcpy(copy, r->write, r->used);
-        write = map_views(loader->base + r->start, r->size, i == CODE, error, error_size);
+        unsigned char* write = map_views(loader->base + r->start, r->size, i == CODE, error, error_size);
         if (!write) {
             free(copy); /* the arena lost its contents: nothing loaded may run */
             return -1;
@@ -593,7 +624,7 @@ uint64_t snx_code_next_free(const SnxCodeLoader* loader, int region) {
 /* data pages become read-write as loads reach them; pages that are stay so, used or not */
 int snx_code_commit(SnxCodeLoader* loader, uint64_t end, char* error, size_t error_size) {
     uint64_t start = (uint64_t)(size_t)loader->base + loader->region[DATA].start;
-    uint64_t need = (end - start + loader->page - 1) / loader->page * loader->page;
+    uint64_t need = snx_align_up(end - start, loader->page);
     if (need <= loader->committed) return 0;
     if (snx_vm_protect(loader->region[DATA].write + loader->committed, (size_t)(need - loader->committed),
                        SNX_VM_READ_WRITE)) {
@@ -614,7 +645,7 @@ int snx_code_commit(SnxCodeLoader* loader, uint64_t end, char* error, size_t err
    by itself). Threads started after the list was taken have fetched nothing. 0, or -1 with the reason in error */
 static int sync_threads(char* error, size_t error_size) {
     thread_act_array_t threads;
-    mach_msg_type_number_t count, i, n;
+    mach_msg_type_number_t count;
     mach_port_t self = mach_thread_self();
     arm_thread_state64_t state;
     kern_return_t kr = task_threads(mach_task_self(), &threads, &count);
@@ -623,9 +654,9 @@ static int sync_threads(char* error, size_t error_size) {
         snprintf(error, error_size, "cannot list the process's threads to publish JIT code (%d)", (int)kr);
         return -1;
     }
-    for (i = 0; i < count; ++i) {
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
         /* again when interrupted before the thread had stopped. One that has ended runs nothing */
-        n = ARM_THREAD_STATE64_COUNT;
+        mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
         while (threads[i] != self &&
                thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&state, &n) == KERN_ABORTED)
             n = ARM_THREAD_STATE64_COUNT;
@@ -665,7 +696,10 @@ int snx_code_publish(const SnxCodeLoader* loader, uint64_t start, uint64_t end, 
 void snx_code_writable(int writable) {
 #if defined(APPLE_JIT) && TARGET_OS_SIMULATOR
     static void (*protect)(int);
-    if (!protect) *(void**)&protect = dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+    if (!protect) {
+        void* sym = dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
+        memcpy(&protect, &sym, sizeof protect); /* a function pointer isn't a void*'s object to store through */
+    }
     if (protect) protect(!writable);
 #elif defined(APPLE_JIT)
     pthread_jit_write_protect_np(!writable);
@@ -679,11 +713,17 @@ void snx_code_writable(int writable) {
    x86-64: jmp *slot(%rip) through the symbol's GOT slot, and two int3 to the next stub (8 bytes), for a symbol
    outside the arena. AArch64: an elf_object.c veneer (12 bytes), for any table symbol, since B and BL reach 128 MiB
    and the arena is larger: direct (ADRP, ADD) to one in the arena, indirect through its GOT slot (ADRP, LDR) to one
-   outside, which ADRP's 4 GiB may not reach */
+   outside, which ADRP's 4 GiB may not reach. An AArch64 load of SNX_ELF_VENEER_TEXT or more, a game's whole code, has
+   no stub area, which a call at its far end would not reach: each object has the same veneers in an island after its
+   code, to the table and to the other objects' definitions, as the AOT linker gives them (island_stub) */
 #define STUB_SIZE_X86 8
 /* where each load's code starts: a line no running code shares, so writing it never touches a line another core may
    be executing from */
 #define CODE_LINE     64
+/* the stub area's alignment, after a load's code */
+#define STUB_ALIGN    8
+/* a GOT slot: a 64-bit address, 8-aligned */
+#define GOT_SLOT      8
 
 /* One snx_code_load call. Addresses are absolute, the arena's [arena_start, arena_end) */
 typedef struct {
@@ -693,8 +733,11 @@ typedef struct {
     SnxLinkNames globals; /* the unit's own: name -> object << 32 | symbol index */
     SnxLinkNames got;     /* "object:symbol" of a unit definition, or "@address" of a table symbol -> GOT slot */
     SnxLinkNames stubs;   /* "@address" of a table symbol that a call may not reach -> stub */
+    SnxLinkNames veneer;  /* "object|key" (veneer_key) of a call that may not reach its target -> the object's veneer */
+    int islands;          /* AArch64 code of SNX_ELF_VENEER_TEXT or more: veneers in each object's island, no stubs */
     size_t got_count, stub_count;
     uint64_t arena_start, arena_end, got_address, stub_address;
+    uint64_t text_address; /* where the load's code starts, which each object's island is an offset from */
     uint64_t toc; /* PowerPC64's: the loader's */
     unsigned abi; /* PowerPC64's: SNX_ELF_PPC_ELFV1 or ELFV2 */
 } Load;
@@ -712,12 +755,8 @@ typedef struct {
     const char* name;
 } Target;
 
-static uint64_t align_up(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
-
-static uint64_t stub_size(const Load* ld) {
-    return ld->machine == EM_AARCH64 ? SNX_ELF_VENEER_SIZE
-           : ld->machine == EM_PPC64 ? SNX_ELF_PPC_VENEER_SIZE
-                                     : STUB_SIZE_X86;
+static uint64_t stub_size(unsigned machine) {
+    return machine == EM_AARCH64 ? SNX_ELF_VENEER_SIZE : machine == EM_PPC64 ? SNX_ELF_PPC_VENEER_SIZE : STUB_SIZE_X86;
 }
 
 #define at        snx_code_at
@@ -730,21 +769,20 @@ static int resolve(const SnxCodeLoader* loader, const Load* ld, size_t object, s
     const SnxElfObject* o = &ld->objs[object];
     size_t def_object, def_index;
     SnxU64 address;
-    int absolute, where;
-    const char* name;
-    memset(t, 0, sizeof(*t));
+    int absolute;
+    *t = (Target){0};
     if (!index) return 0; /* no symbol: S is 0 (PowerPC64's R_PPC64_TOC writes the TOC whatever its symbol) */
-    where = snx_elf_definition(ld->objs, &ld->globals, object, index, &def_object, &def_index, error, error_size);
+    int where = snx_elf_definition(ld->objs, &ld->globals, object, index, &def_object, &def_index, error, error_size);
     if (where < 0) return -1;
     if (where == SNX_ELF_HERE) {
         t->address = snx_elf_symbol_address(ld->objs, def_object, def_index, &absolute);
-        sprintf(t->key, "%zu:%zu", def_object, def_index);
+        snx_link_got_key(t->key, def_object, def_index);
         t->here = 1;
         t->def_object = def_object;
         t->def_index = def_index;
         return 0;
     }
-    name = snx_elf_symbol_name(o, &o->syms[index]);
+    const char* name = snx_elf_symbol_name(o, &o->syms[index]);
     t->name = name;
     if (ld->machine == EM_PPC64 && !strcmp(name, ".TOC.")) {
         t->address = ld->toc;
@@ -767,11 +805,16 @@ static int resolve(const SnxCodeLoader* loader, const Load* ld, size_t object, s
 
 /* Whether a call to t may need a stub: on x86-64 one outside the arena (inside, rel32 reaches across it); on AArch64
    any table symbol, earlier loads' included, since the arena is larger than B's reach. The unit's own definitions are
-   in reach of its calls, the unit being far smaller than 128 MiB */
+   in reach of its calls below SNX_ELF_VENEER_TEXT; a larger AArch64 load has veneers instead (scan) */
 static int may_need_stub(const Load* ld, const Target* t) {
     if (ld->machine == EM_AARCH64 || ld->machine == EM_PPC64) return t->key[0] == '@';
     return t->far;
 }
+
+/* A call's veneer key in a load with islands: the calling object's index, then t's key. 21 bytes and Target's key
+   (with its NUL) hold it */
+#define VENEER_KEY (21 + sizeof(((Target*)0)->key))
+static void veneer_key(char* key, size_t object, const Target* t) { sprintf(key, "%zu|%s", object, t->key); }
 
 /* Section number section when it holds the relocations of a loaded section, which the two passes walk; else NULL */
 static const Elf64_Shdr* relocations(const SnxElfObject* o, size_t section) {
@@ -780,23 +823,101 @@ static const Elf64_Shdr* relocations(const SnxElfObject* o, size_t section) {
     return s;
 }
 
-/* First pass: the GOT slots and stubs the unit needs. A stub that jumps through a GOT slot gets one */
-static int scan(const SnxCodeLoader* loader, Load* ld, char* error, size_t error_size) {
-    size_t i, j, k, n, slot;
-    Target t;
-    for (i = 0; i < ld->count; ++i) {
-        const SnxElfObject* o = &ld->objs[i];
-        for (j = 0; j < o->eh->e_shnum; ++j) {
+/* What snx_elf_layout and a load's start take at most of one kind of the objects' sections: each with its alignment's
+   padding, and the kind's start at its largest alignment. A section or alignment past 4 GiB, which no arena holds,
+   makes it 1 TiB, which the sums of snx_code_need hold and new_loader refuses */
+static uint64_t kind_need(const SnxElfObject* objs, size_t count, int kind) {
+    const uint64_t huge = (uint64_t)1 << 32;
+    uint64_t total = 0, top = 1;
+    for (size_t i = 0; i < count; ++i)
+        for (size_t j = 0; j < objs[i].eh->e_shnum; ++j)
+            if (objs[i].kind[j] == kind) {
+                uint64_t align = objs[i].sh[j].sh_addralign ? objs[i].sh[j].sh_addralign : 1;
+                if (objs[i].sh[j].sh_size > huge || align > huge) return (uint64_t)1 << 40;
+                total += objs[i].sh[j].sh_size + align - 1;
+                if (align > top) top = align;
+                if (total > huge) return (uint64_t)1 << 40;
+            }
+    return total + top - 1;
+}
+
+/* An object's calls get at most a stub or veneer per symbol they name (scan: one per target, of the object's or of
+   the load), and its calls and GOT references a GOT slot per symbol: two of its symbols may resolve to one target,
+   never one to two */
+int snx_code_need(const SnxLinkInput* inputs, size_t count, size_t need[3], char* error, size_t error_size) {
+    SnxElfObject* objs = (SnxElfObject*)calloc(count ? count : 1, sizeof(*objs));
+    unsigned char* seen = NULL; /* per symbol of an object: 1 once a stub is counted for it, 2 once a GOT slot is */
+    uint64_t calls = 0, slots = 0;
+    unsigned machine = 0, abi = 0;
+    size_t most = 1;
+    int rc = -1;
+    if (!objs) {
+        snprintf(error, error_size, "out of memory");
+        return -1;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (snx_elf_parse(&objs[i], &inputs[i], &machine, &abi, error, error_size)) goto done;
+        if (objs[i].nsyms > most) most = objs[i].nsyms;
+    }
+    seen = (unsigned char*)malloc(most);
+    if (!seen) {
+        snprintf(error, error_size, "out of memory");
+        goto done;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const SnxElfObject* o = &objs[i];
+        memset(seen, 0, most);
+        for (size_t j = 0; j < o->eh->e_shnum; ++j) {
             const Elf64_Shdr* s = relocations(o, j);
-            const Elf64_Rela* r;
+            if (!s) continue;
+            const Elf64_Rela* r = (const Elf64_Rela*)(o->input->data + s->sh_offset);
+            for (size_t k = 0; k < s->sh_size / sizeof(Elf64_Rela); ++k) {
+                unsigned type = ELF64_R_TYPE(r[k].r_info);
+                size_t symbol = ELF64_R_SYM(r[k].r_info);
+                int call = snx_elf_call_relocation(machine, type);
+                if (!symbol || symbol >= o->nsyms) continue; /* nothing to reach, or what the load refuses (resolve) */
+                if (call && !(seen[symbol] & 1)) {
+                    seen[symbol] |= 1;
+                    ++calls;
+                }
+                if ((call || snx_elf_got_relocation(machine, type)) && !(seen[symbol] & 2)) {
+                    seen[symbol] |= 2;
+                    ++slots;
+                }
+            }
+        }
+    }
+    /* the code from a new line, up to 3 bytes an object to align its island of veneers where it has one
+       (snx_elf_layout), then the stub area; the GOT after the read-only data; the bss after the data */
+    need[CODE] = (size_t)(kind_need(objs, count, SNX_ELF_TEXT) + CODE_LINE + 3 * (uint64_t)count + STUB_ALIGN +
+                          stub_size(machine) * calls);
+    need[RODATA] = (size_t)(kind_need(objs, count, SNX_ELF_RODATA) + GOT_SLOT + GOT_SLOT * slots);
+    need[DATA] = (size_t)(kind_need(objs, count, SNX_ELF_DATA) + kind_need(objs, count, SNX_ELF_BSS));
+    rc = 0;
+done:
+    for (size_t i = 0; i < count; ++i) snx_elf_free(&objs[i]);
+    free(objs);
+    free(seen);
+    return rc;
+}
+
+/* First pass: the GOT slots and stubs the unit needs, or with islands each object's veneers, which snx_elf_layout
+   places. A stub or veneer that jumps through a GOT slot gets one */
+static int scan(const SnxCodeLoader* loader, Load* ld, char* error, size_t error_size) {
+    size_t slot;
+    Target t;
+    for (size_t i = 0; i < ld->count; ++i) {
+        SnxElfObject* o = &ld->objs[i];
+        for (size_t j = 0; j < o->eh->e_shnum; ++j) {
+            const Elf64_Shdr* s = relocations(o, j);
             if (o->sh[j].sh_type == SHT_REL) {
                 snprintf(error, error_size, "%s: REL relocations are not supported", o->input->name);
                 return -1;
             }
             if (!s) continue;
-            r = (const Elf64_Rela*)(o->input->data + s->sh_offset);
-            n = s->sh_size / sizeof(Elf64_Rela);
-            for (k = 0; k < n; ++k) {
+            const Elf64_Rela* r = (const Elf64_Rela*)(o->input->data + s->sh_offset);
+            size_t n = s->sh_size / sizeof(Elf64_Rela);
+            for (size_t k = 0; k < n; ++k) {
                 unsigned type = ELF64_R_TYPE(r[k].r_info);
                 if (resolve(loader, ld, i, ELF64_R_SYM(r[k].r_info), &t, error, error_size)) return -1;
                 if (ld->machine == EM_PPC64 && t.far && !loader->toc_shared &&
@@ -811,6 +932,14 @@ static int scan(const SnxCodeLoader* loader, Load* ld, char* error, size_t error
                         return -1;
                     }
                     if (!snx_link_find(&ld->got, t.key, &slot)) snx_link_insert(&ld->got, t.key, ld->got_count++);
+                } else if (ld->islands && snx_elf_call_relocation(ld->machine, type) && t.key[0] &&
+                           (!t.here || t.def_object != i)) {
+                    /* to the table or another object: the object's own call to its own code reaches it */
+                    char key[VENEER_KEY];
+                    veneer_key(key, i, &t);
+                    if (!snx_link_find(&ld->veneer, key, &slot)) snx_link_insert(&ld->veneer, key, o->veneers++);
+                    if (t.far && !snx_link_find(&ld->got, t.key, &slot))
+                        snx_link_insert(&ld->got, t.key, ld->got_count++);
                 } else if (snx_elf_call_relocation(ld->machine, type) && may_need_stub(ld, &t) &&
                            !snx_link_find(&ld->stubs, t.key, &slot)) {
                     snx_link_insert(&ld->stubs, t.key, ld->stub_count++);
@@ -826,10 +955,9 @@ static int scan(const SnxCodeLoader* loader, Load* ld, char* error, size_t error
 /* t's GOT slot, written with its address: the slot's own address */
 static uint64_t got_slot(const SnxCodeLoader* loader, const Load* ld, const Target* t) {
     size_t slot = 0;
-    uint64_t address;
     snx_link_find(&ld->got, t->key, &slot);
-    address = ld->got_address + 8 * (uint64_t)slot;
-    snx_link_put64(at(loader, address), t->address);
+    uint64_t address = ld->got_address + GOT_SLOT * (uint64_t)slot;
+    snx_st_le64(at(loader, address), t->address);
     return address;
 }
 
@@ -838,12 +966,10 @@ static uint64_t got_slot(const SnxCodeLoader* loader, const Load* ld, const Targ
 static int call_stub(const SnxCodeLoader* loader, const Load* ld, const Target* t, unsigned char* p, size_t room,
                      unsigned type, int64_t A, uint64_t P) {
     size_t index;
-    uint64_t address, slot;
-    unsigned char* s;
     if (!t->key[0] || !snx_link_find(&ld->stubs, t->key, &index)) return SNX_LINK_RANGE;
-    address = ld->stub_address + stub_size(ld) * (uint64_t)index;
-    s = at(loader, address);
-    slot = t->far ? got_slot(loader, ld, t) : 0;
+    uint64_t address = ld->stub_address + stub_size(ld->machine) * (uint64_t)index;
+    unsigned char* s = at(loader, address);
+    uint64_t slot = t->far ? got_slot(loader, ld, t) : 0;
     if (ld->machine == EM_AARCH64) {
         /* the stub goes to the symbol itself, shared by every call to it: a call to an offset from it has none */
         if (A) return SNX_LINK_RANGE;
@@ -856,6 +982,21 @@ static int call_stub(const SnxCodeLoader* loader, const Load* ld, const Target* 
     return snx_elf_relocate(ld->machine, p, room, type, address, A, P, ld->got_address, 0);
 }
 
+/* The call at p (address P, addend A) from object caller to t, which it cannot reach, in a load with islands: through
+   the caller's veneer to t, in the island after the caller's code, which all of that code reaches. 0, or
+   SNX_LINK_RANGE when t has no veneer */
+static int island_stub(const SnxCodeLoader* loader, const Load* ld, size_t caller, const Target* t, unsigned char* p,
+                       int64_t A, uint64_t P) {
+    char key[VENEER_KEY];
+    size_t index;
+    if (A || !t->key[0]) return SNX_LINK_RANGE; /* the veneer goes to the symbol itself, shared by the object's calls */
+    veneer_key(key, caller, t);
+    if (!snx_link_find(&ld->veneer, key, &index)) return SNX_LINK_RANGE;
+    uint64_t veneer = ld->text_address + ld->objs[caller].island + SNX_ELF_VENEER_SIZE * (uint64_t)index;
+    return snx_elf_branch_veneer(p, P, at(loader, veneer), veneer, t->far ? got_slot(loader, ld, t) : t->address,
+                                 t->far);
+}
+
 /* PowerPC64's call (REL24, REL14) of relocation type at p (address P, addend A) to t: to its entry point, which keeps
    the TOC (ELFv2's local entry, ELFv1's code), directly or through t's veneer, which enters as a pointer call does
    (ELFv2's global entry, computing r2 from r12 again: the same TOC). A function outside the arena that shares its TOC
@@ -865,7 +1006,7 @@ static int ppc_call(const SnxCodeLoader* loader, const Load* ld, const Target* t
                     unsigned type, int64_t A, uint64_t P, char* error, size_t error_size) {
     uint64_t global = t->address + (uint64_t)A, local = global;
     size_t index, found;
-    int written, veneer = 0;
+    int veneer = 0;
     if (t->far && loader->toc_shared) {
         if (A) return SNX_LINK_RANGE; /* an entry is the function's own, not an offset from it */
         if (ld->abi == SNX_ELF_PPC_ELFV2)
@@ -883,36 +1024,32 @@ static int ppc_call(const SnxCodeLoader* loader, const Load* ld, const Target* t
         local = (uint64_t)found;
         if (ld->abi != SNX_ELF_PPC_ELFV2) global = local; /* ELFv1: the descriptor's code */
     }
-    written = veneer ? SNX_LINK_RANGE : snx_elf_relocate(EM_PPC64, p, room, type, local, 0, P, ld->toc, 0);
+    int written = veneer ? SNX_LINK_RANGE : snx_elf_relocate(EM_PPC64, p, room, type, local, 0, P, ld->toc, 0);
     if (written != SNX_LINK_RANGE || type != SNX_PPC_REL24 || !t->key[0] || !snx_link_find(&ld->stubs, t->key, &index))
         return written;
-    return snx_elf_ppc_branch_veneer(p, P, at(loader, ld->stub_address + stub_size(ld) * (uint64_t)index),
-                                     ld->stub_address + stub_size(ld) * (uint64_t)index, global, ld->toc);
+    return snx_elf_ppc_branch_veneer(p, P, at(loader, ld->stub_address + stub_size(ld->machine) * (uint64_t)index),
+                                     ld->stub_address + stub_size(ld->machine) * (uint64_t)index, global, ld->toc);
 }
 
 /* Second pass: every relocation of the unit, written into its placed sections */
 static int relocate(const SnxCodeLoader* loader, const Load* ld, char* error, size_t error_size) {
-    size_t i, j, k, n;
-    for (i = 0; i < ld->count; ++i) {
+    for (size_t i = 0; i < ld->count; ++i) {
         const SnxElfObject* o = &ld->objs[i];
-        for (j = 0; j < o->eh->e_shnum; ++j) {
+        for (size_t j = 0; j < o->eh->e_shnum; ++j) {
             const Elf64_Shdr* s = relocations(o, j);
-            const Elf64_Shdr* target;
-            const Elf64_Rela* r;
             if (!s) continue;
-            target = &o->sh[s->sh_info];
-            r = (const Elf64_Rela*)(o->input->data + s->sh_offset);
-            n = s->sh_size / sizeof(Elf64_Rela);
-            for (k = 0; k < n; ++k) {
+            const Elf64_Shdr* target = &o->sh[s->sh_info];
+            const Elf64_Rela* r = (const Elf64_Rela*)(o->input->data + s->sh_offset);
+            size_t n = s->sh_size / sizeof(Elf64_Rela);
+            for (size_t k = 0; k < n; ++k) {
                 unsigned type = ELF64_R_TYPE(r[k].r_info);
                 uint64_t P = o->address[s->sh_info] + r[k].r_offset, slot = 0;
-                unsigned char* p;
                 Target t;
                 int written = SNX_LINK_OUTSIDE;
                 if (resolve(loader, ld, i, ELF64_R_SYM(r[k].r_info), &t, error, error_size)) return -1;
                 if (r[k].r_offset <= target->sh_size) {
                     size_t room = (size_t)(target->sh_size - r[k].r_offset);
-                    p = at(loader, P);
+                    unsigned char* p = at(loader, P);
                     if (ld->machine == EM_PPC64 && snx_elf_call_relocation(ld->machine, type)) {
                         written = ppc_call(loader, ld, &t, p, room, type, r[k].r_addend, P, error, error_size);
                         if (written < 0) return -1; /* the reason in error */
@@ -921,7 +1058,8 @@ static int relocate(const SnxCodeLoader* loader, const Load* ld, char* error, si
                         written = snx_elf_relocate(ld->machine, p, room, type, t.address, r[k].r_addend, P,
                                                    ld->machine == EM_PPC64 ? ld->toc : ld->got_address, slot);
                         if (written == SNX_LINK_RANGE && snx_elf_call_relocation(ld->machine, type))
-                            written = call_stub(loader, ld, &t, p, room, type, r[k].r_addend, P);
+                            written = ld->islands ? island_stub(loader, ld, i, &t, p, r[k].r_addend, P)
+                                                  : call_stub(loader, ld, &t, p, room, type, r[k].r_addend, P);
                     }
                 }
                 if (written == SNX_LINK_OUTSIDE) {
@@ -951,9 +1089,8 @@ static int relocate(const SnxCodeLoader* loader, const Load* ld, char* error, si
    (gdb_jit.c), for loader's free to take back */
 static void gdb_register(const SnxCodeLoader* loader, const SnxElfObject* o) {
     unsigned char* copy = snx_gdb_jit_copy(loader, o->input->data, o->input->size);
-    size_t i;
     if (!copy) return;
-    for (i = 0; i < o->eh->e_shnum; ++i)
+    for (size_t i = 0; i < o->eh->e_shnum; ++i)
         if (o->kind[i] >= 0)
             memcpy(copy + o->eh->e_shoff + i * sizeof(Elf64_Shdr) + offsetof(Elf64_Shdr, sh_addr), &o->address[i],
                    sizeof(Elf64_Addr));
@@ -964,15 +1101,14 @@ static void gdb_register(const SnxCodeLoader* loader, const SnxElfObject* o) {
 static int load(SnxCodeLoader* loader, const SnxLinkInput* inputs, size_t count, const char* const* names,
                 size_t name_count, SnxU64* addresses, int publish, char* error, size_t error_size) {
     static const char* const region_names[REGIONS] = {"code", "read-only data", "data"};
-    Load ld;
+    Load ld = {0};
     uint64_t kind_size[SNX_ELF_KINDS], kind_align[SNX_ELF_KINDS], kind_address[SNX_ELF_KINDS];
-    uint64_t start[REGIONS], end[REGIONS], limit;
-    size_t i, j, found;
+    uint64_t start[REGIONS], end[REGIONS];
+    size_t found;
     unsigned abi = loader->abi; /* PowerPC64's: the first load's (0 takes the object's), every load's after it */
-    int rc = -1, absolute, failed;
+    int rc = -1, absolute;
     if (loader->machine == SNX_CODE_COFF_X64)
         return snx_code_load_coff(loader, inputs, count, names, name_count, addresses, error, error_size);
-    memset(&ld, 0, sizeof(ld));
     ld.count = count;
     ld.machine = loader->machine;
     ld.arena_start = (uint64_t)(size_t)loader->base;
@@ -990,35 +1126,39 @@ static int load(SnxCodeLoader* loader, const SnxLinkInput* inputs, size_t count,
         memcpy(&header, inputs[0].data, sizeof(header));
         abi = snx_elf_ppc_abi(header.e_flags);
     }
-    for (i = 0; i < count; ++i)
+    for (size_t i = 0; i < count; ++i)
         if (snx_elf_parse(&ld.objs[i], &inputs[i], &ld.machine, &abi, error, error_size)) goto done;
     ld.abi = abi;
     /* a private load's globals are its own: they may repeat an earlier load's, which they come before */
     if (snx_elf_collect_globals(ld.objs, count, publish ? &loader->symbols : NULL, &ld.globals, error, error_size))
         goto done;
-    for (i = 0; i < name_count; ++i)
+    for (size_t i = 0; i < name_count; ++i)
         if (!snx_link_find(&ld.globals, names[i], &found) && !snx_link_find(&loader->symbols, names[i], &found)) {
             snprintf(error, error_size, "symbol %s is not defined", names[i]);
             goto done;
         }
+    ld.islands = ld.machine == EM_AARCH64 && snx_elf_text_size(ld.objs, count) >= SNX_ELF_VENEER_TEXT;
     if (scan(loader, &ld, error, error_size)) goto done;
-    /* the unit's parts, each at its region's next free byte: [code, stubs] [read-only data, GOT] [data, bss] */
-    snx_elf_layout(ld.objs, count, kind_size, kind_align);
+    /* the unit's parts, each at its region's next free byte: [code with its islands, stubs] [read-only data, GOT]
+       [data, bss] */
+    snx_elf_layout(ld.objs, count, NULL, kind_size, kind_align);
     start[CODE] =
-        align_up(next_free(loader, CODE), kind_align[SNX_ELF_TEXT] > CODE_LINE ? kind_align[SNX_ELF_TEXT] : CODE_LINE);
+        snx_align_up(next_free(loader, CODE),
+                     kind_align[SNX_ELF_TEXT] > CODE_LINE ? kind_align[SNX_ELF_TEXT] : CODE_LINE);
     kind_address[SNX_ELF_TEXT] = start[CODE];
-    ld.stub_address = align_up(start[CODE] + kind_size[SNX_ELF_TEXT], 8);
-    end[CODE] = ld.stub_address + stub_size(&ld) * (uint64_t)ld.stub_count;
-    start[RODATA] = align_up(next_free(loader, RODATA), kind_align[SNX_ELF_RODATA]);
+    ld.text_address = start[CODE];
+    ld.stub_address = snx_align_up(start[CODE] + kind_size[SNX_ELF_TEXT], STUB_ALIGN);
+    end[CODE] = ld.stub_address + stub_size(ld.machine) * (uint64_t)ld.stub_count;
+    start[RODATA] = snx_align_up(next_free(loader, RODATA), kind_align[SNX_ELF_RODATA]);
     kind_address[SNX_ELF_RODATA] = start[RODATA];
-    ld.got_address = align_up(start[RODATA] + kind_size[SNX_ELF_RODATA], 8);
-    end[RODATA] = ld.got_address + 8 * (uint64_t)ld.got_count;
-    start[DATA] = align_up(next_free(loader, DATA), kind_align[SNX_ELF_DATA]);
+    ld.got_address = snx_align_up(start[RODATA] + kind_size[SNX_ELF_RODATA], GOT_SLOT);
+    end[RODATA] = ld.got_address + GOT_SLOT * (uint64_t)ld.got_count;
+    start[DATA] = snx_align_up(next_free(loader, DATA), kind_align[SNX_ELF_DATA]);
     kind_address[SNX_ELF_DATA] = start[DATA];
-    kind_address[SNX_ELF_BSS] = align_up(start[DATA] + kind_size[SNX_ELF_DATA], kind_align[SNX_ELF_BSS]);
+    kind_address[SNX_ELF_BSS] = snx_align_up(start[DATA] + kind_size[SNX_ELF_DATA], kind_align[SNX_ELF_BSS]);
     end[DATA] = kind_address[SNX_ELF_BSS] + kind_size[SNX_ELF_BSS];
-    for (i = 0; i < REGIONS; ++i) {
-        limit = ld.arena_start + loader->region[i].start + loader->region[i].size;
+    for (size_t i = 0; i < REGIONS; ++i) {
+        uint64_t limit = ld.arena_start + loader->region[i].start + loader->region[i].size;
         if (end[i] > limit) {
             snprintf(error, error_size, "the code arena's %s is full (%lu KiB)", region_names[i],
                      (unsigned long)(loader->region[i].size >> 10));
@@ -1035,24 +1175,24 @@ static int load(SnxCodeLoader* loader, const SnxLinkInput* inputs, size_t count,
            (size_t)(end[CODE] - next_free(loader, CODE)));
     memset(at(loader, next_free(loader, RODATA)), 0, (size_t)(end[RODATA] - next_free(loader, RODATA)));
     memset(at(loader, next_free(loader, DATA)), 0, (size_t)(end[DATA] - next_free(loader, DATA)));
-    for (i = 0; i < count; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         SnxElfObject* o = &ld.objs[i];
-        for (j = 0; j < o->eh->e_shnum; ++j) {
+        for (size_t j = 0; j < o->eh->e_shnum; ++j) {
             if (o->kind[j] < 0) continue;
             o->address[j] = kind_address[o->kind[j]] + o->position[j];
             if (o->kind[j] != SNX_ELF_BSS && o->sh[j].sh_size)
                 memcpy(at(loader, o->address[j]), o->input->data + o->sh[j].sh_offset, o->sh[j].sh_size);
         }
     }
-    failed = relocate(loader, &ld, error, error_size);
+    int failed = relocate(loader, &ld, error, error_size);
     snx_code_writable(0);
     if (failed || snx_code_publish(loader, start[CODE], end[CODE], error, error_size)) goto done;
-    for (i = 0; i < name_count; ++i)
+    for (size_t i = 0; i < name_count; ++i)
         if (snx_link_find(&ld.globals, names[i], &found))
             addresses[i] = snx_elf_symbol_address(ld.objs, found >> 32, found & 0xFFFFFFFFu, &absolute);
         else
             snx_code_lookup(loader, names[i], &addresses[i]);
-    for (i = 0; publish && i < ld.globals.capacity; ++i)
+    for (size_t i = 0; publish && i < ld.globals.capacity; ++i)
         if (ld.globals.keys[i]) {
             size_t object = ld.globals.values[i] >> 32, index = ld.globals.values[i] & 0xFFFFFFFFu;
             uint64_t address = snx_elf_symbol_address(ld.objs, object, index, &absolute);
@@ -1069,18 +1209,19 @@ static int load(SnxCodeLoader* loader, const SnxLinkInput* inputs, size_t count,
     error[0] = 0;
     loader->abi = abi;
     /* a region the unit put nothing into keeps its next free byte, so an empty load uses nothing */
-    for (i = 0; i < REGIONS; ++i)
+    for (size_t i = 0; i < REGIONS; ++i)
         if (end[i] > start[i]) loader->region[i].used = (size_t)(end[i] - ld.arena_start - loader->region[i].start);
     /* another machine's objects (a test's) run nowhere here, nor does GDB debug them */
     if (loader->machine == HOST_MACHINE)
-        for (i = 0; i < count; ++i) gdb_register(loader, &ld.objs[i]);
+        for (size_t i = 0; i < count; ++i) gdb_register(loader, &ld.objs[i]);
     rc = 0;
 done:
-    for (i = 0; i < count; ++i) snx_elf_free(&ld.objs[i]);
+    for (size_t i = 0; i < count; ++i) snx_elf_free(&ld.objs[i]);
     free(ld.objs);
     snx_link_names_free(&ld.globals);
     snx_link_names_free(&ld.got);
     snx_link_names_free(&ld.stubs);
+    snx_link_names_free(&ld.veneer);
     return rc;
 }
 int snx_code_load(SnxCodeLoader* loader, const SnxLinkInput* inputs, size_t count, const char* const* names,
@@ -1107,6 +1248,11 @@ int snx_code_load_private(SnxCodeLoader* loader, const SnxLinkInput* inputs, siz
                           size_t name_count, SnxU64* addresses, char* error, size_t error_size) {
     (void)loader, (void)inputs, (void)count, (void)names, (void)name_count, (void)addresses;
     snprintf(error, error_size, "the JIT loader loads COFF objects with their globals published");
+    return -1;
+}
+int snx_code_need(const SnxLinkInput* inputs, size_t count, size_t need[3], char* error, size_t error_size) {
+    (void)inputs, (void)need;
+    snprintf(error, error_size, "the JIT loader reads COFF objects on Windows: %zu ELF objects not sized", count);
     return -1;
 }
 #endif

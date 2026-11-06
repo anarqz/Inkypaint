@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The runtime JIT's cache file, read by the AOT build. The profile run writes it
-   (jit_service.c); the build links its objects into the game module and turns its
-   function metadata into the module's variant table. The runtime never reads it. */
+/* The runtime JIT's cache file. Later runtime sessions load compatible units from it (jit_service.c). The AOT
+   build can also link its objects into the game module and put its metadata in the module's variant table. */
 #ifndef SNX_JIT_CACHE_H
 #define SNX_JIT_CACHE_H
 #include "common/cpu/recompiler/variants.h"
@@ -32,10 +31,12 @@ typedef struct {
     size_t object_size;
 } SnxJitCacheRecord;
 
-/* What the objects depend on beyond the code: the ABI, LLVM, the runtime
-   library, the host CPU and its features, the -O level, hooked direct calls,
-   direct SVCs, the guest's A64 features (0: the Switch's) and the decoder's
-   tables. The profile run and the AOT build must pass the same. */
+/* What the objects depend on beyond the code: the ABI, the IR object version,
+   the host target triple, LLVM, the runtime library, the host CPU and its
+   features, the -O level, hooked direct calls, direct SVCs, SLP vectorization,
+   FPSR flag exactness, volatile guest accesses, the guest's A64 features (0: the
+   Switch's) and the decoder's tables. The profile run and the AOT build must
+   pass the same. */
 char* snx_jit_cache_key(char opt, int hook, int svc, SnxU64 features);
 
 /* Opens and validates the whole file: a wrong key, a corrupt record, or a

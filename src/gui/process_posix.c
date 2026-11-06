@@ -4,10 +4,14 @@
 #ifndef __FreeBSD__
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifdef __NetBSD__
+#define _NETBSD_SOURCE /* sysctl's KERN_PROC2, which the POSIX name above hides */
+#endif
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE /* libproc's types, which the POSIX name above hides */
 #endif
 #include "gui/gui_process.h"
+#include "common/utilities/common.h"
 #include "gui/i18n.h"
 #include <dirent.h>
 #include <errno.h>
@@ -30,6 +34,10 @@
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/user.h>
+#endif
+#ifdef __NetBSD__
+#include <sys/proc.h>
+#include <sys/sysctl.h>
 #endif
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -165,6 +173,40 @@ static Sample* snapshot(size_t* count) {
         }
     free(entries);
     return samples;
+#elif defined(__NetBSD__)
+    /* one entry per process (KERN_PROC2), its children's times in p_uctime. The sixth name is how many entries fit:
+       0 asks for the size, which can grow before the read as it does on FreeBSD */
+    int mib[] = {CTL_KERN, KERN_PROC2, KERN_PROC_ALL, 0, (int)sizeof(struct kinfo_proc2), 0};
+    const u_int names = sizeof mib / sizeof *mib;
+    size_t size = 0;
+    struct kinfo_proc2* entries = NULL;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        mib[5] = 0;
+        if (sysctl(mib, names, NULL, &size, NULL, 0)) return NULL;
+        size += 16 * sizeof(*entries);
+        entries = malloc(size);
+        if (!entries) return NULL;
+        mib[5] = (int)(size / sizeof(*entries));
+        if (!sysctl(mib, names, entries, &size, NULL, 0)) break;
+        free(entries);
+        entries = NULL;
+        if (errno != ENOMEM) return NULL;
+    }
+    if (!entries) return NULL;
+    *count = size / sizeof(*entries);
+    Sample* samples = calloc(*count, sizeof(*samples));
+    if (samples)
+        for (size_t i = 0; i < *count; ++i) {
+            const struct kinfo_proc2* k = &entries[i];
+            samples[i].pid = k->p_pid;
+            samples[i].session = k->p_sid;
+            samples[i].live = k->p_realstat != SZOMB && k->p_realstat != SDEAD;
+            samples[i].resident = (uint64_t)k->p_vm_rssize * (uint64_t)sysconf(_SC_PAGESIZE);
+            samples[i].cpu = (double)k->p_uutime_sec + (double)k->p_ustime_sec + (double)k->p_uctime_sec +
+                             (double)((uint64_t)k->p_uutime_usec + k->p_ustime_usec + k->p_uctime_usec) / 1e6;
+        }
+    free(entries);
+    return samples;
 #elif defined(__APPLE__) && !TARGET_OS_IPHONE
     /* a zombie has no task to describe and is left out, which counts it as gone */
     int listed = proc_listallpids(NULL, 0);
@@ -194,7 +236,7 @@ static Sample* snapshot(size_t* count) {
     /* iOS starts no processes (gui_process_start): there is none to count */
     return NULL;
 #else
-#error "scarletnx-gui process accounting currently supports Linux, FreeBSD, macOS and Windows"
+#error "scarletnx-gui process accounting currently supports Linux, FreeBSD, NetBSD, macOS and Windows"
 #endif
 }
 GuiProcess* gui_process_create(void) {
@@ -243,6 +285,7 @@ static bool driver_start(GuiProcess* process, const char* const* argv, char* err
     fflush(NULL);
     if (dup2(output[1], STDOUT_FILENO) < 0 || dup2(output[1], STDERR_FILENO) < 0) goto failed;
     atomic_store(&process->done, 0);
+    snx_abort_request(0);
     if (pthread_attr_init(&attributes) || pthread_attr_setstacksize(&attributes, GUI_DRIVER_STACK) ||
         pthread_create(&process->thread, &attributes, driver_thread, process)) {
         dup2(process->saved[0], STDOUT_FILENO);
@@ -496,7 +539,10 @@ bool gui_process_low(GuiProcess* process, bool low, char* error, size_t size) {
 void gui_process_terminate(GuiProcess* process) {
     if (!process) return;
 #ifdef GUI_DRIVER_THREAD
-    return; /* a thread cannot be killed: the driver runs to its end, which the menu waits for */
+    /* a thread cannot be killed: the driver is asked to stop (the recompiler looks between its units), and the menu
+       waits for it to end */
+    snx_abort_request(1);
+    return;
 #endif
     if (process->pid) {
         /* Freeze the session before killing it, so a compiler cannot fork a new

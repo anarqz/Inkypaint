@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The code units' cache (module_llvm.c's units): each unit's object kept under a key, the SHA-256 of the unit's LLVM
-   IR and of everything else its object is made with, in a folder every game shares. A unit whose key is there, whole,
-   is not compiled again; the module descriptor and the link always are. C11 and the LLVM-C headers, as module_llvm.c:
-   not for the C99 driver */
+/* The code units' cache (module_llvm.c's units, and module_arm.c's of a 32-bit game): each unit's object kept under a
+   key, the SHA-256 of the unit's LLVM IR and of everything else its object is made with, in a folder every game
+   shares. A unit whose key is there, whole, is not compiled again; the module descriptor and the link always are. C11
+   and the LLVM-C headers, as module_llvm.c: not for the C99 driver */
 #ifndef SNX_NX_UNIT_CACHE_H
 #define SNX_NX_UNIT_CACHE_H
 
 #include "common/cpu/recompiler/llvm/ir.h"
+#include <stdio.h>
 
 /* What every unit's key holds besides the unit's own target machine and IR (and SNX_IR_OBJECT_VERSION) */
 typedef struct {
@@ -51,17 +52,26 @@ int snx_unit_cache_keep(const SnxUnitCache* cache, const char* key, const unsign
 /* snx_ir_object through the cache: the object kept under the unit's key when it is there whole (*reused 1, the file's
    time renewed), else the one snx_ir_object makes, then kept. A kept object that is not whole, or cannot be read, is
    said on stderr and made again; one that cannot be kept is said, and the unit has it all the same. The cache's disk
-   always keeps a tenth of itself free: the cache's oldest objects are removed to make room for a new one, and one
-   there is no room for is not cached. Each reason a unit is not cached is said once, for the first unit it stops; the counts (units
-   not cached, objects removed for room, reused ones whose time could not be renewed) at snx_unit_cache_close. Units
-   of one cache may run on several threads. opt is the unit's optimization level: a unit at another level than the
-   cache's identity says carries it in its IR (a module flag), which the key covers. 0, or -1 with why in error
-   (snx_ir_object's) */
-int snx_unit_cache_object(SnxUnitCache* cache, SnxIr* ir, char opt, unsigned char** data, size_t* size, int* reused,
+   always keeps a tenth of itself free, at most 10 GB: the cache's oldest objects are removed to make room for a new
+   one, and one there is no room for is not cached. Each reason a unit is not cached is said once, for the first unit it
+   stops; the counts (units not cached, objects removed for room, reused ones whose time could not be renewed) at
+   snx_unit_cache_close. Units of one cache may run on several threads. key, when not NULL, gets the unit's key when its
+   object is whole in the cache on return, else an empty string; the cache then holds that object until
+   snx_unit_cache_close, and makes no room by removing it, so that snx_unit_cache_read has it again. 0, or -1 with why
+   in error (snx_ir_object's) */
+int snx_unit_cache_object(SnxUnitCache* cache, SnxIr* ir, char opt, unsigned char** data, size_t* size, int* reused, char* key,
                           char* error, size_t error_size);
+/* The object kept under key, malloc'd, its size in *size; NULL with why in error: the file and the system's reason
+   when it cannot be read, or why it is not whole */
+unsigned char* snx_unit_cache_read(const SnxUnitCache* cache, const char* key, size_t* size, char* error,
+                                   size_t error_size);
 /* The cache's files in folder (its .o, and the .tmp a write left) held to limit bytes, the oldest by their time (the
    last write or reuse) removed first, then by name; 0 for no limit. Each file it cannot remove is said on stderr. 0, or
    -1 with why in error when the folder cannot be listed */
 int snx_unit_cache_trim(const char* folder, SnxU64 limit, SnxUnitTrim* trim, char* error, size_t error_size);
+/* A module build's last word on its units, on out (stdout): how many of count the cache in folder gave (reused, bytes
+   of them), unless quiet, then the folder held to limit bytes (0: none), what that removed said */
+void snx_unit_cache_report(FILE* out, const char* folder, SnxU64 limit, size_t reused, size_t count, SnxU64 bytes,
+                           int quiet);
 
 #endif

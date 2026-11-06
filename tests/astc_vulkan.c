@@ -18,15 +18,21 @@
 #include "nx/gpu/texture/blocklinear.h"
 #include "support/etc2.h"
 #include "support/bcn.h"
+#include "bc7_cpu.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/runtime/nce/nce.h"
 
 VkState g_vk;
 VkSemaphore g_vk_csem;
 u64 g_vk_cs_wait_value;
 static unsigned errors;
+/* compute.c isn't here: no compute batches for memory.c's binds to wait for */
+void vk_compute_progress(u64* submitted, u64* done) { *submitted = *done = 0; }
+/* nor uma.c: no guest memory read in place for cmd.c's draws to settle */
+void vk_uma_settle(u64 ended) { (void)ended; }
 
 /* Only the window/game and guest pipeline services are stubbed. cmd.c and
    vk/astc.c are linked unchanged, including staging flushes and frame reuse. */
@@ -83,13 +89,33 @@ VkPipeline vk_pipeline_now(VkPipeline h, int* pending) {
 }
 /* cmd.c reads the frame's GPU timestamps for gpuprof.c, which isn't here */
 void vk_gpuprof_frame_done(u32 slot) { (void)slot; }
-/* cmd.c's waits note themselves for gpu.c's stall report, which isn't here */
-void gpu_wait_note(const char* what, u64 value) {
-    (void)what;
+void vk_gpuprof_cb_begin(VkCommandBuffer cb) { (void)cb; }
+void vk_gpuprof_cb_end(VkCommandBuffer cb, int why, u64 value) {
+    (void)cb;
+    (void)why;
     (void)value;
 }
-/* plat_posix.c's crash handler, which the test never installs */
+void vk_gpuprof_waited(u64 value, int kind) {
+    (void)value;
+    (void)kind;
+}
+/* record.c's presents tell display.c they were made, which isn't here (nor are presents) */
+void vk_display_made(u64 id, VkResult r) {
+    (void)id;
+    (void)r;
+}
+/* cmd.c's waits note themselves for gpu.c's stall report, which isn't here */
+int gpu_wait_note(const char* what, u64 value) {
+    (void)what;
+    (void)value;
+    return 0;
+}
+/* plat_posix.c's crash handler, which the test never installs, and the nce.c function it calls */
 void log_crash_mode(void) {}
+void nce_crash_context(const void* context, const void* fault) {
+    (void)context;
+    (void)fault;
+}
 void crash_report(void* host_pc, void* fault, int sig) {
     (void)host_pc;
     (void)fault;
@@ -100,6 +126,7 @@ void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets) {
     sz[1] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sets};
     sz[2] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets};
     sz[3] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets};
+    sz[4] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, sets};
 }
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -154,8 +181,11 @@ static void init(void) {
                                   .pQueuePriorities = &priority};
     VkPhysicalDeviceVulkan13Features f13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
                                             .synchronization2 = VK_TRUE};
+    /* cmd.c's frame fences are timeline semaphores */
+    VkPhysicalDeviceVulkan12Features f12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13, .timelineSemaphore = VK_TRUE};
     VkDeviceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                             .pNext = &f13,
+                             .pNext = &f12,
                              .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi,
                              .pEnabledFeatures = &g_vk.feat};
@@ -377,9 +407,83 @@ static void both_modes(u32 bw, u32 bh) {
     free(srgb);
 }
 
+/* uploads random blocks into a BC7 image, as texture.c does where the GPU samples BCn but not ASTC (astc_bc), and
+   compares each level's blocks with the CPU decoder's texels encoded by the same encoder run on the CPU
+   (tests/glsl/bc7_cpu.cpp): the strips that start on whole 4x4 blocks, the second dispatch and the copy of the
+   blocks, byte for byte */
+static void run_bc7(u32 bw, u32 bh, int srgb, u32 w, u32 h, u32 depth, u32 layers, u32 levels) {
+    const VkFormat format = srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+    VkImageFormatProperties props;
+    if (!g_vk.feat.textureCompressionBC ||
+        vkGetPhysicalDeviceImageFormatProperties(
+            g_vk.phys, format, depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &props) != VK_SUCCESS) {
+        printf("SKIP ASTC as BC7 %ux%u image=%ux%ux%u: the device has no such BC7 image\n", bw, bh, w, h, depth);
+        return;
+    }
+    Surf t = {
+        .w = w, .h = h, .layers = layers, .levels = levels, .depth3d = depth, .f = {.vk = format, .bw = bw, .bh = bh}};
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+                            .format = format,
+                            .extent = {w, h, depth},
+                            .mipLevels = levels,
+                            .arrayLayers = layers,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    if (!vk_image_create(&ii, &t.img, &t.mem)) fatal("cannot create a %ux%ux%u BC7 image\n", w, h, depth);
+    barrier(t.img, VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    u8** blocks = calloc((size_t)layers * levels, sizeof *blocks);
+    for (u32 layer = 0; layer < layers; layer++)
+        for (u32 l = 0; l < levels; l++) {
+            u32 lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1, ld = depth >> l ? depth >> l : 1;
+            u8* b = blocks[layer * levels + l] = blocks_new(lw, lh, ld, bw, bh);
+            Level lv = {b, (lw + bw - 1) / bw, (lh + bh - 1) / bh, NULL, 2, ld > 1};
+            if (!vk_astc_upload(vk_cmd(), &t, lw, lh, ld, l, layer, level_rows, &lv)) fatal("BC7 upload failed\n");
+        }
+    barrier(t.img, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    for (u32 layer = 0; layer < layers; layer++)
+        for (u32 l = 0; l < levels; l++) {
+            u32 lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1, ld = depth >> l ? depth >> l : 1;
+            u32 nx = (lw + bw - 1) / bw, ny = (lh + bh - 1) / bh;
+            u64 size = (u64)((lw + 3) / 4) * ((lh + 3) / 4) * 16 * ld;
+            VkBuffer readback;
+            u8* actual = vk_readback_buffer(size, &readback);
+            if (!actual) fatal("no readback buffer of %llu bytes\n", (unsigned long long)size);
+            VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, layer, 1},
+                                      .imageExtent = {lw, lh, ld}};
+            rec_CmdCopyImageToBuffer(vk_cmd(), t.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+            vk_finish();
+            vk_readback_ready();
+            u8* texels = malloc((size_t)lw * lh * ld * 4);
+            u8* expected = malloc(size);
+            for (u32 z = 0; z < ld; z++)
+                astc_decode_image(blocks[layer * levels + l] + (size_t)z * nx * ny * 16, lw, lh, bw, bh,
+                                  texels + (size_t)z * lw * lh * 4, srgb);
+            bc7_encode_cpu(texels, lw, lh, ld, expected);
+            for (u64 i = 0; i < size; i++)
+                if (actual[i] != expected[i])
+                    fatal("ASTC as BC7 %ux%u srgb=%d %ux%ux%u level %u layer %u: byte %llu (block %llu) expected %u "
+                          "got %u\n",
+                          bw, bh, srgb, lw, lh, ld, l, layer, (unsigned long long)i, (unsigned long long)(i / 16),
+                          expected[i], actual[i]);
+            free(texels);
+            free(expected);
+            free(blocks[layer * levels + l]);
+        }
+    free(blocks);
+    vk_image_destroy(t.img, t.mem);
+    printf("PASS ASTC as BC7 %ux%u srgb=%d image=%ux%ux%u layers=%u mips=%u\n", bw, bh, srgb, w, h, depth, layers,
+           levels);
+    fflush(stdout);
+}
+
 /* block linear bytes deswizzled and swizzled on the GPU (vk/blocklinear.c), compared with ref_bl: a surface of
    row_bytes x h x d in blocks of 2^bh x 2^bd GOBs, moved in bands of band rows (not GOB aligned, as ASTC's strips
-   aren't) of all slices, or a slice at a time. Swizzling leaves the bytes outside the moved 16 byte runs as they were,
+   aren't) of all slices, or a slice at a time. Swizzling leaves all bytes outside the valid row width as they were,
    and bl_land then lands exactly the surface's bytes over other guest memory */
 static void bl_case(u32 row_bytes, u32 h, u32 d, u32 bh, u32 bd, u32 band, int by_slice) {
     u32 pitch = (row_bytes + 15) & ~15u;
@@ -452,10 +556,10 @@ static void bl_case(u32 row_bytes, u32 h, u32 d, u32 bh, u32 bd, u32 band, int b
     u8* moved = calloc(hi, 1);
     for (u32 z = 0; z < d; z++)
         for (u32 y = 0; y < h; y++)
-            for (u32 x = 0; x < pitch; x++) {
+            for (u32 x = 0; x < row_bytes; x++) {
                 u64 o = ref_bl(x, y, z, row_bytes, h, bh, bd);
                 moved[o] = 1;
-                if (x < row_bytes && out[o] != lin[((u64)z * h + y) * pitch + x])
+                if (out[o] != lin[((u64)z * h + y) * pitch + x])
                     fatal("swizzle %ux%ux%u bh %u bd %u band %u: (%u, %u, %u) is %u, not %u\n", row_bytes, h, d, bh,
                           bd, band, x, y, z, out[o], lin[((u64)z * h + y) * pitch + x]);
             }
@@ -612,10 +716,12 @@ static float half_float(u16 h) {
     return h & 0x8000 ? -v : v;
 }
 /* where the device samples BCn: its own decoding of random blocks of every kind, blitted into RGBA32F, against
-   bcn.c's. BC6H's halves and BC7's bytes are exact by the specification; BC1 to BC5 leave the interpolants' precision
-   to the device, so they may differ by two steps (llvmpipe divides BC3's alpha by 5 as x * 51 >> 8: 918 / 5 is 183.6,
-   which bcn.c rounds to 184, and llvmpipe gives 182). This tells a reference drifted from what GPUs decode, which
-   the comparison of texconv with the reference can't */
+   bcn.c's. BC6H's halves and BC7's bytes are exact by the specification. BC1 to BC5 leave the interpolants' precision
+   to the device. An NVIDIA GPU decodes as the Switch's does, bcn_decode_image's values: its bytes and unsigned 16 bit
+   values are exact, its signed ones within a step. Another GPU is held to the exact values rounded
+   (bcn_decode_image_spec), within two steps (llvmpipe divides BC3's alpha by 5 as x * 51 >> 8: 918 / 5 is 183.6,
+   which rounds to 184, and llvmpipe gives 182). This tells a reference drifted from what GPUs decode, which the
+   comparison of texconv with the reference can't */
 static void bc_native_case(void) {
     static const VkFormat formats[10] = {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK,
                                          VK_FORMAT_BC3_UNORM_BLOCK,      VK_FORMAT_BC4_UNORM_BLOCK,
@@ -680,12 +786,19 @@ static void bc_native_case(void) {
         vk_finish();
         vk_readback_ready();
         u8* want = malloc((size_t)w * h * pb);
-        bcn_decode_image(blocks, w, h, kind, want);
+        int nv = g_vk.props.vendorID == 0x10DE;
+        (nv ? bcn_decode_image : bcn_decode_image_spec)(blocks, w, h, kind, want);
         /* RGBA8 (BC1 to BC3, BC7), one or two 16 bit channels (BC4, BC5), or halves */
         int sn = kind == BCN_BC4_SNORM || kind == BCN_BC5_SNORM, ch = pb == 2 ? 1 : 2;
         int hdr = kind == BCN_BC6H_UF || kind == BCN_BC6H_SF, bytes = kind <= BCN_BC3 || kind == BCN_BC7;
-        /* BC7's bytes within half a step, as the device's unorm to float conversion may round q / 255 otherwise */
-        float step = hdr ? 0 : kind == BCN_BC7 ? 0.5f / 255 : sn ? 2.0f / 127 : 2.0f / 255, worst = 0;
+        /* exact bytes within half a step, as the device's unorm to float conversion may round q / 255 otherwise */
+        float step = 2.0f / (sn ? 127 : 255), worst = 0;
+        if (hdr)
+            step = 0;
+        else if (bytes && (nv || kind == BCN_BC7))
+            step = 0.5f / 255;
+        else if (nv)
+            step = sn ? 1.5f / 32767 : 0.5f / 65535;
         u32 differ = 0;
         for (u32 i = 0; i < w * h; i++)
             for (int c = 0; c < 4; c++) {
@@ -738,6 +851,7 @@ int main(int argc, char** argv) {
     }
     /* block linear moves: whole GOBs, rows not a multiple of 16 or 64 bytes, partial GOB rows and blocks, bands that
        start inside a GOB, volumes whose depth isn't a multiple of their blocks' */
+    for (u32 width = 1; width < 16; width++) bl_case(width, 3, 2, 0, 0, 2, 1);
     bl_case(64, 8, 1, 0, 0, 8, 0);
     bl_case(100, 37, 1, 2, 0, 37, 0);
     bl_case(100, 37, 1, 2, 0, 5, 0);
@@ -775,6 +889,17 @@ int main(int argc, char** argv) {
             run(bw, bh, srgb, 17, 13, 5, 1, 5, 0, NULL, NULL);
         }
     for (u32 i = 0; i < sizeof footprints / sizeof footprints[0]; i++) both_modes(footprints[i][0], footprints[i][1]);
+    /* ASTC re-encoded as BC7: footprints whose strips step 4, 2 and 1 block rows at a time to start on whole 4x4
+       blocks (heights 5, 6 and 8 or 12), sizes not a multiple of either, mips, layers, slices, and an image of
+       many strips (more under ctest's --vk_max_allocation_mb=4) */
+    run_bc7(4, 4, 0, 97, 61, 1, 1, 1);
+    run_bc7(5, 5, 1, 97, 61, 1, 1, 1);
+    run_bc7(6, 6, 0, 17, 13, 1, 6, 5);
+    run_bc7(8, 5, 1, 17, 13, 1, 6, 5);
+    run_bc7(10, 6, 0, 131, 77, 1, 1, 3);
+    run_bc7(12, 12, 1, 97, 61, 1, 1, 1);
+    run_bc7(6, 6, 0, 61, 37, 9, 1, 1);
+    run_bc7(5, 5, 0, 2051, 1101, 1, 1, 1);
     /* Multiple scratch chunks, staging-ring retirement, and frame reuse. */
     run(4, 4, 0, 2051, 1055, 1, 1, 1, 1, NULL, NULL);
     run(12, 12, 1, 2051, 1055, 1, 1, 1, 0, NULL, NULL);

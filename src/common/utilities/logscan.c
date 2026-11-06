@@ -4,7 +4,7 @@
    prints them: the header (main.c), the failure markers (crash.c, svc.c, rtapi.c, arm.c, plat_*.c), the register
    dump and backtrace (hle/kernel/debug.c), ipc.c's service command warnings, and what the runtime missed (gap_line) */
 #include "common/utilities/logscan.h"
-#include <ctype.h>
+#include "common/utilities/ascii.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,16 +47,14 @@ static long find(Span s, const char* lit) {
 /* lit, lower case, at s + i in any case. c | 0x20 is exact for the letters, and keeps ',' and ' ' (only the controls
    0x0c and 0x00 also land on them) */
 static int lower_at(Span s, size_t i, const char* lit) {
-    size_t j;
-    for (j = 0; lit[j]; j++)
+    for (size_t j = 0; lit[j]; j++)
         if (i + j >= s.n || (s.p[i + j] | 0x20) != lit[j]) return 0;
     return 1;
 }
 /* a warning's words, in any case, in one pass over the line: each starts with a 'u', but for "is unknown" (a "u" with
    "is " before it) and "not implemented" */
 static int warning_word(Span s) {
-    size_t i;
-    for (i = 0; i < s.n; i++) {
+    for (size_t i = 0; i < s.n; i++) {
         int c = s.p[i] | 0x20;
         if (c == 'u') {
             if (lower_at(s, i, "unsupported") || lower_at(s, i, "unimplemented") ||
@@ -68,8 +66,8 @@ static int warning_word(Span s) {
     }
     return 0;
 }
+/* lower case only, as the runtime prints addresses and hashes: an upper-case word (a format such as BC7) is a word */
 static int is_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
-static int is_space(char c) { return c == ' ' || c == '\t'; }
 static size_t hex_run(Span s) {
     size_t i = 0;
     while (i < s.n && is_hex(s.p[i])) i++;
@@ -82,12 +80,12 @@ static size_t dec_run(Span s) {
 }
 static size_t space_run(Span s) {
     size_t i = 0;
-    while (i < s.n && is_space(s.p[i])) i++;
+    while (i < s.n && snx_is_blank(s.p[i])) i++;
     return i;
 }
 static Span trim(Span s) {
-    while (s.n && (is_space(s.p[0]) || s.p[0] == '\r')) s = skip(s, 1);
-    while (s.n && (is_space(s.p[s.n - 1]) || s.p[s.n - 1] == '\r')) s.n--;
+    while (s.n && (snx_is_blank(s.p[0]) || s.p[0] == '\r')) s = skip(s, 1);
+    while (s.n && (snx_is_blank(s.p[s.n - 1]) || s.p[s.n - 1] == '\r')) s.n--;
     return s;
 }
 static int blank(Span s) { return trim(s).n == 0; }
@@ -95,17 +93,17 @@ static int blank(Span s) { return trim(s).n == 0; }
 /* "[   2.25] " before a line: its length, 0 without one, and the time in hundredths through *cs. The runtime prints it
    with %f, so a library that set the process's locale makes it "[   2,25] " */
 static size_t stamp(Span s, long* cs) {
-    size_t i = 1, d;
-    long whole = 0, frac = 0, k;
+    size_t i = 1;
+    long whole = 0, frac = 0;
     if (!s.n || s.p[0] != '[') return 0;
     while (i < s.n && s.p[i] == ' ') i++;
-    d = dec_run(skip(s, i));
+    size_t d = dec_run(skip(s, i));
     if (!d || d > 9 || i + d >= s.n || (s.p[i + d] != '.' && s.p[i + d] != ',')) return 0;
-    for (k = 0; k < (long)d; k++) whole = whole * 10 + (s.p[i + k] - '0');
+    for (long k = 0; k < (long)d; k++) whole = whole * 10 + (s.p[i + k] - '0');
     i += d + 1;
     d = dec_run(skip(s, i));
     if (!d || i + d >= s.n || s.p[i + d] != ']') return 0;
-    for (k = 0; k < 2; k++) frac = frac * 10 + (k < (long)d ? s.p[i + k] - '0' : 0);
+    for (long k = 0; k < 2; k++) frac = frac * 10 + (k < (long)d ? s.p[i + k] - '0' : 0);
     i += d + 1;
     if (i < s.n && s.p[i] == ' ') i++;
     if (cs) *cs = whole * 100 + frac;
@@ -161,52 +159,83 @@ static char* take(Buf* b) {
 /* ============================================================ the pool */
 /* the length of the valid UTF-8 sequence at p (1 to 4), or 0 for an invalid byte */
 static size_t utf8_len(const unsigned char* p, size_t n) {
-    size_t len, i;
     unsigned c = p[0];
     if (c < 0x80) return 1;
-    len = c >= 0xf0 && c < 0xf5 ? 4 : c >= 0xe0 ? 3 : c >= 0xc2 && c < 0xe0 ? 2 : 0;
+    size_t len = c >= 0xf0 && c < 0xf5 ? 4 : c >= 0xe0 ? 3 : c >= 0xc2 && c < 0xe0 ? 2 : 0;
     if (!len || len > n) return 0;
-    for (i = 1; i < len; i++)
+    for (size_t i = 1; i < len; i++)
         if ((p[i] & 0xc0) != 0x80) return 0;
     if (len == 3 && ((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] >= 0xa0))) return 0;
     if (len == 4 && ((c == 0xf0 && p[1] < 0x90) || (c == 0xf4 && p[1] >= 0x90))) return 0;
     return len;
 }
 
-/* How long the home folder's part is at s: "/home/<user>", "/var/home/<user>" (Silverblue's), "/Users/<user>",
-   "/media/<user>" and "/run/media/<user>" (the drives a desktop mounts for its user, where games often are),
-   "C:\Users\<user>" (either slash, any case), Android's "/data/user/<n>/<package>"; 0 elsewhere. The player's account
-   name stays out of a public report */
+static int is_sep(char c) { return c == '/' || c == '\\'; }
+/* a drive at s, "C:\" or "C:/", or WSL's "/mnt/c/": the length before its separator, 0 for none */
+static size_t drive_at(Span s) {
+    if (s.n >= 3 && snx_is_alpha(s.p[0]) && s.p[1] == ':' && is_sep(s.p[2])) return 2;
+    if (s.n >= 7 && starts(s, "/mnt/") && snx_is_alpha(s.p[5]) && s.p[6] == '/') return 6;
+    return 0;
+}
+/* "\Users\" at s, either slash: its length, 0 for none. In any case after a drive, Windows' names having none;
+   elsewhere only as macOS and Windows write it, the data folder's own users/ being no home */
+static size_t users_at(Span s, int any_case) {
+    if (s.n < 7 || !is_sep(s.p[0]) || !is_sep(s.p[6])) return 0;
+    for (size_t k = 0; k < 5; k++)
+        if (any_case ? snx_to_lower(s.p[1 + k]) != "users"[k] : s.p[1 + k] != "Users"[k]) return 0;
+    return 7;
+}
+/* a byte no account's name holds on the systems the runtime runs on: a control, a line's end among them, or one that
+   Windows refuses in a name, passwd's ':' with them. A space is a name's: Windows' often hold one */
+static int ends_name(char c) { return (unsigned char)c < 0x20 || c == 0x7f || strchr("\"*+,:;<=>?[]|", c); }
+/* the length of the account's folder at s, past a home's prefix: up to the separator its path goes on with. A name
+   that no separator follows cannot be told from the words after it, which go with it to the line's end or the first
+   byte no name holds, its last blanks left out; a blank, then a separator or a drive, starts another path */
+static size_t name_len(Span s) {
+    size_t i, end = 0;
+    if (!s.n || s.p[0] == ' ') return 0;
+    for (i = 0; i < s.n && !ends_name(s.p[i]) && !is_sep(s.p[i]); i++) {
+        if (s.p[i] != ' ')
+            end = i + 1;
+        else if (i + 1 < s.n && (is_sep(s.p[i + 1]) || drive_at(skip(s, i + 1))))
+            break;
+    }
+    return end;
+}
+
+/* How long the home folder's part is at s: "/home/<user>", "/usr/home/<user>" (FreeBSD's), "/var/home/<user>"
+   (Silverblue's), "/Users/<user>", "/media/<user>" and "/run/media/<user>" (the drives a desktop mounts for its user,
+   where games often are), "C:\Users\<user>" (either slash) and WSL's "/mnt/c/Users/<user>", "\Users\<user>" on a
+   share or another volume, Android's "/data/user/<n>/<package>"; 0 elsewhere. The player's account name stays out of
+   a public report, spaces and all */
 static size_t home_at(Span s) {
-    static const char* const homes[] = {"/home/", "/var/home/", "/Users/", "/run/media/", "/media/"};
-    size_t i = 0, k;
-    if (!s.n || (s.p[0] != '/' && !isalpha((unsigned char)s.p[0]))) return 0;
-    for (k = 0; k < sizeof homes / sizeof homes[0] && !i; k++)
+    static const char* const homes[] = {"/home/", "/usr/home/", "/var/home/", "/run/media/", "/media/"};
+    size_t i = 0, k, drive;
+    if (!s.n || (!is_sep(s.p[0]) && !snx_is_alpha(s.p[0]))) return 0;
+    for (k = 0; k < sizeof homes / sizeof homes[0] && !i && s.p[0] == '/'; k++)
         if (starts(s, homes[k])) i = strlen(homes[k]);
-    if (!i && s.n > 9 && isalpha((unsigned char)s.p[0]) && s.p[1] == ':' && (s.p[2] == '\\' || s.p[2] == '/') &&
-        (s.p[8] == '\\' || s.p[8] == '/')) {
-        for (k = 0; k < 5 && tolower((unsigned char)s.p[3 + k]) == "users"[k]; k++) {}
-        if (k == 5) i = 9;
+    if (!i) {
+        drive = drive_at(s);
+        k = users_at(skip(s, drive), drive != 0);
+        if (k) i = drive + k;
     }
     if (!i && starts(s, "/data/user/")) {
         i = 11 + dec_run(skip(s, 11));
         if (i == 11 || i >= s.n || s.p[i] != '/') return 0;
         i++;
     }
-    if (!i || i >= s.n || s.p[i] == '/' || s.p[i] == '\\' || is_space(s.p[i])) return 0;
-    while (i < s.n && s.p[i] != '/' && s.p[i] != '\\' && !is_space(s.p[i])) i++;
-    return i;
+    k = i ? name_len(skip(s, i)) : 0;
+    return k ? i + k : 0;
 }
 
 /* room for n more bytes in the pool: 0, or -1 out of memory, the pool as it was. Its offsets are unsigned */
 static int reserve(SnxLogScan* s, size_t n) {
     size_t cap;
-    char* grown;
     if (s->used + n <= s->cap) return 0;
     if (n > 0x7fffffffu - s->used) return -1;
     cap = s->cap ? s->cap : 4096;
     while (cap < s->used + n) cap *= 2;
-    grown = (char*)realloc(s->pool, cap);
+    char* grown = (char*)realloc(s->pool, cap);
     if (!grown) return -1;
     s->pool = grown;
     s->cap = cap;
@@ -218,10 +247,9 @@ static int reserve(SnxLogScan* s, size_t n) {
    bytes at most, so SNX_LOGSCAN_LINE + 8 is room enough. Its offset, 0 for an empty text or out of memory */
 static unsigned add(SnxLogScan* s, Span text) {
     size_t i = 0, n = 0, len, home;
-    char* out;
-    while (text.n && (is_space(text.p[text.n - 1]) || text.p[text.n - 1] == '\r')) text.n--;
+    while (text.n && (snx_is_blank(text.p[text.n - 1]) || text.p[text.n - 1] == '\r')) text.n--;
     if (blank(text) || reserve(s, SNX_LOGSCAN_LINE + 8)) return 0;
-    out = s->pool + s->used;
+    char* out = s->pool + s->used;
     while (i < text.n) {
         if (n >= SNX_LOGSCAN_LINE) {
             memcpy(out + n, "...", 3);
@@ -250,6 +278,23 @@ static unsigned add_c(SnxLogScan* s, const char* text) { return add(s, cstr(text
 
 const char* snx_logscan_text(const SnxLogScan* s, unsigned at) { return at && s->pool ? s->pool + at : ""; }
 
+char* snx_logscan_tilde(const char* text, size_t n, size_t* size) {
+    char* out = (char*)malloc(n + 1); /* a home becomes one byte: never longer */
+    size_t i = 0, o = 0, home;
+    if (!out) return NULL;
+    while (i < n) {
+        home = home_at(span(text + i, n - i));
+        if (home) {
+            out[o++] = '~';
+            i += home;
+        } else
+            out[o++] = text[i++];
+    }
+    out[o] = 0;
+    *size = o;
+    return out;
+}
+
 /* ============================================================ lines */
 /* "<name+off>": the function or module and the offset after the last + when that is hex */
 static SnxLogSym symbol(SnxLogScan* s, Span text) {
@@ -267,13 +312,12 @@ static SnxLogSym symbol(SnxLogScan* s, Span text) {
 
 /* "   #3 1683a358 <name+38>", a backtrace's frame */
 static int frame(SnxLogScan* s, Span line, SnxLogFrame* f) {
-    size_t i = space_run(line), d, h;
-    Span rest;
+    size_t i = space_run(line);
     if (!i || i >= line.n || line.p[i] != '#') return 0;
-    d = dec_run(skip(line, i + 1));
+    size_t d = dec_run(skip(line, i + 1));
     if (!d || i + 1 + d >= line.n || line.p[i + 1 + d] != ' ') return 0;
-    rest = skip(line, i + 2 + d);
-    h = hex_run(rest);
+    Span rest = skip(line, i + 2 + d);
+    size_t h = hex_run(rest);
     if (!h) return 0;
     f->address = add(s, span(rest.p, h));
     f->sym.name = f->sym.offset = 0;
@@ -287,9 +331,8 @@ static int frame(SnxLogScan* s, Span line, SnxLogFrame* f) {
 /* "  pc <sym>  lr <sym>" (kernel_dump_regs), what an older build printed more after; the pc's symbol through *pc */
 static int pc_line(Span line, Span* pc) {
     size_t i = space_run(line);
-    Span rest;
     if (!i || !starts(skip(line, i), "pc ")) return 0;
-    rest = skip(line, i + 3);
+    Span rest = skip(line, i + 3);
     *pc = span(rest.p, 0);
     if (rest.n && rest.p[0] == '<') {
         long end = find(rest, ">");
@@ -351,7 +394,7 @@ static int after(Span* s, const char* lit) {
 static int marker(Span line, Marker* m) {
     Span s = line, t;
     long at;
-    memset(m, 0, sizeof *m);
+    *m = (Marker){0};
     if (after(&s, "*** Crash (")) {
         if (take_lit(&s, "signal ")) {
             size_t d = dec_run(s);
@@ -443,21 +486,25 @@ static int marker(Span line, Marker* m) {
 }
 
 /* ============================================================ the scan */
-/* A game log is all of itself. The launcher's Share Log file (src/gui/main.c's share_log) starts with snx_build_info's
-   line, "ScarletNX <branch> <commit> (<compiler>, <system>)", then its message and sections: the last run's output
-   under "== the last run: <path> ==" and the newest game log under "== <path> ==". The game log's lines are scanned,
-   else the run's output when it had none */
+/* A game log is all of itself. The launcher's Share Log file (src/gui/main.c's share_log) starts with
+   snx_build_log_line's line, "ScarletNX <branch> <commit>, committed <YYYY-MM-DD> (<compiler>, <system>)", then its message and sections: the last run's output
+   under "== the last run: <path> ==" and the newest game log under "== <path> ==", which can come alone, without the
+   run's. The game log's lines are scanned, else the run's output when it had none. The newest game log can be another game's, one played before: the run's
+   output is kept while it is read, and stands for itself when its title ID is not the game log's */
 enum { PHASE_START, PHASE_LOG, PHASE_HEAD, PHASE_RUN, PHASE_GAME, PHASE_DONE };
 
-/* "ScarletNX - <title>", what an older build followed with " (<folder>)", which is cut */
+/* "ScarletNX - <title>", what an older build followed with " (<folder>)", which is cut, and the GBA's runtime with
+   " (GBA)" (agb/runtime/main.c), which is cut too: the console says it */
 static void header(SnxLogScan* s, Span title) {
     size_t i;
+    s->console = ends(title, " (GBA)") ? SNX_CONSOLE_GBA : SNX_CONSOLE_SWITCH;
+    if (s->console == SNX_CONSOLE_GBA) title.n -= 6;
     for (i = title.n; i > 2; i--)
         if (title.p[i - 1] == '(' && title.p[i - 2] == ' ') {
             Span path = skip(title, i);
             if (path.n && title.p[title.n - 1] == ')' &&
                 (path.p[0] == '/' || path.p[0] == '~' ||
-                 (path.n > 2 && isalpha((unsigned char)path.p[0]) && path.p[1] == ':' &&
+                 (path.n > 2 && snx_is_alpha(path.p[0]) && path.p[1] == ':' &&
                   (path.p[2] == '\\' || path.p[2] == '/'))))
                 title.n = i - 2;
             break;
@@ -465,57 +512,67 @@ static void header(SnxLogScan* s, Span title) {
     s->title = add(s, title);
 }
 
-/* "build: ScarletNX <branch> <commit> (<compiler>, <system>)" or the launcher's line without "build: " */
+/* "YYYY-MM-DD", a month 01 to 12 and a day 01 to 31 */
+static int is_day(Span s) {
+    if (s.n != 10) return 0;
+    for (size_t i = 0; i < 10; i++)
+        if (i == 4 || i == 7 ? s.p[i] != '-' : s.p[i] < '0' || s.p[i] > '9') return 0;
+    return (s.p[5] == '0' ? s.p[6] != '0' : s.p[5] == '1' && s.p[6] <= '2') &&
+           (s.p[8] == '0' ? s.p[9] != '0' : s.p[8] < '3' || (s.p[8] == '3' && s.p[9] <= '1'));
+}
+/* "build: ScarletNX <branch> <commit>, committed <YYYY-MM-DD> (<compiler>, <system>)", a build before the day had no
+   ", committed ...", or the launcher's line without "build: " */
 static int build_line(SnxLogScan* s, Span line) {
-    Span rest = line, branch, commit;
-    long sp;
+    Span rest = line, day;
     if (!take_lit(&rest, "ScarletNX ") || !rest.n || rest.p[rest.n - 1] != ')') return 0;
-    sp = find(rest, " ");
+    long sp = find(rest, " ");
     if (sp <= 0) return 0;
-    branch = span(rest.p, (size_t)sp);
+    Span branch = span(rest.p, (size_t)sp);
     rest = skip(rest, (size_t)sp + 1);
     sp = find(rest, " (");
     if (sp <= 0) return 0;
-    commit = span(rest.p, (size_t)sp);
+    Span commit = span(rest.p, (size_t)sp);
+    long at = find(commit, ", committed ");
+    day = at > 0 ? skip(commit, (size_t)at + 12) : span(commit.p, 0);
+    if (at > 0) commit.n = (size_t)at;
     s->build = add(s, line);
     s->branch = add(s, branch);
     s->commit = add(s, commit);
+    s->committed = is_day(day) || (day.n == 7 && starts(day, "unknown")) ? add(s, day) : 0;
     return 1;
 }
 
-static int ipc_line(SnxLogScan* s, Span line) {
-    static const char* const kinds[] = {"[bad request] ", "[undeclared] ", "[unknown] "};
-    Span rest = line, iface;
-    int kind = -1, k;
-    long at;
-    unsigned cmd = 0, i;
-    size_t d;
-    if (take_lit(&rest, "ipc: ")) { /* "ipc: <name>: control request <n>, UnknownCommandId" */
-        at = find(rest, ": control request ");
-        if (at <= 0 || find(rest, ", UnknownCommandId") < 0) return 0;
-        iface = span(rest.p, (size_t)at);
-        rest = skip(rest, (size_t)at + 18);
-        kind = SNX_IPC_UNKNOWN_CONTROL;
-    } else {
-        if (!space_run(rest)) return 0;
-        rest = skip(rest, space_run(rest));
-        for (k = 0; k < 3 && kind < 0; k++)
-            if (take_lit(&rest, kinds[k])) kind = k;
-        if (kind < 0) return 0;
-        at = find(rest, " cmd ");
-        if (at <= 0) return 0;
-        iface = span(rest.p, (size_t)at);
-        rest = skip(rest, (size_t)at + 5);
+/* the other frontends' header, the title, its ID when there is one, and the build on one line (3ds/aot/run.c,
+   vita/runtime/main.c): "Game: <title> (<title ID>) - ScarletNX ...", "Game: <title> - ScarletNX ..." */
+static int frontend_header(SnxLogScan* s, Span rest) {
+    long at = find(rest, " - ScarletNX ");
+    if (at <= 0) return 0;
+    Span title = span(rest.p, (size_t)at);
+    if (title.n > 19 && title.p[title.n - 1] == ')' && title.p[title.n - 18] == '(' && title.p[title.n - 19] == ' ') {
+        char id[17];
+        size_t k;
+        for (k = 0; k < 16 && snx_is_hex(title.p[title.n - 17 + k]); k++)
+            id[k] = (char)snx_to_upper(title.p[title.n - 17 + k]);
+        if (k == 16) {
+            id[16] = 0;
+            s->title_id = add_c(s, id);
+            title.n -= 19;
+        }
     }
-    d = dec_run(rest);
-    if (!d || d > 9) return 0;
-    for (i = 0; i < d; i++) cmd = cmd * 10 + (unsigned)(rest.p[i] - '0');
-    for (k = 0; k < s->nipc; k++) {
+    s->console = s->title_id ? SNX_CONSOLE_3DS : SNX_CONSOLE_VITA; /* the Vita's has no title ID */
+    s->title = add(s, title);
+    if (!s->build) build_line(s, skip(rest, (size_t)at + 3));
+    return 1;
+}
+
+/* what ipc_line and ctr_ipc_line read: kind's iface and cmd counted again, or added */
+static void ipc_add(SnxLogScan* s, int kind, Span iface, unsigned cmd) {
+    for (int k = 0; k < s->nipc; k++) {
         const char* name = snx_logscan_text(s, s->ipc[k].iface);
         if (s->ipc[k].kind == kind && s->ipc[k].command == cmd && strlen(name) == iface.n &&
             !memcmp(name, iface.p, iface.n)) {
             s->ipc[k].count++;
-            return 1;
+            return;
         }
     }
     if (s->nipc < SNX_LOGSCAN_IPC) {
@@ -525,14 +582,80 @@ static int ipc_line(SnxLogScan* s, Span line) {
         s->ipc[s->nipc].count = 1;
         s->nipc++;
     }
+}
+
+/* a frontend's error that ends its run, as the 3DS's, the Vita's and the GBA's runtimes write it on stderr:
+   "scarletnx-<frontend>: <what>". The 3DS's stop (3ds/aot/run.c) is cut after its pc ("unsupported guest operation or
+   missing static entry: pc=0x0013be3c"): the counts after it differ from run to run */
+static int frontend_error(SnxLogScan* s, Span line) {
+    Span rest = line;
+    size_t n = 0;
+    if (!take_lit(&rest, "scarletnx-")) return 0;
+    while (n < rest.n && n < 8 && (snx_is_lower(rest.p[n]) || snx_is_digit(rest.p[n]))) n++; /* 3ds, vita, agb */
+    if (!n || n >= rest.n || !starts(skip(rest, n), ": ")) return 0;
+    rest = skip(rest, n + 2);
+    long at = find(rest, ": pc=0x");
+    if (at > 0 && rest.n >= (size_t)at + 15) rest.n = (size_t)at + 15;
+    if (!rest.n) return 0;
+    s->outcome = SNX_LOG_FATAL;
+    s->fatal = add(s, rest);
+    return 1;
+}
+
+static int ipc_line(SnxLogScan* s, Span line) {
+    static const char* const kinds[] = {"[bad request] ", "[undeclared] ", "[unknown] "};
+    Span rest = line, iface;
+    int kind = -1;
+    long at;
+    unsigned cmd = 0;
+    if (take_lit(&rest, "ipc: ")) { /* "ipc: <name>: control request <n>, UnknownCommandId" */
+        at = find(rest, ": control request ");
+        if (at <= 0 || find(rest, ", UnknownCommandId") < 0) return 0;
+        iface = span(rest.p, (size_t)at);
+        rest = skip(rest, (size_t)at + 18);
+        kind = SNX_IPC_UNKNOWN_CONTROL;
+    } else {
+        if (!space_run(rest)) return 0;
+        rest = skip(rest, space_run(rest));
+        for (int k = 0; k < 3 && kind < 0; k++)
+            if (take_lit(&rest, kinds[k])) kind = k;
+        if (kind < 0) return 0;
+        at = find(rest, " cmd ");
+        if (at <= 0) return 0;
+        iface = span(rest.p, (size_t)at);
+        rest = skip(rest, (size_t)at + 5);
+    }
+    size_t d = dec_run(rest);
+    if (!d || d > 9) return 0;
+    for (unsigned i = 0; i < d; i++) cmd = cmd * 10 + (unsigned)(rest.p[i] - '0');
+    ipc_add(s, kind, iface, cmd);
+    return 1;
+}
+
+/* the 3DS's service calls the runtime has no model of (3ds/ipc/ipc.c, services/system.c): "stub answered <service>
+   command 0x<n> (header ...)" and "<service> command 0x<n> (header ...) answered success", which it answers without
+   doing what they ask, as the Switch's undeclared ones; "<service> command 0x<n> has a form the runtime does not take:
+   ...", a bad request. rest is what follows "3ds ipc: " */
+static int ctr_ipc_line(SnxLogScan* s, Span rest) {
+    int kind = take_lit(&rest, "stub answered ") ? SNX_IPC_UNDECLARED : -1;
+    long at = find(rest, " command 0x");
+    unsigned cmd = 0;
+    if (at <= 0) return 0;
+    Span iface = span(rest.p, (size_t)at), after = skip(rest, (size_t)at + 11);
+    size_t d = 0;
+    while (d < after.n && d < 8 && snx_is_hex(after.p[d])) cmd = cmd << 4 | (unsigned)snx_hex_value(after.p[d++]);
+    if (!d) return 0;
+    if (kind < 0 && find(after, " answered success") >= 0) kind = SNX_IPC_UNDECLARED;
+    if (kind < 0 && find(after, " has a form the runtime does not take") >= 0) kind = SNX_IPC_BAD_REQUEST;
+    if (kind < 0) return 0;
+    ipc_add(s, kind, iface, cmd);
     return 1;
 }
 
 /* by kind, interface and command, as the summary lists them (an insertion sort: there are SNX_LOGSCAN_IPC at most) */
 static void sort_ipc(SnxLogScan* s) {
-    int i, j;
-    for (i = 1; i < s->nipc; i++)
-        for (j = i; j > 0; j--) {
+    for (int i = 1; i < s->nipc; i++)
+        for (int j = i; j > 0; j--) {
             SnxLogIpc a = s->ipc[j - 1], b = s->ipc[j];
             int c =
                 a.kind != b.kind ? a.kind - b.kind : strcmp(snx_logscan_text(s, a.iface), snx_logscan_text(s, b.iface));
@@ -544,10 +667,9 @@ static void sort_ipc(SnxLogScan* s) {
 
 static void warning(SnxLogScan* s, Span line) {
     size_t mark = s->used;
-    unsigned at;
     int k;
     if (!warning_word(line)) return;
-    at = add(s, line);
+    unsigned at = add(s, line);
     if (!at) return;
     for (k = 0; k < s->nwarnings; k++)
         if (!strcmp(snx_logscan_text(s, s->warnings[k].message), s->pool + at)) {
@@ -566,8 +688,8 @@ static void warning(SnxLogScan* s, Span line) {
 /* the number of decimal digits at the start of s, 0 without any */
 static unsigned long number(Span s) {
     unsigned long v = 0;
-    size_t i, d = dec_run(s);
-    for (i = 0; i < d && i < 18; i++) v = v * 10 + (unsigned long)(s.p[i] - '0');
+    size_t d = dec_run(s);
+    for (size_t i = 0; i < d && i < 18; i++) v = v * 10 + (unsigned long)(s.p[i] - '0');
     return v;
 }
 static void keep_line(char* raw, unsigned* len, Span line) {
@@ -594,8 +716,23 @@ static int gap(SnxLogScan* s, int kind, Span what) {
         s->gaps[s->ngaps].what = at;
         s->gaps[s->ngaps].count = 1;
         s->ngaps++;
-    } else
+        return 1;
+    }
+    /* full: a kind with fewer entries takes the place of the least seen of the kind with the most, so a texture
+       format or an SVC that comes late is not lost behind many shaders' reasons */
+    int counts[SNX_GAP_CPU + 1] = {0}, most = kind, victim = -1;
+    for (k = 0; k < s->ngaps; k++) counts[s->gaps[k].kind]++;
+    for (k = 0; k <= SNX_GAP_CPU; k++)
+        if (counts[k] > counts[most]) most = k;
+    for (k = 0; most != kind && k < s->ngaps; k++)
+        if (s->gaps[k].kind == most && (victim < 0 || s->gaps[k].count <= s->gaps[victim].count)) victim = k;
+    if (victim < 0) {
         s->used = mark;
+        return 1;
+    }
+    s->gaps[victim].kind = kind;
+    s->gaps[victim].what = at;
+    s->gaps[victim].count = 1;
     return 1;
 }
 /* "<a>: <b>" as one gap, for a reason that goes with the macro it is about */
@@ -609,17 +746,35 @@ static int gap_pair(SnxLogScan* s, int kind, Span a, Span b) {
 /* What the runtime missed, in the words it logs it: a shader the translator can't express (gpu/vk/pipeline.c,
    compute.c), methods of a class no engine runs and the GPU operations it skips (gpu.c, maxwell/engines.c,
    fermi2d.c), a macro with no native form, one the compiler can't follow and an operation the interpreter doesn't
-   know (maxwell/mme.c, mme_jit.c), an SVC with no handler or an argument it doesn't know (hle/svc/svc.c, svc_mem.c),
+   know (maxwell/mme.c), an SVC with no handler or an argument it doesn't know (hle/svc/svc.c, svc_mem.c),
    and the guest code the recompiler missed (runtime/guest_jit.c). 1 when line is one of them */
 static int gap_line(SnxLogScan* s, Span line) {
     Span rest = line;
     long at;
     switch (line.p[0]) {
-        case 'v': /* "vulkan: shader <hash> (stage <n>) not translated: <why>", "vulkan: compute <hash> ..." */
-            if (!take_lit(&rest, "vulkan: ") || (at = find(rest, " not translated: ")) < 0) return 0;
-            if (starts(rest, "shader ")) return gap(s, SNX_GAP_SHADER, skip(rest, (size_t)at + 17));
-            if (starts(rest, "compute ")) return gap(s, SNX_GAP_COMPUTE, skip(rest, (size_t)at + 17));
+        case 'v': { /* "vulkan: shader <hash> (stage <n>) not translated: <why>", "vulkan: compute <hash> ...", and a
+                       program the game ships, "vulkan: <stage> <hash> not translated: <why>" (shipped_stage_name) */
+            static const char* const shipped[] = {"vertex ",   "paired vertex ", "tessellation control ",
+                                                  "geometry ", "fragment ",      "tessellation evaluation "};
+            if (!take_lit(&rest, "vulkan: ")) return 0;
+            if ((at = find(rest, " not translated: ")) >= 0) {
+                if (starts(rest, "shader ")) return gap(s, SNX_GAP_SHADER, skip(rest, (size_t)at + 17));
+                for (size_t k = 0; k < sizeof shipped / sizeof *shipped; ++k)
+                    if (starts(rest, shipped[k])) return gap(s, SNX_GAP_SHIPPED, skip(rest, (size_t)at + 17));
+                if (starts(rest, "compute ")) return gap(s, SNX_GAP_COMPUTE, skip(rest, (size_t)at + 17));
+                return 0;
+            }
+            /* a format the runtime doesn't map (vk/format.c): "unsupported texture format <f>, header word 0 <w>
+               (not drawn)", "unsupported render target format <f>, drawn as RGBA8", "unsupported depth format <f>,
+               using D32F"; a texture or a draw texture it can't make (vk/texture.c, render.c): "... (not drawn)" */
+            if (take_lit(&rest, "unsupported texture format "))
+                return gap(s, SNX_GAP_TEXTURE, span(rest.p, hex_run(rest)));
+            if (take_lit(&rest, "unsupported render target format "))
+                return gap(s, SNX_GAP_TARGET, span(rest.p, hex_run(rest)));
+            if (take_lit(&rest, "unsupported depth format ")) return gap(s, SNX_GAP_DEPTH, span(rest.p, hex_run(rest)));
+            if (ends(rest, " (not drawn)")) return gap(s, SNX_GAP_GPU, span(rest.p, rest.n - 12));
             return 0;
+        }
         case 'g':
             if (!take_lit(&rest, "gpu: ")) return 0;
             if (take_lit(&rest,
@@ -694,9 +849,8 @@ static int gap_line(SnxLogScan* s, Span line) {
 
 /* by kind, then the most first (an insertion sort: there are SNX_LOGSCAN_GAPS at most) */
 static void sort_gaps(SnxLogScan* s) {
-    int i, j;
-    for (i = 1; i < s->ngaps; i++)
-        for (j = i; j > 0; j--) {
+    for (int i = 1; i < s->ngaps; i++)
+        for (int j = i; j > 0; j--) {
             SnxLogGap a = s->gaps[j - 1], b = s->gaps[j];
             if (a.kind < b.kind || (a.kind == b.kind && a.count >= b.count)) break;
             s->gaps[j - 1] = b;
@@ -710,7 +864,7 @@ static int report_line(SnxLogScan* s, Span line) {
     static const char* const places[] = {"inside the recompiled code of game function ", "inside the recompiled ",
                                          "in the runtime itself (exe offset +"};
     size_t mark = s->used;
-    Span pc, text, rest;
+    Span pc, rest;
     SnxLogFrame f;
     if (blank(line) || starts(line, "***") || starts(line, "FATAL:") || starts(line, "threads (")) return 0;
     if (frame(s, line, &f)) {
@@ -729,7 +883,7 @@ static int report_line(SnxLogScan* s, Span line) {
         return 1;
     }
     if (dump(line) || !starts(line, "  ")) return 1;
-    text = trim(line);
+    Span text = trim(line);
     if (!s->place) {
         rest = text;
         if (take_lit(&rest, places[0]) && hex_run(rest)) {
@@ -746,12 +900,12 @@ static int report_line(SnxLogScan* s, Span line) {
             s->place_detail[0] = add(s, span(rest.p, hex_run(rest)));
         } else if (rest = text, take_lit(&rest, "in ") && find(rest, " +") > 0) {
             /* "in <library> +<offset> (<symbol>), on ..." */
-            long sp = find(rest, " +"), open, close;
-            Span lib = span(rest.p, (size_t)sp), off;
+            long sp = find(rest, " +");
+            Span lib = span(rest.p, (size_t)sp);
             rest = skip(rest, (size_t)sp + 2);
-            off = span(rest.p, hex_run(rest));
-            open = find(rest, " (");
-            close = find(rest, ")");
+            Span off = span(rest.p, hex_run(rest));
+            long open = find(rest, " (");
+            long close = find(rest, ")");
             if (off.n && find(lib, " ") < 0 && open == (long)off.n && close > open) {
                 s->place = SNX_PLACE_LIBRARY;
                 s->place_detail[0] = add(s, lib);
@@ -793,17 +947,17 @@ const SnxLogSym* snx_logscan_function(const SnxLogScan* s) {
 /* numbers in a message as N, so the same message with other values is the same signature: a word of hex digits
    (optionally after 0x) holding a decimal digit */
 static void normalized(Buf* b, const char* text) {
-    size_t i = 0, j, k, m;
+    size_t i = 0, j, k;
     int digit;
     while (text[i]) {
-        if (!isalnum((unsigned char)text[i]) && text[i] != '_') {
+        if (!snx_is_alnum(text[i]) && text[i] != '_') {
             put_n(b, text + i++, 1);
             continue;
         }
-        for (j = i; isalnum((unsigned char)text[j]) || text[j] == '_'; j++) {}
+        for (j = i; snx_is_alnum(text[j]) || text[j] == '_'; j++) {}
         k = i + (text[i] == '0' && text[i + 1] == 'x' ? 2 : 0);
         digit = 0;
-        for (m = k; m < j; m++) digit |= text[m] >= '0' && text[m] <= '9';
+        for (size_t m = k; m < j; m++) digit |= text[m] >= '0' && text[m] <= '9';
         if (k < j && digit && hex_run(span(text + k, j - k)) == j - k)
             put(b, "N");
         else
@@ -815,6 +969,11 @@ static void normalized(Buf* b, const char* text) {
 static const char* const outcome_names[] = {"no failure logged", "crash",      "svcBreak",
                                             "exception",         "brk",        "unsupported instruction",
                                             "thread stopped",    "host abort", "fatal"};
+const char* snx_logscan_console_name(int console) {
+    static const char* const names[] = {NULL, "Switch", "3DS", "Vita", "GBA"};
+    return console > 0 && console <= SNX_CONSOLE_GBA ? names[console] : NULL;
+}
+
 const char* snx_logscan_outcome_name(int outcome) {
     return outcome >= 0 && outcome <= SNX_LOG_FATAL ? outcome_names[outcome] : "?";
 }
@@ -899,7 +1058,6 @@ none:
 static int frame_line(SnxLogScan* s, Span line) {
     static const char over[] = " frames over 50 ms in the last 600, the slowest ";
     Span rest = line;
-    long at;
     if (take_lit(&rest, "vulkan: a ") && dec_run(rest) && starts(skip(rest, dec_run(rest)), " ms frame: ")) {
         unsigned long ms = number(rest);
         int k, slot = s->nslow;
@@ -919,7 +1077,7 @@ static int frame_line(SnxLogScan* s, Span line) {
         keep_line(s->memory_raw, &s->memory_len, skip(line, 8));
         return 1;
     }
-    at = find(line, over);
+    long at = find(line, over);
     if (at > 0 && starts(line, "vulkan: ")) {
         size_t d = (size_t)at;
         unsigned long ms = number(skip(line, (size_t)at + sizeof over - 1));
@@ -949,12 +1107,16 @@ static void keep_raw(char (*raw)[SNX_LOGSCAN_RAW], unsigned* len, unsigned long*
 static void restart(SnxLogScan* s) {
     unsigned build = s->launcher_build, message = s->launcher_message;
     char* pool = s->pool;
-    size_t cap = s->cap, mark = s->mark;
+    size_t cap = s->cap, mark = s->mark, used = s->used;
     unsigned long seen = s->seen;
+    SnxLogScan* run = malloc(sizeof *run); /* the run's scan, NULL out of memory: the game log's alone, as before */
+    if (run) *run = *s;
     memset(s, 0, sizeof *s);
     s->pool = pool;
     s->cap = cap;
-    s->used = s->mark = mark;
+    s->used = run ? used : mark; /* the run's texts kept for it */
+    s->mark = mark;
+    s->run = run;
     s->seen = seen;
     s->launcher_build = build;
     s->launcher_message = message;
@@ -977,7 +1139,6 @@ void snx_logscan_line(SnxLogScan* s, const char* p, size_t n) {
     Span line = span(p, n), rest;
     Marker m;
     long cs;
-    size_t st;
     if (line.n && line.p[line.n - 1] == '\r') line.n--;
     s->seen++;
     switch (s->phase) {
@@ -995,7 +1156,8 @@ void snx_logscan_line(SnxLogScan* s, const char* p, size_t n) {
             if (section(line) && starts(line, "== the last run:")) {
                 s->phase = PHASE_RUN;
                 s->mark = s->used;
-            }
+            } else if (section(line) && !starts(line, "== summary ==")) /* a game log with no run before it */
+                s->phase = PHASE_GAME;
             return;
         case PHASE_RUN:
             if (section(line)) {
@@ -1008,7 +1170,7 @@ void snx_logscan_line(SnxLogScan* s, const char* p, size_t n) {
             break;
         case PHASE_DONE: return;
     }
-    st = stamp(line, &cs);
+    size_t st = stamp(line, &cs);
     if (st) s->centiseconds = cs;
     line = skip(line, st);
     if (!blank(line) && !dump(line)) keep_raw(s->tail_raw, s->tail_len, &s->tail_seen, SNX_LOGSCAN_TAIL, line);
@@ -1026,21 +1188,38 @@ void snx_logscan_line(SnxLogScan* s, const char* p, size_t n) {
         case 'b':
             if (!s->build && take_lit(&rest, "build: ") && build_line(s, rest)) return;
             break;
+        case 'G':
+            if (!s->title && take_lit(&rest, "Game: ") && frontend_header(s, rest)) return;
+            break;
+        case 'c': /* the GBA's game code (agb/runtime/main.c), its title ID: "cartridge: <4 letters or digits>" */
+            if (s->console == SNX_CONSOLE_GBA && !s->title_id && take_lit(&rest, "cartridge: ") && rest.n == 4 &&
+                snx_is_alnum(rest.p[0]) && snx_is_alnum(rest.p[1]) && snx_is_alnum(rest.p[2]) &&
+                snx_is_alnum(rest.p[3])) {
+                char code[5] = {(char)snx_to_upper(rest.p[0]), (char)snx_to_upper(rest.p[1]),
+                                (char)snx_to_upper(rest.p[2]), (char)snx_to_upper(rest.p[3]), 0};
+                s->title_id = add_c(s, code);
+                return;
+            }
+            break;
         case 's': /* "system: <OS and version>, <CPU>, <n> threads, <n> GB RAM" (plat_system_info) */
             if (!s->system && take_lit(&rest, "system: ") && rest.n) {
                 s->system = add(s, rest);
                 return;
             }
+            if (!s->outcome && frontend_error(s, line)) return;
+            break;
+        case '3': /* the 3DS's service calls */
+            if (take_lit(&rest, "3ds ipc: ") && ctr_ipc_line(s, rest)) return;
             break;
         case 'g':
             if (!s->title_id && take_lit(&rest, "game: ") && hex_run(rest) == 16 &&
                 starts(skip(rest, 16), ", version ")) {
                 char id[17];
-                int k;
-                for (k = 0; k < 16; k++) id[k] = (char)toupper((unsigned char)rest.p[k]);
+                for (int k = 0; k < 16; k++) id[k] = (char)snx_to_upper(rest.p[k]);
                 id[16] = 0;
                 s->title_id = add_c(s, id);
                 s->game_version = add(s, skip(rest, 26));
+                if (!s->console) s->console = SNX_CONSOLE_SWITCH;
                 return;
             }
             break;
@@ -1088,7 +1267,7 @@ void snx_logscan_line(SnxLogScan* s, const char* p, size_t n) {
         s->report_left = 400;
         return;
     }
-    if (!is_space(line.p[0])) warning(s, line);
+    if (!snx_is_blank(line.p[0])) warning(s, line);
 }
 
 /* the rings of newest lines into the summary's texts, oldest first */
@@ -1105,7 +1284,19 @@ static int from_ring(SnxLogScan* s, char (*raw)[SNX_LOGSCAN_RAW], const unsigned
 }
 
 void snx_logscan_end(SnxLogScan* s) {
-    int i;
+    SnxLogScan* run = s->run;
+    s->run = NULL;
+    /* the run's texts are in s's pool, which may have moved since the run's scan was kept: each read through s */
+    if (run && run->title_id &&
+        (!s->title_id || strcmp(snx_logscan_text(s, run->title_id), snx_logscan_text(s, s->title_id)))) {
+        char* pool = s->pool; /* the game log is another game's: the run's scan, its texts in the pool */
+        size_t cap = s->cap, used = s->used;
+        *s = *run;
+        s->pool = pool;
+        s->cap = cap;
+        s->used = used;
+    }
+    free(run);
     sort_ipc(s);
     sort_gaps(s);
     /* the macro calls' line only when some were interpreted: "..., <n> compiled and <n> interpreted" */
@@ -1113,7 +1304,7 @@ void snx_logscan_end(SnxLogScan* s) {
     s->mme_most = add(s, span(s->mme_most_raw, s->mme_most_len));
     s->noutput = from_ring(s, s->output_raw, s->output_len, s->output_seen, SNX_LOGSCAN_OUTPUT, s->output);
     s->ntail = from_ring(s, s->tail_raw, s->tail_len, s->tail_seen, SNX_LOGSCAN_TAIL, s->tail);
-    for (i = 0; i < s->nslow; i++) s->slow_line[i] = add(s, span(s->slow_raw[i], s->slow_len[i]));
+    for (int i = 0; i < s->nslow; i++) s->slow_line[i] = add(s, span(s->slow_raw[i], s->slow_len[i]));
     s->frame_stats = add(s, span(s->frame_stats_raw, s->frame_stats_len));
     s->memory = add(s, span(s->memory_raw, s->memory_len));
     if (!s->build && s->launcher_build) build_line(s, cstr(snx_logscan_text(s, s->launcher_build)));
@@ -1139,11 +1330,11 @@ int snx_logscan(SnxLogScan* s, const char* text, size_t size) {
 #define CHUNK     (1 << 20)
 #define LINE_KEEP (64 << 10)
 int snx_logscan_file(SnxLogScan* s, FILE* f) {
-    char *buf, *nl;
+    char* nl;
     size_t have = 0, got, start, end;
     int over = 0; /* the line being read went past LINE_KEEP: its first part was scanned, the rest is dropped */
     if (snx_logscan_begin(s)) return -1;
-    buf = (char*)malloc(LINE_KEEP + CHUNK);
+    char* buf = (char*)malloc(LINE_KEEP + CHUNK);
     if (!buf) return -1;
     while ((got = fread(buf + have, 1, CHUNK, f)) > 0) {
         start = 0;
@@ -1171,16 +1362,17 @@ int snx_logscan_file(SnxLogScan* s, FILE* f) {
 }
 
 void snx_logscan_free(SnxLogScan* s) {
+    free(s->run);
     free(s->pool);
     memset(s, 0, sizeof *s);
 }
 
 /* the kept slow frames' indexes, the slowest first */
 static void slowest_first(const SnxLogScan* s, int* order) {
-    int i, j, t;
-    for (i = 0; i < s->nslow; i++) order[i] = i;
-    for (i = 1; i < s->nslow; i++)
-        for (j = i; j > 0 && s->slow_ms[order[j]] > s->slow_ms[order[j - 1]]; j--) {
+    int t;
+    for (int i = 0; i < s->nslow; i++) order[i] = i;
+    for (int i = 1; i < s->nslow; i++)
+        for (int j = i; j > 0 && s->slow_ms[order[j]] > s->slow_ms[order[j - 1]]; j--) {
             t = order[j];
             order[j] = order[j - 1];
             order[j - 1] = t;
@@ -1219,13 +1411,12 @@ static void json_field(Buf* b, const SnxLogScan* s, const char* key, unsigned at
 }
 static void json_sym(Buf* b, const SnxLogScan* s, const SnxLogSym* sym, SnxDemangle demangle) {
     const char* name;
-    char* plain;
     if (!sym || !sym->name) {
         put(b, "null");
         return;
     }
     name = snx_logscan_text(s, sym->name);
-    plain = demangle && !strncmp(name, "_Z", 2) ? demangle(name) : NULL;
+    char* plain = demangle && !strncmp(name, "_Z", 2) ? demangle(name) : NULL;
     put(b, "{\"name\": ");
     json_string(b, name);
     put(b, ", \"offset\": ");
@@ -1236,9 +1427,8 @@ static void json_sym(Buf* b, const SnxLogScan* s, const SnxLogSym* sym, SnxDeman
     free(plain);
 }
 static void json_list(Buf* b, const SnxLogScan* s, const unsigned* items, int n) {
-    int i;
     put(b, "[");
-    for (i = 0; i < n; i++) {
+    for (int i = 0; i < n; i++) {
         if (i) put(b, ", ");
         json_text(b, s, items[i]);
     }
@@ -1246,8 +1436,19 @@ static void json_list(Buf* b, const SnxLogScan* s, const unsigned* items, int n)
 }
 
 /* a gap's kind and the area it is in, by kind (SNX_GAP_*) */
-static const char* const gap_kinds[] = {
-    "shader", "compute shader", "class", "gpu", "macro", "macro compile", "mme", "svc", "cpu"};
+static const char* const gap_kinds[] = {"shader",
+                                        "compute shader",
+                                        "shipped shader",
+                                        "class",
+                                        "texture format",
+                                        "target format",
+                                        "depth format",
+                                        "gpu",
+                                        "macro",
+                                        "macro compile",
+                                        "mme",
+                                        "svc",
+                                        "cpu"};
 /* 0 the GPU, 1 the macros, 2 the CPU */
 static int gap_area(int kind) { return kind <= SNX_GAP_GPU ? 0 : kind <= SNX_GAP_MME ? 1 : 2; }
 /* the JIT compiled or queued guest code the recompiler missed, in this run or earlier ones */
@@ -1261,11 +1462,16 @@ char* snx_logscan_json(const SnxLogScan* s, SnxDemangle demangle) {
     static const char* const area_names[] = {"gpu", "mme", "cpu"};
     Buf b = {0};
     char num[32];
-    int i, n;
+    int n;
     put(&b, "{\"schema\": ");
     put_num(&b, SNX_LOGSCAN_SCHEMA);
     json_field(&b, s, "title", s->title, 0);
     json_field(&b, s, "title_id", s->title_id, 0);
+    put(&b, ", \"console\": ");
+    if (s->console)
+        json_string(&b, snx_logscan_console_name(s->console));
+    else
+        put(&b, "null");
     json_field(&b, s, "game_version", s->game_version, 0);
     json_field(&b, s, "build", s->build, 0);
     json_field(&b, s, "commit", s->commit, 0);
@@ -1294,7 +1500,7 @@ char* snx_logscan_json(const SnxLogScan* s, SnxDemangle demangle) {
         put(&b, ", \"pc\": ");
         json_sym(&b, s, s->pc.name ? &s->pc : NULL, demangle);
         put(&b, ", \"frames\": [");
-        for (i = 0; i < s->nframes; i++) {
+        for (int i = 0; i < s->nframes; i++) {
             put(&b, i ? ", {\"address\": " : "{\"address\": ");
             json_text(&b, s, s->frames[i].address);
             put(&b, ", \"symbol\": ");
@@ -1335,7 +1541,7 @@ char* snx_logscan_json(const SnxLogScan* s, SnxDemangle demangle) {
         put_num(&b, s->slowest_ms);
         put(&b, ", \"slowest\": [");
         slowest_first(s, order);
-        for (i = 0; i < s->nslow; i++) {
+        for (int i = 0; i < s->nslow; i++) {
             put(&b, i ? ", {\"ms\": " : "{\"ms\": ");
             put_num(&b, s->slow_ms[order[i]]);
             json_field(&b, s, "line", s->slow_line[order[i]], 0);
@@ -1348,7 +1554,7 @@ char* snx_logscan_json(const SnxLogScan* s, SnxDemangle demangle) {
     } else
         put(&b, "null");
     put(&b, ", \"ipc\": [");
-    for (i = 0; i < s->nipc; i++) {
+    for (int i = 0; i < s->nipc; i++) {
         put(&b, i ? ", {\"kind\": " : "{\"kind\": ");
         json_string(&b, ipc_kinds[s->ipc[i].kind]);
         json_field(&b, s, "interface", s->ipc[i].iface, 0);
@@ -1359,7 +1565,7 @@ char* snx_logscan_json(const SnxLogScan* s, SnxDemangle demangle) {
         put(&b, "}");
     }
     put(&b, "], \"missed\": [");
-    for (i = 0; i < s->ngaps; i++) {
+    for (int i = 0; i < s->ngaps; i++) {
         put(&b, i ? ", {\"area\": " : "{\"area\": ");
         json_string(&b, area_names[gap_area(s->gaps[i].kind)]);
         put(&b, ", \"kind\": ");
@@ -1397,7 +1603,7 @@ char* snx_logscan_json(const SnxLogScan* s, SnxDemangle demangle) {
     } else
         put(&b, "null");
     put(&b, ", \"warnings\": [");
-    for (i = 0; i < s->nwarnings; i++) {
+    for (int i = 0; i < s->nwarnings; i++) {
         put(&b, i ? ", {\"message\": " : "{\"message\": ");
         json_text(&b, s, s->warnings[i].message);
         put(&b, ", \"count\": ");
@@ -1424,14 +1630,30 @@ char* snx_logscan_json(const SnxLogScan* s, SnxDemangle demangle) {
 /* A gap in the summary: what goes before its text and after it, by kind */
 static const char* const gap_before[] = {"shader not translated: ",
                                          "compute shader not translated: ",
+                                         "a program in the game's files not translated before it ran: ",
                                          "methods of class ",
+                                         "texture format ",
+                                         "render target format ",
+                                         "depth format ",
                                          "",
                                          "macro with no native form: ",
                                          "macro not compiled: ",
                                          "",
                                          "",
                                          ""};
-static const char* const gap_after[] = {"", "", ", which no engine runs", "", "", "", "", " not implemented", ""};
+static const char* const gap_after[] = {"",
+                                        "",
+                                        "",
+                                        ", which no engine runs",
+                                        ", which the runtime doesn't map (not drawn)",
+                                        ", which the runtime doesn't map (drawn as RGBA8)",
+                                        ", which the runtime doesn't map (drawn as D32F)",
+                                        "",
+                                        "",
+                                        "",
+                                        "",
+                                        " not implemented",
+                                        ""};
 
 /* Markdown of what a log says, which anyone can write: a summary a bot posts must not ping people, link, embed or close
    its own code blocks. GitHub links an issue reference (#N, GH-N, owner/repo#N), a URL or www. even escaped, but
@@ -1461,6 +1683,35 @@ static void md_sym(Buf* b, const SnxLogScan* s, const SnxLogSym* sym, SnxDemangl
     }
     free(plain);
 }
+/* the days from 1970-01-01 to y-m-d of the Gregorian calendar (Howard Hinnant's days_from_civil) */
+static long days_from_civil(long y, long m, long d) {
+    long era, yoe, doy;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+/* "`<branch> <commit>`, committed <day>", and when the run's time is known (written) and the day is one, ", <n> days
+   before this run", by the days of the UTC calendar */
+static void md_build_age(Buf* b, const SnxLogScan* s) {
+    Buf name = {0};
+    const char* day = snx_logscan_text(s, s->committed);
+    long long began = s->written - (s->centiseconds > 0 ? s->centiseconds / 100 : 0);
+    put(&name, snx_logscan_text(s, s->branch));
+    put(&name, " ");
+    put(&name, snx_logscan_text(s, s->commit));
+    md_code(b, name.p ? name.p : "");
+    free(name.p);
+    put(b, ", committed ");
+    put(b, day);
+    if (s->written > 0 && began >= 0 && strcmp(day, "unknown")) {
+        char age[64];
+        long days = (long)(began / 86400) - days_from_civil(atol(day), atol(day + 5), atol(day + 8));
+        sprintf(age, ", %ld %s before this run", days, days == 1 || days == -1 ? "day" : "days");
+        put(b, age);
+    }
+}
 static void md_fold_start(Buf* b, const char* summary) {
     put(b, "\n<details><summary>");
     put(b, summary);
@@ -1473,19 +1724,28 @@ char* snx_logscan_markdown(const SnxLogScan* s, const char* name, const char* he
     static const char* const ipc_kinds[] = {"bad request", "undeclared", "unknown", "unknown control"};
     Buf b = {0};
     char num[32];
-    int i;
     put(&b, heading);
     put(&b, " ");
     md_code(&b, s->title ? snx_logscan_text(s, s->title) : name);
     if (s->title_id) {
         put(&b, " (");
         md_code(&b, snx_logscan_text(s, s->title_id));
-        put(&b, ", version ");
-        md_code(&b, snx_logscan_text(s, s->game_version));
+        if (s->game_version) {
+            put(&b, ", version ");
+            md_code(&b, snx_logscan_text(s, s->game_version));
+        }
         put(&b, ")");
     }
-    put(&b, "\n\n- **Build:** ");
-    if (s->build)
+    put(&b, "\n\n");
+    if (s->console) {
+        put(&b, "- **Console:** ");
+        put(&b, snx_logscan_console_name(s->console));
+        put(&b, "\n");
+    }
+    put(&b, "- **Build:** ");
+    if (s->committed)
+        md_build_age(&b, s);
+    else if (s->build)
         md_code(&b, snx_logscan_text(s, s->build));
     else
         put(&b, "not in the log");
@@ -1530,12 +1790,12 @@ char* snx_logscan_markdown(const SnxLogScan* s, const char* name, const char* he
         put(&b, "\n");
         if (s->ndetails) {
             put(&b, "\n```\n");
-            for (i = 0; i < s->ndetails; i++) md_line(&b, snx_logscan_text(s, s->details[i]));
+            for (int i = 0; i < s->ndetails; i++) md_line(&b, snx_logscan_text(s, s->details[i]));
             put(&b, "```\n");
         }
         if (s->nframes) {
             md_fold_start(&b, "Backtrace");
-            for (i = 0; i < s->nframes; i++) {
+            for (int i = 0; i < s->nframes; i++) {
                 Buf sym = {0};
                 put(&sym, "#");
                 put_num(&sym, (unsigned long)i);
@@ -1564,14 +1824,14 @@ char* snx_logscan_markdown(const SnxLogScan* s, const char* name, const char* he
         put(&b, "\n");
         md_fold_start(&b, "What the slowest frames did, and the GPU's counts");
         slowest_first(s, order);
-        for (i = 0; i < s->nslow; i++) md_line(&b, snx_logscan_text(s, s->slow_line[order[i]]));
+        for (int i = 0; i < s->nslow; i++) md_line(&b, snx_logscan_text(s, s->slow_line[order[i]]));
         if (s->frame_stats) md_line(&b, snx_logscan_text(s, s->frame_stats));
         if (s->memory) md_line(&b, snx_logscan_text(s, s->memory));
         md_fold_end(&b);
     }
     if (s->nipc) {
         put(&b, "\n**Service commands the runtime does not implement:**\n\n");
-        for (i = 0; i < s->nipc; i++) {
+        for (int i = 0; i < s->nipc; i++) {
             put(&b, "- ");
             md_code(&b, snx_logscan_text(s, s->ipc[i].iface));
             put(&b, " cmd ");
@@ -1585,11 +1845,10 @@ char* snx_logscan_markdown(const SnxLogScan* s, const char* name, const char* he
     }
     if (s->ngaps || s->mme || s->mme_most || jit_missed(s)) {
         static const char* const areas[] = {"GPU", "Macros (MME)", "CPU"};
-        int area;
         put(&b, "\n**What else the runtime missed:**\n\n");
-        for (area = 0; area < 3; area++) {
+        for (int area = 0; area < 3; area++) {
             int any = (area == 1 && (s->mme || s->mme_most)) || (area == 2 && jit_missed(s));
-            for (i = 0; i < s->ngaps && !any; i++) any = gap_area(s->gaps[i].kind) == area;
+            for (int i = 0; i < s->ngaps && !any; i++) any = gap_area(s->gaps[i].kind) == area;
             if (!any) continue;
             put(&b, "- **");
             put(&b, areas[area]);
@@ -1618,7 +1877,7 @@ char* snx_logscan_markdown(const SnxLogScan* s, const char* name, const char* he
                 put_num(&b, s->jit_queued);
                 put(&b, " still queued)\n");
             }
-            for (i = 0; i < s->ngaps; i++) {
+            for (int i = 0; i < s->ngaps; i++) {
                 int kind = s->gaps[i].kind;
                 if (gap_area(kind) != area) continue;
                 put(&b, "  - ");
@@ -1628,7 +1887,7 @@ char* snx_logscan_markdown(const SnxLogScan* s, const char* name, const char* he
                 if (s->gaps[i].count > 1) {
                     put(&b, " (");
                     put_num(&b, s->gaps[i].count);
-                    put(&b, kind == SNX_GAP_SHADER || kind == SNX_GAP_COMPUTE ? " shaders)" : "x)");
+                    put(&b, kind <= SNX_GAP_SHIPPED ? " shaders)" : "x)");
                 }
                 put(&b, "\n");
             }
@@ -1636,7 +1895,7 @@ char* snx_logscan_markdown(const SnxLogScan* s, const char* name, const char* he
     }
     if (s->nwarnings) {
         md_fold_start(&b, "Warnings");
-        for (i = 0; i < s->nwarnings; i++) {
+        for (int i = 0; i < s->nwarnings; i++) {
             Buf sym = {0};
             put(&sym, snx_logscan_text(s, s->warnings[i].message));
             if (s->warnings[i].count > 1) {
@@ -1651,12 +1910,12 @@ char* snx_logscan_markdown(const SnxLogScan* s, const char* name, const char* he
     }
     if (s->noutput) {
         md_fold_start(&b, "The game's last output");
-        for (i = 0; i < s->noutput; i++) md_line(&b, snx_logscan_text(s, s->output[i]));
+        for (int i = 0; i < s->noutput; i++) md_line(&b, snx_logscan_text(s, s->output[i]));
         md_fold_end(&b);
     }
     if (!brief && s->ntail) {
         md_fold_start(&b, "The log's last lines");
-        for (i = 0; i < s->ntail; i++) md_line(&b, snx_logscan_text(s, s->tail[i]));
+        for (int i = 0; i < s->ntail; i++) md_line(&b, snx_logscan_text(s, s->tail[i]));
         md_fold_end(&b);
     }
     return take(&b);
@@ -1682,14 +1941,13 @@ int snx_logscan_main(int argc, char** argv, SnxDemangle demangle) {
         return 2;
     }
     for (i = 1; i < argc; i++) {
-        FILE* f;
         char* out;
         SnxLogScan s;
         if (!strcmp(argv[i], "--format") || !strcmp(argv[i], "--name")) {
             i++;
             continue;
         }
-        f = strcmp(argv[i], "-") ? fopen(argv[i], "rb") : stdin;
+        FILE* f = strcmp(argv[i], "-") ? fopen(argv[i], "rb") : stdin;
         if (!f) {
             fprintf(stderr, "%s: %s cannot be read\n", argv[0], argv[i]);
             rc = 1;

@@ -5,6 +5,7 @@
 #include "common/utilities/cheat_list.h"
 #include "gui/aot.h"
 #include "common/utilities/mods.h"
+#include "common/utilities/game_ini.h"
 #include "gui/i18n.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -21,7 +22,13 @@ static bool suffix(const char* name, const char* extension) {
         if (tolower((unsigned char)name[n - e + i]) != extension[i]) return false;
     return true;
 }
-bool gui_is_cia(const char* name) { return suffix(name, ".cia"); }
+bool gui_is_cia(const char* name) {
+    /* a 3DS game by its extension: the driver reads the file's own header, this is the browser's filter. A
+       .bcci/.bcxi/.bcia is a bundle of one, as Azahar's is */
+    return suffix(name, ".cia") || suffix(name, ".cci") || suffix(name, ".3ds") || suffix(name, ".cxi") ||
+           suffix(name, ".app") || suffix(name, ".hbb") || suffix(name, ".bcci") || suffix(name, ".bcxi") ||
+           suffix(name, ".bcia") || suffix(name, ".zcci") || suffix(name, ".zcxi") || suffix(name, ".zcia");
+}
 bool gui_is_vpk(const char* name) { return suffix(name, ".vpk"); }
 bool gui_is_gba(const char* name) { return suffix(name, ".gba"); }
 bool gui_is_dump(const char* name) {
@@ -246,7 +253,8 @@ static size_t addons_of(const char* path, GuiGames* addons) {
         /* <game>_<its ID>_data: a DLC's record, or an update's beside its program */
         bool listed = n > 5 && !strcmp(names[i] + n - 5, "_data") && snx_is_dir(data);
         if (listed) stem[n - 5] = 0;
-        listed = listed && snx_addon_name(leaf, stem, &id);
+        /* another program of a collection's is no add-on: its game plays it (gui_game_programs) */
+        listed = listed && snx_addon_name(leaf, stem, &id) && snx_addon_kind(game, id) != SNX_ADDON_PROGRAM;
         if (listed && snx_addon_kind(game, id) == SNX_ADDON_UPDATE) {
 #if defined(__ANDROID__) || defined(SNX_IOS)
             char* file = snx_format("%s" GAME_CODE, stem);
@@ -341,6 +349,25 @@ size_t gui_game_mods(const char* path, char** folder, char*** names) {
         snx_free_strings(listed, count);
     free(dir);
     return count;
+}
+int gui_game_programs(const char* path, int* programs) {
+    unsigned char made[SNX_PROGRAMS_MAX];
+    char* dir;
+    const char* leaf;
+    int i, count = 0;
+    if (!gui_game_folder(path)) return 0;
+    dir = snx_dirname(path);
+    for (leaf = dir + strlen(dir); leaf > dir && leaf[-1] != '/' && leaf[-1] != '\\'; --leaf) continue;
+    snx_game_programs(dir, leaf, made);
+    for (i = 1; i < SNX_PROGRAMS_MAX; i++)
+        if (made[i]) programs[count++] = i;
+    free(dir);
+    return count;
+}
+char* gui_ready_game(const char* file, const char* games, const char* name) {
+    char *folder = file ? snx_dirname(file) : snx_path_join(games, name), *game = snx_path_join(folder, name);
+    free(folder);
+    return game;
 }
 size_t gui_game_cheats(const char* path, char** folder, char*** names) {
     char *dir, data[SNX_PATH_SIZE];

@@ -3,6 +3,7 @@
 /* What nvdrv shares with the GPU, host1x and vi: nvmap handles, the GPU's address space, and the syncpoints */
 #ifndef SNX_NVDRV_H
 #define SNX_NVDRV_H
+#include "nx/runtime/state_fns.h"
 #include "common/cpu/aarch64/cpu.h"
 #include "nx/runtime/platform/plat.h" /* PMutex, PCond */
 
@@ -21,11 +22,18 @@
 #define SYNCPT_N     128u
 
 void nv_init(void);
+/* an ioctl on fd that a restored thread makes again (svc_service_retry): the use of the fd the old one counted goes */
+void nv_ioctl_abandon(u32 fd);
 
 /* A live, allocated handle's address and size, read together under nvdrv's lock from any thread. 1, or 0 (both
    outputs 0) for a dead handle */
 int nvmap_get(u32 h, u64* addr, u32* size);
 u64 nvmap_addr_by_id(u32 id); /* 0 when no live handle has that id */
+/* A handle the runtime makes for guest memory the game gave a front end (nvn's memory pools), as the game's NVN
+   driver makes one for each pool: created and allocated at once, with one reference, its number its id. 0 when the
+   memory isn't page aligned, is past 4 GiB or no number is left. drop gives its reference back, as FREE does */
+u32 nvmap_handle_new(u64 addr, u64 size);
+void nvmap_handle_drop(u32 h);
 
 /* The guest address a GPU address maps to, 0 when its page isn't mapped */
 u64 gmmu_translate(u64 gva);
@@ -35,6 +43,14 @@ u64 gmmu_run(u64 gva, u64 max, u64* cpu);
 /* Points the pages of [gva, gva + size) at guest memory from cpu on, the renderer told (its mapping bracket): what
    nvhost-as-gpu's MapBufferEx does, and a test without the ioctls */
 void gmmu_map(u64 gva, u64 cpu, u64 size);
+/* GPU address space for a front end that maps guest memory itself (nvn's memory pools), from the allocator and
+   page table nvhost-as-gpu uses: alloc reserves size bytes at the alignment (a power of two, 0 for the allocator's
+   64 KiB) and returns their GPU address, 0 when the space is full; map points page-aligned [gva, gva + size) at guest
+   memory from cpu on; unmap clears those pages; free clears them and gives the addresses back */
+u64 gmmu_space_alloc(u64 size, u64 align);
+void gmmu_space_map(u64 gva, u64 cpu, u64 size);
+void gmmu_space_unmap(u64 gva, u64 size);
+void gmmu_space_free(u64 gva, u64 size);
 /* Each GPU range that shows guest bytes of [cpu, cpu + size), clipped to them: fn(ctx, gva, n) for the n bytes at
    gva, each mapped page once. The same guest memory is mapped at several GPU addresses, so what is known of it by one
    address holds at the others, and this finds them all from the guest side. From any thread. fn runs under the
@@ -96,22 +112,24 @@ void nv_gpu_call_after(u32 n, u32* id, const u32* val, void (*fn)(void*), void* 
    unused */
 #define NV_CHANNEL_EVENTS 4u
 
-/* an nvmap handle (nvh, by handle number). CREATE and each FROM_ID take a reference, FREE gives one back and the
-   last one ends the handle. allocated: ALLOC gave it guest memory at addr */
+/* an nvmap handle (nvh, by handle number). CREATE and each FROM_ID take a reference, FREE gives one back; a GPU
+   mapping pins it, as the console's nvmap does, and the last reference and pin ends it. allocated: ALLOC gave it guest
+   memory at addr */
 typedef struct {
     u64 addr;
     u32 size, align, heap, flags;
     u32 id;
-    u32 refs;
+    u32 refs, pins;
     int alive, allocated;
     u8 kind;
 } NvMapH;
-/* what MAP_BUFFER_EX mapped, for UNMAP_BUFFER: [gva, gva+size) maps cpu. base is the address UNMAP_BUFFER names; a
-   modify (NVHOST_AS_MAP_REMAP) or FREE_SPACE splits a mapping into pieces that keep it. va is the VA the mapping took from
-   the allocator (0 when the game placed it), given back when it is unmapped */
+/* what MAP_BUFFER_EX mapped, for UNMAP_BUFFER: [gva, gva+size) maps cpu of nvmap handle h. base is the address
+   UNMAP_BUFFER names; a modify (NVHOST_AS_MAP_REMAP) or FREE_SPACE splits a mapping into pieces that keep it. va is the
+   VA the mapping took from the allocator (0 when the game placed it), given back when it is unmapped */
 typedef struct {
     u64 gva, size, cpu;
     u64 base, va;
+    u32 h;
 } GMap;
 typedef struct {
     u64 a, e;
@@ -137,7 +155,7 @@ typedef struct {
 /* an nvhost-ctrl event slot. ev is made on first use and nvdrv keeps a reference. An armed slot is signaled once
    syncpoint id reaches thresh; armed changes under nvev_lk */
 typedef struct {
-    struct KEvent* ev;
+    u32 ev; /* its kernel object id */
     u32 id, thresh;
     int armed;
 } NvEvent;
@@ -153,7 +171,7 @@ typedef struct {
     u64 user_data; /* DEV_GPU: SET_USER_DATA's value, for GET_USER_DATA */
     /* QueryEvent's events of a channel (NV_CHANNEL_EVENTS), made on first query and never signaled: nothing here
        raises them */
-    struct KEvent* ev[NV_CHANNEL_EVENTS];
+    u32 ev[NV_CHANNEL_EVENTS];
     struct H1Ch* h1x; /* DEV_NVDEC, DEV_VIC: the fd's host1x channel (host1x_open) */
     /* the ioctls running on the fd. Close during one only marks it closed, and the last ioctl to leave releases it:
        the entry and its channel stay while an ioctl uses them, and Open doesn't hand the fd out again meanwhile */
@@ -173,9 +191,7 @@ typedef struct {
        handle past the table would be written outside it */
     u32 nvh_free[NVMAP_HANDLES];
     u32 nvh_nfree;
-    PMutex lock;
     u64* gmmu[NV_GMMU_L1]; /* gmmu[i] -> GMMU_L2_ENTRIES page entries (nvdrv.c's GMMU_PTE_*) */
-    PMutex aslock;         /* held across ioctl_as: the mappings below and the VA allocator */
     GMap* gmaps;
     u32 ngmaps, capgmaps;
     /* the GPU page table again as runs, sorted by GPU page and disjoint, changed with it (gmmu_map, gmmu_unmap: every
@@ -184,19 +200,15 @@ typedef struct {
     GRun* gruns;
     u32 ngruns, capgruns;
     GAlias alias;
-    PMutex alias_lock;
     u32 big_page_bits; /* 64K (AS_BIG_PAGE_BITS_64K) until ALLOC_AS_EX asks otherwise */
     VaRange* vafree;
     u32 nvafree, capvafree;
     int va_ready; /* the free ranges hold the whole region at first (va_init) */
     u32 syncpt[SYNCPT_IDS];
     u32 syncpt_max[SYNCPT_IDS];
-    PCond sync_cv;
-    PMutex sync_lk;
     u8 syncpt_used[SYNCPT_N];
     u8 syncpt_gpu[SYNCPT_N]; /* a GPU channel's: submissions promise its increments (syncpt_max), the GPU thread makes
                                 them (sync_lk) */
-    PMutex submit_lk;        /* a submission's promise and its place in the GPU queue, in the same order */
     /* each ctrl fd's event slots, a table of ctrl_evt taken on first use and given back with the fd, under
        nvev_lk: 1 + its index, 0 for none. As on the console, the slots are the fd's (Ryujinx's NvHostCtrlDeviceFile
        keeps them per open). A game's GPU fence waits (one fd) and its movie player (another) both use slot 0,
@@ -209,11 +221,28 @@ typedef struct {
        at once, syncpt_add_quiet's at the outermost vk_unlock, after vk_lock goes (syncpt_events). Arming clears the
        event first and does both in one hold: an increment between a separate arm and clear would signal and then
        lose its wakeup, leaving the game waiting for good. A mutex, not a spin: kevent_signal runs under it */
-    PMutex nvev_lk;
     NvFile nvf[NV_FDS];
-    /* nv_first_use's (device, ioctl) pairs, under seen_lock */
-    PMutex seen_lock;
     NvSeen seen[256];
     u32 nseen;
 } HleNvdrv;
+/* nvdrv's host side: locks and condition variables, which a save state never holds (hle.h's g_host) */
+typedef struct {
+    PMutex lock;
+    PMutex aslock; /* held across ioctl_as: the mappings below and the VA allocator */
+    PMutex alias_lock;
+    PCond sync_cv;
+    PMutex sync_lk;
+    PMutex submit_lk; /* a submission's promise and its place in the GPU queue, in the same order */
+    PMutex nvev_lk;
+    /* nv_first_use's (device, ioctl) pairs, under seen_lock */
+    PMutex seen_lock;
+} HostNvdrv;
+/* nvdrv's thread state, t_hle.nvdrv (hle.h's) */
+typedef struct {
+    /* this thread's syncpt_add_quiet moved a syncpoint: its syncpt_events checks the event slots where syncpt_add would
+       have, so the same thread takes the kernel's lock, after vk_lock goes */
+    int events_due;
+} TlsNvdrv;
+extern const StateFnTable g_nvdrv_state_fns; /* the functions a save state may hold of nvdrv.c */
+
 #endif

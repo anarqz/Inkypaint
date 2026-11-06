@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 #include "common/cpu/recompiler/llvm/ir.h"
 #include "common/cpu/aarch64/cpu.h"
+#include <stdio.h>
 
 /* A register snapshot is only valid in its owning basic block. Guest state is
    still written at every architectural store; this cache forwards IR values. */
@@ -10,9 +11,15 @@ void ir_registers_invalidate(SnxIr* ir) {
     ir->state.registers.block = NULL;
 }
 
+void ir_vectors_invalidate(SnxIr* ir) {
+    for (unsigned i = 0; i < 4; i++) ir->state.vectors.valid[i] = 0;
+    ir->state.vectors.block = NULL;
+}
+
 /* Unknown calls and aliases invalidate every cached architectural domain. */
 void ir_state_invalidate(SnxIr* ir) {
     ir_registers_invalidate(ir);
+    ir_vectors_invalidate(ir);
     ir_flags_invalidate(ir);
 }
 
@@ -30,6 +37,7 @@ static const size_t flag_offsets[4] = {offsetof(CPU, n), offsetof(CPU, z), offse
 void ir_flags_invalidate(SnxIr* ir) {
     ir->state.flags.valid = 0;
     ir->state.flags.block = NULL;
+    ir->state.flags.origin = SNX_IR_FLAGS_SOME;
 }
 
 static SnxIrFlags* flags_block(SnxIr* ir) {
@@ -38,6 +46,7 @@ static SnxIrFlags* flags_block(SnxIr* ir) {
     if (flags->block != block) {
         flags->valid = 0;
         flags->block = block;
+        flags->origin = SNX_IR_FLAGS_SOME;
     }
     return flags;
 }
@@ -61,6 +70,16 @@ static void flags_commit(SnxIr* ir, LLVMValueRef n, LLVMValueRef z, LLVMValueRef
         flags->value[i] = bits;
     }
     flags->valid = 15;
+    flags->origin = SNX_IR_FLAGS_SOME;
+}
+
+static void flags_origin(SnxIr* ir, unsigned origin, LLVMValueRef left, LLVMValueRef right) {
+    if (ir->dump_active)
+        fprintf(stderr, "IR flags pc %llx block %s origin %u\n", (unsigned long long)ir->dump_instruction_pc,
+                LLVMGetBasicBlockName(LLVMGetInsertBlock(ir->b)), origin);
+    ir->state.flags.origin = origin;
+    ir->state.flags.left = left;
+    ir->state.flags.right = right;
 }
 
 LLVMValueRef ir_flags_adds(SnxIr* ir, unsigned bits, LLVMValueRef a, LLVMValueRef b, LLVMValueRef cin) {
@@ -75,6 +94,7 @@ LLVMValueRef ir_flags_adds(SnxIr* ir, unsigned bits, LLVMValueRef a, LLVMValueRe
     LLVMValueRef overflow =
         LLVMBuildAnd(ir->b, LLVMBuildNot(ir->b, LLVMBuildXor(ir->b, a, b, ""), ""), LLVMBuildXor(ir->b, a, r, ""), "");
     flags_commit(ir, n, z, ir_bool32(ir, cf), LLVMBuildLShr(ir->b, overflow, sign, ""));
+    if (LLVMIsAConstantInt(cin) && !LLVMConstIntGetZExtValue(cin)) flags_origin(ir, SNX_IR_FLAGS_ADD, a, b);
     return r;
 }
 
@@ -86,6 +106,7 @@ LLVMValueRef ir_flags_subs(SnxIr* ir, unsigned bits, LLVMValueRef a, LLVMValueRe
     flags_commit(ir, LLVMBuildLShr(ir->b, r, sign, ""),
                  ir_bool32(ir, LLVMBuildICmp(ir->b, LLVMIntEQ, r, LLVMConstNull(type), "")),
                  ir_bool32(ir, LLVMBuildICmp(ir->b, LLVMIntUGE, a, b, "")), LLVMBuildLShr(ir->b, overflow, sign, ""));
+    flags_origin(ir, SNX_IR_FLAGS_SUB, a, b);
     return r;
 }
 
@@ -93,6 +114,7 @@ void ir_flags_logic(SnxIr* ir, LLVMValueRef value, unsigned bits) {
     flags_commit(ir, LLVMBuildLShr(ir->b, value, LLVMConstInt(LLVMTypeOf(value), bits - 1, 0), ""),
                  ir_bool32(ir, LLVMBuildICmp(ir->b, LLVMIntEQ, value, LLVMConstNull(LLVMTypeOf(value)), "")),
                  ir_i32(ir, 0), ir_i32(ir, 0));
+    flags_origin(ir, SNX_IR_FLAGS_LOGIC, value, NULL);
 }
 
 void ir_flags_set_nzcv(SnxIr* ir, LLVMValueRef nzcv) {
@@ -103,10 +125,52 @@ void ir_flags_set_nzcv(SnxIr* ir, LLVMValueRef nzcv) {
     flags_commit(ir, n, z, c, LLVMBuildAnd(ir->b, nzcv, one, ""));
 }
 
+/* Condition code (cond >> 1, but AL) on flags a compare gave, as an i1 of that compare: NULL for VS of SUB and ADD
+   and the ones of ADD a variable needs the overflow for. CMN with a constant k other than 0 and the most negative
+   value gives the four flags of CMP with -k (its carry is a + k >= 2^n, so a >= -k; its overflow that of the same
+   sum), and ANDS those of CMP of its result with 0, but for C, which ANDS clears */
+static LLVMValueRef origin_cond(SnxIr* ir, const SnxIrFlags* flags, unsigned code) {
+    LLVMValueRef left = flags->left, right = flags->right;
+    LLVMTypeRef type = LLVMTypeOf(left);
+    unsigned origin = flags->origin, bits = LLVMGetIntTypeWidth(type);
+    static const LLVMIntPredicate sub[7] = {LLVMIntEQ, LLVMIntUGE, LLVMIntSLT, 0, LLVMIntUGT, LLVMIntSGE, LLVMIntSGT};
+    LLVMValueRef zero = LLVMConstNull(type);
+    if (origin == SNX_IR_FLAGS_ADD && LLVMIsAConstantInt(right)) {
+        SnxU64 k = LLVMConstIntGetZExtValue(right), top = (SnxU64)1 << (bits - 1);
+        if (k != 0 && k != top) {
+            origin = SNX_IR_FLAGS_SUB;
+            right = LLVMConstNeg(right);
+        }
+    }
+    switch (origin) {
+        case SNX_IR_FLAGS_SUB:
+            if (code == 3) return NULL;
+            if (code == 2) return LLVMBuildICmp(ir->b, LLVMIntSLT, LLVMBuildSub(ir->b, left, right, ""), zero, "");
+            return LLVMBuildICmp(ir->b, sub[code], left, right, "");
+        case SNX_IR_FLAGS_ADD: {
+            LLVMValueRef r = LLVMBuildAdd(ir->b, left, right, "");
+            if (code == 0) return LLVMBuildICmp(ir->b, LLVMIntEQ, r, zero, "");
+            if (code == 1) return LLVMBuildICmp(ir->b, LLVMIntULT, r, left, ""); /* the carry out */
+            if (code == 2) return LLVMBuildICmp(ir->b, LLVMIntSLT, r, zero, "");
+            return NULL;
+        }
+        case SNX_IR_FLAGS_LOGIC:
+            if (code == 1 || code == 3 || code == 4) return LLVMConstInt(ir->t_i1, 0, 0); /* C and V are 0 */
+            if (code == 2) return LLVMBuildICmp(ir->b, LLVMIntSLT, left, zero, "");
+            return LLVMBuildICmp(ir->b, sub[code], left, zero, "");
+        default: return NULL;
+    }
+}
+
 LLVMValueRef ir_flags_cond(SnxIr* ir, unsigned cond) {
     unsigned code = cond >> 1;
     if (code == 7) return ir_i32(ir, 1);
     LLVMValueRef r, z, c, n, v;
+    SnxIrFlags* flags = flags_block(ir);
+    if (flags->origin != SNX_IR_FLAGS_SOME && (r = origin_cond(ir, flags, code)) != NULL) {
+        if (cond & 1) r = LLVMBuildNot(ir->b, r, "");
+        return ir_bool32(ir, r);
+    }
     switch (code) {
         case 0: r = LLVMBuildICmp(ir->b, LLVMIntNE, ir_flag_read(ir, 1), ir_i32(ir, 0), ""); break;
         case 1: r = LLVMBuildICmp(ir->b, LLVMIntNE, ir_flag_read(ir, 2), ir_i32(ir, 0), ""); break;
@@ -170,6 +234,7 @@ void ir_cpu_store(SnxIr* ir, LLVMValueRef value, size_t offset) {
         if (offset == flag_offsets[i]) ir_flags_invalidate(ir);
     /* Flag and FP-state stores cannot change the disjoint GPR array. */
     if (offset >= offsetof(CPU, x) && offset < offsetof(CPU, x) + sizeof(((CPU*)0)->x)) ir_registers_invalidate(ir);
+    if (offset >= offsetof(CPU, v) && offset < offsetof(CPU, v) + sizeof(((CPU*)0)->v)) ir_vectors_invalidate(ir);
     ir_tag_cpu(ir, LLVMBuildStore(ir->b, value, ir_cpu(ir, offset)));
 }
 
@@ -200,7 +265,7 @@ void ir_setx(SnxIr* ir, unsigned n, LLVMValueRef value) {
     if (n != 31) ir_set_x(ir, n, value);
 }
 LLVMValueRef ir_vd(SnxIr* ir, unsigned n, unsigned lane) {
-    return ir_guest_order(ir, ir_cpu_load(ir, ir->t_i64, ir_off_v(n) + 8 * (size_t)lane));
+    return ir_ve(ir, n, 3, lane);
 }
 void ir_set_vd(SnxIr* ir, unsigned n, unsigned lane, LLVMValueRef value) {
     ir_cpu_store(ir, ir_guest_order(ir, ir_u64(ir, value)), ir_off_v(n) + 8 * (size_t)lane);
@@ -209,7 +274,20 @@ static LLVMTypeRef lane_type(SnxIr* ir, unsigned size) {
     return size == 0 ? ir->t_i8 : size == 1 ? ir->t_i16 : size == 2 ? ir->t_i32 : ir->t_i64;
 }
 LLVMValueRef ir_ve(SnxIr* ir, unsigned n, unsigned size, unsigned index) {
-    return ir_guest_order(ir, ir_cpu_load(ir, lane_type(ir, size), ir_off_v(n) + ((size_t)index << size)));
+    if (index || size >= 4)
+        return ir_guest_order(ir, ir_cpu_load(ir, lane_type(ir, size), ir_off_v(n) + ((size_t)index << size)));
+    SnxIrVectorCache* cache = &ir->state.vectors;
+    LLVMBasicBlockRef block = LLVMGetInsertBlock(ir->b);
+    if (cache->block != block) {
+        ir_vectors_invalidate(ir);
+        cache->block = block;
+    }
+    uint32_t bit = (uint32_t)1 << n;
+    if (!(cache->valid[size] & bit)) {
+        cache->low[n][size] = ir_guest_order(ir, ir_cpu_load(ir, lane_type(ir, size), ir_off_v(n)));
+        cache->valid[size] |= bit;
+    }
+    return cache->low[n][size];
 }
 void ir_set_ve(SnxIr* ir, unsigned n, unsigned size, unsigned index, LLVMValueRef value) {
     ir_cpu_store(ir, ir_guest_order(ir, ir_cast(ir, value, lane_type(ir, size), 0)),
@@ -221,7 +299,7 @@ void ir_set_pc(SnxIr* ir, LLVMValueRef value) { ir_cpu_store(ir, value, offsetof
 /* ---- guest memory ---- */
 
 LLVMValueRef ir_guest_order(SnxIr* ir, LLVMValueRef value) {
-    LLVMTypeRef type = LLVMTypeOf(value), lane = type, integer;
+    LLVMTypeRef type = LLVMTypeOf(value), lane = type;
     unsigned bits;
     if (!ir->big_endian) return value;
     if (LLVMGetTypeKind(type) == LLVMVectorTypeKind) lane = LLVMGetElementType(type);
@@ -236,7 +314,7 @@ LLVMValueRef ir_guest_order(SnxIr* ir, LLVMValueRef value) {
     if (LLVMGetTypeKind(lane) == LLVMIntegerTypeKind)
         return ir_intrinsic(ir, "llvm.bswap", type, &value, 1);
     /* a floating lane: swapped as the integer of its width (a lane-for-lane bitcast either way) */
-    integer = LLVMIntTypeInContext(ir->ctx, bits);
+    LLVMTypeRef integer = LLVMIntTypeInContext(ir->ctx, bits);
     if (type != lane) integer = LLVMVectorType(integer, LLVMGetVectorSize(type));
     value = LLVMBuildBitCast(ir->b, value, integer, "");
     value = ir_intrinsic(ir, "llvm.bswap", integer, &value, 1);
@@ -247,47 +325,53 @@ LLVMValueRef ir_mp(SnxIr* ir, LLVMValueRef address) {
     LLVMValueRef index = ir_u64(ir, address);
     return LLVMBuildGEP2(ir->b, ir->t_i8, ir->M, &index, 1, "");
 }
-static LLVMTypeRef int_type(SnxIr* ir, unsigned bits) { return LLVMIntTypeInContext(ir->ctx, bits); }
 /* Guest addresses carry no alignment the host may rely on: the C dereferences of RDn/WRn compile to the same plain
    x86 moves as these align-1 accesses */
-/* Every guest access is volatile: it happens exactly as the guest wrote it, as on the hardware. LLVM may otherwise
-   hoist a load out of a loop that polls memory another thread writes (a relaxed atomic is a plain LDR), or sink a
-   store out of one, now that the alias scopes let it move everything else */
+/* A guest access is volatile only under the setting volatile_memory (snx_ir_volatile_memory): otherwise LLVM may
+   merge two loads of one address, forward a store to a load or drop a store written over, between the barriers and
+   atomics, which are fences and seq_cst accesses. The ARMv8 memory model allows all of that: a load may return what
+   an earlier one of the same address did, and stores may coalesce. A loop that polls memory another thread writes (a
+   relaxed atomic is a plain LDR) keeps its load: every backward branch in a function polls (ir_codegen.c's poll),
+   whose compiler barrier no load or store crosses, so LLVM hoists no load out of the loop and sinks no store (the
+   call on the poll's cold path alone isn't enough: GVN moves the load onto that path); a loop through other
+   functions has their calls */
 LLVMValueRef ir_rd(SnxIr* ir, LLVMValueRef address, unsigned bits) {
-    LLVMValueRef load = LLVMBuildLoad2(ir->b, int_type(ir, bits), ir_mp(ir, address), "");
+    LLVMValueRef load = LLVMBuildLoad2(ir->b, ir_int_type(ir, bits), ir_mp(ir, address), "");
     LLVMSetAlignment(load, 1);
-    LLVMSetVolatile(load, 1);
+    LLVMSetVolatile(load, snx_ir_volatile());
     return ir_guest_order(ir, ir_tag_guest(ir, load));
 }
 LLVMValueRef ir_rd_bytes(SnxIr* ir, LLVMValueRef address, unsigned bytes) {
     LLVMValueRef load = LLVMBuildLoad2(ir->b, LLVMVectorType(ir->t_i8, bytes), ir_mp(ir, address), "");
     LLVMSetAlignment(load, 1);
-    LLVMSetVolatile(load, 1);
+    LLVMSetVolatile(load, snx_ir_volatile());
     return ir_tag_guest(ir, load);
 }
 void ir_wr_bytes(SnxIr* ir, LLVMValueRef address, LLVMValueRef value) {
     LLVMValueRef store = LLVMBuildStore(ir->b, value, ir_mp(ir, address));
     LLVMSetAlignment(store, 1);
-    LLVMSetVolatile(store, 1);
+    LLVMSetVolatile(store, snx_ir_volatile());
     ir_tag_guest(ir, store);
 }
 void ir_wr(SnxIr* ir, LLVMValueRef address, unsigned bits, LLVMValueRef value) {
     LLVMValueRef pointer = ir_mp(ir, address);
-    LLVMValueRef store = LLVMBuildStore(ir->b, ir_guest_order(ir, ir_cast(ir, value, int_type(ir, bits), 0)), pointer);
+    LLVMValueRef store =
+        LLVMBuildStore(ir->b, ir_guest_order(ir, ir_cast(ir, value, ir_int_type(ir, bits), 0)), pointer);
     LLVMSetAlignment(store, 1);
-    LLVMSetVolatile(store, 1);
+    LLVMSetVolatile(store, snx_ir_volatile());
     ir_tag_guest(ir, store);
 }
 /* __atomic_load_n/__atomic_store_n on T* (cpu.h LDACQ/STREL): seq_cst, naturally aligned as the C type says */
 LLVMValueRef ir_ldacq(SnxIr* ir, LLVMValueRef address, unsigned bits) {
-    LLVMValueRef load = LLVMBuildLoad2(ir->b, int_type(ir, bits), ir_mp(ir, address), "");
+    LLVMValueRef load = LLVMBuildLoad2(ir->b, ir_int_type(ir, bits), ir_mp(ir, address), "");
     LLVMSetOrdering(load, LLVMAtomicOrderingSequentiallyConsistent);
     LLVMSetAlignment(load, bits / 8);
     return ir_guest_order(ir, ir_tag_guest(ir, load));
 }
 void ir_strel(SnxIr* ir, LLVMValueRef address, unsigned bits, LLVMValueRef value) {
     LLVMValueRef pointer = ir_mp(ir, address);
-    LLVMValueRef store = LLVMBuildStore(ir->b, ir_guest_order(ir, ir_cast(ir, value, int_type(ir, bits), 0)), pointer);
+    LLVMValueRef store =
+        LLVMBuildStore(ir->b, ir_guest_order(ir, ir_cast(ir, value, ir_int_type(ir, bits), 0)), pointer);
     LLVMSetOrdering(store, LLVMAtomicOrderingSequentiallyConsistent);
     LLVMSetAlignment(store, bits / 8);
     ir_tag_guest(ir, store);

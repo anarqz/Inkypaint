@@ -6,7 +6,9 @@
    the game's dump read in place), save data, the SD card and the system archives */
 #include "nx/hle/filesystem/fs.h"
 #include "nx/hle/filesystem/fs_tree.h"
+#include "common/utilities/mii_model.h"
 #include "nx/runtime/main.h"
+#include "nx/runtime/state_io.h"
 #include "nx/runtime/options.h"
 #include "nx/hle/services/services.h"
 #include "nx/hle/services/services_int.h"
@@ -25,6 +27,7 @@
 #include "common/utilities/mods.h"
 #include "common/utilities/patches.h"
 #include "nx/runtime/inkypaint_heapscale.h"
+#include "common/utilities/ini_lines.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,14 +106,20 @@ static SnxU64 game_title(void) {
     SnxU64 id = 0;
     return snx_title_parse(g_gamename, &id) ? id : 0;
 }
-/* dump opened as snx_dump_open takes it (base, addon, either NULL) and each container mapped read-only for the whole
-   run: the base's into base_map, the add-on's into addon_map. Ends the run on a dump that cannot be read */
+/* dump opened as snx_dump_open takes it (base, addon, either NULL; index the program of the application this is,
+   g_program) and each container mapped read-only for the whole
+   run: the base's into base_map, the add-on's into addon_map. Ends the run on a dump that cannot be read, and on one
+   whose keys the keys file lacks, which would read as garbage: no ExeFS, its modules missing */
 static void dump_map(SnxDump* dump, PFileMap* base_map, PFileMap* addon_map, const char* base, const char* addon,
-                     const char* keys, const char* title_keys, const char* repo) {
+                     int index, const char* keys, const char* title_keys, const char* repo) {
     snx_hac_on_exit(dump_exit, NULL);
-    if (snx_dump_open(dump, base, addon, keys, title_keys, repo, 0))
+    if (snx_dump_open(dump, base, addon, index, keys, title_keys, repo, 0))
         fatal("Could not read the game's dump %s, which it reads its files from: the line before says why",
               addon ? addon : base);
+    if ((dump->program.found && snx_nca_keys(dump, &dump->program, "The game's Program NCA")) ||
+        (dump->patch.found && snx_nca_keys(dump, &dump->patch, "The update's Program NCA")) ||
+        (dump->aoc.found && snx_nca_keys(dump, &dump->aoc, "The DLC's Data NCA")))
+        fatal("A dump the game reads in place needs keys its keys file does not have: the line before says which");
     if (base && (plat_file_map_sized(base_map, base, snx_file_size(base)) ||
                  snx_hac_map(dump->hac, dump->base, base_map->data, base_map->size)))
         fatal("Could not map the game's dump %s", base);
@@ -118,6 +127,21 @@ static void dump_map(SnxDump* dump, PFileMap* base_map, PFileMap* addon_map, con
                   snx_hac_map(dump->hac, dump->update, addon_map->data, addon_map->size)))
         fatal("Could not map the add-on's dump %s", addon);
     snx_hac_on_exit(NULL, NULL);
+}
+
+/* the folder games/ is in, where the driver looks for the keys: g_datadir is <repo>/games/<name>/<name>_data/. In
+   repo, of g_datadir's size, which holds it: on the stack, so a fatal() while a dump is read leaves nothing allocated
+   that only the caller's frame points at */
+static void data_repo(char* repo, size_t size) {
+    char *path = snx_strdup(g_datadir), *up;
+    int i;
+    for (i = 0; i < 3; ++i) {
+        up = snx_dirname(path);
+        free(path);
+        path = up;
+    }
+    snprintf(repo, size, "%s", path);
+    free(path);
 }
 
 /* Extract dump off: a data folder without an ExeFS of its own reads its ExeFS and RomFS from the dump the
@@ -130,14 +154,14 @@ static void dump_map(SnxDump* dump, PFileMap* base_map, PFileMap* addon_map, con
    is made of the game's), and a DLC's RomFS image beside the game's files (dump_aoc). At startup, under tree.lock */
 static void dump_open(const char* keys, const char* title_keys) {
     FsNode* node;
-    char *data, *source, *folder, *games, *repo, *ini, *addon = NULL, *own, *at;
+    char *data, *source, *ini, *addon = NULL, *own, *at, repo[sizeof g_datadir];
     size_t n = strlen(g_datadir);
     int kind = g_addon ? SNX_ADDON_UPDATE : SNX_ADDON_NONE, extracted = 0;
     if (kind != SNX_ADDON_NONE) { /* its extraction, laid over the game's (fs_init), else its dump */
         at = snx_format("%sexefs", g_addondir);
         extracted = snx_is_dir(at);
         free(at);
-        own = snx_format("%s%s.ini", g_confdir, g_exename);
+        own = snx_format("%s%s.ini", g_confdir, g_addonrec); /* the update's own record, its programs' too */
         addon = extracted ? NULL : snx_ini_value(own, "source");
         if (!extracted && (!addon || !snx_is_file(addon)))
             fatal("The update %s can't be read: its settings %s name %s. Play its dump again to record it", g_exename,
@@ -155,10 +179,7 @@ static void dump_open(const char* keys, const char* title_keys) {
     }
     data[n - 5] = 0;
     source = g_settings.game_dump[0] ? snx_strdup(g_settings.game_dump) : snx_format("%s.source", data);
-    folder = snx_dirname(data);
     free(data);
-    games = snx_dirname(folder);
-    repo = snx_dirname(games);
     if (!snx_is_file(source)) {
         ini = snx_absolute(ini_file()); /* a game beside its .ini runs in its folder: "./Game.ini" */
         /* the loader also takes the main module from the data folder's root, as older versions put it */
@@ -176,19 +197,21 @@ static void dump_open(const char* keys, const char* title_keys) {
                  g_datadir, ini ? ini : ini_file(), source);
         free(ini);
         free(source);
-        free(folder);
-        free(games);
-        free(repo);
         goto done;
     }
+    data_repo(repo, sizeof repo);
     /* an update over the game: both in one hactool, its Patch RomFS reading the game's */
-    dump_map(&g_hle.fs.dump, &g_hle.fs.dmap, &g_hle.fs.amap, source,
-             kind == SNX_ADDON_UPDATE ? addon : NULL, keys, title_keys, repo);
+    dump_map(&g_hle.fs.dump, &g_hle.fs.dmap, &g_hle.fs.amap, source, kind == SNX_ADDON_UPDATE ? addon : NULL, g_program,
+             keys, title_keys, repo);
     snx_hac_on_exit(dump_exit, NULL);
     g_hle.fs.dfs = snx_dump_fs(&g_hle.fs.dump);
     if (!g_hle.fs.dfs) fatal("Could not read the game's program in its dump %s: the line before says why", source);
     snx_hac_on_exit(NULL, NULL);
-    pm_init(&g_hle.fs.dlock);
+    pm_init(&g_host.fs.dlock);
+    if (g_program)
+        LOG("fs: program %d of the application read from the dump%s %s (its %d programs; %.1f MB mapped)\n", g_program,
+            kind == SNX_ADDON_UPDATE ? ", its update's patch of it over the game's," : "", source,
+            g_hle.fs.dump.programs, (double)(g_hle.fs.dmap.size + g_hle.fs.amap.size) / 1048576.0);
     if (kind == SNX_ADDON_UPDATE) {
         LOG("fs: ExeFS and RomFS read from the update %s over the game's dump %s (%.1f MB mapped)\n", addon, source,
             (double)(g_hle.fs.dmap.size + g_hle.fs.amap.size) / 1048576.0);
@@ -198,9 +221,6 @@ static void dump_open(const char* keys, const char* title_keys) {
         LOG("fs: ExeFS and RomFS read from the dump %s (%.1f MB mapped)\n", source,
             (double)g_hle.fs.dmap.size / 1048576.0);
     free(source);
-    free(folder);
-    free(games);
-    free(repo);
 done:
     free(addon);
 }
@@ -213,13 +233,8 @@ done:
 static void dlcs_open(const char* keys, const char* title_keys) {
     SnxAddon* ids = malloc(SNX_ADDONS_MAX * sizeof *ids);
     size_t count, i;
-    char *data = snx_strdup(g_datadir), *folder, *games, *repo;
-    size_t n = strlen(data);
-    /* g_datadir is <repo>/games/<name>/<name>_data/ */
-    while (n > 1 && (data[n - 1] == '/' || data[n - 1] == '\\')) data[--n] = 0;
-    folder = snx_dirname(data);
-    games = snx_dirname(folder);
-    repo = snx_dirname(games);
+    char repo[sizeof g_datadir];
+    data_repo(repo, sizeof repo);
     if (!ids) fatal("Out of memory for the game's DLCs");
 #ifdef SNX_IOS_AOT_ONLY
     char* manifest = snx_path_join(inkypaint_ios_assets(), "dlc.ini");
@@ -259,7 +274,7 @@ static void dlcs_open(const char* keys, const char* title_keys) {
                  "again to record it\n",
                  text, ini, dump ? "a dump that is not there" : "no dump (source=)");
         else {
-            dump_map(&aoc->dump, NULL, &aoc->map, NULL, dump, keys, title_keys, repo);
+            dump_map(&aoc->dump, NULL, &aoc->map, NULL, dump, 0, keys, title_keys, repo);
             snx_hac_on_exit(dump_exit, NULL);
             aoc->fs = snx_dump_aoc_fs(&aoc->dump);
             if (!aoc->fs) fatal("Could not read the DLC in its dump %s: the line before says why", dump);
@@ -276,12 +291,8 @@ static void dlcs_open(const char* keys, const char* title_keys) {
         free(ini);
         free(dump);
     }
-    if (g_hle.fs.naocs && !g_hle.fs.dfs) pm_init(&g_hle.fs.dlock); /* dump_open, before this, made it for the game */
+    if (g_hle.fs.naocs && !g_hle.fs.dfs) pm_init(&g_host.fs.dlock); /* dump_open, before this, made it for the game */
     free(ids);
-    free(data);
-    free(folder);
-    free(games);
-    free(repo);
 }
 
 /* The mods played (common/utilities/mods.h), from the game's mods folder, which the data folder's index leaves out:
@@ -291,20 +302,23 @@ static void dlcs_open(const char* keys, const char* title_keys) {
    ExeFS, which its code was made from, a line saying so. A mod whose files can't be indexed is left out, said. At
    startup, under tree.lock */
 static void mods_open(void) {
-    char *folder = snx_mods_folder(g_datadir), *stamp = snx_mods_stamp(folder, g_settings.game_mods_off), **romfs;
+    char *folder = snx_mods_folder(g_datadir), **romfs;
+    char* own = snx_program_own_mods(g_exedir[0] ? g_exedir : ".", g_gamename, g_program); /* Eden's load/<its ID>/ */
+    char* stamp = snx_mods_stamp_of(folder, own, g_settings.game_mods_off);
     char path[sizeof g_exedir + sizeof g_exename + 8], *built, *recorded;
     size_t count, i, size = 0;
     inkypaint_heapscale_graft(); /* the heap budgets of a larger render scale, laid under the mods */
     snprintf(path, sizeof path, "%s%s.abi", g_exedir, g_exename);
     built = (char*)snx_read_file(path, &size);
+    if (built) built[snx_game_stamp_size(built, size)] = 0; /* the made line after it says how, not with what */
     recorded = built ? strstr(built, " mods ") : NULL;
     recorded = recorded ? recorded + 6 : "";
     if (!strcmp(recorded, stamp)) {
         g_hle.fs.nmexefs =
-            snx_mods_exefs(folder, g_settings.game_mods_off, &g_hle.fs.mexefs_names, &g_hle.fs.mexefs_paths);
+            snx_mods_exefs_of(folder, own, g_settings.game_mods_off, &g_hle.fs.mexefs_names, &g_hle.fs.mexefs_paths);
         for (i = 0; i < g_hle.fs.nmexefs; i++)
             LOG("fs: exefs/%s from the mod's %s\n", g_hle.fs.mexefs_names[i], g_hle.fs.mexefs_paths[i]);
-        g_hle.fs.npatches = snx_mods_patches(folder, g_settings.game_mods_off, &g_hle.fs.patches);
+        g_hle.fs.npatches = snx_mods_patches_of(folder, own, g_settings.game_mods_off, &g_hle.fs.patches);
     } else if (stamp[0])
         WARN("fs: the mods played replace ExeFS files, and the program was recompiled with %s: it runs the ExeFS it "
              "was made from until it is recompiled, which playing it from the launcher does\n",
@@ -312,7 +326,7 @@ static void mods_open(void) {
     else
         WARN("fs: the program was recompiled with ExeFS files of mods not played now: recompile it, which playing it "
              "from the launcher does\n");
-    count = snx_mods_played(folder, g_settings.game_mods_off, "romfs", &romfs);
+    count = snx_mods_played_of(folder, own, g_settings.game_mods_off, "romfs", &romfs);
     for (i = 0; i < count; i++) {
         char name[32];
         FsTreeResult r;
@@ -342,6 +356,7 @@ static void mods_open(void) {
     snx_free_strings(sd, count);
     free(built);
     free(stamp);
+    free(own);
     free(folder);
 }
 
@@ -365,17 +380,19 @@ static u8* dump_exefs(const char* path, u64* size) {
     size_t count, i;
     u8* data;
     int failed;
+    char why[256] = {0};
     if (!g_hle.fs.dfs || strncmp(path, "exefs/", 6)) return NULL;
     count = snx_hac_fs_files(g_hle.fs.dfs, &files);
     for (i = 0; i < count && strcmp(files[i].name, path + 6); i++) continue;
     if (i == count || files[i].size > SIZE_MAX) return NULL;
     data = malloc(files[i].size ? (size_t)files[i].size : 1);
     if (!data) return NULL;
-    pm_lock(&g_hle.fs.dlock);
+    pm_lock(&g_host.fs.dlock);
     failed = snx_hac_fs_read(g_hle.fs.dfs, i, 0, data, (size_t)files[i].size);
-    pm_unlock(&g_hle.fs.dlock);
+    if (failed) snprintf(why, sizeof why, "%s", snx_hac_message());
+    pm_unlock(&g_host.fs.dlock);
     if (failed) {
-        WARN("fs: could not read %s from the game's dump\n", path);
+        WARN("fs: could not read %s from the game's dump (hactool: %s)\n", path, why[0] ? why : "no reason given");
         free(data);
         return NULL;
     }
@@ -389,13 +406,13 @@ u8* fs_html_document(const char* path, u64* size) {
     if (!g_hle.fs.dfs) return NULL;
     full = snx_format("html-document/%s", path);
     if (!full) return NULL;
-    pm_lock(&g_hle.fs.dlock);
+    pm_lock(&g_host.fs.dlock);
     if (!g_hle.fs.html_tried) { /* opened when a page is first asked for, and kept, as the program's is */
         g_hle.fs.html_tried = 1;
         g_hle.fs.hfs = snx_dump_html_fs(&g_hle.fs.dump);
     }
     if (g_hle.fs.hfs) data = snx_romfs_file(g_hle.fs.hfs, full, &n);
-    pm_unlock(&g_hle.fs.dlock);
+    pm_unlock(&g_host.fs.dlock);
     free(full);
     if (data) *size = n;
     return data;
@@ -422,9 +439,19 @@ static void overlays(void) {
         free(folder);
     }
     free(ids);
-    if (g_addon && snx_is_dir(g_addondir)) { /* the update's, on top */
+    if (g_program) { /* another program of the application: the game's own program's files are none of its */
+        for (i = 0; whole[i]; i++) {
+            char* own = snx_format("%s%s", g_addondir, whole[i]);
+            FsNode* node;
+            if (!snx_path_exists(own) && !fs_tree_lookup(&g_hle.fs.tree, NULL, whole[i], &node))
+                fs_tree_forget(&g_hle.fs.tree, whole[i]);
+            free(own);
+        }
+    }
+    if ((g_addon || g_program) && snx_is_dir(g_addondir)) { /* the update's or the program's, on top */
         r = fs_tree_overlay(&g_hle.fs.tree, g_addondir, whole, merged);
-        if (r != FS_TREE_OK) fatal("Could not index the update's files %s (error %d)", g_addondir, r);
+        if (r != FS_TREE_OK)
+            fatal("Could not index the %s's files %s (error %d)", g_addon ? "update" : "program", g_addondir, r);
     }
 }
 
@@ -443,11 +470,13 @@ void fs_init(const char* keys, const char* title_keys) {
     memcpy(g_datadir, g_hle.fs.tree.base, n);
     if (n && g_datadir[n - 1] != '/' && g_datadir[n - 1] != '\\') g_datadir[n++] = '/';
     g_datadir[n] = 0;
-    /* RomFS and ExeFS are what games read most and never change: open and map them once, for the whole run, instead
-       of opening them on demand like the save and SD card files. ExeFS first: each mapped file holds a descriptor
-       (macOS allows 61440 a process), and a game with more files than that left its executables unmapped */
+    /* RomFS and ExeFS are what games read most and never change: map them for the rest of the run, instead of opening
+       them on demand like the save and SD card files. The ExeFS and a romfs.bin at startup; a romfs/ folder's files as
+       the game first reads them (romfs_map), within the same limits: each mapped file holds a descriptor (Windows'
+       C runtime has 8192, macOS allows 61440 a process) and a mapping (many Linux systems allow 65530, which guest
+       memory needs too), and a game reads few of its files at a time (one has 304,000) */
     static const char* const shared_paths[] = {"exefs", "romfs", "romfs.bin"};
-    unsigned shared = 0, failed = 0;
+    FsShare share = {.bytes = (uint64_t)g_settings.map_limit_mb << 20, .files = (unsigned)g_settings.map_limit_files};
     pm_lock(&g_hle.fs.tree.lock);
     /* the console empties the application's temporary storage when the application is launched, and a game finds it
        empty at first use */
@@ -478,29 +507,32 @@ void fs_init(const char* keys, const char* title_keys) {
         FsNode* node;
         if (g_hle.fs.dump.patch.found) break; /* an update's, read over the game's dump: the game's files unread */
         if (fs_tree_lookup(&g_hle.fs.tree, NULL, shared_paths[i], &node)) continue;
-#if defined(_WIN32)
-        /* Windows: a RomFS folder's files are opened when the game reads them, not all here. Opening a game's tens of
-           thousands at startup (9.4 GB in one) left runs on two PCs in the background with no window, their logs
-           ending at this step: on Windows an open can wait for the antivirus to scan the file, outside this process,
-           so every file the game has was scanned before its first frame. ExeFS and a RomFS image are a few files */
-        if (node->is_dir && !strcmp(shared_paths[i], "romfs")) {
-            LOG("startup: %s files read when the game asks for them\n", shared_paths[i]);
-            r = fs_tree_seal(&g_hle.fs.tree, node);
-            if (r != FS_TREE_OK) fatal("Could not index %s%s (error %d)", g_datadir, shared_paths[i], r);
-            continue;
-        }
-#endif
-        LOG("startup: mapping %s files\n", shared_paths[i]);
-        r = fs_tree_share(&g_hle.fs.tree, node, &shared, &failed);
+        share.lazy = !strcmp(shared_paths[i], "romfs");
+        r = fs_tree_share(&g_hle.fs.tree, node, &share);
         if (r != FS_TREE_OK) fatal("Could not map %s%s (error %d)", g_datadir, shared_paths[i], r);
     }
+    g_host.fs.romfs = share; /* what is left of the limits */
+    g_host.fs.romfs.lazy = 1;
     pm_unlock(&g_hle.fs.tree.lock);
-    LOG("fs: %u RomFS/ExeFS files mapped for the whole run\n", shared);
-    if (failed) WARN("fs: %u RomFS/ExeFS files could not be mapped, they are read on demand\n", failed);
+    LOG("fs: %u RomFS/ExeFS files mapped for the whole run, %.1f MB\n", share.shared,
+        (double)share.mapped_bytes / 1048576.0);
+    if (share.skipped)
+        LOG("fs: %u RomFS/ExeFS files past map_limit_mb=%d or map_limit_files=%d are read on demand\n", share.skipped,
+            g_settings.map_limit_mb, g_settings.map_limit_files);
+    if (share.failed) WARN("fs: %u RomFS/ExeFS files could not be mapped, they are read on demand\n", share.failed);
 }
 
-/* Contents held in memory, read without the host: an injected file, or one mapped at startup */
-static int node_in_memory(const FsNode* node) { return node->is_virtual || node->fd >= 0; }
+/* Contents held in memory, read without the host: an injected file, or one mapped */
+static int node_in_memory(const FsNode* node) { return node->is_virtual || fs_tree_mapped(node); }
+/* tree.lock held: a RomFS file the game reads mapped, unless it is or the limits are reached (fs_tree_map). The first
+   file past them is said in the log */
+static void romfs_map(FsNode* node) {
+    unsigned skipped = g_host.fs.romfs.skipped;
+    if (!fs_tree_map(&g_hle.fs.tree, node, &g_host.fs.romfs) || skipped || g_host.fs.romfs.skipped == skipped) return;
+    LOG("fs: %u RomFS/ExeFS files mapped, past map_limit_mb=%d or map_limit_files=%d: the game's other files are read "
+        "on demand\n",
+        g_host.fs.romfs.shared, g_settings.map_limit_mb, g_settings.map_limit_files);
+}
 static const u8* node_memory(const FsNode* node) { return node->is_virtual ? node->virtual_data : node->map; }
 
 /* Callers hold tree.lock: content I/O is permitted only after resolving an indexed node. */
@@ -543,7 +575,7 @@ int fs_map_file(const char* path, PFileMap* map) {
     if (dump_has_exefs(path)) return -1;
     pm_lock(&g_hle.fs.tree.lock);
     if (!fs_tree_lookup(&g_hle.fs.tree, NULL, path, &node) && !node->is_dir) {
-        if (node->fd >= 0) { /* already mapped for the whole run: lend that view */
+        if (fs_tree_mapped(node)) { /* already mapped for the rest of the run: lend that view */
             map->data = node->map;
             map->size = node->size;
             map->borrowed = 1;
@@ -648,9 +680,12 @@ static void rnode_free(RNode* n) {
     }
 }
 /* dir's child named name, made where it has none. One of the other kind is replaced, everything under it gone: a mod's
-   file over the game's folder of its name, or its folder over a file */
-static RNode* rnode_child(RNode* dir, const char* name, int is_dir) {
-    RNode **at = &dir->children, *n;
+   file over the game's folder of its name, or its folder over a file. last: the child this returned before for dir
+   (NULL for none), where the search starts when name comes after it. Its callers place a folder's entries in strcmp
+   order, so each is found a step past the last, and a folder of n files is laid out in n steps, not n * n / 2 (one
+   game's folder of 75,940 took a minute at every start) */
+static RNode* rnode_child(RNode* dir, RNode* last, const char* name, int is_dir) {
+    RNode **at = last && strcmp(last->name, name) < 0 ? &last->next : &dir->children, *n;
     int c = 1;
     while (*at && (c = strcmp((*at)->name, name)) < 0) at = &(*at)->next;
     if (*at && !c) {
@@ -669,8 +704,9 @@ static RNode* rnode_child(RNode* dir, const char* name, int is_dir) {
    folders over those of the folder of its name */
 static void rnode_lay(RNode* into, const FsNode* dir) {
     const FsNode* c;
+    RNode* n = NULL;
     for (c = dir->children; c; c = c->next) {
-        RNode* n = rnode_child(into, c->name, c->is_dir);
+        n = rnode_child(into, n, c->name, c->is_dir);
         if (c->is_dir)
             rnode_lay(n, c);
         else {
@@ -836,14 +872,17 @@ static int image_read(u64 off, void* dst, u64 size, int locked, int quiet) {
         return 0;
     }
     if (g_hle.fs.dfs) {
-        pm_lock(&g_hle.fs.dlock);
+        char why[256] = {0};
+        pm_lock(&g_host.fs.dlock);
         rc = size > SIZE_MAX ? -1 : snx_hac_fs_read_romfs(g_hle.fs.dfs, off, out, (size_t)size);
-        pm_unlock(&g_hle.fs.dlock);
+        if (rc) snprintf(why, sizeof why, "%s", snx_hac_message()); /* hactool's, which the next read clears */
+        pm_unlock(&g_host.fs.dlock);
         if (rc) {
             memset(out, 0, (size_t)size);
             if (!quiet)
-                WARN("RomFS: could not read the dump at %llx (%llx bytes): the game gets zeros\n",
-                     (unsigned long long)off, (unsigned long long)size);
+                WARN("RomFS: could not read the dump at %llx (%llx bytes; hactool: %s): the read fails, its buffer "
+                     "zeroed\n",
+                     (unsigned long long)off, (unsigned long long)size, why[0] ? why : "no reason given");
         }
         return rc;
     }
@@ -882,6 +921,7 @@ static char* image_name(const u8* p, u32 length) {
    the tables don't hold */
 static int image_dir(RImage* im, u32 off, RNode* into, unsigned depth) {
     u32 child, file;
+    RNode* last = NULL;
     if (depth > ROM_DEPTH_MAX || (u64)off + ROM_DIR_ENTRY > im->dir_bytes) return -1;
     child = snx_ld_le32(im->dirs + off + 8);
     file = snx_ld_le32(im->dirs + off + 12);
@@ -901,7 +941,7 @@ static int image_dir(RImage* im, u32 off, RNode* into, unsigned depth) {
             free(name);
             return -1;
         }
-        n = rnode_child(into, name, 0);
+        n = last = rnode_child(into, last, name, 0);
         free(name);
         n->node = NULL;
         n->base = im->data + at;
@@ -917,7 +957,7 @@ static int image_dir(RImage* im, u32 off, RNode* into, unsigned depth) {
         length = snx_ld_le32(e + 20);
         if (length > im->dir_bytes - child - ROM_DIR_ENTRY || !(name = image_name(e + ROM_DIR_ENTRY, length)))
             return -1;
-        n = rnode_child(into, name, 1);
+        n = last = rnode_child(into, last, name, 1);
         free(name);
         if (image_dir(im, child, n, depth + 1)) return -1;
         child = snx_ld_le32(e + 4);
@@ -958,6 +998,25 @@ static int rnode_image(RNode* root, u64 total) {
     return rc;
 }
 
+/* The dump's RomFS image read to its last byte at startup, which a dump cut short or damaged can't give: said here, not
+   first where the game reads there. The image's size against the dump's tells nothing alone: compressed blocks and
+   blocks of zeros make an image bigger than its dump */
+static void dump_romfs_end(void) {
+    char image[32], dump[32];
+    u8 last;
+    int rc;
+    pm_lock(&g_host.fs.dlock);
+    rc = snx_hac_fs_read_romfs(g_hle.fs.dfs, g_hle.fs.rtotal - 1, &last, 1);
+    pm_unlock(&g_host.fs.dlock);
+    if (!rc) return;
+    snx_size_text(g_hle.fs.rtotal, image, sizeof image);
+    snx_size_text(g_hle.fs.dmap.size + g_hle.fs.amap.size, dump, sizeof dump);
+    WARN("RomFS: the dump's image is %s, and its last byte, at %llx, can't be read from the dump's %s (hactool: %s): "
+         "the dump is incomplete or damaged\n",
+         image, (unsigned long long)(g_hle.fs.rtotal - 1), dump,
+         snx_hac_message()[0] ? snx_hac_message() : "no reason given");
+}
+
 /* The RomFS the game reads: the game's own image, else the image made up from its romfs/ folder; with mods played, made
    up from either with the mods' romfs/ folders laid over it (mods_open grafts them as mods.<i>) */
 void romfs_init(void) {
@@ -985,12 +1044,14 @@ void romfs_init(void) {
         image = 1;
         LOG("RomFS: the update's over the game's dump, read in place (%.1f MB)\n",
             (double)g_hle.fs.rtotal / 1048576.0);
+        dump_romfs_end();
     } else if (!fs_tree_lookup(&g_hle.fs.tree, NULL, "romfs:/", &node) && node->is_dir) {
         folder = node;
     } else if (g_hle.fs.dfs && snx_hac_fs_romfs_size(g_hle.fs.dfs)) {
         g_hle.fs.rtotal = snx_hac_fs_romfs_size(g_hle.fs.dfs);
         image = 1;
         LOG("RomFS: the dump's, read in place (%.1f MB)\n", (double)g_hle.fs.rtotal / 1048576.0);
+        dump_romfs_end();
     } else if (g_hle.fs.dfs) {
         LOG("RomFS: none in the game's dump\n");
     } else {
@@ -1062,11 +1123,17 @@ static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
     if (!node) return image_read(rf->base + rel, dst, size, 0, quiet); /* the game's image's, under the mods' */
     if (!quiet && !__atomic_exchange_n(&rf->logged, 1, __ATOMIC_RELAXED))
         LOG("RomFS: reading %s (%.1f KB)\n", node->name, (double)node->size / 1024.0);
-    if (node->fd >= 0) { /* mapped for the whole run, and never changes */
+    if (fs_tree_mapped(node)) { /* mapped for the rest of the run, and never changes */
         memcpy(dst, node->map + rel, (size_t)size);
         return 0;
     }
     pm_lock(&g_hle.fs.tree.lock);
+    if (!quiet) romfs_map(node); /* the game's read: the runtime's own (the shader pass) maps nothing */
+    if (fs_tree_mapped(node)) {
+        pm_unlock(&g_hle.fs.tree.lock);
+        memcpy(dst, node->map + rel, (size_t)size);
+        return 0;
+    }
     if (node->is_virtual && node->attached) {
         memcpy(dst, node->virtual_data + rel, (size_t)size);
         pm_unlock(&g_hle.fs.tree.lock);
@@ -1219,7 +1286,43 @@ size_t fs_dlcs(const u64** ids) {
     return g_hle.fs.ndlcs;
 }
 
-static int buffer_valid(u64 addr, u64 size) { return addr <= AS_SIZE && size <= AS_SIZE - addr; }
+/* Whether [addr, addr + size) is a span the guest can hand a file system command: the range has to sit inside the
+   address space, and every block of it has to be mapped and writable. A command that names a buffer the guest never
+   reserved would otherwise let the runtime write past its reservation: one such buffer, in
+   nn::fs::RomFsFileSystem::GetRequiredWorkingMemorySize's probe of the RomFS header, faulted on Windows where the
+   page happened to be unmapped, and on Linux silently wrote over black because it was mapped. */
+static int buffer_valid(u64 addr, u64 size) {
+    u64 end = addr + size;
+    MemBlock b;
+    /* a span of no bytes needs no buffer: a read that runs past the end of a file has its length clamped to what is
+       there, and one that starts at it is clamped to none, which the console answers with success and no bytes */
+    if (end < addr || end > AS_SIZE) return 0;
+    while (addr < end) {
+        mem_query(addr, &b);
+        if (b.state == MS_FREE || b.state == MS_INACCESSIBLE || !(b.perm & PERM_W) || b.addr > addr ||
+            b.size > AS_SIZE - b.addr || b.addr + b.size <= addr)
+            return 0;
+        addr = b.addr + b.size;
+    }
+    return 1;
+}
+/* The same for a span the runtime only reads, as a path or a file's contents: the permission needed is a read one.
+   A guest maps its paths and its read buffers in whatever mode its own code asked for, and demanding a write
+   permission of a page the guest made read-only refused a command the console answers (a Card's file opened by path
+   was one). */
+static int readable_span(u64 addr, u64 size) {
+    u64 end = addr + size;
+    MemBlock b;
+    if (end < addr || end > AS_SIZE) return 0;
+    while (addr < end) {
+        mem_query(addr, &b);
+        if (b.state == MS_FREE || b.state == MS_INACCESSIBLE || !(b.perm & PERM_R) || b.addr > addr ||
+            b.size > AS_SIZE - b.addr || b.addr + b.size <= addr)
+            return 0;
+        addr = b.addr + b.size;
+    }
+    return 1;
+}
 /* 64-bit file offsets: long is 32 bits on Windows. */
 static int file_seek(FILE* f, u64 off) {
 #if defined(_WIN32)
@@ -1237,22 +1340,25 @@ static int check_transfer(i64 offset, IpcBuf buffer, i64 size) {
     R_UNLESS((i64)buffer.size >= 0 && (u64)size <= buffer.size, FS_INVALID_SIZE);
     R_SUCCEED();
 }
-static int nn_fssrv_sf_IStorage_Read(SvcObj* self, i64 offset, IpcBuf buffer, i64 size_in) {
+/* IStorage::Read's [off, off + sz) into guest memory at a, once the arguments are checked */
+static int istorage_read(SvcObj* self, u64 off, u64 sz, u64 a) {
     FileData* data = self->data;
-    u64 off = (u64)offset, sz = (u64)size_in, a = buffer.addr;
-    int rc = check_transfer(offset, buffer, size_in);
-    if (rc) return rc;
-    if (!sz) R_SUCCEED();
-    /* the reads below go through the kernel, which can't wait on memory the GPU holds: it lands first */
-    if (buffer_valid(a, sz)) own_acquire(a, sz);
+    int rc = 0;
     if (!data && self->u[0] == STORAGE_AOC) { /* a DLC's image, read in place */
         SnxHacFs* fs = g_hle.fs.aocs[self->u[1]].fs;
         u64 total = snx_hac_fs_romfs_size(fs);
         R_UNLESS(sz <= (u64)INT64_MAX - off && off <= total && sz <= total - off, FS_OUT_OF_RANGE);
         R_UNLESS(buffer_valid(a, sz) && sz <= SIZE_MAX, FS_OUT_OF_RANGE);
-        pm_lock(&g_hle.fs.dlock);
+        char why[256] = {0};
+        pm_lock(&g_host.fs.dlock);
         rc = snx_hac_fs_read_romfs(fs, off, GP(a), (size_t)sz);
-        pm_unlock(&g_hle.fs.dlock);
+        if (rc) snprintf(why, sizeof why, "%s", snx_hac_message());
+        pm_unlock(&g_host.fs.dlock);
+        if (rc)
+            WARN("fs: could not read the RomFS of the DLC %016llx in its dump at %llx (%llx bytes; hactool: %s): the "
+                 "read answers 2002-3005\n",
+                 (unsigned long long)g_hle.fs.aocs[self->u[1]].dump.aoc.title_id, (unsigned long long)off,
+                 (unsigned long long)sz, why[0] ? why : "no reason given");
         return rc ? FS_OUT_OF_RANGE : 0;
     }
     if (!data) { /* the RomFS */
@@ -1270,6 +1376,20 @@ static int nn_fssrv_sf_IStorage_Read(SvcObj* self, i64 offset, IpcBuf buffer, i6
         rc = FS_OUT_OF_RANGE;
     }
     pm_unlock(&g_hle.fs.tree.lock);
+    return rc;
+}
+static int nn_fssrv_sf_IStorage_Read(SvcObj* self, i64 offset, IpcBuf buffer, i64 size_in) {
+    u64 off = (u64)offset, sz = (u64)size_in, a = buffer.addr;
+    int rc = check_transfer(offset, buffer, size_in);
+    if (rc) return rc;
+    if (!sz) R_SUCCEED();
+    if (!buffer_valid(a, sz)) return istorage_read(self, off, sz, a); /* which refuses it */
+    /* the reads go through the kernel, which can't wait on memory the GPU holds (it lands first) nor fault on a page
+       the write tracking protects (it opens, and stays open until the read is done) */
+    own_acquire(a, sz);
+    plat_ww_open(GP(a), sz);
+    rc = istorage_read(self, off, sz, a);
+    plat_ww_close(GP(a), sz);
     return rc;
 }
 /* the read-only storages: their backend rejects Write and SetSize, after the adapter's argument checks. Flush
@@ -1300,7 +1420,8 @@ static int nn_fssrv_sf_IStorage_OperateRange(SvcObj* self, i32 operation_id, i64
 
 /* ============================================================ Indexed IFileSystem */
 static u32 read_path(IpcBuf b, char out[0x301]) {
-    R_UNLESS(b.addr && b.size && buffer_valid(b.addr, b.size), FS_DIR_UNOBTAINABLE);
+    /* the path is read, never written: it has to be mapped and readable, not writable (ldr.c's ro_readable) */
+    R_UNLESS(b.addr && b.size && readable_span(b.addr, b.size), FS_DIR_UNOBTAINABLE);
     size_t limit = b.size < 0x301 ? (size_t)b.size : 0x301;
     const char* start = (const char*)GP(b.addr);
     const char* end = memchr(start, 0, limit);
@@ -1348,17 +1469,24 @@ static int nn_fssrv_sf_IFile_Read(SvcObj* self, nn_fs_ReadOption option, i64 off
     R_UNLESS(off <= f->node->size, FS_OUT_OF_RANGE);
     if (sz > f->node->size - off) sz = f->node->size - off;
     R_UNLESS(buffer_valid(a, sz), FS_OUT_OF_RANGE);
-    own_acquire(a, sz); /* read() can't wait on memory the GPU holds: it lands first */
+    /* read() can't wait on memory the GPU holds (it lands first) nor fault on a page the write tracking protects (it
+       opens, and stays open until the read is done) */
+    own_acquire(a, sz);
+    plat_ww_open(GP(a), sz);
     SNX_ZONE_TV(z, "fs read", sz, "%s", f->node->name);
     u64 n = sz;
+    int rc = 0;
     if (node_in_memory(f->node)) {
         if (sz) memcpy(GP(a), node_memory(f->node) + off, (size_t)sz);
-    } else {
-        R_UNLESS(!file_seek(f->f, off), FS_OUT_OF_RANGE);
+    } else if (file_seek(f->f, off))
+        rc = FS_OUT_OF_RANGE;
+    else {
         clearerr(f->f);
         n = fread(GP(a), 1, (size_t)sz, f->f);
-        R_UNLESS(!ferror(f->f), FS_OUT_OF_RANGE);
+        if (ferror(f->f)) rc = FS_OUT_OF_RANGE;
     }
+    plat_ww_close(GP(a), sz);
+    if (rc) return rc;
     __atomic_add_fetch(&g_fs_bytes_read, n, __ATOMIC_RELAXED);
     *bytes_read = (i64)n;
     R_SUCCEED();
@@ -1371,7 +1499,7 @@ static int nn_fssrv_sf_IFile_Write(SvcObj* self, nn_fs_WriteOption option, i64 o
     if (!sz) return (option & 1) && f->f && fflush(f->f) ? FS_NO_SPACE : 0;
     R_UNLESS(sz <= (u64)INT64_MAX - off, FS_OUT_OF_RANGE);
     R_UNLESS((f->mode & 2) && !f->node->readonly, FS_WRITE_NOT_PERMITTED);
-    R_UNLESS(buffer_valid(a, sz), FS_OUT_OF_RANGE);
+    R_UNLESS(readable_span(a, sz), FS_OUT_OF_RANGE); /* the buffer's bytes are read out, not written into */
     if (off + sz > f->node->size && !(f->mode & 4)) R_THROW(FS_NO_APPEND);
     R_UNLESS(!file_seek(f->f, off), FS_OUT_OF_RANGE);
     own_acquire(a, sz); /* write() can't wait on memory the GPU holds: it lands first */
@@ -1429,6 +1557,7 @@ static SvcObj* file_new(FsNode* node, u32 mode, int storage, u32* rc) {
         return NULL;
     }
     /* a mapped node is readonly, so this handle only reads, from the mapping */
+    if (!(mode & 2)) romfs_map(node);
     FILE* host = node_in_memory(node) ? NULL : node_open(node, (mode & 2) ? "rb+" : "rb");
     if (!node_in_memory(node) && !host) {
         *rc = FS_NOTFOUND;
@@ -1594,6 +1723,14 @@ static int nn_fssrv_sf_IFileSystem_OpenDirectory(SvcObj* self, IpcBuf path, u32 
     *directory = dir;
     R_SUCCEED();
 }
+static void save_note_write(FsNode* root);
+/* Commit: what the game writes lands on the host as it writes it, so a save's note is all there is to do (save_note).
+   tree.lock held, as fs_disp holds it around every command */
+static int nn_fssrv_sf_IFileSystem_Commit(SvcObj* self) {
+    FsData* data = self->data;
+    if (data->noted) save_note_write(data->root);
+    R_SUCCEED();
+}
 static int nn_fssrv_sf_IFileSystem_GetFreeSpaceSize(SvcObj* self, IpcBuf path, i64* size) {
     *size = 4ll << 30;
     R_SUCCEED();
@@ -1677,56 +1814,62 @@ static void ngword2_name(u32 i, char name[32]) {
         snprintf(name, 32, "version.dat");
 }
 static u32 ngword2_file_size(u32 i) { return i < NGWORD2_AC_COUNT ? NGWORD2_AC_SIZE : 4; }
-static void ngword2_file_write(u32 i, u8* out) {
+static u32 ngword2_file_write(u32 i, u8* out) {
     memcpy(out, i < NGWORD2_AC_COUNT ? ngword2_ac : ngword2_version, ngword2_file_size(i));
+    return ngword2_file_size(i);
 }
 
-/* MiiModel, the Mii parts' shapes and textures, as a placeholder with no parts in it. The SDK's resource loader (as a
-   game links it, nn::mii::detail) reads each file whole and indexes it from its start, checking nothing of its
-   header: after 0xc bytes (a magic, NFTR for the textures and NFSR for the shapes as Eden's stand-in has them in
-   system_archive/mii_model.cpp, then a version), two arrays of a u32 per part type, each type's largest decompressed
-   part and its alignment, then a table of entries per type, {offset, decompressed size, compressed size, ...}: 28
-   bytes each from 0x64 in a texture file, 88 from 0x6c in a shape file, which two more tables follow (72 bytes per
-   hair type, then 36 per face type). A part whose decompressed size is 0 is absent and skipped, so all-nought tables
-   hold no part, and the files must be as long as the tables, or the loader reads past them */
-#define MIIMODEL_DATA_ID      0x0100000000000802ull
-#define MIIMODEL_FILES        6
-#define MIIMODEL_TEXTURE_SIZE 0x2428u  /* 0x64 + 327 entries of 28 bytes */
-#define MIIMODEL_SHAPE_SIZE   0x14dd4u /* 0x6c + 1027 entries of 88, 132 of 72, 12 of 36 */
-static void miimodel_name(u32 i, char name[32]) {
-    static const char* const names[MIIMODEL_FILES] = {"NXTextureLowLinear.dat", "NXTextureLowSRGB.dat",
-                                                      "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat",
-                                                      "ShapeHigh.dat",          "ShapeMid.dat"};
-    snprintf(name, 32, "%s", names[i]);
-}
-static u32 miimodel_file_size(u32 i) { return i < 4 ? MIIMODEL_TEXTURE_SIZE : MIIMODEL_SHAPE_SIZE; }
-static void miimodel_file_write(u32 i, u8* out) {
-    memcpy(out, i < 4 ? "NFTR" : "NFSR", 4);
-    put32(out + 4, 1);
-}
+/* MiiModel (0100000000000802) when the game's data folder has none of the player's in system/archives: the one
+   mii_model.c draws, its six files about 1 MB, made on the game's first open of it so that a game without Miis never
+   makes it */
+static u32 miimodel_file_room(u32 i) { return snx_mii_model_write(i, NULL); }
+static u32 miimodel_file_write(u32 i, u8* out) { return snx_mii_model_write(i, out); }
 
 /* a synthesized archive's files, in a RomFS laid out like romfs_build's with every file in its root folder, into m
-   (cap bytes, nought where a file's writer leaves it); gives the bytes used */
-static u64 filesrom_init(u8* m, size_t cap, u32 count, void (*file_name)(u32, char[32]), u32 (*file_size)(u32),
-                         void (*file_write)(u32, u8*), const char* what) {
+   (cap bytes, nought where a file's writer leaves it); gives the bytes used. file_room(i) is the most bytes file i
+   takes, and file_write(i, out) writes it and gives its bytes, 0 when it could not be made. A file file_same names an
+   earlier one for (file_same NULL: none) has that one's bytes, and shares them */
+#define FILESROM_MAX 64u
+static u64 filesrom_init(u8* m, size_t cap, u32 count, void (*file_name)(u32, char[32]), u32 (*file_room)(u32),
+                         u32 (*file_write)(u32, u8*), u32 (*file_same)(u32), const char* what) {
     u32 dbuckets = hcount(1), fbuckets = hcount(count);
     u64 dhash = 0x50;
     u64 dtab = dhash + (u64)dbuckets * 4;
     u64 fhash = dtab + ROM_DIR_ENTRY;
     u64 ftab = fhash + (u64)fbuckets * 4;
-    u64 fsize = 0, dsize = 0, fdata, data = 0, off = 0;
+    u64 fsize = 0, room = 0, dsize = 0, fdata, off = 0, at[FILESROM_MAX], sizes[FILESROM_MAX];
     u32 i;
     char name[32];
 
+    if (count > FILESROM_MAX)
+        fatal("%s: %u files, more than a synthesized archive holds (%u)\n", what, count, FILESROM_MAX);
     for (i = 0; i < count; i++) {
         file_name(i, name);
         fsize += entry_size(ROM_FILE_ENTRY, name);
-        dsize = (dsize + 15) & ~(u64)15;
-        dsize += file_size(i);
+        if (!file_same || file_same(i) == i) room = ((room + 15) & ~(u64)15) + file_room(i);
     }
     fdata = (ftab + fsize + 0x1FF) & ~(u64)0x1FF;
-    if (fdata + dsize > cap) fatal("%s: the synthesized archive does not fit\n", what);
-    memset(m, 0, cap);
+    if (fdata + room > cap)
+        fatal("%s: the synthesized archive takes up to %llu bytes, and has room for %llu\n", what,
+              (unsigned long long)(fdata + room), (unsigned long long)cap);
+    memset(m, 0, (size_t)(fdata + room));
+    /* the files' bytes, each right after the one before: as none takes more than its room, they fit the rooms' sum */
+    for (i = 0; i < count; i++) {
+        u32 same = file_same ? file_same(i) : i;
+        if (same != i) {
+            at[i] = at[same];
+            sizes[i] = sizes[same];
+            continue;
+        }
+        dsize = (dsize + 15) & ~(u64)15;
+        at[i] = dsize;
+        sizes[i] = file_write(i, m + fdata + at[i]);
+        if (!sizes[i]) {
+            file_name(i, name);
+            fatal("%s: %s could not be made: no memory for it\n", what, name);
+        }
+        dsize += sizes[i];
+    }
     memset(m + dhash, 0xFF, (size_t)dbuckets * 4);
     memset(m + fhash, 0xFF, (size_t)fbuckets * 4);
     /* the root folder, its files starting at table offset 0 */
@@ -1739,23 +1882,19 @@ static u64 filesrom_init(u8* m, size_t cap, u32 count, void (*file_name)(u32, ch
     put32(m + dtab + 20, 0);
     for (i = 0; i < count; i++) {
         u32 len, b;
-        u64 size = file_size(i);
         u8* e;
         file_name(i, name);
         len = (u32)strlen(name);
-        data = (data + 15) & ~(u64)15;
         e = m + ftab + off;
         put32(e, 0); /* the root folder */
         put32(e + 4, i + 1 < count ? (u32)(off + entry_size(ROM_FILE_ENTRY, name)) : ROM_NONE);
-        put64(e + 8, data);
-        put64(e + 16, size);
+        put64(e + 8, at[i]);
+        put64(e + 16, sizes[i]);
         b = rhash(0, name) % fbuckets;
         memcpy(e + 24, m + fhash + (u64)b * 4, 4);
         put32(m + fhash + (u64)b * 4, (u32)off);
         put32(e + 28, len);
         memcpy(e + ROM_FILE_ENTRY, name, len);
-        file_write(i, m + fdata + data);
-        data += size;
         off += entry_size(ROM_FILE_ENTRY, name);
     }
     put64(m, 0x50);
@@ -1768,10 +1907,18 @@ static u64 filesrom_init(u8* m, size_t cap, u32 count, void (*file_name)(u32, ch
     put64(m + 56, ftab);
     put64(m + 64, fsize);
     put64(m + 72, fdata);
-    return fdata + data;
+    return fdata + dsize;
 }
 /* save data folders, by SaveDataType */
 static const char* const g_save_kinds[] = {"system", "user", "bcat", "device", "temp", "cache", "sysbcat"};
+/* the title ID the saves are kept by: the program's own, and a collection's other program (g_program) its
+   application's, which fs_saves_init found */
+static u64 save_title(void) { return g_program ? g_host.fs.save_title : g_hle.kernel.title_id; }
+/* save_layout=global is in effect: its folder is known (fs_saves_init) and the program has a title ID of its own */
+static int save_layout_global(void) {
+    char title[17];
+    return g_host.fs.save_root[0] && strcmp(g_settings.save_layout, "game") && snx_title_text(save_title(), title);
+}
 /* An Account save is save/user.<uid>, the folder of its user (users.c). The fixed uid's (am.c's g_user_id, user 1's
    when users.ini gives it none), while it has none, is the one an older version left, played where it is and said once
    a run (docs/DEPRECATIONS.md): save/user, from before there were other users, else a nonempty save/system (earlier
@@ -1800,10 +1947,11 @@ static u32 save_user(const nn_fs_SaveDataAttribute* attribute, char* p, size_t n
         *both = 1;
         R_THROW(FS_EXISTS);
     }
-    WARN_LIMIT(1,
-               "fs: %s%s, the first user's saves, was left by an older version: this one keeps them in %s%s. The game "
-               "plays them where they are until you move the folder there (docs/DEPRECATIONS.md)\n",
-               g_datadir, old, g_datadir, p);
+    if (!save_layout_global()) /* save_layout=global says where it goes itself (save_folder) */
+        WARN_LIMIT(1,
+                   "fs: %s%s, the first user's saves, was left by an older version: this one keeps them in %s%s. The "
+                   "game plays them where they are until you move the folder there (docs/DEPRECATIONS.md)\n",
+                   g_datadir, old, g_datadir, p);
     snprintf(p, n, "%s", old);
     R_SUCCEED();
 }
@@ -1838,10 +1986,11 @@ static int nn_fssrv_sf_IFileSystemProxy_OpenDataStorageByPath(SvcObj* self, IpcB
                                                               SvcObj** storage) {
     R_THROW(RC(2, 1001));
 }
-/* index 0 is this program, the only one GetProgramIndexForAccessLog reports: its data filesystem is not here either */
+/* this program's own index (g_program, which GetProgramIndexForAccessLog reports): its data filesystem is not here
+   either; another program's is TargetNotFound */
 static int nn_fssrv_sf_IFileSystemProxy_OpenDataFileSystemWithProgramIndex(SvcObj* self, u8 program_index,
                                                                            SvcObj** filesystem) {
-    R_THROW(program_index ? RC(2, 1002) : RC(2, 1001));
+    R_THROW(program_index != g_program ? RC(2, 1002) : RC(2, 1001));
 }
 static int nn_fssrv_sf_IFileSystemProxy_OpenFileSystemWithPatch(SvcObj* self, nn_ncm_ProgramId program_id,
                                                                 nn_fs_FileSystemProxyType type, SvcObj** filesystem) {
@@ -1885,28 +2034,348 @@ static int nn_fssrv_sf_IFileSystemProxy_IsSdCardAccessible(SvcObj* self, u8* acc
     *accessible = 1;
     R_SUCCEED();
 }
-/* one program, the first: a program count of 0 doesn't happen on the console */
+/* this program's index and its application's programs: those of the dump read in place, else as many as reach its
+   index (a program count of 0 doesn't happen on the console) */
 static int nn_fssrv_sf_IFileSystemProxy_GetProgramIndexForAccessLog(SvcObj* self, u32* program_index,
                                                                     u32* program_count) {
-    *program_count = 1;
+    (void)self;
+    *program_index = (u32)g_program;
+    *program_count = (u32)(g_hle.fs.dfs && g_hle.fs.dump.programs > g_program ? g_hle.fs.dump.programs : g_program + 1);
     R_SUCCEED();
 }
-/* save/<kind>, by the attribute's SaveDataType, and an Account save its user's (save_user) */
-static int open_save(const nn_fs_SaveDataAttribute* attribute, SvcObj** filesystem) {
-    char p[64];
+/* save_layout=global: each save in one folder of every game's, the data folder's save/ (g_host.fs.save_root), apart
+   from the games as the console keeps them: an Account save in user.<uid>/<title ID>/, Device's in device/<title ID>/,
+   BCAT's in bcat/<title ID>/, cache storage in cache/<title ID>/<index>/, the system's in system/<save ID>/ and
+   sysbcat/<save ID>/. Temporary storage stays the game's, which every start empties, and so do the saves of a program
+   with no title ID of its own (a homebrew's), which would share one. Each folder is a graft of the tree: name, of host;
+   the save is in it, or in its folder sub (an index, a save ID). 0 when the save has none */
+static int save_global(const nn_fs_SaveDataAttribute* attribute, char* name, size_t name_size, char* host,
+                       size_t host_size, char* sub, size_t sub_size) {
+    char title[17], uid_text[33];
+    u8 type = attribute->type;
+    u64 uid[2];
+    sub[0] = 0;
+    if (type == 4 || !g_host.fs.save_root[0] || !snx_title_text(save_title(), title)) return 0;
+    if (type == 1) {
+        uid[0] = snx_ld_le64(attribute->uid.v);
+        uid[1] = snx_ld_le64(attribute->uid.v + 8);
+        snx_users_uid_text(uid, uid_text);
+        snprintf(name, name_size, "global-user.%s", uid_text);
+        snprintf(host, host_size, "%s/user.%s/%s", g_host.fs.save_root, uid_text, title);
+    } else if (type == 2 || type == 3 || type == 5) {
+        const char* kind = g_save_kinds[type];
+        snprintf(name, name_size, "global-%s", kind);
+        snprintf(host, host_size, "%s/%s/%s", g_host.fs.save_root, kind, title);
+        if (type == 5) snprintf(sub, sub_size, "%u", (unsigned)attribute->index);
+    } else { /* System, SystemBcat and the types sf doesn't name, which go as System */
+        const char* kind = type == 6 ? "sysbcat" : "system";
+        snprintf(name, name_size, "global-%s", kind);
+        snprintf(host, host_size, "%s/%s", g_host.fs.save_root, kind);
+        snprintf(sub, sub_size, "%016llX", (unsigned long long)attribute->system_save_data_id);
+    }
+    return 1;
+}
+/* path in the tree is a folder with something in it: a save, not one a mount made and nothing wrote */
+static int save_there(const char* path) { /* tree.lock held */
+    FsNode* node;
+    return !fs_tree_lookup(&g_hle.fs.tree, NULL, path, &node) && node->is_dir && node->children;
+}
+/* save_layout=global's folders of this title there now, grafted: a save is found then without enumerating anything
+   later. Called at startup, after the users are known */
+/* A collection's other program keeps the saves of its application, by the ID its control.nacp names their owner
+   (SaveDataOwnerId, at 0x3078), else its game's: the console's fs keeps the saves of a program of several by its
+   main program (ProgramIndexMapInfo), and every program of such an application names that one owner, so they all
+   play one save. Eden keeps one by each program's own ID */
+static void save_title_find(void) {
+    u64 size = 0, owner = 0;
+    u8* nacp;
+    if (!g_program) return;
+    nacp = fs_read_file("control.nacp", &size);
+    if (nacp && size >= 0x3080) owner = snx_ld_le64(nacp + 0x3078);
+    free(nacp);
+    g_host.fs.save_title = owner ? owner : game_title();
+    LOG("fs: program %d keeps its saves as %016llx, %s\n", g_program, (unsigned long long)g_host.fs.save_title,
+        owner ? "the owner its control.nacp names (SaveDataOwnerId)" : "its game's: its control.nacp names no owner");
+}
+void fs_saves_init(const char* root) {
+    static const u8 types[] = {2, 3, 5, 0, 6};
+    nn_fs_SaveDataAttribute a;
+    char name[64], host[FS_TREE_PATH_MAX], sub[24];
+    int i;
+    save_title_find();
+    snprintf(g_host.fs.save_root, sizeof g_host.fs.save_root, "%s", root ? root : "");
+    pm_lock(&g_hle.fs.tree.lock);
+    for (i = 0; i < g_user_count + (int)sizeof types; i++) {
+        memset(&a, 0, sizeof a);
+        if (i < g_user_count) {
+            a.type = 1;
+            snx_st_le64(a.uid.v, g_users[i].uid[0]);
+            snx_st_le64(a.uid.v + 8, g_users[i].uid[1]);
+        } else
+            a.type = types[i - g_user_count];
+        if (!save_global(&a, name, sizeof name, host, sizeof host, sub, sizeof sub) || !snx_is_dir(host)) continue;
+        FsTreeResult r = fs_tree_graft_writable(&g_hle.fs.tree, name, host);
+        if (r != FS_TREE_OK && r != FS_TREE_EXISTS) fatal("Could not index the saves in %s (error %d)", host, r);
+    }
+    pm_unlock(&g_hle.fs.tree.lock);
+}
+int fs_user_saves_take(const u64 uid[2], char (*paths)[FS_TREE_PATH_MAX], int max) {
+    char text[33], name[64], game[64];
+    FsNode* node;
+    int n = 0;
+    snx_users_uid_text(uid, text);
+    snprintf(name, sizeof name, "global-user.%s", text);
+    snprintf(game, sizeof game, "save/user.%s", text);
+    pm_lock(&g_hle.fs.tree.lock);
+    if (g_host.fs.save_root[0] && n < max) {
+        snprintf(paths[n], FS_TREE_PATH_MAX, "%s/user.%s", g_host.fs.save_root, text);
+        if (snx_is_dir(paths[n])) {
+            if (!fs_tree_lookup(&g_hle.fs.tree, NULL, name, &node)) fs_tree_forget(&g_hle.fs.tree, name);
+            n++;
+        }
+    }
+    if (n < max && !fs_tree_lookup(&g_hle.fs.tree, NULL, game, &node) && node->is_dir &&
+        !fs_tree_path(&g_hle.fs.tree, node, paths[n], FS_TREE_PATH_MAX) && !fs_tree_forget(&g_hle.fs.tree, game))
+        n++;
+    pm_unlock(&g_hle.fs.tree.lock);
+    return n;
+}
+/* The folder of the attribute's save in the tree, into p, as save_layout says: global's (save_global), game's
+   save/<kind> of the game's data folder, an Account save its user's (save_user). The other layout's while only it
+   holds the save, played where it is and said once a run; both holding one is two saves of it, which stop says and
+   the game stops for, leaving both */
+static u32 save_folder(const nn_fs_SaveDataAttribute* attribute, char* p, size_t n, char* stop, size_t stop_size) {
+    char name[64], host[FS_TREE_PATH_MAX], sub[24], global[96], game[64];
     u8 type = attribute->type;
     const char* kind = type < sizeof g_save_kinds / sizeof g_save_kinds[0] ? g_save_kinds[type] : "system";
-    int both = 0;
+    int both = 0, mine = strcmp(g_settings.save_layout, "game"), in_global, in_game;
+    FsNode* node;
     u32 rc = 0;
-    snprintf(p, sizeof p, "save/%s", kind);
+    stop[0] = 0;
+    snprintf(game, sizeof game, "save/%s", kind);
+    if (type == 1) rc = save_user(attribute, game, sizeof game, &both);
+    if (both) {
+        snprintf(stop, stop_size,
+                 "Two saves of the first user: %ssave/user, from before there were other users, and %s%s. Keep the "
+                 "one you play and move the other out of %ssave/, then start the game again",
+                 g_datadir, g_datadir, game, g_datadir);
+        return rc;
+    }
+    if (R_FAILED(rc)) return rc;
+    if (!save_global(attribute, name, sizeof name, host, sizeof host, sub, sizeof sub)) {
+        snprintf(p, n, "%s", game);
+        R_SUCCEED();
+    }
+    snprintf(global, sizeof global, "%s%s%s", name, sub[0] ? "/" : "", sub);
+    in_global = save_there(global);
+    in_game = save_there(game);
+    if (in_global && in_game) {
+        snprintf(stop, stop_size,
+                 "Two saves of this game's %s save: %s%s, each game's own, and %s%s%s, the one of every game's "
+                 "(save_layout). Keep the one you play and move the other out, then start the game again",
+                 kind, g_datadir, game, host, sub[0] ? "/" : "", sub);
+        R_SUCCEED();
+    }
+    if (mine ? in_game : in_global) {
+        unsigned bit = type < 8 ? type : 0;
+        if (!(g_host.fs.save_told >> bit & 1)) {
+            g_host.fs.save_told |= 1u << bit;
+            if (mine)
+                WARN("fs: %s%s holds this game's %s save, which save_layout=global keeps in %s%s%s. The game plays it "
+                     "where it is until you move the folder there (Settings > App > Move Old Files, "
+                     "docs/DEPRECATIONS.md)\n",
+                     g_datadir, game, kind, host, sub[0] ? "/" : "", sub);
+            else
+                WARN("fs: %s%s%s holds this game's %s save, which save_layout=game keeps in %s%s. The game plays it "
+                     "where it is until you move the folder there\n",
+                     host, sub[0] ? "/" : "", sub, kind, g_datadir, game);
+        }
+        snprintf(p, n, "%s", mine ? game : global);
+        R_SUCCEED();
+    }
+    if (!mine) {
+        snprintf(p, n, "%s", game);
+        R_SUCCEED();
+    }
+    /* global's, made now when it is not there: the folder above it first, then the graft */
+    if (fs_tree_lookup(&g_hle.fs.tree, NULL, name, &node)) {
+        char* parent = snx_strdup(host);
+        char* cut = strrchr(parent, '/');
+        if (cut) *cut = 0;
+        if (cut && snx_mkdirs(parent)) {
+            WARN("fs: could not make %s for this game's %s save\n", parent, kind);
+            free(parent);
+            R_THROW(RC(2, 1)); /* PathNotFound */
+        }
+        free(parent);
+        FsTreeResult r = fs_tree_graft_new(&g_hle.fs.tree, name, host);
+        if (r != FS_TREE_OK) {
+            WARN("fs: could not make %s for this game's %s save (error %d)\n", host, kind, r);
+            return tree_result(r);
+        }
+    }
+    snprintf(p, n, "%s", global);
+    R_SUCCEED();
+}
+/* A save's note: the program that last committed it, in <the save's folder>.version (SNX_SAVE_NOTE) beside it on the
+   host, where none of the game's mounts reaches. A game may not read a save a newer version of it wrote (an older one crashes on it),
+   so opening a save whose note names a newer version says both, and the crash reports say it again (fs_save_report).
+   An Account, Device and BCAT save have one; temporary and cache storage, the system's and the saves of a program with
+   no title ID of its own (a homebrew's) none. A save with no note says nothing until its first commit writes one */
+typedef struct {
+    u64 program;      /* the title ID that ran, an update's own */
+    u64 version;      /* its content meta's: 0 for the game's own program, SNX_NO_VERSION when not known */
+    char display[16]; /* its control data's display version */
+} SaveNote;
+/* the program that runs, as its note names it. The version: an update's from its program's name (main.c's
+   addon_init); the update's in the dump the game's program reads in place when the dump holds one, else 0; not known
+   for the game's own program extracted (an update applied to it says its version nowhere). 0 for a program with no
+   title ID of its own */
+static int save_note_now(SaveNote* note) {
+    char title[17], *c;
+    size_t k = strlen(g_gamename);
+    memset(note, 0, sizeof *note);
+    if (!snx_title_text(g_hle.kernel.title_id, title)) return 0;
+    if (g_addon) {
+        note->program = g_addon;
+        note->version = !strncmp(g_exename, g_gamename, k) && g_exename[k] == '_' ? snx_addon_version(g_exename + k + 1)
+                                                                                  : SNX_NO_VERSION;
+    } else {
+        note->program = g_hle.kernel.title_id;
+        note->version = !g_hle.fs.dfs ? SNX_NO_VERSION : g_hle.fs.dump.patch.found ? g_hle.fs.dump.version : 0;
+    }
+    am_display_version(note->display);
+    for (c = note->display; *c; c++)
+        if ((unsigned char)*c < 32 || (unsigned char)*c > 126) *c = '?'; /* one line of the note */
+    return 1;
+}
+/* the note of the save whose folder is root: its host path into path. 0, or nonzero for one past size */
+static int save_note_path(FsNode* root, char* path, size_t size) { /* tree.lock held */
+    size_t n;
+    if (fs_tree_path(&g_hle.fs.tree, root, path, size)) return 1;
+    n = strlen(path);
+    while (n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\')) path[--n] = 0;
+    if (size - n < sizeof SNX_SAVE_NOTE) return 1;
+    memcpy(path + n, SNX_SAVE_NOTE, sizeof SNX_SAVE_NOTE);
+    return 0;
+}
+/* the note at path into note: 1 when it is there and names a program, else 0 */
+static int save_note_read(const char* path, SaveNote* note) {
+    size_t size;
+    char* text = (char*)snx_read_file(path, &size);
+    char *key, *value, *end;
+    SnxIni ini;
+    memset(note, 0, sizeof *note);
+    note->version = SNX_NO_VERSION;
+    if (!text) return 0;
+    snx_ini_start(&ini, text);
+    while (snx_ini_next(&ini, &key, &value)) {
+        if (!strcmp(key, "program"))
+            snx_title_parse(value, &note->program);
+        else if (!strcmp(key, "version") && *value >= '0' && *value <= '9') {
+            unsigned long long v = strtoull(value, &end, 10);
+            if (!*end) note->version = v;
+        } else if (!strcmp(key, "display"))
+            snprintf(note->display, sizeof note->display, "%s", value);
+    }
+    free(text);
+    return note->program != 0;
+}
+/* the numbers of a display version, a run of digits each, compared in turn, a missing one as 0: 1 when a's are
+   greater than b's (1.10.0 after 1.9.2), 0 when they are the same or either has none */
+static int save_display_newer(const char* a, const char* b) {
+    char* end;
+    if (!strpbrk(a, "0123456789") || !strpbrk(b, "0123456789")) return 0;
+    for (;;) {
+        unsigned long long x = 0, y = 0;
+        a += strcspn(a, "0123456789");
+        b += strcspn(b, "0123456789");
+        if (!*a && !*b) return 0;
+        if (*a) {
+            x = strtoull(a, &end, 10);
+            a = end;
+        }
+        if (*b) {
+            y = strtoull(b, &end, 10);
+            b = end;
+        }
+        if (x != y) return x > y;
+    }
+}
+/* 1 when a is a newer version than b: by their content meta versions when both are known, else by their display
+   versions' numbers; 0 when they are the same or neither tells */
+static int save_note_newer(const SaveNote* a, const SaveNote* b) {
+    if (a->version != SNX_NO_VERSION && b->version != SNX_NO_VERSION) return a->version > b->version;
+    return save_display_newer(a->display, b->display);
+}
+/* a version as a message names it: its display version, its content meta's after it when known */
+static void save_note_name(const SaveNote* note, char* out, size_t size) {
+    if (note->version != SNX_NO_VERSION)
+        snprintf(out, size, "%s (%llu, program %016llX)", note->display, (unsigned long long)note->version,
+                 (unsigned long long)note->program);
+    else
+        snprintf(out, size, "%s (program %016llX)", note->display, (unsigned long long)note->program);
+}
+/* a save opened: said when its note names a newer version of the game than this program, once for each save and
+   version (a game opens its save again and again), and kept for the crash reports */
+static void save_note_check(FsNode* root, const char* kind) { /* tree.lock held */
+    SaveNote now, was;
+    char path[FS_TREE_PATH_MAX + sizeof SNX_SAVE_NOTE], line[sizeof g_host.fs.save_newer], a[64], b[64];
+    if (!save_note_now(&now) || save_note_path(root, path, sizeof path) || !save_note_read(path, &was)) return;
+    /* the game's, its update's, or one of its application's other programs, which play the same save */
+    if (snx_program_index(save_title(), was.program) < 0) {
+        LOG_LIMIT(4, "fs: %s names the program %016llX, not this game's %016llX: its version is not compared\n", path,
+                  (unsigned long long)was.program, (unsigned long long)save_title());
+        return;
+    }
+    if (!save_note_newer(&was, &now)) return;
+    save_note_name(&was, a, sizeof a);
+    save_note_name(&now, b, sizeof b);
+    snprintf(line, sizeof line,
+             "%.*s, this game's %s save, was last written by version %s; this program is %s: a game may not read a "
+             "save a newer version of it wrote",
+             (int)(strlen(path) - (sizeof SNX_SAVE_NOTE - 1)), path, kind, a, b);
+    if (!strcmp(line, g_host.fs.save_newer)) return;
+    snprintf(g_host.fs.save_newer, sizeof g_host.fs.save_newer, "%s", line);
+    WARN("fs: %s\n", line);
+}
+/* a save committed: its note names this program from then on (written when it named another) */
+static void save_note_write(FsNode* root) { /* tree.lock held */
+    SaveNote now;
+    char path[FS_TREE_PATH_MAX + sizeof SNX_SAVE_NOTE], text[128], why[256];
+    int n;
+    if (!save_note_now(&now)) return;
+    if (save_note_path(root, path, sizeof path)) {
+        WARN_LIMIT(4, "fs: a save's folder has a path too long for its note beside it: no note of which version wrote "
+                      "it\n");
+        return;
+    }
+    n = snprintf(text, sizeof text, "program=%016llX\n", (unsigned long long)now.program);
+    if (now.version != SNX_NO_VERSION)
+        n += snprintf(text + n, sizeof text - (size_t)n, "version=%llu\n", (unsigned long long)now.version);
+    snprintf(text + n, sizeof text - (size_t)n, "display=%s\n", now.display);
+    if (snx_write_changed(path, text, strlen(text)))
+        WARN_LIMIT(4, "fs: could not write %s, the note of which version wrote the save beside it: %s\n", path,
+                   snx_os_error(why, sizeof why));
+}
+void fs_save_report(void) {
+    if (g_host.fs.save_newer[0]) WARN("  %s\n", g_host.fs.save_newer);
+}
+/* the attribute's save, where save_folder says; an Account, BCAT or Device save noted (save_note) */
+static int open_save(const nn_fs_SaveDataAttribute* attribute, SvcObj** filesystem) {
+    char p[96], stop[FS_TREE_PATH_MAX * 2 + 512];
+    u32 rc;
+    u8 type = attribute->type;
     pm_lock(&g_hle.fs.tree.lock);
-    if (type == 1) rc = save_user(attribute, p, sizeof p, &both);
-    *filesystem = R_FAILED(rc) ? NULL : hostfs_new(p, &rc);
+    rc = save_folder(attribute, p, sizeof p, stop, sizeof stop);
+    *filesystem = R_FAILED(rc) || stop[0] ? NULL : hostfs_new(p, &rc);
+    if (*filesystem && type >= 1 && type <= 3) {
+        FsData* data = (*filesystem)->data;
+        data->noted = 1;
+        save_note_check(data->root, g_save_kinds[type]);
+    }
     pm_unlock(&g_hle.fs.tree.lock);
-    if (both)
-        fatal("Two saves of the first user: %ssave/user, from before there were other users, and %s%s. Keep the one "
-              "you play and move the other out of %ssave/, then start the game again",
-              g_datadir, g_datadir, p, g_datadir);
+    if (stop[0]) fatal("%s", stop);
     return (int)rc;
 }
 static int nn_fssrv_sf_IFileSystemProxy_OpenSaveDataFileSystem(SvcObj* self, nn_fs_SaveDataSpaceId space_id,
@@ -1946,12 +2415,15 @@ static int nn_fssrv_sf_IFileSystemProxy_OpenDataStorageByCurrentProcess(SvcObj* 
     R_SUCCEED();
 }
 /* nn::fs::QueryMountRomCacheSize(size_t*, int) and MountRom's program index overloads, which a game calls.
-   Index 0 is this program, the only one GetProgramIndexForAccessLog reports. Any other index names a program
-   the application doesn't have: TargetNotFound, never a success without a storage, which the SDK wraps as a
-   storage with a null backend and calls through. */
+   This program's own index (g_program, which GetProgramIndexForAccessLog reports) is its RomFS. Another program's
+   is not read here: TargetNotFound, never a success without a storage, which the SDK wraps as a storage with a null
+   backend and calls through. */
 static int nn_fssrv_sf_IFileSystemProxy_OpenDataStorageWithProgramIndex(SvcObj* self, u8 program_index,
                                                                         SvcObj** storage) {
-    R_UNLESS(!program_index, RC(2, 1002));
+    if (program_index != g_program)
+        WARN_LIMIT(4, "fs: program %d opens the RomFS of program %u, which is not read here: TargetNotFound\n",
+                   g_program, (unsigned)program_index);
+    R_UNLESS(program_index == g_program, RC(2, 1002));
     return nn_fssrv_sf_IFileSystemProxy_OpenDataStorageByCurrentProcess(self, storage);
 }
 /* this program's id is the only one there is: another program's is TargetNotFound */
@@ -1983,11 +2455,16 @@ static int nn_fssrv_sf_IFileSystemProxy_OpenDataStorageByDataId(SvcObj* self, nn
         if (data_id == NGWORD2_DATA_ID) {
             r = fs_tree_add_virtual(&g_hle.fs.tree, p, g_hle.fs.ngword2rom, g_hle.fs.ngword2rom_size, &node);
             if (!r) LOG("fs: provided synthesized NgWord2 system archive %016llx\n", (unsigned long long)data_id);
-        } else if (data_id == MIIMODEL_DATA_ID) {
+        } else if (data_id == SNX_MII_MODEL_DATA_ID) {
+            if (!g_hle.fs.miimodelrom_size)
+                g_hle.fs.miimodelrom_size = filesrom_init(g_hle.fs.miimodelrom, sizeof g_hle.fs.miimodelrom,
+                                                          SNX_MII_MODEL_FILES, snx_mii_model_name, miimodel_file_room,
+                                                          miimodel_file_write, snx_mii_model_same, "MiiModel");
             r = fs_tree_add_virtual(&g_hle.fs.tree, p, g_hle.fs.miimodelrom, g_hle.fs.miimodelrom_size, &node);
             if (!r)
-                LOG("fs: provided placeholder MiiModel system archive %016llx: no Mii parts in it, so Miis draw "
-                    "without faces (your firmware's goes in system/archives)\n",
+                LOG("fs: provided generated MiiModel system archive %016llx (%.1f MB): ScarletNX's own Mii parts, "
+                    "not the console's (the player's firmware's goes in system/archives/%016llx.romfs)\n",
+                    (unsigned long long)data_id, (double)g_hle.fs.miimodelrom_size / 1048576.0,
                     (unsigned long long)data_id);
         } else {
             r = fs_tree_add_virtual(&g_hle.fs.tree, p, g_hle.fs.emptyrom, sizeof g_hle.fs.emptyrom, &node);
@@ -2003,17 +2480,17 @@ static int nn_fssrv_sf_IFileSystemProxy_OpenDeviceOperator(SvcObj* self, SvcObj*
     *device_operator = nn_fssrv_sf_IDeviceOperator_new();
     R_SUCCEED();
 }
-/* a notifier keeps one event (u[0]), which GetEventHandle gives each time. The card is always there, no game card
+/* a notifier keeps one event (its id in u[0]), which GetEventHandle gives each time. The card is always there, no game card
    comes or goes and system data never updates, so it is never signaled */
-static void notifier_destroy(SvcObj* o) { kobj_unref(&((KEvent*)(size_t)o->u[0])->o); }
+static void notifier_destroy(SvcObj* o) { kobj_unref(kobj_at((u32)o->u[0])); }
 static SvcObj* notifier_new(const char* name) {
     SvcObj* o = nn_fssrv_sf_IEventNotifier_new();
-    o->u[0] = (u64)(size_t)owned_event(name);
+    o->u[0] = owned_event(name);
     o->destroy = notifier_destroy;
     return o;
 }
 static int nn_fssrv_sf_IEventNotifier_GetEventHandle(SvcObj* self, u32* event) {
-    *event = ev_handle((KEvent*)(size_t)self->u[0]);
+    *event = ev_handle((u32)self->u[0]);
     R_SUCCEED();
 }
 static int nn_fssrv_sf_IFileSystemProxy_OpenSdCardDetectionEventNotifier(SvcObj* self, SvcObj** notifier) {
@@ -2047,10 +2524,353 @@ static SvcObj* new_fspldr(void) { return nn_fssrv_sf_IFileSystemProxyForLoader_n
 void svc_fs_init(void) {
     emptyrom_init();
     g_hle.fs.ngword2rom_size = filesrom_init(g_hle.fs.ngword2rom, sizeof g_hle.fs.ngword2rom, NGWORD2_FILES,
-                                             ngword2_name, ngword2_file_size, ngword2_file_write, "NgWord2");
-    g_hle.fs.miimodelrom_size = filesrom_init(g_hle.fs.miimodelrom, sizeof g_hle.fs.miimodelrom, MIIMODEL_FILES,
-                                              miimodel_name, miimodel_file_size, miimodel_file_write, "MiiModel");
+                                             ngword2_name, ngword2_file_size, ngword2_file_write, NULL, "NgWord2");
     nn_fssrv_sf_IFileSystemProxy_register(new_fsp);
     nn_fssrv_sf_IProgramRegistry_register(new_fsppr);
     nn_fssrv_sf_IFileSystemProxyForLoader_register(new_fspldr);
 }
+
+/* ============================================================ save states */
+/* The open file systems, files and folders are their nodes in the tree, which a load finds again by path: each one's
+   path from the data folder, tree.lock held. 0, or -1 when it doesn't fit */
+static int node_path(const FsNode* node, char* out, size_t cap) {
+    const FsNode* n;
+    size_t len = 0;
+    for (n = node; n && n != g_hle.fs.tree.root; n = n->parent) len += strlen(n->name) + 1;
+    if (!n || len >= cap) return -1;
+    out[len ? len - 1 : 0] = 0;
+    for (n = node; n != g_hle.fs.tree.root; n = n->parent) {
+        size_t k = strlen(n->name);
+        len -= k + 1;
+        memcpy(out + len, n->name, k);
+        if (len) out[len - 1] = '/';
+    }
+    return 0;
+}
+static int put_node(StateIo* io, u32 kind, u32 slot, const FsNode* node) {
+    char path[FS_TREE_PATH_MAX];
+    u32 n;
+    if (!node || node_path(node, path, sizeof path)) return -1;
+    n = (u32)strlen(path);
+    return io_put32(io, kind) | io_put32(io, slot) | io_put32(io, n) | io_put(io, path, n);
+}
+int fs_state_save(StateIo* io) {
+    u32 i;
+    int r = 0;
+    pm_lock(&g_hle.fs.tree.lock);
+    for (i = 0; i < FS_FS_MAX && !r; i++)
+        if (g_hle.fs.fss[i].obj) r |= put_node(io, 1, i, g_hle.fs.fss[i].root);
+    for (i = 0; i < FS_FILE_MAX && !r; i++)
+        if (g_hle.fs.files[i].obj) r |= put_node(io, 2, i, g_hle.fs.files[i].node);
+    for (i = 0; i < FS_DIR_MAX && !r; i++)
+        if (g_hle.fs.dirs[i].obj) r |= put_node(io, 3, i, g_hle.fs.dirs[i].node);
+    r |= io_put32(io, 0);
+    pm_unlock(&g_hle.fs.tree.lock);
+    return r ? -1 : 0;
+}
+/* a file's size and bytes into the state, tree.lock held */
+static int temp_put_file(StateIo* io, FsNode* node) {
+    u8 chunk[1 << 16];
+    u64 left = node->size;
+    FILE* f;
+    if (io_put64(io, node->size)) return -1;
+    if (node_in_memory(node))
+        return node->size ? io_put(io, node->is_virtual ? node->virtual_data : node->map, node->size) : 0;
+    if (!(f = node_open(node, "rb"))) return -1;
+    while (left) {
+        size_t n = left < sizeof chunk ? (size_t)left : sizeof chunk;
+        if (fread(chunk, 1, n, f) != n || io_put(io, chunk, n)) break;
+        left -= n;
+    }
+    fclose(f);
+    return left ? -1 : 0;
+}
+/* dir's folders and files, each before what it holds: its kind (3 a folder, 2 a file), its path under save/temp, and a
+   file's size and bytes; path holds at bytes of dir's own */
+static int temp_put(StateIo* io, FsNode* dir, char* path, size_t at) {
+    FsNode* c;
+    for (c = dir->children; c; c = c->next) {
+        size_t k = strlen(c->name), n = at + !!at + k;
+        if (n >= FS_TREE_PATH_MAX) return -1;
+        if (at) path[at] = '/';
+        memcpy(path + at + !!at, c->name, k);
+        path[n] = 0;
+        if (io_put32(io, c->is_dir ? 3 : 2) || io_put32(io, (u32)n) || io_put(io, path, n) ||
+            (c->is_dir ? temp_put(io, c, path, n) : temp_put_file(io, c)))
+            return -1;
+    }
+    return 0;
+}
+int fs_state_temp_save(StateIo* io) {
+    char path[FS_TREE_PATH_MAX];
+    FsNode* temp = NULL;
+    int had, r;
+    pm_lock(&g_hle.fs.tree.lock);
+    had = fs_tree_lookup(&g_hle.fs.tree, NULL, "save/temp", &temp) == FS_TREE_OK && temp->is_dir;
+    r = io_put32(io, (u32)had) || (had && temp_put(io, temp, path, 0)) || io_put32(io, 0) ? -1 : 0;
+    pm_unlock(&g_hle.fs.tree.lock);
+    return r;
+}
+/* what the game had open goes, and the RomFS's open files (a cache), before the load writes g_hle over them */
+void fs_state_drop(void) {
+    u32 i;
+    pm_lock(&g_hle.fs.tree.lock);
+    for (i = 0; i < FS_FS_MAX; i++)
+        if (g_hle.fs.fss[i].obj) fs_tree_release(g_hle.fs.fss[i].root);
+    for (i = 0; i < FS_FILE_MAX; i++)
+        if (g_hle.fs.files[i].obj) {
+            if (g_hle.fs.files[i].f) fclose(g_hle.fs.files[i].f);
+            fs_tree_release(g_hle.fs.files[i].node);
+        }
+    for (i = 0; i < FS_DIR_MAX; i++)
+        if (g_hle.fs.dirs[i].obj) fs_tree_release(g_hle.fs.dirs[i].node);
+    for (i = 0; i < NOPEN; i++)
+        if (g_hle.fs.openf[i].f) fclose(g_hle.fs.openf[i].f);
+    memset(g_hle.fs.openf, 0, sizeof g_hle.fs.openf);
+    pm_unlock(&g_hle.fs.tree.lock);
+}
+/* A state's open file systems, files and folders, found again by path in the running process's tree and opened, before
+   the running game is touched (a file the game had open that isn't there any more refuses the load), then put in
+   place once the state's g_hle is */
+typedef struct {
+    u32 kind, slot;
+    FsNode* node; /* retained; NULL for one under save/temp, found once the state's temporary storage is in place */
+    FILE* f;
+    char* temp;       /* that one's path, else NULL */
+    const char* mode; /* and a file's mode, as the state's had it */
+} FsReopen;
+/* a folder (3) or file (2) of the state's save/temp, by its path under it, a file with its bytes */
+typedef struct {
+    u32 kind;
+    char* path;
+    u8* data;
+    u64 size;
+} FsTempEntry;
+struct FsStaged {
+    FsReopen* e;
+    u32 n;
+    int temp; /* the state's save/temp: 1 there, 0 not there, -1 a state from before they held it */
+    FsTempEntry* t;
+    u32 nt;
+};
+void fs_state_staged_free(FsStaged* st) {
+    u32 i;
+    if (!st) return;
+    pm_lock(&g_hle.fs.tree.lock);
+    for (i = 0; i < st->n; i++) {
+        if (st->e[i].f) fclose(st->e[i].f);
+        fs_tree_release(st->e[i].node);
+        free(st->e[i].temp);
+    }
+    pm_unlock(&g_hle.fs.tree.lock);
+    for (i = 0; i < st->nt; i++) {
+        free(st->t[i].path);
+        free(st->t[i].data);
+    }
+    free(st->t);
+    free(st->e);
+    free(st);
+}
+/* a path under save/temp a state names: its folders by name, none empty, "." or "..", so it stays under save/temp */
+static int temp_path_ok(const char* p, u32 n) {
+    u32 i, at = 0;
+    for (i = 0; i <= n; i++) {
+        if (i < n && p[i] != '/') {
+            if (p[i] == '\\' || p[i] == ':' || !p[i]) return 0;
+            continue;
+        }
+        if (i == at || (i - at == 1 && p[at] == '.') || (i - at == 2 && p[at] == '.' && p[at + 1] == '.')) return 0;
+        at = i + 1;
+    }
+    return 1;
+}
+/* the state's save/temp read into st: 0, or -1 with why */
+static int temp_read(StateIo* io, FsStaged* st, char* why, size_t whysize) {
+    u32 had, kind, n, cap = 0;
+    if (io_get32(io, &had) || had > 1) goto bad;
+    st->temp = (int)had;
+    for (;;) {
+        FsTempEntry* e;
+        if (io_get32(io, &kind)) goto bad;
+        if (!kind) return 0;
+        if (!had || (kind != 2 && kind != 3) || io_get32(io, &n) || !n || n >= FS_TREE_PATH_MAX) goto bad;
+        if (st->nt == cap) {
+            FsTempEntry* more = (FsTempEntry*)realloc(st->t, sizeof *more * (cap = cap ? cap * 2 : 16));
+            if (!more) {
+                snprintf(why, whysize, "out of memory");
+                return -1;
+            }
+            st->t = more;
+        }
+        e = &st->t[st->nt++];
+        memset(e, 0, sizeof *e);
+        e->kind = kind;
+        if (!(e->path = (char*)malloc(n + 1)) || io_get(io, e->path, n)) goto bad;
+        e->path[n] = 0;
+        if (!temp_path_ok(e->path, n)) goto bad;
+        if (kind == 2 && (io_get64(io, &e->size) || e->size > ((u64)1 << 40) ||
+                          !(e->data = (u8*)malloc(e->size ? (size_t)e->size : 1)) || io_get(io, e->data, e->size)))
+            goto bad;
+    }
+bad:
+    snprintf(why, whysize, "its temporary storage is damaged");
+    return -1;
+}
+/* path, one the state had open, is save/temp or under it: 1, and 0 with why when the state's save/temp doesn't hold
+   it as kind (2 a file, 1 or 3 a folder) */
+static int temp_holds(const FsStaged* st, const char* path, u32 kind, char* why, size_t whysize) {
+    u32 i;
+    if (!strcmp(path, "save/temp") && kind != 2 && st->temp == 1) return 1;
+    for (i = 0; i < st->nt; i++)
+        if (!strcmp(st->t[i].path, path + 10) && (st->t[i].kind == 2) == (kind == 2)) return 1;
+    snprintf(why, whysize, "the game had %s open, which the state's temporary storage doesn't hold", path);
+    return 0;
+}
+FsStaged* fs_state_resolve(StateIo* io, StateIo* temp, const HleFs* loaded, char* why, size_t whysize) {
+    char path[FS_TREE_PATH_MAX];
+    FsStaged* st = (FsStaged*)calloc(1, sizeof *st);
+    u32 kind, slot, n, cap = 0;
+    if (!st) {
+        snprintf(why, whysize, "out of memory");
+        return NULL;
+    }
+    st->temp = -1;
+    if (temp && temp_read(temp, st, why, whysize)) {
+        fs_state_staged_free(st);
+        return NULL;
+    }
+    pm_lock(&g_hle.fs.tree.lock);
+    for (; io;) {
+        FsReopen* r;
+        FsNode* node = NULL;
+        if (io_get32(io, &kind) ||
+            (kind && (io_get32(io, &slot) || io_get32(io, &n) || n >= sizeof path || io_get(io, path, n)))) {
+            snprintf(why, whysize, "its list of open files is damaged");
+            goto bad;
+        }
+        if (!kind) break;
+        path[n] = 0;
+        if ((kind == 1 && slot >= FS_FS_MAX) || (kind == 2 && slot >= FS_FILE_MAX) ||
+            (kind == 3 && slot >= FS_DIR_MAX) || kind > 3) {
+            snprintf(why, whysize, "its list of open files is damaged");
+            goto bad;
+        }
+        /* the state's save/temp takes the running game's place once the load can't be refused: found then */
+        if (st->temp >= 0 && !strncmp(path, "save/temp", 9) && (!path[9] || path[9] == '/')) {
+            if (!temp_holds(st, path, kind, why, whysize)) goto bad;
+        } else if (n ? fs_tree_lookup(&g_hle.fs.tree, NULL, path, &node) != FS_TREE_OK : !(node = g_hle.fs.tree.root)) {
+            snprintf(why, whysize, "the game had %s open, which isn't there any more", path);
+            goto bad;
+        }
+        if (st->n == cap) {
+            FsReopen* more = (FsReopen*)realloc(st->e, sizeof *more * (cap = cap ? cap * 2 : 64));
+            if (!more) {
+                snprintf(why, whysize, "out of memory");
+                goto bad;
+            }
+            st->e = more;
+        }
+        r = &st->e[st->n++];
+        r->kind = kind;
+        r->slot = slot;
+        r->node = node;
+        r->f = NULL;
+        r->mode = (loaded->files[slot].mode & 2) ? "rb+" : "rb";
+        r->temp = NULL;
+        if (!node) {
+            if (!(r->temp = snx_strdup(path))) {
+                snprintf(why, whysize, "out of memory");
+                goto bad;
+            }
+            continue;
+        }
+        fs_tree_retain(node);
+        if (kind == 2 && !node_in_memory(node) && !(r->f = node_open(node, r->mode))) {
+            snprintf(why, whysize, "%s can't be opened again", path);
+            goto bad;
+        }
+    }
+    pm_unlock(&g_hle.fs.tree.lock);
+    return st;
+bad:
+    pm_unlock(&g_hle.fs.tree.lock);
+    fs_state_staged_free(st);
+    return NULL;
+}
+/* the state's save/temp in place of the running game's, files and folders as it had them; past the point a load can be
+   refused, so a failure ends the game (its path in the log, the fatal's text without it) */
+static void temp_restore(const FsStaged* st) {
+    char path[FS_TREE_PATH_MAX];
+    FsTreeResult r = fs_tree_remove(&g_hle.fs.tree, NULL, "save/temp", 1, 1, 0);
+    FsNode* node;
+    u32 i;
+    if (r != FS_TREE_OK && r != FS_TREE_NOTFOUND) {
+        LOG("state: save/temp couldn't be emptied for the save state's (error %d)\n", r);
+        fatal("The save state's temporary storage couldn't be put back");
+    }
+    if (st->temp != 1) return;
+    if ((r = fs_tree_mkdirs(&g_hle.fs.tree, "save/temp", &node))) {
+        LOG("state: save/temp couldn't be made for the save state's (error %d)\n", r);
+        fatal("The save state's temporary storage couldn't be put back");
+    }
+    for (i = 0; i < st->nt; i++) {
+        const FsTempEntry* e = &st->t[i];
+        FILE* f = NULL;
+        snprintf(path, sizeof path, "save/temp/%s", e->path);
+        r = fs_tree_create(&g_hle.fs.tree, NULL, path, e->kind == 3, e->kind == 3 ? 0 : e->size, &node);
+        if (!r && e->kind == 2 && e->size &&
+            (!(f = node_open(node, "rb+")) || fwrite(e->data, 1, (size_t)e->size, f) != e->size))
+            r = FS_TREE_IO;
+        if (f && fclose(f)) r = FS_TREE_IO;
+        if (r) {
+            LOG("state: %s of the save state's temporary storage couldn't be written (error %d)\n", path, r);
+            fatal("The save state's temporary storage couldn't be put back");
+        }
+    }
+}
+void fs_state_install(FsStaged* st) {
+    u32 i;
+    if (!st) return;
+    pm_lock(&g_hle.fs.tree.lock);
+    if (st->temp >= 0) temp_restore(st);
+    for (i = 0; i < st->n; i++) { /* the ones under save/temp, found in the state's */
+        FsReopen* r = &st->e[i];
+        if (!r->temp) continue;
+        if (fs_tree_lookup(&g_hle.fs.tree, NULL, r->temp, &r->node) != FS_TREE_OK) r->node = NULL;
+        fs_tree_retain(r->node);
+        if (!r->node || (r->kind == 2 && !node_in_memory(r->node) && !(r->f = node_open(r->node, r->mode)))) {
+            LOG("state: %s, which the game had open, couldn't be opened in the save state's temporary storage\n",
+                r->temp);
+            fatal("The save state's temporary storage couldn't be put back");
+        }
+    }
+    for (i = 0; i < st->n; i++) {
+        FsReopen* r = &st->e[i];
+        if (r->kind == 1)
+            g_hle.fs.fss[r->slot].root = r->node;
+        else if (r->kind == 3)
+            g_hle.fs.dirs[r->slot].node = r->node;
+        else {
+            g_hle.fs.files[r->slot].node = r->node;
+            g_hle.fs.files[r->slot].f = r->f;
+        }
+        free(r->temp);
+    }
+    pm_unlock(&g_hle.fs.tree.lock);
+    for (i = 0; i < st->nt; i++) {
+        free(st->t[i].path);
+        free(st->t[i].data);
+    }
+    free(st->t);
+    free(st->e);
+    free(st);
+}
+/* the functions a save state may hold of this file (state_fns.h) */
+STATE_FN_TABLE(g_fs_state_fns,
+               STATE_FN("fs", file_destroy),
+               STATE_FN("fs", dir_destroy),
+               STATE_FN("fs", fs_destroy),
+               STATE_FN("fs", notifier_destroy),
+               STATE_FN("fs", file_disp),
+               STATE_FN("fs", dir_disp),
+               STATE_FN("fs", fs_disp));

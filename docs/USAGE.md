@@ -14,6 +14,8 @@ games beyond Splatoon 3 11.3.0.
 
 * [Extract → AOT → run](#extract--aot--run)
   * [Updates and DLC](#updates-and-dlc)
+  * [Collections](#collections)
+  * [Mods](#mods)
   * [NRO applications](#nro-applications)
 * [GDB (Linux)](#gdb-linux)
   * [GDB through the MCP server](#gdb-through-the-mcp-server)
@@ -22,7 +24,7 @@ games beyond Splatoon 3 11.3.0.
 * [Folders](#folders)
 * [Users](#users)
 * [Setup](#setup)
-* [Settings / input](#settings--input)
+* [Playing](#playing)
   * [On-screen controls](#on-screen-controls)
 
 Setup: [BUILD](BUILD.md). Checkout CWD; own dumps/keys.
@@ -149,6 +151,35 @@ playing, Play keeps it and plays the game, and Back leaves the list as it was.
 `-x` keeps extracting an update over its game into one folder (`-x Game.nsp --update Update.nsp`), and extracts a
 DLC's dump given alone as its RomFS image.
 
+### Collections
+
+A collection is one application of several programs: its menu, program 0, starts each of its games, another program
+of the same application, through `nn::oe::ExecuteProgram`. Its content meta numbers them, program `i` the
+application's title ID plus `i`, and that program's patch in an update the update's ID plus `i`.
+
+- **Programs:** making the game's dump makes every program of it, the game's own first; each other one is made beside
+  it in the game's folder as `recompiled/<id>/<id>_<its ID>`: its code (`_code.so`), its stamp (`.abi`) and its data
+  folder (`_data/`, its own `control.nacp`, and its ExeFS and RomFS with Extract dump), no copy of the runtime. An
+  update's patch of program `i` is `recompiled/<id>/<id>_<the update's ID + i>v<version>` the same way, and plays
+  while the update is checked. Each reads its own program of the dump in place, as the game's does.
+- **The switch:** a program that starts another ends as a quit does, saving what it saves at exit, and leaves
+  `recompiled/<id>/<id>.next`, the hand-over: the program it starts, its own index, the user channel's storages it
+  passes and whether it stored its open user. Its launcher (the driver, and the launcher, which plays through it;
+  the phone's app) starts that program with the same options, on the game's runtime with `--game=` it, and the program
+  takes the hand-over away as it starts. `GetPreviousProgramIndex` then answers the index of the program that started
+  it, -1 for one the player started.
+- **Settings and saves:** every program plays with the game's `.ini` and data folder, and keeps its saves as the
+  application's, under the game's title ID: the owner each program's `control.nacp` names (SaveDataOwnerId), one save
+  for all of them, as the console keeps a program of several by its main program.
+- **Mods:** a program plays the game's mods and the mods of its own data folder, `<id>_<its ID>_data/mods/`, laid as
+  Eden lays a program's (`load/<its ID>/` over `load/<the application's ID>/`): both folders' mods by their names,
+  its own after the game's of the same name; `mods_off=` is the game's for both. Cheats find their program by the
+  build ID of its main module.
+- **Playing one:** `scarletnx Game.nsp --program 2` (or `--program=2`) plays program 2 directly, without its menu,
+  `0` (the default) being the menu. One that is not made plays program 0, and the run says both: *--program 5:
+  program 5 is not one of this application's programs 0-3: it starts program 0*. `-r --program 2` recompiles that
+  program alone, and `-x --program 2` extracts it.
+
 ### Mods
 
 A game's mods go in the `mods` folder of its data folder, one folder each, named as you like:
@@ -169,8 +200,20 @@ The copy goes into a hidden `.<name>.adding` first and takes the mod's name once
 stops never shows as a mod. It refuses, naming the folder: a name the mods folder has already, a folder inside the
 mods folder or one that holds it, one with neither `exefs/` nor `romfs/`, a name that starts with a dot (the mods list
 hides those), a link inside the folder, and on a phone a folder of an app or a cloud that no path reaches; a file that
-cannot be copied is named with the system's reason. On Android and iOS the box has Add Mod and no Open Mods Folder or
-Open Cheats Folder, as a phone has no file manager to show a folder in.
+cannot be copied is named with the system's reason. On Android and iOS Open Mods Folder, Open Cheats Folder and Open
+Folder show the folder in the system's Files app: Android's shows the app's data folder and the shared storage (a
+dump's folder in `Download/`), iOS's the app's Documents alone, so there a folder of the app's `Library/` is greyed and
+says so.
+
+The box also has **Open Folder**, the game's other folders a row each: its dump's (as the recompile named it), the game's
+own, its saves (the user playing's where the game plays them: the data folder's `save/user.<uid>/<title ID>/`, the
+game's `<id>_data/save/` while only that is there, for a homebrew and with `save_layout=game`, [Users](#users)), its
+settings, its logs and its caches, each where the table below puts it. One not known (a game made before the recompile
+named its dump) or not there yet is greyed, and pressed it says why and makes nothing; Back goes back to the box's rows.
+**Clean Cache** deletes the game's shader cache (`shader_cache/` of its cache
+folder: the pipeline cache, the translated shaders and those prepared ahead of time) and its code cache
+(`<id>.jitcache`), asked first with each one's size and folder; the game makes them again as it runs, and its saves,
+settings and dump stay. It is greyed while the game has neither.
 
 The inkypaint launchers also accept complete Atmosphere-style bundles. Add the whole
 folder or archive containing `atmosphere/` and companion folders such as `flexlion3/`.
@@ -222,7 +265,11 @@ Run the same command again to retry after a failure or interruption:
   code unit whose code is the same. One another build of the same ABI made keeps its code,
   and its `recompiled/<id>/<id>` is replaced by this build's runtime when the two differ, so a newer build's fixes reach
   it. Failed builds never publish a valid ABI checkpoint. A change to the recompiler that keeps `SNX_ABI` isn't
-  seen: there `-r` recompiles.
+  seen: there `-r` recompiles. The stamp's last line says how the code was made, which no check reads: `made opt=2
+  aot=1 found=812345 code=1003210`, the `-O`, `aot=0` for `--jit-only` (the JIT compiles it all), and of the
+  instructions in the modules' code (`code`) those the analysis found and compiled ahead of time (`found`; both 0 for a
+  32-bit game). The launcher's side panel shows them. A version from before it reads a stamp with it as another
+  build's, and recompiles the game once.
 - Changing directory and running the game happen on every launch. A game failure never invalidates the build.
 
 Failures stop the workflow and print the failed stage and exit status or signal. On POSIX, stopping a
@@ -285,7 +332,12 @@ Remaining examples: POSIX.
 - **Recompile:** AOT → module (LLVM) →
   final runtime deployment, for this machine's CPU. Shaders compile directly to SPIR-V at runtime.
   `-O 0..3,s,z` (`--opt=`) sets the optimization level (2 by default), and `--jobs N` (`--aot_threads=N`) the threads
-  compiling (0 or none, one for each core). Every pass of LLVM's pipelines can be turned off for the game's code,
+  compiling (0 or none: the machine's cores with a quarter left free, the physical cores where it says them,
+  else the logical ones, at most 75%, so a recompile does not make the computer stutter). The quarter is
+  deliberate: a large game's recompile runs for minutes, a pass that took every core would keep the machine
+  unusable that long and heat a phone, while an LLVM pass gains little from a hyperthread. At most 75%, rounded
+  down, leaves one whole core free on a machine of 4, and a quarter of the largest ones. Every pass of LLVM's
+  pipelines can be turned off for the game's code,
   `--llvm_pass_<pass>=0` (`--llvm_pass_instcombine=0`), and each option LLVM's C API sets on the pass builder and the
   target machine set, `--llvm_<option>=N` (`--llvm_inliner_threshold=50`). `scarletnx --settings=recompile` lists
   them, as the launcher's LLVM Internals page shows them: the passes are those of the pipelines the build's LLVM prints
@@ -299,20 +351,22 @@ Remaining examples: POSIX.
   its checkout's `build/native-recomp` (`build/win64-recomp` on Windows). `-q` (`--quiet`) prints no progress.
   `--keep-c` is the deprecated spelling of `--keep-ir`.
 - **Codegen:** `--no-build` stages data/INI only; `--jit-only` omits AOT functions.
-  `--chunk N` sets instructions per code unit. Each unit's object is kept in `units/` of the cache folder
-  ([Folders](#folders)), which every game's recompile shares, under the SHA-256 of the unit's LLVM IR, the LLVM, the
-  CPU and its features, the optimization level and the LLVM Internals: a unit found there is not compiled again (a
-  recompile after an `SNX_ABI` change that leaves the unit's IR alone, or of a game whose code changed in a few units),
-  and the last line says how many were (`unit cache: 241 of 259 units reused (310.2 MB) from ...`). The module
+  `--chunk N` (`--unit_instructions=N`) sets the instructions per code unit: 90000 by default, 20000 on Android and
+  iOS, where a smaller unit takes less memory at once. Each unit's object, a 32-bit game's blocks too, is kept in
+  `units/` of the cache folder ([Folders](#folders)), which every game's recompile shares, under the SHA-256 of the
+  unit's LLVM IR, the LLVM, the CPU and its features, the optimization level and the LLVM Internals: a unit found
+  there is not compiled again (a recompile after an `SNX_ABI` change that leaves the unit's IR alone, of a game whose
+  code changed in a few units, or one cut short, which goes on from the units it had compiled), and the last line says
+  how many were (`unit cache: 241 of 259 units reused (310.2 MB) from ...`). The module
   descriptor and the link are made each time. A kept object that is not whole is compiled again, and said. The cache
-  always leaves a tenth of its disk free: when a new unit would take that, the units reused longest ago are removed
-  for it, and a unit there is still no room for is not cached (said once, with the disk's free bytes, and how many
-  units at the end; the units removed for room are summed there too). `--unit_cache_gb=N`
-  (0, no limit, by default) also holds the folder to N GB after each recompile, the units reused longest ago removed
-  first. A cache folder that cannot be made stops the recompile, saying why.
+  always leaves a tenth of its disk free, at most 10 GB: when a new unit would take that, the units reused longest ago
+  are removed for it, and a unit there is still no room for is not cached (said once, with the disk's free bytes, the
+  unit's size and that rule, and how many units at the end; the units removed for room are summed there too).
+  `--unit_cache_gb=N` (0, no limit, by default) also holds the folder to N GB after each recompile, the units reused
+  longest ago removed first. A cache folder that cannot be made stops the recompile, saying why.
   `--keep-ir` saves the generated code (LLVM IR) in `<outdir>/<NAME>/<NAME>_build/`.
-  `--hook-direct-calls` sends calls and branches between guest functions through the dispatch table too, so
-  `nvn_trace=1` also counts calls made by direct branch. The game runs slower, so use it only for investigating.
+  `--hook-direct-calls` sends calls and branches between guest functions through the dispatch table too, so the
+  runtime's NVN handlers also take calls made by direct branch.
 - **Data updates:** ExeFS refreshes; `<id>_data/romfs` is reused.
   Replace cached RomFS after asset changes; preserve `<id>_data/save/`.
 
@@ -325,8 +379,9 @@ With `--out work/Game` and `--outdir games` as above (without them, see [Folders
 | `recompiled/<id>/<id>_data/`, `<id>.ini` | Data/saves (and `control.nacp`) + settings |
 | `recompiled/<id>/<id>_build/` | Generated code, only with `--keep-ir` |
 | `recompiled/<id>/shader_cache/vk_pipelines.bin` | Vulkan pipeline cache |
-| `recompiled/<id>/shader_cache/<id>.vkshaders` | Translated shaders and the pipelines made, made again at the next start |
-| `recompiled/<id>/shader_cache/<id>.vkshipped` | The shaders found in the game's own files and executables, prepared ahead of time (`prepare_shaders`), each read when the game first draws with it. It can be large: one game's 2,700 shaders took 245 MB, another's 18,500 took 2 GB |
+| `recompiled/<id>/shader_cache/<id>.vkshaders` | Translated shaders and the pipelines made, made again at the next start; packed with zstd as they add up (`compress_shader_cache`) |
+| `recompiled/<id>/shader_cache/<id>.vkshipped` | The shaders found in the game's own files and executables, prepared ahead of time (`prepare_shaders`), each read when the game first draws with it, each packed with zstd on its own (`compress_prepared_shaders`). Unpacked it can be large: one game's 2,700 shaders took 245 MB, another's 18,500 took 2 GB; packed, about a quarter of that |
+| `recompiled/<id>/shader_cache/<id>.vkscan` | The game's files found to hold no shaders, so that after an update of ScarletNX or the driver the files aren't all read again to look for them |
 
 ## GDB (Linux)
 
@@ -474,17 +529,18 @@ list). The user's data folder and a portable copy's keep each kind of file apart
 | --- | --- | --- | --- |
 | a game: its program, `<id>_code.so`, `<id>_data/` (saves, `control.nacp`), `captures/` | `recompiled/<id>/` | `~/.local/share/scarletnx/recompiled/<id>/` | `recompiled/<id>/` |
 | its settings, `<id>.ini` | `recompiled/<id>/` | `~/.config/scarletnx/recompiled/<id>/` | `config/recompiled/<id>/` |
-| its `<id>.log` and `threads.txt` | `recompiled/<id>/` | `~/.local/state/scarletnx/recompiled/<id>/` | `state/recompiled/<id>/` |
+| its `<id>.log` (this run's; the 4 before in `logs/<date>.log`) and `threads.txt` | `recompiled/<id>/` | `~/.local/state/scarletnx/recompiled/<id>/` | `state/recompiled/<id>/` |
 | its pipeline cache | `recompiled/<id>/shader_cache/` | `~/.cache/scarletnx/recompiled/<id>/shader_cache/` | `cache/recompiled/<id>/shader_cache/` |
 | extractions (`3ds/` for the 3DS driver) | `work/` | `~/.cache/scarletnx/work/` | `cache/work/` |
 | the recompile's code units, `<key>.o`, every game's | `units/` of the user's cache folder | `~/.cache/scarletnx/units/` | `cache/units/` |
 | the menu's themes, `<name>/theme.ini` | - | `~/.local/share/scarletnx/themes/` | `themes/` |
 | the menu's `settings.ini`, `app.ini`, `folders.txt`, `gamecontrollerdb.txt` | - | `~/.config/scarletnx/` | `config/` |
 | the setup's `setup.ini` ([Setup](#setup)) | - | `~/.config/scarletnx/` | `config/` |
-| the menu's `recent.txt`, `last-run.log` | - | `~/.local/state/scarletnx/` | `state/` |
-| the menu's Share Log, `scarletnx.log` | - | `~/.local/state/scarletnx/` | `state/` |
+| the menu's `recent.txt`, `last-run.log`, `last-recompile.log` (a second launcher open at once `last-run-2.log` and `last-recompile-2.log`), its log `scarletnx-console-<date>.log` (a file a day, the 14 newest kept) and fatal errors `scarletnx-error.log` ([GUI](GUI.md); iOS: `logs/` of its Documents) | - | `~/.local/state/scarletnx/` | `state/` |
+| the menu's Share Log, `scarletnx-logs-<date>.zip` or `scarletnx.log` (iOS: `logs/share/` of its Documents) | - | `~/.local/state/scarletnx/share/` | `state/share/` |
 | `prod.keys`, read before `~/.switch` | the folder | `~/.local/share/scarletnx/` | the folder |
 | the console's users, `users.ini` and `<uid>.jpg` ([Users](#users)), and `online.ini`, an Eden room's password (`room`) | `users/` of the user's data folder | `~/.local/share/scarletnx/users/` | `users/` |
+| the users a program deleted, each in `user.<uid>.<UTC time>/` with its users.ini section, picture and saves ([Users](#users)) | `trash/` of the user's data folder | `~/.local/share/scarletnx/trash/` | `trash/` |
 
 The menu works in the user's data folder or a portable copy's, unless its Settings > App > Folders picks a data
 folder, a games folder or an extractions folder ([GUI](GUI.md)): it passes them to the driver as `--data`, `--outdir`
@@ -522,8 +578,10 @@ as [DEPRECATIONS](DEPRECATIONS.md) says.
 The console's users are in `users/users.ini` of the data folder ([Folders](#folders)), every game's: up to 8, each a
 section in the console's order. Without the file there is one, `Player`. User 1 has the uid users.ini gives it; with
 none it has the one it always had, `0123456789abcdeffedcba9876543210`, so the saves made before there were others stay
-its own. Each other one needs a uid of 32 hex digits of its own (not zero) and a nickname. A nickname is 4 to 20
-letters, digits, spaces, `.`, `_` or `-`, the names Eden's rooms take; any other stops the game and says why:
+its own. Each other one needs a uid of 32 hex digits of its own (not zero) and a nickname. A nickname is what the
+console's account service keeps: 1 to 32 bytes of UTF-8, with no control character and no space at either end; any
+other stops the game and says why. An Eden room takes 4 to 20 letters, digits, spaces, `.`, `_` or `-`, and says so
+when it refuses another:
 
 ```ini
 [user1]
@@ -533,16 +591,40 @@ uid=5f3c0d9e8a7b41c2963e0f1a2b3c4d5e
 nickname=Xuji
 ```
 
-`uid` and `nickname` are the keys; any other key, a section out of order or twice, or a line that is no key stops the
-game and says why. The launcher's Settings > User renames a user (Enter types its nickname, the rule above checked) and
-picks the one the games play as; the file's other lines stay as they are. A user's picture is `users/<uid>.jpg`, a JPEG of at most 128 KiB (256x256 as the console's), read
-when the game starts; without one it is Wimsy. The game plays as the user its `.ini`'s `user` names (`--user=N` for one
-run): with one user, the game picks it on its own; with more, the game's user selector gets that user. Each user's
-Account saves are `save/user.<uid>` in the game's `<id>_data/`; those an older version left in `save/user`, of the uid
-`0123456789abcdeffedcba9876543210`, are played there until you move them ([DEPRECATIONS](DEPRECATIONS.md)). The game's
+`uid`, `nickname`, `user_data`, `mii` and `picture` are the keys: `user_data` is the profile's UserData a program stored
+(its icon, colour and Mii), 256 hex digits, empty or left out for zeros; any other key, a section out of order or twice,
+or a line that is no key stops the game and says why. `mii` is the user's Mii, one of the Mii database's by its name:
+`Baguette` (the default), `Leek Girl`, `Phone Girl`, `Alex`, `Sam`, `Kai`, `Robin`, `Jamie`, `Taylor`, `Morgan` or
+`Riley`, as written. A game that takes the database's first Mii as the player's takes it. `picture` is `mii`, the
+user's picture drawn from that Mii, or `file`, `users/<uid>.jpg`; without the key it is `file`, so a user with no
+picture file is Wimsy. Neither ever stops the game: no key, no users.ini, a name the database does not hold or
+another word is the default, and the game's log and the launcher's say what was read and what is in effect. The
+launcher's Settings > User renames a user (Enter types its nickname, the rule above checked), picks each user's Mii
+(its `User N Mii` row, left and right) and the one the games play as; the file's other lines stay as they are. A
+user's picture file is `users/<uid>.jpg`, the bytes the account service keeps (a JPEG, 256x256 as the console's, from
+its editor), at most 128 KiB, read when the game starts; with `picture=file` and none, or an empty file, it is Wimsy,
+and a launcher that cannot draw it says so and shows Wimsy. The game plays as the user its `.ini`'s `user_uid` names by
+its uid, empty for `[user1]` (`--user_uid=<uid>` for one run): with one user, the game picks it on its own; with more,
+the game's user selector gets that user. Each user's Account saves are in the data folder's
+`save/user.<uid>/<title ID>/`, every save of a game in the data folder's `save/` as the console keeps them
+(`save_layout=global`, the default, [FILESYSTEM](FILESYSTEM.md)); with
+`save_layout=game` they are `save/user.<uid>` in the game's `<id>_data/`. A save in the other layout's folder is played
+there until Settings > App > Move Old Files moves it. Those an older version left in a game's `save/user`, of the uid
+`0123456789abcdeffedcba9876543210`, are played there until you move them ([DEPRECATIONS](DEPRECATIONS.md)). Beside
+an Account, Device or BCAT save's folder, `<its folder>.version` names the program and version that last committed it:
+when an older version of the game opens a save a newer one wrote, which a game may not read, the log says both, and so
+does the report if the game crashes or stops. The game's
 menu (Home, F2) shows the user playing in a box at its head's right, their nickname and picture, and the launcher the
-one its Settings' `user` names, where a click picks another ([GUI](GUI.md)); a users.ini that lists no users is said in
-the launcher's foot.
+one its Settings' `user_uid` names, where a click picks another ([GUI](GUI.md)); a users.ini that lists no users is said
+in the launcher's foot.
+
+A program with the console's administrator account service (acc:su, as the system's user settings) changes users.ini as
+the console's does, and the log says each change: a user it registers is the next `[userN]`, `Player` until it stores
+the profile; a profile it stores writes the nickname (the rule above), the UserData and the picture; a user it deletes
+goes to the Trash, a folder `trash/user.<uid>.<UTC time>/` of the data folder with its users.ini section, its picture
+and its saves in `save/user.<uid>/` (with `save_layout=game`, the running game's), the users after it a place up, and
+the user playing is refused; a user it moves takes its new place, those between a place over, user 1 given its uid and
+nickname lines as it leaves `[user1]`. An empty `user_uid` plays as whoever is `[user1]` then.
 
 ## Setup
 
@@ -551,8 +633,8 @@ first run from. It says first what older versions did that this one does otherwi
 only said, nothing is moved), then asks:
 
 1. **Appearance**: the launcher's language (app.ini's `language`), starting on the one it has (the system's, until
-   one is picked), and in the launcher's setup its theme and UI scale beside it; the terminal's asks the language
-   alone.
+   one is picked), and in the launcher's setup its theme, UI scale, side panel and Games' view and icon size beside it;
+   the terminal's asks the language alone.
 2. **Install type**: installed, in the user's folders ([Folders](#folders)), or portable, everything in
    `.scarletnx/` beside the program (or the AppImage), which it makes. An app (Android, iOS) has no other.
 3. **Folders**, the launcher's: where its recompiled games go and the folders of dumps it lists (Settings > App >
@@ -680,6 +762,9 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `vk_max_allocation_mb`, `vk_budget_mb` | `0`, `0` | A smaller cap on each Vulkan allocation and on the GPU memory the caches keep, in MiB, for testing. `0` is the device's |
 | `mme_hle`, `mme_jit`, `mme_verify` | `1`, `1`, `0` | The GPU macros run natively, compiled, and checked against the interpreter. `0`, `0` interprets them all |
 | `renderdoc`, `renderdoc_frames` | empty | RenderDoc captures to that path's stem of the presents listed (`500,800`, or `45s` for the first after 45 seconds) |
+## Playing
+
+Every setting of the game's `.ini`, with its default and what it does: [Settings](SETTINGS.md).
 
 A gamepad's motion sensors, a Joy-Con's among them, go to the game when SDL exposes them. No setting turns them off.
 
@@ -718,6 +803,13 @@ detected joystick, whether it has an SDL mapping, and any gamepad open error. On
 the hidraw nodes of the console's controllers, for Joy-Con features. Reload udev rules and reconnect the controller
 after installation. Other HIDAPI controllers may need their vendor's own hidraw rule.
 
+On FreeBSD SDL reads the pads itself, over HIDAPI and libusb (the only way an Xbox pad is read: its own protocol is
+not HID) and the `usbhid` stack's `/dev/uhid*` nodes. Install `games/devd-controller-rules` and put your user in the
+`games` group: its devd rules give SDL's libusb the controller's USB device. The `libusb` package must be installed,
+which SDL loads when HIDAPI starts. A pad a driver has claimed — `xb360gp(4)`, `hgame(4)` or `webcamd`, which hand it
+out as `/dev/input/event*` and `/dev/input/js*` — sits where SDL cannot read it: stop that driver and reconnect the
+pad.
+
 | Keyboard | Switch |
 | --- | --- |
 | Arrows; WASD / IJKL | D-pad; L/R sticks |
@@ -726,11 +818,36 @@ after installation. Other HIDAPI controllers may need their vendor's own hidraw 
 | Enter / Backspace | Plus / Minus |
 
 F1 help; F2 the game's menu; F3 screenshot; F4 FPS limit off and on; F5 thread dump; F6 showcase on and off;
-F7 60-second Tracy capture (SNX_TRACY builds); F11/Alt+Enter fullscreen; Escape quit. A window shows at most one
-image per refresh and drops the rest unless images tear, and the game keeps the pace `fps_limit` sets.
+F7 save state; F8 load state; F9 next save state slot; F10 60-second Tracy capture (SNX_TRACY builds); F11/Alt+Enter
+fullscreen; F12 stats on and off; Pause pauses the whole game and resumes it (the window's title says "(paused)");
+Escape quit. A window shows at most one image per refresh and drops the rest unless images tear, and the game keeps
+the pace `fps_limit` sets.
+
+A save state is the whole game at one moment, kept in `states/` in the game's folder, one file a slot. F7 saves to
+the selected slot and F8 loads it, and F9 selects the next slot and says what it holds. The menu's **Save states**
+page lists the slots with the date, the play time and a picture of each, and saves, loads and deletes them. A load
+and a delete ask first. The game waits while the page is open. Before a load the game is saved to the auto slot,
+listed first, so a load can be undone (`state_auto_backup`). The game's own save files are never part of a state,
+and loading one leaves them as they are. A state loads only into the game, update and mods it was saved with. A newer
+ScarletNX loads it too, unless it changed the recompiled code (`SNX_ABI`) or the layout of what a state holds, and
+then it says so.
+
+In the launcher, S on Games lists the save states of the game in focus, the newest first, with the picture of the one
+in focus beside them. Enter plays the game from that state, and Del deletes it after asking. A state this version
+can't load is shown in the failure colour, and Enter on it says why. `--state_load=0:FILE` plays a game from the
+state FILE the same way.
 
 In the game's menu the arrows, Enter and Escape move, select and go back; a gamepad's D-pad or left stick, A and
 B do the same, the on-screen controls' too, and a direction held goes on after a moment.
+
+A game that asks for text (a name, a password, a search) shows a box over the game, in the menu's look and the same
+on every platform: the game's own words for it, the line with the text the game started it with, and how many
+characters it holds against the game's least and most. What you type goes in, from the keyboard or an input method,
+and on Android and iOS the system's keyboard comes up with the box (a tap on the line brings it back). Backspace takes
+the last character away, Enter or A gives the line, and Esc or B cancels; a tap on the box's OK or Cancel does the
+same. Short of the game's least, Enter says how many more it needs. The menu (Home, F2) opens over the box, and
+`swkbd_text` answers in its place. With no window to show it in (`-H`), the game's text is the answer, or the
+nickname of the user playing when the game gives none, and the log says which.
 
 A game that stops on an error shows a panel with **Share Log**, **Copy path** and **Close**. Share Log saves
 `scarletnx.log` (the build, the error and the game's log) beside the game's log, as the menu's does, and on Android
@@ -754,5 +871,8 @@ screen, and *Reset layout*. The game's `.ini` keeps them: `controls`, `controls_
 was moved (`controls_a=0.930 0.470 100`: its middle across the screen and its size in percent), and whether it is
 shown once that changed (`controls_a_shown=0`). The launcher's Settings have the same, but the layout.
 Beside the executable: `Game.log`, `threads.txt` (15 s refresh), `captures/` (screenshots); an installed copy on Linux
-keeps the first two in its state folder ([Folders](#folders)).
+keeps the first two in its state folder ([Folders](#folders)). `Game.log` is this run's: the 4 runs before keep theirs
+in `logs/` beside it, named by when each was last written (`2026-10-28_14-05-33.log`). Past `log_max` (MiB, 1 to
+1024, default 16; [Debug](DEVELOPMENT.md)) the log keeps the run's start and its last lines, with a line saying how
+much went between them, and the game's picture says so once.
 Scripts/disasm/shaders: [DEVELOPMENT](DEVELOPMENT.md).

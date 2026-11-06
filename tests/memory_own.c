@@ -6,10 +6,15 @@
    move into the pool loses nothing, a system call fails on owned memory until it is acquired, dropping and unmapping
    land nothing, a view of owned memory lands it first, a fault on the thread holding the producer's lock ends the
    process, the write watch's scan skips owned spans, and threads faulting at once on many pages while owners come
-   and go read every owner's bytes. Skips (77) where the host has no traps */
+   and go read every owner's bytes. Skips (77) where the host has no traps. Debug settings come as the runtime takes
+   them, --key=value (--write_tracking=1, --memory_traps=1: the protection's paths); with memory_traps=2, or 1 and no
+   pool, it checks only that the log says why there are no traps */
 #include "nx/memory/mem.h"
+#include "nx/runtime/nce/nce.h"
 #include "nx/memory/own.h"
+#include "nx/runtime/ini.h"
 #include "nx/runtime/platform/plat.h"
+#include "snx_settings.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -25,6 +30,11 @@
 #include <unistd.h>
 
 static unsigned checks;
+static int diagnostic_log;
+static char g_log[4096]; /* the log's lines until the threads start (g_log_on), as far as they fit */
+static int g_log_on = 1;
+static const char* g_settings_given[8]; /* the command line's --key=value, again for each child */
+static int g_settings_count;
 static void test_fail(const char* expr, int line) {
     fprintf(stderr, "memory_own.c:%d: %s\n", line, expr);
     exit(1);
@@ -36,8 +46,18 @@ static void test_fail(const char* expr, int line) {
     } while (0)
 
 void logf_(int level, const char* fmt, ...) {
+    va_list ap;
+    size_t n = g_log_on ? strlen(g_log) : 0;
     (void)level;
-    (void)fmt;
+    if (g_log_on) {
+        va_start(ap, fmt);
+        vsnprintf(g_log + n, sizeof g_log - n, fmt, ap);
+        va_end(ap);
+    }
+    if (!diagnostic_log) return;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
 }
 void fatal(const char* fmt, ...) {
     va_list ap;
@@ -45,9 +65,20 @@ void fatal(const char* fmt, ...) {
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fputc('\n', stderr);
+#if defined(__linux__)
+    /* Let the diagnostics inspect proc registers first, then prevent a piped core dump. */
+    prctl(PR_SET_DUMPABLE, 0);
+#endif
     abort();
 }
 void log_crash_mode(void) {}
+/* nce.c, whose NCE no game here is of: mem.c's reservation asks it first, and the crash handler gives it the
+   signal's context */
+int nce_wanted(void) { return 0; }
+void nce_crash_context(const void* context, const void* fault) {
+    (void)context;
+    (void)fault;
+}
 void crash_report(void* host_pc, void* fault, int sig) {
     (void)host_pc;
     (void)fault;
@@ -238,6 +269,30 @@ static void test_drop(void) {
     res_free(r);
 }
 
+/* A wide unmap may contain no owner, or a small owner surrounded by ordinary pages. A byte drop sharing a host page
+   with retained ownership must leave that page trapped until its remaining contents land. */
+static void test_drop_sparse(void) {
+    u64 a = region(R0 + 0x1000000, 0x800000);
+    Res* r = res_new(0x1000, 0x60);
+    Res* other = res_new(0x1000, 0x70);
+    int lands = g_lands;
+    CHECK(own_begin(a + 0x310000, 0x1000, r, 0) == 0);
+    CHECK(own_begin(a + 0x710000, 0x1000, other, 0) == 0);
+    own_drop(a, 0x200000); /* ownership elsewhere must not affect this hole */
+    CHECK(refs(r) == 1 && refs(other) == 1 && g_lands == lands);
+    own_drop(a + 0x310000, 0x100);
+    CHECK(refs(r) == 1 && g_lands == lands);
+    CHECK(GP(a)[0x310100] == r->data[0x100] && refs(r) == 0 && g_lands == lands + 1);
+    CHECK(GP(a)[0x310005] == (u8)(0x11 + 5)); /* dropped bytes retain the CPU's copy */
+    CHECK(own_begin(a + 0x310000, 0x1000, r, 0) == 0);
+    lands = g_lands;
+    own_drop(a, 0x600000); /* open the middle owner's pages, retaining the far one */
+    CHECK(refs(r) == 0 && refs(other) == 1 && g_lands == lands);
+    CHECK(mem_unmap(a, 0x800000) == 0 && refs(other) == 0 && g_lands == lands);
+    res_free(r);
+    res_free(other);
+}
+
 /* staging reads the CPU's bytes around owned ones through the mirror and lands nothing: the owned parts come back for
    the caller to copy from their resources */
 static void test_stage(void) {
@@ -249,15 +304,29 @@ static void test_stage(void) {
     CHECK(own_begin(a + 0x1800, 0x1000, r, 0) == 0);
     GP(a)[0x3800] = 0x99; /* a page with no owner on it: written as ever */
     lands = g_lands;
-    memset(dst, 0, sizeof dst);
+    memset(dst, 0xEE, sizeof dst);
     CHECK(own_stage(a + 0x1000, 0x3000, dst, o, 4) == 1 && g_lands == lands);
     CHECK(o[0].addr == a + 0x1800 && o[0].size == 0x1000 && o[0].res == r && o[0].res_off == 0);
     for (i = 0; i < 0x800; i++) CHECK(dst[i] == (u8)(0x11 + 0x1000 + i)); /* the CPU's, beside the owner */
+    for (i = 0x800; i < 0x1800; i++) CHECK(dst[i] == 0xEE); /* the owner's: left for the caller's copy */
     CHECK(dst[0x1800] == (u8)(0x11 + 0x2800) && dst[0x2800] == 0x99);
     CHECK(own_stage(a + 0x1000, 0x3000, dst, o, 0) == 1); /* no room: how many, nothing copied */
-    CHECK(own_lookup(a, 0x4000, o, 4) == 1 && g_lands == lands);
-    CHECK(mem_unmap(a, 0x4000) == 0 && refs(r) == 0);
+    /* a second owner within a page: the CPU's bytes between and after the two, and neither owner's */
+    Res* r2 = res_new(0x200, 0x30);
+    CHECK(own_begin(a + 0x3200, 0x200, r2, 0) == 0);
+    lands = g_lands;
+    memset(dst, 0xEE, sizeof dst);
+    CHECK(own_stage(a + 0x1000, 0x3000, dst, o, 4) == 2 && g_lands == lands);
+    CHECK(o[1].addr == a + 0x3200 && o[1].size == 0x200 && o[1].res == r2);
+    for (i = 0; i < 0x3000; i++)
+        if ((i >= 0x800 && i < 0x1800) || (i >= 0x2200 && i < 0x2400))
+            CHECK(dst[i] == 0xEE);
+        else
+            CHECK(dst[i] == (i == 0x2800 ? 0x99 : (u8)(0x11 + 0x1000 + i)));
+    CHECK(own_lookup(a, 0x4000, o, 4) == 2 && g_lands == lands);
+    CHECK(mem_unmap(a, 0x4000) == 0 && refs(r) == 0 && refs(r2) == 0);
     res_free(r);
+    res_free(r2);
 }
 
 /* a second mapping of owned memory lands it first: owned memory has one */
@@ -279,7 +348,7 @@ static void test_view(void) {
 
 /* a fault on the thread holding the producer's lock is the runtime's bug: it ends the process, not hangs. In a
    process of its own (this test run again: a forked one has no traps, which aren't inherited) */
-static int busy_child(void) {
+static int busy_child(int write, int restricted) {
     u64 a = region(R0 + 0x500000, 0x2000);
     Res* r = res_new(0x1000, 0x10);
     /* no core of the abort it expects: its address space is the guest's whole reservation, which a core_pattern pipe
@@ -288,23 +357,48 @@ static int busy_child(void) {
     struct rlimit none = {0, 0};
     CHECK(setrlimit(RLIMIT_CORE, &none) == 0);
 #if defined(__linux__)
-    CHECK(prctl(PR_SET_DUMPABLE, 0) == 0);
+    CHECK(prctl(PR_SET_DUMPABLE, restricted ? 0 : 1) == 0);
+#else
+    (void)restricted;
 #endif
     alarm(10);
+    diagnostic_log = 1;
     if (own_begin(a, 0x1000, r, 0)) return 2;
     g_busy_tid = plat_tid();
     fprintf(stderr, "(an abort with the thread and address is expected next)\n");
+    if (write) *(volatile u8*)GP(a) = 0x42;
     if (GP(a)[3] == 0x13) return 3; /* the fault must not be answered */
     return 4;
 }
-static void test_busy(const char* self) {
-    pid_t pid = fork();
+static void test_busy(const char* self, int write, int restricted) {
+    FILE* output = tmpfile();
+    char report[32768];
+    size_t n;
+    pid_t pid;
     int status = 0;
+    CHECK(output != NULL);
+    pid = fork();
+    CHECK(pid >= 0);
     if (!pid) {
-        execl(self, self, "--busy", (char*)NULL);
+        const char* mode = restricted ? "--busy-private" : write ? "--busy-write" : "--busy";
+        const char* args[sizeof g_settings_given / sizeof *g_settings_given + 3] = {self, mode};
+        memcpy(args + 2, g_settings_given, (size_t)g_settings_count * sizeof *args);
+        if (dup2(fileno(output), STDERR_FILENO) < 0) _exit(6);
+        execv(self, (char* const*)args);
         _exit(5);
     }
     CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    rewind(output);
+    n = fread(report, 1, sizeof report - 1, output);
+    report[n] = 0;
+    fclose(output);
+    CHECK(strstr(report, write ? "access=write" : "access=read") != NULL);
+    CHECK(strstr(report, "ownership-fault: owner guest=[") != NULL);
+    CHECK(strstr(report, "resource-offset=0 landing=0") != NULL);
+    CHECK(strstr(report, "own_acquire first") != NULL);
+    /* Restricted procfs must explain missing context rather than silently printing the handler's PC. */
+    CHECK(strstr(report, "host-pc=") || strstr(report, "unavailable"));
+    if (strstr(report, "host-pc=")) CHECK(strstr(report, "ownership-fault: pc[0] host="));
 }
 
 /* a landing lets its pages go before it releases the resources: the trap thread lands this one (the main thread's
@@ -348,7 +442,7 @@ static void on_scan(u8* p, u64 size) {
 static void test_scan_owned(void) {
     u64 a = region(R0 + 0xA00000, 0x8000);
     Res* r = res_new(0x2000, 0x40);
-    if (plat_ww_scan(GP(a), 0x8000, on_scan)) { /* no write tracking here (SNX_NO_WW, or before Linux 6.7) */
+    if (plat_ww_scan(GP(a), 0x8000, on_scan)) { /* no write tracking here (write_tracking=2, or before Linux 6.7) */
         CHECK(mem_unmap(a, 0x8000) == 0);
         res_free(r);
         return;
@@ -361,6 +455,35 @@ static void test_scan_owned(void) {
     own_acquire(a + 0x2000, 0x2000);
     CHECK(refs(r) == 0 && GP(a)[0x2000] == 0x40);
     CHECK(mem_unmap(a, 0x8000) == 0);
+    res_free(r);
+}
+
+/* a page a trap lets go reads as written to the next scan, with the write of the thread it wakes, though the trap
+   isn't disarmed yet (a landing disarms right after it lets go; own_fault lets a page with no entry on it go, one cut
+   and not let go yet, and its let_go disarms it later). A scan that skipped the page after the write would stand for
+   its write epoch, and a cache's check in that epoch would take memory without the write */
+static void test_let_go_watched(void) {
+    u64 a = region(R0 + 0xB00000, 0x2000);
+    Res* r = res_new(0x1000, 0x70);
+    if (plat_ww_scan(GP(a), 0x2000, on_scan)) { /* no write tracking here */
+        CHECK(mem_unmap(a, 0x2000) == 0);
+        res_free(r);
+        return;
+    }
+    CHECK(own_begin(a, 0x1000, r, 0) == 0);
+    own_drop(a, 0x1000); /* the page let go, in the pool */
+    CHECK(refs(r) == 0 && plat_ww_scan(GP(a), 0x2000, on_scan) == 0);
+    CHECK(plat_trap_arm(GP(a), 0x1000) == 0);
+    GP(a)[0x10] = 0x39; /* faults: no entry on it, so the trap's thread lets it go and the write goes on */
+    g_scan_lo = g_scan_hi = 0;
+    CHECK(plat_ww_scan(GP(a), 0x2000, on_scan) == 0);
+    if (g_scan_lo != a || g_scan_hi != a + 0x1000)
+        fprintf(stderr, "let go: the scan after the write reported [%llx, %llx), not the written page at %llx\n",
+                (unsigned long long)g_scan_lo, (unsigned long long)g_scan_hi, (unsigned long long)a);
+    CHECK(g_scan_lo == a && g_scan_hi == a + 0x1000);
+    plat_trap_disarm(GP(a), 0x1000);
+    CHECK(GP(a)[0x10] == 0x39);
+    CHECK(mem_unmap(a, 0x2000) == 0);
     res_free(r);
 }
 
@@ -411,26 +534,53 @@ int main(int argc, char** argv) {
     pthread_mutexattr_settype(&recursive, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&g_producer, &recursive);
     pthread_mutexattr_destroy(&recursive);
+    for (int i = 1; i < argc; i++) {
+        const char* eq = strchr(argv[i], '=');
+        char key[64];
+        if (!eq) continue; /* --busy and the others, below */
+        CHECK(!strncmp(argv[i], "--", 2) && (size_t)(eq - argv[i] - 2) < sizeof key);
+        CHECK(g_settings_count < (int)(sizeof g_settings_given / sizeof *g_settings_given));
+        snprintf(key, sizeof key, "%.*s", (int)(eq - argv[i] - 2), argv[i] + 2);
+        CHECK(ini_find(g_debug_ini, key));
+        ini_read(ini_find(g_debug_ini, key), eq + 1);
+        g_settings_given[g_settings_count++] = argv[i];
+    }
     if (sysconf(_SC_PAGESIZE) != 4096) {
         printf("skipped: this host's pages are %ld bytes, and the pool needs 4 KiB ones\n", sysconf(_SC_PAGESIZE));
         return 77;
     }
     mem_init();
     if (own_init(&h)) {
+        /* none asked for, or none the protection can make without the pool: the log says which, with the value */
+        if (g_settings.memory_traps == 2 || (g_settings.memory_traps == 1 && !g_settings.alias_pool)) {
+            CHECK(strstr(g_log, g_settings.memory_traps == 2
+                                    ? "memory: no traps (memory_traps=2): GPU engines land"
+                                    : "memory: no traps (memory_traps=1, page protection, has none on this host)"));
+            printf("memory_own: memory_traps=%d runs without traps, and the log says so\n", g_settings.memory_traps);
+            return 0;
+        }
         printf("skipped: no traps on this host (userfaultfd minor faults on shared memory)\n");
         return 77;
     }
-    if (argc > 1 && !strcmp(argv[1], "--busy")) return busy_child();
+    CHECK(g_settings.memory_traps != 2);
+    g_log_on = 0; /* threads log from here */
+    if (argc > 1 && !strcmp(argv[1], "--busy")) return busy_child(0, 0);
+    if (argc > 1 && !strcmp(argv[1], "--busy-write")) return busy_child(1, 0);
+    if (argc > 1 && !strcmp(argv[1], "--busy-private")) return busy_child(0, 1);
     test_read_write();
     test_freeze();
     test_syscall();
     test_drop();
+    test_drop_sparse();
     test_stage();
     test_view();
-    test_busy("/proc/self/exe");
+    test_busy("/proc/self/exe", 0, 0);
+    test_busy("/proc/self/exe", 1, 0);
+    test_busy("/proc/self/exe", 0, 1);
     test_release_order();
     test_busy_unowned();
     test_scan_owned();
+    test_let_go_watched();
     test_stress();
     CHECK(!g_own_any);
     printf("memory_own: %u checks passed (%d landings, %d bytes)\n", checks, g_lands, g_landed_bytes);

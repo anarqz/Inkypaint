@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the ScarletNX contributors
-# Builds the ScarletNX runtime for Linux or FreeBSD, for Windows with llvm-mingw (natively, or cross-built), or for
+# Builds the ScarletNX runtime for Linux or FreeBSD, for NetBSD (cross-built, docs/NETBSD.md), for Windows with
+# llvm-mingw (natively, or cross-built), or for
 # macOS and iOS with Xcode's Clang (the macos and ios presets, docs/APPLE.md). The
 # game module (<Game>_code.so or .dll) comes from `scarletnx -r`. The
 # third-party libraries are fetched and built with the runtime, see cmake/dependencies.cmake.
@@ -27,7 +28,15 @@ if(NOT CMAKE_C_COMPILER_ID MATCHES "^(Apple)?Clang$" OR NOT CMAKE_CXX_COMPILER_I
                         "(${CMAKE_C_COMPILER}). Use a preset, or -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ "
                         "in a new build folder.")
 endif()
-# the CPU baseline (POWER8 on PowerPC64) and a Linux cross build's target and sysroot, for FFmpeg, OpenSSL and the
+# The Apple apps are what `cmake --install` makes (cmake/apple_package.cmake): on macOS the prefix is ScarletNX.app's
+# Contents, the programs in its MacOS/ and share/ beside them; on iOS share/ goes in the app the build makes. Over
+# GNUInstallDirs' defaults, which a build folder configured before keeps in its cache
+if(IOS AND NOT CMAKE_INSTALL_DATADIR)
+    set(CMAKE_INSTALL_DATADIR scarletnx.app/share)
+elseif(APPLE AND NOT IOS AND (NOT CMAKE_INSTALL_BINDIR OR CMAKE_INSTALL_BINDIR STREQUAL "bin"))
+    set(CMAKE_INSTALL_BINDIR MacOS)
+endif()
+# the CPU baseline (POWER4 on PowerPC64) and a Linux cross build's target and sysroot, for FFmpeg, OpenSSL and the
 # recompiler's runtime library
 include(cmake/cross.cmake)
 # the iOS and macOS apps' frontend (src/gui/apple.m and dist/apple's Swift, docs/APPLE.md), which the runtime links
@@ -68,7 +77,7 @@ if(DEFINED SNX_GAMES_DIR)
     unset(SNX_GAMES_DIR CACHE)
 endif()
 # the checkout's games/ was the default while the drivers of a build tree worked in it (docs/DEPRECATIONS.md)
-if(SNX_RECOMPILED_DIR STREQUAL "${CMAKE_SOURCE_DIR}/games")
+if(SNX_RECOMPILED_DIR STREQUAL "${PROJECT_SOURCE_DIR}/games")
     message(STATUS "SNX_RECOMPILED_DIR=${SNX_RECOMPILED_DIR} was the checkout's games/, an older version's default: "
                    "the data folder's recompiled/ from now on")
     set_property(CACHE SNX_RECOMPILED_DIR PROPERTY VALUE "")
@@ -118,6 +127,12 @@ if(SNX_TRACY AND SNX_DEPLOY)
     message(STATUS "SNX_TRACY: no post-build deploy of the profiling runtime (a run of the profiled driver still puts "
                    "it beside its game)")
 endif()
+# A project that adds ScarletNX (CPM, add_subdirectory) builds none of its tests unless it asks: a plain variable here
+# rather than BUILD_TESTING in the cache, which the including project's own tests read
+option(SNX_BUILD_TESTING "Build ScarletNX's tests (off when another project includes it)" ${PROJECT_IS_TOP_LEVEL})
+if(NOT SNX_BUILD_TESTING)
+    set(BUILD_TESTING OFF)
+endif()
 # Before the dependencies: the tests' network fixtures link ENet and zstd, whatever the build
 include(CTest)
 # Before the sources: the C99 driver of a tools-only build links LZ4 too
@@ -146,13 +161,25 @@ add_subdirectory(src/common)
 if(SNX_BUILD_NX)
     add_subdirectory(src/nx/runtime/driver host-tools)
 endif()
+# The recompiler library (docs/LIBRARY.md) is configured by the NX driver's tree or the GNU ABI runtime's. Without
+# either, as a project that only wants the library builds ScarletNX, it is configured here, with LLVM alone
+if(NOT SNX_BUILD_NX AND NOT SNX_BUILD_GNUABI)
+    include(cmake/llvm.cmake)
+    add_subdirectory(src/common/cpu/recompiler/llvm llvm-backend)
+    add_subdirectory(src/common/cpu/recompiler recompiler-library)
+endif()
 include(cmake/build_info.cmake) # the window titles' line; the driver stamps games with its commit
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+# the program, wherever the build has a driver: it links the drivers' libraries by name, the ones configured below too,
+# by the conditions their folders are configured by here (a build of the host tools has no Vita driver, and with the
+# Switch's tools it stops here)
+if(SNX_BUILD_NX OR SNX_BUILD_3DS OR SNX_BUILD_GNUABI OR SNX_BUILD_AGB OR (SNX_BUILD_VITA AND NOT SNX_TOOLS_ONLY))
+    add_subdirectory(src/multicall)
+endif()
 if(SNX_TOOLS_ONLY AND SNX_BUILD_NX)
     include(GNUInstallDirs)
-    install(TARGETS scarletnx RUNTIME DESTINATION bin)
     install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/scarletnx)
     return()
 endif()
@@ -164,6 +191,11 @@ if(NOT WIN32)
     include(GNUInstallDirs)
     install(FILES dist/wimsy.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps COMPONENT desktop)
     install(DIRECTORY dist/icons/hicolor DESTINATION ${CMAKE_INSTALL_DATADIR}/icons COMPONENT desktop)
+endif()
+# jemalloc's, which the program links whatever runtimes it holds (SNX_JEMALLOC)
+if(SNX_JEMALLOC)
+    include(GNUInstallDirs)
+    install(FILES "${jemalloc_SOURCE_DIR}/COPYING" DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/scarletnx/jemalloc)
 endif()
 if(NOT SNX_BUILD_NX)
     include(GNUInstallDirs)
@@ -187,12 +219,7 @@ add_subdirectory(tools)
 
 # `cmake --install` puts the runtime, the desktop entry and the licenses under CMAKE_INSTALL_PREFIX, which is
 # what the AppImage and the CI artifacts are made from (.github/workflows/build.yml)
-include(GNUInstallDirs)
-if(IOS) # the app itself (dist/apple), which scripts/ios-app.sh packs
-    install(TARGETS scarletnx BUNDLE DESTINATION .)
-elseif(NOT ANDROID) # src/nx puts Android's in the app's libraries
-    install(TARGETS scarletnx RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-endif()
+include(GNUInstallDirs) # the program itself is src/multicall's
 if(NOT WIN32)
     install(FILES dist/scarletnx.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications COMPONENT desktop)
     install(FILES dist/io.github.scarletnx.scarletnx.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo COMPONENT desktop)
@@ -208,7 +235,7 @@ install(FILES LICENSE DESTINATION ${licenses})
 # FFmpeg's with the change made to it (cmake/ffmpeg-vp9-nvdec.patch), which its LGPL wants carried with the binaries
 install(FILES "${FFmpeg_SOURCE_DIR}/COPYING.LGPLv2.1" "${FFmpeg_SOURCE_DIR}/LICENSE.md" cmake/ffmpeg-vp9-nvdec.patch
         DESTINATION ${licenses}/FFmpeg)
-install(FILES dist/licenses/DejaVu/LICENSE DESTINATION ${licenses}/DejaVu) # the shared fonts' stand-in (pl.c)
+install(FILES dist/licenses/Noto/OFL.txt DESTINATION ${licenses}/Noto) # the shared fonts' stand-ins (pl.c)
 install(FILES dist/licenses/Montserrat/OFL.txt DESTINATION ${licenses}/Montserrat) # the 3DS shared font's stand-in
 install(FILES dist/licenses/Ryujinx/LICENSE.txt DESTINATION ${licenses}/Ryujinx) # the default Miis (misc.c)
 install(FILES "${Vulkan-Headers_SOURCE_DIR}/LICENSE.md" DESTINATION ${licenses}/Vulkan-Headers)
@@ -219,12 +246,15 @@ install(FILES "${VulkanMemoryAllocator_SOURCE_DIR}/LICENSE.txt" DESTINATION ${li
 file(READ "${renderdoc_app_SOURCE_DIR}/renderdoc_app.h" renderdoc_app)
 string(FIND "${renderdoc_app}" "*/" renderdoc_app_end)
 string(SUBSTRING "${renderdoc_app}" 0 ${renderdoc_app_end} renderdoc_app)
-file(WRITE "${CMAKE_BINARY_DIR}/renderdoc_app-LICENSE.txt" "${renderdoc_app}*/\n")
-install(FILES "${CMAKE_BINARY_DIR}/renderdoc_app-LICENSE.txt" DESTINATION ${licenses}/renderdoc_app RENAME LICENSE.txt)
+file(WRITE "${PROJECT_BINARY_DIR}/renderdoc_app-LICENSE.txt" "${renderdoc_app}*/\n")
+install(FILES "${PROJECT_BINARY_DIR}/renderdoc_app-LICENSE.txt" DESTINATION ${licenses}/renderdoc_app RENAME LICENSE.txt)
 install(FILES "${OpenSSL_SOURCE_DIR}/LICENSE.txt" DESTINATION ${licenses}/OpenSSL)
 # lib/LICENSE is the library's BSD-2-Clause. The top-level LICENSE covers the rest of LZ4 (GPL-2.0-or-later), none
 # of which is built here
 install(FILES "${lz4_SOURCE_DIR}/lib/LICENSE" DESTINATION ${licenses}/lz4)
+if(TARGET snx_libdeflate)
+    install(FILES "${libdeflate_SOURCE_DIR}/COPYING" DESTINATION ${licenses}/libdeflate RENAME LICENSE)
+endif()
 if(TARGET snx_enet)
     install(FILES "${enet_SOURCE_DIR}/LICENSE" DESTINATION ${licenses}/enet)
     install(FILES "${zstd_SOURCE_DIR}/LICENSE" DESTINATION ${licenses}/zstd)
@@ -237,10 +267,21 @@ if(TARGET Tracy::TracyClient)
 endif()
 if(TARGET hactool_lib)
     install(FILES "${hactool_src}/LICENSE" DESTINATION ${licenses}/hactool)
-    # cJSON's license is the comment at the top of its header
-    file(READ "${hactool_src}/cJSON.h" cjson)
-    string(FIND "${cjson}" "*/" cjson_end)
-    string(SUBSTRING "${cjson}" 0 ${cjson_end} cjson)
-    file(WRITE "${CMAKE_BINARY_DIR}/cJSON-LICENSE.txt" "${cjson}*/\n")
-    install(FILES "${CMAKE_BINARY_DIR}/cJSON-LICENSE.txt" DESTINATION ${licenses}/hactool/cJSON RENAME LICENSE.txt)
 endif()
+if(TARGET snx_yyjson)
+    install(FILES "${yyjson_SOURCE_DIR}/LICENSE" DESTINATION ${licenses}/yyjson)
+endif()
+if(TARGET CURL::libcurl)
+    install(FILES "${curl_SOURCE_DIR}/COPYING" DESTINATION ${licenses}/curl)
+endif()
+if(APPLE) # the app's own files, its signature and CPack's package of it
+    include(cmake/apple_package.cmake)
+endif()
+
+# No -fno-strict-aliasing or -fwrapv in ScarletNX's own code, once every target is defined (cmake/banned_flags.cmake)
+include(cmake/banned_flags.cmake)
+snx_check_project_flags()
+# plat_posix.c's power watcher needs both Apple frameworks named by every target that compiles it, once every
+# target is defined (cmake/power_frameworks.cmake)
+include(cmake/power_frameworks.cmake)
+snx_check_power_frameworks()

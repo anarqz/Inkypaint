@@ -14,6 +14,19 @@
 
 u8* g_mem;
 const u64 g_user_id[2] = {0x0123456789ABCDEFull, 0xFEDCBA9876543210ull};
+/* acc.c's IsUserAccountSwitchLocked asks am.c, which this test doesn't compile: the NACP field is a switch here */
+static int test_account_switch_lock;
+int am_user_account_switch_lock(void) { return test_account_switch_lock; }
+/* fs.c's, which this test doesn't compile: no folder of saves */
+int fs_user_saves_take(const u64 uid[2], char (*paths)[FS_TREE_PATH_MAX], int max) {
+    (void)uid, (void)paths, (void)max;
+    return 0;
+}
+/* the runtime's users.c reads the deprecated user through options.c, which this test doesn't compile */
+const char* ini_deprecated_value(const char* key) {
+    (void)key;
+    return NULL;
+}
 char g_exedir[1024];
 static unsigned test_checks, test_objects, test_kobjs;
 static u32 test_next_handle = 0x100;
@@ -21,6 +34,7 @@ u64 plat_ns(void) {
     static u64 now;
     return now += 16666666ull;
 }
+u64 guest_ns(void) { return plat_ns(); } /* hid's motion steps: no pause here */
 
 static void test_fail(const char* expression, int line) {
     fprintf(stderr, "misc_service.c:%d: check failed: %s\n", line, expression);
@@ -79,6 +93,7 @@ SvcObj* svcobj_new(const char* name, int (*dispatch)(SvcObj*, IpcCtx*)) {
     return obj;
 }
 #include "svcobj_data.h"
+#include "kobj_ids.h" /* the kernel objects the stubs make, as ids */
 void svcobj_unref(SvcObj* obj) {
     if (!obj || --obj->refs) return;
     if (obj->destroy) obj->destroy(obj);
@@ -124,7 +139,7 @@ void kobj_ref(KObj* o) { o->refs++; }
 void kobj_unref(KObj* o) {
     CHECK(o->refs > 0);
     if (--o->refs) return;
-    if (o->destroy) o->destroy(o);
+    if (o->type == KO_SHMEM) free(((KShmem*)o)->host); /* as kshmem_destroy lets go of its pages */
     free(o);
     test_kobjs--;
 }
@@ -132,18 +147,16 @@ KEvent* kevent_new(const char* name) {
     KEvent* e = calloc(1, sizeof *e);
     CHECK(e != NULL);
     e->o.type = KO_EVENT;
-    e->o.name = name;
+    kobj_set_name(&e->o, name);
     test_kobjs++;
     return e;
 }
 void kevent_signal(KEvent* e) { e->signaled = 1; }
-static void shm_destroy(KObj* o) { free(((KShmem*)o)->host); }
 KShmem* kshmem_new(u64 size, const char* name) {
     KShmem* s = calloc(1, sizeof *s);
     CHECK(s != NULL);
     s->o.type = KO_SHMEM;
-    s->o.name = name;
-    s->o.destroy = shm_destroy;
+    kobj_set_name(&s->o, name);
     s->size = size;
     s->host = calloc(1, size);
     CHECK(s->host != NULL);
@@ -167,17 +180,17 @@ static void close_handles(void) {
     for (u32 h = 0x100; h < test_next_handle; h++) kobj_unref(test_handles[h - 0x100]);
     test_next_handle = 0x100;
 }
-u32 ev_handle(KEvent* e) { return h_new(&e->o); }
+u32 ev_handle(u32 ev) { return h_new(kobj_at(ev)); }
 int new_event(u32* event, const char* name, int signaled) {
     KEvent* e = kevent_new(name);
     e->signaled = signaled;
     *event = h_new(&e->o);
     return 0;
 }
-KEvent* owned_event(const char* name) {
+u32 owned_event(const char* name) {
     KEvent* e = kevent_new(name);
     kobj_ref(&e->o);
-    return e;
+    return kobj_id(&e->o);
 }
 
 typedef struct {
@@ -268,20 +281,22 @@ static void test_mm(void) {
 /* hid IHidServer: SetSupportedNpadStyleSet (100) {u32 style set, aruid at 8}, GetSupportedNpadStyleSet (101) {aruid}
    and AcquireNpadStyleSetUpdateEventHandle (106) {u32 npad id, aruid at 8, u64 event pointer at 16} */
 static u32 no1_style(void) {
-    return snx_ld_le32(kshmem_ptr(g_hle.hid.shm) + HO_HidSharedMemory_npad + HO_HidNpadInternalState_style_set);
+    return snx_ld_le32(kshmem_ptr(kshm(g_hle.hid.shm)) + HO_HidSharedMemory_npad + HO_HidNpadInternalState_style_set);
 }
 static u32 npad_style_at(int id) {
-    u8* e = kshmem_ptr(g_hle.hid.shm) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry;
+    u8* e = kshmem_ptr(kshm(g_hle.hid.shm)) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry;
     return snx_ld_le32(e + HO_HidNpadInternalState_style_set);
 }
 static u64 npad_latest_buttons(int id, u32 lifo_offset) {
-    u8* lifo = kshmem_ptr(g_hle.hid.shm) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry + lifo_offset;
+    u8* lifo =
+        kshmem_ptr(kshm(g_hle.hid.shm)) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry + lifo_offset;
     u64 tail = snx_ld_le64(lifo + HO_HidCommonLifoHeader_tail);
     return snx_ld_le64(lifo + HO_HidNpadCommonLifo_storage + tail * HS_HidNpadCommonStateAtomicStorage + 8 +
                        HO_HidNpadCommonState_buttons);
 }
 static void check_npad_latest_sample(int id, u32 lifo_offset, u64 sample) {
-    u8* lifo = kshmem_ptr(g_hle.hid.shm) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry + lifo_offset;
+    u8* lifo =
+        kshmem_ptr(kshm(g_hle.hid.shm)) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry + lifo_offset;
     u64 tail = snx_ld_le64(lifo + HO_HidCommonLifoHeader_tail), stamp, state_sample;
     u8* entry = lifo + HO_HidNpadCommonLifo_storage + tail * HS_HidNpadCommonStateAtomicStorage;
     stamp = snx_ld_le64(entry);
@@ -289,7 +304,8 @@ static void check_npad_latest_sample(int id, u32 lifo_offset, u64 sample) {
     CHECK((stamp & 1) == 0 && stamp == sample << 1 && state_sample == sample);
 }
 static void npad_latest_sticks(int id, u32 lifo_offset, i32 sticks[4]) {
-    u8* lifo = kshmem_ptr(g_hle.hid.shm) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry + lifo_offset;
+    u8* lifo =
+        kshmem_ptr(kshm(g_hle.hid.shm)) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry + lifo_offset;
     u64 tail = snx_ld_le64(lifo + HO_HidCommonLifoHeader_tail);
     memcpy(sticks,
            lifo + HO_HidNpadCommonLifo_storage + tail * HS_HidNpadCommonStateAtomicStorage + 8 +
@@ -298,7 +314,8 @@ static void npad_latest_sticks(int id, u32 lifo_offset, i32 sticks[4]) {
     snx_le32_array(sticks, 4);
 }
 static float npad_latest_direction(int id, u32 lifo_offset, u32 direction_offset) {
-    u8* lifo = kshmem_ptr(g_hle.hid.shm) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry + lifo_offset;
+    u8* lifo =
+        kshmem_ptr(kshm(g_hle.hid.shm)) + HO_HidSharedMemory_npad + id * HS_HidNpadSharedMemoryEntry + lifo_offset;
     u64 tail = snx_ld_le64(lifo + HO_HidCommonLifoHeader_tail);
     u32 bits = snx_ld_le32(lifo + HO_HidNpadSixAxisSensorLifo_storage + tail * HS_HidSixAxisSensorStateAtomicStorage +
                            8 + HO_HidSixAxisSensorState_direction + direction_offset);
@@ -438,7 +455,7 @@ static void test_npad_players(SvcObj* h) {
     static const u32 fewer_ids[] = {0, 1, 3, 0x20};
     static const u32 all_ids[] = {0, 1, 2, 3, 4, 0x20};
     static const u32 no2_only[] = {1};
-    u8* e1 = kshmem_ptr(g_hle.hid.shm) + HO_HidSharedMemory_npad + HS_HidNpadSharedMemoryEntry;
+    u8* e1 = kshmem_ptr(kshm(g_hle.hid.shm)) + HO_HidSharedMemory_npad + HS_HidNpadSharedMemoryEntry;
     u32 assignment, selected_id;
     u64 props;
     i32 sticks[4];
@@ -579,16 +596,53 @@ static void test_npad_players(SvcObj* h) {
     CHECK(npad_style_at(1) == 1u << 3 && npad_style_at(2) == 1u << 4);
     set_ids(h, first_ids, 5);
 }
+/* the global Npad condition at the end of the shared block: the SDK's GetNpadJoyHoldType reads it (and failed with
+   0x58CCA when the block was zeroed); SetNpadJoyHoldType (120) moves it and GetNpadJoyHoldType (121) reads the same */
+static u32 npad_condition(u32 off) {
+    return snx_ld_le32(kshmem_ptr(kshm(g_hle.hid.shm)) + HO_HidSharedMemory_npad_condition + off);
+}
+static void set_joy_hold_type(SvcObj* h, u64 aruid, u64 hold_type) {
+    Request r;
+    request(&r, 120);
+    r.c.has_pid = 1;
+    argument64(&r, 0, aruid);
+    argument64(&r, 8, hold_type);
+    call(h, &r);
+}
+static u64 get_joy_hold_type(SvcObj* h, u64 aruid) {
+    Request r;
+    request(&r, 121);
+    r.c.has_pid = 1;
+    argument64(&r, 0, aruid);
+    call(h, &r);
+    CHECK(r.c.out_size == 8);
+    return snx_ld_le64(r.c.out);
+}
+static void test_npad_condition(SvcObj* h) {
+    u64 hold = (u64)g_hle.hid.hold;
+    CHECK(npad_condition(HO_HidNpadCondition_is_initialized) == 1);
+    CHECK(npad_condition(HO_HidNpadCondition_is_valid) == 1);
+    CHECK(npad_condition(HO_HidNpadCondition_hold_type) == (u32)hold);
+    set_joy_hold_type(h, 0x55, 1);
+    CHECK(g_hle.hid.hold == 1 && npad_condition(HO_HidNpadCondition_hold_type) == 1);
+    CHECK(get_joy_hold_type(h, 0x55) == 1);
+    set_joy_hold_type(h, 0x55, 0);
+    CHECK(g_hle.hid.hold == 0 && npad_condition(HO_HidNpadCondition_hold_type) == 0);
+    CHECK(get_joy_hold_type(h, 0x55) == 0);
+    set_joy_hold_type(h, 0x55, hold);
+    CHECK(npad_condition(HO_HidNpadCondition_hold_type) == (u32)hold);
+}
 static void test_hid(void) {
     svc_hid_init();
     SvcObj* h = new_hid();
+    test_npad_condition(h);
     for (int i = 0; i < 2; i++) {
         hid_update();
         check_npad_latest_sample(0, HO_HidNpadInternalState_full_key_lifo, g_hle.hid.samp);
     }
     CHECK(npad_style_at(8) == 1u << 1);
     g_settings.tv_mode = 1;
-    hid_update();
+    hid_mode_changed();
     CHECK(npad_style_at(8) == 0);
     g_settings.tv_mode = 0;
     hid_update();
@@ -607,9 +661,9 @@ static void test_hid(void) {
     CHECK(get_styles(h) == 0x7F); /* every style until the game says which it takes */
     CHECK(no1_style() == 1);      /* No1 is a Pro Controller */
     KEvent* no1 = style_event(h, 0);
-    CHECK(no1 == g_hle.hid.style_ev[0] && no1->signaled); /* signaled at first, so the game reads the styles */
-    CHECK(style_event(h, 0x20) == g_hle.hid.style_ev[8] && style_event(h, 0x10) == g_hle.hid.style_ev[9]);
-    CHECK(style_event(h, 3) == g_hle.hid.style_ev[3]);
+    CHECK(no1 == kev(g_hle.hid.style_ev[0]) && no1->signaled); /* signaled at first, so the game reads the styles */
+    CHECK(style_event(h, 0x20) == kev(g_hle.hid.style_ev[8]) && style_event(h, 0x10) == kev(g_hle.hid.style_ev[9]));
+    CHECK(style_event(h, 3) == kev(g_hle.hid.style_ev[3]));
     no1->signaled = 0;
     set_styles(h, (1u << 1) | (1u << 2)); /* handheld and dual Joy-Con */
     CHECK(get_styles(h) == 6);
@@ -634,11 +688,11 @@ static void test_hid(void) {
     svcobj_unref(h);
     close_handles();
     /* the service's own references: everything it made goes with them */
-    kobj_unref(&g_hle.hid.shm->o);
-    kobj_unref(&g_hle.hid.xpad_shm->o);
-    kobj_unref(&g_hle.hid.six_shm->o);
-    kobj_unref(&g_hle.hid.joysix_shm->o);
-    for (int i = 0; i < 10; i++) kobj_unref(&g_hle.hid.style_ev[i]->o);
+    kobj_unref(&kshm(g_hle.hid.shm)->o);
+    kobj_unref(&kshm(g_hle.hid.xpad_shm)->o);
+    kobj_unref(&kshm(g_hle.hid.six_shm)->o);
+    kobj_unref(&kshm(g_hle.hid.joysix_shm)->o);
+    for (int i = 0; i < 10; i++) kobj_unref(&kev(g_hle.hid.style_ev[i])->o);
 }
 
 /* ngc:u's Check (1) and Mask (2) {languages, options} of a text, and ngct:u's Match (0) and Filter (1): nothing found
@@ -939,6 +993,28 @@ static void test_acc_resource_cache(void) {
     svcobj_unref(acc);
 }
 
+/* GetXpadIds lists the four basic Xpads and writes only those four IDs */
+static void test_xpad_ids(void) {
+    IpcBuf ids = {0x4000, 0x28, 0};
+    i64 count = 0;
+    int i;
+    memset(g_mem + 0x4000, 0xAA, 0x28);
+    CHECK(nn_hid_IHidServer_GetXpadIds(NULL, ids, &count) == 0 && count == 4);
+    for (i = 0; i < 4; i++) CHECK(snx_ld_le32(g_mem + 0x4000 + i * 4) == (u32)i);
+    CHECK(g_mem[0x4010] == 0xAA); /* only the four IDs were written */
+}
+
+/* user registration is permitted, and the NACP's switch lock is what the game said */
+static void test_account_replies(void) {
+    u8 value = 0;
+    CHECK(nn_account_IAccountServiceForApplication_IsUserRegistrationRequestPermitted(NULL, 0, &value) == 0 &&
+          value == 1);
+    test_account_switch_lock = 0;
+    CHECK(nn_account_IAccountServiceForApplication_IsUserAccountSwitchLocked(NULL, &value) == 0 && value == 0);
+    test_account_switch_lock = 1;
+    CHECK(nn_account_IAccountServiceForApplication_IsUserAccountSwitchLocked(NULL, &value) == 0 && value == 1);
+}
+
 /* prepo's play reports, each firmware's command {uid,} pid, X event, A report: kept nowhere, and succeeded, and
    refused without the pid */
 static void test_prepo_reports(void) {
@@ -959,6 +1035,10 @@ static void test_prepo_reports(void) {
         r.c.has_pid = 0; /* declared, so held to its declaration: no pid is a bad request */
         CHECK(prepo->dispatch(prepo, &r.c) == RC(11, 420));
     }
+    /* GetTransmissionStatus: nothing is queued, so the status is 0, as Eden answers */
+    request(&r, 10300);
+    call(prepo, &r);
+    CHECK(r.c.out_size == 4 && reply32(&r, 0) == 0);
     svcobj_unref(prepo);
 }
 
@@ -1152,6 +1232,9 @@ static void test_mii_random(void) {
                     CHECK(r.c.out_size == 0x58 && mii_valid(c));
                     if (gender < 2) CHECK(c[0x28] == gender);
                     female += c[0x28] == 1, male += c[0x28] == 0;
+                    if (memcmp(last, c, 16)) differ++;
+                    memcpy(last, c, 16);
+                    if (c[0x10] != 'n') continue; /* one of our own (test_mii_own): her own face, not a drawn one */
                     u32 axis = c[0x3a] - 12u; /* the eyes' height is the face's offset plus 12 */
                     CHECK(axis <= 3 && (axis == 0 || (c[0x28] == 1 && age != 1 && age != 2)));
                     if (race < 3) CHECK(c[0x41] == axis + (race == 2 ? 6 : 7) + 3); /* eyebrows: CoreData's + 3 */
@@ -1159,8 +1242,6 @@ static void test_mii_random(void) {
                     CHECK(c[0x3c] == c[0x32] && c[0x4a] == c[0x32]); /* eyebrows and beard the hair's color */
                     CHECK(c[0x50] == 8 && c[0x56] == 20 && c[0x29] == 64 && c[0x2a] == 64);
                     if (c[0x28] == 1) CHECK(c[0x4b] == 0 && c[0x4c] == 0); /* no beard nor mustache */
-                    if (memcmp(last, c, 16)) differ++;
-                    memcpy(last, c, 16);
                 }
     CHECK(differ == 4 * 3 * 4 * 40 && female > 300 && male > 300);
     /* an age, gender or race past All is InvalidArgument */
@@ -1177,7 +1258,7 @@ static void test_mii_random(void) {
     svcobj_unref(service);
 }
 
-/* the database (source flag 1): eight fixed Miis, each valid with its own name and create id, the same on every
+/* the database (source flag 1): eleven fixed Miis, each valid with its own name and create id, the same on every
    call, given before the six defaults when both are asked for */
 static void test_mii_database(void) {
     SvcObj* service = new_mii();
@@ -1188,38 +1269,38 @@ static void test_mii_database(void) {
     request(&r, 2);
     argument32(&r, 0, 1);
     call(db, &r);
-    CHECK(reply32(&r, 0) == 8);
+    CHECK(reply32(&r, 0) == 11);
     request(&r, 2);
     argument32(&r, 0, 3);
     call(db, &r);
-    CHECK(reply32(&r, 0) == 14);
-    memset(g_mem + 0x4000, 0xee, 15 * 0x5c);
+    CHECK(reply32(&r, 0) == 17);
+    memset(g_mem + 0x4000, 0xee, 18 * 0x5c);
     request(&r, 3);
     argument32(&r, 0, 3);
     r.c.nb = 1;
     r.c.b[0].addr = 0x4000;
-    r.c.b[0].size = 14 * 0x5c;
+    r.c.b[0].size = 17 * 0x5c;
     call(db, &r);
-    CHECK(reply32(&r, 0) == 14);
-    for (u32 i = 0; i < 14; i++) {
+    CHECK(reply32(&r, 0) == 17);
+    for (u32 i = 0; i < 17; i++) {
         const u8* c = g_mem + 0x4000 + i * 0x5c;
         CHECK(mii_valid(c));
-        CHECK(gr32(0x4000 + i * 0x5c + 0x58) == (i >= 8));
-        for (u32 j = 0; j < i && i < 8; j++) {
+        CHECK(gr32(0x4000 + i * 0x5c + 0x58) == (i >= 11));
+        for (u32 j = 0; j < i && i < 11; j++) {
             CHECK(memcmp(c, g_mem + 0x4000 + j * 0x5c, 16) != 0);
             CHECK(memcmp(c + 0x10, g_mem + 0x4000 + j * 0x5c + 0x10, 0x16) != 0);
         }
     }
-    CHECK(g_mem[0x4000 + 14 * 0x5c] == 0xee);
-    CHECK(g_mem[0x4000 + 8 * 0x5c + 0x10] == 'n');
+    CHECK(g_mem[0x4000 + 17 * 0x5c] == 0xee);
+    CHECK(g_mem[0x4000 + 11 * 0x5c + 0x10] == 'n');
     request(&r, 4);
     argument32(&r, 0, 1);
     r.c.nb = 1;
     r.c.b[0].addr = 0x6000;
-    r.c.b[0].size = 8 * 0x58;
+    r.c.b[0].size = 11 * 0x58;
     call(db, &r);
-    CHECK(reply32(&r, 0) == 8);
-    for (u32 i = 0; i < 8; i++) CHECK(memcmp(g_mem + 0x6000 + i * 0x58, g_mem + 0x4000 + i * 0x5c, 0x58) == 0);
+    CHECK(reply32(&r, 0) == 11);
+    for (u32 i = 0; i < 11; i++) CHECK(memcmp(g_mem + 0x6000 + i * 0x58, g_mem + 0x4000 + i * 0x5c, 0x58) == 0);
     /* a buffer short of the whole database is InvalidArgumentSize, after the Miis that fit */
     request(&r, 4);
     argument32(&r, 0, 3);
@@ -1234,10 +1315,10 @@ static void test_mii_database(void) {
     argument32(&r, 0, 3);
     r.c.nb = 1;
     r.c.b[0].addr = 0x8000;
-    r.c.b[0].size = 14 * 0x44;
+    r.c.b[0].size = 17 * 0x44;
     call(db, &r);
-    CHECK(reply32(&r, 0) == 14);
-    for (u32 i = 0; i < 14; i++) {
+    CHECK(reply32(&r, 0) == 17);
+    for (u32 i = 0; i < 17; i++) {
         const u8 *s = g_mem + 0x8000 + i * 0x44, *c = g_mem + 0x4000 + i * 0x5c;
         u32 w0 = snx_ld_le32(s), w2 = snx_ld_le32(s + 8), w5 = snx_ld_le32(s + 20), w6 = snx_ld_le32(s + 24);
         CHECK(mii_crc16(s, 0x42, 0) == 0);
@@ -1247,19 +1328,135 @@ static void test_mii_database(void) {
         CHECK((w5 >> 8 & 0xf) == c[0x27] && (w5 >> 12 & 0xf) == c[0x2d]);
         CHECK((w6 >> 12 & 0xf) == c[0x41] - 3u);
         CHECK(memcmp(s + 0x1c, c + 0x10, 0x14) == 0);
-        if (i < 8) CHECK(memcmp(s + 0x30, c, 16) == 0); /* a default's create id is new each time */
+        if (i < 11) CHECK(memcmp(s + 0x30, c, 16) == 0); /* a default's create id is new each time */
     }
     request(&r, 8);
     argument32(&r, 0, 1);
     r.c.nb = 1;
     r.c.b[0].addr = 0x9000;
-    r.c.b[0].size = 8 * 0x48;
+    r.c.b[0].size = 11 * 0x48;
     call(db, &r);
-    CHECK(reply32(&r, 0) == 8);
-    for (u32 i = 0; i < 8; i++) {
+    CHECK(reply32(&r, 0) == 11);
+    for (u32 i = 0; i < 11; i++) {
         CHECK(memcmp(g_mem + 0x9000 + i * 0x48, g_mem + 0x8000 + i * 0x44, 0x44) == 0);
         CHECK(gr32(0x9000 + i * 0x48 + 0x44) == 0);
     }
+    svcobj_unref(db);
+    svcobj_unref(service);
+}
+/* a nickname (CharInfo's UTF-16, ten characters) holds none of the names our own three are drawn after: no stretch
+   of 4 to 7 of its letters, lowercased, has the FNV-1a hash of one of them. The names are never spelled here */
+static int mii_name_clean(const u8* c) {
+    static const u32 names[6] = {0xc4dd5ee7u, 0x7a7d1b77u, 0x61ce9aadu, 0xc053c19cu, 0xe8111e93u, 0xaf72bce3u};
+    char n[11] = {0};
+    u32 i, j, len, k;
+    for (i = 0; i < 10 && c[0x10 + 2 * i]; i++) {
+        char ch = (char)c[0x10 + 2 * i];
+        n[i] = ch >= 'A' && ch <= 'Z' ? (char)(ch - 'A' + 'a') : ch;
+    }
+    for (i = 0; n[i]; i++)
+        for (len = 4; len <= 7 && i + len <= 10 && n[i + len - 1]; len++) { /* within its ten letters */
+            u32 h = 0x811c9dc5u;
+            for (j = 0; j < len; j++) h = (h ^ (u8)n[i + j]) * 0x01000193u;
+            for (k = 0; k < 6; k++)
+                if (h == names[k]) return 0;
+        }
+    return 1;
+}
+/* our own three Miis (misc.c): first in the database, baguette girl first of all (the Mii a game takes as the
+   first), each valid, a woman, with her name, hair and eyes; and BuildRandom gives one of them in one random Mii in
+   ten where she fits the age, gender and race asked (exactly 3 of mii_own_pick's 30 draws), never where she does not */
+static void test_mii_own(void) {
+    static const char* const want[3] = {"Baguette", "Leek Girl", "Phone Girl"};
+    static const u8 hair[3] = {112, 126, 84}, hair_color[3] = {32, 61, 85}, eye_color[3] = {15, 60, 90};
+    SvcObj* service = new_mii();
+    Request r;
+    u32 i, j, picks[3] = {0}, own = 0, n = 3000;
+    request(&r, 0);
+    call(service, &r);
+    SvcObj* db = r.c.out_objs[0];
+    request(&r, 4);
+    argument32(&r, 0, 1);
+    r.c.nb = 1;
+    r.c.b[0].addr = 0x6000;
+    r.c.b[0].size = 11 * 0x58;
+    call(db, &r);
+    CHECK(reply32(&r, 0) == 11);
+    for (i = 0; i < 11; i++) CHECK(mii_name_clean(g_mem + 0x6000 + i * 0x58));
+    for (i = 0; i < 3; i++) {
+        const u8* c = g_mem + 0x6000 + i * 0x58;
+        CHECK(mii_valid(c) && c[0x28] == 1 && c[0x2b] == 0);
+        for (j = 0; want[i][j]; j++) CHECK(c[0x10 + 2 * j] == (u8)want[i][j] && c[0x11 + 2 * j] == 0);
+        CHECK(c[0x10 + 2 * j] == 0 && c[0x11 + 2 * j] == 0);
+        CHECK(c[0x31] == hair[i] && c[0x32] == hair_color[i] && c[0x3c] == hair_color[i] && c[0x35] == eye_color[i]);
+        CHECK(mii_find((const nn_mii_CharInfo*)(const void*)c) == (int)i);
+    }
+    /* the draw: one each of the 30 for each of the three */
+    for (i = 0; i < MII_OWN_ODDS; i++) {
+        int k = mii_own_pick(i);
+        CHECK(k < 3);
+        if (k >= 0) picks[k]++;
+    }
+    CHECK(picks[0] == 1 && picks[1] == 1 && picks[2] == 1);
+    /* through the service, any age, gender and race: about one in ten, each valid, named, a new create id each time.
+       3000 Miis: 300 expected, the bounds 7 standard deviations off */
+    for (i = 0; i < n; i++) {
+        const u8* c;
+        request(&r, 6);
+        argument32(&r, 0, 3);
+        argument32(&r, 4, 2);
+        argument32(&r, 8, 3);
+        call(db, &r);
+        c = r.c.out;
+        CHECK(mii_valid(c) && mii_name_clean(c));
+        if (c[0x10] != 'n') {
+            own++;
+            CHECK(mii_find((const nn_mii_CharInfo*)(const void*)c) < 0 && c[0x28] == 1);
+            CHECK(c[0x10] == 'B' || c[0x10] == 'L' || c[0x10] == 'P');
+        }
+    }
+    CHECK(own >= 180 && own <= 420);
+    /* never a man, an old woman, nor a face Black takes */
+    for (i = 0; i < 400; i++) {
+        static const u32 asked[3][3] = {{3, 0, 3}, {2, 2, 3}, {3, 2, 0}};
+        request(&r, 6);
+        argument32(&r, 0, asked[i % 3][0]);
+        argument32(&r, 4, asked[i % 3][1]);
+        argument32(&r, 8, asked[i % 3][2]);
+        call(db, &r);
+        CHECK(r.c.out[0x10] == 'n');
+    }
+    svcobj_unref(db);
+    svcobj_unref(service);
+}
+/* the user playing's Mii (users.ini's mii=) first in the database, the others after it in their order: a game that
+   takes the database's first takes it, and finds each Mii again at its listed place */
+static void test_mii_user(void) {
+    SvcObj* service = new_mii();
+    Request r;
+    static const u32 order[11] = {2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10};
+    u32 i;
+    request(&r, 0);
+    call(service, &r);
+    SvcObj* db = r.c.out_objs[0];
+    g_users[0].mii = 2; /* Phone Girl */
+    request(&r, 4);
+    argument32(&r, 0, 1);
+    r.c.nb = 1;
+    r.c.b[0].addr = 0x6000;
+    r.c.b[0].size = 11 * 0x58;
+    call(db, &r);
+    CHECK(reply32(&r, 0) == 11);
+    for (i = 0; i < 11; i++) {
+        u8 want[SNX_MII_CHARINFO];
+        snx_mii_db_charinfo(order[i], want);
+        CHECK(!memcmp(g_mem + 0x6000 + i * 0x58, want, sizeof want));
+        request(&r, 21);
+        memcpy(r.raw, want, sizeof want);
+        call(db, &r);
+        CHECK(reply32(&r, 0) == i);
+    }
+    g_users[0].mii = 0;
     svcobj_unref(db);
     svcobj_unref(service);
 }
@@ -1295,7 +1492,7 @@ static void test_mii_latest(void) {
     argument32(&r, 0, 1);
     r.c.nb = 1;
     r.c.b[0].addr = 0x4000;
-    r.c.b[0].size = 8 * 0x58;
+    r.c.b[0].size = 11 * 0x58;
     call(db, &r);
     memcpy(mii, g_mem + 0x4000 + 2 * 0x58, sizeof mii);
     request(&r, 5);
@@ -1325,11 +1522,56 @@ static void test_mii_latest(void) {
     svcobj_unref(service);
 }
 
-int kobj_never_signaled(KObj* o) {
-    (void)o;
-    return 0;
+
+/* pctl's play timer display, GetPlayTimerRemainingTimeDisplayInfo (1459) and 1460 {u8}: NotConfigured (7) in the
+   first of 0x18 bytes, the rest zero */
+static void test_pctl_play_timer(void) {
+    SvcObj* factory = new_pctl();
+    Request r;
+    request(&r, 0);
+    argument64(&r, 0, 0);
+    r.c.has_pid = 1;
+    call(factory, &r);
+    CHECK(r.c.nout_objs == 1);
+    SvcObj* pctl = r.c.out_objs[0];
+    for (u32 cmd = 1459; cmd <= 1460; cmd++) {
+        request(&r, cmd);
+        call(pctl, &r);
+        CHECK(r.c.out_size == 0x18 && r.c.out[0] == 7);
+        for (u32 i = 1; i < 0x18; i++) CHECK(r.c.out[i] == 0);
+    }
+    svcobj_unref(pctl);
+    svcobj_unref(factory);
 }
 
+/* nim:eca: the server a game opens on its transfer memory and the accessor it takes from it, then whether large
+   resources are available */
+static void test_nim(void) {
+    SvcObj *nim = new_nim(), *server;
+    Request r;
+    request(&r, 0);
+    argument64(&r, 8, 0x100000); /* the transfer memory's size, after the pid's slot */
+    r.c.has_pid = 1;
+    r.c.ncopy = 1;
+    r.c.copy_h[0] = 0x1234;
+    call(nim, &r);
+    CHECK(r.c.nout_objs == 1 && !strcmp(r.c.out_objs[0]->name, "nn::nim::detail::IShopServiceAccessServer"));
+    server = r.c.out_objs[0];
+    request(&r, 0);
+    argument32(&r, 0, 1);
+    call(server, &r);
+    CHECK(r.c.nout_objs == 1 && !strcmp(r.c.out_objs[0]->name, "nn::nim::detail::IShopServiceAccessor"));
+    svcobj_unref(r.c.out_objs[0]);
+    svcobj_unref(server);
+    request(&r, 0); /* without the transfer memory */
+    r.c.has_pid = 1;
+    CHECK(nim->dispatch(nim, &r.c) == RC(11, 420) && r.c.nout_objs == 0);
+    request(&r, 4);
+    r.c.has_pid = 1;
+    call(nim, &r);
+    CHECK(r.c.out_size == 4 && reply32(&r, 0) == 0); /* false, padded to a word */
+    svcobj_unref(nim);
+}
 int main(void) {
     g_settings.tv_mode = 0; /* handheld, as the test was written for */
     hle_init();
@@ -1338,6 +1580,8 @@ int main(void) {
     CHECK(g_mem != NULL);
     test_mm();
     test_hid();
+    test_xpad_ids();
+    test_account_replies();
     test_mii_default();
     test_acc_thumbnail();
     test_apm();
@@ -1350,9 +1594,13 @@ int main(void) {
     test_aoc_content();
     test_mii_random();
     test_mii_database();
+    test_mii_own();
+    test_mii_user();
     test_acc_resource_cache();
     test_prepo_reports();
     test_mii_latest();
+    test_pctl_play_timer();
+    test_nim();
     CHECK(test_objects == 0 && test_kobjs == 0);
     free(g_mem);
     printf("misc_service: %u checks passed\n", test_checks);

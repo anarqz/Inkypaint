@@ -5,7 +5,8 @@
 set(snx_cpu "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64")
 add_subdirectory("${PROJECT_SOURCE_DIR}/src/common/cpu/arm" arm-backend)
 file(GLOB snx_rtlib_sources CONFIGURE_DEPENDS "${snx_cpu}/*.h" "${snx_cpu}/*.c"
-    "${snx_cpu}/helpers/*.c" "${PROJECT_SOURCE_DIR}/src/common/runtime/interface.h")
+    "${snx_cpu}/helpers/*.c" "${snx_cpu}/helpers/*.h" "${PROJECT_SOURCE_DIR}/src/common/runtime/interface.h"
+    "${PROJECT_SOURCE_DIR}/src/common/utilities/bits.h")
 if(CMAKE_CROSSCOMPILING)
     # it runs during the build: a cross build makes it for the machine doing that, with that machine's compiler
     find_program(SNX_HOST_CC NAMES clang cc REQUIRED)
@@ -32,8 +33,14 @@ elseif(APPLE) # the architecture, SDK and oldest system version (cmake/apple.cma
 else() # a Linux cross build's target and sysroot, and the CPU baseline (cmake/cross.cmake)
     set(snx_rtlib_flags ${SNX_TARGET_FLAGS})
 endif()
-list(APPEND snx_rtlib_flags -O2 -fvisibility=hidden -fno-strict-aliasing -fwrapv -w -fno-semantic-interposition
+list(APPEND snx_rtlib_flags -O2 -fvisibility=hidden -w -fno-semantic-interposition
     -foptimize-sibling-calls -fno-stack-protector)
+# its own flags, which no target carries (cmake/banned_flags.cmake checks those)
+include("${PROJECT_SOURCE_DIR}/cmake/banned_flags.cmake")
+if(SNX_TRAPV)
+    list(APPEND snx_rtlib_flags ${SNX_TRAPV_FLAGS})
+endif()
+snx_check_banned_flags("The runtime library's flags (snx_rtlib_flags)" "${snx_rtlib_flags}")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     list(APPEND snx_rtlib_flags -mcx16)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
@@ -91,6 +98,21 @@ if(snx_clang_major GREATER snx_llvm_major)
                             "translate. Use a Clang no newer than LLVM ${snx_llvm_major}, or an LLVM as new as this "
                             "Clang.")
     endif()
+    # a cross build's is the target's program (pkgsrc's in a NetBSD sysroot), which this machine may not run, and a
+    # newer one writes the same unreadable bitcode: SNX_LLVM_AS then names one of this machine's
+    execute_process(COMMAND "${SNX_LLVM_AS}" --version RESULT_VARIABLE snx_llvm_as_result
+                    OUTPUT_VARIABLE snx_llvm_as_version ERROR_VARIABLE snx_llvm_as_error)
+    string(REGEX MATCH "LLVM version ([0-9]+)" snx_llvm_as_match "${snx_llvm_as_version}")
+    if(NOT snx_llvm_as_result STREQUAL "0" OR NOT snx_llvm_as_match)
+        string(STRIP "${snx_llvm_as_result} ${snx_llvm_as_error}" snx_llvm_as_error)
+        message(FATAL_ERROR "SNX_LLVM_AS=${SNX_LLVM_AS} does not run here (${snx_llvm_as_error}): set SNX_LLVM_AS to "
+                            "an llvm-as of LLVM ${snx_llvm_major} this machine runs, or use a Clang no newer than "
+                            "LLVM ${snx_llvm_major}.")
+    endif()
+    if(CMAKE_MATCH_1 GREATER snx_llvm_major)
+        message(FATAL_ERROR "SNX_LLVM_AS=${SNX_LLVM_AS} is LLVM ${CMAKE_MATCH_1}, whose bitcode LLVM "
+                            "${SNX_LLVM_VERSION} cannot read: set SNX_LLVM_AS to an llvm-as of LLVM ${snx_llvm_major}.")
+    endif()
     add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rtlib_ir_raw.ll"
         COMMAND "${CMAKE_C_COMPILER}" ${snx_rtlib_flags} -g0 -emit-llvm -S -I "${CMAKE_CURRENT_BINARY_DIR}"
             -I "${PROJECT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/rtlib.c"
@@ -128,7 +150,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/armlib_bitcode.c"
         "${CMAKE_CURRENT_BINARY_DIR}/armlib_bitcode.c" snx_armlib_bitcode
     DEPENDS "${snx_rtlib_gen}" "${CMAKE_CURRENT_BINARY_DIR}/armlib.bc" VERBATIM)
 
-add_library(snx_llvm STATIC ir.c ir_state.c ir_emit.c ir_profile.c ir_helpers.c
+add_library(snx_llvm STATIC ir.c ir_state.c ir_promote.c ir_emit.c ir_profile.c ir_helpers.c
     ir_int.c ir_ldst.c ir_fpu.c ir_vec.c ir_vec_fp.c ir_vec_crypto.c ir_codegen.c link.c link_elf.c link_coff.c link_macho.c elf_object.c objects_pack.c
     code_loader.c code_loader_coff.c gdb_jit.c jit_service.c jit_cache.c "${PROJECT_SOURCE_DIR}/src/common/cpu/arm/exec.c"
     "${CMAKE_CURRENT_BINARY_DIR}/rtlib_object.c" "${CMAKE_CURRENT_BINARY_DIR}/rtlib_bitcode.c"

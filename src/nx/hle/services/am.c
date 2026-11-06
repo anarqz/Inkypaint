@@ -10,13 +10,15 @@
    SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project (GPL-2.0-or-later) */
 /* appletOE and appletAE: the applet manager as the one application sees it. It is in focus from the start, with the
    focus message queued. Library applets answer what the game asked with the console's one user, the connected
-   players, or the host's text dialog: at once, but for the inline software keyboard, which lives until the game
-   finalizes it and answers its requests through the interactive channels */
+   players, or the player's text in the software keyboard's box over the game: at once, but for the software keyboard,
+   whose game waits for the box, and the inline one, which lives until the game finalizes it and answers its requests
+   through the interactive channels */
 #include <ctype.h>
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/hle.h"
 #include "nx/hle/services/hid.h"
 #include "nx/hle/filesystem/fs.h"
+#include "nx/runtime/platform/backend.h"
 
 #include "hle/services/am.swipc.inc"
 
@@ -25,6 +27,7 @@
 #define AM_INVALID_OFFSET  RC(128, 503) /* ResultInvalidOffset */
 #define AM_INVALID_STORAGE RC(128, 511) /* ResultInvalidStorageType */
 #define AM_OUT_OF_MEMORY   RC(128, 600)
+#define AM_NO_APPLICATION  RC(128, 37) /* ResultApplicationRecordNotFound: no application, or no program, of the ID */
 
 /* nn::am::AppletMessage */
 #define AM_MSG_FOCUS_STATE_CHANGED      15
@@ -53,7 +56,8 @@ const u64 g_user_id[2] = {SNX_USERS_FIRST_UID0, SNX_USERS_FIRST_UID1};
    g_hle.am (services_int.h) */
 
 void am_init(void) {
-    pm_init(&g_hle.am.lock);
+    pm_init(&g_host.am.lock);
+    pc_init(&g_host.am.kb_cv);
     g_hle.am.msg_event = owned_event("am:message");
     g_hle.am.sleep_lock_event = owned_event("am:sleep lock");
     g_hle.am.launchable_event = owned_event("am:library applet launchable");
@@ -64,15 +68,27 @@ void am_init(void) {
     g_hle.am.msgs[0] = AM_MSG_FOCUS_STATE_CHANGED;
     g_hle.am.msgs[1] = AM_MSG_PERFORMANCE_MODE_CHANGED;
     g_hle.am.count = 2;
-    kevent_signal(g_hle.am.msg_event);
-    kevent_signal(g_hle.am.launchable_event);
+    ev_signal(g_hle.am.msg_event);
+    ev_signal(g_hle.am.launchable_event);
+}
+
+/* The TV mode changed while the game runs (docked's Auto): the display resolution change event is signaled, and the
+   applet is told the performance mode changed, as a console that was put in its dock or taken out of it */
+void am_display_mode_changed(void) {
+    pm_lock(&g_host.am.lock);
+    if (g_hle.am.count < AM_MESSAGES) {
+        g_hle.am.msgs[(g_hle.am.head + g_hle.am.count++) % AM_MESSAGES] = AM_MSG_PERFORMANCE_MODE_CHANGED;
+        ev_signal(g_hle.am.msg_event);
+    }
+    pm_unlock(&g_host.am.lock);
+    ev_signal(g_hle.am.resolution_event);
 }
 
 /* ============================================================ storages */
 /* IStorage's data is a StorageData, the accessors' an AmAccessor (services_int.h) */
 static void am_storage_destroy(SvcObj* o) {
     StorageData* s = (StorageData*)o->data;
-    if (s->tmem) kobj_unref(s->tmem);
+    if (s->tmem) kobj_unref(kobj_at(s->tmem));
     free(s->d);
 }
 static void am_accessor_destroy(SvcObj* o) { svcobj_unref(((AmAccessor*)o->data)->storage); }
@@ -117,7 +133,7 @@ static int am_storage_tmem(i64 size, u32 handle, int handle_only, SvcObj** stora
     s = (StorageData*)(*storage)->data;
     s->size = (u64)size;
     s->guest = t->addr;
-    s->tmem = &t->o;
+    s->tmem = kobj_id(&t->o);
     s->handle_only = handle_only;
     R_SUCCEED();
 }
@@ -237,7 +253,7 @@ static int nn_am_service_ICommonStateGetter_GetEventHandle(SvcObj* self, u32* ev
 static int nn_am_service_ICommonStateGetter_ReceiveMessage(SvcObj* self, nn_am_AppletMessage* message) {
     int rc = 0;
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     if (!g_hle.am.count)
         rc = AM_NO_MESSAGES;
     else {
@@ -245,18 +261,18 @@ static int nn_am_service_ICommonStateGetter_ReceiveMessage(SvcObj* self, nn_am_A
         g_hle.am.head = (g_hle.am.head + 1) % AM_MESSAGES;
         g_hle.am.count--;
     }
-    if (!g_hle.am.count) kevent_clear(g_hle.am.msg_event);
-    pm_unlock(&g_hle.am.lock);
+    if (!g_hle.am.count) ev_clear(g_hle.am.msg_event);
+    pm_unlock(&g_host.am.lock);
     return rc;
 }
 static int nn_am_service_ICommonStateGetter_GetOperationMode(SvcObj* self, u8* mode) {
     (void)self;
-    *mode = g_settings.tv_mode ? 1 : 0; /* nn::oe::OperationMode: Handheld, Console */
+    *mode = snx_tv_mode() ? 1 : 0; /* nn::oe::OperationMode: Handheld, Console */
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_GetPerformanceMode(SvcObj* self, u32* mode) {
     (void)self;
-    *mode = g_settings.tv_mode ? 1 : 0; /* Boost when docked, as apm says */
+    *mode = snx_tv_mode() ? 1 : 0; /* Boost when docked, as apm says */
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_GetCurrentFocusState(SvcObj* self, u8* state) {
@@ -266,7 +282,7 @@ static int nn_am_service_ICommonStateGetter_GetCurrentFocusState(SvcObj* self, u
 }
 static int nn_am_service_ICommonStateGetter_RequestToAcquireSleepLock(SvcObj* self) {
     (void)self;
-    kevent_signal(g_hle.am.sleep_lock_event);
+    ev_signal(g_hle.am.sleep_lock_event);
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_GetAcquiredSleepLockEvent(SvcObj* self, u32* event) {
@@ -276,12 +292,12 @@ static int nn_am_service_ICommonStateGetter_GetAcquiredSleepLockEvent(SvcObj* se
 }
 
 /* ILockAccessor: granted whenever it is free, with an event signaled when it is released (AmLock, services_int.h) */
-static void am_lock_destroy(SvcObj* o) { kobj_unref(&((AmLock*)o->data)->event->o); }
+static void am_lock_destroy(SvcObj* o) { kobj_unref(kobj_at(((AmLock*)o->data)->event)); }
 static SvcObj* am_lock_new(void) {
     SvcObj* o = nn_am_service_ILockAccessor_new_data(g_hle.am.lock_objs, g_hle.am.lock_obj_next, "am lock accessors");
     ((AmLock*)o->data)->event = owned_event("am:lock accessor");
     /* the lock is free: libnx's TryLock and Lock wait on the event before they ask for it */
-    kevent_signal(((AmLock*)o->data)->event);
+    ev_signal(((AmLock*)o->data)->event);
     o->destroy = am_lock_destroy;
     return o;
 }
@@ -304,19 +320,19 @@ static int nn_am_service_ICommonStateGetter_GetWriterLockAccessorEx(SvcObj* self
 }
 static int nn_am_service_ILockAccessor_TryLock(SvcObj* self, u8 return_handle, u8* is_locked, u32* event) {
     AmLock* l = (AmLock*)self->data;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *is_locked = (u8)!l->locked;
     l->locked = 1;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     if (return_handle) *event = ev_handle(l->event);
     R_SUCCEED();
 }
 static int nn_am_service_ILockAccessor_Unlock(SvcObj* self) {
     AmLock* l = (AmLock*)self->data;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     l->locked = 0;
-    pm_unlock(&g_hle.am.lock);
-    kevent_signal(l->event);
+    pm_unlock(&g_host.am.lock);
+    ev_signal(l->event);
     R_SUCCEED();
 }
 static int nn_am_service_ILockAccessor_GetEvent(SvcObj* self, u32* event) {
@@ -325,23 +341,23 @@ static int nn_am_service_ILockAccessor_GetEvent(SvcObj* self, u32* event) {
 }
 static int nn_am_service_ILockAccessor_IsLocked(SvcObj* self, u8* is_locked) {
     AmLock* l = (AmLock*)self->data;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *is_locked = (u8)l->locked;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 
 static int am_set_vr_mode(u8 on) {
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     g_hle.am.vr_mode = on;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_IsVrModeEnabled(SvcObj* self, u8* enabled) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *enabled = g_hle.am.vr_mode;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_SetVrModeEnabled(SvcObj* self, u8 enabled) {
@@ -359,8 +375,8 @@ static int nn_am_service_ICommonStateGetter_EndVrModeEx(SvcObj* self) {
 
 static int nn_am_service_ICommonStateGetter_GetDefaultDisplayResolution(SvcObj* self, i32* width, i32* height) {
     (void)self;
-    *width = g_settings.tv_mode ? 1920 : 1280;
-    *height = g_settings.tv_mode ? 1080 : 720;
+    *width = snx_tv_mode() ? 1920 : 1280;
+    *height = snx_tv_mode() ? 1080 : 720;
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_GetDefaultDisplayResolutionChangeEvent(SvcObj* self, u32* event) {
@@ -373,10 +389,16 @@ static int nn_am_service_ICommonStateGetter_GetHdcpAuthenticationStateChangeEven
     *event = ev_handle(g_hle.am.resolution_event);
     R_SUCCEED();
 }
+/* HDCP authenticates on the console's TV output; Eden answers 1 (common_state_getter.cpp) */
+static int nn_am_service_ICommonStateGetter_GetHdcpAuthenticationState(SvcObj* self, i32* state) {
+    (void)self;
+    *state = 1;
+    R_SUCCEED();
+}
 /* apm's configuration of the mode the console runs in */
 static int nn_am_service_ICommonStateGetter_GetCurrentPerformanceConfiguration(SvcObj* self, u32* configuration) {
     (void)self;
-    *configuration = apm_configuration(g_settings.tv_mode ? 1 : 0);
+    *configuration = apm_configuration(snx_tv_mode() ? 1 : 0);
     R_SUCCEED();
 }
 /* the clocks a game asks for around its loading screens, which apm keeps as Boost mode's configuration */
@@ -388,10 +410,10 @@ static int nn_am_service_ICommonStateGetter_SetCpuBoostMode(SvcObj* self, u32 mo
 /* there is no start-up logo here, so it is gone as soon as a game asks to be told */
 static int nn_am_service_ICommonStateGetter_EnableStartupLogoDisappearedMessage(SvcObj* self) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     if (g_hle.am.count < AM_MESSAGES) g_hle.am.msgs[(g_hle.am.head + g_hle.am.count++) % AM_MESSAGES] = AM_MSG_STARTUP_LOGO_GONE;
-    kevent_signal(g_hle.am.msg_event);
-    pm_unlock(&g_hle.am.lock);
+    ev_signal(g_hle.am.msg_event);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_GetSettingsPlatformRegion(SvcObj* self, u32* region) {
@@ -400,9 +422,9 @@ static int nn_am_service_ICommonStateGetter_GetSettingsPlatformRegion(SvcObj* se
     R_SUCCEED();
 }
 static void am_set_vr_mode_3d(u8 on) {
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     g_hle.am.vr_mode_3d = on;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
 }
 static int nn_am_service_ICommonStateGetter_BeginVrMode3d(SvcObj* self) {
     (void)self;
@@ -416,9 +438,9 @@ static int nn_am_service_ICommonStateGetter_EndVrMode3d(SvcObj* self) {
 }
 static int nn_am_service_ICommonStateGetter_IsVrModeEnabled3d(SvcObj* self, u8* enabled) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *enabled = g_hle.am.vr_mode_3d;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 
@@ -437,18 +459,18 @@ static int nn_am_service_ISelfController_GetLibraryAppletLaunchableEvent(SvcObj*
 }
 static int nn_am_service_ISelfController_CreateManagedDisplayLayer(SvcObj* self, u64* layer_id) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *layer_id = g_hle.am.next_layer++;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ISelfController_CreateManagedDisplaySeparableLayer(SvcObj* self, u64* layer_id,
                                                                            u64* recording_layer_id) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *layer_id = g_hle.am.next_layer++;
     *recording_layer_id = g_hle.am.next_layer++;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ISelfController_GetAccumulatedSuspendedTickChangedEvent(SvcObj* self, u32* event) {
@@ -457,30 +479,30 @@ static int nn_am_service_ISelfController_GetAccumulatedSuspendedTickChangedEvent
 }
 static int nn_am_service_ISelfController_SetIdleTimeDetectionExtension(SvcObj* self, u32 extension) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     g_hle.am.idle_extension = extension;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ISelfController_GetIdleTimeDetectionExtension(SvcObj* self, u32* extension) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *extension = g_hle.am.idle_extension;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ISelfController_SetAutoSleepDisabled(SvcObj* self, u8 disabled) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     g_hle.am.auto_sleep_disabled = disabled;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ISelfController_IsAutoSleepDisabled(SvcObj* self, u8* disabled) {
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *disabled = g_hle.am.auto_sleep_disabled;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 
@@ -495,57 +517,59 @@ static float am_volume(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; 
 static int nn_am_service_IAudioController_SetExpectedMasterVolume(SvcObj* self, float main_volume,
                                                                   float library_volume) {
     AmVolumes* v = (AmVolumes*)self->data;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     v->main_volume = am_volume(main_volume);
     v->library_volume = am_volume(library_volume);
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_IAudioController_GetMainAppletExpectedMasterVolume(SvcObj* self, float* volume) {
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *volume = ((AmVolumes*)self->data)->main_volume;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_IAudioController_GetLibraryAppletExpectedMasterVolume(SvcObj* self, float* volume) {
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *volume = ((AmVolumes*)self->data)->library_volume;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 /* the fade is not played: nothing here plays the game at its expected volume */
 static int nn_am_service_IAudioController_ChangeMainAppletMasterVolume(SvcObj* self, float volume, i64 fade_time_ns) {
     (void)fade_time_ns;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     ((AmVolumes*)self->data)->main_volume = am_volume(volume);
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 
 /* ============================================================ IApplicationFunctions */
 static int nn_am_service_IApplicationFunctions_PopLaunchParameter(SvcObj* self, u32 kind, SvcObj** storage) {
     u8* d;
+    u64 uid[2];
     u32 v;
     (void)self;
     if (kind == 1) { /* UserChannel: the last storage unpopped, which the channel's reference goes with */
-        pm_lock(&g_hle.am.lock);
+        pm_lock(&g_host.am.lock);
         *storage = g_hle.am.user_count ? g_hle.am.user_channel[--g_hle.am.user_count] : NULL;
-        pm_unlock(&g_hle.am.lock);
+        pm_unlock(&g_host.am.lock);
         R_UNLESS(*storage, AM_NO_DATA);
         R_SUCCEED();
     }
     R_UNLESS(kind == 2, AM_NO_DATA); /* PreselectedUser (2) is the only other kind with data */
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     v = (u32)g_hle.am.preselected_popped;
     g_hle.am.preselected_popped = 1;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_UNLESS(!v, AM_NO_DATA);
     /* AccountPreselectedUser: the user the game plays as, selected */
+    acc_playing(uid, NULL, 0);
     *storage = am_storage_new(0x88, NULL);
     d = am_storage_bytes(*storage);
     am_put32(d, AM_PRESELECTED_USER_MAGIC);
     am_put32(d + 4, 1);
-    am_put_uid(d + 8, snx_users_selected()->uid);
+    am_put_uid(d + 8, uid);
     R_SUCCEED();
 }
 
@@ -553,11 +577,11 @@ static int nn_am_service_IApplicationFunctions_ClearUserChannel(SvcObj* self) {
     SvcObj* drop[AM_USER_CHANNEL];
     u32 i, n;
     (void)self;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     n = g_hle.am.user_count;
     memcpy(drop, g_hle.am.user_channel, n * sizeof drop[0]);
     g_hle.am.user_count = 0;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     for (i = 0; i < n; i++) svcobj_unref(drop[i]);
     R_SUCCEED();
 }
@@ -568,34 +592,104 @@ static int nn_am_service_IApplicationFunctions_UnpopToUserChannel(SvcObj* self, 
     if (!storage) R_SUCCEED();
     copy = am_storage_new(((StorageData*)storage->data)->size, am_storage_bytes(storage));
     if (!copy) R_THROW(AM_OUT_OF_MEMORY);
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     if (g_hle.am.user_count < AM_USER_CHANNEL) {
         g_hle.am.user_channel[g_hle.am.user_count++] = copy;
         copy = NULL;
     }
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     if (!copy) R_SUCCEED();
     svcobj_unref(copy);
     WARN_LIMIT(4, "am: the user channel holds %d storages, no more\n", AM_USER_CHANNEL);
     R_THROW(AM_OUT_OF_MEMORY);
 }
 
-/* -1: the game was launched by the system, not by another of its programs (ExecuteProgram is not followed here) */
+/* nn::oe::ExecuteProgram (am's 120) starts another program of the application: ExecuteProgram (kind 0) the one whose
+   index value is, RestartProgram (2) this one again. On the console the process manager starts it once this one has
+   ended, and the SDK sleeps meanwhile; Eden ends the emulation and loads the program at that index from the same file
+   (core.cpp's Load with program_index). Here the program ends as a quit does (snx_program_end), and its launcher starts
+   the one named by the hand-over main.c writes then (am_handover_out). JumpToSubApplicationProgramForDevelopment (1)
+   names another application, which no recompiled game has */
+static int nn_am_service_IApplicationFunctions_ExecuteProgram(SvcObj* self, u32 kind, u64 value) {
+    int index;
+    (void)self;
+    if (kind == 0 && value < SNX_PROGRAMS_MAX)
+        index = (int)value;
+    else if (kind == 2)
+        index = g_hle.am.program;
+    else {
+        WARN("am: ExecuteProgram kind %u value %llu: %s; program %d goes on\n", (unsigned)kind,
+             (unsigned long long)value,
+             kind == 0   ? "no program of an application has that index (0 to 255)"
+             : kind == 1 ? "a development jump to another application, which a recompiled game has none of"
+                         : "a kind that is none of ExecuteProgram (0), the jump (1) and RestartProgram (2)",
+             g_hle.am.program);
+        R_THROW(AM_NO_APPLICATION);
+    }
+    pm_lock(&g_host.am.lock);
+    g_hle.am.execute = index + 1;
+    pm_unlock(&g_host.am.lock);
+    LOG("am: program %d starts program %d (ExecuteProgram kind %u), once it has ended\n", g_hle.am.program, index,
+        (unsigned)kind);
+    snx_program_end();
+    R_SUCCEED();
+}
+/* the program that started this one (ExecuteProgram), -1 when the system did */
 static int nn_am_service_IApplicationFunctions_GetPreviousProgramIndex(SvcObj* self, i32* index) {
     (void)self;
-    *index = -1;
+    *index = g_hle.am.started_by - 1;
     R_SUCCEED();
+}
+int am_handover_out(SnxNext* next) {
+    u32 i;
+    int index;
+    pm_lock(&g_host.am.lock);
+    index = g_hle.am.execute - 1;
+    if (index >= 0) {
+        next->index = index;
+        next->previous = g_hle.am.program;
+        next->context = g_hle.acc.context_stored != 0;
+        next->count = 0;
+        for (i = 0; i < g_hle.am.user_count && next->count < SNX_NEXT_STORAGES; i++) { /* the bottom first */
+            StorageData* d = (StorageData*)g_hle.am.user_channel[i]->data;
+            size_t size = d->size < SNX_NEXT_STORAGE_MAX ? (size_t)d->size : SNX_NEXT_STORAGE_MAX;
+            if (d->size > SNX_NEXT_STORAGE_MAX)
+                WARN(
+                    "am: the user channel's storage %u is %llu bytes, past the %d the hand-over takes: the next program "
+                    "gets its first %d\n",
+                    i, (unsigned long long)d->size, SNX_NEXT_STORAGE_MAX, SNX_NEXT_STORAGE_MAX);
+            next->storage[next->count] = (unsigned char*)snx_alloc(size ? size : 1);
+            memcpy(next->storage[next->count], am_storage_bytes(g_hle.am.user_channel[i]), size);
+            next->size[next->count++] = size;
+        }
+    }
+    pm_unlock(&g_host.am.lock);
+    return index;
+}
+void am_handover_in(int program, const SnxNext* next) {
+    SvcObj* made[AM_USER_CHANNEL];
+    size_t i, n = 0;
+    for (i = 0; next && i < next->count && n < AM_USER_CHANNEL; i++) /* made before the lock, as UnpopToUserChannel */
+        if ((made[n] = am_storage_new(next->size[i], next->storage[i])) != NULL) n++;
+    pm_lock(&g_host.am.lock);
+    g_hle.am.program = program;
+    g_hle.am.started_by = next ? next->previous + 1 : 0;
+    for (i = 0; i < n && g_hle.am.user_count < AM_USER_CHANNEL; i++)
+        g_hle.am.user_channel[g_hle.am.user_count++] = made[i];
+    if (next) g_hle.acc.context_stored = next->context;
+    pm_unlock(&g_host.am.lock);
+    for (; i < n; i++) svcobj_unref(made[i]); /* past a user channel the game filled already */
 }
 
 /* the game's control.nacp (nn::ns::ApplicationControlProperty), as the recompiler staged it beside the game's data:
    n bytes at off, NULL past its end or without one */
 static const u8* am_nacp(u64 off, u64 n) {
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     if (!g_hle.am.nacp_read) {
         g_hle.am.nacp = fs_read_file("control.nacp", &g_hle.am.nacp_size);
         g_hle.am.nacp_read = 1;
     }
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     return g_hle.am.nacp && off + n <= g_hle.am.nacp_size ? g_hle.am.nacp + off : NULL;
 }
 u64 am_aoc_base_id(void) {
@@ -655,6 +749,11 @@ static int nn_am_service_IApplicationFunctions_GetDesiredLanguage(SvcObj* self, 
     set_language_code(am_desired_language(g_settings.language, supported), code->v);
     R_SUCCEED();
 }
+/* the NACP's user_account_switch_lock: whether the game locks switching users (RawNACP's byte at 0x3026) */
+int am_user_account_switch_lock(void) {
+    const u8* p = am_nacp(0x3026, 1);
+    return p ? p[0] != 0 : 0;
+}
 /* the NACP's display version, "1.0.0" for a game without one */
 void am_display_version(char version[16]) {
     const u8* p = am_nacp(NACP_DISPLAY_VERSION, 16);
@@ -677,13 +776,13 @@ static int nn_am_service_IApplicationFunctions_GetSaveDataSize(SvcObj* self, u8 
     int device = type == 3, extended = 0;
     (void)self, (void)uid;
     if (type == 1 || type == 3) {
-        pm_lock(&g_hle.am.lock);
+        pm_lock(&g_host.am.lock);
         extended = g_hle.am.save_extended[device];
         if (extended) {
             *normal_size = g_hle.am.save_size[device][0];
             *journal_size = g_hle.am.save_size[device][1];
         }
-        pm_unlock(&g_hle.am.lock);
+        pm_unlock(&g_host.am.lock);
     }
     if (extended) R_SUCCEED();
     if (!am_nacp(0, 0)) {
@@ -695,15 +794,39 @@ static int nn_am_service_IApplicationFunctions_GetSaveDataSize(SvcObj* self, u8 
     }
     R_SUCCEED();
 }
+/* the largest save data the console allows, as Eden answers (application_functions.cpp) */
+static int nn_am_service_IApplicationFunctions_GetSaveDataSizeMax(SvcObj* self, i64* normal_size,
+                                                                  i64* journal_size) {
+    (void)self;
+    *normal_size = 0xFFFFFFF;
+    *journal_size = 0xFFFFFFF;
+    R_SUCCEED();
+}
+/* a cache storage is made on the console's NAND; this runtime keeps no cache storage, so nothing is required, as
+   Eden's stub answers (application_functions.cpp) */
+static int nn_am_service_IApplicationFunctions_CreateCacheStorage(SvcObj* self, u16 index, i64 normal_size,
+                                                                 i64 journal_size, u32* target_media,
+                                                                 i64* required_size) {
+    (void)self, (void)index, (void)normal_size, (void)journal_size;
+    *target_media = 1; /* Nand */
+    *required_size = 0;
+    R_SUCCEED();
+}
+/* a game is running as soon as it tells AM it is: Eden answers true (application_functions.cpp) */
+static int nn_am_service_IApplicationFunctions_NotifyRunning(SvcObj* self, u8* became_running) {
+    (void)self;
+    *became_running = 1;
+    R_SUCCEED();
+}
 static int nn_am_service_IApplicationFunctions_ExtendSaveData(SvcObj* self, u8 type, const nn_account_Uid* uid,
                                                               i64 normal_size, i64 journal_size, i64* required_size) {
     (void)self, (void)uid;
     if (type == 1 || type == 3) {
-        pm_lock(&g_hle.am.lock);
+        pm_lock(&g_host.am.lock);
         g_hle.am.save_size[type == 3][0] = normal_size;
         g_hle.am.save_size[type == 3][1] = journal_size;
         g_hle.am.save_extended[type == 3] = 1;
-        pm_unlock(&g_hle.am.lock);
+        pm_unlock(&g_host.am.lock);
     }
     *required_size = 0; /* the space still missing, when there isn't enough: there always is */
     R_SUCCEED();
@@ -789,18 +912,29 @@ static int nn_am_service_IApplicationFunctions_GetUnknownEvent210(SvcObj* self, 
 static int am_is_inline(const LibApplet* a) {
     return a->applet_id == AM_APPLET_SWKBD && (a->mode == 1 || a->mode == 3); /* PartialForeground(IndirectDisplay) */
 }
+/* the keyboard's box taken away unanswered when it is for a's inline keyboard, which the game took away (Disappear,
+   Finalize, the applet closed). Under the lock */
+static void am_kb_drop(const LibApplet* a) {
+    if (!g_host.am.kb_open || g_host.am.kb_inline != (u32)(a - g_hle.am.applets) + 1) return;
+    backend_keyboard_hide(g_host.am.kb_ticket);
+    g_host.am.kb_open = 0;
+    g_host.am.kb_inline = 0;
+}
 static void am_applet_destroy(SvcObj* o) {
     LibApplet* a = (LibApplet*)o->data;
     int i;
+    pm_lock(&g_host.am.lock);
+    am_kb_drop(a);
+    pm_unlock(&g_host.am.lock);
     for (i = 0; i < a->nin; i++) svcobj_unref(a->in[i]);
     for (i = 0; i < a->nout; i++) svcobj_unref(a->out[i]);
-    kobj_unref(&a->state_ev->o);
-    kobj_unref(&a->out_ev->o);
-    kobj_unref(&a->interactive_ev->o);
+    kobj_unref(kobj_at(a->state_ev));
+    kobj_unref(kobj_at(a->out_ev));
+    kobj_unref(kobj_at(a->interactive_ev));
 }
 static void am_applet_finish(LibApplet* a) {
     a->completed = 1;
-    kevent_signal(a->state_ev);
+    ev_signal(a->state_ev);
 }
 /* the applet has finished by the time the game looks, its state changed and its output there; an inline keyboard
    runs until it is finalized */
@@ -816,7 +950,7 @@ static SvcObj* am_applet_new(u32 applet_id, u32 mode) {
     o->destroy = am_applet_destroy;
     if (!am_is_inline(a)) {
         am_applet_finish(a);
-        kevent_signal(a->out_ev);
+        ev_signal(a->out_ev);
         if (applet_id != AM_APPLET_SWKBD)
             LOG_LIMIT(4, "am: library applet %#x (mode %u) closed right away\n", applet_id, mode);
     } else
@@ -859,16 +993,16 @@ static int nn_am_service_ILibraryAppletAccessor_GetAppletStateChangedEvent(SvcOb
 }
 static int nn_am_service_ILibraryAppletAccessor_IsCompleted(SvcObj* self, u8* completed) {
     LibApplet* a = (LibApplet*)self->data;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     *completed = (u8)a->completed;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ILibraryAppletAccessor_RequestExit(SvcObj* self) {
     LibApplet* a = (LibApplet*)self->data;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     am_applet_finish(a);
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 static int nn_am_service_ILibraryAppletAccessor_Terminate(SvcObj* self) {
@@ -877,12 +1011,12 @@ static int nn_am_service_ILibraryAppletAccessor_Terminate(SvcObj* self) {
 static int nn_am_service_ILibraryAppletAccessor_PushInData(SvcObj* self, SvcObj* storage) {
     LibApplet* a = (LibApplet*)self->data;
     if (!storage) R_SUCCEED();
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     if (a->nin < AM_IN_DATA) {
         svcobj_ref(storage);
         a->in[a->nin++] = storage;
     }
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
 }
 
@@ -966,64 +1100,130 @@ static u32 am_utf8_to_16(const char* in, u16* out, u32 max) {
     return n;
 }
 
-/* the software keyboard as a whole applet: the host's text dialog with the game's initial text, or the text of
-   swkbd_text (--swkbd_text=, for scripted runs). KeyboardConfig (SwkbdConfigCommon, the second storage) gives the
-   length limits, whether the answer is UTF-8, and where the initial text is in the work buffer (the third). The
-   dialog is asked again until the text is long enough, or cancelled */
+/* ------------------------------------------------------------ the software keyboard's box */
+/* The box over the game asks the player (backend_keyboard_show), and its answer comes on the main thread
+   (am_keyboard_answered); g_host.am says who the box shown last is for */
+/* a new box's ticket, for applet a's inline keyboard or (a NULL) a whole applet's waiting thread. Under the lock */
+static u32 am_kb_ticket(const LibApplet* a) {
+    if (!++g_host.am.kb_ticket) ++g_host.am.kb_ticket; /* 0 is none */
+    g_host.am.kb_open = 1;
+    g_host.am.kb_inline = a ? (u32)(a - g_hle.am.applets) + 1 : 0;
+    g_host.am.kb_obj = a ? a->obj : 0;
+    return g_host.am.kb_ticket;
+}
+/* a least above the most is the most, said */
+static void am_kb_least(OverlayKeyboard* k) {
+    if (k->min <= k->max) return;
+    WARN("am: the software keyboard asks for %u to %u characters, %u it is\n", k->min, k->max, k->max);
+    k->min = k->max;
+}
+/* the game's UTF-16 text of at most chars units at p (little-endian, stopping at a 0) into out, UTF-8 */
+static void am_kb_text(const u8* p, u32 chars, char* out, size_t size) {
+    u16 wide[256];
+    u32 i;
+    for (i = 0; i < chars && i < 256; i++) wide[i] = snx_ld_le16(p + 2 * i);
+    am_utf16_to_8(wide, i, out, size);
+}
+/* text answered in the player's place, from where (swkbd_text, the game's text, the user's nickname): cut to the
+   most, and cancelled short of the least, each said. 0 with the answer in out, 1 cancelled */
+static int am_kb_given(const char* where, const char* text, u32 min, u32 max, char* out, size_t size) {
+    u16 wide[OVERLAY_KB_UNITS];
+    u32 all = am_utf8_to_16(text, wide, OVERLAY_KB_UNITS), n = am_utf8_to_16(text, wide, max);
+    if (n < min) {
+        WARN("am: the software keyboard is cancelled: %s \"%s\" is %u character%s, the game asks for %u at least\n",
+             where, text, n, n == 1 ? "" : "s", min);
+        return 1;
+    }
+    am_utf16_to_8(wide, n, out, size);
+    if (n < all)
+        LOG("am: the software keyboard answers \"%s\" (%s \"%s\", cut to the game's %u character%s)\n", out, where,
+            text, max, max == 1 ? "" : "s");
+    return 0;
+}
+/* with no window for the box of what (headless): the game's text, else the nickname of the user playing, as
+   am_kb_given takes it. 0 with the answer in out, 1 cancelled */
+static int am_kb_unasked(const char* what, const OverlayKeyboard* k, char* out, size_t size) {
+    const char* where = k->text[0] ? "the game's text" : "the user's nickname";
+    char nickname[SNX_USERS_NICKNAME + 1];
+    const char* text = k->text[0] ? k->text : nickname;
+    if (!k->text[0]) acc_playing(NULL, nickname, sizeof nickname);
+    LOG("am: no window to show the %s's box in: it answers %s \"%s\"\n", what, where, text);
+    return am_kb_given(where, text, k->min, k->max, out, size);
+}
+/* the box for k, its answer waited for on the game's thread, as the console's applet holds the game until it is done:
+   a game pause counts the thread as stopped, and a save state's load makes the request again. 0 with the text in
+   out, 1 cancelled, -1 when no box can show (no window) */
+static int am_kb_wait(OverlayKeyboard* k, char* out, size_t size) {
+    int r;
+    pm_lock(&g_host.am.lock);
+    k->ticket = am_kb_ticket(NULL);
+    pm_unlock(&g_host.am.lock);
+    if (backend_keyboard_show(k)) return -1;
+    LOG("am: the software keyboard asks in its box, %u to %u characters\n", k->min, k->max);
+    pm_lock(&g_host.am.lock);
+    while (g_host.am.kb_answered != k->ticket && g_host.am.kb_ticket == k->ticket)
+        kthread_wait(&g_host.am.kb_cv, &g_host.am.lock, -1);
+    if (g_host.am.kb_answered != k->ticket) {
+        WARN("am: another software keyboard took the box: this one is cancelled\n");
+        r = 1;
+    } else {
+        r = g_host.am.kb_cancelled;
+        if (!r) snprintf(out, size, "%s", g_host.am.kb_text);
+    }
+    pm_unlock(&g_host.am.lock);
+    return r;
+}
+
+/* the software keyboard as a whole applet: swkbd_text's answer (--swkbd_text=, for scripted runs), else the box's
+   (am_kb_unasked's without a window). KeyboardConfig (SwkbdConfigCommon, the second storage, as Eden's
+   applet_software_keyboard_types.h lays it out) gives the texts, the kind, the length limits, whether the answer is
+   UTF-8, and where the initial text is in the work buffer (the third) */
 #define AM_SWKBD_OUT   0x7d8                       /* SwkbdResult and the 0x7d4 byte string buffer */
 #define AM_SWKBD_UNITS ((AM_SWKBD_OUT - 4) / 2 - 1) /* the UTF-16 text that fits with its terminator */
 static SvcObj* am_swkbd(LibApplet* a) {
-    char text[SWKBD_UTF8_SIZE], initial[SWKBD_UTF8_SIZE];
+    OverlayKeyboard k = {0};
+    char text[OVERLAY_KB_TEXT];
     u16 wide[AM_SWKBD_UNITS + 1];
-    u32 max = AM_SWKBD_UNITS, min = 0, off = 0, len = 0, n = 0, v;
+    u32 off = 0, len = 0, n = 0, v;
     int utf8 = 0, r;
     const char* env = g_settings.keyboard_text[0] ? g_settings.keyboard_text : NULL;
     SvcObj* out;
     u8* d;
-    initial[0] = 0;
+    k.max = AM_SWKBD_UNITS;
     if (a->nin > 1) {
         u64 size = ((StorageData*)a->in[1]->data)->size;
         const u8* cfg = am_storage_bytes(a->in[1]);
         if (size >= 0x3b4) {
+            k.numbers = snx_ld_le32(cfg) == 1; /* SwkbdType NumberPad */
+            am_kb_text(cfg + 0x4, 8, k.ok, sizeof k.ok);
+            am_kb_text(cfg + 0x24, 64, k.header, sizeof k.header);
+            am_kb_text(cfg + 0xa6, 128, k.sub, sizeof k.sub);
+            am_kb_text(cfg + 0x1a8, 256, k.guide, sizeof k.guide);
             v = snx_ld_le32(cfg + 0x3ac); /* max_text_length: 0 for no limit */
-            if (v && v < max) max = v;
-            min = snx_ld_le32(cfg + 0x3b0); /* min_text_length */
+            if (v && v < k.max) k.max = v;
+            k.min = snx_ld_le32(cfg + 0x3b0); /* min_text_length */
         }
         if (size >= 0x3d4) {
+            k.password = snx_ld_le32(cfg + 0x3b4) != 0; /* password_mode */
             utf8 = cfg[0x3bd];
             off = snx_ld_le32(cfg + 0x3c0); /* initial_string_offset and _length, in the work buffer */
             len = snx_ld_le32(cfg + 0x3c4);
         }
     }
-    if (min > max) {
-        WARN("am: the software keyboard asks for %u to %u characters, %u it is\n", min, max, max);
-        min = max;
-    }
+    am_kb_least(&k);
     if (len && a->nin > 2) {
         u64 size = ((StorageData*)a->in[2]->data)->size;
         if (off < size && len <= (size - off) / 2 && len <= AM_SWKBD_UNITS) {
             memcpy(wide, am_storage_bytes(a->in[2]) + off, (size_t)len * 2);
             snx_le16_array(wide, len);
-            am_utf16_to_8(wide, len, initial, sizeof initial);
+            am_utf16_to_8(wide, len, k.text, sizeof k.text);
         }
     }
-    if (env) {
-        n = am_utf8_to_16(env, wide, max);
-        r = n < min; /* too short: cancelled, as a player can't send it */
-    } else
-        for (;;) {
-            r = plat_text_input(text, sizeof text, initial);
-            if (r < 0) {
-                WARN_LIMIT(1, "am: no text dialog on this host (zenity or kdialog), the software keyboard is "
-                              "cancelled\n");
-                r = 1;
-            }
-            if (r) break;
-            n = am_utf8_to_16(text, wide, max);
-            if (n >= min) break;
-            LOG("am: the software keyboard needs %u characters or more, it asks again\n", min);
-            am_utf16_to_8(wide, n, initial, sizeof initial);
-        }
+    if (env)
+        r = am_kb_given("swkbd_text", env, k.min, k.max, text, sizeof text);
+    else if ((r = am_kb_wait(&k, text, sizeof text)) < 0)
+        r = am_kb_unasked("software keyboard", &k, text, sizeof text);
+    if (!r) n = am_utf8_to_16(text, wide, k.max);
     out = am_storage_new(AM_SWKBD_OUT, NULL);
     d = am_storage_bytes(out);
     am_put32(d, r ? 1 : 0); /* SwkbdResult: Ok, Cancel */
@@ -1050,7 +1250,7 @@ static u8* kb_reply(LibApplet* a, u32 type, u32 size) {
     am_put32(d, a->kb_state);
     am_put32(d + 4, type);
     a->out[a->nout++] = s;
-    kevent_signal(a->interactive_ev);
+    ev_signal(a->interactive_ev);
     return d + 8;
 }
 static void kb_show(LibApplet* a, u32 state) {
@@ -1078,19 +1278,9 @@ static void kb_text_reply(LibApplet* a, int decided) {
         am_put32(d + text + 12, (u32)a->kb_cursor);
     }
 }
-/* Appear: shown, then the host's dialog decides at once, and the keyboard hides again */
-static void kb_appear(LibApplet* a) {
-    char text[SWKBD_UTF8_SIZE], initial[SWKBD_UTF8_SIZE];
-    int r;
-    kb_show(a, SWKBD_SHOWN);
-    am_utf16_to_8(a->kb_text, a->kb_len, initial, sizeof initial);
-    r = plat_text_input(text, sizeof text, initial);
-    if (r < 0) {
-        LOG("am: no text dialog on this host, the inline keyboard answers \"%s\"\n", initial);
-        memcpy(text, initial, sizeof text);
-        r = 0;
-    }
-    if (r)
+/* the inline keyboard's answer: the text given (NULL: cancelled), its replies, and the keyboard hidden. Under the lock */
+static void kb_decide(LibApplet* a, const char* text) {
+    if (!text)
         kb_reply(a, SWKBD_CANCEL, 8);
     else {
         a->kb_len = am_utf8_to_16(text, a->kb_text, a->kb_max);
@@ -1099,12 +1289,41 @@ static void kb_appear(LibApplet* a) {
         kb_text_reply(a, 1);
     }
     kb_show(a, SWKBD_HIDDEN);
+    LOG("am: the inline keyboard %s with %u UTF-16 code units\n", text ? "decided" : "cancelled", text ? a->kb_len : 0);
+}
+/* Appear, its SwkbdAppearArg at arg (the kind, the OK's label, the limits): shown, and answered by swkbd_text at once,
+   by the player in the box over the game (kb_decide once am_keyboard_answered has it, the game going on meanwhile),
+   or without a window as am_kb_unasked answers. Under the lock */
+static void kb_appear(LibApplet* a, const u8* arg) {
+    OverlayKeyboard k = {0};
+    char text[OVERLAY_KB_TEXT];
+    const char* env = g_settings.keyboard_text[0] ? g_settings.keyboard_text : NULL;
+    u32 max = snx_ld_le32(arg + 0x20); /* max_text_length */
+    kb_show(a, SWKBD_SHOWN);
+    a->kb_max = max && max < SWKBD_TEXT_CHARS - 1 ? max : SWKBD_TEXT_CHARS - 1;
+    k.max = a->kb_max;
+    k.min = snx_ld_le32(arg + 0x24); /* min_text_length */
+    am_kb_least(&k);
+    k.numbers = snx_ld_le32(arg) == 1; /* SwkbdType NumberPad */
+    am_kb_text(arg + 0x4, 8, k.ok, sizeof k.ok);
+    am_utf16_to_8(a->kb_text, a->kb_len, k.text, sizeof k.text);
+    if (env) {
+        kb_decide(a, am_kb_given("swkbd_text", env, k.min, k.max, text, sizeof text) ? NULL : text);
+        return;
+    }
+    k.ticket = am_kb_ticket(a);
+    if (!backend_keyboard_show(&k)) {
+        LOG("am: the inline keyboard asks in its box, %u to %u characters\n", k.min, k.max);
+        return;
+    }
+    g_host.am.kb_open = 0;
+    kb_decide(a, am_kb_unasked("inline keyboard", &k, text, sizeof text) ? NULL : text);
 }
 /* Calc: the SwkbdCalcArg after the command word, either layout */
 static void kb_calc(LibApplet* a, const u8* req, u64 size) {
     const u8* arg = req + 4;
     u64 flags;
-    u32 appear, cursor, text, max, i;
+    u32 appear, cursor, text, i;
     if (size < 4 + 0x18) return;
     flags = snx_ld_le64(arg + 8);
     if (size >= 4 + SWKBD_CALC_NEW_SIZE) {
@@ -1132,12 +1351,12 @@ static void kb_calc(LibApplet* a, const u8* req, u64 size) {
     }
     if (!(flags & SWKBD_SET_INIT) && (flags & (SWKBD_SET_TEXT | SWKBD_SET_CURSOR)) && a->kb_state != SWKBD_NOT_INITIALIZED)
         kb_text_reply(a, 0);
-    if (a->kb_state == SWKBD_HIDDEN && (flags & SWKBD_APPEAR)) {
-        max = snx_ld_le32(arg + appear + 0x20); /* max_text_length */
-        a->kb_max = max && max < SWKBD_TEXT_CHARS - 1 ? max : SWKBD_TEXT_CHARS - 1;
-        kb_appear(a);
-    } else if (a->kb_state == SWKBD_SHOWN && (flags & SWKBD_DISAPPEAR))
+    if (a->kb_state == SWKBD_HIDDEN && (flags & SWKBD_APPEAR))
+        kb_appear(a, arg + appear);
+    else if (a->kb_state == SWKBD_SHOWN && (flags & SWKBD_DISAPPEAR)) {
+        am_kb_drop(a);
         kb_show(a, SWKBD_HIDDEN);
+    }
 }
 static int nn_am_service_ILibraryAppletAccessor_PushInteractiveInData(SvcObj* self, SvcObj* storage) {
     LibApplet* a = (LibApplet*)self->data;
@@ -1149,9 +1368,10 @@ static int nn_am_service_ILibraryAppletAccessor_PushInteractiveInData(SvcObj* se
     if (s->size < 4) R_SUCCEED();
     req = am_storage_bytes(storage);
     cmd = snx_ld_le32(req);
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     switch (cmd) {
     case SWKBD_REQ_FINALIZE:
+        am_kb_drop(a);
         a->kb_state = SWKBD_NOT_INITIALIZED;
         am_applet_finish(a);
         break;
@@ -1160,8 +1380,50 @@ static int nn_am_service_ILibraryAppletAccessor_PushInteractiveInData(SvcObj* se
     case SWKBD_REQ_UNSET_DICTS: kb_reply(a, SWKBD_UNSET_DICTS, 8); break;
     default: break; /* the dictionaries and the V2 reply flags change nothing here */
     }
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_SUCCEED();
+}
+void am_keyboard_answered(u32 ticket, int cancelled, const char* text) {
+    pm_lock(&g_host.am.lock);
+    if (!g_host.am.kb_open || ticket != g_host.am.kb_ticket)
+        LOG_LIMIT(4,
+                  "am: the software keyboard's box %u answered after the game took it away: the game has no answer\n",
+                  ticket);
+    else if (g_host.am.kb_inline) {
+        LibApplet* a = &g_hle.am.applets[g_host.am.kb_inline - 1];
+        if (a->obj == g_host.am.kb_obj && a->kb_state == SWKBD_SHOWN) kb_decide(a, cancelled ? NULL : text);
+        g_host.am.kb_open = 0;
+        g_host.am.kb_inline = 0;
+    } else {
+        g_host.am.kb_open = 0;
+        g_host.am.kb_answered = ticket;
+        g_host.am.kb_cancelled = cancelled;
+        snprintf(g_host.am.kb_text, sizeof g_host.am.kb_text, "%s", cancelled ? "" : text);
+        pc_broadcast(&g_host.am.kb_cv);
+    }
+    pm_unlock(&g_host.am.lock);
+}
+void am_state_loaded(void) {
+    int i;
+    pm_lock(&g_host.am.lock);
+    if (g_host.am.kb_open) backend_keyboard_hide(g_host.am.kb_ticket);
+    g_host.am.kb_open = 0;
+    g_host.am.kb_inline = 0;
+    for (i = 0; i < AM_APPLETS; i++) { /* its least isn't in the state: the box gives any line */
+        LibApplet* a = &g_hle.am.applets[i];
+        OverlayKeyboard k = {0};
+        char text[OVERLAY_KB_TEXT];
+        if (!a->obj || !am_is_inline(a) || a->kb_state != SWKBD_SHOWN) continue;
+        k.max = a->kb_max;
+        am_utf16_to_8(a->kb_text, a->kb_len, k.text, sizeof k.text);
+        k.ticket = am_kb_ticket(a);
+        if (backend_keyboard_show(&k)) {
+            g_host.am.kb_open = 0;
+            kb_decide(a, am_kb_unasked("inline keyboard", &k, text, sizeof text) ? NULL : text);
+        }
+        break;
+    }
+    pm_unlock(&g_host.am.lock);
 }
 
 /* the Mii editor (nn::mii::AppletInput, 0x100 bytes: version, mode, then a v4's special key code and CharInfo), with
@@ -1338,10 +1600,9 @@ static int nn_am_service_ILibraryAppletAccessor_PopOutData(SvcObj* self, SvcObj*
     u8* d;
     u32 first = 0;
     int popped;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     popped = a->out_popped || am_is_inline(a);
-    a->out_popped = 1;
-    pm_unlock(&g_hle.am.lock);
+    pm_unlock(&g_host.am.lock);
     R_UNLESS(!popped, AM_NO_DATA);
     switch (a->applet_id) {
     case AM_APPLET_CONTROLLER: { /* ControllerSupportResultInfo: the players connected and the first of them */
@@ -1358,10 +1619,13 @@ static int nn_am_service_ILibraryAppletAccessor_PopOutData(SvcObj* self, SvcObj*
         }
         break;
     }
-    case AM_APPLET_PROFILE_SELECT: /* UiReturnArg: success, the user the game plays as */
+    case AM_APPLET_PROFILE_SELECT: { /* UiReturnArg: success, the user the game plays as */
+        u64 uid[2];
+        acc_playing(uid, NULL, 0);
         *storage = am_storage_new(0x18, NULL);
-        am_put_uid(am_storage_bytes(*storage) + 8, snx_users_selected()->uid);
+        am_put_uid(am_storage_bytes(*storage) + 8, uid);
         break;
+    }
     case AM_APPLET_SWKBD: *storage = am_swkbd(a); break;
     case AM_APPLET_MII_EDIT: *storage = am_mii_edit(a); break;
     case AM_APPLET_WEB:
@@ -1395,13 +1659,17 @@ static int nn_am_service_ILibraryAppletAccessor_PopOutData(SvcObj* self, SvcObj*
         *storage = am_storage_new(0x10, NULL);
         break;
     }
-    kevent_clear(a->out_ev);
+    /* given once, from here only: the keyboard's thread waits above, and a save state taken meanwhile pops again */
+    pm_lock(&g_host.am.lock);
+    a->out_popped = 1;
+    pm_unlock(&g_host.am.lock);
+    ev_clear(a->out_ev);
     R_SUCCEED();
 }
 static int nn_am_service_ILibraryAppletAccessor_PopInteractiveOutData(SvcObj* self, SvcObj** storage) {
     LibApplet* a = (LibApplet*)self->data;
     int rc = 0;
-    pm_lock(&g_hle.am.lock);
+    pm_lock(&g_host.am.lock);
     if (!a->nout)
         rc = AM_NO_DATA;
     else {
@@ -1409,8 +1677,8 @@ static int nn_am_service_ILibraryAppletAccessor_PopInteractiveOutData(SvcObj* se
         a->nout--;
         memmove(a->out, a->out + 1, (size_t)a->nout * sizeof a->out[0]);
     }
-    if (!a->nout) kevent_clear(a->interactive_ev);
-    pm_unlock(&g_hle.am.lock);
+    if (!a->nout) ev_clear(a->interactive_ev);
+    pm_unlock(&g_host.am.lock);
     return rc;
 }
 static int nn_am_service_ILibraryAppletAccessor_GetPopOutDataEvent(SvcObj* self, u32* event) {
@@ -1428,3 +1696,9 @@ static int nn_am_service_ILibraryAppletAccessor_GetLibraryAppletInfo(SvcObj* sel
     info->library_applet_mode = a->mode;
     R_SUCCEED();
 }
+/* the functions a save state may hold of this file (state_fns.h) */
+STATE_FN_TABLE(g_am_state_fns,
+               STATE_FN("am", am_storage_destroy),
+               STATE_FN("am", am_accessor_destroy),
+               STATE_FN("am", am_lock_destroy),
+               STATE_FN("am", am_applet_destroy));

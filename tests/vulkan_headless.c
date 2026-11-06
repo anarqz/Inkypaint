@@ -3,15 +3,30 @@
 /* Opt-in integration test: real renderer, no game data. Works with Mesa lavapipe and no display server. */
 #include "common/utilities/common.h"
 #include "nx/runtime/main.h"
-#include "nx/runtime/maintenance.h"
+#include "nx/runtime/cli.h"
+#include "nx/runtime/ini.h"
 #include "nx/runtime/options.h"
+#include "nx/gpu/maxwell/draw_state.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/shader/shader.h"
+#include "nx/gpu/maxwell/kepler_compute_regs.h"
+#include "nx/gpu/maxwell/engines_int.h"
+#include "nx/gpu/maxwell/maxwell_3d_regs.h"
+#include "nx/gpu/maxwell/gob.h"
+#include "nx/gpu/texture/blocklinear.h"
+#include "nx/gpu/nvn/nvn_copy.h"
+#include "nx/gpu/nvn/nvn_draw.h"
+#include "nx/gpu/nvn/nvn_tex.h"
+#include "nx/gpu/nvn/nvn_tic.h"
 #include "nx/gpu/video/vic.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/backend.h"
+#include "nx/runtime/ini.h"
+#include "snx_settings.h"
 #include "spirv_emitter_fixture.h"
 #include "support/dma_ref.h"
 #include "support/fermi2d_ref.h"
@@ -30,55 +45,41 @@
         }                                                                                                              \
     } while (0)
 
-static struct { int entered, release, calls; } maintenance_test;
-static void blocking_cache_save(int at_exit) {
-    (void)at_exit;
-    __atomic_add_fetch(&maintenance_test.calls, 1, __ATOMIC_RELAXED);
-    __atomic_store_n(&maintenance_test.entered, 1, __ATOMIC_RELEASE);
-    while (!__atomic_load_n(&maintenance_test.release, __ATOMIC_ACQUIRE)) plat_sleep_ns(1000000);
-}
-static int check_maintenance(void) {
-    const Renderer* original = g_renderer;
-    Renderer mock = {0};
-    u64 began;
-    mock.save = blocking_cache_save;
-    g_renderer = &mock;
-    maintenance_request();
-    began = plat_ns();
-    while (!__atomic_load_n(&maintenance_test.entered, __ATOMIC_ACQUIRE) && plat_ns() - began < 2000000000ull)
-        plat_sleep_ns(1000000);
-    CHECK(__atomic_load_n(&maintenance_test.entered, __ATOMIC_ACQUIRE));
-    /* The driver remains blocked while a frontend can enqueue a whole burst and keep polling input. */
-    began = plat_ns();
-    for (int i = 0; i < 1000; i++) maintenance_request();
-    CHECK(plat_ns() - began < 100000000ull);
-    __atomic_store_n(&maintenance_test.release, 1, __ATOMIC_RELEASE);
-    maintenance_stop();
-    CHECK(maintenance_test.calls >= 1 && maintenance_test.calls <= 2);
-    g_renderer = original;
-    return 0;
+/* the GPU's results over guest memory [cpu, cpu + len) done before the test's CPU reads them, as the guest's fence
+   would have them: with unified memory an engine's result is copied there in place (vk_uma_publish) by a submit that
+   may not be done; without it the result is GPU-owned, and the read lands it by itself (as #690 has it) */
+static void guest_done(u64 cpu, u64 len) {
+    if (vk_uma()) vk_uma_mem_need_cpu(cpu, len);
 }
 
-static u64 mapped_fill(void* data, u64 size, void* arg) {
-    memset(data, 0xa5, (size_t)size);
-    return *(const u64*)arg;
-}
-static int check_mapped_write(const char* root) {
-    char* path = snx_path_join(root, "mapped-write");
-    PFileMap m;
-    u64 used = 17;
-    CHECK(!plat_file_write_mapped(path, 65536, mapped_fill, &used));
-    CHECK(!plat_file_map(&m, path) && m.size == used);
-    for (u64 i = 0; i < m.size; i++) CHECK(m.data[i] == 0xa5);
-    plat_file_unmap(&m);
-    used = 0;
-    CHECK(plat_file_write_mapped(path, 65536, mapped_fill, &used) == -1);
-    CHECK(plat_file_map(&m, path) == -1);
-    used = 65537;
-    CHECK(plat_file_write_mapped(path, 65536, mapped_fill, &used) == -1);
-    CHECK(plat_file_map(&m, path) == -1);
-    CHECK(plat_file_write_mapped(path, 0, mapped_fill, &used) == -1);
-    free(path);
+/* Graphics descriptor tables fill the frame's descriptor memory. vk_frame_check, which runs before a draw's setup,
+   moves on to the next frame while the tables of one more draw still fit: the setup itself never submits for room */
+static int check_descriptor_room(void) {
+    if (!g_vk.has_descriptor_buffers) return 0;
+    vk_lock();
+    vk_finish();
+    vk_frame_next();
+    VkBuffer buffer;
+    u64 offset;
+    CHECK(vk_stage(256, vk_stage_align(), &buffer, &offset));
+    VkDescriptorBufferInfo info = {buffer, offset, 16};
+    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0,
+                                  .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                  .pBufferInfo = &info};
+    u32 slot = vk_frame_slot();
+    u64 submit = vk_submit_number(), tables = 0;
+    while (vk_descriptors_room(slot)) { /* what vk_frame_check asks before each draw */
+        for (int stage = 0; stage < 5; stage++) CHECK(vk_descriptors_write(g_vk_dslayout[0][0], 1, &write));
+        tables += 5;
+        CHECK(vk_frame_slot() == slot && vk_submit_number() == submit); /* no submit inside the "setup" */
+    }
+    CHECK(tables > 5 && !vk_descriptors_room(slot));
+    vk_frame_check();
+    CHECK(vk_frame_slot() != slot && vk_descriptors_room(vk_frame_slot()));
+    vk_finish();
+    vk_unlock();
+    printf("Descriptor memory moves on to the next frame before a draw's setup, after %llu tables\n",
+           (unsigned long long)tables);
     return 0;
 }
 
@@ -94,6 +95,55 @@ static int check_hash_copy(void) {
             CHECK(!memcmp(dst + (7 - at), src + at, n));
             CHECK(dst[7 - at + n] == 0xA5 && (at == 7 || dst[6 - at] == 0xA5));
         }
+    return 0;
+}
+
+/* The views a surface of each type can have (vk_tex_view_refusal), and the reason the log gives when a shader reads a
+   texture through one it can't: a 3D texture bound to a 2D sampler, a render target or too few layers read as a cube.
+   A refused view is never asked of the driver: vk_tex_view gives none for the 3D surface, which has no image */
+static int check_tex_view_refusal(void) {
+    Surf flat = {0};
+    flat.type = VK_IMAGE_VIEW_TYPE_2D;
+    flat.w = flat.h = 16;
+    flat.layers = flat.levels = 1;
+    Surf vol = flat, cube = flat, target = flat, wide = flat, line = flat;
+    vol.type = VK_IMAGE_VIEW_TYPE_3D;
+    vol.depth3d = 16;
+    cube.type = VK_IMAGE_VIEW_TYPE_CUBE;
+    cube.layers = 6;
+    target = cube;
+    target.is_rt = 1;
+    wide = cube;
+    wide.w = 32;
+    line.type = VK_IMAGE_VIEW_TYPE_1D;
+    const VkImageViewType all[] = {VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_CUBE,
+                                   VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_IMAGE_VIEW_TYPE_3D};
+    const char* const why[][5] = {
+        {NULL, NULL, "a cube needs 6 layers", "a cube needs 6 layers", "a 2D image has no 3D view"},
+        {"a 3D image has no 2D view", "a 3D image has no 2D view", "a 3D image has no cube view",
+         "a 3D image has no cube view", NULL},
+        {NULL, NULL, NULL, g_vk.feat.imageCubeArray ? NULL : "the device has no cube arrays",
+         "a 2D image has no 3D view"},
+        {NULL, NULL, "a render target isn't made cube compatible", "a render target isn't made cube compatible",
+         "a 2D image has no 3D view"},
+        {NULL, NULL, "a cube's faces are square", "a cube's faces are square", "a 2D image has no 3D view"}};
+    const Surf* surf[] = {&flat, &vol, &cube, &target, &wide};
+    for (u32 s = 0; s < 5; s++)
+        for (u32 v = 0; v < 5; v++) {
+            const char* got = vk_tex_view_refusal(surf[s], all[v]);
+            if (!why[s][v] ? got != NULL : !got || strcmp(got, why[s][v])) {
+                fprintf(stderr, "vulkan_headless: surface %u read as %s: \"%s\", wanted \"%s\"\n", s,
+                        vk_view_type_name(all[v]), got ? got : "(a view)", why[s][v] ? why[s][v] : "(a view)");
+                return 1;
+            }
+        }
+    CHECK(!strcmp(vk_tex_view_refusal(&line, VK_IMAGE_VIEW_TYPE_1D), "textures take no view of that type"));
+    CHECK(!strcmp(vk_view_type_name(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY), "cube array") &&
+          !strcmp(vk_view_type_name(VK_IMAGE_VIEW_TYPE_3D), "3D") &&
+          !strcmp(vk_view_type_name((VkImageViewType)99), "unknown"));
+    const VkComponentMapping identity = {0};
+    CHECK(vk_tex_view(&vol, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0) == VK_NULL_HANDLE);
+    printf("Texture views: 3D read as 2D, a target or one layer read as a cube are refused, and why\n");
     return 0;
 }
 
@@ -130,6 +180,51 @@ static int check_buffer_texture_rows(void) {
     vk_readback_ready();
     for (u32 i = 0; i < 3; i++) CHECK(snx_ld_le32(result + i * 4) == (0xff000000u | samples[i]));
     vk_unlock();
+    return 0;
+}
+
+/* Guest memory read in place (gpu/vk/uma.c, --vk_memory=2 where the device has VK_EXT_external_memory_host): a vertex
+   range is guest memory itself, so the GPU reads the bytes that are there when it runs, a CPU write after the binding
+   included. A range off the binding's alignment is copied. Guest pages given back and mapped again are other pages,
+   and the import of the old ones goes (mem.c's hook): the GPU reads the new ones. In memory of its own: a page another
+   check traps in the window it shares has the driver refuse that window, which is then copied for a while */
+static int check_uma(void) {
+    const u64 gva = 0x7000000, cpu = HEAP_BASE + 0x3000000, span = 0x10000;
+    VkBuffer b, b2, rb;
+    u64 off, off2;
+    if (!vk_uma()) {
+        printf("skip: guest memory is copied on this device (vk_memory)\n");
+        return 0;
+    }
+    CHECK(mem_map(cpu, span, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gva, cpu, span);
+    memset(GP(cpu), 0x11, (size_t)span);
+    vk_lock();
+    CHECK(vk_buf_get_input(gva + 0x100, 256, 4, &b, &off));
+    memset(GP(cpu) + 0x100, 0x5a, 256); /* after the binding, before the GPU runs */
+    u8* result = vk_readback_buffer(512, &rb);
+    CHECK(result);
+    VkBufferCopy c = {off, 0, 256};
+    rec_CmdCopyBuffer(vk_cmd(), b, rb, 1, &c);
+    vk_finish();
+    vk_readback_ready();
+    for (u32 i = 0; i < 256; i++) CHECK(result[i] == 0x5a);
+    CHECK(vk_buf_get_input(gva + 0x100, 256, 4, &b2, &off2) && b2 == b && off2 == off); /* the same import */
+    CHECK(vk_buf_get_input(gva + 0x102, 8, 4, &b2, &off2) && b2 != b);                 /* off its alignment: copied */
+    vk_unlock();
+    /* the pages given back and mapped again: zero, then written */
+    CHECK(mem_unmap(cpu, span) == 0 && mem_map(cpu, span, MS_NORMAL, PERM_RW) == 0);
+    g_renderer->mem_may_have_changed();
+    memset(GP(cpu), 0x33, (size_t)span);
+    vk_lock();
+    CHECK(vk_buf_get_input(gva + 0x100, 256, 4, &b2, &off2));
+    c = (VkBufferCopy){off2, 256, 256};
+    rec_CmdCopyBuffer(vk_cmd(), b2, rb, 1, &c);
+    vk_finish();
+    vk_readback_ready();
+    for (u32 i = 256; i < 512; i++) CHECK(result[i] == 0x33);
+    vk_unlock();
+    CHECK(mem_unmap(cpu, span) == 0);
     return 0;
 }
 
@@ -191,62 +286,177 @@ static int check_staging_overflow(void)
 	return 0;
 }
 
+/* A load that draws without a present: each draw uploads an allocation's worth, and vk_frame_check, before each draw,
+   ends the frame once it has written VK_FRAME_RING_CAPS allocations to its rings. The next use of a slot waits for its
+   GPU work and takes its rings again, so the rings the slots hold stay bounded, and every copy still reads its upload */
+static int check_rings_without_present(void) {
+    const u32 draws = 64;
+    u64 saved_cap = g_vk.alloc_cap, base, most, first;
+    VkBuffer rb;
+    u8* result;
+    vk_finish();
+    vk_frame_next();
+    g_vk.alloc_cap = 1u << 20;
+    base = most = vk_ring_bytes();
+    first = vk_frame_id();
+    result = vk_readback_buffer(draws * 16, &rb);
+    CHECK(result);
+    for (u32 i = 0; i < draws; i++) {
+        VkBuffer buffer;
+        u64 offset;
+        vk_frame_check(); /* a draw's start */
+        u8* data = vk_stage_upload(g_vk.alloc_cap, 16, &buffer, &offset);
+        CHECK(data);
+        memset(data, (int)(i + 1), 16);
+        VkBufferCopy copy = {offset, i * 16ull, 16};
+        rec_CmdCopyBuffer(vk_cmd(), buffer, rb, 1, &copy);
+        if (vk_ring_bytes() > most) most = vk_ring_bytes();
+    }
+    vk_finish();
+    vk_readback_ready();
+    for (u32 i = 0; i < draws * 16; i++) CHECK(result[i] == i / 16 + 1);
+    u64 frames = vk_frame_id() - first, grown = most - base;
+    g_vk.alloc_cap = saved_cap;
+    vk_frame_next();
+    printf("%u draws without a present: %llu frames, the slots' rings grew by %llu KiB at most\n", draws,
+           (unsigned long long)frames, (unsigned long long)(grown >> 10));
+    CHECK(frames >= draws / (VK_FRAME_RING_CAPS + 1));
+    CHECK(grown <= (u64)VK_FRAMES * VK_FRAME_RING_CAPS * (1u << 20));
+    return 0;
+}
+
+/* A frame that ended at its limit of submissions leaves its slot's counts as they were until the slot is used again:
+   vk_frame_check on that slot, fresh after a present, keeps it rather than ending a frame that recorded nothing and
+   moving on to the slot whose work was just submitted */
+static int check_fresh_frame_kept(void) {
+    u64 id;
+    vk_finish();
+    vk_frame_next();
+    id = vk_frame_id();
+    for (int i = 0; i < 128; i++) {
+        vk_cmd();
+        vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+    }
+    vk_frame_check(); /* 128 submissions: the frame ends */
+    CHECK(vk_frame_id() == id + 1);
+    vk_cmd();        /* the other slot records */
+    vk_frame_next(); /* and presents: the first slot is current again, fresh */
+    id = vk_frame_id();
+    vk_frame_check();
+    CHECK(vk_frame_id() == id);
+    vk_finish();
+    vk_frame_next();
+    return 0;
+}
+
+/* the renderer's viewport index and its first viewport's facing for the registers r, through the draw state */
+static VkViewport viewport_of(const u32* r, u32 index) {
+    DsDynamic d;
+    DsViewports v;
+    mx_draw_dynamic(r, &d);
+    mx_draw_viewports(r, &v);
+    return vk_viewport_from(&d, &v, index);
+}
+static VkFrontFace front_face_of(const u32* r) {
+    DsDynamic d;
+    mx_draw_dynamic(r, &d);
+    return vk_render_front_face(&d);
+}
+
 static int check_viewport_orientation(void) {
     u32 r[0xE00] = {0};
-    for (u32 mode = 0; mode <= 6; mode++) {
-        r[0x64F] = mode << 11;
-        CHECK(vk_render_depth_clamp(r) == (mode == 0 || mode == 2 || mode == 4 || mode == 6));
-    }
-    r[0x64F] = 0;
     float transform[6] = {32, 17, 0.5f, 40, 37, 0.5f};
     memcpy(&r[0x280], transform, sizeof transform);
     r[0x64B] = 1;
     r[0x286] = 0x6420; /* identity x/y/z/w swizzle */
     r[0x647] = 0x900;  /* guest clockwise */
-    VkViewport vp = vk_render_viewport(r);
+    VkViewport vp = viewport_of(r, 0);
     CHECK(vp.x == 8 && vp.width == 64 && vp.y == 20 && vp.height == 34);
     CHECK(vp.minDepth == 0 && vp.maxDepth == 1);
-    CHECK(vk_render_front_face(r) == VK_FRONT_FACE_CLOCKWISE);
+    CHECK(front_face_of(r) == VK_FRONT_FACE_CLOCKWISE);
     /* NegativeY reverses the endpoints about translate_y, keeping the same viewport rectangle. */
     r[0x286] = 0x6430;
-    vp = vk_render_viewport(r);
+    vp = viewport_of(r, 0);
     CHECK(vp.y == 54 && vp.height == -34 && vp.y + vp.height == 20);
-    CHECK(vk_render_front_face(r) == VK_FRONT_FACE_CLOCKWISE);
+    CHECK(front_face_of(r) == VK_FRONT_FACE_CLOCKWISE);
     /* Negative scale and negative coordinate swizzle cancel in the viewport. */
     transform[1] = -17;
     memcpy(&r[0x280], transform, sizeof transform);
-    vp = vk_render_viewport(r);
+    vp = viewport_of(r, 0);
     CHECK(vp.y == 20 && vp.height == 34);
-    CHECK(vk_render_front_face(r) == VK_FRONT_FACE_CLOCKWISE);
+    CHECK(front_face_of(r) == VK_FRONT_FACE_CLOCKWISE);
     r[0x4EB] = 0x10;
-    CHECK(vk_render_front_face(r) == VK_FRONT_FACE_COUNTER_CLOCKWISE);
-    /* The origin facing flip and a negative viewport cancel. */
+    CHECK(front_face_of(r) == VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    /* The origin's facing flip holds over a negative viewport too, which mirrors the winding on the console as it
+       does in Vulkan: here NegativeY's, then the guest's own scale. A game's meshes drawn with the flip and a
+       negative y scale came out inside out, and its full-screen passes that cull back faces culled whole */
     transform[1] = 17;
     memcpy(&r[0x280], transform, sizeof transform);
-    CHECK(vk_render_viewport(r).height == -34);
-    CHECK(vk_render_front_face(r) == VK_FRONT_FACE_CLOCKWISE);
+    CHECK(viewport_of(r, 0).height == -34);
+    CHECK(front_face_of(r) == VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    r[0x286] = 0x6420;
+    transform[1] = -17;
+    memcpy(&r[0x280], transform, sizeof transform);
+    CHECK(viewport_of(r, 0).height == -34);
+    CHECK(front_face_of(r) == VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    r[0x286] = 0x6430;
     transform[1] = -17;
     memcpy(&r[0x280], transform, sizeof transform);
     r[0x647] = 0x901;
-    CHECK(vk_render_front_face(r) == VK_FRONT_FACE_CLOCKWISE);
+    CHECK(front_face_of(r) == VK_FRONT_FACE_CLOCKWISE);
     transform[1] = 17;
     memcpy(&r[0x280], transform, sizeof transform);
     r[0x286] = 0x6420;
     r[0x647] = 0x900;
     r[0x3FE] = 100u << 16;
     r[0x4EB] = 1; /* lower-left window origin flips the viewport */
-    vp = vk_render_viewport(r);
+    vp = viewport_of(r, 0);
     CHECK(vp.y == 120 && vp.height == -34);
-    CHECK(vk_render_front_face(r) == VK_FRONT_FACE_CLOCKWISE);
-	/* Viewport 1 has independent transform, swizzle and depth registers. */
-	float second[6] = {10, 20, 0.25f, 50, 60, 0.5f};
-	memcpy(&r[0x288], second, sizeof second);
-	r[0x28e] = 0x6420;
-	r[0x4eb] = 0;
-	vp = vk_render_viewport_at(r, 1);
-	CHECK(vp.x == 40 && vp.y == 40 && vp.width == 20 && vp.height == 40);
-	CHECK(vp.minDepth == 0.25f && vp.maxDepth == 0.75f);
-	CHECK(vk_render_viewport(r).width == 64);
+    CHECK(front_face_of(r) == VK_FRONT_FACE_CLOCKWISE);
+    /* and NegativeY on it reverses it again about the flipped translate_y */
+    r[0x286] = 0x6430;
+    vp = viewport_of(r, 0);
+    CHECK(vp.y == 86 && vp.height == 34);
+    CHECK(front_face_of(r) == VK_FRONT_FACE_CLOCKWISE);
+    r[0x286] = 0x6420;
+    /* Viewport 1 has independent transform, swizzle and depth registers. */
+    float second[6] = {10, 20, 0.25f, 50, 60, 0.5f};
+    memcpy(&r[0x288], second, sizeof second);
+    r[0x28e] = 0x6420;
+    r[0x4eb] = 0;
+    vp = viewport_of(r, 1);
+    CHECK(vp.x == 40 && vp.y == 40 && vp.width == 20 && vp.height == 40);
+    CHECK(vp.minDepth == 0.25f && vp.maxDepth == 0.75f);
+    CHECK(viewport_of(r, 0).width == 64);
+    /* The transform off: every viewport is the surface clip (0x3FD's x and width, 0x3FE's y and height), depth 0 to
+       1, whatever the scale, offset, swizzle and depth registers hold; a lower-left window flips it about its bottom */
+    r[0x64B] = 0;
+    r[0x3FD] = 64u << 16;
+    r[0x3FE] = 48u << 16;
+    r[0x286] = 0x6430;
+    for (u32 i = 0; i < 2; i++) {
+        vp = viewport_of(r, i);
+        CHECK(vp.x == 0 && vp.y == 0 && vp.width == 64 && vp.height == 48 && vp.minDepth == 0 && vp.maxDepth == 1);
+    }
+    r[0x4eb] = 1;
+    vp = viewport_of(r, 0);
+    CHECK(vp.x == 0 && vp.y == 48 && vp.width == 64 && vp.height == -48);
+    /* a clip wider than the device's viewports gives the widest the device takes (a game's driver leaves it 16384
+       wide; 65535 here, past any device's limit) */
+    r[0x4eb] = 0;
+    r[0x3FD] = 0xFFFFu << 16;
+    CHECK(viewport_of(r, 0).width == vk_scf((float)(u32)(g_vk.props.limits.maxViewportDimensions[0] / g_vk_scale)));
+    CHECK(viewport_of(r, 0).width <= (float)g_vk.props.limits.maxViewportDimensions[0]);
+    /* The transform on, a scale under half a pixel is still the transform's, never the viewport's clip rectangle: no
+       area, so nothing is drawn */
+    r[0x64B] = 1;
+    r[0x4eb] = 0;
+    r[0x286] = 0x6420;
+    const float none[6] = {0, 0, 0.5f, 32, 24, 0.5f};
+    memcpy(&r[0x280], none, sizeof none);
+    r[0x300] = 64u << 16;
+    r[0x301] = 48u << 16;
+    CHECK(viewport_of(r, 0).width == 0);
     return 0;
 }
 
@@ -314,6 +524,108 @@ static int check_packed_depth(void) {
 }
 
 /* Clear separate shadow cascades through the real register path, then read each depth layer back. */
+/* a clear as the 3D engine hands it to the renderer (maxwell3d.c r3d_clear). The tests set the registers directly,
+   not through the engine's methods, so every register group counts as changed */
+static void engine_clear(GpuChannel* ch, u32 v) {
+    DrawClear c;
+    ch->r3d_dirty = ~0u;
+    mx_draw_state_sync(ch);
+    mx_draw_clear(ch->r3d, v, &c);
+    vk_render_clear(&ch->ds, &c, &ch->owner);
+}
+/* Packed depth and stencil targets written back in the guest's layout (vk/depth_pack.c): each zeta format cleared to
+   depth 0.25 and stencil 0x5A, written back, and every pixel read from guest memory as its format lays one. They used
+   to stay on the GPU, so a copy of one through memory read zeros. 0.25 is 0x400000 in 24 bits with no tie to round */
+static int check_depth_writeback(void) {
+    static const struct {
+        u32 zeta, bpp, lo, hi;
+    } c[] = {
+        {0x19, 8, 0x3E800000u, 0x5Au}, /* Z32_FLOAT_X24S8: the float, then the stencil byte */
+        {0x14, 4, 0x4000005Au, 0},     /* Z24_UNORM_S8: the stencil in the low byte */
+        {0x16, 4, 0x5A400000u, 0},     /* S8Z24: the stencil in the high byte */
+        {0x15, 4, 0x00400000u, 0},     /* X8Z24 */
+    };
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    u32* r = ch->r3d;
+    float depth = 0.25f;
+    const u64 base = HEAP_BASE + 0xA00000; /* past the heap and the blit case's region */
+    CHECK(mem_map(base, 0x40000, MS_NORMAL, PERM_RW) == 0);
+    for (u32 k = 0; k < sizeof c / sizeof *c; k++) {
+        u64 gva = 0x9000000ull + (u64)k * 0x10000, cpu = base + (u64)k * 0x10000;
+        u8 out[16 * 16 * 8];
+        gmmu_map(gva, cpu, 0x10000);
+        memset(GP(cpu), 0, 0x10000);
+        r[0x54E] = 1;
+        r[0x3F8] = 0;
+        r[0x3F9] = (u32)gva;
+        r[0x3FA] = c[k].zeta;
+        r[0x3FB] = 0x1000; /* pitch linear */
+        r[0x3FC] = 512;
+        r[0x48A] = r[0x48B] = 16;
+        r[0x48C] = 1;
+        memcpy(&r[0x364], &depth, 4);
+        r[0x368] = 0x5A;
+        engine_clear(ch, 3);
+        vk_render_end();
+        CHECK(vk_rt_find(gva));
+        vk_rt_flush(gva);
+        CHECK(!gmem_read(gva, out, 16 * 16 * c[k].bpp));
+        for (u32 i = 0; i < 16 * 16; i++) {
+            u32 lo, hi = 0;
+            memcpy(&lo, out + i * c[k].bpp, 4);
+            if (c[k].bpp == 8) memcpy(&hi, out + i * 8 + 4, 4);
+            if (lo != c[k].lo || hi != c[k].hi) {
+                fprintf(stderr, "depth write-back of zeta %#x, pixel %u: %08x %08x, not %08x %08x\n", c[k].zeta, i, lo,
+                        hi, c[k].lo, c[k].hi);
+                return 1;
+            }
+        }
+    }
+    CHECK(mem_unmap(base, 0x40000) == 0);
+    free(ch);
+    return 0;
+}
+/* A volume of more than 512 Mi texels whose bytes the GPU holds is a texture (a game's light volume, 1664x448x1344 of
+   BC1 in a pool mapped in pieces, read as zeros): BC1 1024x1024x513, 269 MB, mapped only at its start, comes with the
+   block memory has there */
+static int check_big_volume(void) {
+    const u64 gva = 0x200000000ull, cpu = HEAP_BASE + 0xB00000;
+    const u8 block[8] = {0x1F, 0x00, 0xE0, 0x07, 0x1B, 0x6C, 0xB1, 0xC6};
+    /* BC1, 3D, block linear with blocks 16 GOBs deep, as the game's header has it */
+    const u32 tic[8] = {
+        0x58D24924u, (u32)gva, (u32)(gva >> 32) | 3u << 21, 4u << 6, 1023u | 2u << 23, 1023u | 512u << 16, 0, 0};
+    u8 got[8] = {0};
+    if (vk_tic_format_3d(tic[0], 0).vk != VK_FORMAT_BC1_RGBA_UNORM_BLOCK) {
+        puts("big volume: the GPU has no 3D BC1 images (it would decode 2 GB), skipped");
+        return 0;
+    }
+    CHECK(mem_map(cpu, 0x10000, MS_NORMAL, PERM_RW) == 0);
+    memset(GP(cpu), 0, 0x10000);
+    memcpy(GP(cpu), block, sizeof block);
+    gmmu_map(gva, cpu, 0x10000);
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    VkBuffer buffer;
+    u8* result = t ? vk_readback_buffer(sizeof got, &buffer) : NULL;
+    if (result) {
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {4, 4, 1}};
+        vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vk_finish();
+        vk_readback_ready();
+        memcpy(got, result, sizeof got);
+    }
+    vk_unlock();
+    if (!t || memcmp(got, block, sizeof got))
+        fprintf(stderr, "big volume: texture %d, first block %02x%02x%02x%02x%02x%02x%02x%02x\n", t != NULL, got[0],
+                got[1], got[2], got[3], got[4], got[5], got[6], got[7]);
+    CHECK(t && t->type == VK_IMAGE_VIEW_TYPE_3D && t->w == 1024 && t->h == 1024 && t->depth3d == 513);
+    CHECK(!memcmp(got, block, sizeof got));
+    puts("big volume: a 1024x1024x513 BC1 texture is made, its first block from memory");
+    return 0;
+}
 static int check_depth_array(void) {
     GpuChannel* ch = calloc(1, sizeof *ch);
     CHECK(ch);
@@ -328,7 +640,7 @@ static int check_depth_array(void) {
     for (u32 layer = 0; layer < 3; layer++) {
         float depth = 0.25f * (layer + 1);
         memcpy(&r[0x364], &depth, 4);
-        vk_render_clear(ch, 1 | (layer << 10));
+        engine_clear(ch, 1 | (layer << 10));
     }
     vk_render_end();
     Surf* target = vk_rt_find(r[0x3F9]);
@@ -339,19 +651,6 @@ static int check_depth_array(void) {
     g_vk_present += 5;
     CHECK(vk_rt_drawn_in(target->gva, target->gva + target->layer_size * target->layers, drawn, 4) >= 1);
     CHECK(drawn[0] == target && vk_rt_drawn_fresh(target));
-    Surf lookup = {.gva = target->gva, .size = target->layer_size * target->layers,
-                   .h = 32, .levels = 1, .type = VK_IMAGE_VIEW_TYPE_2D, .f = target->f};
-    CHECK(vk_rt_drawn_texture(&lookup, drawn, 4) == 0); /* unrelated mip height */
-    lookup.levels = 2;
-    CHECK(vk_rt_drawn_texture(&lookup, drawn, 4) >= 1 && drawn[0] == target);
-    CHECK(vk_rt_drawn_texture(&lookup, NULL, 0) >= 1); /* count-only first query */
-    u64 revision = vk_rt_drawn_generation();
-    CHECK(vk_zt_array(target->gva, 16, 8, 0x0A, 0x1000, 3, 4096));
-    CHECK(vk_rt_drawn_generation() != revision);
-    CHECK(vk_rt_drawn_texture(&lookup, drawn, 4) == 0); /* parked targets leave both indices */
-    CHECK(vk_zt_array(lookup.gva, 16, 16, 0x0A, 0x1000, 3, 4096) == target);
-    CHECK(vk_rt_drawn_texture(&lookup, drawn, 4) >= 1 && drawn[0] == target);
-
     VkBuffer buffer;
     u8* data = vk_readback_buffer(12, &buffer);
     CHECK(data);
@@ -376,99 +675,18 @@ static int check_depth_array(void) {
     CHECK(!vk_rt_drawn_fresh(target)); /* reused guest memory must still win */
     r[0x3F9] = 0x200000;
     r[0x48C] = 3 | (1u << 16);
-    vk_render_clear(ch, 1);
+    engine_clear(ch, 1);
     vk_render_end();
     CHECK(vk_rt_find(r[0x3F9])->layers == 1);
     /* Sampling a packed-depth array must retain the rendered image, including all cascade layers. */
     r[0x3F9] = 0x300000;
     r[0x3FA] = 0x14;
     r[0x48C] = 3;
-    vk_render_clear(ch, 3);
+    engine_clear(ch, 3);
     vk_render_end();
     u32 tic[8] = {0x2B, r[0x3F9], 2u << 21, 2, 15 | (7u << 23), 15 | (2u << 16), 0, 0};
     CHECK(vk_tex_from_tic(tic) == vk_rt_find(r[0x3F9]));
     free(ch);
-    return 0;
-}
-
-/* GPU compression writes integer texels, one BC3 block each. Sampling must take those blocks from the targets,
-   including another array layer and a mip whose target row is padded to a GOB, without updating guest memory. */
-static int check_rendered_bc_blocks(void) {
-    const u64 cpu = HEAP_BASE + 0x700000;
-    float scale_before = g_vk_scale;
-    VkBool32 native = g_vk.feat.textureCompressionBC;
-    for (int mode = 0; mode <= (int)native; mode++) {
-        for (u32 scale = 1; scale <= 2; scale++) {
-            g_vk_scale = (float)scale;
-            u64 gva = 0x6800000 + (u64)(mode * 2 + (int)scale - 1) * 0x10000;
-            gmmu_map(gva, cpu, 0x10000);
-            memset(GP(cpu), 0, 0x10000);
-            g_vk.feat.textureCompressionBC = mode;
-            GpuChannel* ch = calloc(1, sizeof *ch);
-            CHECK(ch);
-            u32* r = ch->r3d;
-            r[0x487] = 1;
-            r[0x204] = 0xC2; /* R32G32B32A32_UINT: the sixteen bytes of a BC3 block */
-            r[0x206] = 1;
-            r[0x207] = 256;
-            u32 expected[8][4];
-            vk_lock();
-            for (u32 layer = 0; layer < 2; layer++)
-                for (u32 level = 0; level < 4; level++) {
-                    u32 k = layer * 4 + level, color = ((layer ^ level) & 1) ? 0x07e0 : 0xf800;
-                    expected[k][0] = 0xffff; /* opaque alpha, all indices select endpoint zero */
-                    expected[k][1] = expected[k][3] = 0;
-                    expected[k][2] = color | color << 16;
-                    r[0x201] = (u32)gva + layer * 2048 + level * 512;
-                    r[0x202] = level ? 4 : 2; /* the small mip's row includes GOB padding */
-                    r[0x203] = level ? 1 : 2;
-                    memcpy(r + 0x360, expected[k], 16);
-                    vk_render_clear(ch, 15 << 2);
-                }
-            vk_render_end();
-            u32 tic[8] = {0x26 | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16),
-                          (u32)gva,
-                          3u << 21,
-                          3u << 28,
-                          7 | (5u << 23),
-                          7 | (1u << 16),
-                          0,
-                          0x30};
-            Surf* t = vk_tex_from_tic(tic);
-            CHECK(t && t->took_drawn && t->layers == 2 && t->levels == 4);
-            VkBuffer buffer;
-            u8* data = vk_readback_buffer(128, &buffer);
-            CHECK(data);
-            vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                        VK_ACCESS_2_TRANSFER_READ_BIT);
-            VkBufferImageCopy copies[8] = {{0}};
-            for (u32 k = 0; k < 8; k++) {
-                copies[k].bufferOffset = k * 16;
-                copies[k].imageSubresource = (VkImageSubresourceLayers){VK_IMAGE_ASPECT_COLOR_BIT, k % 4, k / 4, 1};
-                u32 extent = mode ? (k % 4 < 2 ? 4 : 8u >> (k % 4)) : 1;
-                copies[k].imageExtent = (VkExtent3D){extent, extent, 1};
-            }
-            rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 8, copies);
-            vk_finish();
-            vk_readback_ready();
-            for (u32 k = 0; k < 8; k++) {
-                if (mode) {
-                    for (u32 word = 0; word < 4; word++)
-                        CHECK(snx_ld_le32(data + k * 16 + word * 4) == expected[k][word]);
-                } else {
-                    int green = ((k / 4) ^ (k % 4)) & 1;
-                    const u8 color[4] = {green ? 0 : 255, green ? 255 : 0, 0, 255};
-                    CHECK(!memcmp(data + k * 16, color, 4));
-                }
-            }
-            for (u32 i = 0; i < 4096; i++) CHECK(GP(cpu)[i] == 0);
-            vk_unlock();
-            free(ch);
-            printf("rendered BC3 blocks: %s, scale %u, two layers and four mips\n", mode ? "native" : "decoded", scale);
-        }
-    }
-    g_vk.feat.textureCompressionBC = native;
-    g_vk_scale = scale_before;
     return 0;
 }
 
@@ -489,15 +707,15 @@ static int check_srgb_write(void) {
     float color[4] = {0.25f, 0.25f, 0.25f, 1};
     memcpy(&r[0x360], color, sizeof color);
     r[0x56E] = 1;
-    vk_render_clear(ch, 15 << 2);
+    engine_clear(ch, 15 << 2);
     r[0x56E] = 0;
-    vk_render_clear(ch, (15 << 2) | (1 << 10));
+    engine_clear(ch, (15 << 2) | (1 << 10));
     color[0] = 0.5f;
     memcpy(&r[0x360], color, sizeof color);
     r[0x56E] = 1;
-    vk_render_clear(ch, (1 << 2) | (1 << 10));
+    engine_clear(ch, (1 << 2) | (1 << 10));
     r[0x56E] = 0;
-    vk_render_clear(ch, 1 << 2);
+    engine_clear(ch, 1 << 2);
     vk_render_end();
     Surf* target = vk_rt_find(r[0x201]);
     CHECK(target && target->f.vk == VK_FORMAT_R8G8B8A8_SRGB && target->layers == 2);
@@ -522,43 +740,144 @@ static int check_srgb_write(void) {
     return 0;
 }
 
+/* a single-layer target's pixel at (x, y) as its image holds it */
+static int read_pixel_at(Surf* target, u32 x, u32 y, u8 out[4]) {
+    VkBuffer buffer;
+    u8* data = vk_readback_buffer(4, &buffer);
+    CHECK(data);
+    VkCommandBuffer cb = vk_cmd();
+    vk_surf_use(cb, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .imageOffset = {(i32)x, (i32)y, 0},
+                              .imageExtent = {1, 1, 1}};
+    rec_CmdCopyImageToBuffer(cb, target->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+    vk_finish();
+    vk_readback_ready();
+    memcpy(out, data, 4);
+    return 0;
+}
+/* a single-layer target's pixel 0 as its image holds it */
+static int read_pixel0(Surf* target, u8 out[4]) { return read_pixel_at(target, 0, 0, out); }
+
+/* Clears as load ops: a whole-target clear before any draw of its pass is the pass's LOAD_OP_CLEAR, and gives the
+   pixels a vkCmdClearAttachments gave. A discarded target's next pass loads it as DONT_CARE, and what that pass writes
+   is there */
+static int check_clear_load_op(void) {
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    u32* r = ch->r3d;
+    r[0x487] = 1;
+    r[0x201] = 0x480000;
+    r[0x202] = 64; /* 16 RGBA pixels, pitch linear */
+    r[0x203] = 16;
+    r[0x204] = 0xD5; /* A8B8G8R8 */
+    r[0x205] = 0x1000;
+    r[0x206] = 1;
+    float red[4] = {1, 0, 0, 1}, half[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+    memcpy(&r[0x360], red, sizeof red);
+    u64 loads = g_vk_clear_loads, cmds = g_vk_clear_cmds, dontcare = g_vk_dontcare_loads;
+    engine_clear(ch, 15 << 2);
+    vk_render_end();
+    CHECK(g_vk_clear_loads == loads + 1 && g_vk_clear_cmds == cmds);
+    Surf* target = vk_rt_find(r[0x201]);
+    CHECK(target);
+    u8 px[4];
+    CHECK(!read_pixel0(target, px));
+    CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+    /* discarded, then only its red written (a masked clear is a draw): red is what the draw wrote */
+    vk_render_discard(&ch->ds, 1);
+    memcpy(&r[0x360], half, sizeof half);
+    engine_clear(ch, 1 << 2);
+    vk_render_end();
+    CHECK(g_vk_dontcare_loads == dontcare + 1);
+    CHECK(!read_pixel0(target, px));
+    CHECK(abs((int)px[0] - 128) <= 1);
+    free(ch);
+    return 0;
+}
+
+/* Images in pieces (sparse binding: vkQueueBindSparse on the graphics queue) made on this thread while the recording
+   thread submits frames to the same queue: Vulkan requires the two calls to be externally synchronized, which the
+   validation layer's threading checks report when they overlap */
+static int check_sparse_while_submitting(void) {
+    if (!g_vk.sparse) return 0;
+    u64 saved_cap = g_vk.alloc_cap;
+    g_vk.alloc_cap = 64u << 10;
+    for (int i = 0; i < 2000; i++) {
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                .imageType = VK_IMAGE_TYPE_2D,
+                                .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                .extent = {256, 256, 1}, /* 256 KiB: four pieces */
+                                .mipLevels = 1,
+                                .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+        VkImage img;
+        VmaAllocation mem;
+        VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        VkDependencyInfo di = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        vk_lock();
+        rec_CmdPipelineBarrier2(vk_cmd(), &di); /* a frame with a command, so it is submitted */
+        CHECK(vk_image_create(&ii, &img, &mem));
+        vk_image_destroy(img, mem);
+        vk_frame_next(); /* the frame's submission, made by the recording thread */
+        vk_unlock();
+    }
+    g_vk.alloc_cap = saved_cap;
+    return 0;
+}
+
+/* A fetch of a multisampled texture's sample (TLDS.MS and TLD.MS, the sample in Rb) translates into a module the
+   device takes (the validation layer checks its SPIR-V), with a multisampled texture slot */
 static int check_multisample_shader_gate(void) {
     u64 guest[14] = {0};
-    ShaderInfo info = {0};
-    size_t words = 0;
     guest[10] = 0x001f8000fc0007e0ull; /* scheduler */
-    guest[11] = 0xd000000000000000ull | 6ull << 53 | 1ull << 57 | 0x10ull << 36 | 0xffull << 28 | 4ull << 20 |
-                7ull << 16 | 2ull << 8; /* TLDS.MS */
-    guest[12] = 0xe30000000007000full;  /* EXIT */
-    u32* spirv = vk_translate_spirv((const u8*)guest, sizeof guest, ST_FS, &info, &words, NULL, NULL);
-    CHECK(!spirv && info.unsupported);
-    CHECK(strstr(info.first_unsupported, "multisample texture binding unavailable"));
-    free(spirv);
-    guest[11] = 0xdc00000000000000ull | 7ull << 51 | 1ull << 50 | 0xfull << 31 | 2ull << 28 | 0x10ull << 36 |
-                4ull << 20 | 7ull << 16 | 2ull << 8; /* bound TLD.MS */
-    memset(&info, 0, sizeof info);
-    words = 0;
-    spirv = vk_translate_spirv((const u8*)guest, sizeof guest, ST_FS, &info, &words, NULL, NULL);
-    CHECK(!spirv && info.unsupported);
-    CHECK(strstr(info.first_unsupported, "multisample texture binding unavailable"));
-    free(spirv);
+    guest[12] = 0xe30000000007000full; /* EXIT */
+    const u64 fetch[2] = {0xd000000000000000ull | 6ull << 53 | 1ull << 57 | 0x10ull << 36 | 0xffull << 28 | 4ull << 20 |
+                              7ull << 16 | 2ull << 8, /* TLDS.MS */
+                          0xdc00000000000000ull | 7ull << 51 | 1ull << 50 | 0xfull << 31 | 2ull << 28 | 0x10ull << 36 |
+                              4ull << 20 | 7ull << 16 | 2ull << 8}; /* bound TLD.MS */
+    for (int k = 0; k < 2; k++) {
+        ShaderInfo info = {0};
+        size_t words = 0;
+        guest[11] = fetch[k];
+        u32* spirv = vk_translate_spirv((const u8*)guest, sizeof guest, ST_FS, &info, &words, NULL, NULL);
+        if (!spirv) fprintf(stderr, "multisample fetch %d: %s\n", k, info.first_unsupported);
+        CHECK(spirv && !info.unsupported && info.ntex == 1 && (info.tex[0].flags & 2));
+        VkShaderModuleCreateInfo smi = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = words * sizeof(u32), .pCode = spirv};
+        VkShaderModule module;
+        CHECK(vkCreateShaderModule(g_vk.dev, &smi, NULL, &module) == VK_SUCCESS);
+        vkDestroyShaderModule(g_vk.dev, module, NULL);
+        free(spirv);
+    }
     return 0;
 }
 
 /* Execute the direct writer's module, not only spirv-val's structural check. */
 /* code, a compute module of one invocation over set 0 binding 0, run once on count words of data, read back
    into data */
-static int run_storage_compute(const u32* code, size_t words, u32* data, u32 count) {
+/* code run once on data, count words at set 0 binding 0, with view and sampler at binding 1 when view isn't null */
+static int run_compute(const u32* code, size_t words, u32* data, u32 count, VkImageView view, VkSampler sampler) {
     VkShaderModuleCreateInfo smi = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = words * sizeof(u32), .pCode = code};
     VkShaderModule module;
     CHECK(vkCreateShaderModule(g_vk.dev, &smi, NULL, &module) == VK_SUCCESS);
-    VkDescriptorSetLayoutBinding binding = {.binding = 0,
-                                            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                            .descriptorCount = 1,
-                                            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    u32 nbindings = view ? 2 : 1;
+    VkDescriptorSetLayoutBinding bindings[2] = {{.binding = 0,
+                                                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                                 .descriptorCount = 1,
+                                                 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+                                                {.binding = 1,
+                                                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                 .descriptorCount = 1,
+                                                 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
     VkDescriptorSetLayoutCreateInfo dli = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding};
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = nbindings, .pBindings = bindings};
     VkDescriptorSetLayout dlayout;
     CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &dli, NULL, &dlayout) == VK_SUCCESS);
     VkPipelineLayoutCreateInfo pli = {
@@ -586,11 +905,12 @@ static int run_storage_compute(const u32* code, size_t words, u32* data, u32 cou
     CHECK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &buffer, &memory, &allocation) == VK_SUCCESS);
     memcpy(allocation.pMappedData, data, (size_t)count * sizeof(u32));
     CHECK(vmaFlushAllocation(g_vk.vma, memory, 0, VK_WHOLE_SIZE) == VK_SUCCESS);
-    VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolSize pool_sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+                                          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
     VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                       .maxSets = 1,
-                                      .poolSizeCount = 1,
-                                      .pPoolSizes = &pool_size};
+                                      .poolSizeCount = nbindings,
+                                      .pPoolSizes = pool_sizes};
     VkDescriptorPool pool;
     CHECK(vkCreateDescriptorPool(g_vk.dev, &dpi, NULL, &pool) == VK_SUCCESS);
     VkDescriptorSetAllocateInfo dsi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -600,13 +920,20 @@ static int run_storage_compute(const u32* code, size_t words, u32* data, u32 cou
     VkDescriptorSet set;
     CHECK(vkAllocateDescriptorSets(g_vk.dev, &dsi, &set) == VK_SUCCESS);
     VkDescriptorBufferInfo dbi = {buffer, 0, (VkDeviceSize)count * sizeof(u32)};
-    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                  .dstSet = set,
-                                  .dstBinding = 0,
-                                  .descriptorCount = 1,
-                                  .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                  .pBufferInfo = &dbi};
-    vkUpdateDescriptorSets(g_vk.dev, 1, &write, 0, NULL);
+    VkDescriptorImageInfo dii = {sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet writes[2] = {{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                       .dstSet = set,
+                                       .dstBinding = 0,
+                                       .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                       .pBufferInfo = &dbi},
+                                      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                       .dstSet = set,
+                                       .dstBinding = 1,
+                                       .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                       .pImageInfo = &dii}};
+    vkUpdateDescriptorSets(g_vk.dev, nbindings, writes, 0, NULL);
     VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                    .queueFamilyIndex = g_vk.gfx_family};
     VkCommandPool cpool;
@@ -645,65 +972,8 @@ static int run_storage_compute(const u32* code, size_t words, u32* data, u32 cou
     return 0;
 }
 
-#include "support/dynamic_uniform_spv.h"
-/* Exercise the production layouts, deferred descriptor writer and dynamic-offset packet.
-   Distinct nonzero offsets in two sets must keep all four values apart. */
-static int check_dynamic_uniforms(void) {
-    u32 ndynamic = vk_dynamic_cbuf_count();
-    if (ndynamic < 2) return 0; /* bindings 0 and 3 need at least two dynamic slots */
-    VkShaderModuleCreateInfo smi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = sizeof dynamic_uniform_spv, .pCode = dynamic_uniform_spv};
-    VkShaderModule module;
-    CHECK(vkCreateShaderModule(g_vk.dev, &smi, NULL, &module) == VK_SUCCESS);
-    VkDescriptorSetLayout layouts[2] = {g_vk_dslayout[0][0], g_vk_dslayout[0][0]};
-    VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 2, .pSetLayouts = layouts};
-    VkPipelineLayout layout;
-    CHECK(vkCreatePipelineLayout(g_vk.dev, &lci, NULL, &layout) == VK_SUCCESS);
-    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout,
-        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                  .module = module, .pName = "main"}};
-    VkPipeline pipeline;
-    CHECK(vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipeline) == VK_SUCCESS);
-    VkBuffer input, output;
-    u64 base, align = vk_stage_align();
-    u32* bytes = (u32*)vk_stage(align * 6, align, &input, &base);
-    u32* readback = (u32*)vk_readback_buffer(16, &output);
-    CHECK(bytes && readback && base + align * 5 <= 0xffffffffull);
-    memset(bytes, 0xcc, (size_t)align * 6);
-    u32 offsets[2 * VK_DYNAMIC_CBUFS] = {0};
-    for (u32 i = 0; i < 4; i++) {
-        bytes[align / 4 * (i + 1)] = (i + 1) * 11;
-        offsets[(i / 2) * ndynamic + i % 2] = (u32)(base + align * (i + 1));
-    }
-    VkDescriptorSet sets[2];
-    for (u32 set = 0; set < 2; set++) {
-        VkDescriptorBufferInfo bi[3] = {{input, 0, 16}, {input, 0, 16}, {output, 0, 16}};
-        VkWriteDescriptorSet writes[3] = {0};
-        for (u32 i = 0; i < (set ? 2u : 3u); i++) {
-            writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstBinding = i < 2 ? (i ? 3 : 0) : SNX_VKB_SSBO, .descriptorCount = 1,
-                .descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                .pBufferInfo = &bi[i]};
-        }
-        sets[set] = vk_rec_new_set(layouts[set], set ? 2 : 3, writes);
-        CHECK(sets[set]);
-    }
-    VkCommandBuffer cb = vk_cmd();
-    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, sets, 2 * ndynamic, offsets);
-    rec_CmdDispatch(cb, 1, 1, 1);
-    vk_finish();
-    vk_readback_ready();
-    for (u32 i = 0; i < 4; i++) {
-        if (readback[i] != (i + 1) * 11) fprintf(stderr, "dynamic uniform %u: got %08x expected %u\n", i, readback[i], (i + 1) * 11);
-        CHECK(readback[i] == (i + 1) * 11);
-    }
-    vkDestroyPipeline(g_vk.dev, pipeline, NULL);
-    vkDestroyPipelineLayout(g_vk.dev, layout, NULL);
-    vkDestroyShaderModule(g_vk.dev, module, NULL);
-    vk_render_forget_state();
-    return 0;
+static int run_storage_compute(const u32* code, size_t words, u32* data, u32 count) {
+    return run_compute(code, words, data, count, VK_NULL_HANDLE, VK_NULL_HANDLE);
 }
 
 static int check_direct_spirv(void) {
@@ -712,6 +982,140 @@ static int check_direct_spirv(void) {
     int r = run_storage_compute(code, words, &value, 1);
     free(code);
     CHECK(!r && value == 42);
+    return 0;
+}
+
+/* A sampler's min/max reduction (the TSC's word 1, bits 10-11) where a linear filter reads texels 0 and 1 of an R32F
+   row, 0.0 and 1.0, at their middle: their average, the least, the greatest, and the average for 3, which names no
+   mode. Where the device or the view's format takes no min/max filter, or the texture is the null one or an integer
+   one, the filter nearest or the sampler a depth compare, the sampler is the averaging one. So is it for a swizzled
+   view where the device's min/max filter takes no swizzle */
+static int check_sampler_reduction(void) {
+    static const float texels[2] = {0.0f, 1.0f}, want[4] = {0.5f, 0.0f, 1.0f, 0.5f};
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = VK_FORMAT_R32_SFLOAT,
+                            .extent = {2, 1, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo device = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    VkImage image;
+    VmaAllocation image_memory;
+    CHECK(vmaCreateImage(g_vk.vma, &ii, &device, &image, &image_memory, NULL) == VK_SUCCESS);
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                             .size = sizeof texels,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+    VmaAllocationCreateInfo host = {.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                                             VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                                    .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+    VkBuffer staging;
+    VmaAllocation staging_memory;
+    VmaAllocationInfo allocation;
+    CHECK(vmaCreateBuffer(g_vk.vma, &bi, &host, &staging, &staging_memory, &allocation) == VK_SUCCESS);
+    memcpy(allocation.pMappedData, texels, sizeof texels);
+    CHECK(vmaFlushAllocation(g_vk.vma, staging_memory, 0, VK_WHOLE_SIZE) == VK_SUCCESS);
+    vk_render_end();
+    VkCommandBuffer cb = vk_cmd();
+    VkImageMemoryBarrier2 to_copy = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                     .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                                     .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                     .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                     .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .image = image,
+                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageMemoryBarrier2 to_read = to_copy;
+    to_read.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    to_read.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    to_read.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    to_read.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1};
+    dep.pImageMemoryBarriers = &to_copy;
+    rec_CmdPipelineBarrier2(cb, &dep);
+    VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {2, 1, 1}};
+    rec_CmdCopyBufferToImage(cb, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    dep.pImageMemoryBarriers = &to_read;
+    rec_CmdPipelineBarrier2(cb, &dep);
+    vk_finish();
+    vmaDestroyBuffer(g_vk.vma, staging, staging_memory);
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .image = image,
+                                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                .format = VK_FORMAT_R32_SFLOAT,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkImageView view;
+    CHECK(vkCreateImageView(g_vk.dev, &vi, NULL, &view) == VK_SUCCESS);
+    size_t words = 0;
+    u32* code = snx_test_spirv_sample(&words);
+    CHECK(code);
+    /* the swizzle R, G, B, A: a view of its own components */
+    u32 tic[8] = {2u << 19 | 3u << 22 | 4u << 25 | 5u << 28}, swizzled[8] = {3u << 19 | 3u << 22 | 4u << 25 | 5u << 28};
+    ShTex plain = {0}, shadow = {0};
+    Surf tex = {0};
+    shadow.shadow = 1;
+    tex.f.vk = VK_FORMAT_R32_SFLOAT;
+    tex.levels = 1;
+    /* the device takes the feature wherever the GPU has it */
+    VkPhysicalDeviceVulkan12Features has12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 has = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &has12};
+    vkGetPhysicalDeviceFeatures2(g_vk.phys, &has);
+    CHECK(g_vk.feat12.samplerFilterMinmax == has12.samplerFilterMinmax);
+    int minmax = vk_format_minmax_filter(VK_FORMAT_R32_SFLOAT);
+    printf("Sampler reduction: %s\n", minmax ? "the device filters R32F min/max" : "no min/max filter for R32F");
+    /* a linear filter of R32F is optional: without it the reads below would be invalid */
+    VkFormatProperties r32f;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_R32_SFLOAT, &r32f);
+    int filtered = (r32f.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    if (!filtered) printf("Sampler reduction: R32F has no linear filter, its reads are skipped\n");
+    /* clamp to edge; linear magnification and minification, no mip filter; mode the reduction */
+    for (u32 mode = 0; filtered && mode < 4; mode++) {
+        u32 tsc[8] = {2u | 2u << 3 | 2u << 6, 2u | 2u << 4 | 1u << 6 | mode << 10};
+        VkSampler sampler = vk_tex_bind_sampler(tsc, tic, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D);
+        u32 bits = 0;
+        float got;
+        CHECK(sampler && !run_compute(code, words, &bits, 1, view, sampler));
+        memcpy(&got, &bits, 4);
+        if (got != (minmax || mode == 3 ? want[mode] : 0.5f)) {
+            fprintf(stderr, "vulkan_headless: reduction %u read %g between 0 and 1\n", mode, got);
+            return 1;
+        }
+    }
+    free(code);
+    u32 average[8] = {2u | 2u << 3 | 2u << 6, 2u | 2u << 4 | 1u << 6}, least[8];
+    memcpy(least, average, sizeof least);
+    least[1] |= 1u << 10;
+    VkSampler avg = vk_tex_bind_sampler(average, tic, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D);
+    CHECK(vk_tex_bind_sampler(least, tic, &plain, 0, NULL, VK_IMAGE_VIEW_TYPE_2D) ==
+          vk_tex_bind_sampler(average, tic, &plain, 0, NULL, VK_IMAGE_VIEW_TYPE_2D));
+    CHECK(vk_tex_bind_sampler(least, tic, &plain, 1, &tex, VK_IMAGE_VIEW_TYPE_2D) ==
+          vk_tex_bind_sampler(average, tic, &plain, 1, &tex, VK_IMAGE_VIEW_TYPE_2D));
+    CHECK(vk_tex_bind_sampler(least, tic, &shadow, 0, &tex, VK_IMAGE_VIEW_TYPE_2D) ==
+          vk_tex_bind_sampler(average, tic, &shadow, 0, &tex, VK_IMAGE_VIEW_TYPE_2D));
+    u32 nearest[8] = {average[0], 1u | 1u << 4 | 1u << 6}, nearest_least[8] = {average[0], nearest[1] | 1u << 10};
+    CHECK(vk_tex_bind_sampler(nearest_least, tic, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D) ==
+          vk_tex_bind_sampler(nearest, tic, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D));
+    VkBool32 had = g_vk.feat12.samplerFilterMinmax;
+    g_vk.feat12.samplerFilterMinmax = VK_FALSE;
+    CHECK(vk_tex_bind_sampler(least, tic, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D) == avg);
+    g_vk.feat12.samplerFilterMinmax = had;
+    CHECK(!minmax || vk_tex_bind_sampler(least, tic, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D) != avg);
+    /* a device whose min/max filter takes no swizzle: a view of its own components keeps the reduction, and one that
+       reads g into r averages */
+    int had_swizzle = g_vk.has_minmax_swizzle;
+    g_vk.has_minmax_swizzle = 0;
+    CHECK(vk_tex_bind_sampler(least, swizzled, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D) == avg);
+    CHECK(!minmax || vk_tex_bind_sampler(least, tic, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D) != avg);
+    g_vk.has_minmax_swizzle = 1;
+    CHECK(!minmax || vk_tex_bind_sampler(least, swizzled, &plain, 0, &tex, VK_IMAGE_VIEW_TYPE_2D) != avg);
+    g_vk.has_minmax_swizzle = had_swizzle;
+    vkDestroyImageView(g_vk.dev, view, NULL);
+    vmaDestroyImage(g_vk.vma, image, image_memory);
     return 0;
 }
 
@@ -747,6 +1151,58 @@ static int check_flush_subnormal(void) {
     return 0;
 }
 
+/* The float .SAT (spv_emit_saturate) on this device, against the console's: NaNs of either sign, quiet or signaling,
+   give +0, and the rest is clamped to [0, 1] (a zero keeps either sign: FClamp may return the bound or the input). With
+   NaNs kept by the module and without, as the translator declares them. What FClamp alone gives a NaN is printed: the
+   device is free to give anything (issue #865) */
+static int check_saturate(void) {
+    static const struct {
+        u32 in, want;
+    } cases[] = {{0x7fc00000u, 0},
+                 {0xffc00000u, 0},
+                 {0x7f800001u, 0},
+                 {0xff800001u, 0},
+                 {0x7fffffffu, 0},
+                 {0xffffffffu, 0},
+                 {0x7fa00001u, 0},
+                 {0x3f000000u, 0x3f000000u},
+                 {0x3f800000u, 0x3f800000u},
+                 {0x40000000u, 0x3f800000u},
+                 {0x7f800000u, 0x3f800000u},
+                 {0x7f7fffffu, 0x3f800000u},
+                 {0xbf800000u, 0},
+                 {0xff800000u, 0},
+                 {0xff7fffffu, 0},
+                 {0x3e800000u, 0x3e800000u},
+                 {0x3f7fffffu, 0x3f7fffffu},
+                 {0x00000000u, 0},
+                 {0x80000000u, 0}};
+    enum { N = sizeof cases / sizeof *cases };
+    for (int keep = 0; keep < 2; keep++) {
+        if (keep && !g_vk_preserve_infnan) continue;
+        size_t words = 0;
+        u32 *code = snx_test_spirv_saturate(N, keep, &words), data[3 * N] = {0};
+        for (u32 k = 0; k < N; k++) data[k] = cases[k].in;
+        int r = run_storage_compute(code, words, data, 3 * N);
+        free(code);
+        CHECK(!r);
+        int nan_clamps = 0;
+        for (u32 k = 0; k < N; k++) {
+            u32 got = data[N + k], want = cases[k].want;
+            if (got != want && !(want == 0 && got == 0x80000000u && (cases[k].in & 0x7fffffffu) == 0)) {
+                printf("saturate (NaNs %s): %08x gave %08x, not %08x\n", keep ? "kept" : "not kept", cases[k].in, got,
+                       want);
+                return 1;
+            }
+            if ((cases[k].in & 0x7fffffffu) > 0x7f800000u && data[2 * N + k] != 0) nan_clamps++;
+        }
+        printf("saturate (NaNs %s): every input as the console's .SAT gives it; FClamp alone gave %d of 7 NaNs other "
+               "than +0\n",
+               keep ? "kept" : "not kept", nan_clamps);
+    }
+    return 0;
+}
+
 /* VIC through the compute shader: raw YUV and alpha, odd starts kept, luma-only NV12, an NV21 slot over the background
    colour, the background with no slot, bytes outside the target and the slots untouched, a colour matrix, and NV12
    rows that aren't word aligned (the shader's unaligned build). The planes are guest memory, as VIC's always are: the
@@ -756,8 +1212,10 @@ static int check_flush_subnormal(void) {
 #define VIC_BASE (HEAP_BASE + 0x100000)
 static int check_vic(void) {
     enum { W = 32, H = 16, SENTINEL = 0xA5 };
+    u32 validation = g_vk_validation_messages; /* the job's first words are a uniform buffer (vk/vic.c, owned.c) */
     u8 *y = GP(VIC_BASE), *uv = GP(VIC_BASE + 0x1000), *out = GP(VIC_BASE + 0x2000);
     u64 lands = own_landings();
+    u32 owned_cases = 0; /* published GPU-owned: no import held the output */
     for (u32 j = 0; j < H; ++j)
         for (u32 i = 0; i < W; ++i) y[j * W + i] = (u8)(16 + i + 4 * j);
     for (u32 j = 0; j < H / 2; ++j)
@@ -812,8 +1270,15 @@ static int check_vic(void) {
         memcpy(sl->mat, m601, sizeof m601);
         sl->iy = (VicPlane){y, W * H, W, H, 0, 0};
         sl->ic = (VicPlane){uv, W * H / 2, W, H / 2, 0, 0};
+        vk_lock();
+        int inplace = vk_uma_held(VIC_BASE + 0x2000, (u64)pitch * H);
+        vk_unlock();
+        owned_cases += !inplace;
         CHECK(g_renderer->vic_compose(&job));
-        CHECK(!own_traps() || own_lookup(VIC_BASE + 0x2000, (u64)pitch * H, NULL, 0) > 0); /* on the GPU until read */
+        /* on the GPU until read; with unified memory, over an import, copied there before the syncpoint
+           (vk_uma_publish) */
+        CHECK(inplace ? own_lookup(VIC_BASE + 0x2000, (u64)pitch * H, NULL, 0) == 0
+                      : !own_traps() || own_lookup(VIC_BASE + 0x2000, (u64)pitch * H, NULL, 0) > 0);
         for (u32 j = 0; j < H; ++j)
             for (u32 i = 0; i < W; ++i) {
                 const u8* o = out + j * pitch + i * bpp;
@@ -844,8 +1309,9 @@ static int check_vic(void) {
                     CHECK(o[rb] == v[0] >> 2 && o[1] == v[1] >> 2 && o[2 - rb] == v[2] >> 2 && o[3] == 255);
             }
     }
-    /* each picture was read here: landed once, by the trap, where the host has traps */
-    CHECK(!own_traps() || own_landings() >= lands + sizeof cases / sizeof cases[0]);
+    /* each picture GPU-owned was read here: landed once, by the trap, where the host has traps */
+    CHECK(!own_traps() || own_landings() >= lands + owned_cases);
+    CHECK(g_vk_validation_messages == validation);
     return 0;
 }
 /* two jobs into the same output with no CPU access between: the second's picture outside its target rectangle is the
@@ -868,6 +1334,9 @@ static int check_vic_chain(const char* shot) {
     job.slots[0] = (VicSlot){.on = 1, .w = W, .h = H, .alpha = 0x3FF, .clamp_hi = 0x3FF};
     job.slots[0].iy = (VicPlane){y, W * H, W, H, 0, 0};
     job.slots[0].ic = (VicPlane){GP(VIC_BASE + 0x1000), W * H / 2, W, H / 2, 0, 0};
+    vk_lock();
+    int inplace = vk_uma_held(VIC_BASE + 0x2000, (u64)W * 4 * H); /* the first job's output over an import */
+    vk_unlock();
     CHECK(g_renderer->vic_compose(&job));
     memset(&job.slots[0], 0, sizeof job.slots[0]); /* the second: the background in a smaller rectangle */
     job.tx0 = 4, job.ty0 = 2, job.tw = 6, job.th = 9;
@@ -884,7 +1353,7 @@ static int check_vic_chain(const char* shot) {
                 u32 px = t ? 0xFF0080FFu : y[j * W + i] | (u32)c[0] << 8 | (u32)c[1] << 16 | 0xFF000000u;
                 expected = (expected ^ px) * 1099511628211ull;
             }
-        g_renderer->present_buffer(VIC_BASE + 0x2000, W, H, W * 4, 0, 0, 1, full, 0);
+        g_renderer->present_buffer(VIC_BASE + 0x2000, W, H, W * 4, 0, 0, 1, full, 0, 0, 0, 0);
         CHECK(g_renderer->screenshot(shot) == expected);
         CHECK(own_landings() == lands);
     }
@@ -896,7 +1365,7 @@ static int check_vic_chain(const char* shot) {
             else
                 CHECK(o[0] == y[j * W + i] && o[3] == 255); /* the first job's: the samples as they are */
         }
-    CHECK(!own_traps() || own_landings() == lands + 1);
+    CHECK(!own_traps() || own_landings() == lands + !inplace); /* in guest memory already, over an import */
     return 0;
 }
 /* NVDEC's picture laid out on the GPU (vk/nvdec.c), then composed by VIC from there, with no CPU access between: the
@@ -978,7 +1447,39 @@ static int dma_case(GpuDmaOp o) {
     c.src.addr += DMA_GB, c.dst.addr += DMA_GB;
     CHECK(g_renderer->dma_copy(&g));
     dma_copy_ref(&c);
+    guest_done(DMA_A, DMA_SPAN);
     CHECK(!memcmp(GP(DMA_A), GP(DMA_B), DMA_SPAN)); /* reading the GPU's lands it */
+    return 0;
+}
+/* the same with a linear source read at submission into the renderer's memory (maxwell/dma.c's snapshot): the copy
+   takes those bytes, not guest memory's, which changed after (the program freed its source), and lets go of them */
+static int dma_snap_case(GpuDmaOp o) {
+    GpuDmaOp g = o, c = o;
+    u64 span = (u64)o.src.pitch * (o.lines - 1) + o.line_in, id = 0, held = vk_snap_bytes();
+    for (int k = 0; k < 2; k++) {
+        u8* t = GP(k ? DMA_B : DMA_A);
+        for (u32 i = 0; i < DMA_SPAN; i++) t[i] = (u8)(i * 31 + (i >> 9) * 5 + 1);
+    }
+    g.src.addr += DMA_GA, g.dst.addr += DMA_GA;
+    c.src.addr += DMA_GB, c.dst.addr += DMA_GB;
+    u8* snap = g_renderer->snap_alloc(span, &id);
+    CHECK(snap && id && vk_snap_bytes() == held + span);
+    memcpy(snap, GP(DMA_A) + o.src.addr, span);
+    for (u64 i = 0; i < span; i++) GP(DMA_A)[o.src.addr + i] ^= 0x5A; /* guest memory changes after the read */
+    g.snap = snap;
+    g.snap_id = id;
+    CHECK(g_renderer->dma_copy(&g));
+    for (u64 i = 0; i < span; i++) GP(DMA_A)[o.src.addr + i] ^= 0x5A; /* the same again, for the comparison */
+    dma_copy_ref(&c);
+    guest_done(DMA_A, DMA_SPAN);
+    CHECK(!memcmp(GP(DMA_A), GP(DMA_B), DMA_SPAN));
+    vk_lock();
+    for (int i = 0; i <= VK_FRAMES; i++) { /* the copy's frame slot used again, its work done: its memory went */
+        vk_frame_next();
+        vk_cmd();
+    }
+    vk_unlock();
+    CHECK(vk_snap_bytes() == held);
     return 0;
 }
 static GpuDmaSide pitch_side(u64 addr, u32 pitch) {
@@ -988,6 +1489,679 @@ static GpuDmaSide pitch_side(u64 addr, u32 pitch) {
 static GpuDmaSide bl_side(u64 addr, u32 wb, u32 h, u32 bh, u32 ox, u32 oy) {
     GpuDmaSide s = {addr, 1, 0, wb, h, 0, bh, 0, ox, oy};
     return s;
+}
+/* texel (x, y) of the RGBA8 texture t as its image holds it */
+static u32 dma_texel(Surf* t, u32 x, u32 y) {
+    VkBuffer buffer;
+    u8* result = vk_readback_buffer(4, &buffer);
+    if (!result) return 0;
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .imageOffset = {(i32)x, (i32)y, 0},
+                              .imageExtent = {1, 1, 1}};
+    vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT);
+    rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+    vk_finish();
+    vk_readback_ready();
+    return snx_ld_le32(result);
+}
+/* A DMA copy into a window of a block linear texture the cache holds (a texture upload, or a tile streamed into a big
+   one): 16 lines of 8 RGBA8 texels at (16, 16) of a 64x64 one. The texture takes them in its image without loading
+   all of it again, its other texels stay, and guest memory gets them as the CPU reference does */
+static int check_dma_texture(void) {
+    const u64 tex = 0x40000, ga = DMA_GA + tex;
+    const u32 rgba8 = 0x08 | 2u << 7 | 2u << 10 | 2u << 13 | 2u << 16;
+    const u32 tic[8] = {rgba8, (u32)ga, (u32)(ga >> 32) | 3u << 21, 0, 63u | 1u << 23, 63u, 0, 0};
+    GpuDmaOp o = {.multi = 1, .width = 32, .line_in = 32, .line_out = 32, .lines = 16};
+    u64 uploads, bytes, again;
+    for (int k = 0; k < 2; k++) {
+        u8* t = GP(k ? DMA_B : DMA_A);
+        for (u32 i = 0; i < DMA_SPAN; i++) t[i] = (u8)(i * 37 + (i >> 9) * 3 + 11);
+    }
+    const u32 corner = snx_ld_le32(GP(DMA_A) + tex), copied = snx_ld_le32(GP(DMA_A) + 0x1000 + 5 * 64 + 3 * 4);
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    vk_unlock();
+    CHECK(t && t->upload_valid && t->bl && t->w == 64 && t->h == 64);
+    vk_tex_stats(&uploads, &bytes);
+    o.src = pitch_side(DMA_GA + 0x1000, 64);
+    o.dst = bl_side(ga, 256, 64, 0, 64, 16);
+    CHECK(g_renderer->dma_copy(&o));
+    o.src.addr += DMA_GB - DMA_GA, o.dst.addr += DMA_GB - DMA_GA;
+    dma_copy_ref(&o);
+    vk_lock();
+    Surf* same = vk_tex_from_tic(tic);
+    vk_tex_stats(&again, &bytes);
+    u32 inside = same ? dma_texel(same, 19, 21) : 0, outside = same ? dma_texel(same, 0, 0) : 0;
+    vk_unlock();
+    if (same != t || again != uploads || inside != copied || outside != corner)
+        fprintf(stderr,
+                "dma into a texture: the same texture %d, %llu loads again, texel (19, 21) %08x expected %08x, texel "
+                "(0, 0) %08x expected %08x\n",
+                same == t, (unsigned long long)(again - uploads), inside, copied, outside, corner);
+    CHECK(same == t && again == uploads && inside == copied && outside == corner);
+    CHECK(!memcmp(GP(DMA_A), GP(DMA_B), DMA_SPAN)); /* reading the GPU's lands it */
+    puts("dma into a texture: its image takes the lines, nothing loads again, memory matches the reference");
+    return 0;
+}
+/* A volume in a virtual pool, mapped a 64 KiB page at a time: 1664 KiB in blocks 1 GOB high and 16 deep, 13 GOBs a
+   row, so a page runs on into the next row of blocks; BC1 416x256x32, and RGBA8 208x64x32, which every device samples
+   in 3D. Pages 0 and 2 are mapped when it is made. After 60 frames of it unchanged (its checks settled), a page's bytes
+   reach it each way they can: (a) page 1 mapped over memory that holds it already, (b) the CPU writing mapped page 1,
+   (c) a DMA copy into page 2. After the frame that follows (a submission, a present), every texel or block of the
+   image is the one memory has (zeros in the holes) */
+#define SV_TILE  0x10000u
+#define SV_BYTES (26 * SV_TILE) /* 832 bytes by 64 rows (of texels or blocks) in 32 slices, none of them padding */
+typedef struct {
+    const char* name;
+    u32 tic0;     /* the header's format word */
+    u32 eb, bw;   /* bytes of a texel or block, and its texels across and down */
+    VkFormat vk;  /* what the device has to sample it as, or the check is skipped */
+    u64 gva, cpu; /* the volume, and the tiles behind it then the DMA's source */
+} SvCase;
+/* the byte offset in the volume of byte xb of row y (of texels or blocks) of slice z */
+static u64 sv_offset(u32 xb, u32 y, u32 z) { return bl_offset(xb, y, z, 832, 64, 0, 4); }
+/* the texels or blocks of t's image that differ from memory's: how many, and the first of them in *first (x, row,
+   slice) with its bytes in the image and in memory. -1 when the image couldn't be read */
+static int sv_differ(const SvCase* c, Surf* t, u32 first[3], u64* image_has, u64* memory_has) {
+    static u8 memory[SV_BYTES];
+    const u32 across = 832 / c->eb;
+    VkBuffer buffer;
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .imageExtent = {across * c->bw, 64 * c->bw, 32}};
+    vk_lock();
+    u8* image = vk_readback_buffer(SV_BYTES, &buffer);
+    if (image) {
+        vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vk_finish();
+        vk_readback_ready();
+    }
+    vk_unlock();
+    if (!image) return -1;
+    gmem_read(c->gva, memory, SV_BYTES); /* -1 for the holes, which read as zeros */
+    int n = 0;
+    for (u32 z = 0; z < 32; z++)
+        for (u32 y = 0; y < 64; y++)
+            for (u32 x = 0; x < across; x++) {
+                const u8 *in = image + (((u64)z * 64 + y) * across + x) * c->eb,
+                         *mem = memory + sv_offset(x * c->eb, y, z);
+                if (!memcmp(in, mem, c->eb)) continue;
+                if (!n++) {
+                    first[0] = x, first[1] = y, first[2] = z;
+                    *image_has = c->eb == 8 ? snx_ld_le64(in) : snx_ld_le32(in);
+                    *memory_has = c->eb == 8 ? snx_ld_le64(mem) : snx_ld_le32(mem);
+                }
+            }
+    return n;
+}
+/* what comes between two frames' draws of the volume: a submission (a new epoch for the caches' checks) and a present */
+static Surf* sv_frame(const u32* tic) {
+    g_renderer->mem_may_have_changed();
+    g_vk_present++;
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    vk_unlock();
+    return t;
+}
+/* one way in: after it, the next frame's texture is the one made, all of it is memory's, and it loaded at most most
+   bytes again (the blocks of the pages that changed, not the volume). 1 when not, said with the first texel or block
+   that differs */
+static int sv_way(const SvCase* c, const char* way, Surf* t, const u32* tic, u64 most) {
+    u64 uploads, bytes, uploads2, bytes2, image_has = 0, memory_has = 0;
+    u32 first[3] = {0};
+    vk_tex_stats(&uploads, &bytes);
+    Surf* now = sv_frame(tic);
+    vk_tex_stats(&uploads2, &bytes2);
+    int differ = now ? sv_differ(c, now, first, &image_has, &memory_has) : -1;
+    if (now == t && differ == 0 && bytes2 - bytes <= most) {
+        printf("sparse volume %s, %s: all of it as memory has it, %llu bytes loaded again\n", c->name, way,
+               (unsigned long long)(bytes2 - bytes));
+        return 0;
+    }
+    fprintf(stderr,
+            "sparse volume %s, %s: the same texture %d, %llu bytes loaded again (%llu loads, at most %llu wanted); %d "
+            "texels or blocks of the image differ from memory\n",
+            c->name, way, now == t, (unsigned long long)(bytes2 - bytes), (unsigned long long)(uploads2 - uploads),
+            (unsigned long long)most, differ);
+    if (differ > 0)
+        fprintf(stderr, "  the first, (%u, %u) of slice %u: image %016llx, memory %016llx\n", first[0], first[1],
+                first[2], (unsigned long long)image_has, (unsigned long long)memory_has);
+    return 1;
+}
+static int sparse_volume(const SvCase* c) {
+    const u32 across = 832 / c->eb, w = across * c->bw - 1, h = 64 * c->bw - 1;
+    const u32 tic[8] = {c->tic0, (u32)c->gva, (u32)(c->gva >> 32) | 3u << 21, 4u << 6, w | 2u << 23, h | 31u << 16, 0,
+                        0};
+    u32 first[3];
+    u64 image_has, memory_has;
+    if (vk_tic_format_3d(tic[0], 0).vk != c->vk) {
+        printf("sparse volume %s: the GPU has no such 3D images, skipped\n", c->name);
+        return 0;
+    }
+    /* tile 1 is blocks 8 to 15 of the first row of blocks: 8 to 12 of it, then 0 to 2 of the next one (rows 8 to 15) */
+    CHECK(sv_offset(512, 0, 0) == SV_TILE && sv_offset(8, 9, 4) / SV_TILE == 1 && sv_offset(831, 7, 15) / SV_TILE == 1);
+    CHECK(mem_map(c->cpu, 4 * SV_TILE, MS_NORMAL, PERM_RW) == 0);
+    for (u32 i = 0; i < 4 * SV_TILE; i++) GP(c->cpu)[i] = (u8)(i * 29 + (i >> 16) * 71 + 3);
+    memset(GP(c->cpu + 2 * SV_TILE), 0, SV_TILE); /* tile 2 holds zeros until the DMA */
+    gmmu_map(c->gva, c->cpu, SV_TILE);
+    gmmu_map(c->gva + 2 * SV_TILE, c->cpu + 2 * SV_TILE, SV_TILE);
+    u64 uploads, bytes, uploads2, bytes2;
+    vk_tex_stats(&uploads, &bytes);
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    vk_unlock();
+    vk_tex_stats(&uploads2, &bytes2);
+    CHECK(t && t->type == VK_IMAGE_VIEW_TYPE_3D && t->w == w + 1 && t->h == h + 1 && t->depth3d == 32 &&
+          t->size == SV_BYTES);
+    /* what is mapped, read: the holes are cleared, not read */
+    if (bytes2 - bytes != 2 * SV_TILE) {
+        fprintf(stderr, "sparse volume %s: %llu bytes loaded to make it, its 2 mapped tiles are %u\n", c->name,
+                (unsigned long long)(bytes2 - bytes), 2 * SV_TILE);
+        return 1;
+    }
+    CHECK(sv_differ(c, t, first, &image_has, &memory_has) == 0);
+    for (int i = 0; i < 60; i++) CHECK(sv_frame(tic) == t);
+    /* (a) the game's MapVirtual: pages that hold the tile, mapped at its place in the pool: its 8 blocks of 8 KiB (a GOB
+       across, 8 rows, 16 slices) */
+    gmmu_map(c->gva + SV_TILE, c->cpu + SV_TILE, SV_TILE);
+    int failed = sv_way(c, "a tile mapped", t, tic, SV_TILE);
+    for (int i = 0; i < 60; i++) CHECK(sv_frame(tic) == t);
+    /* (b) the CPU writes 8 bytes of the mapped tile */
+    const u8 cpu_bytes[8] = {0x1F, 0x00, 0xE0, 0x07, 0x1B, 0x6C, 0xB1, 0xC6};
+    memcpy(GP(c->cpu + sv_offset(576, 2, 3)), cpu_bytes, 8);
+    failed |= sv_way(c, "the CPU writing a tile", t, tic, 2 * 8192); /* a page's block, or two of a 16 KiB page's */
+    for (int i = 0; i < 60; i++) CHECK(sv_frame(tic) == t);
+    /* (c) a DMA copy of 64 bytes into tile 2 (block 3 of the second row of blocks), from a page past the volume */
+    GpuDmaOp o = {.width = 64, .line_in = 64, .line_out = 64, .lines = 1};
+    const u64 src = c->gva + 0x200000;
+    gmmu_map(src, c->cpu + 3 * SV_TILE, SV_TILE);
+    CHECK(sv_offset(240, 10, 6) / SV_TILE == 2);
+    o.src = pitch_side(src + 0x340, 0);
+    o.dst = pitch_side(c->gva + sv_offset(240, 10, 6), 0);
+    CHECK(g_renderer->dma_copy(&o));
+    failed |= sv_way(c, "a DMA copy into a tile", t, tic, 8192); /* the page's block */
+    return failed;
+}
+static int check_sparse_volume(void) {
+    const SvCase cases[] = {
+        {"BC1", 0x58D24924u, 8, 4, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 0x240000000ull, HEAP_BASE + 0xC00000},
+        {"RGBA8", 0x08 | 2u << 7 | 2u << 10 | 2u << 13 | 2u << 16, 4, 1, VK_FORMAT_R8G8B8A8_UNORM, 0x250000000ull,
+         HEAP_BASE + 0xC40000},
+    };
+    int failed = 0;
+    for (u32 i = 0; i < sizeof cases / sizeof *cases; i++) failed |= sparse_volume(&cases[i]);
+    CHECK(!failed);
+    puts("sparse volume: a tile mapped, written by the CPU or by DMA shows in the next frame");
+    return 0;
+}
+/* A sparse texture as a game makes one through NVN (nvn_tex_layout, nvn_tic_encode): 3 tiles across, 2 down and (a
+   volume) 2 deep, three of them mapped at the offsets the game gives them, the tiles across, then down, then deep,
+   each page holding one block's bytes over and over. Every block of the image in a mapped tile's brick is that block
+   and every other one is zeros: each 64 KiB page is one tile. BC1 and BC6H volumes, as one game's light volumes, and
+   RGBA8, which every device samples in 3D; then a BC1 and an RGBA8 volume and an RGBA8 2D texture that end half a
+   tile short of their third tile across, whose rows are still whole tiles (the header's tile width). The 2D one has a
+   second level, 160x128, a tile high and more than one wide: a view of it alone has rows of whole tiles too, its
+   second tile mapped */
+typedef struct {
+    const char* name;
+    int format;
+    u32 eb, bw;   /* bytes of a texel or block, and its texels across and down */
+    VkFormat vk;  /* what the device has to sample it as, or the check is skipped */
+    u64 gva, cpu; /* the texture, and the pages of its mapped tiles */
+    int is3d;     /* a volume, else a 2D texture */
+    u32 cut;      /* blocks short of the third tile across */
+    u32 levels;
+} StCase;
+static int sparse_tiles(const StCase* c) {
+    static const u32 mapped3d[3] = {1, 5, 10}; /* tiles (1, 0, 0), (2, 1, 0) and (1, 1, 1) */
+    static const u32 mapped2d[3] = {1, 3, 5};  /* tiles (1, 0), (0, 1) and (2, 1) */
+    const u32* mapped = c->is3d ? mapped3d : mapped2d;
+    NvnTexture tex = {0};
+    NvnTexLayout lay;
+    u32 tile[3] = {0}, tic[8], first[4] = {0}, bad = 0, tiles = c->is3d ? 12 : 6;
+    VkBuffer buffer;
+    tex.d.target = c->is3d ? NVN_TEXTURE_TARGET_3D : NVN_TEXTURE_TARGET_2D;
+    tex.d.format = (u16)c->format;
+    tex.d.levels = (u8)c->levels;
+    tex.d.flags = NVN_TEXTURE_FLAGS_SPARSE;
+    CHECK(nvn_tex_sparse_tile(&tex.d, tile));
+    tex.d.width = (3 * tile[0] - c->cut) * c->bw, tex.d.height = 2 * tile[1] * c->bw;
+    tex.d.depth = c->is3d ? 2 * tile[2] : 1;
+    tex.gpu = c->gva;
+    nvn_tex_layout(&tex.d, &lay);
+    /* a 2D texture's second level: 2 tiles across (whole ones), one down, after the first's */
+    CHECK(lay.size == (tiles + (c->levels > 1 ? 2 : 0)) * SV_TILE);
+    CHECK(c->levels == 1 || nvn_tex_level_offset(&tex.d, 1) == tiles * SV_TILE);
+    CHECK(nvn_tic_encode(&tex, NULL, 0, 0, tic));
+    if ((c->is3d ? vk_tic_format_3d(tic[0], 0) : vk_tic_format(tic[0], 0)).vk != c->vk) {
+        printf("sparse tiles %s: the GPU has no such %s images, skipped\n", c->name, c->is3d ? "3D" : "2D");
+        return 0;
+    }
+    CHECK(mem_map(c->cpu, 4 * SV_TILE, MS_NORMAL, PERM_RW) == 0);
+    for (u32 k = 0; k < 4; k++) {
+        for (u32 i = 0; i < SV_TILE; i++) GP(c->cpu + k * SV_TILE)[i] = (u8)(0x31 * (k + 1) + i % c->eb * 7);
+        /* the fourth page: the second level's second tile */
+        if (k < 3 || c->levels > 1)
+            gmmu_map(c->gva + (k < 3 ? mapped[k] : tiles + 1) * SV_TILE, c->cpu + k * SV_TILE, SV_TILE);
+    }
+    u64 uploads, bytes, uploads2, bytes2;
+    vk_tex_stats(&uploads, &bytes);
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    vk_tex_stats(&uploads2, &bytes2);
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .imageExtent = {tex.d.width, tex.d.height, tex.d.depth}};
+    u8* image = t ? vk_readback_buffer(lay.size, &buffer) : NULL;
+    if (image) {
+        vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vk_finish();
+        vk_readback_ready();
+    }
+    vk_unlock();
+    CHECK(t && t->type == (c->is3d ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D) && image);
+    const u32 across = 3 * tile[0] - c->cut, down = 2 * tile[1], deep = c->is3d ? 2 * tile[2] : 1;
+    for (u32 z = 0; z < deep; z++)
+        for (u32 y = 0; y < down; y++)
+            for (u32 x = 0; x < across; x++) {
+                u32 n = ((z / tile[2]) * 2 + y / tile[1]) * 3 + x / tile[0], k = 0;
+                while (k < 3 && mapped[k] != n) k++;
+                const u8* in = image + (((u64)z * down + y) * across + x) * c->eb;
+                for (u32 i = 0; i < c->eb; i++)
+                    if (in[i] != (k < 3 ? (u8)(0x31 * (k + 1) + i * 7) : 0)) {
+                        if (!bad++) first[0] = x, first[1] = y, first[2] = z, first[3] = n;
+                        break;
+                    }
+            }
+    if (bad) {
+        fprintf(stderr,
+                "sparse tiles %s: %u of %u blocks aren't their tile's, the first (%u, %u, %u) of tile %u, which is %s; "
+                "blocks %u GOBs high and %u deep, tiles %u GOBs across (the header's %u)\n",
+                c->name, bad, across * down * deep, first[0], first[1], first[2], first[3],
+                first[3] == mapped[0] || first[3] == mapped[1] || first[3] == mapped[2] ? "mapped" : "a hole",
+                1u << lay.tile_h, 1u << lay.tile_d, 1u << lay.tile_w, 1u << ((tic[3] >> 10) & 7));
+        return 1;
+    }
+    if (c->levels > 1) { /* the second level, through a view of it alone */
+        NvnView v = {0};
+        u32 w1 = tex.d.width / 2, h1 = tex.d.height / 2, across1 = w1 / c->bw, down1 = h1 / c->bw;
+        v.set = NVN_VIEW_LEVELS;
+        v.base_level = 1;
+        v.levels = 1;
+        CHECK(nvn_tic_encode(&tex, &v, 0, 0, tic));
+        vk_lock();
+        Surf* t1 = vk_tex_from_tic(tic);
+        VkBufferImageCopy copy1 = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                   .imageExtent = {w1, h1, 1}};
+        image = t1 ? vk_readback_buffer((u64)across1 * down1 * c->eb, &buffer) : NULL;
+        if (image) {
+            vk_surf_use(vk_cmd(), t1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                        VK_ACCESS_2_TRANSFER_READ_BIT);
+            rec_CmdCopyImageToBuffer(vk_cmd(), t1->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy1);
+            vk_finish();
+            vk_readback_ready();
+        }
+        vk_unlock();
+        CHECK(t1 && t1->w == w1 && t1->levels == 1 && image);
+        for (u32 y = 0; y < down1; y++)
+            for (u32 x = 0; x < across1; x++) {
+                const u8* in = image + ((u64)y * across1 + x) * c->eb;
+                for (u32 i = 0; i < c->eb; i++)
+                    if (in[i] != (x >= tile[0] ? (u8)(0x31 * 4 + i * 7) : 0)) {
+                        if (!bad++) first[0] = x, first[1] = y;
+                        break;
+                    }
+            }
+        if (bad) {
+            fprintf(stderr,
+                    "sparse tiles %s, level 1 (%ux%u): %u of %u blocks aren't their tile's, the first (%u, %u); tile 1 "
+                    "is mapped, tile 0 a hole\n",
+                    c->name, w1, h1, bad, across1 * down1, first[0], first[1]);
+            return 1;
+        }
+    }
+    /* what is mapped, read, and no hole: all of each mapped tile, but the padding past a cut row's texels */
+    const u64 mapped_bytes = (c->levels > 1 ? 4 : 3) * (u64)SV_TILE;
+    if (bytes2 - bytes > mapped_bytes || (!c->cut && bytes2 - bytes != mapped_bytes)) {
+        fprintf(stderr, "sparse tiles %s: %llu bytes loaded to make it, its mapped tiles are %llu\n", c->name,
+                (unsigned long long)(bytes2 - bytes), (unsigned long long)mapped_bytes);
+        return 1;
+    }
+    printf("sparse tiles %s: each of the %u mapped tiles fills its %ux%ux%u brick of a %ux%ux%u texture of %u levels, "
+           "the holes are zeros\n",
+           c->name, c->levels > 1 ? 4 : 3, tile[0] * c->bw, tile[1] * c->bw, c->is3d ? tile[2] : 1, tex.d.width,
+           tex.d.height, tex.d.depth, c->levels);
+    return 0;
+}
+/* A view of levels 1 and 2 of a sparse texture, both smaller than a tile: RGBA16F 320x64 in tiles of 128x64 texels (16
+   GOBs across, blocks 8 high). Level 1, 160x32, starts after level 0's 3 tiles and is half a tile high, so its rows
+   are its own 20 GOBs, though the block shrunk to it (4 GOBs) is as high as it; level 2, 80x16, follows those rows.
+   Every texel of both levels of the view is memory's */
+static int check_sparse_view(void) {
+    static const struct {
+        u32 w, h, at, bh; /* a level's texels, its offset in the mapped page, its block height (log2 GOBs) */
+    } lv[2] = {{160, 32, 0, 2}, {80, 16, 20u << 11, 1}}; /* level 2 after 20 GOBs of 4-GOB blocks */
+    const u64 gva = 0x350000000ull, cpu = HEAP_BASE + 0xEC0000;
+    NvnTexture tex = {0};
+    NvnView v = {0};
+    NvnTexLayout lay;
+    u32 tic[8], bad = 0, first[3] = {0};
+    VkBuffer buffer;
+    tex.d.target = NVN_TEXTURE_TARGET_2D;
+    tex.d.format = NVN_FORMAT_RGBA16F;
+    tex.d.levels = 3;
+    tex.d.flags = NVN_TEXTURE_FLAGS_SPARSE;
+    tex.d.width = 320, tex.d.height = 64, tex.d.depth = 1;
+    tex.gpu = gva;
+    nvn_tex_layout(&tex.d, &lay);
+    CHECK(lay.tile_w == 4 && lay.tile_h == 3 && nvn_tex_level_offset(&tex.d, 1) == 3 * SV_TILE + lv[0].at &&
+          nvn_tex_level_offset(&tex.d, 2) == 3 * SV_TILE + lv[1].at && lay.size == 4 * SV_TILE);
+    v.set = NVN_VIEW_LEVELS;
+    v.base_level = 1;
+    v.levels = 2;
+    CHECK(nvn_tic_encode(&tex, &v, 0, 0, tic));
+    if (vk_tic_format(tic[0], 0).vk != VK_FORMAT_R16G16B16A16_SFLOAT) {
+        printf("sparse view: the GPU has no RGBA16F images, skipped\n");
+        return 0;
+    }
+    CHECK(mem_map(cpu, SV_TILE, MS_NORMAL, PERM_RW) == 0);
+    for (u32 i = 0; i < SV_TILE; i++) GP(cpu)[i] = (u8)(i * 13 + (i >> 9) * 7 + 1);
+    gmmu_map(gva + 3 * SV_TILE, cpu, SV_TILE);
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    VkBufferImageCopy copy[2] = {
+        {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {lv[0].w, lv[0].h, 1}},
+        {.bufferOffset = lv[0].w * lv[0].h * 8,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1},
+         .imageExtent = {lv[1].w, lv[1].h, 1}}};
+    u8* image = t && t->levels == 2 ? vk_readback_buffer((lv[0].w * lv[0].h + lv[1].w * lv[1].h) * 8, &buffer) : NULL;
+    if (image) {
+        vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 2, copy);
+        vk_finish();
+        vk_readback_ready();
+    }
+    vk_unlock();
+    CHECK(t && t->w == 160 && t->h == 32 && t->levels == 2 && image);
+    for (u32 l = 0; l < 2; l++)
+        for (u32 y = 0; y < lv[l].h; y++)
+            for (u32 x = 0; x < lv[l].w; x++) {
+                const u8* in = image + copy[l].bufferOffset + ((u64)y * lv[l].w + x) * 8;
+                if (memcmp(in, GP(cpu) + lv[l].at + bl_offset(x * 8, y, 0, lv[l].w * 8, lv[l].h, lv[l].bh, 0), 8) &&
+                    !bad++)
+                    first[0] = l + 1, first[1] = x, first[2] = y;
+            }
+    if (bad) {
+        fprintf(stderr,
+                "sparse view: %u texels of levels 1 and 2 aren't memory's, the first (%u, %u) of level %u; level 1's "
+                "rows 20 GOBs across, the view's tile width %u\n",
+                bad, first[1], first[2], first[0], t->tile_w);
+        return 1;
+    }
+    puts("sparse view: a view of a sparse texture's levels smaller than a tile reads rows of their own GOBs");
+    return 0;
+}
+static int check_sparse_tiles(void) {
+    const StCase cases[] = {
+        {"BC1", NVN_FORMAT_RGBA_DXT1, 8, 4, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 0x2C0000000ull, HEAP_BASE + 0xD00000, 1, 0,
+         1},
+        {"BC6H", NVN_FORMAT_BPTC_UFLOAT, 16, 4, VK_FORMAT_BC6H_UFLOAT_BLOCK, 0x2D0000000ull, HEAP_BASE + 0xD40000, 1, 0,
+         1},
+        {"RGBA8", NVN_FORMAT_RGBA8, 4, 1, VK_FORMAT_R8G8B8A8_UNORM, 0x2E0000000ull, HEAP_BASE + 0xD80000, 1, 0, 1},
+        {"BC1 short", NVN_FORMAT_RGBA_DXT1, 8, 4, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 0x2F0000000ull, HEAP_BASE + 0xDC0000,
+         1, 16, 1},
+        {"RGBA8 short", NVN_FORMAT_RGBA8, 4, 1, VK_FORMAT_R8G8B8A8_UNORM, 0x320000000ull, HEAP_BASE + 0xE00000, 1, 16,
+         1},
+        {"RGBA8 2D short", NVN_FORMAT_RGBA8, 4, 1, VK_FORMAT_R8G8B8A8_UNORM, 0x330000000ull, HEAP_BASE + 0xE40000, 0,
+         64, 2},
+    };
+    int failed = 0;
+    for (u32 i = 0; i < sizeof cases / sizeof *cases; i++) failed |= sparse_tiles(&cases[i]);
+    CHECK(!failed);
+    return 0;
+}
+/* A copy into a sparse texture short of whole tiles across, through NVN as a game's CopyBufferToTexture is: RGBA8
+   320x256, tiles of 128x128 (8 GOBs across, 3 tiles a row in memory), tiles (1, 1) and (2, 1) mapped and zero, a
+   128x64 region at (192, 160) across both from a buffer. The image the header gives has the buffer's texels there and
+   zeros elsewhere, and a target of the texture is as wide as its rows of whole tiles: 384 texels */
+static int check_sparse_copy(void) {
+    const u64 gva = 0x340000000ull, buf = 0x341000000ull, cpu = HEAP_BASE + 0xE80000, snap = cpu + 0x30000,
+              rec = cpu + 0x30100;
+    const u32 x0 = 192, y0 = 160, w = 128, h = 64;
+    NvnTexture tex = {0};
+    NvnTexLayout lay;
+    NvnPCopyB2T r = {0};
+    DsSurf target;
+    int depth;
+    u32 msaa, tic[8], bad = 0, first[2] = {0}, have = 0, want = 0;
+    i64 stride[2] = {0, 0};
+    VkBuffer buffer;
+    tex.magic = NVN_MAGIC('T', 'E', 'X', 0);
+    tex.d.target = NVN_TEXTURE_TARGET_2D;
+    tex.d.format = NVN_FORMAT_RGBA8;
+    tex.d.levels = 1;
+    tex.d.flags = NVN_TEXTURE_FLAGS_SPARSE;
+    tex.d.width = 320, tex.d.height = 256, tex.d.depth = 1;
+    tex.gpu = gva;
+    nvn_tex_layout(&tex.d, &lay);
+    CHECK(lay.tile_w == 3 && lay.size == 6 * SV_TILE);
+    CHECK(mem_map(cpu, 4 * SV_TILE, MS_NORMAL, PERM_RW) == 0);
+    memset(GP(cpu), 0, 2 * SV_TILE);
+    for (u32 i = 0; i < w * h; i++) {
+        u32 v = 0x80000000u | i;
+        memcpy(GP(cpu + 2 * SV_TILE) + i * 4, &v, 4);
+    }
+    gmmu_map(gva + 4 * SV_TILE, cpu, 2 * SV_TILE);
+    gmmu_map(buf, cpu + 2 * SV_TILE, SV_TILE);
+    memcpy(GP(snap), &tex, NVN_TEX_SNAP);
+    CHECK(nvn_draw_surface(snap, NULL, &target, &depth, &msaa));
+    if (target.width != 384) {
+        fprintf(stderr, "sparse copy: a target of the texture is %u texels wide, its rows of whole tiles 384\n",
+                target.width);
+        return 1;
+    }
+    r.buffer = buf;
+    r.texture = snap;
+    r.r = (NVNcopyRegion){(int)x0, (int)y0, 0, (int)w, (int)h, 1};
+    memcpy(GP(rec), &r, sizeof r);
+    CHECK(nvn_copy_record(OP_COPY_B2T, rec, sizeof r, stride));
+    CHECK(nvn_tic_encode(&tex, NULL, 0, 0, tic));
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {320, 256, 1}};
+    u8* image = t ? vk_readback_buffer(320 * 256 * 4, &buffer) : NULL;
+    if (image) {
+        vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        vk_finish();
+        vk_readback_ready();
+    }
+    vk_unlock();
+    CHECK(t && image);
+    for (u32 y = 0; y < 256; y++)
+        for (u32 x = 0; x < 320; x++) {
+            u32 in = 0, v = x - x0 < w && y - y0 < h ? 0x80000000u | ((y - y0) * w + (x - x0)) : 0;
+            memcpy(&in, image + ((u64)y * 320 + x) * 4, 4);
+            if (in != v && !bad++) first[0] = x, first[1] = y, have = in, want = v;
+        }
+    if (bad) {
+        fprintf(stderr,
+                "sparse copy: %u of %u texels aren't the copy's or zero, the first (%u, %u): %08x, not %08x; tiles %u "
+                "GOBs across (the header's %u)\n",
+                bad, 320u * 256u, first[0], first[1], have, want, 1u << lay.tile_w, 1u << ((tic[3] >> 10) & 7));
+        return 1;
+    }
+    puts("sparse copy: a copy into a sparse texture short of whole tiles lands in its tiles, a target of it as wide");
+    return 0;
+}
+/* A sparse volume of one game's light volumes' size, BC1 1664x448x1344 (477 MB, 13x7x84 tiles of 64 KiB), made
+   through NVN with 3 tiles mapped. Where the device keeps a 3D BC1 image's memory only where it is bound (sparse
+   residency, the rest reading as zeros) in bricks of the tile's 128x64x16 texels, the texture takes and loads those 3
+   tiles alone: each mapped tile's brick holds its texels, the bricks around them read as zeros. Its memory follows the
+   mapping: a tile mapped later takes 64 KiB more and shows in the next frame, an unmapped one gives its 64 KiB back
+   and reads as zeros again */
+#define RV_TILE 0x10000u
+enum { RV_X = 13, RV_Y = 7, RV_Z = 84 }; /* tiles across, down and deep */
+/* the bytes VMA has allocated in the heap images go to */
+static u64 rv_allocated(void) {
+    VmaBudget b[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(g_vk.vma, b);
+    return b[vk_mem_heap()].statistics.allocationBytes;
+}
+/* whether the device can keep a 3D BC1 image's memory only where it is bound, in bricks of a tile, the rest reading as
+   zeros */
+static int rv_device_can(void) {
+    VkPhysicalDeviceFeatures have;
+    VkSparseImageFormatProperties p[2];
+    u32 n = 2;
+    vkGetPhysicalDeviceFeatures(g_vk.phys, &have);
+    if (!g_vk.sparse || !have.sparseResidencyImage3D || !g_vk.props.sparseProperties.residencyNonResidentStrict)
+        return 0;
+    vkGetPhysicalDeviceSparseImageFormatProperties(
+        g_vk.phys, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_3D, VK_SAMPLE_COUNT_1_BIT,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        VK_IMAGE_TILING_OPTIMAL, &n, p);
+    return n && p[0].imageGranularity.width == 128 && p[0].imageGranularity.height == 64 &&
+           p[0].imageGranularity.depth == 16;
+}
+/* byte b of the page standing for tile k: every block differs from its neighbours and from zeros */
+static u8 rv_byte(u32 k, u32 b) {
+    u8 v = (u8)(((b >> 3) * 2654435761u >> 24) ^ (b & 7) * 29 ^ k * 53);
+    return (b & 7) ? v : (u8)(v | 0x80);
+}
+/* the bricks of tiles[0..n) read back from t's image, each against memory: page from[i] of the 4 at cpu for a mapped
+   tile, zeros for a hole (from[i] < 0). 0 when every block matches; else 1, said with the first that doesn't */
+static int rv_check(const char* when, Surf* t, const u32* tiles, const int* from, u32 n, u64 cpu) {
+    VkBufferImageCopy r[12];
+    VkBuffer buffer;
+    u8* image;
+    u32 bad = 0, first[4] = {0};
+    if (n > 12) return 1;
+    vk_lock();
+    image = vk_readback_buffer((u64)n * RV_TILE, &buffer);
+    if (image) {
+        for (u32 i = 0; i < n; i++) {
+            u32 x = tiles[i] % RV_X, y = tiles[i] / RV_X % RV_Y, z = tiles[i] / (RV_X * RV_Y);
+            r[i] = (VkBufferImageCopy){.bufferOffset = (u64)i * RV_TILE,
+                                       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                       .imageOffset = {(i32)x * 128, (i32)y * 64, (i32)z * 16},
+                                       .imageExtent = {128, 64, 16}};
+        }
+        vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, n, r);
+        vk_finish();
+        vk_readback_ready();
+    }
+    vk_unlock();
+    if (!image) return 1;
+    for (u32 i = 0; i < n; i++)
+        for (u32 bz = 0; bz < 16; bz++)
+            for (u32 by = 0; by < 16; by++)
+                for (u32 bx = 0; bx < 32; bx++) {
+                    u32 x = tiles[i] % RV_X * 32 + bx, y = tiles[i] / RV_X % RV_Y * 16 + by,
+                        z = tiles[i] / (RV_X * RV_Y) * 16 + bz;
+                    /* the block's place in the volume's layout: 52 GOBs a row, blocks 2 GOBs high and 16 deep */
+                    u64 o = bl_offset(x * 8, y, z, 1664 / 4 * 8, 448 / 4, 1, 4);
+                    const u8* in = image + (u64)i * RV_TILE + ((bz * 16 + by) * 32 + bx) * 8;
+                    u8 want[8] = {0};
+                    if (o / RV_TILE != tiles[i]) return 1; /* the tile is one page of the layout */
+                    if (from[i] >= 0)
+                        for (u32 k = 0; k < 8; k++) want[k] = GP(cpu + (u64)from[i] * RV_TILE)[(o + k) % RV_TILE];
+                    if (memcmp(in, want, 8) && !bad++) first[0] = i, first[1] = bx, first[2] = by, first[3] = bz;
+                }
+    if (bad)
+        fprintf(stderr,
+                "resident volume, %s: %u blocks differ from memory, the first block (%u, %u, %u) of tile %u (%s)\n",
+                when, bad, first[1], first[2], first[3], tiles[first[0]], from[first[0]] >= 0 ? "mapped" : "a hole");
+    return bad != 0;
+}
+static int check_resident_volume(void) {
+    const u64 gva = 0x800000000ull, cpu = HEAP_BASE + 0xF00000; /* past the sparse tiles and copy cases' pages */
+    /* tiles (0, 0, 0), (4, 3, 40) and (12, 6, 83) mapped from pages 0 to 2; (5, 3, 40) mapped later from page 3 */
+    const u32 tiles[11] = {0, 3683, 7643, 1, 13, 91, 3682, 3670, 3774, 7642, 3684};
+    const int from[11] = {0, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1};
+    NvnTexture tex = {0};
+    NvnTexLayout lay;
+    u32 tic[8];
+    u64 loads[4], bytes[4], took[4], at[4];
+    if (!rv_device_can()) {
+        puts("resident volume: the device can't keep a 3D BC1 image's memory only where it is bound in bricks of a "
+             "tile, skipped");
+        return 0;
+    }
+    tex.d.target = NVN_TEXTURE_TARGET_3D;
+    tex.d.format = NVN_FORMAT_RGBA_DXT1;
+    tex.d.levels = 1;
+    tex.d.flags = NVN_TEXTURE_FLAGS_SPARSE;
+    tex.d.width = 1664, tex.d.height = 448, tex.d.depth = 1344;
+    tex.gpu = gva;
+    nvn_tex_layout(&tex.d, &lay);
+    CHECK(lay.size == (u64)RV_X * RV_Y * RV_Z * RV_TILE);
+    CHECK(nvn_tic_encode(&tex, NULL, 0, 0, tic));
+    CHECK(mem_map(cpu, 4 * RV_TILE, MS_NORMAL, PERM_RW) == 0);
+    gmmu_space_unmap(gva, lay.size); /* the pool: nothing mapped but its tiles */
+    for (u32 k = 0; k < 4; k++)
+        for (u32 b = 0; b < RV_TILE; b++) GP(cpu + (u64)k * RV_TILE)[b] = rv_byte(k, b);
+    for (u32 k = 0; k < 3; k++) gmmu_map(gva + (u64)tiles[k] * RV_TILE, cpu + (u64)k * RV_TILE, RV_TILE);
+    took[0] = rv_allocated();
+    vk_tex_stats(&loads[0], &bytes[0]);
+    at[0] = plat_ns();
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    vk_unlock();
+    at[1] = plat_ns();
+    took[1] = rv_allocated();
+    vk_tex_stats(&loads[1], &bytes[1]);
+    CHECK(t && t->type == VK_IMAGE_VIEW_TYPE_3D && t->w == 1664 && t->h == 448 && t->depth3d == 1344);
+    printf("resident volume: made in %.1f ms, its image %llu KiB, %llu KiB more allocated, %llu KiB loaded\n",
+           (double)(at[1] - at[0]) / 1e6, (unsigned long long)(t->bytes >> 10),
+           (unsigned long long)((took[1] - took[0]) >> 10), (unsigned long long)((bytes[1] - bytes[0]) >> 10));
+    CHECK(!rv_check("made", t, tiles, from, 11, cpu));
+    CHECK(t->bytes == 3 * RV_TILE && bytes[1] - bytes[0] == 3 * RV_TILE && took[1] - took[0] < (16ull << 20));
+    /* frames go by: write tracking's scans take in the bytes written before it was made, which it loads again once */
+    for (int i = 0; i < 60; i++) CHECK(sv_frame(tic) == t);
+    vk_tex_stats(&loads[1], &bytes[1]);
+    /* the game's MapVirtual: a tile mapped where it was a hole */
+    gmmu_map(gva + (u64)tiles[10] * RV_TILE, cpu + 3 * RV_TILE, RV_TILE);
+    at[2] = plat_ns();
+    CHECK(sv_frame(tic) == t);
+    at[3] = plat_ns();
+    took[2] = rv_allocated();
+    vk_tex_stats(&loads[2], &bytes[2]);
+    const u32 now_mapped[2] = {tiles[10], tiles[1]};
+    const int now_from[2] = {3, 1};
+    CHECK(!rv_check("a tile mapped", t, now_mapped, now_from, 2, cpu));
+    printf("resident volume: a tile mapped, the next frame's texture in %.1f ms, its image %llu KiB, %llu KiB more "
+           "allocated, %llu KiB loaded\n",
+           (double)(at[3] - at[2]) / 1e6, (unsigned long long)(t->bytes >> 10),
+           (unsigned long long)((took[2] - took[1]) >> 10), (unsigned long long)((bytes[2] - bytes[1]) >> 10));
+    /* the new tile's brick alone loaded */
+    CHECK(t->bytes == 4 * RV_TILE && took[2] - took[1] >= RV_TILE && bytes[2] - bytes[1] == RV_TILE);
+    for (int i = 0; i < 60; i++) CHECK(sv_frame(tic) == t);
+    vk_tex_stats(&loads[2], &bytes[2]);
+    /* a tile unmapped: a hole again */
+    gmmu_space_unmap(gva, RV_TILE);
+    CHECK(sv_frame(tic) == t);
+    took[3] = rv_allocated();
+    vk_tex_stats(&loads[3], &bytes[3]);
+    const u32 unmapped[2] = {tiles[0], tiles[10]};
+    const int unmapped_from[2] = {-1, 3};
+    CHECK(!rv_check("a tile unmapped", t, unmapped, unmapped_from, 2, cpu));
+    printf("resident volume: a tile unmapped, its image %llu KiB, %lld KiB allocated since, %llu KiB loaded\n",
+           (unsigned long long)(t->bytes >> 10), (long long)((i64)(took[3] - took[2]) >> 10),
+           (unsigned long long)((bytes[3] - bytes[2]) >> 10));
+    CHECK(t->bytes == 3 * RV_TILE && took[3] - took[0] < (16ull << 20) && bytes[3] == bytes[2]); /* nothing loaded */
+    gmmu_space_unmap(gva, lay.size);
+    CHECK(mem_unmap(cpu, 4 * RV_TILE) == 0);
+    puts("resident volume: memory for the mapped tiles alone, their texels, zeros in the holes, bound and released as "
+         "tiles are mapped and unmapped");
+    return 0;
 }
 static int check_dma(void) {
     GpuDmaOp o;
@@ -1000,6 +2174,7 @@ static int check_dma(void) {
     o.src = pitch_side(0x100, 0);
     o.dst = pitch_side(0x80003, 0);
     CHECK(!dma_case(o));
+    CHECK(!dma_snap_case(o));
     /* pitch to block linear, a window of a surface (a texture upload) */
     memset(&o, 0, sizeof o);
     o.multi = 1;
@@ -1008,6 +2183,7 @@ static int check_dma(void) {
     o.src = pitch_side(0x1000, 100);
     o.dst = bl_side(0x80000, 128, 40, 2, 16, 3);
     CHECK(!dma_case(o));
+    CHECK(!dma_snap_case(o));
     /* block linear to pitch, from an origin not on 16 bytes, lines past the surface reading zero */
     o.src = bl_side(0x2000, 192, 40, 1, 7, 35);
     o.dst = pitch_side(0x90001, 120);
@@ -1031,6 +2207,7 @@ static int check_dma(void) {
     o.src = pitch_side(0x100, 140);
     o.dst = pitch_side(0x80002, 150);
     CHECK(!dma_case(o));
+    CHECK(!dma_snap_case(o));
     /* constants only (a fill), 2 byte components, into block linear */
     o.fill = 1, o.shuffle = 0;
     o.cs = 2, o.ns = 2, o.nd = 2;
@@ -1056,8 +2233,8 @@ static int check_dma(void) {
 
 /* The 2D engine's blit from memory on the GPU (vk/blit.c) against its CPU reference (fermi2d_ref.c), on the DMA
    test's twin regions: block linear and pitch planes, windows not on 16 bytes, scaled up and down, 1 to 16 bytes a
-   pixel */
-static int blit_case(GpuDmaSide src, GpuDmaSide dst, u32 bpp, u32 x0, u32 y0, u32 w, u32 h, u32 sw, u32 sh) {
+   pixel, and conversions between float formats (fmt), the regions' bytes holding NaNs, infinities and subnormals */
+static int blit_case(GpuDmaSide src, GpuDmaSide dst, u32 bpp, u32 x0, u32 y0, u32 w, u32 h, u32 sw, u32 sh, u32 fmt) {
     static u32 scol[256], srow[256];
     GpuBlit g, c;
     for (u32 i = 0; i < w; i++) scol[i] = (u32)((u64)i * sw / w); /* nearest, the source scaled onto the window */
@@ -1066,12 +2243,13 @@ static int blit_case(GpuDmaSide src, GpuDmaSide dst, u32 bpp, u32 x0, u32 y0, u3
         u8* t = GP(k ? DMA_B : DMA_A);
         for (u32 i = 0; i < DMA_SPAN; i++) t[i] = (u8)(i * 13 + (i >> 8) * 5 + 1);
     }
-    g = (GpuBlit){src, dst, bpp, x0, x0 + w, y0, y0 + h, scol, srow};
+    g = (GpuBlit){src, dst, bpp, x0, x0 + w, y0, y0 + h, scol, srow, fmt};
     c = g;
     g.src.addr += DMA_GA, g.dst.addr += DMA_GA;
     c.src.addr += DMA_GB, c.dst.addr += DMA_GB;
     CHECK(g_renderer->blit_mem(&g));
     blit_mem_ref(&c);
+    guest_done(DMA_A, DMA_SPAN);
     CHECK(!memcmp(GP(DMA_A), GP(DMA_B), DMA_SPAN));
     return 0;
 }
@@ -1083,21 +2261,32 @@ static GpuDmaSide pitch_plane(u64 addr, u32 pitch, u32 wb, u32 h) { /* as fermi2
 static int check_blit(void) {
     /* block linear halved into block linear, an odd window */
     CHECK(!blit_case(bl_side(0x1000, 128 * 4, 64, 2, 0, 0), bl_side(0x80000, 64 * 4, 32, 1, 0, 0), 4, 5, 3, 21, 9,
-                     42, 18));
+                     42, 18, 0));
     /* pitch scaled up into block linear, 2 bytes a pixel */
-    CHECK(!blit_case(pitch_plane(0x3000, 70, 31 * 2, 12), bl_side(0x80000, 100 * 2, 40, 0, 0, 0), 2, 7, 1, 90, 33, 31, 12));
+    CHECK(!blit_case(pitch_plane(0x3000, 70, 31 * 2, 12), bl_side(0x80000, 100 * 2, 40, 0, 0, 0), 2, 7, 1, 90, 33, 31, 12, 0));
     /* block linear into pitch, 16 bytes a pixel, a source whose rows end inside a 16 byte run */
-    CHECK(!blit_case(bl_side(0x1000, 37 * 16, 24, 1, 0, 0), pitch_plane(0x90003, 40 * 16, 40 * 16, 24), 16, 2, 2, 30, 20, 37, 24));
+    CHECK(!blit_case(bl_side(0x1000, 37 * 16, 24, 1, 0, 0), pitch_plane(0x90003, 40 * 16, 40 * 16, 24), 16, 2, 2, 30, 20, 37, 24, 0));
     /* pitch to pitch, a byte a pixel */
-    CHECK(!blit_case(pitch_plane(0x101, 77, 77, 30), pitch_plane(0x90001, 99, 99, 15), 1, 3, 4, 95, 11, 77, 30));
+    CHECK(!blit_case(pitch_plane(0x101, 77, 77, 30), pitch_plane(0x90001, 99, 99, 15), 1, 3, 4, 95, 11, 77, 30, 0));
     /* 8 bytes a pixel, block linear 3 GOBs a block high */
     CHECK(!blit_case(bl_side(0x2000, 50 * 8, 48, 3, 0, 0), bl_side(0xA0000, 40 * 8, 20, 1, 0, 0), 8, 1, 0, 39, 20,
-                     50, 48));
+                     50, 48, 0));
+    /* RGBA32F pitch into RGBA16F block linear, an odd window scaled down */
+    CHECK(!blit_case(pitch_plane(0x3000, 40 * 16, 40 * 16, 20), bl_side(0x80000, 64 * 8, 32, 1, 0, 0), 16, 5, 3, 21, 9,
+                     40, 20, GPU_BLIT_FLOAT(4, 4, 4, 2, 0)));
+    /* R16F block linear into RGBA32F pitch: green and blue 0, alpha 1 */
+    CHECK(!blit_case(bl_side(0x1000, 33 * 2, 24, 1, 0, 0), pitch_plane(0x90000, 40 * 16, 40 * 16, 24), 2, 2, 1, 37, 20,
+                     33, 24, GPU_BLIT_FLOAT(1, 2, 4, 4, 0)));
+    /* RGBX16F into RG32F, and R32F into R16F an odd number of pixels wide (half words left at the rows' ends) */
+    CHECK(!blit_case(bl_side(0x1000, 30 * 8, 16, 0, 0, 0), bl_side(0xA0000, 50 * 8, 20, 1, 0, 0), 8, 1, 2, 45, 17,
+                     30, 16, GPU_BLIT_FLOAT(4, 2, 2, 4, 1)));
+    CHECK(!blit_case(pitch_plane(0x101, 77 * 4, 77 * 4, 30), pitch_plane(0x90002, 99 * 2, 99 * 2, 15), 4, 3, 4, 95,
+                     11, 77, 30, GPU_BLIT_FLOAT(1, 4, 1, 2, 0)));
     return 0;
 }
 
 /* a block linear A8B8G8R8 target of w by h at gva (blocks 2^bh GOBs high) cleared to red or blue */
-static void rt_clear(GpuChannel* ch, u64 gva, u32 w, u32 h, u32 bh, int blue) {
+static void rt_clear_format(GpuChannel* ch, u64 gva, u32 w, u32 h, u32 bh, int blue, u32 format) {
     u32* r = ch->r3d;
     const float color[4] = {blue ? 0.0f : 1.0f, 0, blue ? 1.0f : 0.0f, 1};
     r[0x487] = 1;
@@ -1105,13 +2294,16 @@ static void rt_clear(GpuChannel* ch, u64 gva, u32 w, u32 h, u32 bh, int blue) {
     r[0x201] = (u32)gva;
     r[0x202] = w;
     r[0x203] = h;
-    r[0x204] = 0xD5;
+    r[0x204] = format;
     r[0x205] = bh << 4;
     r[0x206] = 1;
     r[0x207] = 0;
     memcpy(&r[0x360], color, sizeof color);
-    vk_render_clear(ch, 15 << 2);
+    engine_clear(ch, 15 << 2);
     vk_render_end();
+}
+static void rt_clear(GpuChannel* ch, u64 gva, u32 w, u32 h, u32 bh, int blue) {
+    rt_clear_format(ch, gva, w, h, bh, blue, 0xD5);
 }
 /* n bytes at p all blue pixels */
 static int all_blue(const u8* p, u32 n) {
@@ -1126,15 +2318,226 @@ static int all_bytes(const u8* p, u32 n, u8 v) {
         if (p[i] != v) return 0;
     return 1;
 }
+/* A copy's source written where the write tracking can't see (through the alias pool's file, as a save state's restore
+   writes): the next copy, in a later submission, takes the new bytes. The source is big enough for the buffer cache to
+   keep a buffer of its own, which the tracking would vouch for (one game's upload ring was written past the tracking,
+   and its lightmap atlas copied with stale bytes) */
+static int check_dma_untracked_source(void) {
+    const u64 size = 0x40000, src = HEAP_BASE + 0x800000, dst = src + size, gsrc = 0x380000000ull,
+              gdst = 0x390000000ull;
+    GpuDmaOp o;
+    MemBlock b;
+    u8* bytes;
+    CHECK(mem_map(src, 2 * size, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gsrc, src, size);
+    gmmu_map(gdst, dst, size);
+    vk_lock();
+    int tracking = vk_written_since(gmem_host(gsrc, size), size, 0) >= 0;
+    vk_unlock();
+    if (!tracking || !mem_pool_active() || mem_alias_begin(src, size)) {
+        printf("skip: an untracked copy source needs write tracking and the alias pool\n");
+        return 0;
+    }
+    memset(&o, 0, sizeof o);
+    o.width = o.line_in = o.line_out = (u32)size;
+    o.lines = 1;
+    o.src = pitch_side(gsrc, 0);
+    o.dst = pitch_side(gdst, 0);
+    guest_done(src, size); /* the GPU's writes there first, as the guest's fence has them */
+    memset(GP(src), 0x11, size);
+    g_renderer->mem_may_have_changed();
+    CHECK(g_renderer->dma_copy(&o));
+    guest_done(dst, (u32)size);
+    CHECK(all_bytes(GP(dst), (u32)size, 0x11));
+    /* the same copy again: the tracking reports the first fill and protects its pages, the baseline the third copy's
+       check counts from */
+    g_renderer->mem_may_have_changed();
+    CHECK(g_renderer->dma_copy(&o));
+    guest_done(dst, (u32)size);
+    CHECK(all_bytes(GP(dst), (u32)size, 0x11));
+    mem_query(src, &b);
+    CHECK(b.pool && (bytes = malloc(size)));
+    memset(bytes, 0x22, size);
+    CHECK(mem_restore_write(b.pool - 1 + (src - b.addr), bytes, size) == 0 && GP(src)[size - 1] == 0x22);
+    free(bytes);
+    g_renderer->mem_may_have_changed();
+    CHECK(g_renderer->dma_copy(&o));
+    if (!all_bytes(GP(dst), (u32)size, 0x22))
+        fprintf(stderr, "untracked copy source: the copy took %#x, the source holds 0x22\n", GP(dst)[0]);
+    guest_done(dst, (u32)size);
+    CHECK(all_bytes(GP(dst), (u32)size, 0x22));
+    mem_alias_end(src, size);
+    puts("dma: a source written past the write tracking is copied as it is now");
+    return 0;
+}
+
+/* A job's checks see the CPU's writes from before it began (vk_ww_stream), not those a later submission makes while it
+   runs: those are the later job's to see. The program writes a range both jobs read (a big buffer bound whole, each
+   job reading its own part) and submits again while the first runs, which checks the range after the write: the
+   second must take the new bytes. Stamped with the newest epoch, the first job's check vouched for writes it never
+   looked for, and the second reused its copy unchecked (one game's compute inputs, with the tracking's own scans
+   saying nothing was written since the copy) */
+static u32 g_later_done;
+static u64 g_later_cpu, g_later_size;
+static void later_submission(void* arg) { /* the program's thread: its writes, then its submission */
+    (void)arg;
+    memset(GP(g_later_cpu), 0x22, g_later_size);
+    g_renderer->mem_may_have_changed();
+    __atomic_store_n(&g_later_done, 1, __ATOMIC_RELEASE);
+    plat_wake_word(&g_later_done);
+}
+/* whether the strict buffer of [gva, gva + size) holds want in every byte, read back from the GPU into *got (vk_lock
+   held) */
+static int strict_bytes(u64 gva, u64 size, u8 want, u8* got) {
+    VkBuffer b, rb;
+    u64 off;
+    u8* result;
+    if (!vk_buf_get_strict(gva, size, &b, &off) || !(result = vk_readback_buffer(size, &rb))) return 0;
+    VkBufferCopy c = {off, 0, size};
+    vk_render_end();
+    rec_CmdCopyBuffer(vk_cmd(), b, rb, 1, &c);
+    vk_finish();
+    vk_readback_ready();
+    *got = result[0];
+    return all_bytes(result, (u32)size, want);
+}
+static int check_stream_epoch(void) {
+    const u64 size = 0x40000, cpu = HEAP_BASE + 0x1800000, gva = 0x3a0000000ull;
+    VkBuffer b;
+    u64 off;
+    u8 got = 0;
+    CHECK(mem_map(cpu, size, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gva, cpu, size);
+    memset(GP(cpu), 0x11, size);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    int tracking = vk_written_since(gmem_host(gva, size), size, 0) >= 0;
+    /* big enough for a buffer of its own, which the tracking vouches for */
+    CHECK(vk_buf_get_strict(gva, size, &b, &off));
+    vk_unlock();
+    if (!tracking) {
+        printf("skip: a job's write epoch needs write tracking\n");
+        CHECK(mem_unmap(cpu, size) == 0);
+        return 0;
+    }
+    /* the first job, in a new epoch, checks the range: the epoch's scan of it is taken in */
+    g_renderer->mem_may_have_changed();
+    g_renderer->stream_run(1);
+    vk_lock();
+    CHECK(strict_bytes(gva, size, 0x11, &got));
+    vk_unlock();
+    /* the program writes it and submits the second job, while the first runs */
+    g_later_cpu = cpu;
+    g_later_size = size;
+    __atomic_store_n(&g_later_done, 0, __ATOMIC_RELAXED);
+    CHECK(plat_thread(later_submission, NULL, 0) == 0);
+    while (!__atomic_load_n(&g_later_done, __ATOMIC_ACQUIRE)) plat_wait_word(&g_later_done, 0, -1);
+    /* the first job reads the range again */
+    vk_lock();
+    CHECK(vk_buf_get_strict(gva, size, &b, &off));
+    vk_unlock();
+    g_renderer->stream_run(0);
+    /* the second job, which the writes are for */
+    g_renderer->stream_run(1);
+    vk_lock();
+    int fresh = strict_bytes(gva, size, 0x22, &got);
+    vk_unlock();
+    g_renderer->stream_run(0);
+    if (!fresh)
+        fprintf(stderr, "stream epoch: the second job read %#x, the program wrote 0x22 before its submission\n", got);
+    CHECK(fresh);
+    CHECK(mem_unmap(cpu, size) == 0);
+    puts("stream epoch: a later job takes the writes made for it while an earlier one ran");
+    return 0;
+}
+
 /* Render targets over one another in the DMA test's region, as when a program frees an image and makes a bigger one
    there: a red 64 by 64 target 64 KiB into a blue 160 by 128 one cleared after it is its block columns 8 and 9 (pixels
    128 to 159 of every row). The newer one's pixels are on top in a DMA copy of it, and in guest memory once both are
    written back, together or the newer one alone. A target reaching past a copy's range is one whose memory a smaller
    surface took over: the copy takes what the program wrote there since */
+/* A texture whose first level a render target holds, with a level of its own after it, takes the target's pixels in
+   again after a clear and after a 2D blit onto the target: each moves the count tex_take_drawn passes over a texture
+   by (vk_rt_take_gen), which a bind with nothing changed leaves alone */
+static int check_take_after_writes(void) {
+    const u64 gva = 0x4C0000000ull, cpu = HEAP_BASE + 0x500000, src = gva + 0x4000;
+    const u32 rgba8 = 0x08 | 2u << 7 | 2u << 10 | 2u << 13 | 2u << 16;
+    /* 16x16, blocks one GOB high, levels 0 and 1: level 0 is the target's 1 KiB */
+    const u32 tic[8] = {rgba8, (u32)gva, (u32)(gva >> 32) | 3u << 21, 1u << 28, 15 | 1u << 23, 15, 0, 1u << 4};
+    static const u8 red[4] = {255, 0, 0, 255}, blue[4] = {0, 0, 255, 255};
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    u8 px[4];
+    CHECK(ch);
+    gmmu_map(gva, cpu, 0x10000);
+    rt_clear(ch, gva, 16, 16, 0, 0);
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    CHECK(t && !t->is_rt && t->levels == 2);
+    CHECK(!read_pixel0(t, px) && !memcmp(px, red, 4));
+    u64 gen = vk_rt_take_gen();
+    CHECK(vk_tex_from_tic(tic) == t && vk_rt_take_gen() == gen); /* nothing changed: passed over */
+    vk_unlock();
+    rt_clear(ch, gva, 16, 16, 0, 1); /* a clear */
+    CHECK(vk_rt_take_gen() != gen);
+    vk_lock();
+    CHECK(vk_tex_from_tic(tic) == t && !read_pixel0(t, px) && !memcmp(px, blue, 4));
+    vk_unlock();
+    rt_clear(ch, src, 16, 16, 0, 0); /* a 2D blit onto the target from a red one */
+    Surf2D from = {.format = 0xD5, .depth = 1, .width = 16, .height = 16, .addr = src}, onto = from;
+    onto.addr = gva;
+    gen = vk_rt_take_gen();
+    CHECK(g_renderer->blit(&from, &onto, 0, 0, 16, 16, 0, 0, 1, 1));
+    CHECK(vk_rt_take_gen() != gen);
+    vk_lock();
+    CHECK(vk_tex_from_tic(tic) == t && !read_pixel0(t, px) && !memcmp(px, red, 4));
+    vk_unlock();
+    puts("drawn targets into textures: taken again after a clear and a blit onto the target, passed over between");
+    free(ch);
+    return 0;
+}
+/* A clear whose targets' group (DsState.gen[DS_TARGETS]) and the surface table are as the last draw's or clear's keeps
+   its targets (read_targets, g_vk_targets_kept) and clears them; another target, or the table changed under the same
+   registers (a texture made elsewhere), looks them up again */
+static int check_targets_kept(void) {
+    const u64 gva = 0x4C0020000ull, other = gva + 0x4000, cpu = HEAP_BASE + 0x520000;
+    const u32 rgba8 = 0x08 | 2u << 7 | 2u << 10 | 2u << 13 | 2u << 16;
+    const u32 tic[8] = {rgba8, (u32)(gva + 0x8000), (u32)((gva + 0x8000) >> 32) | 3u << 21, 0, 15 | 1u << 23, 15, 0, 0};
+    static const u8 red[4] = {255, 0, 0, 255}, blue[4] = {0, 0, 255, 255};
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    u8 px[4];
+    CHECK(ch);
+    gmmu_map(gva, cpu, 0x10000);
+    rt_clear(ch, gva, 16, 16, 0, 0);
+    u64 kept = g_vk_targets_kept;
+    rt_clear(ch, gva, 16, 16, 0, 1); /* the same registers: kept */
+    CHECK(g_vk_targets_kept == kept + 1);
+    vk_lock();
+    CHECK(!read_pixel0(vk_rt_find(gva), px) && !memcmp(px, blue, 4));
+    vk_unlock();
+    rt_clear(ch, other, 16, 16, 0, 0); /* another target: looked up */
+    CHECK(g_vk_targets_kept == kept + 1);
+    rt_clear(ch, gva, 16, 16, 0, 0); /* back: its group's bytes changed again, looked up */
+    CHECK(g_vk_targets_kept == kept + 1);
+    vk_lock();
+    CHECK(vk_tex_from_tic(tic)); /* a surface entering the table */
+    vk_unlock();
+    rt_clear(ch, gva, 16, 16, 0, 1); /* the same registers over a changed table: looked up */
+    CHECK(g_vk_targets_kept == kept + 1);
+    rt_clear(ch, gva, 16, 16, 0, 0);
+    CHECK(g_vk_targets_kept == kept + 2);
+    vk_lock();
+    CHECK(!read_pixel0(vk_rt_find(gva), px) && !memcmp(px, red, 4));
+    CHECK(!read_pixel0(vk_rt_find(other), px) && !memcmp(px, red, 4));
+    vk_unlock();
+    puts("render targets kept: the last clear's set over the same table, looked up again after either changed");
+    free(ch);
+    return 0;
+}
 static int check_rt_overlap(void) {
     GpuChannel* ch = calloc(1, sizeof *ch);
     GpuDmaOp o;
     u64 readbacks;
+    u8 px[4];
     CHECK(ch);
     memset(&o, 0, sizeof o);
     o.multi = 1;
@@ -1145,21 +2548,45 @@ static int check_rt_overlap(void) {
     rt_clear(ch, DMA_GA + 0x10000, 64, 64, 3, 0);
     rt_clear(ch, DMA_GA, 160, 128, 4, 1);
     CHECK(g_renderer->dma_copy(&o));
+    guest_done(DMA_A + 0x40000, 160 * 128 * 4);
     CHECK(all_blue(GP(DMA_A + 0x40000), 160 * 128 * 4)); /* reading it lands it */
     vk_rt_before_write(DMA_GA, 0x14000);
+    guest_done(DMA_A, 0x14000);
     CHECK(all_blue(GP(DMA_A), 0x14000));
     /* the newer one written back alone: the older one first, under it, and not again after */
     rt_clear(ch, DMA_GA + 0x10000, 64, 64, 3, 0);
     rt_clear(ch, DMA_GA, 160, 128, 4, 1);
     g_renderer->rt_flush(DMA_GA);
     vk_rt_before_write(DMA_GA, 0x14000);
+    guest_done(DMA_A, 0x14000);
+    CHECK(all_blue(GP(DMA_A), 0x14000));
+    /* the older one written back alone: under the newer one, which keeps its pixels in a copy of it and goes on top
+       when it is written back */
+    rt_clear(ch, DMA_GA + 0x10000, 64, 64, 3, 0);
+    rt_clear(ch, DMA_GA, 160, 128, 4, 1);
+    g_renderer->rt_flush(DMA_GA + 0x10000);
+    guest_done(DMA_A + 0x10000, 4);
+    CHECK(GP(DMA_A + 0x10000)[0] == 255 && GP(DMA_A + 0x10000)[2] == 0); /* it landed */
+    vk_lock();
+    Surf* newer = vk_rt_find(DMA_GA);
+    CHECK(newer);
+    vk_rt_note_read(newer); /* a use of it, as a texture bind asks */
+    CHECK(!read_pixel_at(newer, 140, 10, px) && px[0] == 0 && px[2] == 255);
+    vk_unlock();
+    CHECK(g_renderer->dma_copy(&o));
+    guest_done(DMA_A + 0x40000, 160 * 128 * 4);
+    CHECK(all_blue(GP(DMA_A + 0x40000), 160 * 128 * 4));
+    vk_rt_before_write(DMA_GA, 0x14000);
+    guest_done(DMA_A, 0x14000);
     CHECK(all_blue(GP(DMA_A), 0x14000));
     /* a 160 by 256 target, the program's own bytes over its memory after it, and a copy of the 160 by 128 surface */
     rt_clear(ch, DMA_GA, 160, 256, 4, 1);
+    guest_done(DMA_A, 0x28000); /* the GPU's writes there first, as the guest's fence has them */
     memset(GP(DMA_A), 0x11, 0x28000);
     readbacks = g_vk_rt_readbacks;
     CHECK(g_renderer->dma_copy(&o));
     CHECK(g_vk_rt_readbacks == readbacks + 1);
+    guest_done(DMA_A + 0x40000, 160 * 128 * 4);
     CHECK(all_bytes(GP(DMA_A + 0x40000), 160 * 128 * 4, 0x11));
     /* A render target and a newer buffer can use different GPU aliases of the
        same memory. A later partial read of the image must not restore its old
@@ -1167,6 +2594,7 @@ static int check_rt_overlap(void) {
     const u64 alias = DMA_GA + 0x800000;
     gmmu_map(alias, DMA_A, DMA_SPAN);
     rt_clear(ch, alias, 160, 256, 4, 1);
+    guest_done(DMA_B, 512); /* the GPU's writes there first, as the guest's fence has them */
     memset(GP(DMA_B), 0x6d, 512);
     o.src = pitch_side(DMA_GB, 512);
     o.dst = pitch_side(DMA_GA + 0x10000, 512);
@@ -1176,78 +2604,304 @@ static int check_rt_overlap(void) {
     o.src = pitch_side(alias + 0x1000, 512);
     o.dst = pitch_side(DMA_GA + 0x40000, 512);
     CHECK(g_renderer->dma_copy(&o));
+    guest_done(DMA_A + 0x10000, 512);
     CHECK(all_bytes(GP(DMA_A + 0x10000), 512, 0x6d));
+    guest_done(DMA_A, 512);
     CHECK(all_blue(GP(DMA_A), 512));
     /* Replacing a GPU mapping must resolve the old target against its old
        backing, before an image read can reach the replacement buffer. */
     rt_clear(ch, alias, 160, 256, 4, 1);
+    guest_done(DMA_B, 0x28000); /* the GPU's writes there first, as the guest's fence has them */
     memset(GP(DMA_B), 0x37, 0x28000);
     gmmu_map(alias, DMA_B, DMA_SPAN);
+    guest_done(DMA_A, 0x28000);
     CHECK(all_blue(GP(DMA_A), 0x28000));
     o.src = pitch_side(alias + 0x1000, 512);
     o.dst = pitch_side(DMA_GA + 0x40000, 512);
     CHECK(g_renderer->dma_copy(&o));
+    guest_done(DMA_B, 0x28000);
     CHECK(all_bytes(GP(DMA_B), 0x28000, 0x37));
+    guest_done(DMA_A + 0x40000, 512);
     CHECK(all_bytes(GP(DMA_A + 0x40000), 512, 0x37));
+    /* Dirty metadata queries must leave GPU-owned pixels on the GPU, or, with unified memory, the pixels written in
+       place (vk_uma_publish) not waited for. */
+    const u64 tracked = DMA_GA + 0xe0000, tracked_cpu = DMA_A + 0xe0000;
+    rt_clear(ch, tracked, 64, 64, 3, 1);
+    vk_lock();
+    int inplace = vk_uma_held(tracked_cpu, 0x4000);
+    Surf* target = vk_rt_find(tracked);
+    CHECK(target && vk_surf_publish(target));
+    int tracking = vk_written_since(gmem_host(tracked, 0x4000), 0x4000, 0) >= 0;
+    u64 landings = own_landings();
+    vk_rt_drawn_full(target);
+    (void)vk_rt_drawn_fresh(target);
+    CHECK(own_landings() == landings);
+    if (inplace)
+        CHECK(own_lookup(tracked_cpu, 0x4000, NULL, 0) == 0 && vk_uma_pending_cpu(tracked_cpu, 0x4000));
+    else if (own_traps())
+        CHECK(own_lookup(tracked_cpu, 0x4000, NULL, 0) > 0);
+    vk_unlock();
+    guest_done(tracked_cpu + 16, 16); /* the GPU's writes there first, as the guest's fence has them */
+    memset(GP(tracked_cpu + 16), 0x39, 16);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    if (tracking) CHECK(!vk_rt_drawn_fresh(target));
+    vk_unlock();
+    /* A target the program wrote part of after its draw, as when a game gives a target's memory to its command lists:
+       a GPU write in its span writes it back, but for the pages the program wrote, which keep its bytes. The program
+       wrote them after the GPU drew there. Without write tracking, the write-back can't tell them */
+    rt_clear(ch, DMA_GA, 160, 256, 4, 1);
+    guest_done(DMA_A + 0x8000, 0x2000); /* the GPU's writes there first, as the guest's fence has them */
+    memset(GP(DMA_A + 0x8000), 0x5a, 0x2000);
+    g_renderer->mem_may_have_changed();
+    vk_rt_before_write(DMA_GA + 0x20000, 16);
+    if (tracking) CHECK(all_bytes(GP(DMA_A + 0x8000), 0x2000, 0x5a));
+    guest_done(DMA_A, 0x8000);
+    CHECK(all_blue(GP(DMA_A), 0x8000));
+    guest_done(DMA_A + 0xa000, 0x28000 - 0xa000);
+    CHECK(all_blue(GP(DMA_A + 0xa000), 0x28000 - 0xa000));
+    /* drawn over whole again: its next write-back is every pixel, the program's bytes no longer newer */
+    rt_clear(ch, DMA_GA, 160, 256, 4, 1);
+    vk_rt_before_write(DMA_GA + 0x20000, 16);
+    guest_done(DMA_A, 0x28000);
+    CHECK(all_blue(GP(DMA_A), 0x28000));
+    /* A target loaded from memory and then changed by a copy, with no draw since, so no draw baseline: the pages the
+       program wrote after the load keep its bytes too. The rest is the image, as it was loaded */
+    guest_done(DMA_A, 0x28000); /* the GPU's writes there first, as the guest's fence has them */
+    memset(GP(DMA_A), 0x21, 0x28000);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    vk_rt_reload(DMA_GA);
+    Surf* copied = vk_rt_find(DMA_GA);
+    CHECK(copied);
+    vk_surf_wrote(copied);
+    vk_unlock();
+    guest_done(DMA_A + 0x10000, 0x1000); /* the GPU's writes there first, as the guest's fence has them */
+    memset(GP(DMA_A + 0x10000), 0x5b, 0x1000);
+    g_renderer->mem_may_have_changed();
+    vk_rt_before_write(DMA_GA + 0x20000, 16);
+    if (tracking) CHECK(all_bytes(GP(DMA_A + 0x10000), 0x1000, 0x5b));
+    guest_done(DMA_A, 0x10000);
+    CHECK(all_bytes(GP(DMA_A), 0x10000, 0x21));
+    guest_done(DMA_A + 0x11000, 0x17000);
+    CHECK(all_bytes(GP(DMA_A + 0x11000), 0x17000, 0x21));
+    /* A target whose pages lie in two runs of guest memory, as a virtual pool maps them: the page of the second run
+       that the program wrote keeps its bytes too */
+    const u64 split = DMA_GA + 0xa00000;
+    gmmu_map(split, DMA_B, 0x10000);
+    gmmu_map(split + 0x10000, DMA_A + 0x40000, 0x10000);
+    rt_clear(ch, split, 160, 128, 4, 1);
+    guest_done(DMA_A + 0x41000, 0x1000); /* the GPU's writes there first, as the guest's fence has them */
+    memset(GP(DMA_A + 0x41000), 0x6c, 0x1000);
+    g_renderer->mem_may_have_changed();
+    vk_rt_before_write(split + 0x13000, 16);
+    if (tracking) CHECK(all_bytes(GP(DMA_A + 0x41000), 0x1000, 0x6c));
+    guest_done(DMA_B, 0x10000);
+    CHECK(all_blue(GP(DMA_B), 0x10000));
+    guest_done(DMA_A + 0x40000, 0x1000);
+    CHECK(all_blue(GP(DMA_A + 0x40000), 0x1000));
+    guest_done(DMA_A + 0x42000, 0x2000);
+    CHECK(all_blue(GP(DMA_A + 0x42000), 0x2000));
     free(ch);
     return 0;
 }
 
-/* Irradiance-style readback: seven small pitched float targets share one CPU
-   page. A CPU consumer must see the rendered texel, including through aliases,
-   and a repeated read must not wait again or overwrite later CPU writes. */
-static int check_rt_cpu_read(void) {
-    GpuChannel* ch = calloc(1, sizeof *ch);
-    CHECK(ch && g_renderer->rt_cpu_read);
-    const u64 offset = 0x60000;
-    const float color[4] = {0.25f, 0.5f, 0.75f, 1};
-    memset(GP(DMA_A + offset), 0, 0x700);
-    u32* r = ch->r3d;
-    r[0x487] = 7;
-    for (u32 i = 0; i < 7; i++) {
-        r[0x487] |= i << (4 + 3 * i);
-        u32* target = &r[0x200 + i * 16];
-        u64 address = DMA_GA + offset + i * 0x100;
-        target[0] = (u32)(address >> 32);
-        target[1] = (u32)address;
-        target[2] = 128; /* pitch: eight float4 texels, two logical columns */
-        target[3] = 2;
-        target[4] = 0xc0;
-        target[5] = 0x1000;
-        target[6] = 1;
+/* Guest memory read in place whose host pages change (gpu/vk/uma.c). amdgpu takes every import's pages again in each
+   submission and refuses all of it on pages gone or trapped since (EFAULT: the device is lost), so the import over
+   pages the guest unmaps leaves the driver with the unmap, once the commands that read it ran, and before anything else
+   is submitted, while an import elsewhere stays the same one, and one a DMA copy writes in place too; and one dropped
+   from the table that a recorded command still reads leaves it with the unmap. A driver that takes
+   no pages again (lavapipe) shows it in the imports held. Write tracking can't tell what was written on an imported
+   page */
+#define UMA_R  (HEAP_BASE + 0x1000000) /* mapped and unmapped here */
+#define UMA_GR 0x4d0000000ull
+#define UMA_E  (HEAP_BASE + 0x1200000) /* another import, two windows away */
+#define UMA_GE 0x4d1000000ull
+static int check_uma_page_changes(void) {
+    VkBuffer r, e, again, rb;
+    u64 roff, eoff, again_off;
+    if (!vk_uma()) {
+        printf("skip: guest memory is copied on this device (vk_memory)\n");
+        return 0;
     }
-    memcpy(&r[0x360], color, sizeof color);
-    for (u32 i = 0; i < 7; i++) vk_render_clear(ch, 15 << 2 | i << 6);
-    vk_render_end();
-    CHECK(all_bytes(GP(DMA_A + offset), 16, 0)); /* still GPU-only */
-    for (u32 i = 0; i < 7; i++) {
-        u64 cpu = DMA_A + offset + i * 0x100;
-        g_renderer->rt_cpu_read(cpu + 4, 4); /* an interior range finds the target */
-        CHECK(!memcmp(GP(cpu), color, sizeof color));
-    }
-    u64 finishes = g_vk_finishes;
-    g_renderer->rt_cpu_read(DMA_A + offset, 0x700);
-    CHECK(g_vk_finishes == finishes);
-    memset(GP(DMA_A + offset), 0x35, 16);
-    g_renderer->rt_cpu_read(DMA_A + offset, 16);
-    CHECK(all_bytes(GP(DMA_A + offset), 16, 0x35));
-    free(ch);
+    CHECK(mem_map(UMA_R, 0x10000, MS_NORMAL, PERM_RW) == 0 && mem_map(UMA_E, 0x10000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(UMA_GR, UMA_R, 0x10000);
+    gmmu_map(UMA_GE, UMA_E, 0x10000);
+    memset(GP(UMA_R), 0x44, 0x10000);
+    memset(GP(UMA_E), 0x55, 0x10000);
+    vk_lock();
+    u8* result = vk_readback_buffer(768, &rb);
+    CHECK(result);
+    CHECK(vk_buf_get_input(UMA_GR + 0x100, 256, 4, &r, &roff) && vk_buf_get_input(UMA_GE + 0x100, 256, 4, &e, &eoff));
+    CHECK(vk_uma_imports(UMA_R, 0x10000) == 1 && vk_uma_imports(UMA_E, 0x10000) == 1);
+    VkBufferCopy c[3] = {{roff, 0, 256}, {eoff, 256, 256}, {eoff, 512, 256}};
+    rec_CmdCopyBuffer(vk_cmd(), r, rb, 1, &c[0]);
+    rec_CmdCopyBuffer(vk_cmd(), e, rb, 1, &c[1]);
+    vk_unlock();
+    CHECK(mem_unmap(UMA_R, 0x10000) == 0); /* while the copy that reads it is only recorded: the copy runs first */
+    vk_lock();
+    rec_CmdCopyBuffer(vk_cmd(), e, rb, 1, &c[2]); /* work of its own for a submission after the unmap */
+    vk_finish();
+    vk_readback_ready();
+    CHECK(vk_uma_imports(UMA_R, 0x10000) == 0);
+    for (u32 i = 0; i < 768; i++) CHECK(result[i] == (i < 256 ? 0x44 : 0x55));
+    /* the import elsewhere: the one a lookup with nothing changed finds, not a slot the change emptied */
+    CHECK(vk_buf_get_input(UMA_GE + 0x100, 256, 4, &again, &again_off) && again == e && again_off == eoff);
+    CHECK(vk_uma_imports(UMA_E, 0x10000) == 1);
+    vk_unlock();
+    /* a DMA copy's destination is written in place (vk_uma_publish), after the copy recorded before it that reads it:
+       the import stays, with no trap (where no one import can hold a result, it is trapped, and the imports over it go
+       first: vulkan_uma_imports.inc) */
+    CHECK(mem_map(UMA_R, 0x10000, MS_NORMAL, PERM_RW) == 0);
+    memset(GP(UMA_R), 0x66, 0x10000);
+    vk_lock();
+    CHECK(vk_buf_get_input(UMA_GR + 0x1000, 256, 4, &r, &roff) && vk_uma_imports(UMA_R + 0x1000, 0x1000) == 1);
+    c[0] = (VkBufferCopy){roff, 0, 256};
+    rec_CmdCopyBuffer(vk_cmd(), r, rb, 1, &c[0]);
+    vk_unlock();
+    GpuDmaOp o = {.width = 256, .line_in = 256, .line_out = 256, .lines = 1};
+    o.src = pitch_side(UMA_GE + 0x2000, 0);
+    o.dst = pitch_side(UMA_GR + 0x1000, 0);
+    CHECK(g_renderer->dma_copy(&o));
+    vk_lock();
+    rec_CmdCopyBuffer(vk_cmd(), e, rb, 1, &c[2]); /* work of its own for a submission after the trap */
+    vk_finish();
+    vk_readback_ready();
+    CHECK(vk_uma_imports(UMA_R + 0x1000, 0x1000) == 1 && own_lookup(UMA_R + 0x1000, 256, NULL, 0) == 0);
+    for (u32 i = 0; i < 256; i++) CHECK(result[i] == 0x66); /* read before the copy over it */
+    vk_unlock();
+    CHECK(!memcmp(GP(UMA_R) + 0x1000, GP(UMA_E) + 0x2000, 256) && GP(UMA_R)[0x1100] == 0x66);
+    /* an import dropped from the table (a save state's load forgets them all) is the driver's until the copy recorded
+       with it is done: its pages unmapped before that, the copy runs first and the import goes with the unmap. The
+       bytes after the DMA copy's, in the import it kept (a window mapped in part takes no second import) */
+    vk_lock();
+    CHECK(vk_buf_get_input(UMA_GR + 0x1100, 256, 4, &r, &roff) && vk_uma_imports(UMA_R + 0x1100, 0x100) == 1);
+    c[0] = (VkBufferCopy){roff, 0, 256};
+    rec_CmdCopyBuffer(vk_cmd(), r, rb, 1, &c[0]);
+    vk_uma_forget_all();
+    CHECK(vk_uma_imports(UMA_R + 0x1100, 0x100) == 1); /* the copy still reads it */
+    vk_unlock();
+    CHECK(mem_unmap(UMA_R, 0x10000) == 0);
+    vk_lock();
+    CHECK(vk_buf_get_input(UMA_GE + 0x100, 256, 4, &e, &eoff));
+    c[2].srcOffset = eoff;
+    rec_CmdCopyBuffer(vk_cmd(), e, rb, 1, &c[2]); /* work of its own for a submission after the unmap */
+    vk_finish();
+    vk_readback_ready();
+    CHECK(vk_uma_imports(UMA_R, 0x10000) == 0);
+    for (u32 i = 0; i < 256; i++) CHECK(result[i] == 0x66);
+    /* write tracking leaves an imported page alone: amdgpu takes it again, writable, at each submission, which a scan
+       reports as a CPU write. It can't tell there, and still tells the pages beside it, whose memset above is taken in
+       before the baseline: a write counts from the scan that finds it */
+    vk_unlock();
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    (void)vk_written_since(GP(UMA_E) + 0x8000, 0x1000, 0);
+    u32 before = vk_ww_now();
+    CHECK(vk_uma_imports(UMA_E, 0x1000) >= 1); /* the import made since, and the dropped one until a present reaps it */
+    rec_CmdCopyBuffer(vk_cmd(), e, rb, 1, &c[2]);
+    vk_finish();
+    vk_unlock();
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    int imported = vk_written_since(GP(UMA_E), 0x1000, before),
+        beside = vk_written_since(GP(UMA_E) + 0x8000, 0x1000, before);
+    vk_unlock();
+    if (imported != -1 || beside == 1)
+        fprintf(stderr, "write tracking since the baseline: %d on the imported page, %d beside it\n", imported, beside);
+    CHECK(imported == -1 && beside != 1);
+    CHECK(mem_unmap(UMA_E, 0x10000) == 0);
+    printf("in place: an unmapped import leaves the driver with the unmap, one elsewhere stays, one a DMA copy writes "
+           "stays, one dropped goes with an unmap, and write tracking leaves an imported page alone\n");
     return 0;
 }
 
 #include "vulkan_shader_invalidate.inc"
+#include "vulkan_shared_clamp.inc"
+#include "vulkan_index_draws.inc"
+#include "vulkan_storage_formats.inc"
+#include "vulkan_storage_atomics.inc"
+#include "vulkan_surface_loads.inc"
+#include "vulkan_rect_textures.inc"
+#include "vulkan_owned_readback.inc"
+#include "vulkan_storage_suffix.inc"
+#include "vulkan_draw_storage_stages.inc"
+#include "vulkan_mesh_inputs.inc"
+#include "vulkan_vertex_input.inc"
+#include "vulkan_frag_coord.inc"
+#include "vulkan_vertex_restride.inc"
+#include "vulkan_msaa.inc"
+#include "vulkan_targetless_stores.inc"
+#include "vulkan_uma_imports.inc"
+#include "vulkan_write_tracking.inc"
+
+#include "vulkan_descriptor_bench.inc"
+#include "vulkan_nvn_storage.inc"
+#include "vulkan_sparse_bench.inc"
+
+/* key's row among the settings the runtime applies itself (options.c's), or NULL */
+static const IniOpt* setting_row(const char* key) {
+    for (int s = 0; s < g_ini_sections_count; s++)
+        for (int t = 0; t < 3 && g_ini_sections[s].own && g_ini_sections[s].table[t]; t++) {
+            const IniOpt* o = ini_find(g_ini_sections[s].table[t], key);
+            if (o) return o;
+        }
+    return NULL;
+}
 
 int main(int argc, char** argv) {
     const u32 w = 32, h = 16;
     const u64 address = HEAP_BASE;
     const i32 full[4] = {0, 0, 0, 0}, crop[4] = {4, 2, 20, 10};
-    char *root = snx_temp_dir(NULL), *shot, *ppm;
-    CHECK(root);
-    CHECK(!check_maintenance());
-    CHECK(!check_mapped_write(root));
+    char *root, *shot, *ppm;
+    setvbuf(stdout, NULL, _IOLBF, 0); /* a CHECK's stderr line lands between whole lines in a log both go to */
     CHECK(!snx_startup_options(argc, argv));
-    for (int i = 1; i < argc; i++) /* --vk_validation=1 as the runtime takes it: the Khronos validation layer */
-        if (!strcmp(argv[i], "--vk_validation=1")) g_settings.vulkan_validation_layer = 1;
+    int nvn_benchmark = -1;
+    u32 benchmark_sets = 0, benchmark_count = 16, benchmark_images = 0, benchmark_sparse = 0;
+    /* the runtime's startup flags (-H), its settings as it takes them (--vk_memory=2, --memory_traps=2,
+       --vertex_input_dynamic_state=off), and the benchmarks'. Any other argument stops the run: one dropped unsaid ran
+       the checks without it */
+    for (int i = 1; i < argc; i++) {
+        const char* eq = strchr(argv[i], '=');
+        const IniOpt* o = NULL;
+        unsigned flags = 0;
+        char key[64];
+        if (snx_cli_flag(argv[i], &flags) == 1) continue;
+        if (!strncmp(argv[i], "--nvn-draw-bench=", 17)) {
+            nvn_benchmark = (int)strtol(argv[i] + 17, NULL, 10);
+            continue;
+        }
+        if (!strncmp(argv[i], "--bench-descriptors=", 20)) {
+            benchmark_sets = (u32)strtoul(argv[i] + 20, NULL, 10);
+            continue;
+        }
+        if (!strncmp(argv[i], "--descriptor-images=", 20)) {
+            benchmark_images = (u32)strtoul(argv[i] + 20, NULL, 10);
+            continue;
+        }
+        if (!strncmp(argv[i], "--descriptor-count=", 19)) {
+            benchmark_count = (u32)strtoul(argv[i] + 19, NULL, 10);
+            continue;
+        }
+        if (!strcmp(argv[i], "--bench-sparse-volume")) {
+            benchmark_sparse = 1;
+            continue;
+        }
+        if (!strncmp(argv[i], "--", 2) && eq && (size_t)(eq - argv[i] - 2) < sizeof key) {
+            snprintf(key, sizeof key, "%.*s", (int)(eq - argv[i] - 2), argv[i] + 2);
+            o = setting_row(key);
+        }
+        if (!o) {
+            fprintf(stderr,
+                    "snx-test-vulkan: %s is not an option it takes: -H, --KEY=VALUE of the runtime's settings, "
+                    "--bench-descriptors=N, --descriptor-images=N, --descriptor-count=N, --bench-sparse-volume, --nvn-draw-bench=N\n",
+                    argv[i]);
+            return 2;
+        }
+        ini_read(o, eq + 1);
+    }
+    root = snx_temp_dir(NULL);
+    CHECK(root);
     snprintf(g_exedir, 1024, "%s/", root);
     shot = snx_path_join(root, "frame");
     ppm = snx_format("%s.ppm", shot);
@@ -1257,36 +2911,196 @@ int main(int argc, char** argv) {
     g_settings.vulkan_video_decode = 1; /* a Vulkan Video decode queue where the device has one (lavapipe has none) */
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
-    {
-        VkDescriptorPoolSize sizes[VK_POOL_TYPES];
-        vk_pool_sizes(sizes, 1024);
-        for (u32 i = 0; i < VK_POOL_TYPES; i++) {
-            CHECK(sizes[i].descriptorCount > 0);
-            if (!g_shader_texture_arrays && sizes[i].type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
-                CHECK(sizes[i].descriptorCount == SH_MAXTEX * 1024);
-        }
+    viw_install();
+    if (g_settings.descriptor_buffers && !g_vk.has_descriptor_buffers) {
+        puts("SKIP descriptor-buffer checks: the device does not support this path");
+        vk_pipeline_quiesce(); /* the earlier runs' pipelines, which workers still make, before the driver's exit */
+        CHECK(!snx_remove_tree(root));
+        free(root); free(shot); free(ppm);
+        return 77;
     }
-    CHECK(!check_dynamic_uniforms());
-    if (getenv("INKYPAINT_TEST_DYNAMIC_ONLY")) { vk_finish(); puts("PASS dynamic uniform offsets"); return 0; }
+    if (nvn_benchmark >= 0) {
+        CHECK(nvn_benchmark <= 2);
+        int result = bench_nvn_storage(nvn_benchmark, 256, 8);
+        vk_pipeline_quiesce();
+        CHECK(!snx_remove_tree(root));
+        free(root); free(shot); free(ppm);
+        return result;
+    }
+    if (benchmark_sets) {
+        int result = bench_descriptors(benchmark_sets, benchmark_count, benchmark_images);
+        vk_pipeline_quiesce();
+        CHECK(!snx_remove_tree(root));
+        free(root); free(shot); free(ppm);
+        return result;
+    }
+    if (benchmark_sparse) {
+        int result = bench_sparse_volumes();
+        vk_pipeline_quiesce();
+        CHECK(!snx_remove_tree(root));
+        free(root);
+        free(shot);
+        free(ppm);
+        return result;
+    }
+    if (getenv("SNX_TEST_MSAA_ONLY")) { /* the multisample checks alone */
+        CHECK(!check_multisample_shader_gate());
+        CHECK(!check_msaa());
+        CHECK(!check_msaa_nvn());
+        vk_pipeline_quiesce();
+        printf("PASS headless Vulkan multisampling only: %u validation messages\n", g_vk_validation_messages);
+        return 0;
+    }
+    if (getenv("SNX_TEST_VERTEX_INPUT_ONLY")) { /* the vertex input checks alone, for their mutants */
+        CHECK(!check_vertex_input_layouts());
+        CHECK(!check_vertex_input_file_key());
+        vk_finish();
+        vk_pipeline_quiesce();
+        CHECK(!viw_report());
+        printf("PASS headless Vulkan vertex input only: %u validation messages\n", g_vk_validation_messages);
+        return 0;
+    }
+    if (getenv("SNX_TEST_WW_ONLY")) { /* the write tracking's contract alone (vulkan_write_tracking.inc) */
+        CHECK(!check_write_tracking());
+        vk_pipeline_quiesce();
+        printf("PASS headless Vulkan write tracking only: %u validation messages\n", g_vk_validation_messages);
+        return 0;
+    }
+    if (getenv("SNX_TEST_UMA_ONLY") && strcmp(getenv("SNX_TEST_UMA_ONLY"), "1")) { /* one of them, by name */
+        const char* name = getenv("SNX_TEST_UMA_ONLY");
+        int ran = 0;
+        if (!strcmp(name, "runtime_write") && ++ran) CHECK(!check_uma_runtime_write());
+        if (!strcmp(name, "constants") && ++ran) CHECK(!check_uma_constants());
+        if (!strcmp(name, "migrate") && ++ran) CHECK(!check_uma_migrate());
+        if (!strcmp(name, "way") && ++ran) CHECK(!check_uma_way());
+        if (!strcmp(name, "region_writes") && ++ran) CHECK(!check_uma_region_writes());
+        if (!strcmp(name, "region_merge") && ++ran) CHECK(!check_uma_region_merge());
+        if (!strcmp(name, "writes") && ++ran) CHECK(!check_uma_writes());
+        if (!strcmp(name, "feedback") && ++ran) CHECK(!check_uma_feedback());
+        if (!strcmp(name, "publish") && ++ran) CHECK(!check_uma_publish());
+        if (!strcmp(name, "dispatch") && ++ran) CHECK(!check_uma_dispatch());
+        if (!strcmp(name, "placed") && ++ran) CHECK(!check_uma_placed());
+        if (!strcmp(name, "placed_view") && ++ran) CHECK(!check_uma_placed_view());
+        if (!ran) {
+            fprintf(stderr,
+                    "SNX_TEST_UMA_ONLY=%s names no check: 1, runtime_write, constants, migrate, way, region_writes, "
+                    "region_merge, writes, feedback, publish, dispatch, placed or placed_view\n",
+                    name);
+            return 2;
+        }
+        vk_pipeline_quiesce();
+        printf("PASS headless Vulkan in place, %s: %u validation messages\n", name, g_vk_validation_messages);
+        return 0;
+    }
+    if (getenv("SNX_TEST_UMA_ONLY")) { /* the checks of guest memory read in place alone, for a quick run on a GPU */
+        CHECK(!check_uma_in_flight());
+        CHECK(!check_uma_trap_ranges());
+        CHECK(!check_uma_lookup_then_submit());
+        CHECK(!check_uma_runtime_write());
+        CHECK(!check_uma_constants());
+        CHECK(!check_uma_writes());
+        CHECK(!check_uma_feedback());
+        CHECK(!check_uma_publish());
+        CHECK(!check_uma_dispatch());
+        CHECK(!check_uma_placed());
+        CHECK(!check_uma_placed_view());
+        CHECK(!check_uma_page_changes());
+        CHECK(!check_uma());
+        CHECK(!check_uma_way());
+        CHECK(!check_uma_migrate());
+        CHECK(!check_uma_region_writes());
+        CHECK(!check_uma_region_merge());
+        vk_pipeline_quiesce();
+        printf("PASS headless Vulkan in place only: %u validation messages\n", g_vk_validation_messages);
+        return 0;
+    }
+    if (getenv("SNX_TEST_VIC_ONLY")) { /* the validation test: VIC's bindings, none of the other checks' traffic */
+        CHECK(!check_vic());
+        CHECK(!check_vic_chain(shot));
+        CHECK(!check_nvdec_vic());
+        vk_pipeline_quiesce();
+        printf("PASS headless Vulkan VIC only: %u validation messages\n", g_vk_validation_messages);
+        return 0;
+    }
     CHECK(!check_hash_copy());
-    CHECK(!check_staging_overflow());
+    CHECK(!check_tex_view_refusal());
+    CHECK(!check_staging_overflow()); /* first: it counts the staging blocks of a fresh device */
+    CHECK(!check_rings_without_present());
+    CHECK(!check_fresh_frame_kept());
+    CHECK(!check_stream_epoch());
+    CHECK(!check_owned_readback());
+    CHECK(!check_owned_writable());
+    CHECK(!check_owned_in_place_write());
+    CHECK(!check_owned_peek_identity());
+    CHECK(!check_owned_whole_identity());
+    CHECK(!check_storage_suffix());
+    CHECK(!check_draw_storage_stages());
+    CHECK(!bench_nvn_storage(0, 32, 1));
+    CHECK(!bench_nvn_storage(1, 32, 1));
+    CHECK(!bench_nvn_storage(2, 32, 1));
     CHECK(!check_buffer_texture_rows());
+    CHECK(!check_storage_image_formats());
+    CHECK(!check_volume_surface_atomics());
+    CHECK(!check_layered_surface_loads());
+    CHECK(!check_rect_textures());
     CHECK(!check_viewport_orientation());
+    CHECK(!check_index_draws());
+    CHECK(!check_mesh_inputs());
+    CHECK(!check_frag_coord_origin());
+    CHECK(!check_vertex_restride());
+    CHECK(!check_vertex_input_layouts());
+    CHECK(!check_vertex_input_file_key());
+    CHECK(!check_targetless_stores());
     CHECK(!check_packed_depth());
     CHECK(!check_depth_array());
-    CHECK(!check_rendered_bc_blocks());
+    CHECK(!check_depth_writeback());
+    CHECK(!check_big_volume());
     CHECK(!check_srgb_write());
+    CHECK(!check_clear_load_op());
+    CHECK(!check_sparse_while_submitting());
     CHECK(!check_multisample_shader_gate());
+    CHECK(!check_msaa());
+    CHECK(!check_msaa_nvn());
     CHECK(!check_direct_spirv());
     CHECK(!check_flush_subnormal());
-	CHECK(!check_shader_invalidation());
+    CHECK(!check_saturate());
+    CHECK(!check_sampler_reduction());
+    CHECK(!check_shader_invalidation());
+    CHECK(!check_shared_clamp());
     CHECK(!check_vic());
     CHECK(!check_vic_chain(shot));
     CHECK(!check_nvdec_vic());
     CHECK(!check_dma());
+    CHECK(!check_dma_texture());
+    CHECK(!check_sparse_volume());
+    CHECK(!check_sparse_view());
+    CHECK(!check_sparse_tiles());
+    CHECK(!check_sparse_copy());
+    CHECK(!check_resident_volume());
+    CHECK(!check_dma_untracked_source());
     CHECK(!check_blit());
+    CHECK(!check_take_after_writes());
+    CHECK(!check_targets_kept());
+    CHECK(!check_uma_in_flight());
+    CHECK(!check_uma_trap_ranges());
+    CHECK(!check_uma_lookup_then_submit());
+    CHECK(!check_uma_runtime_write());
+    CHECK(!check_uma_constants());
+    CHECK(!check_uma_writes());
+    CHECK(!check_uma_feedback());
+    CHECK(!check_uma_publish());
+    CHECK(!check_uma_dispatch());
+    CHECK(!check_uma_placed());
+    CHECK(!check_uma_placed_view());
+    CHECK(!check_uma_page_changes());
     CHECK(!check_rt_overlap());
-    CHECK(!check_rt_cpu_read());
+    CHECK(!check_uma());
+    CHECK(!check_uma_way());
+    CHECK(!check_uma_migrate());
+    CHECK(!check_uma_region_writes());
+    CHECK(!check_uma_region_merge());
+    CHECK(!check_write_tracking());
+    CHECK(!check_descriptor_room());
     /* the pipeline workers: pipeline_threads when given, else a quarter of the CPUs, two to six */
     CHECK(vk_pipeline_worker_count(0, 8) == 6 && vk_pipeline_worker_count(0, 12) == 10 &&
           vk_pipeline_worker_count(0, 4) == 2 && vk_pipeline_worker_count(0, 0) == 2 &&
@@ -1294,14 +3108,14 @@ int main(int argc, char** argv) {
     CHECK(vk_pipeline_worker_count(5, 12) == 5 && vk_pipeline_worker_count(32, 4) == 32 &&
           vk_pipeline_worker_count(1, 64) == 1);
     /* FFmpeg takes the device for Vulkan Video exactly when it has the decode queue */
-    void* video_device = g_renderer->nvdec_hw_device();
+    AVBufferRef* video_device = g_renderer->nvdec_hw_device();
     CHECK(!video_device == (g_vk.video_family == ~0u));
-    av_buffer_unref((AVBufferRef**)&video_device);
+    av_buffer_unref(&video_device);
     CHECK(g_renderer->method_barrier);
-    u32 epoch = g_vk_epoch;
+    u32 epoch = vk_ww_epoch();
     u64 finishes = g_vk_finishes;
     for (int kind = 0; kind <= 4; kind++) g_renderer->method_barrier(kind);
-    CHECK(g_vk_epoch == epoch);       /* no barrier expires cached reads: their checks see writes (vkr_method_barrier) */
+    CHECK(vk_ww_epoch() == epoch); /* no barrier expires cached reads: their checks see writes (vkr_method_barrier) */
     CHECK(g_vk_finishes == finishes); /* method barriers order GPU work without forcing a host wait */
     printf("Headless Vulkan device: %s\n", g_vk.props.deviceName);
     /* Make any accidental WSI use during presents/recreation fail the test immediately. */
@@ -1326,7 +3140,7 @@ int main(int argc, char** argv) {
                 expected = (expected ^ pixels[sy * w + sx]) * 1099511628211ull;
             }
         u64 before = vk_frame_id();
-        g_renderer->present_buffer(address, w, h, w * 4, 0, 0, 1, region, transform);
+        g_renderer->present_buffer(address, w, h, w * 4, 0, 0, 1, region, transform, 0, 0, 0);
         CHECK(vk_frame_id() == before + 1);
         CHECK(!g_vk.surface && !g_vk.swapchain);
         CHECK(g_renderer->screenshot(shot) == expected);
@@ -1346,9 +3160,11 @@ int main(int argc, char** argv) {
     }
     /* Even a present without an image submits and retires the current frame slot. */
     u64 before = vk_frame_id();
-    g_renderer->present_buffer(0, 0, 0, 0, 0, 0, 1, full, 0);
+    g_renderer->present_buffer(0, 0, 0, 0, 0, 0, 1, full, 0, 0, 0, 0);
     CHECK(vk_frame_id() == before + 1);
     vk_finish();
+    vk_pipeline_quiesce();
+    CHECK(!viw_report());
     CHECK(!snx_remove_tree(root));
     free(root);
     free(shot);

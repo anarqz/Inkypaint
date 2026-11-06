@@ -3,26 +3,37 @@
 /* Guest formats -> Vulkan formats: render targets (the 3D class's RT_FORMAT and ZETA_FORMAT values) and textures
    (the texture header's format word). raw marks formats whose guest bytes are exactly the Vulkan format's, so the
    render target can be copied to and from guest memory as is. */
+#include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include <string.h>
 
 /* whether optimal-tiling images of a format have these features, asked of the device once per format */
-int vk_format_has(VkFormat f, VkFormatFeatureFlags need) {
+static int has_features(VkFormat f, VkFormatFeatureFlags2 need) {
     static struct {
         VkFormat f;
-        VkFormatFeatureFlags have;
+        VkFormatFeatureFlags2 have;
     } seen[64];
     static int n;
     for (int i = 0; i < n; i++)
         if (seen[i].f == f) return (seen[i].have & need) == need;
-    VkFormatProperties p;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
+    VkFormatProperties3 features = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 p = {.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &features};
+    vkGetPhysicalDeviceFormatProperties2(g_vk.phys, f, &p);
     if (n < 64) {
         seen[n].f = f;
-        seen[n++].have = p.optimalTilingFeatures;
+        seen[n++].have = features.optimalTilingFeatures;
     }
-    return (p.optimalTilingFeatures & need) == need;
+    return (features.optimalTilingFeatures & need) == need;
+}
+
+int vk_format_minmax_filter(VkFormat f) {
+    return g_vk.feat12.samplerFilterMinmax && has_features(f, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT);
+}
+
+int vk_format_storage_write(VkFormat f) {
+    return g_vk.feat.shaderStorageImageWriteWithoutFormat &&
+           has_features(f, VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT);
 }
 
 /* a format the tables don't have: 1 the first time it is seen (the first few formats), to say so once */
@@ -113,7 +124,7 @@ VkFmt vk_rt_format(u32 f) {
     VkFmt r = rt_format(f);
     if (!r.bpp) {
         if (first_time(said, f)) WARN("vulkan: unsupported render target format %x, drawn as RGBA8\n", f);
-    } else if (!vk_format_has(r.vk, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+    } else if (!has_features(r.vk, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
         /* some are optional in Vulkan (the snorm ones, 5551) */
         if (first_time(said, f))
             WARN("vulkan: the GPU can't render to format %d (target format %x), drawn as RGBA8\n", (int)r.vk, f);
@@ -137,10 +148,12 @@ VkFmt vk_zt_format(u32 f) {
         case 0x16:
         case 0x17: /* S8: only the stencil is used */
         case 0x18:
-            /* D24S8 isn't supported everywhere (AMD), D32F S8 holds the same values */
-            return vk_format_has(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
-                       ? D(VK_FORMAT_D24_UNORM_S8_UINT, 4, 1)
-                       : D(VK_FORMAT_D32_SFLOAT_S8_UINT, 8, 1);
+            /* D24S8 isn't supported everywhere (AMD), D32F S8 holds the same values. Its texels are still 4 bytes
+               in guest memory, which is what bpp counts */
+            return D(has_features(VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
+                         ? VK_FORMAT_D24_UNORM_S8_UINT
+                         : VK_FORMAT_D32_SFLOAT_S8_UINT,
+                     4, 1);
         case 0x19: return D(VK_FORMAT_D32_SFLOAT_S8_UINT, 8, 1);
     }
     static u32 said[8];
@@ -160,11 +173,14 @@ static VkFmt TC(VkFormat f, int bpp) { /* block compressed, 4x4 */
 /* which block formats the device samples as they are: textureCompressionASTC_LDR, textureCompressionETC2 and
    textureCompressionBC, which the native_astc, native_etc2 and native_bc settings turn on (device.c). A texture in
    them takes the game's own bytes (a 12x12 ASTC one a 36th of RGBA8's); the others are decoded on the GPU as they
-   are uploaded */
-enum { NATIVE_ASTC = 1, NATIVE_ETC2 = 2, NATIVE_BC = 4 };
+   are uploaded. ASTC_AS_BC7: a decoded ASTC texture encoded again as BC7 (the astc_bc setting, which turns on
+   textureCompressionBC too, so BCn is sampled as it is only when native_bc says so as well) */
+enum { NATIVE_ASTC = 1, NATIVE_ETC2 = 2, NATIVE_BC = 4, ASTC_AS_BC7 = 8 };
 static u32 native_blocks(void) {
     return (g_vk.feat.textureCompressionASTC_LDR ? NATIVE_ASTC : 0) |
-           (g_vk.feat.textureCompressionETC2 ? NATIVE_ETC2 : 0) | (g_vk.feat.textureCompressionBC ? NATIVE_BC : 0);
+           (g_vk.feat.textureCompressionETC2 ? NATIVE_ETC2 : 0) |
+           (g_vk.feat.textureCompressionBC && g_settings.native_bc ? NATIVE_BC : 0) |
+           (g_vk.feat.textureCompressionBC && g_settings.astc_bc ? ASTC_AS_BC7 : 0);
 }
 static int is_native_block(VkFormat f) {
     return (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK) ||
@@ -179,14 +195,16 @@ static VkFormat astc_vk(int bw, int bh) {
         if (fp[i][0] == bw && fp[i][1] == bh) return (VkFormat)(VK_FORMAT_ASTC_4x4_UNORM_BLOCK + 2 * i);
     return VK_FORMAT_UNDEFINED;
 }
-/* ASTC: its blocks as they are, else decoded by compute into RGBA8. HDR blocks are the error color either way, as
-   the LDR profile decodes them */
+/* ASTC: its blocks as they are, else decoded by compute into RGBA8, which vk/astc.c then encodes as BC7 where that
+   is asked for and sampled (ASTC_AS_BC7). HDR blocks are the error color either way, as the LDR profile decodes
+   them */
 static VkFmt TA(int bw, int bh, int srgb, u32 native) {
     if (native & NATIVE_ASTC) {
         VkFmt r = {(VkFormat)(astc_vk(bw, bh) + (srgb ? 1 : 0)), 16, (u8)bw, (u8)bh, 0, 0, 0, 1};
         return r;
     }
     VkFmt r = {srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM, 16, (u8)bw, (u8)bh, 0, 0, 0, 0};
+    if (native & ASTC_AS_BC7) r.vk = srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
     r.conv = VKC_ASTC;
     return r;
 }
@@ -326,7 +344,6 @@ static VkFmt tic_format(u32 w0, int srgb, u32 native) {
         case 0x2B: {
             VkFmt r = vk_zt_format(0x14);
             r.raw = 0;
-            r.bpp = 4; /* guest texel size, even when the host uses D32F/S8 */
             r.conv = f == 0x0E || f == 0x29 ? VKC_S8D24 : f == 0x2A ? VKC_D24X8 : VKC_D24S8;
             return r;
         }
@@ -377,14 +394,35 @@ VkFormat vk_srgb_as(VkFormat f, int srgb) {
     return f;
 }
 
-void vk_view_formats(VkImageCreateInfo* ii, VkViewFormats* vf) {
-    vf->f[0] = vk_srgb_as(ii->format, 0);
-    vf->f[1] = vk_srgb_as(ii->format, 1);
-    if (vf->f[0] == vf->f[1]) return; /* one format: no MUTABLE_FORMAT, which costs compression on some GPUs */
+void vk_view_formats(VkImageCreateInfo* ii, VkViewFormats* vf, VkFormat raw) {
+    u32 n = 0;
+    vf->f[n++] = vk_srgb_as(ii->format, 0);
+    if (vk_srgb_as(ii->format, 1) != vf->f[0]) vf->f[n++] = vk_srgb_as(ii->format, 1);
+    if (raw != VK_FORMAT_UNDEFINED && raw != vf->f[0]) vf->f[n++] = raw;
+    if (n == 1) return; /* one format: no MUTABLE_FORMAT, which costs compression on some GPUs */
     vf->list = (VkImageFormatListCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
                                              .pNext = ii->pNext,
-                                             .viewFormatCount = 2,
+                                             .viewFormatCount = n,
                                              .pViewFormats = vf->f};
     ii->pNext = &vf->list;
     ii->flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+}
+
+VkFormat vk_raw_format(u32 bpp) {
+    switch (bpp) {
+        case 1: return VK_FORMAT_R8_UINT;
+        case 2: return VK_FORMAT_R16_UINT;
+        case 4: return VK_FORMAT_R32_UINT;
+        case 8: return VK_FORMAT_R32G32_UINT;
+        case 16: return VK_FORMAT_R32G32B32A32_UINT;
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+int vk_ms_supported(VkFormat f, VkImageUsageFlags usage, VkImageCreateFlags flags, u32 msaa) {
+    VkImageFormatProperties p;
+    if (vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags,
+                                                 &p) != VK_SUCCESS)
+        return 0;
+    return (p.sampleCounts & ds_msaa_samples(msaa)) != 0;
 }

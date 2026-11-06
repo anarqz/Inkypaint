@@ -9,7 +9,7 @@
 # BSDs).
 # This file is included into the top-level scope: its variables carry the snx_openssl_ prefix.
 set(snx_openssl_src "${OpenSSL_SOURCE_DIR}")
-set(snx_openssl_prefix "${CMAKE_BINARY_DIR}/openssl")
+set(snx_openssl_prefix "${PROJECT_BINARY_DIR}/openssl")
 find_package(Perl)
 find_program(SNX_OPENSSL_MAKE NAMES gmake make)
 if(NOT PERL_FOUND OR NOT SNX_OPENSSL_MAKE)
@@ -62,12 +62,27 @@ elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set(snx_openssl_target linux64-riscv64)
     elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "loongarch64")
         set(snx_openssl_target linux64-loongarch64)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(mips64|mips64el)$")
+        set(snx_openssl_target linux64-mips64) # n64, in the compiler's byte order
+    elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "s390x")
+        set(snx_openssl_target linux64-s390x)
     else()
         message(FATAL_ERROR "OpenSSL's Linux cross build has no target for ${CMAKE_SYSTEM_PROCESSOR} "
                             "(cmake/openssl.cmake)")
     endif()
+elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "NetBSD")
+    # Configure's BSD targets, which NetBSD's are
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+        set(snx_openssl_target BSD-x86_64)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        set(snx_openssl_target BSD-aarch64)
+    else()
+        message(FATAL_ERROR "OpenSSL's NetBSD cross build has no target for ${CMAKE_SYSTEM_PROCESSOR} "
+                            "(cmake/openssl.cmake)")
+    endif()
 elseif(CMAKE_CROSSCOMPILING)
-    message(FATAL_ERROR "Cross-building OpenSSL is only set up for Windows, Linux, Android and iOS (cmake/openssl.cmake)")
+    message(FATAL_ERROR "Cross-building OpenSSL is only set up for Windows, Linux, NetBSD, Android and iOS "
+                        "(cmake/openssl.cmake)")
 endif()
 set(snx_openssl_args
     ${snx_openssl_target}
@@ -139,7 +154,7 @@ else()
     include(ExternalProject)
     ExternalProject_Add(openssl_build
         SOURCE_DIR "${snx_openssl_src}"
-        BINARY_DIR "${CMAKE_BINARY_DIR}/openssl-build"
+        BINARY_DIR "${PROJECT_BINARY_DIR}/openssl-build"
         INSTALL_DIR "${snx_openssl_prefix}"
         CONFIGURE_COMMAND ${snx_openssl_env} "${PERL_EXECUTABLE}" "${snx_openssl_src}/Configure"
                           --prefix=${snx_openssl_prefix} ${snx_openssl_args}

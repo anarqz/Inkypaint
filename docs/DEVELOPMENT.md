@@ -8,6 +8,19 @@ the whole game recompiled. changes to the generated code or its ABI do, so check
 this page keeps ScarletNX's lower-level tools and examples. use your inkypaint data folder and the Splatoon 3 title
 ID (`0100C2500FC20000`) where an example uses a generic game.
 
+## Index
+
+* [Measure NVN storage ordering](#measure-nvn-storage-ordering)
+* [Measure descriptor submission](#measure-descriptor-submission)
+* [Search for faster GPU settings](#search-for-faster-gpu-settings)
+* [Rebuild / checks](#rebuild--checks)
+* [Run / diagnose](#run--diagnose)
+* [Profiling](#profiling)
+* [Shaders](#shaders)
+* [Vertex input](#vertex-input)
+* [SVCs](#svcs)
+* [Provenance](#provenance)
+
 [Architecture](ARCHITECTURE.md) · [build/toolchains](BUILD.md) · [usage](USAGE.md) · [agent rules](../CLAUDE.md) · [contributing](../CONTRIBUTING.md).
 Run from checkout. POSIX examples: Windows uses `python`, `.exe`, PowerShell env syntax.
 The build tree's drivers work in the user's data folder, as an installed copy does ([Folders](USAGE.md#folders));
@@ -17,19 +30,112 @@ the examples name its folders on Linux, and `--data DIR` keeps a run's files in 
 games=~/.local/share/scarletnx/recompiled work=~/.cache/scarletnx/work
 ```
 
+## Measure NVN storage ordering
+
+`nvn_storage_order=2` is the default. It defers each storage-order requirement until a dependent buffer use.
+Mode 1 emits the required barriers at their command-stream points. Mode 0 retains conservative per-draw storage
+dependencies for controlled comparisons or older command recordings. NVN permits draws to overlap until an explicit
+ordering command. A writable storage view can cover the same buffer in many draws even when each draw writes a
+different word. Treating that view alone as a dependency ended the render pass at each reuse. NVN graphics draws now use the command stream's execution and shader-data barriers for that
+ordering. Barrier flags survive recording and command copies. Shader instruction invalidation remains separate.
+
+Maxwell draws, compute bindings and transform feedback retain conservative write ordering. Read-only consumers,
+internal copies, submission boundaries and CPU readbacks keep their visibility and lifetime checks.
+Upstream fragment and texture barriers remain in the NVN command path. The descriptor-buffer setting retains its
+existing choice of whether those barriers can be omitted.
+
+```sh
+cmake --build build --target snx-test-vulkan
+python3 tools/bench_nvn_draws.py --out /local/scratch/nvn-draw-search
+```
+
+The Python search checks descriptor sets and descriptor buffers, each with and without the recording thread.
+Every supported backend first runs the exact headless renderer checks. The fixture also checks a dependent GPU read
+and a read followed by an in-place overwrite, with no host wait between the operations. Then shuffled serial rounds
+compare the conservative, immediate explicit and deferred explicit ordering paths on identical synthetic draws. One
+vertex writes one distinct word per draw through overlapping storage views. The fixture checks every output byte
+and records render-pass counts.
+It warms pipelines before timing and includes GPU completion in each batch's time.
+
+A candidate must run the requested backend and pass every output check. The explicit path must beat its matching
+conservative baseline by at least 3 percent in every paired round to qualify. Logs and the binary fingerprint go
+into the output folder. The result is specific to this workload and does not establish a game FPS improvement.
+
+When the upstream ABI changes, build a matching AOT module before the gameplay comparison. A cold JIT-only boot
+that compiles guest code but submits no GPU work has not exercised draw barriers. A successful exit without presented
+frames does not verify the renderer.
+
+## Measure descriptor submission
+
+`VK_EXT_descriptor_buffer` is an optional graphics path (`--vk_descriptors=1`). It writes descriptor tables into
+memory owned by each frame, then binds offsets. Image encodings are cached within that frame. It avoids graphics descriptor-set allocation and updates. Compute
+keeps separate pools so its queue can retire work independently. Unsupported devices keep the descriptor-set path.
+The path uses buffer device addresses and waits for a frame's fence and holds before reusing its descriptor memory.
+It does not require `VK_EXT_descriptor_heap`, which is a different extension.
+
+```sh
+cmake --preset default -B build -DSNX_TEST_VULKAN=ON
+cmake --build build --target snx-test-vulkan
+python3 tools/bench_gpu_descriptors.py --out /local/scratch/descriptor-search
+```
+
+This Python benchmark first runs exact renderer checks for descriptor sets and descriptor buffers, each with and
+without the Vulkan recording thread. It then measures shuffled serial rounds with 8 and 32 buffer descriptors per
+table, both alone and with 8 image descriptors. Each batch primes both frame slots before timing. The result includes the recording thread's work. The
+benchmark rejects unsupported paths, failed rendering checks and malformed timings. `winner.json` ranks the measured
+configurations. This is a CPU submission benchmark, not a prediction of game FPS. All data is synthetic.
+
+## Search for faster GPU settings
+
+`tools/tune_gpu.py` tests execution strategies and then tries combinations around the fastest candidates.
+It searches NVN storage ordering, descriptor sets versus descriptor buffers, Vulkan recording, guest thread scheduling
+and buffer memory paths. Storage ordering only competes when the log confirms that the NVN loader is active.
+It searches compiler worker counts when the logs show compilation. Resolution, shadows, filtering and effects stay fixed. Async pipelines stay off,
+so a candidate cannot win by skipping draws. It does not edit source code or apply settings.
+
+```sh
+python3 tools/tune_gpu.py GAME --script '15000:1,25000:1' --out /local/scratch/gpu-search --reset-save
+python3 tools/tune_gpu.py GAME --state SLOT --warmup 20 --seconds 60 --out /local/scratch/gpu-search
+```
+
+Use a quiet scene with a fixed camera and no combat. Use the input script that reaches it. The default run lasts 90 seconds and measures after
+55 seconds. Keep at least 20 seconds after warmup. A state must restore gameplay and present frames. A successful
+state-load message alone does not qualify a run. Python 3.10 or later and Pillow are required.
+
+The first run warms caches. Screening tries up to 12 configurations. Two finalists and the baseline then get two
+fresh runs each, in shuffled order. `--trials`, `--finalists` and `--confirm` set those budgets. `--plan` prints the
+initial candidates without starting a game. `--base key=value` sets the starting configuration, such as
+`--base vk_record=0`. The search disables frame limits and VSync to measure throughput. It also disables diagnostic
+GPU profiling and buffer counters during timing. Do not build or run another game during the search.
+
+The score combines mean presentation time with excess time in frames over 50 ms. Lower is better. Boot and loading
+frames before warmup do not count. A candidate must finish, present frames in the measured window, and produce a
+nonblank screenshot at the reference resolution. It must beat baseline in every confirmation round, by more than
+the larger of 3 percent or the measured noise margin. A failed confirmation disqualifies it.
+
+`results.json` holds every result and rejection. `winner.json` gives the fastest confirmed configuration, its launch
+command and screenshots. The image check screens for large differences. It cannot prove correct rendering. Inspect
+the finalist screenshots before applying the recommendation. `--reference IMAGE` supplies a known-good scene image,
+and `--image-error` adjusts the normalized pixel-error limit for small animation changes. Do not relax it to accept
+different camera views. A changed view changes the workload and cannot establish an optimization win. If nothing beats the
+baseline consistently, the recommendation keeps the baseline.
+
+With `--reset-save`, the standard `GAME_data/save` folder is copied into the output directory before the search,
+restored before each run, and restored on normal exit or interruption. The backup remains in `original-save` for
+recovery after a machine failure. Without that option, the game can update its saves normally. Keep the output local.
+
 ## Rebuild / checks
 
 ```sh
 cmake --build build
 ./build/scarletnx -r "$work/Game" Game --jobs 8
 ctest --test-dir build --output-on-failure
-scripts/format.sh --check
 python3 tests/run_filesystem_tree.py --cc clang --sanitize
-clang -fsyntax-only -Wall -fno-strict-aliasing -fwrapv -I src src/common/cpu/aarch64/cpu_helpers.c
+clang -fsyntax-only -Wall -I src src/common/cpu/aarch64/cpu_helpers.c
 ```
 
 Runtime relink deploys to the data folder's `recompiled/` by default (`SNX_RECOMPILED_DIR`). Recompiler/`src/common/cpu/aarch64/` edits require `-r`.
-Avoid builds during timing runs. Formatting: clang-format 23 + `uv`/pinned Ruff; omit `--check` to write.
+Avoid builds during timing runs. Formatting isn't checked: `git clang-format` (clang-format 23) on the changed lines.
 FS tests use production tree/HLE + synthetic temp data; `--only tree|service` selects a suite.
 
 the current workflows live in `.github/workflows/`. `checks.yml` runs the repository checks, and `release.yml`
@@ -40,6 +146,22 @@ artifacts too.
 
 for runtime changes, test the affected scene and write down the result. intermittent bugs need repeated runs.
 synthetic tests are useful for CPU behavior and malformed IPC, but don't prove a match works!
+CI: Linux/Windows builds, ABI syntax, native tool/FS regressions, optional Python diagnostics, the Linux AppImages
+and the Windows zip (each then run as installed), the Android APK, and [edenprobe](EDENPROBE.md)'s probes on lavapipe
+against the cases that passed before (`scripts/edenprobe.py`). A push to `main` cancels the build of the one before it
+still running, as a push to a pull request does that pull request's. `.github/workflows/publish.yml` publishes what
+builds everywhere, each said on Discord (`scripts/publish-builds.py`): a version tag pushed (`v1.0.0`; `v1.0.0-rc1` a
+prerelease) as this repository's release of it, the latest, its notes listing the changes since the version before;
+each push to `main` as a release of [scarletnx/nightly](https://github.com/scarletnx/nightly/releases), the newest 30
+kept (this repository's `nightly` prerelease shows the latest's notes); each pull request as a prerelease there,
+`pr-<number>`. The notes and the messages link each download with its size and list what changed (a pull request's
+commits). A fork's pull request is published once someone of the team labels it `publish builds`, after each
+push. The Discord cards of each pull request, each issue and each push to `main` are ReiWimsy's, the bot of
+[scarletnx/wimsy-core](https://github.com/scarletnx/wimsy-core), which asks GitHub what changed every 30 s: no job
+of this repository draws them. The secrets: `NIGHTLY_TOKEN` (writes that repository's contents) and
+`DISCORD_WEBHOOK_RELEASES` (a version's message).
+Verify affected scenes manually, repeat intermittent failures, record evidence/scope.
+Test guest semantics + malformed IPC with synthetic cases.
 
 ## Run / diagnose
 
@@ -53,10 +175,11 @@ build/scarletnx --scan-log ~/.local/state/scarletnx/recompiled/<id>/<id>.log [--
 ```
 
 - `--scan-log` (`src/common/utilities/logscan.c`, also built as `build/snx-logscan`): a log, or the launcher's Share
-  log file (the game log in it), as a summary: the build, title ID, game version and GPU from the log's header, how
-  the run ended, the game function it is pinned on (for `svcBreak`, the first frame past the SDK's abort), the service
-  commands the runtime doesn't implement, warnings, the frames over 50 ms (how many, the slowest, and what the
-  slowest did, from the renderer's frame lines), and a signature that is the same for every log failing the same way.
+  log file (the game log in it), as a summary: the build (with the day its commit was made, when the log says it),
+  title ID, game version and GPU from the log's header, how the run ended, the game function it is pinned on (for
+  `svcBreak`, the first frame past the SDK's abort), the service commands the runtime doesn't implement, warnings, the
+  frames over 50 ms (how many, the slowest, and what the slowest did, from the renderer's frame lines), and a signature
+  that is the same for every log failing the same way.
   JSON (a line a log, versioned by `schema`) or a markdown summary for an issue. Paths are shortened to `~`, and the
   crash report's code and memory dumps are left out. The launcher's Share Log puts the same summary at the top of
   `scarletnx.log`. A log is read once, a line at a time, in fixed memory: a gigabyte takes about two seconds.
@@ -65,12 +188,13 @@ build/scarletnx --scan-log ~/.local/state/scarletnx/recompiled/<id>/<id>.log [--
   opened in the checkout (`build/scarletnx --mcp --data .`). Its tools: `scan_log` (the summary above), `read_log`
   (a log's lines holding a text, `|` between alternatives, with context, or a range, or its last lines, only under
   the data folder and its state, cache and settings folders), `find_game` (the extracted games in `work/` with their
-  title IDs and versions), `symbolize` and `disassemble` (as `tools/symbols.py` and `tools/disasm.py`, A64 through
+  title IDs and versions), `state_info` (a recompiled game's save states: slot, program, when, play time, the build
+  and stamp that saved each, and why this build can't load one), `symbolize` and `disassemble` (as `tools/symbols.py` and `tools/disasm.py`, A64 through
   LLVM's disassembler where LLVM has the AArch64 target). The last game loaded stays loaded for the next call. Its
   edenprobe tools turn a confirmed report into an edenprobe case ([EDENPROBE.md](EDENPROBE.md)). Its GDB tools
   (`mcp_gdb.c`, [USAGE.md](USAGE.md#gdb-through-the-mcp-server)) run one GDB over its machine interface (MI 3,
   resumes as `-exec-*` commands in the background). They find a guest thread's `KThread` through its host thread's
-  `tls_thread`, by the runtime's debug information, and guest memory at `g_mem`. The game reports
+  `t_hle.thread.cur`, by the runtime's debug information, and guest memory at `g_mem`. The game reports
   on GitHub come from GitHub's own MCP server or `scripts/game-reports.py index`.
 - Game reports: `.github/workflows/game-reports.yml` builds `snx-logscan` and runs `scripts/game-reports.py triage` on
   each issue and comment. An issue with a log attached (`.log`, `.txt`, `.gz`, `.zip`) or pasted in a fenced block gets
@@ -84,7 +208,11 @@ build/scarletnx --scan-log ~/.local/state/scarletnx/recompiled/<id>/<id>.log [--
   (`prepare_shaders=2`, which the first run after a rebuild spends translating the game's shaders again);
   `--shot=out` → CWD `out.ppm`; `--shot_every=N` → every N frames.
   `--script=ms:hexbuttons,...` (or `Nf:hexbuttons` to press at present N), `--press_len=ms` (default 300).
-  `--swkbd_text=TEXT`: the software keyboard answers TEXT instead of opening the host's dialog.
+  `--swkbd_text=TEXT`: the software keyboard answers TEXT instead of showing its box over the game.
+  `--pause=at:length,...` pauses the whole game at `at` ms of the script's clock for `length` ms, and logs whether
+  guest memory and guest time stayed unchanged while it held (`pause:` lines).
+  `--state_save=at:slot,...` and `--state_load=at:slot,...` save the game to a save state slot and load one at those
+  times (`state:` lines); the files are `<game folder>/states/<id>.<slot>.snxstate`.
   Masks: A/B/X/Y `1/2/4/8`, L/R `40/80`, ZL/ZR `100/200`, Plus/Minus `400/800`,
   left/up/right/down `1000/2000/4000/8000`.
 - `run_game.py`: Catherine New Game sequence by default; **`--script ""` disables it**.
@@ -96,24 +224,30 @@ build/scarletnx --scan-log ~/.local/state/scarletnx/recompiled/<id>/<id>.log [--
   `~/.cache/scarletnx/module-dumps`. The dump's format is described in `src/nx/loader/loader.h`.
   `--log=2`: verbose; Windows `--profile=1`: `profile.txt` every 10 s.
 
-The game's `[Debug]` settings ([USAGE.md](USAGE.md#settings--input)) are for investigating. Each is also given for one run as
-`--key=value` on the game's command line:
+The game's `[Debug]` settings ([Settings](SETTINGS.md#debug)) are for investigating. Each is also given for one run as
+`--key=value` on the game's command line. One not at its default, and the GDB stub, is said at the top of the game's
+picture while it runs (`Debug on: log=2, gdbstub`, a text setting by its key alone), in the log's header
+(`debug: log=2 (default 1), gdbstub`), and in the launcher, as `(Debug on)` on the game's row and its Play and the list
+beside it:
 
+- `--log_max=MiB` (1 to 1024, default 16): the game log's size. Past it the log keeps the run's start (its first
+  64 KiB) and its last lines, half of `log_max` in all, with a line saying how much went between them
+  (`log: reached log_max=16 MiB: 7.4 MiB of lines between the run's start and here cut`), and the first time the
+  game's picture says so for 3 s. `--log=2` with a long run is what fills it.
 - `--gpu_trace_target=0x5acf62e00[:bytes]`: logs (`gpu-trace-target:`, at most 64 lines of each kind) the clears
   and draws that write a render target starting in that GPU address range, with its size, vertex or index count and
   shader addresses. A color clear lists every bound target in the range. Write the address with `0x`; without a size
   the range is one byte. It finds what produced a wrong intermediate target.
-- `--nvn_trace=1`: logs each NVN function the game resolves (`nvn: NAME -> ADDRESS`), the number of GPFIFO
-  submissions (by any thread) during each queue call, and at exit the call count of every function used
-  (`nvn-used:`). Calls by direct branch are counted only in a game recompiled with `--hook-direct-calls`.
-  [NVN_HLE.md](NVN_HLE.md) has what the traces have shown.
+- The log names each NVN function the game resolves that the runtime does not implement (`nvn: the game resolved
+  NAME, which nvn doesn't implement`), and the game stops with its name when it calls one. [NVN_HLE.md](NVN_HLE.md)
+  has what the SDK does.
 
 ## Profiling
 
 The profiler is not part of the ordinary runtime: `SNX_TRACY` defaults to OFF, so `scarletnx` carries the pinned
 Tracy 0.14.1 client only in a build that asks for it — `cmake --preset tracy -B build/tracy && cmake --build
 build/tracy`, or `-DSNX_TRACY=ON` in a build of your own (Android's app leaves it out, and iOS cannot have it).
-The client starts only when profiling is requested: the launcher setting, `--tracy-capture`, `--tracy`, or `F7`.
+The client starts only when profiling is requested: the launcher setting, `--tracy-capture`, `--tracy`, or `F10`.
 Without one, a run does not connect.
 
 A game runs profiled from the terminal, the runtime's own flags and nothing else:
@@ -168,7 +302,7 @@ without a capture and says why in the log: a setting does not cost the game its 
 own, so an earlier capture (or a GUI) on 8086 is not in the way, and the run waits for the capture before it starts
 the game: the handshake needs an answer, and a game loading a dump starves it.
 
-To capture only a later part of a run, leave that setting off and press `F7` in the game: it starts the client and
+To capture only a later part of a run, leave that setting off and press `F10` in the game: it starts the client and
 a 60-second capture beside the game, and logs its path. Run it again after it finishes for another segment. A
 connected GUI and `tracy-capture` are both viewers of the same one-connection client, so disconnect the GUI first
 if it is open.
@@ -242,6 +376,33 @@ that one is tried first. A new opcode is a row there (its `O_` name then exists 
 `ctest -R 'shaderdec|shader_decode'` checks the spec and decodes every row back to itself.
 `[Debug] shader_corpus=` in the game's INI does the same for every run. Where the game gets no command line
 (Android), its INI's `[Debug] diag=1` keeps each shader's entry in `captures/shaders` beside the game, for the same `snx-shaderc`.
+
+## Vertex input
+
+A pipeline is made per key (`src/nx/gpu/vk/pipeline.c`, `PipeKey`), and the vertex layout a program is drawn with,
+its attributes' formats and offsets and its bindings' strides and divisors, is part of the key unless it is dynamic
+state. Where the GPU's driver has `VK_EXT_vertex_input_dynamic_state` and its `vertexInputDynamicState` feature,
+each draw sets its layout in the command buffer instead (`vkCmdSetVertexInputEXT`), and one pipeline serves every layout
+of a program: the pipelines kept across runs of one game, 1984 with the layout in the key, come to 1218. The setting
+is `vertex_input_dynamic_state` ([Settings](SETTINGS.md#graphics)): `auto`, `on` or `off`, with the drivers known to
+draw it wrong (`src/nx/gpu/vk/vertex_input.c`) taking the layout in the key under `auto`. The log's
+`vulkan: vertex_input_dynamic_state=` line says which a run takes, with the device, its driver and version.
+
+A draw sets the layout when it differs from the one its command buffer has. A new command buffer, a pipeline that
+holds its own layout (the multisample resolves, the on-screen controls) and the renderer's own draws (a clear of some
+color components, which reads no vertices) leave the next draw to set it again. The pipelines kept for the next run
+(`<id>.vkshaders`) are made again when the choice changes: the file's key holds it.
+
+```sh
+"$games/Game/Game" --vertex_input_dynamic_state=off   # a pipeline per layout, to compare
+ctest --test-dir build -R 'vk_vertex_input|vulkan_headless'
+```
+
+`vk_vertex_input` checks the setting's values, its row read from a game's `.ini` written before it, the bans against
+stand-in devices and the log line of each case. `vulkan_headless` (`-DSNX_TEST_VULKAN=ON`) watches what every draw
+of its checks finds in its command buffer: a draw with a dynamic layout and none set fails it. Its vertex input check
+draws one program with three layouts in one command buffer, and `vulkan_headless_vertex_input_off` runs every check
+again with the layout in the key.
 
 ## SVCs
 

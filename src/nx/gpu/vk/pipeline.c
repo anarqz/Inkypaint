@@ -15,6 +15,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/pipeline_file.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/gpu/renderer.h"
@@ -22,16 +23,21 @@
 #include "nx/gpu/shipped_pass.h"
 #include "nx/runtime/platform/tracy.h"
 #include "common/utilities/build_info.h"
-#include "nx/gpu/vk/shader_cache_build.h"
 #include "common/utilities/common.h"
+#include "common/utilities/endian.h"
 #include <sys/stat.h>
 
-#define SH_CODE 0x10000u /* the bytes of a program vk_shader_get reads, from its SPH */
+/* the bytes of a program vk_shader_get reads, from its SPH. The SPH has no size, so shader_hash ends the program at
+   its EXIT or the zero padding after it, and NVN packs programs into one pool: the window has to reach past the
+   largest program's end (FINAL FANTASY RESONANCE has one of 70,728 bytes), without going on into the next program */
+#define SH_CODE 0x20000u
 
 /* The caches live in shader_cache/ of the game's cache folder (g_cachedir), wherever the runtime was started from */
 static char g_cache_dir[1100], g_pcache_path[1200], g_pcache_tmp[1230];
 static int g_pcache_dirty; /* pipelines made since the cache was last written (atomic: it is saved outside vk_lock) */
+static u64 g_pcache_used;  /* plat_ns when a pipeline last went into the cache (atomic) */
 static void pcache_note(void) {
+    __atomic_store_n(&g_pcache_used, plat_ns(), __ATOMIC_RELAXED);
     __atomic_store_n(&g_pcache_dirty, 1, __ATOMIC_RELAXED);
 }
 #if defined(SNX_TRACY)
@@ -52,17 +58,18 @@ static void pf_shader_record(const VkSh* s, const u32* spv, size_t nw, const u8*
 static u32 src_bytes(u32 mlen);
 static void pf_ship_found(VkSh* s);
 static VkSh* pf_ship_take(u64 h, int stage, const u32 mask[20], u32 len, u64 qh, u32 len_a, u64 qh_a);
-/* the channel and stage whose bound constant buffers the translator reads, for the vk_shader_get call running */
-static const GpuChannel* g_sh_ch;
+/* the draw state and stage whose bound constant buffers the translator reads, for the vk_shader_get call running */
+static const DsState* g_sh_ds;
 static int g_sh_bind;
 
 static int sh_cb_read(u32 idx, u32 off, u32* out) {
-    if (idx >= 18) return 0;
-    u64 a = g_sh_ch->cbind[g_sh_bind][idx];
-    u32 sz = g_sh_ch->cbind_size[g_sh_bind][idx];
-    u32 limit = sz ? sz : 65536;
-    if (!a || limit < 4 || off > limit - 4) return 0;
-    *out = gmem_r32(a + off);
+    if (idx >= 18 || !g_sh_ds) return 0;
+    DsCbBlock in = ds_cb_inline(g_sh_ds, g_sh_bind, idx);
+    u64 a = g_sh_ds->bind.cb_addr[g_sh_bind][idx];
+    u32 sz = g_sh_ds->bind.cb_size[g_sh_bind][idx];
+    u32 limit = in.bytes ? in.size : sz ? sz : 65536;
+    if ((!a && !in.bytes) || limit < 4 || off > limit - 4) return 0;
+    *out = in.bytes ? ds_inline_word(in, off) : gmem_r32(a + off);
     return 1;
 }
 static VkCbReader g_rec_read;
@@ -111,6 +118,8 @@ const char* vk_spirv_unavailable(const u32* spv, size_t words) {
         if (width == 2 && spv[at + 1] == 32 && !g_vk.feat.shaderClipDistance)
             return "shaderClipDistance is unavailable";
         if (width == 2 && spv[at + 1] == 35 && !g_vk.feat.sampleRateShading) return "sampleRateShading is unavailable";
+        if (width == 2 && spv[at + 1] == 55 && !g_vk.feat.shaderStorageImageReadWithoutFormat)
+            return "shaderStorageImageReadWithoutFormat is unavailable";
         if (width == 2 && spv[at + 1] == 4427 && !g_vk.has_shader_draw_parameters)
             return "shaderDrawParameters is unavailable";
         if (width == 2 && spv[at + 1] == 5055 && !g_shader_clock_scopes) return "shaderClock is unavailable";
@@ -150,10 +159,6 @@ u32* vk_translate_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si
     }
     if (result) {
         const char* reason = vk_spirv_unavailable(result, *words);
-        /* Texture uploads and render targets are single-sampled. Reject a shader whose descriptor needs MS before
-           the draw reaches vk_stage_set's null descriptor path. */
-        for (int i = 0; i < si->ntex && !reason; i++)
-            if (si->tex[i].flags & 2) reason = "multisample texture binding unavailable";
         if (reason) {
             snprintf(si->first_unsupported, sizeof si->first_unsupported, "%s", reason);
             si->unsupported = 1;
@@ -198,28 +203,8 @@ int vk_cb_reads_hold(const VkCbReads* reads, VkCbReader read) {
 
 u32 g_vk_buffer_image_slots;
 
-static struct {
-    u32 per_set[VK_POOL_TYPES];
-    u32 dynamic_cbufs, dynamic_mask;
-    VkDescriptorSetLayout split[2][4]; /* VS/FS buffers, then VS/FS samplers */
-    VkPipelineLayout compute_layout;
-} g_descriptor_pool;
-VkPipelineLayout vk_compute_playout(void) { return g_descriptor_pool.compute_layout; }
-VkDescriptorSetLayout vk_graphics_dslayout(u32 arrays, int stage, int textures) {
-    int slot = shader_vk_set(stage);
-    if (g_shader_texture_set_base && slot < 2)
-        return g_descriptor_pool.split[arrays != 0][slot + (textures ? 2 : 0)];
-    return g_vk_dslayout[arrays != 0][slot];
-}
-u32 vk_dynamic_cbuf_count(void) { return g_descriptor_pool.dynamic_cbufs; }
-int vk_dynamic_cbuf_index(u32 binding) {
-    if (binding >= 18 || !(g_descriptor_pool.dynamic_mask & (1u << binding))) return -1;
-    return __builtin_popcount(g_descriptor_pool.dynamic_mask & ((1u << binding) - 1));
-}
-
 /* descriptors of each type in one set: the binding ranges in shader.h */
 static VkDescriptorType binding_type(u32 i) {
-    if (i < 18 && (g_descriptor_pool.dynamic_mask & (1u << i))) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     if (i == SNX_VKB_SMAP) return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     if (i == SNX_VKB_TEXARRAY || i == SNX_VKB_TEXDEPTH) return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (i == SNX_VKB_TEXFUNCS || i == SNX_VKB_TEXMAP) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -230,16 +215,18 @@ static VkDescriptorType binding_type(u32 i) {
            : i < SNX_VKB_RS  ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                              : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 }
-/* Maximum descriptors actually present in a stage layout. Disabled texture arrays must not reserve hundreds of
-   thousands of unused image/sampler descriptors in every 1024-set pool. */
-
-static const VkDescriptorType descriptor_types[VK_POOL_TYPES] = {
-    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
 void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets) {
-    for (u32 k = 0; k < VK_POOL_TYPES; k++)
-        sz[k] = (VkDescriptorPoolSize){descriptor_types[k],
-            (g_descriptor_pool.per_set[k] ? g_descriptor_pool.per_set[k] : 1) * sets};
+    static const VkDescriptorType ty[VK_POOL_TYPES] = {
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
+    int k;
+    for (k = 0; k < VK_POOL_TYPES; k++) {
+        u32 n = 0;
+        u32 i;
+        for (i = 0; i < SNX_VKB_END; i++)
+            if (binding_type(i) == ty[k]) n += (i == SNX_VKB_TEXARRAY || i == SNX_VKB_TEXDEPTH) ? SNX_TEX_ARRAY : 1;
+        sz[k] = (VkDescriptorPoolSize){ty[k], n * sets};
+    }
 }
 
 VkPipelineLayout vk_playout(u32 arrays) {
@@ -248,17 +235,13 @@ VkPipelineLayout vk_playout(u32 arrays) {
     if (made) return made;
     pm_lock(&g_playout_lock);
     if (!*l) {
-        VkDescriptorSetLayout sets[7];
-        for (u32 s = 0; s < g_vk_stage_sets; s++)
-            sets[s] = g_shader_texture_set_base && s < 2 ? g_descriptor_pool.split[(arrays >> s) & 1][s]
-                                                       : g_vk_dslayout[(arrays >> s) & 1][s];
-        if (g_shader_texture_set_base)
-            for (u32 s = 0; s < 2; s++)
-                sets[g_shader_texture_set_base + s] = g_descriptor_pool.split[(arrays >> s) & 1][s + 2];
-        /* push constants: viewport/depth pc[0..3] at 0, fragment alpha test pc[4..6] and sprite T flip pc[7] at 16 */
-        VkPushConstantRange pc = {VK_PUSH_STAGES, 0, 32};
+        VkDescriptorSetLayout sets[5];
+        for (u32 s = 0; s < g_vk_stage_sets; s++) sets[s] = g_vk_dslayout[(arrays >> s) & 1][s];
+        /* push constants: viewport/depth pc[0..3], fragment alpha test pc[4..6], sprite T flip pc[7], scaled textures
+           pc[8..9] */
+        VkPushConstantRange pc = {VK_PUSH_STAGES, 0, 48};
         VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                                         .setLayoutCount = g_vk_stage_sets + (g_shader_texture_set_base ? 2 : 0),
+                                         .setLayoutCount = g_vk_stage_sets,
                                          .pSetLayouts = sets,
                                          .pushConstantRangeCount = 1,
                                          .pPushConstantRanges = &pc};
@@ -281,21 +264,6 @@ void vk_pipeline_init(void) {
                                               VK_SHADER_STAGE_GEOMETRY_BIT};
     /* the tessellation and geometry stages' sets come after the first two, where the device binds that many */
     g_vk_stage_sets = g_vk.props.limits.maxBoundDescriptorSets >= 5 ? 5 : 2;
-    g_shader_texture_set_base = g_vk.props.limits.maxBoundDescriptorSets >= g_vk_stage_sets + 2 ? g_vk_stage_sets : 0;
-    const char* split = getenv("INKYPAINT_SPLIT_TEXTURE_SETS");
-    if (split && !strcmp(split, "0")) g_shader_texture_set_base = 0;
-    LOG("vulkan: material texture descriptor sets %s\n", g_shader_texture_set_base ? "separate from draw buffers" : "shared");
-    g_descriptor_pool.dynamic_cbufs = g_vk.props.limits.maxDescriptorSetUniformBuffersDynamic / g_vk_stage_sets;
-    if (g_descriptor_pool.dynamic_cbufs > VK_DYNAMIC_CBUFS) g_descriptor_pool.dynamic_cbufs = VK_DYNAMIC_CBUFS;
-    const char* dynamic_cbufs = getenv("INKYPAINT_DYNAMIC_CBUFS");
-    if (dynamic_cbufs && !strcmp(dynamic_cbufs, "0")) g_descriptor_pool.dynamic_cbufs = 0;
-    /* Draw constants and the material/light banks change far more often than
-       bindings 1 and 2. Spend the device's limited dynamic slots on these banks. */
-    static const u32 priority[VK_DYNAMIC_CBUFS] = {0, 3, 4, 5};
-    for (u32 i = 0; i < g_descriptor_pool.dynamic_cbufs; i++)
-        g_descriptor_pool.dynamic_mask |= 1u << priority[i];
-    LOG("vulkan: %u dynamic constant-buffer bindings per shader stage (mask %x)\n",
-        g_descriptor_pool.dynamic_cbufs, g_descriptor_pool.dynamic_mask);
     for (int s = 0; s < 5; s++) {
         VkDescriptorSetLayoutBinding b[SNX_VKB_END];
         u32 count = 0;
@@ -310,69 +278,45 @@ void vk_pipeline_init(void) {
         buffer_slots -= image_slots;
         if (buffer_slots > SNX_VKB_TEXARRAY - SNX_VKB_IMGBUF) buffer_slots = SNX_VKB_TEXARRAY - SNX_VKB_IMGBUF;
         g_vk_buffer_image_slots = buffer_slots;
-        /* A compact array holds the unique handles selected by all indexed tables. SNX_FORCE_TEXTURE_ARRAYS keeps
-           them past the limits, to test a driver that reports less than it binds: MoltenVK says 16 samplers a stage
-           while its Metal argument buffers hold far more. Without the arrays, an indexed handle reads its table's
-           first element whatever the index */
-        if ((g_vk.props.limits.maxPerStageDescriptorSamplers < SH_MAXTEX + 2 * SNX_TEX_ARRAY ||
-             g_vk.props.limits.maxPerStageDescriptorSampledImages < SH_MAXTEX + 2 * SNX_TEX_ARRAY ||
-             g_vk.props.limits.maxDescriptorSetSamplers < 5 * (SH_MAXTEX + 2 * SNX_TEX_ARRAY) ||
-             g_vk.props.limits.maxDescriptorSetSampledImages < 5 * (SH_MAXTEX + 2 * SNX_TEX_ARRAY)) &&
-            !getenv("SNX_FORCE_TEXTURE_ARRAYS"))
+        /* A compact array holds the unique handles selected by all indexed tables. */
+        if (g_vk.props.limits.maxPerStageDescriptorSamplers < SH_MAXTEX + 2 * SNX_TEX_ARRAY ||
+            g_vk.props.limits.maxPerStageDescriptorSampledImages < SH_MAXTEX + 2 * SNX_TEX_ARRAY ||
+            g_vk.props.limits.maxDescriptorSetSamplers < 5 * (SH_MAXTEX + 2 * SNX_TEX_ARRAY) ||
+            g_vk.props.limits.maxDescriptorSetSampledImages < 5 * (SH_MAXTEX + 2 * SNX_TEX_ARRAY))
             g_shader_texture_arrays = 0;
         for (i = 0; i < SNX_VKB_END; i++) {
-            int image = i >= SNX_VKB_IMG && i < SNX_VKB_RS;
-            if (image && (s >= 2 || i - SNX_VKB_IMG >= image_slots)) continue; /* compute and fragment */
+            /* storage images and buffer images: compute, vertex and fragment */
+            if (i >= SNX_VKB_IMG && i < SNX_VKB_RS && (s >= 2 || i - SNX_VKB_IMG >= image_slots)) continue;
             if (i >= SNX_VKB_TEXARRAY && !g_shader_texture_arrays) continue;
-            if (i >= SNX_VKB_IMGBUF && i < SNX_VKB_TEXARRAY && (s != 0 || i - SNX_VKB_IMGBUF >= buffer_slots)) continue;
-            if (i >= SNX_VKB_IMGBUF && i < SNX_VKB_TEXARRAY) image = 1;
+            if (i >= SNX_VKB_IMGBUF && i < SNX_VKB_TEXARRAY && (s >= 2 || i - SNX_VKB_IMGBUF >= buffer_slots)) continue;
             b[count++] = (VkDescriptorSetLayoutBinding){
                 .binding = i,
                 .descriptorType = binding_type(i),
                 .descriptorCount = (i == SNX_VKB_TEXARRAY || i == SNX_VKB_TEXDEPTH) ? SNX_TEX_ARRAY : 1,
-                .stageFlags = image ? (s == 0 ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_FRAGMENT_BIT) : vis[s]};
+                .stageFlags = vis[s]};
         }
         for (int arrays = 0; arrays < 2; arrays++) {
             u32 n = count;
             while (!arrays && n && b[n - 1].binding >= SNX_VKB_TEXARRAY) n--; /* the arrays are the last bindings */
             VkDescriptorSetLayoutCreateInfo dl = {
-                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = b};
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                .flags = g_vk.has_descriptor_buffers ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0,
+                .bindingCount = n, .pBindings = b};
             if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &dl, NULL, &g_vk_dslayout[arrays][s])))
                 fatal("vulkan: cannot create shader descriptor layout");
-            if (g_shader_texture_set_base && s < 2) {
-                for (u32 textures = 0; textures < 2; textures++) {
-                    VkDescriptorSetLayoutBinding part[SNX_VKB_END];
-                    u32 npart = 0;
-                    for (u32 j = 0; j < n; j++)
-                        if ((b[j].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) == (int)textures &&
-                            (b[j].stageFlags & ~VK_SHADER_STAGE_COMPUTE_BIT)) {
-                            part[npart] = b[j];
-                            part[npart++].stageFlags &= ~VK_SHADER_STAGE_COMPUTE_BIT;
-                        }
-                    VkDescriptorSetLayoutCreateInfo info = {
-                        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                        .bindingCount = npart, .pBindings = part};
-                    if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &info, NULL,
-                            &g_descriptor_pool.split[arrays][s + textures * 2])))
-                        fatal("vulkan: cannot create material descriptor layout");
-                }
-            }
-            for (u32 k = 0; k < VK_POOL_TYPES; k++) {
-                u32 descriptors = 0;
-                for (u32 j = 0; j < n; j++)
-                    if (b[j].descriptorType == descriptor_types[k]) descriptors += b[j].descriptorCount;
-                if (descriptors > g_descriptor_pool.per_set[k]) g_descriptor_pool.per_set[k] = descriptors;
+            vk_descriptors_layout(g_vk_dslayout[arrays][s], b, n);
+            if (g_vk.has_descriptor_buffers && !s && !arrays) {
+                dl.flags = 0;
+                if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &dl, NULL, &g_vk.cs_dslayout)))
+                    fatal("vulkan: cannot create compute descriptor layout");
             }
         }
     }
     {
         VkDescriptorPoolSize n[VK_POOL_TYPES];
         vk_pool_sizes(n, 1);
-        LOG("vulkan: descriptor pools reserve %u uniform buffers, %u storage buffers, %u samplers, %u images and "
-            "%u texel buffers per set\n", n[0].descriptorCount + n[5].descriptorCount, n[1].descriptorCount, n[2].descriptorCount,
-            n[3].descriptorCount, n[4].descriptorCount);
         const VkPhysicalDeviceLimits* l = &g_vk.props.limits;
-        if (n[0].descriptorCount + n[5].descriptorCount > l->maxPerStageDescriptorUniformBuffers ||
+        if (n[0].descriptorCount > l->maxPerStageDescriptorUniformBuffers ||
             n[1].descriptorCount > l->maxPerStageDescriptorStorageBuffers ||
             n[2].descriptorCount > l->maxPerStageDescriptorSamplers ||
             n[2].descriptorCount > l->maxPerStageDescriptorSampledImages ||
@@ -381,32 +325,23 @@ void vk_pipeline_init(void) {
                 l->maxPerStageResources)
             WARN("vulkan: a stage's descriptor set (%u uniform and %u storage buffers, %u textures, %u images) is "
                  "past this GPU's per-stage limits (%u, %u, %u, %u): pipelines may fail\n",
-                 n[0].descriptorCount + n[5].descriptorCount, n[1].descriptorCount, n[2].descriptorCount, n[3].descriptorCount,
+                 n[0].descriptorCount, n[1].descriptorCount, n[2].descriptorCount, n[3].descriptorCount,
                  l->maxPerStageDescriptorUniformBuffers, l->maxPerStageDescriptorStorageBuffers,
                  l->maxPerStageDescriptorSamplers, l->maxPerStageDescriptorStorageImages);
     }
-    LOG("vulkan: indexed textures %s\n", g_shader_texture_arrays ? "through texture arrays"
-                                                                   : "read as their table's first texture (no arrays)");
-    VkPushConstantRange compute_pc = {VK_PUSH_STAGES, 0, 32};
-    VkPipelineLayoutCreateInfo compute_info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &g_vk_dslayout[0][0],
-        .pushConstantRangeCount = 1, .pPushConstantRanges = &compute_pc};
-    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &compute_info, NULL, &g_descriptor_pool.compute_layout)))
-        fatal("vulkan: cannot create compute pipeline layout");
     g_vk_playout = vk_playout(0);
+    g_vk.cs_playout = g_vk_playout;
+    if (g_vk.has_descriptor_buffers) {
+        VkPushConstantRange pc = {VK_PUSH_STAGES, 0, 48};
+        VkPipelineLayoutCreateInfo compute = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1, .pSetLayouts = &g_vk.cs_dslayout,
+            .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+        if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &compute, NULL, &g_vk.cs_playout)))
+            fatal("vulkan: cannot create compute pipeline layout");
+    } else g_vk.cs_dslayout = g_vk_dslayout[0][0];
     if (!g_vk_playout) fatal("vulkan: cannot create shader pipeline layout");
     snprintf(g_cache_dir, sizeof g_cache_dir, "%sshader_cache", g_cachedir);
     plat_mkdir(g_cache_dir);
-    /* Dynamic buffer bindings change the resource-binding ABI. Start both the
-       translated shader records and native driver libraries in a fresh namespace;
-       the earlier static-UBO cache must not seed the new pipeline layout. Preserve
-       the old files for runtimes that still use that layout. */
-    if (g_descriptor_pool.dynamic_cbufs || g_shader_texture_set_base) {
-        snprintf(g_cache_dir, sizeof g_cache_dir, "%sshader_cache/descriptors-v2-d%u-t%u", g_cachedir,
-                 g_descriptor_pool.dynamic_cbufs, g_shader_texture_set_base);
-        plat_mkdir(g_cache_dir);
-    }
-    LOG("vulkan: shader cache directory %s\n", g_cache_dir);
     snprintf(g_pcache_path, sizeof g_pcache_path, "%s/vk_pipelines.bin", g_cache_dir);
     snx_path_native(g_pcache_path);
     /* the temporary name is the process's own: two games running at once would otherwise write the same file */
@@ -426,19 +361,9 @@ void vk_pipeline_init(void) {
     if (ci.initialDataSize) LOG("vulkan: pipeline cache loaded (%zu KB)\n", ci.initialDataSize >> 10);
     plat_file_unmap(&data); /* the cache copied it, and a mapped file can't be replaced on Windows */
     /* how shaders get the console's FP32 flush to zero, settled before the reading thread translates any */
-    const char* force_soft = getenv("SNX_FORCE_SOFT_FTZ");
-    if (force_soft && force_soft[0] && strcmp(force_soft, "0")) {
-        g_vk_ftz = SH_FTZ_EMULATE;
-        LOG("vulkan: FP32 per-instruction FTZ forced by SNX_FORCE_SOFT_FTZ\n");
-    } else if (g_vk_flush_denorm) {
-        if (vk_ftz_mode()) {
-            g_vk_ftz = SH_FTZ_MODE;
-            LOG("vulkan: FP32 DenormFlushToZero execution mode verified\n");
-        } else {
-            g_vk_ftz = SH_FTZ_EMULATE;
-            WARN("vulkan: advertised FP32 DenormFlushToZero failed verification; using per-instruction FTZ\n");
-        }
-    } else if (g_vk_preserve_infnan && vk_ftz_native()) {
+    if (g_vk_flush_denorm)
+        g_vk_ftz = SH_FTZ_MODE;
+    else if (g_vk_preserve_infnan && vk_ftz_native()) {
         g_vk_ftz = SH_FTZ_NATIVE;
         LOG("vulkan: this GPU flushes FP32 subnormals as the console's FTZ instructions do, so shaders are translated "
             "without a flush of their own\n");
@@ -463,21 +388,26 @@ typedef struct {
 } ShA;
 static ShA g_sha[4096];
 
+/* the program's own bytes: what the GPU holds beside them on their pages stays there */
 static int code_hash(u64 gva, u32 len, u64* hash) {
-    u8* p = gmem_ptr(gva, len);
-    if (p) {
-        *hash = vk_hash(p, len);
-        return 1;
-    }
     u8* t = malloc(len ? len : 1);
     if (!t) return 0;
-    gmem_read(gva, t, len);
+    if (gmem_read_code_cpu(gva, t, len) < len) gmem_read_code(gva, t, len);
     *hash = vk_hash(t, len);
     free(t);
     return 1;
 }
+/* a program's SH_CODE bytes from gva, and its length: what the GPU holds past its end stays there */
+static void sh_read_code(u64 gva, u8* code, u32* len) {
+    u64 cpu = gmem_read_code_cpu(gva, code, SH_CODE);
+    vk_shader_hash(code, SH_CODE, len, sh_cb_read);
+    if (!gmem_code_cut(*len, cpu, SH_CODE)) return;
+    gmem_read_code(gva, code, SH_CODE);
+    vk_shader_hash(code, SH_CODE, len, sh_cb_read);
+}
 static int code_same(const ShA* ca, u64 gva, u32 len, u64 qh) {
-    if (!gpu_mem_dirty_since(ca->gw, gva, len) && vk_written_since(gmem_ptr(gva, len), len, ca->wseen) == 0) return 1;
+    gmem_need(gva, len); /* pending results over the code land first, as the write tracking then sees them */
+    if (!gpu_mem_dirty_since(ca->gw, gva, len) && vk_written_since(gmem_host(gva, len), len, ca->wseen) == 0) return 1;
     u64 hash;
     return code_hash(gva, len, &hash) && hash == qh;
 }
@@ -501,20 +431,31 @@ static void sh_key_info(ShaderInfo* si, int stage, const u32 mask[20], const ShX
         si->tex_dc_color_funcs = mask[9];
         si->in_unfed_mask = mask[10];
         si->early_fragment_tests = mask[11];
+        si->tex_rect_mask = mask[12] | (u64)mask[13] << 32;
+        shader_query_hint_unpack(mask + 14, si->tex_query_hint);
     } else {
         si->attr_int_mask = ints;
         si->attr_sint_mask = sints;
+        /* a vertex program's integer textures, in the words of the fragment stage's dc_funcs and unfed */
+        si->tex_int_mask = mask[9];
+        si->tex_sint_mask = mask[10];
         si->rt_int_mask = mask[4]; /* the tessellation or geometry primitive */
         si->clip_enable = mask[6];
-        memcpy(si->gp_skip_mask, mask + 12, sizeof si->gp_skip_mask);
+        if (stage == ST_GS) {
+            memcpy(si->gp_skip_mask, mask + 12, sizeof si->gp_skip_mask);
+        } else {
+            si->tex_rect_mask = mask[12] | (u64)mask[13] << 32;
+            shader_query_hint_unpack(mask + 14, si->tex_query_hint);
+        }
         if (xfb) si->xfb = *xfb;
     }
 }
 /* s for its key, from code (SH_CODE bytes: the merged program, for VertexA and VertexB) whose whole code hashes to h,
    each part with its length and hash, translated: its SPIR-V (malloc'd, nw words), the constant buffers the
    translation read through read in s->cbr. NULL when it can't be (si.first_unsupported says why). shipped: a program
-   the game ships, translated before any draw (ship_make), which fails when its translation read a constant buffer: a
-   draw's lookup checks those reads against its own buffers, which no read without them matches */
+   the game ships, translated before any draw (ship_make), which fails when its translation read a constant buffer
+   word that its own constants don't hold: a draw's lookup checks the reads against its own buffers, which a read
+   that failed never matches */
 static u32* sh_spirv(VkSh* s, const u8* code, u64 h, int stage, const u32 mask[20], u32 len, u64 qh, u32 len_a,
                      u64 qh_a, const ShXfb* xfb, VkCbReader read, int shipped, size_t* nw) {
     s->shipped = shipped;
@@ -533,48 +474,29 @@ static u32* sh_spirv(VkSh* s, const u8* code, u64 h, int stage, const u32 mask[2
     SNX_ZONE_VALUE(z_translate, *nw);
     SNX_ZONE_END(z_translate);
     for (int i = 0; i < s->si.ntex; i++) s->indexed |= (s->si.tex[i].flags & SNX_TEX_INDEXED) != 0;
-    if (spv && shipped && s->cbr.n) {
+    int unread = 0;
+    for (u32 i = 0; shipped && i < s->cbr.n; i++) unread |= !s->cbr.r[i].ok;
+    if (spv && unread) {
         free(spv);
         spv = NULL;
-        snprintf(s->si.first_unsupported, sizeof s->si.first_unsupported, "a jump table in a constant buffer");
+        snprintf(s->si.first_unsupported, sizeof s->si.first_unsupported, "a jump table outside the program constants");
     }
     if (spv && s->si.nimg) {
         u32 image_slots = g_vk.props.limits.maxPerStageDescriptorStorageImages;
         if (image_slots > g_vk.props.limits.maxDescriptorSetStorageImages)
             image_slots = g_vk.props.limits.maxDescriptorSetStorageImages;
         int needs_unformatted = 0;
-        for (int i = 0; i < s->si.nimg; i++) needs_unformatted |= s->si.img[i].kind == 0;
-        if (stage != ST_FS || (u32)s->si.nimg > image_slots ||
-            (needs_unformatted && !g_vk.feat.shaderStorageImageWriteWithoutFormat)) {
+        for (int i = 0; i < s->si.nimg; i++) needs_unformatted |= s->si.img[i].kind != 1;
+        /* a vertex program's stores need the device's vertexPipelineStoresAndAtomics */
+        if ((stage != ST_FS && (stage != ST_VS || !g_vk.feat.vertexPipelineStoresAndAtomics)) ||
+            (u32)s->si.nimg > image_slots || (needs_unformatted && !g_vk.feat.shaderStorageImageWriteWithoutFormat)) {
             free(spv);
             spv = NULL;
             snprintf(s->si.first_unsupported, sizeof s->si.first_unsupported,
-                     "fragment storage image feature or descriptor limit");
+                     "storage image stage, feature or descriptor limit");
         }
     }
     return spv;
-}
-/* SNX_SPV_DUMP=dir: each draw program's SPIR-V into dir as <hash>_<stage>_<words>.spv, to read what a costly
-   program became (vk_gpu_profile's SNX_DRAW_SPLIT names them). The files are the game's shaders: they stay local */
-static void sh_dump(u64 hash, int stage, const u32* spv, size_t nw) {
-    static const char* dir;
-    static int known;
-    if (!known) {
-        dir = getenv("SNX_SPV_DUMP");
-        known = 1;
-    }
-    if (!dir || !*dir || !spv) return;
-    char path[1024];
-    snprintf(path, sizeof path, "%s/%016llx_%d_%zu.spv", dir, (unsigned long long)hash, stage, nw);
-    FILE* f = fopen(path, "rb");
-    if (f) {
-        fclose(f);
-        return;
-    }
-    f = fopen(path, "wb");
-    if (!f) return;
-    fwrite(spv, 4, nw, f);
-    fclose(f);
 }
 /* A draw's shader (sh_spirv's arguments, and mlen, the bytes of code the translation reads): translated, its module
    made, kept in the shader file with its program. One that couldn't be translated comes back failed; NULL when out
@@ -593,19 +515,19 @@ static VkSh* sh_make(const u8* code, u32 mlen, u64 h, int stage, const u32 mask[
         if (!VK_OK(vkCreateShaderModule(g_vk.dev, &mi, NULL, &s->mod))) {
             s->failed = 1;
             snprintf(s->si.first_unsupported, sizeof s->si.first_unsupported, "vkCreateShaderModule failed");
-        } else {
-            sh_dump(h, stage, spv, nw);
+        } else
             pf_shader_record(s, spv, nw, code, src_bytes(mlen), xfb);
-        }
         free(spv);
     } else
         s->failed = 1;
     return s;
 }
-VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
-                    u32 rt_sint, u32 clip, u64 dc_color, u32 dc_funcs, u32 unfed, const ShXfb* xfb) {
+VkSh* vk_shader_get(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
+                    u32 rt_sint, u32 clip, u64 dc_color, u32 dc_funcs, u32 unfed, u64 rect, const ShXfb* xfb,
+                    const u8* query_hint) {
+    const DsPrograms* p = ds ? &ds->prog : NULL;
     pf_merge();
-    g_sh_ch = ch;
+    g_sh_ds = ds;
     g_sh_bind = stage <= ST_FS ? stage : 0;
     u32 mask[20] = {(u32)int_mask,
                     (u32)(int_mask >> 32),
@@ -618,8 +540,17 @@ VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int
                     (u32)(dc_color >> 32),
                     dc_funcs,
                     unfed};
-    if (stage == ST_FS && ch) mask[11] = ch->r3d[0x084] & 1; /* MANDATED_EARLY_Z */
-    if (stage == ST_GS && ch) memcpy(mask + 12, ch->r3d + 0x490, 8 * sizeof(u32));
+    if (stage == ST_FS && p) mask[11] = p->early_z;
+    if (stage == ST_GS && p) memcpy(mask + 12, p->gs_skip, 8 * sizeof(u32));
+    /* the rectangle textures, and the dimensions of the textures only a TXQ names (ShaderInfo.tex_query_hint,
+       3 bits a slot), in words only the geometry stage's key uses otherwise */
+    int queried = 0;
+    if (stage != ST_GS) {
+        mask[12] = (u32)rect;
+        mask[13] = (u32)(rect >> 32);
+        if (query_hint) shader_query_hint_pack(query_hint, mask + 14);
+        for (int i = 14; i < 14 + SH_QUERY_WORDS; i++) queried |= mask[i] != 0;
+    }
     /* a capture's layout, in the words only the fragment stage's key uses otherwise */
     if (stage != ST_FS && xfb) {
         u64 xh = vk_hash(xfb, sizeof *xfb);
@@ -628,23 +559,26 @@ VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int
     }
     u32 mix = (u32)vk_hash(mask, 12 * sizeof(u32));
     if (stage == ST_GS) mix ^= (u32)vk_hash(mask + 12, 8 * sizeof(u32));
+    if (stage != ST_GS && rect) mix ^= (u32)vk_hash(mask + 12, 2 * sizeof(u32));
+    if (queried) mix ^= (u32)vk_hash(mask + 14, SH_QUERY_WORDS * sizeof(u32));
     /* the set from every bit of the key, mixed by multiplying: programs are 256-byte aligned, and a shift and xor of
        their addresses left most sets unused */
     u64 hk = (gva * 0x9E3779B97F4A7C15ull) ^ (gva_a * 0xC2B2AE3D27D4EB4Full) ^ ((u64)mix << 24) ^ (u64)stage;
     ShA* set = &g_sha[(u32)((hk * 0x9E3779B97F4A7C15ull) >> 52) & 4094];
     ShA* ca = NULL;
+    u32 epoch = vk_ww_epoch(); /* before the code is checked or read */
     for (int w = 0; w < 2 && !ca; w++)
         if (set[w].s && set[w].gva == gva && set[w].gva_a == gva_a && set[w].stage == stage &&
             !memcmp(set[w].mask, mask, sizeof mask))
             ca = &set[w];
     if (ca) {
         VkSh* s = ca->s;
-	int same = (ca->epoch == g_vk_epoch && ca->shader_generation == g_vk.shader_generation) ||
+	int same = (ca->epoch == epoch && ca->shader_generation == g_vk.shader_generation) ||
 		(code_same(ca, gva, s->clen, s->qh) &&
 		 (!gva_a || code_same(ca, gva_a, s->clen_a, s->qh_a)));
-        if (same && (ca->epoch != g_vk_epoch || ca->shader_generation != g_vk.shader_generation)) {
+        if (same && (ca->epoch != epoch || ca->shader_generation != g_vk.shader_generation)) {
             ca->shader_generation = g_vk.shader_generation;
-            ca->epoch = g_vk_epoch;
+            ca->epoch = epoch;
             ca->wseen = vk_ww_now();
             ca->gw = gpu_mem_generation();
         }
@@ -655,10 +589,9 @@ VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int
     u64 gw = gpu_mem_generation();
     u8* code = malloc(SH_CODE);
     if (!code) return NULL;
-    gmem_read_code(gva, code, SH_CODE);
     u32 len, len_a = 0;
     u64 qh, qh_a = 0;
-    vk_shader_hash(code, SH_CODE, &len, sh_cb_read);
+    sh_read_code(gva, code, &len);
     qh = vk_hash(code, len);
     if (gva_a) { /* VertexA + VertexB: one merged program */
         u8* a = malloc(SH_CODE);
@@ -666,8 +599,7 @@ VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int
             free(code);
             return NULL;
         }
-        gmem_read_code(gva_a, a, SH_CODE);
-        vk_shader_hash(a, SH_CODE, &len_a, sh_cb_read);
+        sh_read_code(gva_a, a, &len_a);
         qh_a = vk_hash(a, len_a);
         u8* m = malloc(SH_CODE);
         if (!m) {
@@ -725,7 +657,7 @@ VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int
     ca->gva_a = gva_a;
     memcpy(ca->mask, mask, sizeof mask);
     ca->stage = stage;
-    ca->epoch = g_vk_epoch;
+    ca->epoch = epoch;
     ca->wseen = wseen;
     ca->gw = gw;
 	ca->shader_generation = g_vk.shader_generation;
@@ -733,10 +665,10 @@ VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int
     return s;
 }
 
-/* whether the constant buffer words s's translation read (BRX jump tables) still hold in ch's bound buffers, as
+/* whether the constant buffer words s's translation read (BRX jump tables) still hold in ds's bound buffers, as
    vk_shader_get checks them on each hit */
-int vk_shader_cb_hold(const GpuChannel* ch, const VkSh* s) {
-    g_sh_ch = ch;
+int vk_shader_cb_hold(const DsState* ds, const VkSh* s) {
+    g_sh_ds = ds;
     g_sh_bind = s->stage <= ST_FS ? s->stage : 0;
     return vk_cb_reads_hold(&s->cbr, sh_cb_read);
 }
@@ -819,7 +751,7 @@ static struct {
     int loaded;      /* the reading thread is done with the main file (lock) */
     int merged;      /* what it made is in g_shh and g_pipeh (vk_lock) */
     VkSh *sh, *sh_tail; /* its shaders, in the file's order, linked by next until merged */
-    Pipe* pipes;        /* its pipelines, linked by next until merged */
+    Pipe* pipes[PIPEH]; /* its pipelines by key hash, linked by next until merged */
     u32 nsh, npipe;
     /* The shader programs the game ships (pf_ship_pass), translated before a draw asks for them, in a file of their
        own (ship, <game>.vkshipped) that is read as they are used: a game ships thousands, and a session uses a few of
@@ -827,6 +759,10 @@ static struct {
        and the draws read the index once ship_ready says it no longer changes */
     PFile ship;
     char ship_path[1400];
+    /* the files the pass found nothing in (SHIP_NONE), kept across builds and drivers in a file of their own (scan,
+       <game>.vkscan) under the walk's version, which an update of either leaves: the ship file's are started over */
+    PFile scan;
+    char scan_path[1400];
     ShipIdx* idx; /* its shaders by hash, open addressing (icap a power of two) */
     u32 icap, nidx;
     u64* scans; /* the PF_SCAN records, scan_key's, open addressing (scap a power of two) */
@@ -874,44 +810,66 @@ static VkPipeline pipe_create(const Pipe* e) {
     memset(&ts, 0, sizeof ts);
     ts.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
     ts.patchControlPoints = k->patch;
+    /* the key's layout: none with dynamic vertex input, which the draws set */
+    const VertexLayout* l = &k->vi;
     VkVertexInputBindingDescription vb[33];
     VkVertexInputBindingDivisorDescriptionEXT dv[33];
     u32 ndv = 0;
-    for (u32 i = 0; i < k->nbind; i++) {
+    for (u32 i = 0; i < l->nbind; i++) {
         vb[i] = (VkVertexInputBindingDescription){.binding = i,
-                                                  .stride = k->bind[i].stride, /* 0: dynamic */
-                                                  .inputRate = k->bind[i].divisor ? VK_VERTEX_INPUT_RATE_INSTANCE
+                                                  .stride = l->bind[i].stride, /* 0: dynamic */
+                                                  .inputRate = l->bind[i].divisor ? VK_VERTEX_INPUT_RATE_INSTANCE
                                                                                   : VK_VERTEX_INPUT_RATE_VERTEX};
-        if (k->bind[i].divisor > 1 && g_vk.has_divisor)
-            dv[ndv++] = (VkVertexInputBindingDivisorDescriptionEXT){i, k->bind[i].divisor};
+        if (l->bind[i].divisor > 1 && g_vk.has_divisor)
+            dv[ndv++] = (VkVertexInputBindingDivisorDescriptionEXT){i, l->bind[i].divisor};
     }
     VkVertexInputAttributeDescription va[32];
-    for (u32 i = 0; i < k->nattr; i++)
-        va[i] = (VkVertexInputAttributeDescription){k->attr[i].loc, k->attr[i].binding, (VkFormat)k->attr[i].format,
-                                                    k->attr[i].offset};
+    for (u32 i = 0; i < l->nattr; i++)
+        va[i] = (VkVertexInputAttributeDescription){l->attr[i].loc, l->attr[i].binding, (VkFormat)l->attr[i].format,
+                                                    l->attr[i].offset};
     VkPipelineVertexInputDivisorStateCreateInfoEXT dvi = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT,
         .vertexBindingDivisorCount = ndv,
         .pVertexBindingDivisors = dv};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
                                                .pNext = ndv ? &dvi : NULL,
-                                               .vertexBindingDescriptionCount = k->nbind,
+                                               .vertexBindingDescriptionCount = l->nbind,
                                                .pVertexBindingDescriptions = vb,
-                                               .vertexAttributeDescriptionCount = k->nattr,
+                                               .vertexAttributeDescriptionCount = l->nattr,
                                                .pVertexAttributeDescriptions = va};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = (VkPrimitiveTopology)k->topo_class};
     VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    /* conservative rasterization overestimates, as the 3D engine's does, by the dilation asked for (in quarter pixels)
+       up to the device's most */
+    float extra = k->conservative > 1 ? (float)(k->conservative - 1) * 0.25f : 0.0f;
+    VkPipelineRasterizationConservativeStateCreateInfoEXT conservative = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+        .conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT,
+        .extraPrimitiveOverestimationSize = extra < g_vk.conservative_extra ? extra : g_vk.conservative_extra};
     VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+        .pNext = k->conservative ? &conservative : NULL,
         .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT};
     VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-                                                 .pNext = k->provoking_last ? &provoking : NULL,
+                                                 .pNext = k->provoking_last ? (void*)&provoking
+                                                          : k->conservative ? (void*)&conservative
+                                                                            : NULL,
                                                  .depthClampEnable = k->depth_clamp,
                                                  .polygonMode = (VkPolygonMode)k->polygon,
                                                  .lineWidth = 1.0f};
-    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                                               .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    /* a multisampled draw's samples: those of its targets, the ones the mask leaves, alpha to coverage and to one.
+       A program that reads its sample (SampleId) or interpolates at it is shaded per sample, as the console shades
+       it: SPIR-V's rules make that so whatever sampleShadingEnable says */
+    VkSampleMask sample_mask = ~k->sample_off;
+    VkPipelineMultisampleStateCreateInfo ms = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = k->samples ? (VkSampleCountFlagBits)k->samples : VK_SAMPLE_COUNT_1_BIT,
+        .pSampleMask = k->samples > 1 ? &sample_mask : NULL,
+        .sampleShadingEnable = k->sample_shading != 0,
+        .minSampleShading = k->sample_shading ? 1.0f : 0.0f,
+        .alphaToCoverageEnable = k->alpha_to_coverage != 0,
+        .alphaToOneEnable = k->alpha_to_one != 0};
     VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineColorBlendAttachmentState cba[8];
     int changed = 0;
@@ -955,7 +913,7 @@ static VkPipeline pipe_create(const Pipe* e) {
                                               .logicOp = k->logic_op ? (VkLogicOp)(k->logic_op - 1) : VK_LOGIC_OP_COPY,
                                               .attachmentCount = k->ncolor,
                                               .pAttachments = cba};
-    VkDynamicState dyn[21 + 2] = {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
+    VkDynamicState dyn[21 + 3] = {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
                                   VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
                                   VK_DYNAMIC_STATE_CULL_MODE,
                                   VK_DYNAMIC_STATE_FRONT_FACE,
@@ -980,8 +938,9 @@ static VkPipeline pipe_create(const Pipe* e) {
     /* without the feedback loop's dynamic state, a pipeline enables the loop with a flag (k->feedback) instead */
     if (g_vk.has_feedback_dynamic) dyn[ndyn++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
     /* the stride is set by vkCmdBindVertexBuffers2, which a draw without vertex buffers never calls: a pipeline without
-       bindings leaves it out */
-    if (k->nbind && g_vk.has_dynamic_stride) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+       bindings leaves it out. With dynamic vertex input the draw's layout holds its strides */
+    if (l->nbind && g_vk.has_dynamic_stride) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE;
+    if (g_vk.vertex_input_dynamic) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = ndyn,
                                            .pDynamicStates = dyn};
@@ -989,23 +948,28 @@ static VkPipeline pipe_create(const Pipe* e) {
     for (u32 i = 0; i < k->ncolor; i++) cf[i] = (VkFormat)k->color[i];
     /* whether the pipeline cache had it, for the stats line (core in Vulkan 1.3) */
     VkPipelineCreationFeedback made = {0};
-    /* each stage's too, which nothing reads: AMD's Windows driver for the RX 590 (Vulkan 1.3.217) crashed on a read
-       of address 0 at a game's first pipeline, and with no array a driver that writes the stages' anyway writes there */
     VkPipelineCreationFeedback stage_made[5] = {{0}};
     VkPipelineCreationFeedbackCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
                                                .pPipelineCreationFeedback = &made,
                                                .pipelineStageCreationFeedbackCount = nst,
                                                .pPipelineStageCreationFeedbacks = stage_made};
+    /* Select strict vertex bounds without enabling robustness2 globally for
+       storage/uniform buffers or compute pipelines. Per-pipeline selection
+       requires the feature to be supported, not enabled device-wide. */
+    VkPipelineRobustnessCreateInfoEXT robustness = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT,
+        .pNext = &fi,
+        .vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT};
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
-                                        .pNext = &fi,
+                                        .pNext = g_vk.has_vertex_robustness2 ? (void*)&robustness : (void*)&fi,
                                         .colorAttachmentCount = k->ncolor,
                                         .pColorAttachmentFormats = cf,
                                         .depthAttachmentFormat = (VkFormat)k->depth,
                                         .stencilAttachmentFormat = (VkFormat)k->stencil};
     VkGraphicsPipelineCreateInfo gi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
                                        .pNext = &ri,
-                                       .flags =
-                                           k->feedback ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0,
+                                       .flags = (g_vk.has_descriptor_buffers ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0) |
+                                           (k->feedback ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0),
                                        .stageCount = nst,
                                        .pStages = st,
                                        .pVertexInputState = &vi,
@@ -1048,7 +1012,7 @@ static PMutex g_pj_lock = PMUTEX_INIT;
 static PCond g_pj_work, g_pj_done;
 static Pipe *g_pj_head, *g_pj_tail; /* a draw's */
 static Pipe *g_pw_head, *g_pw_tail; /* the file's */
-static int g_pj_started, g_pj_threads;
+static int g_pj_started, g_pj_threads, g_pj_busy; /* g_pj_busy: the workers making a pipeline now */
 static void pipe_worker(void* arg) {
     (void)arg;
     SNX_THREAD_NAME("Vulkan pipelines");
@@ -1067,14 +1031,27 @@ static void pipe_worker(void* arg) {
             if (!g_pw_head) g_pw_tail = NULL;
         }
         e->queued = 0;
+        g_pj_busy++;
         pm_unlock(&g_pj_lock);
         p = pipe_make(e, 0);
         pm_lock(&g_pj_lock);
+        g_pj_busy--;
         e->p = p;
         __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
         pc_broadcast(&g_pj_done);
         pm_unlock(&g_pj_lock);
     }
+}
+void vk_pipeline_quiesce(void) {
+    if (g_pf.on) { /* the reading thread queues the file's pipelines, then may translate the shipped programs */
+        pm_lock(&g_pf.lock);
+        while (!g_pf.loaded) pc_wait(&g_pf.done, &g_pf.lock, -1);
+        pm_unlock(&g_pf.lock);
+        while (!__atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE)) plat_sleep_ns(1000000);
+    }
+    pm_lock(&g_pj_lock);
+    while (g_pj_threads && (g_pj_head || g_pw_head || g_pj_busy)) pc_wait(&g_pj_done, &g_pj_lock, -1);
+    pm_unlock(&g_pj_lock);
 }
 int vk_pipeline_worker_count(int setting, int cpus) {
     int n = cpus - 2;
@@ -1284,19 +1261,16 @@ VkPipelineCache vk_pipeline_cache(void) {
     pcache_note();
     return g_pcache;
 }
-/* Native cache extraction shares the driver's lock with compilation. Save at exit, serialized with any other
-   exiting thread; shader/source records are appended separately as they are discovered. */
+/* writes the pipeline cache when pipelines were made since the last write. Asked every few seconds and at exit (the
+   renderer's save), outside vk_lock: the driver synchronizes the cache itself. The driver holds the cache's lock while
+   it copies the cache out, so a pipeline made meanwhile waits for the whole copy, and the copies came every five seconds
+   while pipelines were being made: a pipeline once waited 3.2 s with recording stopped behind it. So the asking every
+   few seconds writes it only after PCACHE_QUIET_NS without a new pipeline, and at exit it is written regardless. Saves
+   one at a time, so the one at exit waits for one in progress to finish its file before the process ends */
+#define PCACHE_QUIET_NS 20000000000ull
 static PMutex g_psave = PMUTEX_INIT;
-static u64 pcache_fill(void* data, u64 size, void* arg) {
-    size_t n = (size_t)size;
-    (void)arg;
-    return vkGetPipelineCacheData(g_vk.dev, g_pcache, &n, data) == VK_SUCCESS ? (u64)n : 0;
-}
 void vk_pipeline_save(int at_exit) {
-    /* Cache extraction takes the driver's cache lock even on a background thread. A newly encountered pipeline
-       then waits behind the entire gigabyte snapshot. Persist native binaries only after play has stopped; the
-       runtime's shader/source records are already appended as they are discovered. */
-    if (!at_exit) return;
+    if (!at_exit && plat_ns() - __atomic_load_n(&g_pcache_used, __ATOMIC_RELAXED) < PCACHE_QUIET_NS) return;
     pm_lock(&g_psave);
     /* the shipped file's shaders the draws found, when that changed: nidx is settled once ship_ready */
     if (__atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE) && g_pf.nidx) {
@@ -1312,15 +1286,20 @@ void vk_pipeline_save(int at_exit) {
         return;
     }
     size_t n = 0;
-    u64 began = plat_ns();
-    /* MoltenVK caches can exceed a gigabyte. Filling a shared file mapping lets the OS write/reclaim those pages
-       directly instead of allocating and touching another gigabyte of private heap beside the driver's copy. */
-    int ok = vkGetPipelineCacheData(g_vk.dev, g_pcache, &n, NULL) == VK_SUCCESS && n &&
-             !plat_file_write_mapped(g_pcache_tmp, n, pcache_fill, NULL) &&
-             !plat_replace_file(g_pcache_tmp, g_pcache_path);
-    if (!ok) __atomic_store_n(&g_pcache_dirty, 1, __ATOMIC_RELAXED); /* including VK_INCOMPLETE: try on a later save */
-    LOG("vulkan: pipeline cache %s (%zu MiB, %llu ms)\n", ok ? "saved" : "save deferred", n >> 20,
-        (unsigned long long)((plat_ns() - began) / 1000000ull));
+    void* d = NULL;
+    if (vkGetPipelineCacheData(g_vk.dev, g_pcache, &n, NULL) == VK_SUCCESS && n) d = malloc(n);
+    if (d && vkGetPipelineCacheData(g_vk.dev, g_pcache, &n, d) == VK_SUCCESS) {
+        FILE* f = fopen(g_pcache_tmp, "wb");
+        if (f) {
+            int ok = fwrite(d, 1, n, f) == n;
+            if (fclose(f)) ok = 0;
+            if (ok)
+                plat_replace_file(g_pcache_tmp, g_pcache_path); /* the old cache stays whole until this */
+            else
+                remove(g_pcache_tmp);
+        }
+    }
+    free(d);
     pm_unlock(&g_psave);
 }
 
@@ -1431,7 +1410,6 @@ static VkSh* sh_from_record(const PfShader* r, const u32* cbr, const u32* spv) {
     s->clen_a = r->clen_a;
     s->qh_a = r->qh_a;
     for (int i = 0; i < s->si.ntex; i++) s->indexed |= (s->si.tex[i].flags & SNX_TEX_INDEXED) != 0;
-    sh_dump(s->hash, s->stage, spv, r->nspv);
     s->mod = vk_module_spv(spv, r->nspv);
     if (!s->mod) {
         free(s->cbr.r);
@@ -1478,7 +1456,6 @@ static u64 pf_load_source(void* ctx, const PfSource* r, const u32* cbr, const u8
                    &nw);
     g_replay = NULL;
     if (!spv || vk_spirv_unavailable(spv, nw) || !(s->mod = vk_module_spv(spv, nw))) goto fail;
-    sh_dump(s->hash, s->stage, spv, nw);
     pf_shader_into(&g_pf.file, s, mod_bits(s->mod), spv, nw, window, r->ncode, xfb);
     free(spv);
     free(window);
@@ -1511,8 +1488,9 @@ static int pf_key_holds(const PipeKey* k) {
         if (sh->indexed) arrays |= 1u << shader_vk_set(sh->stage);
         if (i == 0) in = sh->si.in_mask;
     }
-    for (u32 i = 0; i < k->nattr; i++) attrs |= 1u << k->attr[i].loc;
-    return arrays == k->arrays && attrs == in;
+    for (u32 i = 0; i < k->vi.nattr; i++) attrs |= 1u << k->vi.attr[i].loc;
+    /* with dynamic vertex input a key holds no layout, which the draws give */
+    return arrays == k->arrays && (g_vk.vertex_input_dynamic ? !k->vi.nattr && !k->vi.nbind : attrs == in);
 }
 /* on the reading thread: a pipeline of the file, whose shaders were made, queued to the workers behind the draws'. In
    a file being rebuilt it is recorded in the new one, whose shader records its modules have */
@@ -1522,7 +1500,7 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
     p = calloc(1, sizeof *p);
     if (!p) return;
     memcpy(&p->k, key, sizeof p->k);
-    if (p->k.nattr > 32 || p->k.nbind > 33 || p->k.ncolor > 8) { /* pipe_create's arrays */
+    if (p->k.vi.nattr > 32 || p->k.vi.nbind > 33 || p->k.ncolor > 8) { /* pipe_create's arrays */
         free(p);
         return;
     }
@@ -1536,7 +1514,8 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
         return;
     }
     p->h = vk_hash(&p->k, sizeof p->k);
-    for (Pipe* q = g_pf.pipes; q; q = q->next) /* the file has it twice */
+    u32 bucket = (u32)(p->h ^ (p->h >> 32)) & (PIPEH - 1);
+    for (Pipe* q = g_pf.pipes[bucket]; q; q = q->next) /* the file has it twice */
         if (q->h == p->h && !memcmp(&q->k, &p->k, sizeof p->k)) {
             free(p);
             return;
@@ -1553,8 +1532,8 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
     }
     pipe_queue(p, 2);
     pm_unlock(&g_pj_lock);
-    p->next = g_pf.pipes; /* the workers don't use next */
-    g_pf.pipes = p;
+    p->next = g_pf.pipes[bucket]; /* the workers don't use next */
+    g_pf.pipes[bucket] = p;
     g_pf.npipe++;
 }
 
@@ -1565,11 +1544,14 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
 /* The file's key: whatever changes the SPIR-V translation makes or what a PipeKey means. First its guest part, which
    the PF_SOURCE and PF_PIPE records depend on (pf_open): the device; the features and limits the translator,
    vk_shader_get and pipe_create consult; the sizes of what those records hold whole. Then the rest, which only the
-   SPIR-V and ShaderInfo of the PF_SHADER records depend on: GPU source/compiler inputs and the driver. Ad-hoc
-   signing and unrelated runtime/launcher rebuilds do not invalidate the shaders. The guest length goes in *guest */
+   SPIR-V and ShaderInfo of the PF_SHADER records depend on: the build (commit, compiler, host), and for a tree with
+   changes, which has one commit for every build of it, the runtime's own file; the driver. The guest part's length
+   goes in *guest */
 static void pf_key(char* out, size_t n, size_t* guest) {
     const VkPhysicalDeviceProperties* d = &g_vk.props;
-    char uuid[33];
+    const char* commit = snx_build_commit();
+    size_t len = strlen(commit);
+    char exe[64] = "", uuid[33];
     u32 caps[] = {(u32)g_vk.has_divisor,
                   (u32)g_vk.has_dynamic_stride,
                   (u32)g_vk.has_shader_draw_parameters,
@@ -1582,33 +1564,45 @@ static void pf_key(char* out, size_t n, size_t* guest) {
                   (u32)g_shader_float16,
                   (u32)g_shader_tessellation,
                   (u32)g_shader_clock_scopes,
-                  (u32)g_shader_structured_reconverges,
-                  (u32)g_shader_no_contraction,
-                  (u32)g_shader_fast_math_default,
-                  (u32)g_shader_loop_limit,
                   (u32)g_vk_flush_denorm,
                   (u32)g_vk_preserve_infnan,
                   (u32)g_vk_preserve_infnan64,
                   (u32)g_vk_subgroup_stages,
                   (u32)g_vk.has_provoking_last,
+                  (u32)g_vk.has_conservative,
                   g_vk_stage_sets,
                   g_vk_buffer_image_slots,
-                  g_descriptor_pool.dynamic_mask,
-                  g_shader_texture_set_base,
                   d->limits.maxPerStageDescriptorStorageImages,
-                  d->limits.maxDescriptorSetStorageImages};
+                  d->limits.maxDescriptorSetStorageImages,
+                  (u32)g_vk.vertex_input_dynamic};
+    /* the last word, dynamic vertex input, only where it is on: its keys hold no vertex layout (PipeKey.vi), and the
+       files of every device without it keep the key they have */
+    size_t ncaps = sizeof caps / sizeof *caps - !g_vk.vertex_input_dynamic;
+    /* a tree with changes builds under one commit name: the runtime's own bytes tell those builds apart. Not its
+       modification time, which a copy of the same runtime (each game has one) changes */
+    if (len >= 6 && !strcmp(commit + len - 6, "-dirty")) {
+        char* self = snx_executable("scarletnx");
+        PFileMap m;
+        if (self && !plat_file_map(&m, self) && m.data) {
+            snprintf(exe, sizeof exe, " exe=%016llx", (unsigned long long)vk_hash(m.data, (size_t)m.size));
+            plat_file_unmap(&m);
+        }
+        free(self);
+    }
     for (int i = 0; i < 16; i++) snprintf(uuid + 2 * i, 3, "%02x", d->pipelineCacheUUID[i]);
-    int g = snprintf(out, n, "guest=%d gpu=%04x:%04x features=%016llx caps=%016llx sizes=%u,%u,%u,%u;",
-                     PF_GUEST_VERSION, d->vendorID, d->deviceID,
-                     (unsigned long long)vk_hash(&g_vk.feat, sizeof g_vk.feat),
-                     (unsigned long long)vk_hash(caps, sizeof caps), (unsigned)sizeof(PipeKey),
-                     (unsigned)sizeof(PfSource), (unsigned)sizeof(PfPipe), (unsigned)sizeof(ShXfb));
+    int g =
+        snprintf(out, n, "guest=%d gpu=%04x:%04x features=%016llx caps=%016llx sizes=%u,%u,%u,%u;", PF_GUEST_VERSION,
+                 d->vendorID, d->deviceID, (unsigned long long)vk_hash(&g_vk.feat, sizeof g_vk.feat),
+                 (unsigned long long)vk_hash(caps, ncaps * sizeof *caps), (unsigned)sizeof(PipeKey),
+                 (unsigned)sizeof(PfSource), (unsigned)sizeof(PfPipe), (unsigned)sizeof(ShXfb));
     *guest = g > 0 && (size_t)g < n ? (size_t)g : 0;
     if (*guest)
-        snprintf(out + *guest, n - *guest, " gpu-source=%s driver=%u api=%u uuid=%s ftz=%d sizes=%u,%u", SNX_SHADER_CACHE_BUILD,
-                 d->driverVersion, d->apiVersion, uuid, g_vk_ftz, (unsigned)sizeof(ShaderInfo),
-                 (unsigned)sizeof(PfShader));
+        snprintf(out + *guest, n - *guest, " %s%s driver=%u api=%u uuid=%s ftz=%d quad=%d sizes=%u,%u vertex_bounds=%d",
+                 snx_build_info(), exe, d->driverVersion, d->apiVersion, uuid, g_vk_ftz, g_shader_quad,
+                 (unsigned)sizeof(ShaderInfo), (unsigned)sizeof(PfShader), g_vk.has_vertex_robustness2);
 }
+
+void vk_pipeline_file_key(char* out, size_t n, size_t* guest) { pf_key(out, n, guest); }
 
 /* ---- the shaders of the programs the game ships (gpu/shipped_pass.c finds them), translated before a draw asks */
 #define SHIP_MAX (4ull << 30) /* the shipped file's limit: one game's 2,700 programs made 245 MB of SPIR-V */
@@ -1700,40 +1694,61 @@ static int ship_key_only_clip(const u32 mask[20]) {
         if (i != 6 && mask[i]) return 0;
     return 1;
 }
-/* a shader record of the shipped file (len bytes at p) into r, and its SPIR-V: NULL unless sh_from_record can make it
-   (no constant buffer reads, a stage a draw binds, its words within it). They are 8-byte aligned in the view: a
-   record, its header and its fixed part are multiples of 8 */
-static const u32* ship_record(const u8* p, u32 len, PfShader* r) {
+/* a shader record of the shipped file (len bytes at p) into r, its constant buffer reads (*cbr, the program's own
+   constants that its jump tables were read from) and its SPIR-V: NULL unless sh_from_record can make it (a stage a
+   draw binds, its words within it). They are 8-byte aligned in the view: a record, its header and its fixed part are
+   multiples of 8 */
+static const u32* ship_record(const u8* p, u32 len, PfShader* r, const u32** cbr) {
     if (!p || len < sizeof *r) return NULL;
     memcpy(r, p, sizeof *r);
-    if (r->ncbr || r->stage > ST_FS || r->nspv < 5 || (u64)r->nspv * 4 > len - sizeof *r) return NULL;
-    return (const u32*)(const void*)(p + sizeof *r);
+    if (r->stage > ST_FS || r->nspv < 5 || (u64)r->ncbr * 16 + (u64)r->nspv * 4 > len - sizeof *r) return NULL;
+    *cbr = (const u32*)(const void*)(p + sizeof *r);
+    return (const u32*)(const void*)(p + sizeof *r + (size_t)r->ncbr * 16);
 }
 /* on the reading thread: a record of the shipped file, into the index (a shader) or the scans' set */
 static void pf_ship_rec(void* ctx, u32 type, const u8* p, u32 len, u64 at) {
     PfShader r;
+    const u32* cbr;
     (void)ctx;
     if (type == PF_SCAN && len == 16) {
         u64 w[2];
         memcpy(w, p, sizeof w);
         scan_add(w[0], w[1]);
-    } else if (type == PF_SHADER && ship_record(p, len, &r) && ship_key_only_clip(r.mask))
+    } else if (type == PF_SHADER && ship_record(p, len, &r, &cbr) && ship_key_only_clip(r.mask))
         idx_add(r.hash, (int)r.stage, r.mask[6], r.clen, r.qh, r.clen_a, r.qh_a, at);
+    else if (type == PF_ZSHADER && len >= sizeof r) { /* its PfShader as it is: the rest is unpacked once a draw asks */
+        memcpy(&r, p, sizeof r);
+        if (r.stage <= ST_FS && ship_key_only_clip(r.mask))
+            idx_add(r.hash, (int)r.stage, r.mask[6], r.clen, r.qh, r.clen_a, r.qh_a, at);
+    }
 }
-/* the shipped file's record that starts at at, into r, its check and its SPIR-V: NULL when it isn't one */
-static const u32* ship_payload(u64 at, PfShader* r, u64* check) {
+/* on the reading thread: a record of the scan file, into the scans' set */
+static void pf_scan_rec(void* ctx, u32 type, const u8* p, u32 len, u64 at) {
+    u64 w[2];
+    (void)ctx;
+    (void)at;
+    if (type != PF_SCAN || len != sizeof w) return;
+    memcpy(w, p, sizeof w);
+    if (w[0] == SHIP_NONE) scan_add(w[0], w[1]);
+}
+/* the shipped file's record that starts at at, into r, its check, its reads and its SPIR-V: NULL when it isn't one.
+   A packed one's are in *owned, for the caller to free once the module is made */
+static const u32* ship_payload(u64 at, PfShader* r, u64* check, const u32** cbr, u8** owned) {
     u32 n = 0;
-    const u8* p = pf_payload(&g_pf.ship, at, &n, check);
-    return ship_record(p, n, r);
+    const u8* p = pf_payload(&g_pf.ship, at, &n, check, owned);
+    return ship_record(p, n, r, cbr);
 }
 /* on the reading thread: a PF_SHIPREF of the main file, a shader of the shipped file that an earlier run's draw found,
    made into a module as the main file's own shaders are */
 static u64 pf_load_shipref(void* ctx, u64 at, u64 check) {
     PfShader r;
     u64 c = 0;
-    const u32* spv = ship_payload(at, &r, &c);
-    VkSh* s = spv && c == check ? sh_from_record(&r, NULL, spv) : NULL;
+    u8* owned;
+    const u32* cbr;
+    const u32* spv = ship_payload(at, &r, &c, &cbr, &owned);
+    VkSh* s = spv && c == check ? sh_from_record(&r, cbr, spv) : NULL;
     (void)ctx;
+    free(owned); /* sh_from_record copied the reads */
     if (!s) return 0;
     pf_sh_append(s);
     return mod_bits(s->mod);
@@ -1741,35 +1756,47 @@ static u64 pf_load_shipref(void* ctx, u64 at, u64 check) {
 /* A draw's shader the game ships, from the shipped file (vk_shader_get, after the tables had none, vk_lock), once the
    pass is done with it (ship_ready): a key of zeros but its clip word, the way the pass translated it (ship_clip). Its
    record is made into a module now, and named in the main file by a PF_SHIPREF, so that the pipelines made with it
-   are kept too. NULL when the file has none */
+   are kept too. One whose jump tables the pass read from the program's constants is taken only while the draw's
+   constant buffer 1 holds the same words, as every shader with reads is. NULL when the file has none */
 static VkSh* pf_ship_take(u64 h, int stage, const u32 mask[20], u32 len, u64 qh, u32 len_a, u64 qh_a) {
     const ShipIdx* e;
-    const u32* spv;
+    const u32 *spv, *cbr;
     PfShader r;
     u64 check = 0;
+    u8* owned;
     VkSh* s;
     if (!g_pf.on || !__atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE) || !ship_key_only_clip(mask) ||
         !(e = idx_slot(h, stage, mask[6], len, qh, len_a, qh_a)) || !e->at)
         return NULL;
-    spv = ship_payload(e->at, &r, &check);
+    spv = ship_payload(e->at, &r, &check, &cbr, &owned);
     /* the record there is the one indexed, unless another process rewrote the file before it was mapped again */
-    if (!spv || r.hash != h || r.stage != (u32)stage || r.clen != len || r.qh != qh || r.clen_a != len_a ||
-        r.qh_a != qh_a || memcmp(r.mask, mask, sizeof r.mask))
-        return NULL;
-    s = sh_from_record(&r, NULL, spv);
+    s = !spv || r.hash != h || r.stage != (u32)stage || r.clen != len || r.qh != qh || r.clen_a != len_a ||
+                r.qh_a != qh_a || memcmp(r.mask, mask, sizeof r.mask)
+            ? NULL
+            : sh_from_record(&r, cbr, spv);
+    free(owned); /* sh_from_record copied the reads */
     if (!s) return NULL;
+    if (!vk_cb_reads_hold(&s->cbr, sh_cb_read)) {
+        vkDestroyShaderModule(g_vk.dev, s->mod, NULL);
+        free(s->cbr.r);
+        free(s);
+        return NULL;
+    }
     pf_shipref(&g_pf.file, mod_bits(s->mod), e->at, check);
     pf_ship_found(s);
     return s;
 }
 
-/* What the pass hands each program to (a ShipSink's, on the reading thread). No constant buffer is read: a program
-   without a draw has none, and a translation that reads one fails (sh_spirv's shipped) */
-static int ship_no_read(u32 idx, u32 off, u32* out) {
-    (void)idx;
-    (void)off;
-    (void)out;
-    return 0;
+/* What the pass hands each program to (a ShipSink's, on the reading thread). A program without a draw has no constant
+   buffer but its own constants, which its draws bind as buffer 1 (shipped_programs finds them in a BNSH): the
+   compiler's jump tables of BRX are read from them, and a translation that reads anything else fails (sh_spirv's
+   shipped). g_ship_consts: the constants of the program the pass translates now, the reading thread's alone */
+static const u8* g_ship_consts;
+static size_t g_ship_nconsts;
+static int ship_read(u32 idx, u32 off, u32* out) {
+    if (idx != 1 || g_ship_nconsts < 4 || off > g_ship_nconsts - 4) return 0;
+    *out = snx_ld_le32(g_ship_consts + off);
+    return 1;
 }
 /* SH_CODE bytes from p (avail of them), as vk_shader_get reads a program from guest memory: zeros past them */
 static u8* ship_window(const u8* p, size_t avail) {
@@ -1790,7 +1817,7 @@ static int ship_make(const u8* code, u64 h, int stage, u32 len, u64 qh, u32 len_
     mask[6] = ship_clip(stage);
     e = idx_slot(h, stage, mask[6], len, qh, len_a, qh_a);
     if (e && e->at) return SHIP_KNOWN;
-    u32* spv = sh_spirv(&s, code, h, stage, mask, len, qh, len_a, qh_a, NULL, ship_no_read, 1, &nw);
+    u32* spv = sh_spirv(&s, code, h, stage, mask, len, qh, len_a, qh_a, NULL, ship_read, 1, &nw);
     int translated = spv != NULL;
     if (spv) at = pf_shader_into(&g_pf.ship, &s, 0, spv, nw, NULL, 0, NULL);
     free(spv);
@@ -1818,7 +1845,7 @@ static int ship_dual(const u8* sph, size_t avail) {
     int rc = SHIP_SKIPPED;
     u64 qh_a;
     if (!a) return SHIP_LACKED;
-    vk_shader_hash(a, SH_CODE, &len_a, ship_no_read);
+    vk_shader_hash(a, SH_CODE, &len_a, ship_read);
     qh_a = vk_hash(a, len_a);
     for (at = ((size_t)len_a + 255) & ~(size_t)255; at < SH_CODE && avail >= 0x50 && at <= avail - 0x50; at += 256)
         if (shipped_sph_stage(sph + at) == ST_VS) break;
@@ -1828,9 +1855,9 @@ static int ship_dual(const u8* sph, size_t avail) {
         if (!b || !m)
             rc = SHIP_LACKED;
         else {
-            vk_shader_hash(b, SH_CODE, &len, ship_no_read);
-            if (sh_merge_dual(a, b, m, ship_no_read)) {
-                u64 h = vk_shader_hash(m, SH_CODE, &mlen, ship_no_read);
+            vk_shader_hash(b, SH_CODE, &len, ship_read);
+            if (sh_merge_dual(a, b, m, ship_read)) {
+                u64 h = vk_shader_hash(m, SH_CODE, &mlen, ship_read);
                 rc = ship_make(m, h, ST_VS, len, vk_hash(b, len), len_a, qh_a);
             }
         }
@@ -1840,18 +1867,21 @@ static int ship_dual(const u8* sph, size_t avail) {
     free(a);
     return rc;
 }
-static int ship_program(void* ctx, const u8* sph, size_t avail, int stage) {
+static int ship_program(void* ctx, const u8* sph, size_t avail, int stage, const u8* consts, size_t nconsts) {
     u8* code;
     u32 len;
     u64 h;
     int rc;
     (void)ctx;
+    /* a VertexA and its VertexB share one code area, whose constants the draws bind for the vertex stage */
+    g_ship_consts = consts;
+    g_ship_nconsts = nconsts;
     if (stage == SHIPPED_VERTEX_A) return ship_dual(sph, avail);
     /* their keys hold the draw's state (geometry's input primitive and passthrough words, the evaluation's domain), so
        no key made without a draw is one a draw asks for */
     if (stage == ST_GS || stage == ST_TES) return SHIP_SKIPPED;
     if (!(code = ship_window(sph, avail))) return SHIP_LACKED;
-    h = vk_shader_hash(code, SH_CODE, &len, ship_no_read);
+    h = vk_shader_hash(code, SH_CODE, &len, ship_read);
     rc = ship_make(code, h, stage, len, vk_hash(code, len), 0, 0);
     free(code);
     return rc;
@@ -1862,7 +1892,7 @@ static int ship_scanned(void* ctx, u32 what, u64 id) {
 }
 static void ship_mark(void* ctx, u32 what, u64 id) {
     (void)ctx;
-    pf_scan(&g_pf.ship, what, id);
+    pf_scan(what == SHIP_NONE ? &g_pf.scan : &g_pf.ship, what, id);
     scan_add(what, id);
 }
 /* the shipped file takes no more (a write failed, or it is full): the pass's translations would be thrown away. The
@@ -1889,9 +1919,14 @@ static void pf_ship_pass(void) {
     if (g_pf.ship.f && g_pf.ship.size + PF_REC + sizeof(PfShader) + 32 > (g_pf.ship.max ? g_pf.ship.max : PF_MAX))
         LOG("vulkan: %s is full, so the game's own shaders aren't looked for\n", g_pf.ship_path);
     else if (g_pf.ship.f) {
+        char key[64];
+        snprintf(key, sizeof key, "walk=%s", ship_walk_version());
+        pf_open_mapped(&g_pf.scan, g_pf.scan_path, key, pf_scan_rec, NULL);
+        pf_unseal(&g_pf.scan);
         __atomic_store_n(&g_pf.scanning, 1, __ATOMIC_RELAXED);
         int rc = ship_walk(&sink, &g_pf.progress, g_settings.prepare_shaders == 2);
         __atomic_store_n(&g_pf.scanning, 0, __ATOMIC_RELAXED);
+        pf_close(&g_pf.scan);
         LOG("vulkan: the game's own shaders: %u translated new, %u in %s, in %llu ms%s\n",
             __atomic_load_n(&g_pf.ship_new, __ATOMIC_RELAXED), g_pf.nidx, g_pf.ship_path,
             (unsigned long long)((plat_ns() - t0) / 1000000),
@@ -1941,6 +1976,8 @@ static void pf_load(void* arg) {
     SNX_ZONE(z_load, "pipeline file load");
     pf_key(key, sizeof key, &guest);
     g_pf.ship.max = SHIP_MAX;
+    g_pf.ship.pack = g_settings.compress_prepared_shaders ? PF_PACK_SHADERS : 0;
+    g_pf.file.pack = g_settings.compress_shader_cache ? PF_PACK_UNITS : 0;
     pf_open_mapped(&g_pf.ship, g_pf.ship_path, key, pf_ship_rec, NULL);
     pf_open(&g_pf.file, g_pf.path, key, guest, &load, loaded);
     LOG("vulkan: %u shaders and %u pipelines of earlier runs loaded from %s in %llu ms, the pipelines to be made in "
@@ -1964,6 +2001,7 @@ static void pf_load_thread(void* arg) {
 static void pf_start_load(void) {
     pm_init(&g_pf.file.lock);
     pm_init(&g_pf.ship.lock);
+    pm_init(&g_pf.scan.lock);
     pm_init(&g_pf.note_lock);
     pm_init(&g_pf.lock);
     pc_init(&g_pf.done);
@@ -1976,8 +2014,10 @@ static void pf_start_load(void) {
     null_fs(); /* made here, before the reading thread uses it */
     snprintf(g_pf.path, sizeof g_pf.path, "%s/%s.vkshaders", g_cache_dir, g_exename);
     snprintf(g_pf.ship_path, sizeof g_pf.ship_path, "%s/%s.vkshipped", g_cache_dir, g_exename);
+    snprintf(g_pf.scan_path, sizeof g_pf.scan_path, "%s/%s.vkscan", g_cache_dir, g_exename);
     snx_path_native(g_pf.path);
     snx_path_native(g_pf.ship_path);
+    snx_path_native(g_pf.scan_path);
     if (g_settings.prepare_shaders) ship_snapshot(); /* before the game's first thread writes its data */
     /* the translator's recursion wants the GPU thread's stack */
     if (plat_thread(pf_load_thread, &g_pf, (size_t)16 << 20)) pf_load(NULL); /* no thread: read here */
@@ -2002,12 +2042,12 @@ static void pf_merge(void) {
         g_shh[s->hash & 1023] = s;
     }
     g_pf.sh_tail = NULL;
-    while ((p = g_pf.pipes) != NULL) {
-        u32 b = (u32)(p->h ^ (p->h >> 32)) & (PIPEH - 1);
-        g_pf.pipes = p->next;
-        p->next = g_pipeh[b];
-        g_pipeh[b] = p;
-    }
+    for (u32 b = 0; b < PIPEH; b++)
+        while ((p = g_pf.pipes[b]) != NULL) {
+            g_pf.pipes[b] = p->next;
+            p->next = g_pipeh[b];
+            g_pipeh[b] = p;
+        }
 }
 void vk_pipeline_prewarm_stats(u64* made, u64* hits, u64* left) {
     *made = __atomic_load_n(&g_pf.made, __ATOMIC_RELAXED);

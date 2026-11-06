@@ -23,19 +23,25 @@ static struct {
     PVOID(WINAPI* alloc2)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     PVOID(WINAPI* map3)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
     BOOL(WINAPI* unmap2)(HANDLE, PVOID, ULONG);
-    int looked;
-} g_host;
+    INIT_ONCE looked;
+} g_host = {.looked = INIT_ONCE_STATIC_INIT};
 
-static bool calls(void) {
-    if (!g_host.looked) {
-        HMODULE k = GetModuleHandleW(L"kernelbase.dll");
-        g_host.looked = 1;
-        if (k) {
-            *(FARPROC*)&g_host.alloc2 = GetProcAddress(k, "VirtualAlloc2");
-            *(FARPROC*)&g_host.map3 = GetProcAddress(k, "MapViewOfFile3");
-            *(FARPROC*)&g_host.unmap2 = GetProcAddress(k, "UnmapViewOfFile2");
-        }
+/* the first caller looks the calls up and any other waits for it: a thread must never see the lookup begun and its
+   result not yet stored, which would read as a host with no views */
+static BOOL CALLBACK look(PINIT_ONCE once, PVOID parameter, PVOID* context) {
+    HMODULE k = GetModuleHandleW(L"kernelbase.dll");
+    (void)once;
+    (void)parameter;
+    (void)context;
+    if (k) {
+        *(FARPROC*)&g_host.alloc2 = GetProcAddress(k, "VirtualAlloc2");
+        *(FARPROC*)&g_host.map3 = GetProcAddress(k, "MapViewOfFile3");
+        *(FARPROC*)&g_host.unmap2 = GetProcAddress(k, "UnmapViewOfFile2");
     }
+    return TRUE;
+}
+static bool calls(void) {
+    InitOnceExecuteOnce(&g_host.looked, look, NULL, NULL);
     return g_host.alloc2 && g_host.map3 && g_host.unmap2;
 }
 static DWORD protection(unsigned permissions) {
@@ -47,7 +53,7 @@ size_t snx_host_page(void) {
     return calls() ? info.dwPageSize : 0;
 }
 bool snx_host_memory_new(SnxHostMemory* m, uint64_t size) {
-    memset(m, 0, sizeof *m);
+    *m = (SnxHostMemory){0};
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT, (DWORD)(size >> 32),
                                         (DWORD)size, NULL);
     if (!section) return false;
@@ -63,7 +69,18 @@ bool snx_host_memory_new(SnxHostMemory* m, uint64_t size) {
 void snx_host_memory_free(SnxHostMemory* m) {
     if (m->view) UnmapViewOfFile(m->view);
     if (m->handle) CloseHandle((HANDLE)m->handle);
-    memset(m, 0, sizeof *m);
+    *m = (SnxHostMemory){0};
+}
+bool snx_host_memory_fill(const SnxHostMemory* m, const void* bytes) {
+    void* view = MapViewOfFile((HANDLE)m->handle, FILE_MAP_ALL_ACCESS, 0, 0, (SIZE_T)m->size);
+    if (!view) return false;
+    memcpy(view, bytes, (size_t)m->size);
+    UnmapViewOfFile(view);
+    return true;
+}
+void snx_host_memory_close(SnxHostMemory* m) {
+    if (m->handle) CloseHandle((HANDLE)m->handle);
+    *m = (SnxHostMemory){0};
 }
 unsigned char* snx_host_reserve(uint64_t size) {
     if (!calls()) return NULL;
@@ -71,6 +88,7 @@ unsigned char* snx_host_reserve(uint64_t size) {
                          NULL, 0);
 }
 void snx_host_release(unsigned char* base, uint64_t size) {
+    if (!calls()) return;
     /* a view, a commit and a placeholder are each an allocation of their own: each goes alone */
     for (uint64_t at = 0; at < size;) {
         MEMORY_BASIC_INFORMATION info;
@@ -100,6 +118,7 @@ bool snx_host_map(const SnxHostMemory* m, unsigned char* base, uint64_t at, uint
     return true;
 }
 bool snx_host_commit(unsigned char* base, uint64_t at, uint64_t size) {
+    if (!calls()) return false;
     VirtualFree(base + at, (SIZE_T)size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER); /* split out: fails when it is one */
     return g_host.alloc2(GetCurrentProcess(), base + at, (SIZE_T)size,
                          MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) != NULL;
@@ -128,12 +147,14 @@ size_t snx_host_page(void) {
     return page > 0 ? (size_t)page : 0;
 }
 bool snx_host_memory_new(SnxHostMemory* m, uint64_t size) {
-    memset(m, 0, sizeof *m);
+    *m = (SnxHostMemory){0};
     int fd = -1;
 #if defined(__linux__) || defined(__ANDROID__)
     /* the system call itself: Android's C library has memfd_create only from Android 11 (API 30), as code_loader.c
        says */
     fd = (int)syscall(SYS_memfd_create, "snx-host", 1u /* MFD_CLOEXEC */);
+#elif defined(__NetBSD__)
+    fd = memfd_create("snx-host", MFD_CLOEXEC); /* NetBSD 11's, in libc: shm_open is librt's */
 #else
     char name[64]; /* macOS takes 31 characters at most */
     snprintf(name, sizeof name, "/snx-%ld-%p", (long)getpid(), (void*)m);
@@ -155,7 +176,18 @@ bool snx_host_memory_new(SnxHostMemory* m, uint64_t size) {
 void snx_host_memory_free(SnxHostMemory* m) {
     if (m->view) munmap(m->view, (size_t)m->size);
     if (m->view) close((int)m->handle);
-    memset(m, 0, sizeof *m);
+    *m = (SnxHostMemory){0};
+}
+bool snx_host_memory_fill(const SnxHostMemory* m, const void* bytes) {
+    void* view = mmap(NULL, (size_t)m->size, PROT_READ | PROT_WRITE, MAP_SHARED, (int)m->handle, 0);
+    if (view == MAP_FAILED) return false;
+    memcpy(view, bytes, (size_t)m->size);
+    munmap(view, (size_t)m->size);
+    return true;
+}
+void snx_host_memory_close(SnxHostMemory* m) {
+    close((int)m->handle);
+    *m = (SnxHostMemory){0};
 }
 unsigned char* snx_host_reserve(uint64_t size) {
     void* base = mmap(NULL, (size_t)size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

@@ -34,6 +34,8 @@ typedef struct {
 } PadState;
 
 void hid_update(void); /* the next samples in shared memory, touch screen included */
+/* the TV mode changed while the game runs: the handheld Npad's style set is written now */
+void hid_mode_changed(void);
 /* the number of connected players, and the Npad id of the first in *first_id */
 int hid_connected_players(u32* first_id);
 /* ---- HLE state in g_hle (hle.h) */
@@ -73,11 +75,8 @@ typedef struct {
     TouchState touch;
     MouseInput mouse;
     KeyboardInput keyboard;
-    PMutex input_lock;
-    /* hid's own, under lock */
-    PMutex lock;
-    KShmem *shm, *xpad_shm, *six_shm, *joysix_shm;
-    KEvent* style_ev[HID_ENTRIES];
+    u32 shm, xpad_shm, six_shm, joysix_shm; /* kernel object ids */
+    u32 style_ev[HID_ENTRIES];
     u64 samp;    /* the sampling number of the latest states */
     u64 last_ns; /* when they were taken */
     u32 supported_styles, supported_ids; /* the game's: styles, and Npads by entry index */
@@ -92,4 +91,10 @@ typedef struct {
     HidFingers fingers;
     HidVibration vibration[HID_PADS][2];
 } HleHid;
+/* hid's host side: locks and condition variables, which a save state never holds (hle.h's g_host) */
+typedef struct {
+    PMutex input_lock;
+    /* hid's own, under lock */
+    PMutex lock;
+} HostHid;
 #endif

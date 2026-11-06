@@ -4,6 +4,7 @@
    the game ships for gpu/shipped_pass.c), beside the fsp-srv service in fs.c */
 #ifndef SNX_FS_H
 #define SNX_FS_H
+#include "nx/runtime/state_fns.h"
 #include "common/cpu/aarch64/cpu.h"
 #include "nx/runtime/platform/plat.h" /* FILE, PFileMap */
 #include "nx/hle/filesystem/fs_tree.h" /* FsTree, FsNode */
@@ -11,9 +12,26 @@
 
 /* Indexes the game's data folder and maps RomFS and ExeFS for the run. Called once, before any guest file is loaded */
 void fs_init(const char* keys, const char* title_keys);
+/* save_layout=global's saves under root (the data folder's save/), this title's folders there now grafted: after the
+   users are known, before the game runs (fs.c's save_global) */
+void fs_saves_init(const char* root);
+/* the folders of uid's saves this run reaches, out of the index for acc's DeleteUser to move to the Trash: the data
+   folder's save/user.<uid>/ (save_layout=global's, every title's) and this game's own save/user.<uid> (game's). Their
+   host paths into paths, max of them; how many */
+int fs_user_saves_take(const u64 uid[2], char (*paths)[FS_TREE_PATH_MAX], int max);
+/* the line said when a save opened this run was last written by a newer version of the program (fs.c's save_note), for
+   a crash report to say again: nothing when none was. Takes no lock, as a crash's handler may run while one is held */
+void fs_save_report(void);
 extern u64 g_fs_bytes_read, g_fs_bytes_written; /* the game's file I/O, for the rate plot */
 /* Lookups by a path in the index. *size is 0 when the file isn't there */
 FILE* fs_open_read(const char* path, u64* size);
+/* save states (runtime/state.c): the open file systems, files and folders by path into the state, and what is open
+   let go of before a load writes g_hle over it (fs_state_resolve, below, finds the state's again) */
+struct StateIo;
+int fs_state_save(struct StateIo* io);
+/* and the application's temporary storage, save/temp, whole: every launch empties it (fs_init) */
+int fs_state_temp_save(struct StateIo* io);
+void fs_state_drop(void);
 int fs_map_file(const char* path, PFileMap* map); /* 0, or -1 */
 /* the mods' patches the program was recompiled with (HleFs' patches), which the loader writes over the modules they
    are for: their count, and their paths in *paths */
@@ -71,6 +89,7 @@ typedef struct {
 typedef struct {
     u32 obj;
     FsNode* root;
+    u32 noted; /* 1 for an Account, Device or BCAT save, whose commits write its note (save_note) */
 } FsData;
 /* an IFile, or a system archive's IStorage (the RomFS's has no data). f is NULL for a node held in memory */
 typedef struct {
@@ -107,11 +126,12 @@ typedef struct {
     FsNode* rimage; /* plain romfs.bin, mapped */
     ROpen openf[NOPEN]; /* rf_open's files, under tree.lock */
     u64 openclk;
-    u8 emptyrom[0x200]; /* the empty RomFS of the system archives (emptyrom_init) */
-    u8 ngword2rom[0x2000];  /* the synthesized NgWord2 archive 0100000000000823 (filesrom_init) */
-    u64 ngword2rom_size;    /* the bytes used in ngword2rom */
-    u8 miimodelrom[0x34000]; /* the placeholder MiiModel archive 0100000000000802 (filesrom_init) */
-    u64 miimodelrom_size;   /* the bytes used in miimodelrom */
+    u8 emptyrom[0x200];       /* the empty RomFS of the system archives (emptyrom_init) */
+    u8 ngword2rom[0x2000];    /* the synthesized NgWord2 archive 0100000000000823 (filesrom_init) */
+    u64 ngword2rom_size;      /* the bytes used in ngword2rom */
+    u8 miimodelrom[0x500000]; /* the generated MiiModel archive 0100000000000802 (filesrom_init, mii_model.c), made
+                                 at its first open: untouched memory until then */
+    u64 miimodelrom_size;     /* the bytes used in miimodelrom, 0 before it is made */
     /* the service objects' data */
     FsData fss[FS_FS_MAX];
     FileData files[FS_FILE_MAX];
@@ -122,7 +142,6 @@ typedef struct {
     SnxDump dump;
     SnxHacFs* dfs;
     PFileMap dmap;
-    PMutex dlock;
     SnxHacFs* hfs;  /* its HtmlDocument content, read under dlock too (fs_html_document) */
     int html_tried; /* hfs looked for */
     /* the update's dump read in place (dump_open), read with the game's in dump; and the checked DLCs read from their
@@ -142,5 +161,29 @@ typedef struct {
     size_t npatches;
     int rlayered; /* the RomFS image is made up with the mods' over the game's (romfs_init) */
 } HleFs;
+/* fs's host side, which a save state never holds (hle.h's g_host): locks, and what the RomFS folder's files may still
+   map as the game first reads them (fs_tree_map, tree.lock) */
+typedef struct {
+    PMutex dlock;
+    FsShare romfs;
+    char save_root[FS_TREE_PATH_MAX]; /* save_layout=global's folder, the data folder's save/ (fs_saves_init) */
+    /* the title ID the saves are kept by (fs_saves_init): the program's own, a collection's other program its
+       application's */
+    u64 save_title;
+    unsigned save_told;               /* the save types whose folder of the other layout was said, a bit each */
+    char save_newer[FS_TREE_PATH_MAX + 256]; /* the last save opened that a newer version wrote, said (save_note) */
+} HostFs;
 /* all zero: fs_init sets the tree up */
+extern const StateFnTable g_fs_state_fns; /* the functions a save state may hold of fs.c */
+/* a load's: the state's open file systems, files and folders found by path in this process's tree and opened, files as
+   the loaded fs (loaded, the state's g_hle.fs) had them, before anything of the running game changes (NULL, with
+   why, when one isn't there any more), then put in place in g_hle once it is the state's, or let go of when the load
+   is refused. With temp, the state's save/temp (fs_state_temp_save) is read too: the ones it had open under save/temp
+   are checked against it, and once installed it takes the running game's place and they are opened there. io NULL:
+   the state had nothing open */
+typedef struct FsStaged FsStaged;
+FsStaged* fs_state_resolve(struct StateIo* io, struct StateIo* temp, const HleFs* loaded, char* why, size_t whysize);
+void fs_state_install(FsStaged* st);
+void fs_state_staged_free(FsStaged* st);
+
 #endif

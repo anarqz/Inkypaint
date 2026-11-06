@@ -31,7 +31,8 @@ enum {
     LDN_ACCESS_POINT_OPENED = 2,
     LDN_ACCESS_POINT_CREATED = 3,
     LDN_STATION_OPENED = 4,
-    LDN_STATION_CONNECTED = 5
+    LDN_STATION_CONNECTED = 5,
+    LDN_ERROR = 6
 };
 #define LDN_ADVERTISE_DATA_TOO_LARGE RC(203, 10)
 #define LDN_DISABLED                 RC(203, 22)
@@ -62,7 +63,7 @@ enum {
 
 static void set_state(Ldn* d, u32 state) {
     d->state = state;
-    kevent_signal(d->ev);
+    ev_signal(d->ev);
 }
 /* the transport's thread: a station or the host came or went. A Finalize under way has taken the transport away
    under the lock and is waiting for this thread, so the callback leaves at once then */
@@ -74,7 +75,7 @@ static void ldn_changed(void* arg) {
         d->reason = (i16)snx_ldn_disconnect_reason(d->lan);
         set_state(d, LDN_STATION_OPENED);
     } else
-        kevent_signal(d->ev);
+        ev_signal(d->ev);
     pm_unlock(&d->lk);
 }
 /* takes the transport away under the lock and closes it outside: closing waits for its thread, which may be in
@@ -96,18 +97,18 @@ static Ldn* ldn_at(u32 i) { return i ? &g_hle.ldn.ldn[i - 1] : NULL; } /* the in
 static void ldn_destroy(SvcObj* o) {
     Ldn* d = o->data;
     u32 *p, self = POOL_INDEX(g_hle.ldn.ldn, d) + 1;
-    pm_lock(&g_hle.ldn.ldns_lk);
+    pm_lock(&g_host.ldn.ldns_lk);
     for (p = &g_hle.ldn.ldns; *p && *p != self; p = &ldn_at(*p)->next) {}
     if (*p) *p = d->next;
-    pm_unlock(&g_hle.ldn.ldns_lk);
+    pm_unlock(&g_host.ldn.ldns_lk);
     ldn_teardown(d);
-    kobj_unref(&d->ev->o);
+    kobj_unref(kobj_at(d->ev));
 }
 void ldn_exit(void) {
     Ldn* d;
-    pm_lock(&g_hle.ldn.ldns_lk);
+    pm_lock(&g_host.ldn.ldns_lk);
     for (d = ldn_at(g_hle.ldn.ldns); d; d = ldn_at(d->next)) ldn_teardown(d);
-    pm_unlock(&g_hle.ldn.ldns_lk);
+    pm_unlock(&g_host.ldn.ldns_lk);
 }
 
 /* ============================================================ the console's address */
@@ -147,10 +148,10 @@ static int nn_ldn_detail_IUserServiceCreator_CreateUserLocalCommunicationService
     pm_init(&d->lk);
     d->ev = owned_event("ldn state change");
     o->destroy = ldn_destroy;
-    pm_lock(&g_hle.ldn.ldns_lk);
+    pm_lock(&g_host.ldn.ldns_lk);
     d->next = g_hle.ldn.ldns;
     g_hle.ldn.ldns = POOL_INDEX(g_hle.ldn.ldn, d) + 1;
-    pm_unlock(&g_hle.ldn.ldns_lk);
+    pm_unlock(&g_host.ldn.ldns_lk);
     *service = o;
     R_SUCCEED();
 }
@@ -164,7 +165,7 @@ static int nn_ldn_detail_IUserServiceCreator_CreateClientProcessMonitor(SvcObj* 
 static int nn_ldn_detail_IUserLocalCommunicationService_GetState(SvcObj* self, u32* state) {
     Ldn* d = self->data;
     pm_lock(&d->lk);
-    *state = d->state;
+    *state = d->state == LDN_NONE && d->refused ? (u32)LDN_ERROR : d->state;
     pm_unlock(&d->lk);
     R_SUCCEED();
 }
@@ -173,21 +174,29 @@ static int nn_ldn_detail_IUserLocalCommunicationService_AttachStateChangeEvent(S
     *event = ev_handle(d->ev);
     R_SUCCEED();
 }
+/* an Initialize refused: GetState says Error until one is taken, as Eden and Ryujinx answer */
+static u32 refuse(Ldn* d, u32 rc) {
+    pm_lock(&d->lk);
+    d->refused = 1;
+    pm_unlock(&d->lk);
+    return rc;
+}
 static int nn_ldn_detail_IUserLocalCommunicationService_Initialize(SvcObj* self, u64 pid) {
     Ldn* d = self->data;
     int r = 0;
     (void)pid;
     if (g_opt_ldn == SNX_OPT_LDN_OFF) {
         WARN_LIMIT(1, "ldn: the game asked for local wireless, which ldn=off disables\n");
-        R_THROW(LDN_DISABLED);
+        R_THROW(refuse(d, LDN_DISABLED));
     }
     if (g_settings.airplane_mode) {
         WARN_LIMIT(1, "ldn: the game asked for local wireless, which airplane_mode=1 turns off\n");
-        R_THROW(LDN_AIRPLANE_MODE_ENABLED);
+        R_THROW(refuse(d, LDN_AIRPLANE_MODE_ENABLED));
     }
     pm_lock(&d->lk);
     if (d->state == LDN_NONE) {
         r = ldn_open(d);
+        d->refused = (u8)(r != 0);
         if (r) {
             WARN("ldn: no address for this console: %s (errno %d)\n",
                  g_opt_ldn == SNX_OPT_LDN_ROOM && r == -SNX_EBUSY ? "another of the game's ldn:u is in the room already"
@@ -497,8 +506,9 @@ static int nn_ldn_detail_IUserLocalCommunicationService_Connect(SvcObj* self, co
     pm_unlock(&d->lk);
     R_UNLESS(ok, LDN_BAD_STATE);
     R_UNLESS(n.node_count, LDN_INVALID_NODE_COUNT);
-    LOG("ldn: connecting to %u.%u.%u.%u (%s)\n", n.nodes[0].ipv4[3], n.nodes[0].ipv4[2], n.nodes[0].ipv4[1],
-        n.nodes[0].ipv4[0], n.nodes[0].user_name);
+    /* the host by its address: its user_name can name the player, and players attach the log to public reports */
+    LOG("ldn: connecting to the host at %u.%u.%u.%u\n", n.nodes[0].ipv4[3], n.nodes[0].ipv4[2], n.nodes[0].ipv4[1],
+        n.nodes[0].ipv4[0]);
     /* the wait is the transport's, without the lock: the state stays StationOpened until the host answers */
     r = snx_ldn_connect(d->lan, &n, data->v + CFG_USER_NAME, (i16)version, LDN_CONNECT_MS);
     pm_lock(&d->lk);
@@ -525,3 +535,6 @@ static int nn_ldn_detail_IUserLocalCommunicationService_Disconnect(SvcObj* self)
 }
 
 SvcObj* new_ldn(void) { return nn_ldn_detail_IUserServiceCreator_new(); }
+/* the functions a save state may hold of this file (state_fns.h) */
+STATE_FN_TABLE(g_ldn_state_fns,
+               STATE_FN("ldn", ldn_destroy));

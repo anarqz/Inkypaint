@@ -53,8 +53,10 @@ int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
     test_fail("nothing here waits for a syncpoint", __LINE__);
     return 1;
 }
+int kthread_wait(PCond* c, PMutex* m, i64 timeout_ns) { return pc_wait(c, m, timeout_ns); }
 u64 plat_ns(void) { return 0; }
 u64 guest_ns(void) { return 0; }
+KThread* kthread_cur(void) { return NULL; } /* no guest thread: requests aren't recorded on one */
 void logf_(int level, const char* format, ...) {
     (void)level;
     (void)format;
@@ -76,6 +78,7 @@ SvcObj* svcobj_new(const char* name, int (*dispatch)(SvcObj*, IpcCtx*)) {
     return obj;
 }
 #include "svcobj_data.h"
+#include "kobj_ids.h" /* the kernel objects the stubs make, as ids */
 void svcobj_unref(SvcObj* obj) {
     if (!obj || --obj->refs) return;
     test_svcobj_data_free(obj);
@@ -121,7 +124,7 @@ KEvent* kevent_new(const char* name) {
     KEvent* e = calloc(1, sizeof *e);
     CHECK(e != NULL);
     e->o.type = KO_EVENT;
-    e->o.name = name;
+    kobj_set_name(&e->o, name);
     test_kobjs++;
     return e;
 }
@@ -200,6 +203,12 @@ u32 host1x_ioctl(H1Ch* t, u32 cmd, u8* d, u32 n) {
     return 0;
 }
 void host1x_forget_handle(u32 h) { (void)h; }
+/* nvdrv.c asks the kernel whether a range is locked before FREE reports it; the test has no memory layer, so no
+   range is ever locked */
+int svc_mem_range_locked(u64 addr, u64 size) {
+    (void)addr, (void)size;
+    return 0;
+}
 
 /* guest memory: the request's buffers */
 enum { IN0 = 0x1000, IN1 = 0x2000, OUT0 = 0x3000, OUT1 = 0x4000, PATH = 0x5000 };
@@ -363,7 +372,7 @@ static void test_ctrl_syncpoints(u32 ctrl) {
     put(0, 9);
     CHECK(nv_ioctl1(ctrl, EVENT_UNREG, 4) == 0 && !CTRL_EV(ctrl)[9].armed);
     put(0, 40);
-    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && !CTRL_EV(ctrl)[9].ev->signaled);
+    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && !kev(CTRL_EV(ctrl)[9].ev)->signaled);
     /* Canceling a timed-out wait must not report an unfinished fence as complete. Reusing the event
        must still wait for the new threshold, and cancellation also clears a previously signaled event. */
     put(0, 10);
@@ -375,18 +384,31 @@ static void test_ctrl_syncpoints(u32 ctrl) {
     CHECK(nv_ioctl1(ctrl, EVENT_WAIT_AS, 16) == 5 && CTRL_EV(ctrl)[10].armed);
     put(0, 10);
     CHECK(nv_ioctl1(ctrl, 0xC004001Cu, 4) == 0);
-    CHECK(!CTRL_EV(ctrl)[10].armed && !CTRL_EV(ctrl)[10].ev->signaled && syncpt_read(40) == 2);
+    CHECK(!CTRL_EV(ctrl)[10].armed && !kev(CTRL_EV(ctrl)[10].ev)->signaled && syncpt_read(40) == 2);
     put(0, 40);
-    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && !CTRL_EV(ctrl)[10].ev->signaled);
+    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && !kev(CTRL_EV(ctrl)[10].ev)->signaled);
     put(0, 40);
     put(4, 4);
     put(8, 100);
     put(12, 10);
-    CHECK(nv_ioctl1(ctrl, EVENT_WAIT_AS, 16) == 5 && !CTRL_EV(ctrl)[10].ev->signaled);
+    CHECK(nv_ioctl1(ctrl, EVENT_WAIT_AS, 16) == 5 && !kev(CTRL_EV(ctrl)[10].ev)->signaled);
     put(0, 40);
-    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && CTRL_EV(ctrl)[10].ev->signaled);
+    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && kev(CTRL_EV(ctrl)[10].ev)->signaled);
     put(0, 10);
-    CHECK(nv_ioctl1(ctrl, 0xC004001Cu, 4) == 0 && !CTRL_EV(ctrl)[10].ev->signaled);
+    CHECK(nv_ioctl1(ctrl, 0xC004001Cu, 4) == 0 && !kev(CTRL_EV(ctrl)[10].ev)->signaled);
+}
+
+/* GET_CONFIG (IocGetConfigParams, 0x183 bytes) finds no setting, as on a production console: an SDK that found one
+   would take its debug switch as on */
+#define GET_CONFIG 0xC183001Bu
+static void test_ctrl_get_config(u32 ctrl) {
+    static const char* const names[] = {"NVWSI_FILL", "NVWSI_DUMP"};
+    for (u32 i = 0; i < 2; i++) {
+        memset(GP(IN0), 0, 0x183);
+        strcpy((char*)GP(IN0), "nv");
+        strcpy((char*)GP(IN0 + 0x41), names[i]);
+        CHECK(nv_ioctl1(ctrl, GET_CONFIG, 0x183) == 0x30006);
+    }
 }
 
 /* an async wait on ctrl fd fd's slot for syncpoint id to reach th, with a timeout in ms */
@@ -414,12 +436,13 @@ static void test_ctrl_event_fds(u32 ctrl) {
     CHECK(event_wait(ctrl, 41, base + 1, 100, 0) == 5 && a->armed && !b->armed);
     CHECK(event_wait(other, 41, base + 2, 100, 0) == 5 && a->armed && b->armed && a->thresh == base + 1);
     put(0, 41);
-    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && a->ev->signaled && !a->armed && !b->ev->signaled && b->armed);
+    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && kev(a->ev)->signaled && !a->armed && !kev(b->ev)->signaled &&
+          b->armed);
     /* polling the other fd's fence leaves its armed wait, and this fd's signal, as they were */
-    CHECK(event_wait(other, 41, base + 2, 0, 0) == 5 && b->armed && a->ev->signaled);
-    CHECK(event_wait(ctrl, 41, base + 2, 0, 0) == 5 && a->ev->signaled && !a->armed);
+    CHECK(event_wait(other, 41, base + 2, 0, 0) == 5 && b->armed && kev(a->ev)->signaled);
+    CHECK(event_wait(ctrl, 41, base + 2, 0, 0) == 5 && kev(a->ev)->signaled && !a->armed);
     put(0, 41);
-    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && b->ev->signaled && !b->armed);
+    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && kev(b->ev)->signaled && !b->armed);
     CHECK(nv_close(other) == 0 && !g_hle.nvdrv.ctrl_ev[other]); /* its slots go with it */
 }
 
@@ -432,19 +455,19 @@ static void test_quiet_increments(u32 ctrl) {
     u32 base = syncpt_read(42), kicks = test_gpu.kicks;
     CHECK(event_wait(ctrl, 42, base + 1, 100, 11) == 5 && e->armed);
     syncpt_add_quiet(42, 1);
-    CHECK(syncpt_read(42) == base + 1 && test_gpu.kicks == kicks + 1 && e->armed && !e->ev->signaled);
+    CHECK(syncpt_read(42) == base + 1 && test_gpu.kicks == kicks + 1 && e->armed && !kev(e->ev)->signaled);
     syncpt_events();
-    CHECK(!e->armed && e->ev->signaled);
+    CHECK(!e->armed && kev(e->ev)->signaled);
     /* armed again where it already is, so only a check of the slots signals it: none is due */
-    kevent_clear(e->ev);
+    kevent_clear(kev(e->ev));
     e->armed = 1;
     syncpt_events();
-    CHECK(e->armed && !e->ev->signaled);
+    CHECK(e->armed && !kev(e->ev)->signaled);
     syncpt_add_quiet(42, 0);
     syncpt_events();
-    CHECK(e->armed && !e->ev->signaled && syncpt_read(42) == base + 1 && test_gpu.kicks == kicks + 1);
+    CHECK(e->armed && !kev(e->ev)->signaled && syncpt_read(42) == base + 1 && test_gpu.kicks == kicks + 1);
     syncpt_add(42, 1); /* checks at once */
-    CHECK(!e->armed && e->ev->signaled);
+    CHECK(!e->armed && kev(e->ev)->signaled);
     put(0, 11);
     CHECK(nv_ioctl1(ctrl, EVENT_UNREG, 4) == 0);
 }
@@ -576,10 +599,10 @@ static void test_nvmap_as(void) {
     CHECK(nvmap_call(0x03, d) == 0 && snx_ld_le32(d + 4) == h); /* FROM_ID: the id is the handle's number */
     memset(d, 0, sizeof d);
     snx_st_le32(d, h);
-    CHECK(nvmap_call(0x05, d) == 0); /* FREE reports the address, size and flags */
+    CHECK(nvmap_call(0x05, d) == 0); /* not the last reference: no address, and the handle lives on */
     addr = snx_ld_le64(d + 8);
     v = snx_ld_le32(d + 16);
-    CHECK(addr == 0x8000 && v == 0x2000 && g_hle.nvdrv.nvh[h].alive);
+    CHECK(addr == 0 && v == 0 && g_hle.nvdrv.nvh[h].alive);
     CHECK(nvmap_param(h, 4, &v) == 0 && v == 0x40000000u); /* Eden's heap for an allocated handle */
     CHECK(nvmap_param(h, 3, &v) == 0 && v == 0x8000);       /* Base: the address's low bits */
     CHECK(nvmap_param(h, 2, &v) == 0 && v == 0x1000);       /* no alignment given */
@@ -590,6 +613,7 @@ static void test_nvmap_as(void) {
     memset(d, 0, sizeof d);
     snx_st_le32(d, h);
     CHECK(nvmap_call(0x05, d) == 0 && !g_hle.nvdrv.nvh[h].alive);
+    CHECK(snx_ld_le64(d + 8) == 0x8000 && snx_ld_le32(d + 16) == 0x2000); /* the last reference reports it */
     CHECK(nvmap_call(0x05, d) == 1 && nvmap_param(h, 1, &v) == 1);
     memset(d, 0, sizeof d);
     snx_st_le32(d + 4, h);
@@ -664,12 +688,20 @@ static void test_nvmap_as(void) {
     v = 0x10000;
     snx_st_le32(d + 8, v);
     CHECK(as_call(0x09, d, 24) == 0 && g_hle.nvdrv.big_page_bits == 16);
+
+    /* a GPU mapping pins the handle, as the console's nvmap does: FREE reports no memory and leaves it alive, and
+       UNMAP_BUFFER of the last mapping ends it */
+    h = nvmap_new(0x2000, 0x8000);
+    gva = as_map(0, h, 0x2000, 0);
+    memset(d, 0, sizeof d);
+    snx_st_le32(d, h);
+    CHECK(nvmap_call(0x05, d) == 0);
+    CHECK(snx_ld_le64(d + 8) == 0 && g_hle.nvdrv.nvh[h].alive && g_hle.nvdrv.nvh[h].pins == 1);
+    memset(d, 0, sizeof d);
+    snx_st_le64(d, gva);
+    CHECK(as_call(0x05, d, 8) == 0 && !g_hle.nvdrv.nvh[h].alive);
 }
 
-int kobj_never_signaled(KObj* o) {
-    (void)o;
-    return 0;
-}
 
 /* guest memory the guest freed after the GPU mapped it, [freed, freed + freed_size) (none while freed_size is 0):
    mem_mapped_run's runs stop there */
@@ -947,6 +979,7 @@ int main(void) {
     test_ioctl2(gpu);
     test_ioctl3(ctrlgpu);
     test_ctrl_syncpoints(ctrl);
+    test_ctrl_get_config(ctrl);
     test_ctrl_event_fds(ctrl);
     test_quiet_increments(ctrl);
 
@@ -954,7 +987,7 @@ int main(void) {
     KEvent* sm = query_event(gpu, 1);
     CHECK(query_event(gpu, 1) == sm && query_event(gpu, 3) != sm);
     KEvent* slot = query_event(ctrl, 0x10000005u);
-    CHECK(slot == CTRL_EV(ctrl)[5].ev && query_event(ctrl, 5) == slot);
+    CHECK(slot == kev(CTRL_EV(ctrl)[5].ev) && query_event(ctrl, 5) == slot);
 
     /* closing the GPU channel retires its syncpoint once the GPU thread has run what was queued on it: a call after
        the channel's jobs */

@@ -50,11 +50,44 @@ typedef struct {
 KObj* h_get_nl(u32 h);
 /* no reference taken: only for an object that is never freed (the resource limit) */
 KObj* h_get_type(u32 h, int t);
-int kobj_never_signaled(KObj* o); /* the process's is_signaled: it never ends while the game runs */
+/* whether o can be waited on (WaitSynchronization), and whether it is signaled: an event while it is set, a thread
+   once it has exited, the process never (the game never ends it) */
+int kobj_waitable(const KObj* o);
+int kobj_signaled(const KObj* o);
+/* the last reference went: what each type does then (kobj_unref), and the destroys of the types kernel.c doesn't
+   make itself */
+void kobj_destroy(KObj* o);
+void kthread_destroy(KObj* o);
+void ksession_destroy(KObj* o);
+void kwevent_destroy(KObj* o);
+void kshmem_destroy(KObj* o);
+void kcodemem_destroy(KObj* o);
+/* wakes the threads whose wait of this kind (1 objects, 5 a pause) names o, under g_klock */
+void kobj_wake_nl(KObj* o, int kind);
+/* a save state's load: a thread asked to end does, letting go of held (thread.c) */
+void kthread_retire_check(PMutex* held);
+/* svc.c's side of a restored thread (thread.c's thread_resume_main): the rest of the wait it was blocked in, or its
+   way out of an SVC it stopped on the way out of, and what an SVC a service never answered held */
+void svc_resume(KThread* t);
+void svc_resume_leave(KThread* t);
+void svc_service_retry(KThread* t);
+/* sync.c's: the rest of a wait that a restored thread was blocked in, the SVC's result and outputs in its registers */
+void sync_resume(KThread* t);
 int h_close(u32 h);
 void waiter_add(KObj* o, KThread* t);
 void waiter_del(KObj* o, KThread* t);
 void wake(KThread* t, int result);
+/* A thread blocked in the kernel waits on its word (kt_word), with no lock held: kt_seq reads it before the thread
+   checks what it waits for, and kt_wait blocks while the word still holds that value, so a change made after the check
+   ends the wait at once. kt_notify changes t's word and wakes it now; kt_notify_later changes it now and wakes it when
+   the caller next lets go of g_klock (klock_unlock) or of core_lk, or waits itself, so that the woken thread doesn't
+   wake only to wait for the lock its waker still holds. kt_wait lets go of held (if any) while it waits */
+u32 kt_seq(const KThread* t);
+void kt_notify(KThread* t);
+void kt_notify_later(KThread* t);
+void kt_flush(void);
+void kt_wait(KThread* t, u32 seq, PMutex* held, i64 timeout_ns);
+void klock_unlock(void);
 void kobj_signal_nl(KObj* o);
 int sleep_nl(KThread* t, i64 timeout);
 
@@ -75,9 +108,11 @@ void core_set_prio(KThread* t, int prio); /* the effective priority, reordering 
 u32 svc_arbitrate_lock(KThread* t, u32 owner, u64 addr, u32 tag);
 u32 svc_arbitrate_unlock(u64 addr);
 void prio_set_base_nl(KThread* t, int prio);
+/* t, back in the game's code from the SVC it waited in, runs as the owner of a mutex the kernel handed it */
+void sync_owner_runs(const KThread* t);
 u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout);
 u32 svc_signal_cv(u64 key, i32 count);
-u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i32 value, i64 timeout);
+u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i64 value, i64 timeout);
 u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count);
 u32 svc_wait_sync(KThread* t, u64 hptr, u32 n, i64 timeout, u32* out_idx);
 
@@ -103,7 +138,7 @@ u32 svc_tmem_new(u64 addr, u64 size, u32 perm, KTmem** out);
 u32 svc_codemem_new(u64 addr, u64 size, KObj** out);
 u32 svc_codemem_control(KObj* o, u32 op, u64 addr, u64 size, u32 perm);
 /* ---- HLE state in g_hle (hle.h) */
-/* The kernel objects each come from a pool (hle.h) guarded by g_hle.kernel.pool_lk, a lock of its own that is only
+/* The kernel objects each come from a pool (hle.h) guarded by g_host.kernel.pool_lk, a lock of its own that is only
    held to take or free a slot and is taken last, under g_klock or not: an object's last reference may go with g_klock
    held (a mutex waiter's on its owner thread). Ipc.c's sessions are its own pool's */
 #define KTHREAD_MAX 256 /* threads not yet freed: the console's 96 live ones (THREAD_MAX), and room for those exited
@@ -119,14 +154,14 @@ u32 svc_codemem_control(KObj* o, u32 op, u64 addr, u64 size, u32 perm);
 
 /* the handle table's entries (kernel.c) */
 typedef struct {
-    KObj* obj;
+    u32 obj; /* the object's id (kobj_id), 0 for a free entry */
     u16 linear;
     i16 next;
 } HEntry;
 /* svcCreateEvent's writable end: it signals and clears the readable end it holds a reference to (svc.c) */
 typedef struct {
     KObj o;
-    KEvent* r;
+    u32 r; /* the readable end's id */
 } KWEvent;
 /* svcCreateCodeMemory's object (svc_mem.c) */
 typedef struct {
@@ -140,8 +175,6 @@ typedef struct {
 
 /* kernel.c */
 typedef struct {
-    PMutex klock;   /* g_klock: every list a waiter or signaller touches */
-    PMutex pool_lk; /* the kernel objects' pools, here and in thread.c, svc.c and svc_mem.c */
     u64 title_id;
     u64 sysres_size; /* the npdm's system resource size */
     u64 next_tid;    /* the next thread's id, under g_klock */
@@ -159,6 +192,11 @@ typedef struct {
     KEvent events[KEVENT_MAX];
     u32 event_next;
 } HleKernel;
+/* kernel's host side: locks and condition variables, which a save state never holds (hle.h's g_host) */
+typedef struct {
+    PMutex klock;   /* g_klock: every list a waiter or signaller touches */
+    PMutex pool_lk; /* the kernel objects' pools, here and in thread.c, svc.c and svc_mem.c */
+} HostKernel;
 /* thread.c */
 typedef struct {
     /* The threads, under pool_lk. A thread's slot is freed with its last reference: its handles' and the one its host
@@ -172,26 +210,66 @@ typedef struct {
        one core comes from here: a core that falls free goes to its best waiter (lowest priority value, then the
        earliest), never to whichever host thread wakes first. Every field below and each thread's on_core, core,
        core_next and core_ticket change under core_lk, which is taken after g_klock when both are held (sleep_nl lets
-       go of its core with g_klock held), and never the other way round */
-    PMutex core_lk;
-    KThread* core_owner[NCORES]; /* the thread holding each core, or NULL */
-    KThread* core_wait[NCORES];  /* the threads waiting for it, through core_next, in no order */
+       go of its core with g_klock held), and never the other way round. Two are read without it, with __atomic loads:
+       a thread's on_core by the thread itself (only it lets go of a core it holds, and it waits for one handed to it
+       on its word), and the heads of core_wait by core_yield */
+    u32 core_owner[NCORES];      /* the thread holding each core (kt_at), or 0 */
+    u32 core_wait[NCORES];       /* the threads waiting for it, through core_next, in no order */
     int core_best[NCORES];       /* the best priority among them, 64 with none */
     u64 core_ticket;             /* arrival order, for waiters of one priority */
     /* each core's share of the host CPUs (thread.c's core_pin), and whether it was logged */
     int host_cpu[256], host_ncpu;
     int pin_said[NCORES];
+    /* a game pause is in force (kernel_hold): set and cleared under g_klock, read with __atomic loads, and every
+       holder's poll stays set meanwhile so that its game code reaches a hold point */
+    int hold;
     /* the TLS page being handed out, eight threads to a page, and how many have it. Under g_klock */
     u64 tls_page;
     int tls_used;
 } HleThread;
+/* thread's host side: locks and condition variables, which a save state never holds (hle.h's g_host) */
+typedef struct {
+    /* each thread's wait word (kt_word), which it blocks on in the kernel's waits: whoever ends the wait changes the
+       word, then wakes it (kt_notify) */
+    u32 wword[KTHREAD_MAX];
+    PMutex core_lk;
+    /* for kernel_core_report, under core_lk: when each core's holder took it (plat_ns), and per core the time it was
+       held and the time threads waited for it */
+    u64 core_since[NCORES], core_held_ns[NCORES], core_wait_ns[NCORES];
+    /* a save state's load (thread.c): the guest threads' host threads running, retire asking them to end, and the
+       service wait each is in (kthread_wait), where it is woken to */
+    int nhost, retire;
+    struct {
+        PCond* c;
+        PMutex* m;
+    } waiting_on[KTHREAD_MAX];
+    /* the request each thread serves changed what a service holds (kthread_commit), until its SVC leaves */
+    u8 committed[KTHREAD_MAX];
+    /* sync.c's mutex hand-offs, per thread slot, under g_klock: handed, the kernel made the thread a mutex's owner and
+       it has yet to leave the SVC it waited in (svc_leave clears it, without the lock); mwait_how, how a thread waiting
+       on a mutex came to it (MWAIT_*) */
+    u8 handed[KTHREAD_MAX];
+    u8 mwait_how[KTHREAD_MAX];
+} HostThread;
+/* thread's thread state, t_hle.thread (hle.h's) */
+enum { KT_LATER = 16 };
+typedef struct {
+    KThread* cur; /* the guest thread this host thread runs, NULL in a thread of the runtime's own */
+    /* the threads this host thread changed the word of with kt_notify_later, to wake once it lets go of its lock: a
+       wait's end comes with the lock held, and a thread woken then would only wait again for that lock. Too many for
+       the list are woken at once */
+    struct {
+        u32 n;
+        u32 ix[KT_LATER];
+    } later;
+} TlsThread;
 /* sync.c: the threads blocked in each kind of wait, in arrival order, linked by next_waiter (sync.c says how the
-   lists are kept: one for mutexes, one per bucket of the word for the others). Under g_hle.kernel.klock */
+   lists are kept: one for mutexes, one per bucket of the word for the others). Under g_host.kernel.klock */
 #define WAIT_BUCKETS 256
 typedef struct {
-    KThread* mwait;                 /* wait_kind 2: on the mutex at wait_addr, for lock_owner to hand it over */
-    KThread* cvwait[WAIT_BUCKETS];  /* 3: on the condition variable wait_key, to take the mutex at wait_addr */
-    KThread* arbwait[WAIT_BUCKETS]; /* 4: on the address wait_addr */
+    u32 mwait;                      /* wait_kind 2: on the mutex at wait_addr, for lock_owner to hand it over */
+    u32 cvwait[WAIT_BUCKETS];       /* 3: on the condition variable wait_key, to take the mutex at wait_addr */
+    u32 arbwait[WAIT_BUCKETS];      /* 4: on the address wait_addr */
     u32 bad_waits;                  /* the bad handles waited on, logged the first 20 times and every 65536th after */
 } HleSync;
 /* debug.c */
@@ -217,6 +295,13 @@ typedef struct {
     u8* snap;
 } KCodeView;
 #define KCODEVIEW_MAX 64 /* the views a mod keeps at once: exlaunch's are its module's text and its hook pools */
+/* svcMapMemory's view of src at dst, size bytes: src stays locked until svcUnmapMemory, so the view is the owner of
+   that lock. A view is live while dst is still mapped in its state (the stack state, or normal memory in the alias
+   region); one whose dst is gone owns nothing */
+typedef struct {
+    u64 dst, src, size;
+} KMapView;
+#define KMAPVIEW_MAX 256 /* the live threads' stacks (KTHREAD_MAX), and the fibers' and mods' views */
 /* svc_mem.c */
 typedef struct {
     /* the cores and priorities the npdm's kernel capabilities allow (svcGetInfo 0 and 1) */
@@ -229,8 +314,16 @@ typedef struct {
     u64 entropy[4];
     int entropy_made;
     u64 local_region; /* UserExceptionContextAddress's page, 0 until made */
-    KCodeView views[KCODEVIEW_MAX]; /* under views_lk: a free one has size 0 */
-    PMutex views_lk;
+    KCodeView views[KCODEVIEW_MAX]; /* under g_host.svcmem.views_lk: a free one has size 0 */
+    KMapView maps[KMAPVIEW_MAX]; /* under g_host.svcmem.map_lk: a free one has size 0 */
+    u64 fit; /* memory_fit_mode's: the most the game is told, measured as it starts (mem_fit); 0 for the console's */
 } HleSvcMem;
+/* svc_mem's host side: the views' lock, which a save state never holds (hle.h's g_host) */
+typedef struct {
+    PMutex views_lk;
+    /* MapMemory, UnmapMemory and the attribute and permission changes, one at a time as the console's page table lock
+       makes them: taken before views_lk and mem.c's locks, never after them. Guards g_hle.svcmem.maps too */
+    PMutex map_lk;
+} HostSvcMem;
 /* until the npdm says (main.c): an application's */
 #endif

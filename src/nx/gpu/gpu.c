@@ -8,7 +8,9 @@
    SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
    SPDX-FileCopyrightText: 2022 yuzu Emulator Project
    SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
-   SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project */
+   SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
+   Compute-inline safe reads follow Citron's dma_pusher.cpp, commit
+   acfb1dcc1ad9adf25b960c4f8f25c5bf78849406 (Zephyron's Peach fix). */
 /* The GPU's host side: guest memory as the GPU sees it, the channels, the pushbuffer and its puller methods, the
    inline-to-memory engine, and the queue of GPFIFO submissions the GPU thread runs.
 
@@ -21,6 +23,8 @@
    one of the data words a header owes, and each data word is a method call. Methods below 0x40 go to the puller
    (Eden's Puller: semaphores, syncpoints, binding a class to a subchannel), the others to the engine of the class
    bound to the call's subchannel (engines.c, compute.c, fermi2d.c, dma.c). */
+#include "nx/runtime/state_fns.h"
+#include "nx/runtime/state_io.h"
 #include <stdlib.h>
 #include <string.h>
 #include "common/utilities/common.h"
@@ -56,7 +60,9 @@ void (*g_gpu_mapping_end)(void);
 #define MEM_STATE_TYPE_MASK 0xFFu
 /* the runs of guest memory behind [gva, gva + size), copied in or out: 1 when every page was mapped. An unmapped
    page, or one the guest freed after mapping it here (gmmu_run), reads as zero and takes no write. What the GPU holds
-   of a run lands first (memory/own.c): the caller may hold the renderer's lock, and a trap can't be answered then */
+   of a run lands first (memory/own.c): the caller may hold the renderer's lock, and a trap can't be answered then.
+   A read lands only bytes it reads: what the GPU holds beside them on their pages stays there (a shader's constant
+   buffer words beside a copy engine's result, in one game every frame) */
 static int copy_runs(u64 gva, u8* in, const u8* out, u64 size) {
     int all = 1;
     while (size) {
@@ -68,7 +74,12 @@ static int copy_runs(u64 gva, u8* in, const u8* out, u64 size) {
             all = 0;
             goto next;
         }
-        if (__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) own_acquire(cpu, n);
+        if (__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
+            /* a read none of whose bytes are the GPU's: own_stage copied them, through the mirror where a page is
+               trapped */
+            if (in && !own_stage(cpu, n, in, NULL, 0)) goto next;
+            own_acquire(cpu, n);
+        }
         if (in)
             memcpy(in, GP(cpu), (size_t)n);
         else
@@ -92,12 +103,12 @@ int gmem_quiet(u64 gva, u64 size) {
     return !mem_pending(gva, size);
 }
 void gmem_need(u64 gva, u64 size) {
-    if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_img_any) &&
+    if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_img_any || g_uma_any) &&
         !mem_pending(gva, size))
         return;
     if (!size) return;
     if (g_cs_any && g_renderer->cs_mem_need) g_renderer->cs_mem_need(gva, size);
-    if ((g_gfx_any || g_gfx_img_any) && g_renderer->gfx_mem_need) g_renderer->gfx_mem_need(gva, size);
+    if ((g_gfx_any || g_gfx_img_any || g_uma_any) && g_renderer->gfx_mem_need) g_renderer->gfx_mem_need(gva, size);
     if (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) && g_renderer->release_need)
         g_renderer->release_need(gva, size);
 }
@@ -107,7 +118,7 @@ void gmem_before_write(u64 gva, u64 size) {
     if (size && g_gpu_before_write) g_gpu_before_write(gva, size);
 }
 int gmem_read(u64 gva, void* dst, u64 size) {
-    if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_img_any) &&
+    if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_img_any || g_uma_any) &&
         !mem_pending(gva, size))
         return copy_runs(gva, (u8*)dst, NULL, size) ? 0 : -1;
     /* a queued release's payload is known: the stream reads it without waiting for the work before it, as the console's
@@ -118,7 +129,7 @@ int gmem_read(u64 gva, void* dst, u64 size) {
         if (r > 0) return 0;
         if (r < 0) g_renderer->release_need(gva, size);
         if (g_cs_any) g_renderer->cs_mem_need(gva, size);
-        if (g_gfx_any || g_gfx_img_any) g_renderer->gfx_mem_need(gva, size);
+        if (g_gfx_any || g_gfx_img_any || g_uma_any) g_renderer->gfx_mem_need(gva, size);
         gmem_read_raw(gva, dst, size);
         return 0;
     }
@@ -164,7 +175,7 @@ void gmem_w32(u64 gva, u32 v) {
 }
 /* Hardware fetches a program only up to its end, and TotK has compute programs ending next to an uncommitted page:
    the read stops at the first page that has no GPU mapping or no guest memory behind it */
-void gmem_read_code(u64 gva, void* dst, u64 size) {
+static u64 code_extent(u64 gva, u64 size) {
     MemBlock b;
     int have = 0;
     u64 done = 0;
@@ -182,12 +193,41 @@ void gmem_read_code(u64 gva, void* dst, u64 size) {
             break;
         done += n < size - done ? n : size - done;
     }
+    return done;
+}
+void gmem_read_code(u64 gva, void* dst, u64 size) {
+    u64 done = code_extent(gva, size);
     if (done) {
         gmem_need(gva, done);
         gmem_read_raw(gva, dst, done);
     }
     memset((u8*)dst + done, 0, (size_t)(size - done));
 }
+/* A program's window reaches past its end into whatever the game keeps after it, results of the GPU's included: one
+   game's compute lookups landed those at every dispatch's first lookup in a submit, a wait for the GPU each. The
+   CPU's bytes are read up to the first byte the GPU holds, through the pool's mirror where a page is trapped
+   (own_stage), and nothing lands */
+u64 gmem_read_code_cpu(u64 gva, void* dst, u64 size) {
+    u64 done = code_extent(gva, size), at = 0;
+    if (done) gmem_need(gva, done);
+    while (at < done) {
+        u64 cpu = 0, n = gmmu_run(gva + at, done - at, &cpu), m;
+        OwnRange o;
+        if (!n) break;
+        if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
+            memcpy((u8*)dst + at, GP(cpu), (size_t)n);
+            at += n;
+            continue;
+        }
+        m = own_lookup(cpu, n, &o, 1) ? o.addr - cpu : n;
+        if (own_stage(cpu, m, (u8*)dst + at, NULL, 0)) break; /* an owner since: from here on the GPU's */
+        at += m;
+        if (m < n) break;
+    }
+    memset((u8*)dst + at, 0, (size_t)(size - at));
+    return at;
+}
+int gmem_code_cut(u64 len, u64 cpu, u64 size) { return cpu < size && cpu < len + 16; }
 
 /* ------------------------------------------------------------ block linear layout (Eden's decoders.cpp) */
 /* A byte's offset in the layout (texture/blocklinear.h, docs/BLOCKLINEAR.md) is the sum of an x part and a (y, z)
@@ -419,6 +459,7 @@ static void channel_reset(GpuChannel* ch) {
     reset_3d(ch->r3d);
     memcpy(ch->r3d_shadow, ch->r3d, sizeof ch->r3d_shadow); /* the reset values count as tracked */
     ch->r3d_dirty = ~0u; /* nothing the renderer derived from another channel's registers holds for these */
+    ch->ds.owner = ch->id;
     /* Eden's Fermi2D dst.depth and src.depth: the 2D surfaces' depth, as NVIDIA's driver assumes */
     ch->r2d[FERMI2D_DST + FERMI2D_SURFACE_DEPTH] = ch->r2d[FERMI2D_SRC + FERMI2D_SURFACE_DEPTH] = 1;
 }
@@ -439,7 +480,7 @@ static GpuChannel* channel_get(u32 id) {
 /* ------------------------------------------------------------ the pushbuffer (Eden's dma_pusher.cpp) */
 /* a word of the stream (Eden's ProcessCommands): a data word the state owes is a method call (1, with *sub, *m, *v
    and *last, the header's last word); a header starts owing words (Eden's SetState) or, inline, is a call itself */
-static int pb_decode(PbState* b, u32 w, u32* sub, u32* m, u32* v, int* last) {
+int pb_decode(PbState* b, u32 w, u32* sub, u32* m, u32* v, int* last) {
     u32 mode, count;
     if (b->method_count) {
         *sub = b->subchannel;
@@ -491,6 +532,7 @@ static int engine_of(u32 cls) {
         default: return ENG_NONE;
     }
 }
+int gpu_class_known(u32 cls) { return engine_of(cls) != ENG_NONE; }
 /* Eden's ProcessSemaphoreTriggerMethod: the operation SEMAPHORED names on the semaphore at the address the puller's
    SEMAPHOREA/B hold, with SEMAPHOREC's payload. A release goes through the renderer, after the work before it */
 static void process_semaphore_trigger(GpuChannel* ch, u32 v) {
@@ -567,6 +609,35 @@ static void method_call(GpuChannel* ch, u32 sub, u32 m, u32 v, int last) {
                       ch->sub_class[sub], sub);
             break;
     }
+}
+
+GpuChannel* gpu_verify_channel_new(u32 id) {
+    GpuChannel* ch = (GpuChannel*)calloc(1, sizeof *ch);
+    if (!ch) fatal("gpu: out of memory for verify channel %x\n", id);
+    ch->id = id;
+    channel_reset(ch);
+    return ch;
+}
+void gpu_verify_channel_free(GpuChannel* ch) {
+    if (!ch) return;
+    free(ch->inline_indices);
+    free(ch);
+}
+void gpu_verify_word(GpuChannel* ch, u32 w) {
+    u32 sub, m, v;
+    int last;
+    if (!pb_decode(&ch->pb, w, &sub, &m, &v, &last)) return;
+    if (m < PULLER_NON_PULLER_METHODS) { /* the semaphores and syncpoints are the live stream's business */
+        ch->puller[m] = v;
+        if (m == PULLER_BIND_OBJECT) ch->sub_class[sub] = v & CLASS_ID_MASK;
+        return;
+    }
+    if (engine_of(ch->sub_class[sub]) == ENG_3D) {
+        maxwell3d_method(ch, m, v, last);
+        return;
+    }
+    r3d_const_flush(ch);
+    r3d_pending_flush();
 }
 
 /* ------------------------------------------------------------ waits */
@@ -665,6 +736,7 @@ static u32 g_qtotal;
 static u8 g_qparked[GPU_CHANNELS];    /* the channel's oldest job waits (gpu_park) */
 static u8 g_scan_stale[GPU_CHANNELS]; /* the channel closed: its submission scan starts again from reset */
 static u64 g_job_ids;
+static int g_hold_want, g_hold_at; /* a game pause asked the GPU thread to hold, and it holds (gpu_hold) */
 /* for the stall report: whether this is the GPU thread, the channel whose job runs (its id + 1, 0 between jobs) and
    since when, and the blocking wait it is in (gpu_wait_note) */
 static _Thread_local int t_gpu;
@@ -685,8 +757,21 @@ static u32* job_off(const GpuItem* j) { return (u32*)(void*)(job_ent(j) + j->n);
 static u32* job_prefetched(const GpuItem* j) { return job_off(j) + j->n; }
 static u32 entry_words(u64 e) { return gpfifo_size(e); }
 static u64 entry_addr(u64 e) { return gpfifo_addr(e); }
-static const u32* job_words(const GpuItem* j, u32 e) {
+static u32* job_words(GpuItem* j, u32 e) {
     return (e < j->pf ? job_prefetched(j) : j->late) + job_off(j)[e];
+}
+/* Citron's Peach fix requires safe reads for KeplerCompute's inline data:
+   an earlier GPU command may have produced the payload since submission.
+   Resolve that result on the GPU thread, in stream order. Only payload words
+   are refreshed; command headers and other methods keep their snapshots.
+   A non-increasing batch is read once, rather than landing each word. */
+static u32 fetch_compute_inline(GpuItem* j, GpuChannel* ch, u32 e, u32* words) {
+    u32 n = ch->pb.mode == PB_MODE_NON_INCREASING ? ch->pb.method_count : 1;
+    u32 left = entry_words(job_ent(j)[e]) - j->word;
+    if (n > left) n = left;
+    gmem_read(entry_addr(job_ent(j)[e]) + (u64)j->word * 4, words + j->word, (u64)n * 4);
+    snx_le32_array(words + j->word, n);
+    return j->word + n;
 }
 /* the entry e the GPU thread reached was not fetched at submission: it and those after it up to the next SYNC entry
    are fetched now, before any of their methods can hand memory back to the CPU */
@@ -770,7 +855,8 @@ static int run_job(GpuItem* j) {
     }
     while (j->entry < j->n) {
         u32 e = j->entry, len = entry_words(job_ent(j)[e]);
-        const u32* w;
+        u32* w;
+        u32 inline_end = 0;
         if (e >= j->pf && (e < j->late_first || e >= j->late_end)) {
             __atomic_store_n(&g_run_at, GPU_AT_FETCH, __ATOMIC_RELAXED);
             int got = fetch_late(j, e);
@@ -781,6 +867,9 @@ static int run_job(GpuItem* j) {
         while (j->word < len) {
             u32 sub, m, v;
             int last;
+            if (j->word >= inline_end && ch->pb.method_count && ch->pb.method == KEPLER_COMPUTE_DATA_UPLOAD &&
+                engine_of(ch->sub_class[ch->pb.subchannel]) == ENG_COMPUTE)
+                inline_end = fetch_compute_inline(j, ch, e, w);
             if (pb_decode(&ch->pb, w[j->word++], &sub, &m, &v, &last)) {
                 /* Syncpoint zero is never allocated by nvdrv. Keep the origin and both copies when a malformed
                    command stream tries to wait on it: otherwise only the eventual timeout hides the bad header. */
@@ -914,13 +1003,14 @@ static int run_pass(i64* wake) {
     }
     return 0;
 }
-void gpu_wait_note(const char* what, u64 value) {
-    if (!t_gpu) return;
+int gpu_wait_note(const char* what, u64 value) {
+    if (!t_gpu) return 0;
     if (what) {
         __atomic_store_n(&g_wait_value, value, __ATOMIC_RELAXED);
         __atomic_store_n(&g_wait_since, plat_ns(), __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_wait_what, what, __ATOMIC_RELEASE);
+    return 1;
 }
 /* read unlocked from the watchdog's thread: each value on its own, which is enough to say where the GPU thread is */
 void gpu_report_stall(void) {
@@ -1034,6 +1124,62 @@ void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) {
     pm_lock(&g_qlk);
     queue_init();
     queue_append(it);
+    pm_unlock(&g_qlk);
+}
+
+/* A game pause: the GPU thread gets here once the jobs queued before it have run or wait (a channel waiting on the CPU
+   stays parked, its deadline moved on by the time held, as nothing the CPU does can happen meanwhile), the renderer
+   finishes what it has in flight, and the thread waits until gpu_release. One that gpu_hold gave up on goes past */
+static void hold_here(void* arg) {
+    u64 held;
+    u32 c;
+    (void)arg;
+    if (g_renderer->idle) g_renderer->idle();
+    pm_lock(&g_qlk);
+    if (g_hold_want) {
+        g_hold_at = 1;
+        pc_broadcast(&g_qcv);
+        held = plat_ns();
+        while (g_hold_want) pc_wait(&g_qcv, &g_qlk, -1);
+        g_hold_at = 0;
+        held = plat_ns() - held;
+        for (c = 0; c < 128; c++)
+            if (g_qparked[c] && g_gpu.chan[c]) g_gpu.chan[c]->park_end += held;
+    }
+    pm_unlock(&g_qlk);
+}
+int gpu_hold(int timeout_ms) {
+    u64 end = plat_ns() + (u64)timeout_ms * 1000000u;
+    int r = 0;
+    pm_lock(&g_qlk);
+    if (!g_qthread) { /* nothing was ever submitted: there is no GPU thread to hold */
+        pm_unlock(&g_qlk);
+        return 0;
+    }
+    g_hold_want = 1;
+    pm_unlock(&g_qlk);
+    gpu_call(hold_here, NULL, NULL, 0);
+    pm_lock(&g_qlk);
+    while (!g_hold_at) {
+        u64 now = plat_ns();
+        if (now >= end) {
+            g_hold_want = 0;
+            r = -1;
+            break;
+        }
+        pc_wait(&g_qcv, &g_qlk, (i64)(end - now));
+    }
+    pm_unlock(&g_qlk);
+    if (r) {
+        WARN("pause: the GPU thread didn't get to the pause within %d ms\n", timeout_ms);
+        gpu_report_stall();
+    }
+    return r;
+}
+void gpu_release(void) {
+    pm_lock(&g_qlk);
+    g_hold_want = 0;
+    pc_broadcast(&g_qcv);
     pm_unlock(&g_qlk);
 }
 
@@ -1184,7 +1330,7 @@ void gpu_channel_close(u32 channel) {
     pm_unlock(&g_qlk);
     dma_snap_reset(channel);
     if (ch) {
-        if (ch->render_pred) g_renderer->render_predicate_drop(ch->render_pred);
+        if (ch->owner.pred) g_renderer->render_predicate_drop(ch->owner.pred);
         free(ch->inline_indices);
         free(ch->i2m.inner_buffer);
         free(ch);
@@ -1192,4 +1338,268 @@ void gpu_channel_close(u32 channel) {
 }
 void gpu_release_retire(u32 channel) {
     if (g_renderer->release_retire) g_renderer->release_retire(channel);
+}
+
+/* ------------------------------------------------------------ save states */
+/* With the GPU thread held (gpu_hold) and the renderer idle. A channel goes as its bytes, with its two allocations'
+   contents after it and what the renderer derives from it left out; the queue as its items in order: a job's entries,
+   their offsets, the words fetched at submission and late, and where it stopped; a call (vi's present of a queued
+   buffer, a closed channel's retire) by its function and argument. The submission scans and the copy snapshots go
+   with them, so the jobs run as they would have */
+#define GPU_STATE_VERSION 1
+static u64 job_words_total(const GpuItem* j) {
+    u64 w = 0;
+    u32 e;
+    for (e = 0; e < j->pf; e++) w += entry_words(job_ent(j)[e]);
+    return w;
+}
+int gpu_state_save(StateIo* io) {
+    GpuChannel* copy = (GpuChannel*)malloc(sizeof *copy);
+    GpuItem* it;
+    u32 c, n = 0;
+    u64 now = plat_ns();
+    int r = 0;
+    if (!copy) return -1;
+    pm_lock(&g_qlk);
+    r |= io_put32(io, GPU_STATE_VERSION) | io_put64(io, g_job_ids) | io_put64(io, g_draws);
+    for (c = 0; c < 128 && !r; c++) {
+        const GpuChannel* ch = g_gpu.chan[c];
+        if (!ch) continue;
+        *copy = *ch;
+        copy->i2m.inner_buffer = NULL;
+        copy->inline_indices = NULL;
+        copy->park_end = ch->park && ch->park_end > now ? ch->park_end - now : 0; /* what is left of the wait */
+        r |= io_put32(io, c + 1) | io_put(io, copy, sizeof *copy);
+        if (ch->i2m.inner_buffer) r |= io_put(io, ch->i2m.inner_buffer, ch->i2m.write_offset);
+        if (ch->inline_indices) r |= io_put(io, ch->inline_indices, (u64)ch->inline_n * 4);
+    }
+    r |= io_put32(io, 0);
+    for (it = g_qhead; it; it = it->next) n++;
+    r |= io_put32(io, n);
+    for (it = g_qhead; it && !r; it = it->next) {
+        r |= io_put32(io, it->fn ? 1 : 0);
+        if (it->fn) {
+            const char* name = state_fn_name((StateFnPtr)it->fn);
+            u32 len = name ? (u32)strlen(name) : 0;
+            if (!name) {
+                WARN("gpu: a queued call to %p has no name in state_fns.h's tables, and can't be saved\n",
+                     (void*)(uintptr_t)it->fn);
+                r = -1;
+                break;
+            }
+            r |= io_put32(io, len) | io_put(io, name, len) | io_put64(io, (u64)(uintptr_t)it->arg);
+            r |= io_put(io, it->chans, sizeof it->chans) | io_put32(io, it->nchans);
+            continue;
+        }
+        r |= io_put64(io, it->id) | io_put32(io, it->chan) | io_put32(io, it->incs) | io_put32(io, it->wait_id);
+        r |= io_put32(io, it->wait_val) | io_put32(io, it->expect) | io_put32(io, it->n) | io_put32(io, it->pf);
+        r |= io_put32(io, it->entry) | io_put32(io, it->word) | io_put32(io, (u32)it->started);
+        r |= io_put(io, job_ent(it), (u64)it->n * 8) | io_put(io, job_off(it), (u64)it->n * 4);
+        r |= io_put(io, job_prefetched(it), job_words_total(it) * 4);
+        r |= io_put32(io, it->late_first) | io_put32(io, it->late_end);
+        if (it->late_end > it->late_first) {
+            u64 w = 0;
+            u32 e;
+            for (e = it->late_first; e < it->late_end; e++) w += entry_words(job_ent(it)[e]);
+            r |= io_put(io, it->late, w * 4);
+        }
+    }
+    r |= io_put(io, g_scan, sizeof g_scan) | io_put(io, g_scan_stale, sizeof g_scan_stale);
+    pm_unlock(&g_qlk);
+    free(copy);
+    return r ? -1 : dma_snap_save(io);
+}
+/* every channel and queued item goes, as when the channels close, with the GPU thread held */
+static void gpu_state_drop(void) {
+    GpuItem* it;
+    u32 c;
+    pm_lock(&g_qlk);
+    while ((it = g_qhead) != NULL) {
+        g_qhead = it->next;
+        item_free(it);
+    }
+    g_qtail = NULL;
+    g_qtotal = 0;
+    memset(g_qjobs, 0, sizeof g_qjobs);
+    memset(g_qparked, 0, sizeof g_qparked);
+    pm_unlock(&g_qlk);
+    for (c = 0; c < 128; c++) gpu_channel_close(c);
+}
+/* a GPU section read, not yet in place */
+struct GpuStaged {
+    u64 job_ids, draws;
+    GpuChannel* chan[128];
+    GpuItem *head, *tail;
+    GpuScan scan[128];
+    u8 scan_stale[128];
+    DmaStaged* dma;
+};
+void gpu_state_staged_free(GpuStaged* s) {
+    u32 c;
+    if (!s) return;
+    for (c = 0; c < 128; c++)
+        if (s->chan[c]) {
+            free(s->chan[c]->i2m.inner_buffer);
+            free(s->chan[c]->inline_indices);
+            free(s->chan[c]);
+        }
+    while (s->head) {
+        GpuItem* it = s->head;
+        s->head = it->next;
+        item_free(it);
+    }
+    dma_snap_staged_free(s->dma);
+    free(s);
+}
+/* the item at the queue's end */
+static void staged_append(GpuStaged* s, GpuItem* it) {
+    if (s->tail)
+        s->tail->next = it;
+    else
+        s->head = it;
+    s->tail = it;
+}
+GpuStaged* gpu_state_parse(StateIo* io) {
+    GpuStaged* s = (GpuStaged*)calloc(1, sizeof *s);
+    u32 version, c, n, i, kind;
+    if (!s) return NULL;
+    if (io_get32(io, &version) || version != GPU_STATE_VERSION || io_get64(io, &s->job_ids) || io_get64(io, &s->draws))
+        goto bad;
+    for (;;) {
+        GpuChannel* ch;
+        if (io_get32(io, &c)) goto bad;
+        if (!c) break;
+        if (c > 128 || s->chan[c - 1] || !(ch = s->chan[c - 1] = (GpuChannel*)calloc(1, sizeof *ch))) goto bad;
+        if (io_get(io, ch, sizeof *ch)) {
+            memset(ch, 0, sizeof *ch); /* none of its pointers are this process's */
+            goto bad;
+        }
+        ch->i2m.inner_buffer = NULL;
+        ch->inline_indices = NULL;
+        if (ch->i2m.capacity) {
+            if (ch->i2m.write_offset > ch->i2m.capacity || !(ch->i2m.inner_buffer = (u8*)malloc(ch->i2m.capacity)) ||
+                io_get(io, ch->i2m.inner_buffer, ch->i2m.write_offset))
+                goto bad;
+        }
+        if (ch->inline_cap) {
+            if (ch->inline_n > ch->inline_cap || !(ch->inline_indices = (u32*)malloc((size_t)ch->inline_cap * 4)) ||
+                io_get(io, ch->inline_indices, (u64)ch->inline_n * 4))
+                goto bad;
+        }
+        ch->r3d_dirty = ~0u; /* nothing the renderer derived holds */
+        /* the draw state's generations came from the saving process's sequence (gpu/draw_state.c), where this one may
+           hand the same numbers out for other states: new ones, which nothing kept matches */
+        for (u32 g = 0; g < DS_GENS; g++) ch->ds.gen[g] = ds_generation_next();
+        ch->owner.pred = 0;        /* the predicate was the renderer's: draws run until the next render enable */
+        ch->owner.xfb_started = 0; /* the byte counters were the renderer's */
+    }
+    if (io_get32(io, &n)) goto bad;
+    for (i = 0; i < n; i++) {
+        GpuItem* it;
+        if (io_get32(io, &kind)) goto bad;
+        if (kind) {
+            char name[256];
+            u32 len;
+            u64 arg;
+            StateFnPtr f;
+            if (io_get32(io, &len) || len >= sizeof name || io_get(io, name, len)) goto bad;
+            name[len] = 0;
+            if (!(f = state_fn_find(name))) {
+                WARN("gpu: the state queues a call to %s, which this build doesn't have\n", name);
+                goto bad;
+            }
+            if (!(it = (GpuItem*)calloc(1, sizeof *it))) goto bad;
+            staged_append(s, it);
+            if (io_get64(io, &arg) || io_get(io, it->chans, sizeof it->chans) || io_get32(io, &it->nchans) ||
+                it->nchans > sizeof it->chans / sizeof *it->chans)
+                goto bad;
+            it->fn = (void (*)(void*))f;
+            it->arg = (void*)(uintptr_t)arg;
+        } else {
+            u32 h[10]; /* chan, incs, wait_id, wait_val, expect, n, pf, entry, word, started */
+            u64 id, words, size;
+            GpuItem* big;
+            if (io_get64(io, &id) || io_get(io, h, sizeof h) || h[5] > (1u << 24) || h[6] > h[5] || h[0] >= 128)
+                goto bad;
+            /* the entries come first: the words fetched at submission are counted from them */
+            size = sizeof(GpuItem) + (u64)h[5] * 12;
+            if (!(it = (GpuItem*)calloc(1, (size_t)size))) goto bad;
+            it->n = h[5];
+            it->pf = h[6];
+            if (io_get(io, job_ent(it), (u64)it->n * 8) || io_get(io, job_off(it), (u64)it->n * 4)) {
+                free(it);
+                goto bad;
+            }
+            words = job_words_total(it);
+            if (words > (1u << 26) || !(big = (GpuItem*)realloc(it, (size_t)(size + words * 4)))) {
+                free(it);
+                goto bad;
+            }
+            it = big;
+            staged_append(s, it);
+            if (io_get(io, job_prefetched(it), words * 4) || io_get32(io, &it->late_first) ||
+                io_get32(io, &it->late_end) || it->late_end > it->n || it->late_first > it->late_end)
+                goto bad;
+            it->id = id;
+            it->chan = h[0];
+            it->incs = h[1];
+            it->wait_id = h[2];
+            it->wait_val = h[3];
+            it->expect = h[4];
+            it->entry = h[7];
+            it->word = h[8];
+            it->started = (int)h[9];
+            if (it->late_end > it->late_first) {
+                u64 w = 0;
+                u32 e;
+                for (e = it->late_first; e < it->late_end; e++) w += entry_words(job_ent(it)[e]);
+                if (w > (1u << 26) || !(it->late = (u32*)malloc((size_t)(w ? w : 1) * 4))) goto bad;
+                it->late_cap = (u32)w;
+                if (io_get(io, it->late, w * 4)) goto bad;
+            }
+        }
+    }
+    if (io_get(io, s->scan, sizeof s->scan) || io_get(io, s->scan_stale, sizeof s->scan_stale) ||
+        !(s->dma = dma_snap_parse(io)))
+        goto bad;
+    return s;
+bad:
+    gpu_state_staged_free(s);
+    return NULL;
+}
+void gpu_state_install(GpuStaged* s) {
+    u64 now = plat_ns();
+    GpuItem* it;
+    u32 c;
+    gpu_state_drop();
+    pm_lock(&g_qlk);
+    g_job_ids = s->job_ids;
+    g_draws = s->draws;
+    for (c = 0; c < 128; c++)
+        if (s->chan[c]) {
+            s->chan[c]->park_end += now; /* what was left of the wait, from now */
+            g_gpu.chan[c] = s->chan[c];
+            g_gpu.nchan++;
+            s->chan[c] = NULL;
+        }
+    for (it = s->head; it; it = it->next)
+        if (!it->fn) {
+            g_qjobs[it->chan]++;
+            g_qtotal++;
+            /* the channel's oldest job, stopped at a wait: it waits again */
+            if (it->started && g_gpu.chan[it->chan] && g_gpu.chan[it->chan]->park) g_qparked[it->chan] = 1;
+        }
+    g_qhead = s->head;
+    g_qtail = s->tail;
+    s->head = s->tail = NULL;
+    memcpy(g_scan, s->scan, sizeof g_scan);
+    memcpy(g_scan_stale, s->scan_stale, sizeof g_scan_stale);
+    g_qgen++;
+    pm_unlock(&g_qlk);
+    dma_snap_install(s->dma);
+    s->dma = NULL;
+    free(s);
+}
+void gpu_state_schema(int (*dump)(u64* h, const char* fmt, ...), u64* h) {
+    __builtin_dump_struct(&g_scan[0], dump, h);
 }

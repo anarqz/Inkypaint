@@ -16,11 +16,13 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.PowerManager;
+import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.view.DisplayCutout;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -135,12 +137,7 @@ public class MainActivity extends SDLActivity {
     /** src/gui/android.c: the folder picked, its tree's URI as UTF-8; null for none */
     private static native void folderPicked(byte[] uri);
 
-    /** src/gui/android.c: the saved log, as a file, to the app the user picks */
-    public void share(String path) {
-        share(this, path);
-    }
-
-    /** the menu's Share Log and a stopped game's (GameActivity), from the activity that shows them: a file of the data
+    /** a stopped game's Share Log (GameActivity, a text log), from the activity that shows it: a file of the data
         folder through DataProvider, another through the media store */
     static void share(Activity activity, String path) {
         Uri document = DataProvider.documentUri(activity, new java.io.File(path));
@@ -159,21 +156,36 @@ public class MainActivity extends SDLActivity {
             Intent.createChooser(send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "ScarletNX log"));
     }
 
-    /** src/gui/android.c: the data folder in the system's Files app, through DataProvider. Its viewer is the Files app
-        itself where the system names none (some makers' own) */
-    public void openData() {
+    /** src/gui/android.c: a folder in the system's Files app: one of the data folder through DataProvider, one of the
+        shared storage (a dump's in Download/) through the system's own provider of it. Another is refused */
+    public void openFolder(String path) {
+        File folder = new File(path), data = DataProvider.folder(this);
+        String shared = Environment.getExternalStorageDirectory().getAbsolutePath(), full = folder.getAbsolutePath();
+        Uri uri = DataProvider.documentUri(this, folder);
+        if (uri == null && full.equals(data.getAbsolutePath())) uri = DataProvider.rootUri(this);
+        if (uri == null && (full.equals(shared) || full.startsWith(shared + "/")))
+            uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents",
+                                                     "primary:" + full.substring(Math.min(full.length(), shared.length() + 1)));
+        if (uri == null) throw new IllegalArgumentException(path + " is neither in the app's data nor in shared storage");
+        view(uri, uri.equals(DataProvider.rootUri(this)) ? "vnd.android.document/root" : DocumentsContract.Document.MIME_TYPE_DIR);
+    }
+
+    /** the system's Files app on uri, the one app that reads both providers (they ask for MANAGE_DOCUMENTS): any other
+        that takes a folder, which the chooser would offer (a file manager, a hex editor), opens on a place of its own.
+        Without it, whatever the system names (a maker's own Files app) */
+    private void view(Uri uri, String type) {
         Intent view = new Intent(Intent.ACTION_VIEW)
-                          .setDataAndType(DataProvider.rootUri(this), "vnd.android.document/root")
+                          .setDataAndType(uri, type)
                           .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-        try {
-            startActivity(view);
-        } catch (ActivityNotFoundException e) {
+        for (String files : new String[] {"com.google.android.documentsui", "com.android.documentsui"}) {
             try {
-                startActivity(view.setPackage("com.google.android.documentsui"));
-            } catch (ActivityNotFoundException again) {
-                startActivity(view.setPackage("com.android.documentsui"));
+                startActivity(new Intent(view).setPackage(files));
+                return;
+            } catch (ActivityNotFoundException e) {
+                // not on this system: the next
             }
         }
+        startActivity(view);
     }
 
     @Override

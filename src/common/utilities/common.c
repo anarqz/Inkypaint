@@ -12,8 +12,11 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "common/utilities/common.h"
+#include "common/utilities/ascii.h"
+#include "common/utilities/bits.h"
+#include "common/utilities/endian.h"
 #include "common/utilities/ini_lines.h"
-#include <ctype.h>
+#include <libdeflate.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -27,25 +30,36 @@
 #include <direct.h>
 #include <io.h>
 #include <wchar.h>
+#include <psapi.h>
 #else
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/file.h> /* flock */
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <pthread.h> /* a thread's CPU clock (snx_thread_clock) */
 #include <unistd.h>
 #endif
 
 #ifdef __FreeBSD__
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#include <sys/user.h> /* struct kinfo_proc */
 #endif
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <libkern/OSCacheControl.h> /* sys_icache_invalidate */
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h> /* sysctlbyname: the physical cores (snx_physical_cores) */
+#if TARGET_OS_IPHONE
+#include <os/proc.h>
+#endif
 #endif
 
 void* snx_alloc(size_t size) {
@@ -72,13 +86,11 @@ char* snx_strdup(const char* s) {
 }
 char* snx_format(const char* fmt, ...) {
     va_list ap;
-    int n;
-    char* p;
     va_start(ap, fmt);
-    n = vsnprintf(NULL, 0, fmt, ap);
+    int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
     if (n < 0) return snx_strdup("");
-    p = (char*)snx_alloc((size_t)n + 1);
+    char* p = (char*)snx_alloc((size_t)n + 1);
     va_start(ap, fmt);
     vsnprintf(p, (size_t)n + 1, fmt, ap);
     va_end(ap);
@@ -94,9 +106,8 @@ void snx_path_native(char* path) {
 }
 int snx_path_format(char* out, size_t size, const char* fmt, ...) {
     va_list ap;
-    int n;
     va_start(ap, fmt);
-    n = vsnprintf(out, size, fmt, ap);
+    int n = vsnprintf(out, size, fmt, ap);
     va_end(ap);
     if (n < 0 || (size_t)n >= size) {
         if (n < 0)
@@ -117,10 +128,10 @@ static struct {
     unsigned said_kinds;
     const char* renamed[16];
     size_t renamed_count;
+    volatile int abort_requested; /* snx_abort_request's, from another thread than the one that asks */
 } g_common;
 void snx_option_renamed(const char* old, const char* now) {
-    size_t i;
-    for (i = 0; i < g_common.renamed_count; ++i)
+    for (size_t i = 0; i < g_common.renamed_count; ++i)
         if (!strcmp(g_common.renamed[i], old)) return;
     if (g_common.renamed_count < sizeof g_common.renamed / sizeof *g_common.renamed)
         g_common.renamed[g_common.renamed_count++] = old;
@@ -147,29 +158,71 @@ int snx_error(const char* fmt, ...) {
 }
 char* snx_os_error(char* out, size_t size) {
 #ifdef _WIN32
+    /* the wide text: FormatMessageA's is in the system's code page, which every reader of out takes for UTF-8 */
     DWORD code = GetLastError();
-    DWORD n = size ? FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0, out,
-                                    (DWORD)size, NULL)
-                   : 0;
-    while (n && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ' || out[n - 1] == '.')) out[--n] = 0;
-    if (!n && size) snprintf(out, size, "Windows error %lu", (unsigned long)code);
+    WCHAR text[512];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0, text,
+                             (DWORD)(sizeof text / sizeof *text), NULL);
+    snx_windows_reason((const uint16_t*)text, n, (unsigned long)code, out, size);
 #else
     if (size) snprintf(out, size, "%s", strerror(errno));
 #endif
     return out;
 }
-static int separator(char c) {
-#ifdef _WIN32
-    return c == '/' || c == '\\';
-#else
-    return c == '/';
-#endif
+char* snx_windows_reason(const uint16_t* text, size_t n, unsigned long code, char* out, size_t size) {
+    char tail[40];
+    size_t at = 0, room, i;
+    if (!size) return out;
+    for (i = 0; i < n && text[i]; ++i) {}
+    n = i;
+    while (n && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ' || text[n - 1] == '.' ||
+                 text[n - 1] == 0x3002)) /* the ideographic full stop too */
+        --n;
+    if (!n) {
+        snprintf(out, size, "Windows error %lu", code);
+        return out;
+    }
+    snprintf(tail, sizeof tail, " (Windows error %lu)", code);
+    room = size - 1 > strlen(tail) ? size - 1 - strlen(tail) : size - 1; /* the code after it where both fit */
+    for (i = 0; i < n; ++i) {
+        uint32_t c = text[i];
+        unsigned char utf8[4];
+        size_t k;
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && text[i + 1] >= 0xDC00 && text[i + 1] < 0xE000)
+            c = 0x10000 + ((c - 0xD800) << 10) + (uint32_t)(text[++i] - 0xDC00);
+        else if (c >= 0xD800 && c < 0xE000)
+            c = 0xFFFD;
+        if (c < 0x80) {
+            utf8[0] = (unsigned char)c;
+            k = 1;
+        } else if (c < 0x800) {
+            utf8[0] = (unsigned char)(0xC0 | c >> 6);
+            utf8[1] = (unsigned char)(0x80 | (c & 0x3F));
+            k = 2;
+        } else if (c < 0x10000) {
+            utf8[0] = (unsigned char)(0xE0 | c >> 12);
+            utf8[1] = (unsigned char)(0x80 | (c >> 6 & 0x3F));
+            utf8[2] = (unsigned char)(0x80 | (c & 0x3F));
+            k = 3;
+        } else {
+            utf8[0] = (unsigned char)(0xF0 | c >> 18);
+            utf8[1] = (unsigned char)(0x80 | (c >> 12 & 0x3F));
+            utf8[2] = (unsigned char)(0x80 | (c >> 6 & 0x3F));
+            utf8[3] = (unsigned char)(0x80 | (c & 0x3F));
+            k = 4;
+        }
+        if (at + k > room) break;
+        memcpy(out + at, utf8, k);
+        at += k;
+    }
+    snprintf(out + at, size - at, "%s", strlen(tail) < size - at ? tail : "");
+    return out;
 }
 char* snx_path_join(const char* a, const char* b) {
     size_t n = strlen(a), m = strlen(b);
     char* p = (char*)snx_alloc(n + m + 2);
     memcpy(p, a, n);
-    if (n && !separator(a[n - 1])) p[n++] = '/';
+    if (n && !snx_is_separator(a[n - 1])) p[n++] = '/';
     memcpy(p + n, b, m + 1);
     snx_path_native(p);
     return p;
@@ -177,13 +230,13 @@ char* snx_path_join(const char* a, const char* b) {
 char* snx_dirname(const char* path) {
     char* p = snx_strdup(path);
     size_t n = strlen(p);
-    while (n > 1 && separator(p[n - 1])) p[--n] = 0;
-    while (n && !separator(p[n - 1])) --n;
+    while (n > 1 && snx_is_separator(p[n - 1])) p[--n] = 0;
+    while (n && !snx_is_separator(p[n - 1])) --n;
     if (!n) {
         free(p);
         return snx_strdup(".");
     }
-    while (n > 1 && separator(p[n - 1])) --n;
+    while (n > 1 && snx_is_separator(p[n - 1])) --n;
 #ifdef _WIN32
     if (n == 2 && p[1] == ':') ++n;
 #endif
@@ -201,9 +254,8 @@ static wchar_t* wide(const char* s) {
 }
 static char* utf8(const wchar_t* s) {
     int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
-    char* p;
     if (!n) return NULL;
-    p = (char*)snx_alloc((size_t)n);
+    char* p = (char*)snx_alloc((size_t)n);
     WideCharToMultiByte(CP_UTF8, 0, s, -1, p, n, NULL, NULL);
     return p;
 }
@@ -225,18 +277,129 @@ FILE* snx_fopen(const char* path, const char* mode) {
     return fopen(path, mode);
 #endif
 }
+int snx_log_lines(const char* path, const char* text) {
+    char stamp[64];
+    time_t now = time(NULL);
+    struct tm local = {0};
+    size_t lines = 1, n = 0, w;
+    const char *c, *line;
+    char* out;
+    int failed;
+#ifdef _WIN32
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+    FILE* f;
+    localtime_s(&local, &now);
+#else
+    unsigned long pid = (unsigned long)getpid();
+    int fd;
+    localtime_r(&now, &local);
+#endif
+    w = strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &local);
+    snprintf(stamp + w, sizeof stamp - w, " [%lu] ", pid);
+    w = strlen(stamp);
+    for (c = text; *c; ++c) lines += *c == '\n';
+    out = (char*)snx_alloc(strlen(text) + lines * w + 2);
+    for (line = text; *line;) { /* each line its stamp, its newline */
+        const char* end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line), kept = len;
+        if (kept && line[kept - 1] == '\r') --kept; /* a Windows program's \r\n: the line ends as the others do */
+        memcpy(out + n, stamp, w);
+        memcpy(out + n + w, line, kept);
+        n += w + kept;
+        out[n++] = '\n';
+        line += len + (end != NULL);
+    }
+#ifdef _WIN32
+    f = snx_fopen(path, "ab");
+    failed = !f || fwrite(out, 1, n, f) != n;
+    if (f && fclose(f)) failed = 1;
+#else
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    failed = fd < 0 || write(fd, out, n) != (ssize_t)n;
+    if (fd >= 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+    }
+#endif
+    free(out);
+    return failed ? -1 : 0;
+}
+int snx_lock_file(const char* path, intptr_t* lock) {
+#ifdef _WIN32
+    wchar_t* p = wide(path);
+    OVERLAPPED past = {0}; /* not far: windef.h defines it */
+    HANDLE h = p ? CreateFileW(p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                 : INVALID_HANDLE_VALUE;
+    free(p);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = EACCES;
+        return -1;
+    }
+    past.OffsetHigh = 0x7fffffffu; /* past any end, so the bytes are never what is locked */
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &past)) {
+        DWORD error = GetLastError();
+        CloseHandle(h);
+        if (error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING) return 1;
+        errno = EACCES;
+        return -1;
+    }
+    *lock = (intptr_t)h;
+    return 0;
+#else
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB)) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return error == EWOULDBLOCK ? 1 : -1;
+    }
+    *lock = fd;
+    return 0;
+#endif
+}
+void snx_unlock_file(intptr_t lock) {
+#ifdef _WIN32
+    CloseHandle((HANDLE)lock); /* its lock with it */
+#else
+    close((int)lock);
+#endif
+}
 int snx_path_is_full(const char* path) {
 #ifdef _WIN32
-    if (isalpha((unsigned char)path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) return 1;
+    if (snx_is_alpha(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) return 1;
     return path[0] == '\\' && path[1] == '\\';
 #else
     return path[0] == '/';
 #endif
 }
+const char* snx_path_leaf(const char* path) {
+    const char* leaf = path;
+    for (const char* p = path; *p; ++p)
+        if (snx_is_any_separator(*p)) leaf = p + 1;
+    return leaf;
+}
+char* snx_game_folder(const char* repo, const char* outdir, const char* argv0, const char* title, int make) {
+    char *exe = repo || outdir ? NULL : snx_executable(argv0), *dir = exe ? snx_dirname(exe) : NULL;
+    char* data = outdir ? NULL : repo ? snx_strdup(repo) : snx_data_dir(dir);
+    char* folder = outdir ? snx_path_join(outdir, title) : data ? snx_recompiled_game(data, title) : NULL;
+    char* resolved = folder && !(make && snx_mkdirs(folder)) ? snx_absolute(folder) : NULL;
+    free(folder);
+    free(data);
+    free(dir);
+    free(exe);
+    return resolved;
+}
+int snx_parse_seconds(const char* text, double* seconds) {
+    char* end = NULL;
+    return text && (*seconds = strtod(text, &end)) > 0 && !*end && *seconds <= 1e9;
+}
 char* snx_absolute(const char* path) {
 #ifdef _WIN32
     wchar_t *p = wide(path), *result, *final_path;
-    char *out, *parent, *resolved, *leaf, *joined;
+    char *out, *joined;
     DWORD n, error;
     HANDLE handle;
     if (!p) return NULL;
@@ -285,29 +448,29 @@ char* snx_absolute(const char* path) {
     free(result);
     if (!out) return NULL;
     n = (DWORD)strlen(out);
-    while (n > 3 && separator(out[n - 1])) out[--n] = 0;
-    parent = snx_dirname(out);
+    while (n > 3 && snx_is_separator(out[n - 1])) out[--n] = 0;
+    char* parent = snx_dirname(out);
     if (!strcmp(parent, out)) {
         free(out);
         free(parent);
         return NULL;
     }
-    resolved = snx_absolute(parent);
+    char* resolved = snx_absolute(parent);
     free(parent);
     if (!resolved) {
         free(out);
         return NULL;
     }
-    leaf = out;
+    char* leaf = out;
     for (joined = out; *joined; ++joined)
-        if (separator(*joined)) leaf = joined + 1;
+        if (snx_is_separator(*joined)) leaf = joined + 1;
     joined = snx_path_join(resolved, leaf);
     free(resolved);
     free(out);
     return joined;
 #else
-    char *cwd, *out, *resolved, *parent, *base, *result;
-    size_t n = 256, len;
+    char *cwd, *out, *parent, *result;
+    size_t n = 256;
     if (path[0] == '/')
         out = snx_strdup(path);
     else {
@@ -321,9 +484,9 @@ char* snx_absolute(const char* path) {
         out = snx_path_join(cwd, path);
         free(cwd);
     }
-    len = strlen(out);
+    size_t len = strlen(out);
     while (len > 1 && out[len - 1] == '/') out[--len] = 0;
-    resolved = realpath(out, NULL);
+    char* resolved = realpath(out, NULL);
     if (resolved) {
         free(out);
         return resolved;
@@ -346,7 +509,7 @@ char* snx_absolute(const char* path) {
         free(out);
         return NULL;
     }
-    base = strrchr(out, '/');
+    char* base = strrchr(out, '/');
     base = base ? base + 1 : out;
     if (!strcmp(base, ".") || !*base)
         result = snx_strdup(resolved);
@@ -358,24 +521,6 @@ char* snx_absolute(const char* path) {
     free(resolved);
     return result;
 #endif
-}
-char* snx_find_compiler(const char* built, const char* beside, char* error, size_t error_size) {
-#ifdef _WIN32
-    static const char clang[] = "clang.exe";
-#else
-    static const char clang[] = "clang";
-#endif
-    char *found = built && *built ? snx_find_tool(built) : NULL, *local;
-    if (found) return found;
-    local = beside ? snx_path_join(beside, clang) : NULL;
-    found = local ? snx_find_tool(local) : NULL;
-    free(local);
-    if (!found) found = snx_find_tool("clang");
-    if (!found)
-        snprintf(error, error_size, "%s is not on this machine, %s%s holds no %s, and no folder of PATH has one",
-                 built && *built ? built : "the build's compiler", beside ? "" : "the program's folder",
-                 beside ? beside : "", clang);
-    return found;
 }
 char* snx_executable(const char* argv0) {
 #ifdef _WIN32
@@ -452,22 +597,18 @@ static int mkdir_one(const char* path) {
 #endif
 }
 int snx_mkdirs(const char* path) {
-    char* parent;
-    int result;
     if (snx_is_dir(path)) return 0;
-    parent = snx_dirname(path);
+    char* parent = snx_dirname(path);
     if (!strcmp(parent, path)) {
         free(parent);
         return 1;
     }
-    result = snx_mkdirs(parent);
+    int result = snx_mkdirs(parent);
     free(parent);
     return result || mkdir_one(path);
 }
-static int compare_names(const void* a, const void* b) { return strcmp(*(char* const*)a, *(char* const*)b); }
 void snx_free_strings(char** strings, size_t count) {
-    size_t i;
-    for (i = 0; i < count; ++i) free(strings[i]);
+    for (size_t i = 0; i < count; ++i) free(strings[i]);
     free(strings);
 }
 int snx_list_dir(const char* path, char*** names, size_t* count) {
@@ -483,9 +624,8 @@ int snx_list_dir(const char* path, char*** names, size_t* count) {
     free(wp);
     if (h == INVALID_HANDLE_VALUE) return 1;
     do {
-        char* name;
         if (!wcscmp(data.cFileName, L".") || !wcscmp(data.cFileName, L"..")) continue;
-        name = utf8(data.cFileName);
+        char* name = utf8(data.cFileName);
         if (!name) {
             error = 1;
             break;
@@ -522,7 +662,7 @@ int snx_list_dir(const char* path, char*** names, size_t* count) {
         snx_free_strings(list, n);
         return 1;
     }
-    if (n > 1) qsort(list, n, sizeof(*list), compare_names);
+    if (n > 1) qsort(list, n, sizeof(*list), snx_compare_strings);
     *names = list;
     *count = n;
     return 0;
@@ -540,12 +680,12 @@ static int remove_one(const char* path, int dir) {
 int snx_remove_empty_dir(const char* path) { return !snx_is_dir(path) || snx_is_link(path) || remove_one(path, 1); }
 int snx_remove_tree(const char* path) {
     char **names, *p;
-    size_t i, n;
+    size_t n;
     int rc = 0;
     int dir = snx_is_dir(path);
     if (dir && !snx_is_link(path)) {
         if (snx_list_dir(path, &names, &n)) return 1;
-        for (i = 0; i < n; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             p = snx_path_join(path, names[i]);
             if (snx_remove_tree(p)) rc = 1;
             free(p);
@@ -559,10 +699,9 @@ int snx_remove_tree(const char* path) {
 }
 unsigned char* snx_read_file(const char* path, size_t* size) {
     FILE* f = snx_fopen(path, "rb");
-    unsigned char* p;
     size_t cap = 8192, n = 0, got;
     if (!f) return NULL;
-    p = (unsigned char*)snx_alloc(cap + 1);
+    unsigned char* p = (unsigned char*)snx_alloc(cap + 1);
     for (;;) {
         got = fread(p + n, 1, cap - n, f);
         n += got;
@@ -585,11 +724,35 @@ unsigned char* snx_read_file(const char* path, size_t* size) {
     *size = n;
     return p;
 }
+int snx_file_has_record(const char* path, const void* magic, size_t magic_size, size_t size,
+                        int (*accept)(const unsigned char* record, const void* context), const void* context) {
+    /* read a MiB at a time, the last size - 1 bytes kept for a record that runs into the next */
+    size_t cap = ((size_t)1 << 20) + size, have = 0, got;
+    FILE* f = magic_size && magic_size <= size ? snx_fopen(path, "rb") : NULL;
+    int found = 0;
+    if (!f) return 0;
+    unsigned char* p = (unsigned char*)snx_alloc(cap);
+    do {
+        got = fread(p + have, 1, cap - have, f);
+        have += got;
+        if (have >= size) {
+            unsigned char *at = p, *end = p + have - size + 1;
+            while (!found && (at = (unsigned char*)memchr(at, *(const unsigned char*)magic, (size_t)(end - at)))) {
+                found = !memcmp(at, magic, magic_size) && accept(at, context);
+                ++at;
+            }
+            memmove(p, p + have - (size - 1), size - 1);
+            have = size - 1;
+        }
+    } while (!found && got);
+    fclose(f);
+    free(p);
+    return found;
+}
 int snx_write_file(const char* path, const void* data, size_t size) {
     FILE* f = snx_fopen(path, "wb");
-    int result;
     if (!f) return 1;
-    result = fwrite(data, 1, size, f) != size;
+    int result = fwrite(data, 1, size, f) != size;
     return fclose(f) != 0 || result;
 }
 int snx_write_changed(const char* path, const void* data, size_t size) {
@@ -601,19 +764,18 @@ int snx_write_changed(const char* path, const void* data, size_t size) {
 }
 int snx_copy_file(const char* src, const char* dst) {
     unsigned char buf[65536];
-    FILE *in = snx_fopen(src, "rb"), *out;
+    FILE* in = snx_fopen(src, "rb");
     size_t n;
     int rc = 0;
     if (!in) return 1;
     /* Avoid truncating the input when recompiling an existing *_data directory. */
-    out = snx_fopen(dst, "rb");
+    FILE* out = snx_fopen(dst, "rb");
     if (out) {
         unsigned char other[65536];
         int same = 1;
         do {
-            size_t m;
             n = fread(buf, 1, sizeof(buf), in);
-            m = fread(other, 1, sizeof(other), out);
+            size_t m = fread(other, 1, sizeof(other), out);
             if (n != m || memcmp(buf, other, n)) {
                 same = 0;
                 break;
@@ -649,6 +811,13 @@ int snx_seek(FILE* f, SnxU64 offset) {
 #else
     if ((SnxU64)(off_t)offset != offset || (off_t)offset < 0) return 1;
     return fseeko(f, (off_t)offset, SEEK_SET) != 0;
+#endif
+}
+int64_t snx_tell(FILE* f) {
+#ifdef _WIN32
+    return _ftelli64(f);
+#else
+    return (int64_t)ftello(f);
 #endif
 }
 int snx_copy_file_range(const char* src, SnxU64 offset, SnxU64 size, const char* dst) {
@@ -698,20 +867,64 @@ int snx_symlink(const char* target, const char* link) {
     return symlink(target, link) != 0;
 #endif
 }
+char* snx_vulkan_driver(const char* program) {
+#ifdef __APPLE__
+    /* beside the program: the copy a game's runtime is deployed with (snx_deploy_vulkan_driver), which is outside the
+       app that carries the library; then the app bundle's Frameworks, ../Frameworks from its Contents/MacOS; then the
+       framework an iOS app holds in the bundle itself */
+    static const char* const own[] = {"libMoltenVK.dylib", "../Frameworks/libMoltenVK.dylib",
+                                      "Frameworks/MoltenVK.framework/MoltenVK"};
+    char* dir = snx_dirname(program);
+    char* path = NULL;
+    for (size_t i = 0; !path && dir && i < sizeof own / sizeof* own; ++i) {
+        char* found = snx_path_join(dir, own[i]);
+        if (found && snx_is_file(found)) path = found;
+        else free(found);
+    }
+    free(dir);
+    return path;
+#else
+    (void)program;
+    return NULL;
+#endif
+}
+int snx_deploy_vulkan_driver(const char* program, const char* folder) {
+    char *from = snx_vulkan_driver(program), why[256];
+    int rc = 0;
+    /* the system's loader serves everywhere else, and a build that carries none (a checkout's) leaves the system's */
+    if (!from) return 0;
+    char* to = snx_path_join(folder, "libMoltenVK.dylib");
+    if (!to) {
+        snx_error("cannot name the Vulkan driver's place in %s", folder);
+        free(from);
+        return 1;
+    }
+    /* A second name where the disk allows one, so each game does not hold a copy, else a copy. A read-only app image,
+       and an app macOS translocated, take no second name of the library they carry, which is why the copy follows a
+       link that failed. A name of another app's library is broken rather than written through, which would change that
+       app's library and signature too */
+    if (snx_is_file(to) && snx_remove_tree(to))
+        rc = snx_error("cannot remove the Vulkan driver at %s: %s", to, snx_os_error(why, sizeof why));
+    else if (snx_link_file(from, to) && snx_copy_file(from, to))
+        rc = snx_error("cannot put the Vulkan driver %s in %s: %s", from, folder, snx_os_error(why, sizeof why));
+    free(to);
+    free(from);
+    return rc;
+}
 int snx_path_within(const char* path, const char* parent) {
     char *a = snx_absolute(path), *b = snx_absolute(parent);
-    size_t i = 0, n;
+    size_t i = 0;
     int same = 1;
     if (!a || !b) {
         free(a);
         free(b);
         return 1;
     }
-    n = strlen(b);
-    while (n > 1 && separator(b[n - 1])) --n;
+    size_t n = strlen(b);
+    while (n > 1 && snx_is_separator(b[n - 1])) --n;
     while (i < n) {
 #ifdef _WIN32
-        if (!(separator(a[i]) && separator(b[i])) && tolower((unsigned char)a[i]) != tolower((unsigned char)b[i]))
+        if (!(snx_is_separator(a[i]) && snx_is_separator(b[i])) && snx_to_lower(a[i]) != snx_to_lower(b[i]))
             same = 0;
 #else
         if (a[i] != b[i]) same = 0;
@@ -719,19 +932,19 @@ int snx_path_within(const char* path, const char* parent) {
         if (!same || !a[i]) break;
         ++i;
     }
-    same = same && i == n && (!a[i] || separator(a[i]) || (n == 1 && separator(b[0])));
+    same = same && i == n && (!a[i] || snx_is_separator(a[i]) || (n == 1 && snx_is_separator(b[0])));
     free(a);
     free(b);
     return same;
 }
 static int copy_tree(const char* src, const char* dst, unsigned depth, int link) {
     char **names, *a, *b;
-    size_t i, n;
+    size_t n;
     int rc = 0;
     if (depth > 128 || snx_is_link(src) || snx_is_link(dst)) return snx_error("invalid copy tree: %s", src);
     if (!snx_is_dir(src)) return link && !snx_path_exists(dst) && !snx_link_file(src, dst) ? 0 : snx_copy_file(src, dst);
     if (snx_mkdirs(dst) || snx_list_dir(src, &names, &n)) return 1;
-    for (i = 0; i < n && !rc; ++i) {
+    for (size_t i = 0; i < n && !rc; ++i) {
         a = snx_path_join(src, names[i]);
         b = snx_path_join(dst, names[i]);
         rc = copy_tree(a, b, depth + 1, link);
@@ -805,10 +1018,9 @@ int snx_set_file_time(const char* path, SnxU64 seconds) {
                     : INVALID_HANDLE_VALUE;
     SnxU64 t = seconds * 10000000ull + SNX_FILETIME_1970;
     FILETIME ft;
-    int ok;
     ft.dwLowDateTime = (DWORD)t;
     ft.dwHighDateTime = (DWORD)(t >> 32);
-    ok = file != INVALID_HANDLE_VALUE && SetFileTime(file, NULL, &ft, &ft);
+    int ok = file != INVALID_HANDLE_VALUE && SetFileTime(file, NULL, &ft, &ft);
     if (file != INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
         CloseHandle(file);
@@ -910,15 +1122,15 @@ int snx_same_file(const char* a, const char* b) {
    the folders SDL_GetPrefPath("scarletnx", ...) gives the GUI; the app's Documents on iOS. NULL when the environment
    names no home */
 #if !defined(_WIN32) && !defined(SNX_IOS)
-/* $var/scarletnx, else ~/fallback/scarletnx: the XDG spec ignores a relative path */
-static char* home_folder(const char* var, const char* fallback) {
-    const char* base = var ? getenv(var) : NULL;
-    char *parent, *path;
+/* xdg/scarletnx (xdg an XDG variable's value, NULL for none), else ~/fallback/scarletnx: the XDG spec ignores a
+   relative path */
+static char* home_folder(const char* xdg, const char* fallback) {
+    const char* base = xdg;
     if (base && base[0] == '/') return snx_path_join(base, "scarletnx");
     base = getenv("HOME");
     if (!base || !base[0]) return NULL;
-    parent = snx_path_join(base, fallback);
-    path = snx_path_join(parent, "scarletnx");
+    char* parent = snx_path_join(base, fallback);
+    char* path = snx_path_join(parent, "scarletnx");
     free(parent);
     return path;
 }
@@ -934,16 +1146,16 @@ char* snx_user_data_dir(void) {
 #elif defined(__APPLE__)
     return home_folder(NULL, "Library/Application Support");
 #else
-    return home_folder("XDG_DATA_HOME", ".local/share");
+    return home_folder(getenv("XDG_DATA_HOME"), ".local/share");
 #endif
 }
 static const char* const kind_names[] = {NULL, "config", "state", "cache"};
 char* snx_user_dir(int kind) {
     char *data, *dir;
 #ifdef SNX_XDG
-    if (kind == SNX_USER_CONFIG) return home_folder("XDG_CONFIG_HOME", ".config");
-    if (kind == SNX_USER_STATE) return home_folder("XDG_STATE_HOME", ".local/state");
-    if (kind == SNX_USER_CACHE) return home_folder("XDG_CACHE_HOME", ".cache");
+    if (kind == SNX_USER_CONFIG) return home_folder(getenv("XDG_CONFIG_HOME"), ".config");
+    if (kind == SNX_USER_STATE) return home_folder(getenv("XDG_STATE_HOME"), ".local/state");
+    if (kind == SNX_USER_CACHE) return home_folder(getenv("XDG_CACHE_HOME"), ".cache");
 #endif
 #ifdef SNX_IOS
     /* the Files app shows Documents: what is not the player's to move (settings, state, caches) is in Library, which the system makes */
@@ -965,13 +1177,13 @@ char* snx_user_dir(int kind) {
 static int same_folder(const char* a, const char* b) { return snx_path_within(a, b) && snx_path_within(b, a); }
 int snx_app_dir(const char* folder) {
     char *user = snx_user_data_dir(), *full = snx_absolute(folder);
-    const char *base = full, *s;
+    const char* base = full;
     int app = full && user && same_folder(full, user);
-    for (s = full; s && *s; ++s)
-        if (separator(*s) && s[1]) base = s + 1;
+    for (const char* s = full; s && *s; ++s)
+        if (snx_is_separator(*s) && s[1]) base = s + 1;
     if (full && !app)
         app = !strncmp(base, SNX_PORTABLE_DIR, strlen(SNX_PORTABLE_DIR)) &&
-              (!base[strlen(SNX_PORTABLE_DIR)] || separator(base[strlen(SNX_PORTABLE_DIR)]));
+              (!base[strlen(SNX_PORTABLE_DIR)] || snx_is_separator(base[strlen(SNX_PORTABLE_DIR)]));
 #ifdef __ANDROID__
     if (full && !app) app = same_folder(full, SNX_ANDROID_DIR);
 #endif
@@ -1008,11 +1220,10 @@ static int picked_kind(const char* config, int kind, char** dir) {
     return found;
 }
 char* snx_app_kind_dir(const char* app, int kind) {
-    char *dir = snx_app_kind_default(app, kind), *config, *picked;
-    int found;
+    char *dir = snx_app_kind_default(app, kind), *picked;
     if (kind != SNX_USER_STATE && kind != SNX_USER_CACHE) return dir;
-    config = snx_app_kind_default(app, SNX_USER_CONFIG);
-    found = config ? picked_kind(config, kind, &picked) : 0;
+    char* config = snx_app_kind_default(app, SNX_USER_CONFIG);
+    int found = config ? picked_kind(config, kind, &picked) : 0;
     if (found > 0) {
         free(dir);
         dir = picked;
@@ -1049,7 +1260,7 @@ char* snx_user_path(const char* path, int kind) {
     /* a config folder that is the data folder divides nothing */
     if (root && !same_folder(root, app)) {
         rest = full + strlen(app);
-        while (separator(*rest)) ++rest;
+        while (snx_is_separator(*rest)) ++rest;
         moved = *rest ? snx_path_join(root, rest) : snx_strdup(root);
     }
     free(full);
@@ -1059,9 +1270,9 @@ char* snx_user_path(const char* path, int kind) {
 }
 /* snx_menu_dir, with the folder Folders picked (snx_app_kind_dir) or without it (snx_app_kind_default) */
 static char* menu_dir(const char* folder, int kind, char* (*of)(const char* app, int kind)) {
-    char *full = folder ? snx_absolute(folder) : NULL, *app = full ? app_of(full) : NULL, *dir;
+    char *full = folder ? snx_absolute(folder) : NULL, *app = full ? app_of(full) : NULL;
     if (!app) app = snx_user_data_dir(); /* any other folder's: the user's */
-    dir = app ? of(app, kind) : snx_user_dir(kind);
+    char* dir = app ? of(app, kind) : snx_user_dir(kind);
     free(app);
     free(full);
     return dir;
@@ -1073,7 +1284,7 @@ int snx_launcher_name(const char* name) {
     static const char own[] = "scarletnx";
     size_t i;
     for (i = 0; own[i]; ++i)
-        if (tolower((unsigned char)name[i]) != own[i]) return 0;
+        if (snx_to_lower(name[i]) != own[i]) return 0;
     return !name[i] || name[i] == '-' || name[i] == '.';
 }
 const SnxGameFile snx_game_files[SNX_GAME_FILES] = {{".log", SNX_USER_STATE},
@@ -1090,11 +1301,11 @@ char* snx_work_dir(const char* data_dir) {
 }
 char* snx_recompiled_dir(const char* data_dir) { return snx_path_join(data_dir, "recompiled"); }
 char* snx_recompiled_game(const char* data_dir, const char* name) {
-    char *dir = snx_recompiled_dir(data_dir), *now = dir ? snx_path_join(dir, name) : NULL, *old_dir, *old;
+    char *dir = snx_recompiled_dir(data_dir), *now = dir ? snx_path_join(dir, name) : NULL;
     free(dir);
     if (!now || snx_is_dir(now)) return now;
-    old_dir = snx_path_join(data_dir, "games");
-    old = old_dir ? snx_path_join(old_dir, name) : NULL;
+    char* old_dir = snx_path_join(data_dir, "games");
+    char* old = old_dir ? snx_path_join(old_dir, name) : NULL;
     free(old_dir);
     if (old && snx_is_dir(old)) {
         free(now);
@@ -1142,19 +1353,17 @@ char* snx_checkout(const char* checkout, const char* build, const char* program_
 }
 const char* const snx_checkout_files[SNX_CHECKOUT_FILES] = {"games", "work", "prod.keys", "title.keys", "linux"};
 char* snx_checkout_now(const char* data, int file) {
-    char *path, *now;
     if (!strcmp(snx_checkout_files[file], "games")) return snx_recompiled_dir(data);
-    path = snx_path_join(data, snx_checkout_files[file]);
+    char* path = snx_path_join(data, snx_checkout_files[file]);
     if (strcmp(snx_checkout_files[file], "work")) return path;
-    now = snx_user_path(path, SNX_USER_CACHE);
+    char* now = snx_user_path(path, SNX_USER_CACHE);
     free(path);
     return now;
 }
 void snx_checkout_left(const char* checkout, const char* data) {
     char *old, *now;
-    int i;
     if (same_folder(checkout, data)) return; /* the data folder's own older files: snx_recompiled_left, snx_work_dir */
-    for (i = 0; i < SNX_CHECKOUT_FILES; ++i) {
+    for (int i = 0; i < SNX_CHECKOUT_FILES; ++i) {
         old = snx_path_join(checkout, snx_checkout_files[i]);
         now = snx_checkout_now(data, i);
         if (old && now && snx_left_behind(old, now))
@@ -1166,16 +1375,15 @@ void snx_checkout_left(const char* checkout, const char* data) {
     }
 }
 char* snx_dump_name(const char* input) {
-    const char *base = input, *p, *end;
-    char* name;
+    const char *base = input, *p;
     size_t n = 0;
     for (p = input; *p; ++p)
         if (*p == '/' || *p == '\\') base = p + 1;
-    end = strrchr(base, '.');
+    const char* end = strrchr(base, '.');
     if (!end || end == base) end = base + strlen(base);
-    name = (char*)snx_alloc((size_t)(end - base) + 1);
+    char* name = (char*)snx_alloc((size_t)(end - base) + 1);
     for (p = base; p < end; ++p)
-        if ((unsigned char)*p >= 128 || isalnum((unsigned char)*p) || *p == '-' || *p == '_' || *p == ' ')
+        if ((unsigned char)*p >= 128 || snx_is_alnum(*p) || *p == '-' || *p == '_' || *p == ' ')
             name[n++] = *p;
     while (n && name[n - 1] == ' ') --n;
     name[n] = 0;
@@ -1214,10 +1422,10 @@ char* snx_temp_root(void) {
 #endif
 }
 char* snx_tmpfs_work(SnxU64 title) {
-    char text[17], *root, *work, *path;
+    char text[17], *root, *work;
     if (!snx_title_text(title, text) || !(root = snx_temp_root())) return NULL;
     work = snx_path_join(root, "scarletnx/work");
-    path = snx_path_join(work, text);
+    char* path = snx_path_join(work, text);
     free(work);
     free(root);
     return path;
@@ -1227,8 +1435,6 @@ char* snx_temp_dir(const char* parent) {
 #ifdef _WIN32
     wchar_t* wp;
     PSECURITY_DESCRIPTOR descriptor = NULL;
-    SECURITY_ATTRIBUTES security;
-    unsigned i;
     path = parent ? snx_strdup(parent) : snx_temp_root();
     if (!path) return NULL;
     /* Key material must remain private even when the selected temp parent is shared. */
@@ -1237,17 +1443,16 @@ char* snx_temp_dir(const char* parent) {
         free(path);
         return NULL;
     }
-    memset(&security, 0, sizeof(security));
+    SECURITY_ATTRIBUTES security = {0};
     security.nLength = sizeof(security);
     security.lpSecurityDescriptor = descriptor;
-    for (i = 0; i < 10000; ++i) {
+    for (unsigned i = 0; i < 10000; ++i) {
         char* name =
             snx_format(".snx-%lu-%lu-%u", (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount(), i);
         char* candidate = snx_path_join(path, name);
-        int ok;
         free(name);
         wp = wide(candidate);
-        ok = wp && CreateDirectoryW(wp, &security);
+        int ok = wp && CreateDirectoryW(wp, &security);
         free(wp);
         if (ok) {
             LocalFree(descriptor);
@@ -1288,7 +1493,7 @@ unsigned snx_cpu_count(void) {
     SYSTEM_INFO info;
     GetSystemInfo(&info);
     return info.dwNumberOfProcessors ? info.dwNumberOfProcessors : 1;
-#elif defined(__linux__) || defined(__APPLE__)
+#elif defined(__linux__) || defined(__APPLE__) || defined(__NetBSD__)
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (unsigned)n : 1;
 #elif defined(__FreeBSD__)
@@ -1299,8 +1504,77 @@ unsigned snx_cpu_count(void) {
     return ncpu;
 #endif
 }
+/* The physical cores, where the system says them: how many a whole thread can use before two share one core's
+   throughput. 0 where it does not say (Windows, an ARM board's /proc/cpuinfo) */
+static unsigned snx_physical_cores(void) {
+#if defined(__APPLE__)
+    int cores = 0;
+    size_t len = sizeof(cores);
+    return sysctlbyname("hw.physicalcpu", &cores, &len, NULL, 0) ? 0 : cores > 0 ? (unsigned)cores : 0;
+#elif defined(__linux__)
+    /* /proc/cpuinfo names each processor in a block, blank lines between, its "physical id" and "core id": a pair
+       is one physical core, and the threads of a hyperthread share its pair. Where a block names neither id (ARM)
+       none count, and the caller takes the logical count instead */
+    unsigned pair[512][2], n = 0, cores = 0, phys = 0, core = 0;
+    char line[256];
+    int have = 0, saw = 0;
+    FILE* f = fopen("/proc/cpuinfo", "r");
+    if (!f) return 0;
+    for (;;) {
+        int full = fgets(line, sizeof line, f) != NULL;
+        char* colon = full ? strchr(line, ':') : NULL;
+        if (!colon) {
+            if (saw && have) { /* a processor's block ended, at a blank line or the file's end */
+                int found = 0, i;
+                for (i = 0; i < (int)n; ++i)
+                    if (pair[i][0] == phys && pair[i][1] == core) found = 1;
+                if (!found && n < sizeof pair / sizeof *pair) {
+                    pair[n][0] = phys;
+                    pair[n][1] = core;
+                    ++n;
+                    ++cores;
+                }
+            }
+            saw = 0;
+            have = 0;
+            if (!full) break;
+        } else {
+            char* field = line;
+            while (*field == ' ' || *field == '\t') ++field;
+            if (!strncmp(field, "physical id", 11)) {
+                phys = (unsigned)strtoul(colon + 1, NULL, 10);
+                saw = 1;
+            } else if (!strncmp(field, "core id", 7)) {
+                core = (unsigned)strtoul(colon + 1, NULL, 10);
+                have = 1;
+                saw = 1;
+            }
+        }
+    }
+    fclose(f);
+    return cores;
+#else
+    return 0;
+#endif
+}
+/* The threads an AOT pass (a game's recompile) is given when its count is left open, the recompile setting's Auto: a
+   core each, the physical cores where the system says them, else the processors, capped so a part of the machine
+   stays free for the rest of it. A pass that took every core would make the computer it shares stutter for the
+   minutes a large game's recompile runs and heat a phone, and an LLVM pass gains little from a hyperthread anyway:
+   two threads on one physical core only split its throughput. The cap is a reserve of one whole core, or a quarter
+   of the machine where that is more, which is at most 75% rounded down: a machine of 4 keeps a thread off, 6 and 8
+   keep two, 16 keep four, 32 keep eight. Never 0, and never more than the online processors */
+unsigned snx_build_threads(void) {
+    unsigned logical = snx_cpu_count(), cores = snx_physical_cores();
+    unsigned jobs = (cores ? cores : logical) * 75u / 100u;
+    if (jobs < 1u) jobs = 1u;
+    if (jobs > logical) jobs = logical;
+    return jobs;
+}
 /* Code arenas (code_loader.c) reserve their address space once and give each page access only when it is used: the
    loader writes into read-write pages and makes them executable before anything jumps there */
+void snx_abort_request(int on) { g_common.abort_requested = on; }
+int snx_abort_requested(void) { return g_common.abort_requested; }
 size_t snx_vm_page_size(void) {
 #ifdef _WIN32
     SYSTEM_INFO info;
@@ -1309,6 +1583,131 @@ size_t snx_vm_page_size(void) {
 #else
     long size = sysconf(_SC_PAGESIZE);
     return size > 0 ? (size_t)size : 4096;
+#endif
+}
+SnxU64 snx_footprint(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+        return info.phys_footprint;
+    return 0;
+#elif defined(__linux__)
+    unsigned long long pages = 0, resident = 0;
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    if (fscanf(f, "%llu %llu", &pages, &resident) != 2) resident = 0;
+    fclose(f);
+    return (SnxU64)resident * snx_vm_page_size();
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS info;
+    return GetProcessMemoryInfo(GetCurrentProcess(), &info, sizeof info) ? (SnxU64)info.WorkingSetSize : 0;
+#elif defined(__FreeBSD__)
+    struct kinfo_proc proc;
+    size_t size = sizeof proc;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid()};
+    if (sysctl(mib, 4, &proc, &size, NULL, 0) || size != sizeof proc) return 0;
+    return (SnxU64)proc.ki_rssize * snx_vm_page_size();
+#else
+    return 0;
+#endif
+}
+SnxU64 snx_process_cpu_ns(void) {
+#ifdef _WIN32
+    FILETIME created, exited, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
+    /* 100 ns ticks */
+    return (((SnxU64)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
+            ((SnxU64)user.dwHighDateTime << 32 | user.dwLowDateTime)) *
+           100;
+#else
+    struct timespec t;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t)) return 0;
+    return (SnxU64)t.tv_sec * 1000000000u + (SnxU64)t.tv_nsec;
+#endif
+}
+SnxU64 snx_thread_clock(void) {
+#if defined(_WIN32)
+    HANDLE h = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS))
+        return 0;
+    return (SnxU64)(uintptr_t)h;
+#elif defined(__APPLE__)
+    return (SnxU64)pthread_mach_thread_np(pthread_self()); /* the library's own right: nothing to let go of */
+#else
+    clockid_t id;
+    SnxU64 clock = 0;
+    if (pthread_getcpuclockid(pthread_self(), &id)) return 0;
+    memcpy(&clock, &id, sizeof id); /* a thread's clock is never CLOCK_REALTIME, 0 */
+    return clock;
+#endif
+}
+int snx_thread_cpu_ns(SnxU64 clock, SnxU64* ns) {
+#if defined(_WIN32)
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes((HANDLE)(uintptr_t)clock, &created, &exited, &kernel, &user)) return -1;
+    *ns = (((SnxU64)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
+           ((SnxU64)user.dwHighDateTime << 32 | user.dwLowDateTime)) *
+          100; /* 100 ns ticks */
+    return 0;
+#elif defined(__APPLE__)
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info((thread_act_t)clock, THREAD_BASIC_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS) return -1;
+    *ns = ((SnxU64)info.user_time.seconds + (SnxU64)info.system_time.seconds) * 1000000000u +
+          ((SnxU64)info.user_time.microseconds + (SnxU64)info.system_time.microseconds) * 1000u;
+    return 0;
+#else
+    clockid_t id;
+    struct timespec t;
+    memcpy(&id, &clock, sizeof id);
+    if (clock_gettime(id, &t)) return -1;
+    *ns = (SnxU64)t.tv_sec * 1000000000u + (SnxU64)t.tv_nsec;
+    return 0;
+#endif
+}
+void snx_thread_clock_close(SnxU64 clock) {
+#if defined(_WIN32)
+    if (clock) CloseHandle((HANDLE)(uintptr_t)clock);
+#else
+    (void)clock;
+#endif
+}
+int snx_memory_available(SnxU64* bytes) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    size_t left = os_proc_available_memory(); /* 0 in the simulator, which has no limit */
+    if (!left) return 0;
+    *bytes = left;
+    return 1;
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page = 0;
+    if (host_page_size(mach_host_self(), &page) != KERN_SUCCESS ||
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS)
+        return 0;
+    *bytes = ((SnxU64)vm.free_count + vm.inactive_count + vm.purgeable_count) * page;
+    return 1;
+#elif defined(__linux__)
+    char line[128];
+    unsigned long long kib = 0;
+    int found = 0;
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    while (!found && fgets(line, sizeof line, f)) found = sscanf(line, "MemAvailable: %llu kB", &kib) == 1;
+    fclose(f);
+    if (found) *bytes = (SnxU64)kib << 10;
+    return found;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof status;
+    if (!GlobalMemoryStatusEx(&status)) return 0;
+    *bytes = status.ullAvailPhys;
+    return 1;
+#else
+    (void)bytes;
+    return 0;
 #endif
 }
 void* snx_vm_reserve(size_t size) {
@@ -1378,25 +1777,24 @@ void snx_tool_console(void) {
    which can say what it does (scarletnx-3ds, a link to scarletnx) */
 static char* tool_path(const char* file) {
     const char* name = file + strlen(file);
-    char *dir, *absolute, *path;
-    while (name > file && !separator(name[-1])) --name;
-    dir = snx_dirname(file);
-    absolute = snx_absolute(dir);
+    while (name > file && !snx_is_separator(name[-1])) --name;
+    char* dir = snx_dirname(file);
+    char* absolute = snx_absolute(dir);
     free(dir);
     if (!absolute) return NULL;
-    path = snx_path_join(absolute, name);
+    char* path = snx_path_join(absolute, name);
     free(absolute);
     return path;
 }
 char* snx_find_tool(const char* name) {
-    const char *env, *p, *end;
+    const char *p, *end;
     char *dir, *file, *absolute;
     size_t n;
     int has_sep = 0;
     for (p = name; *p; ++p)
-        if (separator(*p)) has_sep = 1;
+        if (snx_is_separator(*p)) has_sep = 1;
     if (has_sep) return snx_is_file(name) ? tool_path(name) : NULL;
-    env = getenv("PATH");
+    const char* env = getenv("PATH");
     if (!env) return NULL;
     p = env;
     do {
@@ -1454,46 +1852,44 @@ static void append_output(char** text, size_t* used, const char* buf, size_t n) 
 }
 #ifdef _WIN32
 static wchar_t* command_line(const char* const* argv) {
-    size_t cap = 1, i, n, k, slashes, used = 0;
-    char* out;
-    wchar_t* w;
-    for (i = 0; argv[i]; ++i) cap += 2 * strlen(argv[i]) + 4;
-    out = (char*)snx_alloc(cap);
-    for (i = 0; argv[i]; ++i) {
+    size_t cap = 1, slashes, used = 0;
+    for (size_t i = 0; argv[i]; ++i) cap += 2 * strlen(argv[i]) + 4;
+    char* out = (char*)snx_alloc(cap);
+    for (size_t i = 0; argv[i]; ++i) {
         if (i) out[used++] = ' ';
         out[used++] = '"';
         slashes = 0;
-        for (n = 0; argv[i][n]; ++n) {
+        for (size_t n = 0; argv[i][n]; ++n) {
             if (argv[i][n] == '\\') {
                 ++slashes;
                 continue;
             }
-            for (k = 0; k < slashes * (argv[i][n] == '"' ? 2 : 1); ++k) out[used++] = '\\';
+            for (size_t k = 0; k < slashes * (argv[i][n] == '"' ? 2 : 1); ++k) out[used++] = '\\';
             slashes = 0;
             if (argv[i][n] == '"') out[used++] = '\\';
             out[used++] = argv[i][n];
         }
-        for (k = 0; k < slashes * 2; ++k) out[used++] = '\\';
+        for (size_t k = 0; k < slashes * 2; ++k) out[used++] = '\\';
         out[used++] = '"';
     }
     out[used] = 0;
-    w = wide(out);
+    wchar_t* w = wide(out);
     free(out);
     return w;
 }
 static wchar_t* child_environment(const char* home) {
-    wchar_t *env = GetEnvironmentStringsW(), *p, *out, *wh;
+    wchar_t *env = GetEnvironmentStringsW(), *out;
     size_t cap = 1, used = 0, n;
     if (!env) return NULL;
-    wh = wide(home);
+    wchar_t* wh = wide(home);
     if (!wh) {
         FreeEnvironmentStringsW(env);
         return NULL;
     }
-    for (p = env; *p; p += wcslen(p) + 1) cap += wcslen(p) + 1;
+    for (wchar_t* p = env; *p; p += wcslen(p) + 1) cap += wcslen(p) + 1;
     cap += 2 * wcslen(wh) + 32;
     out = (wchar_t*)snx_alloc(cap * sizeof(*out));
-    for (p = env; *p; p += wcslen(p) + 1) {
+    for (wchar_t* p = env; *p; p += wcslen(p) + 1) {
         if (!_wcsnicmp(p, L"HOME=", 5) || !_wcsnicmp(p, L"USERPROFILE=", 12) || !_wcsnicmp(p, L"XDG_CONFIG_HOME=", 16))
             continue;
         n = wcslen(p) + 1;
@@ -1527,31 +1923,27 @@ int snx_run_ticking(const char* const* argv, const char* cwd, const char* home, 
     size_t used = 0;
     double ticked = snx_seconds();
 #ifdef _WIN32
-    STARTUPINFOEXW si;
     PROCESS_INFORMATION pi;
-    SECURITY_ATTRIBUTES sa;
     HANDLE rd = NULL, wr = NULL, input = INVALID_HANDLE_VALUE, handles[2];
     SIZE_T attr_size = 0;
     wchar_t *cmd = command_line(argv), *dir = cwd ? wide(cwd) : NULL;
     wchar_t* env = home ? child_environment(home) : NULL;
     DWORD got, code = 1;
-    int ok;
     if (!output) {
         char* captured = NULL;
-        int result;
         free(cmd);
         free(dir);
         free(env);
-        result = snx_run_ticking(argv, cwd, home, &captured, tick, data);
+        int result = snx_run_ticking(argv, cwd, home, &captured, tick, data);
         if (captured) {
             fputs(captured, stdout);
             free(captured);
         }
         return result;
     }
-    memset(&si, 0, sizeof(si));
+    STARTUPINFOEXW si = {0};
     si.StartupInfo.cb = sizeof(si);
-    memset(&sa, 0, sizeof(sa));
+    SECURITY_ATTRIBUTES sa = {0};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
     if (output) {
@@ -1595,7 +1987,7 @@ int snx_run_ticking(const char* const* argv, const char* cwd, const char* home, 
         si.StartupInfo.hStdOutput = wr;
         si.StartupInfo.hStdError = wr;
     }
-    ok = cmd && (!cwd || dir) && (!home || env) &&
+    int ok = cmd && (!cwd || dir) && (!home || env) &&
          CreateProcessW(NULL, cmd, NULL, NULL, output != NULL,
                         CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env, dir,
                         &si.StartupInfo, &pi);
@@ -1633,7 +2025,7 @@ int snx_run_ticking(const char* const* argv, const char* cwd, const char* home, 
     return (int)code;
 #else
     int fds[2] = {-1, -1}, status;
-    pid_t pid, waited;
+    pid_t waited;
     ssize_t got;
     if (output) {
         *output = snx_strdup("");
@@ -1641,7 +2033,7 @@ int snx_run_ticking(const char* const* argv, const char* cwd, const char* home, 
         fcntl(fds[0], F_SETFD, FD_CLOEXEC);
         fcntl(fds[1], F_SETFD, FD_CLOEXEC);
     }
-    pid = fork();
+    pid_t pid = fork();
     if (!pid) {
         if (output) {
             close(fds[0]);
@@ -1664,11 +2056,11 @@ int snx_run_ticking(const char* const* argv, const char* cwd, const char* home, 
         for (;;) {
             if (tick) { /* a read waits only for what is there, so the tick keeps its second */
                 struct pollfd ready;
-                int ms = (int)((ticked + 1 - snx_seconds()) * 1000), any;
+                int ms = (int)((ticked + 1 - snx_seconds()) * 1000);
                 ready.fd = fds[0];
                 ready.events = POLLIN;
                 ready.revents = 0;
-                any = poll(&ready, 1, ms > 0 ? ms : 0);
+                int any = poll(&ready, 1, ms > 0 ? ms : 0);
                 tick_due(&ticked, tick, data);
                 if (!any || (any < 0 && errno == EINTR)) continue;
             }
@@ -1690,41 +2082,132 @@ int snx_run_ticking(const char* const* argv, const char* cwd, const char* home, 
     return waited < 0 ? 1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 #endif
 }
-int snx_nacp_name(const unsigned char* nacp, size_t size, char* name, size_t name_size) {
-    /* 16 languages of 0x300 bytes, each a name of 0x200 then a publisher; American English first */
-    size_t language, i, n = 0;
-    const unsigned char* title;
-    if (name_size) name[0] = 0;
-    for (language = 0; nacp && name_size && language < 16 && (language + 1) * 0x300 <= size && !name[0]; ++language) {
-        title = nacp + language * 0x300;
-        for (i = 0, n = 0; i < 0x200 && title[i] && n + 1 < name_size; ++i)
-            if (title[i] >= 0x20 && title[i] != 0x7f) name[n++] = (char)title[i];
-        while (n && name[n - 1] == ' ') --n;
-        /* a name cut in a UTF-8 sequence loses the sequence */
-        i = n;
-        while (i && ((unsigned char)name[i - 1] & 0xc0) == 0x80) --i;
-        if (i && ((unsigned char)name[i - 1] & 0x80)) {
-            unsigned char lead = (unsigned char)name[i - 1];
-            size_t want = (lead & 0xe0) == 0xc0 ? 2 : (lead & 0xf0) == 0xe0 ? 3 : (lead & 0xf8) == 0xf0 ? 4 : 1;
-            if (n - (i - 1) < want) n = i - 1;
+/* a control.nacp's titles, one a language: its name (0x200 bytes), then its publisher. A NACP keeps 16 of them at its
+   start as they are, or, when its TitleCompression byte is 1, a u16 size there and the titles in raw deflate, up to 32
+   languages (firmware 20.0.0's) */
+#define SNX_NACP_TITLE             0x300
+#define SNX_NACP_TITLES            16
+#define SNX_NACP_TITLES_PACKED     32
+#define SNX_NACP_TITLE_COMPRESSION 0x3215
+int snx_utf8_valid(const char* text, size_t n, char* hex, size_t hex_size) {
+    const unsigned char* s = (const unsigned char*)text;
+    size_t i = 0, want, k, at;
+    unsigned long c;
+    if (hex_size) hex[0] = 0;
+    while (i < n) {
+        if (s[i] < 0x80) {
+            ++i;
+            continue;
         }
-        name[n] = 0;
-        for (i = 0; name[i] == ' '; ++i) {}
-        if (i) memmove(name, name + i, n - i + 1);
+        want = (s[i] & 0xe0) == 0xc0 ? 2 : (s[i] & 0xf0) == 0xe0 ? 3 : (s[i] & 0xf8) == 0xf0 ? 4 : 0;
+        if (!want || want > n - i) break;
+        c = s[i] & (0x7fu >> want);
+        for (k = 1; k < want && (s[i + k] & 0xc0) == 0x80; ++k) c = c << 6 | (s[i + k] & 0x3fu);
+        if (k < want ||
+            c < (want == 2   ? 0x80ul
+                 : want == 3 ? 0x800ul
+                             : 0x10000ul) ||
+            c > 0x10fffful || (c >= 0xd800ul && c <= 0xdffful))
+            break;
+        i += want;
     }
-    return name_size && name[0];
+    if (i == n) return 1;
+    for (i = 0, at = 0; i < n && i < 16 && at + 4 < hex_size; ++i, at = strlen(hex))
+        snprintf(hex + at, hex_size - at, "%s%02x", i ? " " : "", (unsigned)s[i]);
+    if (n > 16 && hex_size && strlen(hex) + 4 < hex_size) strcat(hex, "...");
+    return 0;
 }
-static SnxU64 le_get(const unsigned char* p, unsigned n) {
-    SnxU64 value = 0;
-    while (n--) value = value << 8 | p[n];
-    return value;
+/* one language's name (title, 0x200 bytes at most) into name: control characters left out, spaces trimmed, a sequence
+   that name_size cuts dropped. 1 with a name, else 0 and "": its bytes in hex into bad (when given) when they are not
+   UTF-8, which a name never shows as */
+static int title_name(const unsigned char* title, char* name, size_t name_size, char* bad, size_t bad_size) {
+    size_t i, n = 0;
+    for (i = 0; i < 0x200 && title[i] && n + 1 < name_size; ++i)
+        if (title[i] >= 0x20 && title[i] != 0x7f) name[n++] = (char)title[i];
+    while (n && name[n - 1] == ' ') --n;
+    /* a name cut in a UTF-8 sequence loses the sequence */
+    i = n;
+    while (i && ((unsigned char)name[i - 1] & 0xc0) == 0x80) --i;
+    if (i && ((unsigned char)name[i - 1] & 0x80)) {
+        unsigned char lead = (unsigned char)name[i - 1];
+        size_t want = (lead & 0xe0) == 0xc0 ? 2 : (lead & 0xf0) == 0xe0 ? 3 : (lead & 0xf8) == 0xf0 ? 4 : 1;
+        if (n - (i - 1) < want) n = i - 1;
+    }
+    name[n] = 0;
+    if (!snx_utf8_valid(name, n, bad, bad ? bad_size : 0)) {
+        name[0] = 0;
+        return 0;
+    }
+    for (i = 0; name[i] == ' '; ++i) {}
+    if (i) memmove(name, name + i, n - i + 1);
+    return name[0] != 0;
+}
+int snx_nacp_name_why(const unsigned char* nacp, size_t size, char* name, size_t name_size, char* why,
+                      size_t why_size) {
+    unsigned char* unpacked = NULL;
+    const unsigned char* titles = nacp;
+    struct libdeflate_decompressor* inflater;
+    size_t count = SNX_NACP_TITLES, language, packed, got = 0, bad_language = 0;
+    char bad[64] = {0};
+    int format = nacp && size > SNX_NACP_TITLE_COMPRESSION ? nacp[SNX_NACP_TITLE_COMPRESSION] : 0;
+    if (why_size) why[0] = 0;
+    if (!name_size) return 0;
+    name[0] = 0;
+    if (!nacp || size < SNX_NACP_TITLE) {
+        if (why_size) snprintf(why, why_size, "it is %zu bytes, short of one language's title (768)", nacp ? size : 0);
+        return 0;
+    }
+    if (format > 1) {
+        if (why_size)
+            snprintf(why, why_size,
+                     "its TitleCompression is %d, where 0 (its titles as they are) and 1 (in deflate) are "
+                     "the formats known",
+                     format);
+        return 0;
+    }
+    if (format == 1) { /* the titles region's u16 size, then the deflate */
+        packed = snx_ld_le16(nacp);
+        unpacked = (unsigned char*)malloc(SNX_NACP_TITLES_PACKED * SNX_NACP_TITLE);
+        inflater = unpacked && packed <= SNX_NACP_TITLES * SNX_NACP_TITLE - 2 ? libdeflate_alloc_decompressor() : NULL;
+        if (!inflater ||
+            libdeflate_deflate_decompress(inflater, nacp + 2, packed, unpacked, SNX_NACP_TITLES_PACKED * SNX_NACP_TITLE,
+                                          &got) != LIBDEFLATE_SUCCESS) {
+            if (why_size)
+                snprintf(why, why_size,
+                         "its titles are in deflate (TitleCompression 1), %zu bytes that do not inflate to "
+                         "%d languages' titles or fewer",
+                         packed, SNX_NACP_TITLES_PACKED);
+            libdeflate_free_decompressor(inflater);
+            free(unpacked);
+            return 0;
+        }
+        libdeflate_free_decompressor(inflater);
+        titles = unpacked;
+        size = got;
+        count = SNX_NACP_TITLES_PACKED;
+    }
+    for (language = 0; language < count && (language + 1) * SNX_NACP_TITLE <= size && !name[0]; ++language)
+        if (!title_name(titles + language * SNX_NACP_TITLE, name, name_size, bad_language ? NULL : bad, sizeof bad) &&
+            bad[0] && !bad_language)
+            bad_language = language + 1;
+    if (!name[0] && why_size) {
+        if (bad_language)
+            snprintf(why, why_size, "the name of its language %zu is not UTF-8 (%s), and no other language has one",
+                     bad_language - 1, bad);
+        else
+            snprintf(why, why_size, "it names the game in none of its %zu languages", language);
+    }
+    free(unpacked);
+    return name[0] != 0;
+}
+int snx_nacp_name(const unsigned char* nacp, size_t size, char* name, size_t name_size) {
+    return snx_nacp_name_why(nacp, size, name, name_size, NULL, 0);
 }
 SnxU64 snx_npdm_title(const unsigned char* npdm, size_t size) {
-    SnxU64 aci;
     if (!npdm || size < 0x80 || memcmp(npdm, "META", 4)) return SNX_NPDM_DEFAULT_TITLE;
-    aci = le_get(npdm + 0x70, 4);
+    SnxU64 aci = snx_ld_le32(npdm + 0x70);
     if (!aci || aci > size || size - aci < 0x18 || memcmp(npdm + aci, "ACI0", 4)) return SNX_NPDM_DEFAULT_TITLE;
-    return le_get(npdm + aci + 0x10, 8);
+    return snx_ld_le64(npdm + aci + 0x10);
 }
 int snx_title_text(SnxU64 id, char* out) {
     out[0] = 0;
@@ -1734,15 +2217,20 @@ int snx_title_text(SnxU64 id, char* out) {
 }
 int snx_title_parse(const char* text, SnxU64* id) {
     SnxU64 value = 0;
-    int i, c;
-    for (i = 0; i < 16; ++i) {
+    int c;
+    for (int i = 0; i < 16; ++i) {
         c = (unsigned char)text[i];
-        if (!isxdigit(c) || islower(c)) return 0; /* as snx_title_text writes it */
+        if (!snx_is_hex(c) || snx_is_lower(c)) return 0; /* as snx_title_text writes it */
         value = value << 4 | (SnxU64)(c <= '9' ? c - '0' : c - 'A' + 10);
     }
     if (text[16]) return 0;
     *id = value;
     return 1;
+}
+/* 1 when id is the game's update or the patch of one of its other programs: an ID its entry gives a version */
+static int update_of(SnxU64 game, SnxU64 id) {
+    return snx_addon_kind(game, id) == SNX_ADDON_UPDATE ||
+           (snx_addon_kind(game, id) == SNX_ADDON_PROGRAM && id - game > SNX_PROGRAMS_MAX);
 }
 int snx_addon_name(const char* base, const char* name, SnxU64* id) {
     size_t n = strlen(base);
@@ -1758,45 +2246,94 @@ int snx_addon_entry_id(SnxU64 game, const char* entry, SnxU64* id) {
     memcpy(text, entry, 16);
     text[16] = 0;
     if (!snx_title_parse(text, &value) || snx_addon_kind(game, value) == SNX_ADDON_NONE) return 0;
-    if (entry[16]) { /* an update's version: v and up to ten digits */
+    if (entry[16]) { /* an update's version (its programs' too): v and up to ten digits */
         digits = strspn(entry + 17, "0123456789");
-        if (entry[16] != 'v' || !digits || digits > 10 || entry[17 + digits] ||
-            snx_addon_kind(game, value) != SNX_ADDON_UPDATE)
-            return 0;
+        if (entry[16] != 'v' || !digits || digits > 10 || entry[17 + digits] || !update_of(game, value)) return 0;
     }
     if (id) *id = value;
     return 1;
 }
 void snx_addon_entry(SnxU64 game, SnxU64 id, SnxU64 version, char entry[32]) {
     snx_title_text(id, entry);
-    if (snx_addon_kind(game, id) == SNX_ADDON_UPDATE && version != SNX_NO_VERSION)
+    if (update_of(game, id) && version != SNX_NO_VERSION)
         sprintf(entry + 16, "v%llu", (unsigned long long)(version & 0xFFFFFFFFu));
 }
 SnxU64 snx_addon_version(const char* entry) {
     return strlen(entry) > 17 && entry[16] == 'v' ? (SnxU64)strtoull(entry + 17, NULL, 10) : SNX_NO_VERSION;
 }
 int snx_addon_kind(SnxU64 game, SnxU64 id) {
-    /* the console's rule: an application's patch is its ID with 0x800 added; any other add-on of it is content */
+    /* the console's rule: an application's patch is its ID with 0x800 added, its other programs follow its ID and
+       their patches the patch's; any other add-on of it is content */
     if (!id || id == game) return SNX_ADDON_NONE;
-    return id == (game | 0x800) ? SNX_ADDON_UPDATE : SNX_ADDON_DLC;
+    if (id == (game | 0x800)) return SNX_ADDON_UPDATE;
+    return snx_program_index(game, id) > 0 ? SNX_ADDON_PROGRAM : SNX_ADDON_DLC;
+}
+int snx_program_index(SnxU64 game, SnxU64 id) {
+    SnxU64 update = game | 0x800, step;
+    if (id == game || id == update) return 0;
+    if (id > game && id - game < SNX_PROGRAMS_MAX && id < update) return (int)(id - game);
+    step = id - update;
+    return id > update && step < SNX_PROGRAMS_MAX ? (int)step : -1;
+}
+int snx_program_name(const char* game, const char* update, int index, char* out, size_t size) {
+    SnxU64 own, id;
+    char text[32];
+    if (!snx_title_parse(game, &own) || index < 0 || index >= SNX_PROGRAMS_MAX) return 1;
+    if (!index)
+        return update && update[0] ? snx_path_format(out, size, "%s_%s", game, update)
+                                   : snx_path_format(out, size, "%s", game);
+    if (update && update[0]) { /* the update's ID and version, then its program's ID with that version */
+        if (!snx_addon_entry_id(own, update, &id) || snx_addon_kind(own, id) != SNX_ADDON_UPDATE) return 1;
+        snx_addon_entry(own, id + (SnxU64)index, snx_addon_version(update), text);
+    } else
+        snx_title_text(own + (SnxU64)index, text);
+    return snx_path_format(out, size, "%s_%s", game, text);
 }
 SnxU64 snx_addon_guess(SnxU64 id) {
-    /* a patch's ID is its application's with 0x800; add-on content's commonly starts at its application's 0x1000 */
-    return id & ~(SnxU64)(id & 0x800 ? 0x800 : 0x1FFF);
+    /* a patch's ID is its application's with 0x800 (and a program's index); add-on content's commonly starts at its
+       application's 0x1000 */
+    return id & ~(SnxU64)(id & 0x800 ? 0x8FF : 0x1FFF);
 }
 SnxU64 snx_nacp_aoc_base(const unsigned char* nacp, size_t size, SnxU64 application) {
     /* AddOnContentBaseId: a u64 at 0x3070; the SDK's default, the application's ID less its low bits plus 0x1000 */
-    SnxU64 base = 0;
-    int i;
-    for (i = 7; nacp && size >= 0x3078 && i >= 0; --i) base = base << 8 | nacp[0x3070 + i];
+    SnxU64 base = nacp && size >= 0x3078 ? snx_ld_le64(nacp + 0x3070) : 0;
     return base ? base : (application & ~(SnxU64)0x1FFF) + 0x1000;
 }
 int snx_nacp_version(const unsigned char* nacp, size_t size, char* version, size_t version_size) {
     /* DisplayVersion: 0x10 bytes at 0x3060 */
-    size_t i, n = 0;
+    size_t n = 0;
     if (version_size) version[0] = 0;
-    for (i = 0; nacp && 0x3070 <= size && i < 0x10 && nacp[0x3060 + i] && n + 1 < version_size; ++i)
+    for (size_t i = 0; nacp && 0x3070 <= size && i < 0x10 && nacp[0x3060 + i] && n + 1 < version_size; ++i)
         if (nacp[0x3060 + i] > 0x20 && nacp[0x3060 + i] < 0x7f) version[n++] = (char)nacp[0x3060 + i];
     if (version_size) version[n] = 0;
     return n != 0;
 }
+int snx_ends_with_nocase(const char* text, const char* ending) {
+    size_t n = strlen(text), e = strlen(ending);
+    if (n < e) return 0;
+    for (size_t i = 0; i < e; ++i)
+        if (snx_to_lower(text[n - e + i]) != snx_to_lower(ending[i])) return 0;
+    return 1;
+}
+#ifdef _WIN32
+void* snx_library_open(const char* path, char* error, size_t error_size) {
+    wchar_t* w = wide(path);
+    HMODULE library = w ? LoadLibraryW(w) : NULL;
+    if (!library && error_size)
+        snprintf(error, error_size, "cannot load %s: error %lu", path, (unsigned long)GetLastError());
+    free(w);
+    return (void*)library;
+}
+void* snx_library_symbol(void* library, const char* name) {
+    return (void*)(uintptr_t)GetProcAddress((HMODULE)library, name);
+}
+void snx_library_close(void* library) { FreeLibrary((HMODULE)library); }
+#else
+void* snx_library_open(const char* path, char* error, size_t error_size) {
+    void* library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!library && error_size) snprintf(error, error_size, "cannot load %s: %s", path, dlerror());
+    return library;
+}
+void* snx_library_symbol(void* library, const char* name) { return dlsym(library, name); }
+void snx_library_close(void* library) { dlclose(library); }
+#endif

@@ -21,7 +21,7 @@ target_link_libraries(snx_nx_flags INTERFACE scarletnx-common scarletnx-net scar
 # Every function and global used across files is declared once, in the header of the file that defines it, and
 # everything else is static: a declaration that disagrees with the definition is then a compile error instead of a
 # miscompile. Third-party sources keep their own warnings off.
-target_compile_options(snx_nx_flags INTERFACE -fno-strict-aliasing
+target_compile_options(snx_nx_flags INTERFACE
                        $<$<COMPILE_LANGUAGE:C>:-Werror=missing-prototypes -Werror=missing-variable-declarations>)
 target_compile_definitions(snx_nx_flags INTERFACE VK_NO_PROTOTYPES)
 target_link_libraries(snx_nx_flags INTERFACE Vulkan::Headers)
@@ -33,10 +33,10 @@ function(snx_component name)
     target_link_libraries(snx_${name} PUBLIC snx_nx_flags)
 endfunction()
 
-snx_component(core runtime/main.c runtime/maintenance.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/clock.c runtime/crash.c runtime/options.c
-              runtime/startup.c runtime/gdbstub.c runtime/present.c runtime/guest_jit.c
-              runtime/cheats.c runtime/inkypaint_display.c runtime/inkypaint_mouselook.c runtime/inkypaint_presence.c runtime/inkypaint_launcher.c runtime/inkypaint_graphics.c runtime/inkypaint_heapscale.c runtime/inkypaint_framerate.c runtime/inkypaint_calltrace.c runtime/inkypaint_ui.c)
-target_link_libraries(snx_core PRIVATE snx_driver snx_lz4 snx_zstd snx_build_info) # zstd: inkypaint_heapscale.c
+snx_component(core runtime/main.c runtime/maintenance.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/hints.c runtime/clock.c runtime/pause.c runtime/state.c runtime/state_fns.c runtime/state_file.c runtime/crash.c runtime/options.c runtime/deprecated_env.c
+              runtime/startup.c runtime/gdbstub.c runtime/present.c runtime/guest_jit.c runtime/guest_stats.c
+              runtime/cheats.c runtime/nce/nce.c runtime/nce/nce_host.c runtime/nce/nce_net.c runtime/inkypaint_display.c runtime/inkypaint_mouselook.c runtime/inkypaint_presence.c runtime/inkypaint_launcher.c runtime/inkypaint_graphics.c runtime/inkypaint_heapscale.c runtime/inkypaint_framerate.c runtime/inkypaint_calltrace.c runtime/inkypaint_ui.c)
+target_link_libraries(snx_core PRIVATE snx_driver snx_lz4 snx_zstd snx_build_info)
 target_link_libraries(snx_core PUBLIC snx_settings_runtime) # the game's .ini's tables (cmake/settings.cmake)
 if(APPLE)
     # main.c's weak snx_module_static, which no build defines yet: ld64 refuses an undefined symbol, weak or not,
@@ -48,15 +48,19 @@ snx_component(kernel hle/hle.c hle/kernel/kernel.c hle/kernel/thread.c hle/kerne
 # the SVC dispatch, generated from hle/svc/hos.svc
 include("${PROJECT_SOURCE_DIR}/cmake/svcgen.cmake")
 snx_svcgen(snx_kernel)
-snx_component(hle hle/services/services.c hle/services/audren.c hle/services/audren_dsp.c hle/services/pl.c hle/services/sm.c hle/services/am.c hle/services/set.c hle/services/time.c hle/services/acc.c hle/services/users.c hle/services/audio.c
+snx_component(hle hle/services/services.c hle/services/audren.c hle/services/audren_dsp.c hle/services/pl.c hle/services/pl_font.c hle/services/sm.c hle/services/am.c hle/services/set.c hle/services/time.c hle/services/acc.c hle/services/users.c hle/services/audio.c
               hle/services/misc.c hle/services/ldr.c hle/services/network/bsd.c hle/services/network/dns.c
-              hle/services/network/nifm.c hle/services/network/ssl.c hle/services/network/grid0.c hle/services/network/friends.c hle/services/network/ldn.c hle/services/network/room.c hle/filesystem/fs.c hle/services/hid.c hle/services/hid_motion.c hle/services/hid_touch.c hle/services/vi.c hle/services/nvdrv.c)
+              hle/services/network/grid0.c hle/services/network/friends.c hle/services/network/nifm.c hle/services/network/ssl.c hle/services/network/ldn.c hle/services/network/room.c hle/filesystem/fs.c hle/services/hid.c hle/services/hid_motion.c hle/services/hid_touch.c hle/services/vi.c hle/services/nvdrv.c
+              hle/hook/hook.c hle/hook/libc.c hle/hook/diag.c hle/hook/verify.c hle/hook/version.c)
 # the shared fonts' stand-ins (cmake/shared_fonts.cmake), which hle/services/pl.c hands out
-target_sources(snx_hle PRIVATE "${CMAKE_BINARY_DIR}/generated/shared_fonts.c")
+target_sources(snx_hle PRIVATE "${PROJECT_BINARY_DIR}/generated/shared_fonts.c")
+# the hooks' adapters and table, generated from hle/hook/hooks.hook
+include("${PROJECT_SOURCE_DIR}/cmake/hookgen.cmake")
+snx_hookgen(snx_hle)
 # the IPC interfaces of the services (docs/IPC.md): their dispatchers are generated, the handlers are in the services'
 # files. A type is defined before the files that use it
 include("${PROJECT_SOURCE_DIR}/cmake/swipc.cmake")
-snx_swipc(snx_hle ROOT "${CMAKE_CURRENT_SOURCE_DIR}" FILES
+snx_swipc(snx_hle FNS ROOT "${CMAKE_CURRENT_SOURCE_DIR}" FILES
           hle/services/types.swipc hle/services/sm.swipc hle/services/set.swipc hle/services/acc.swipc
           hle/services/audio.swipc hle/services/ldr.swipc hle/services/pl.swipc hle/services/time.swipc
           hle/services/misc.swipc hle/services/am.swipc hle/services/hid.swipc
@@ -73,18 +77,24 @@ if(APPLE AND NOT IOS)
     # inkypaint: ssl's roots are the Mac's own, from its Keychain (hle/services/network/ssl.c)
     target_link_libraries(snx_hle PRIVATE "-framework Security" "-framework CoreFoundation")
 endif()
-snx_component(gpu gpu/gpu.c gpu/maxwell/engines.c gpu/maxwell/mme.c gpu/maxwell/mme_hle.c gpu/maxwell/mme_jit.c gpu/maxwell/compute.c gpu/maxwell/fermi2d.c gpu/maxwell/dma.c gpu/maxwell/write_pages.c gpu/maxwell/maxwell3d.c gpu/renderer.c
-              gpu/nvn_trace.c gpu/shipped_pass.c)
-# mme_jit.c compiles the macros mme_hle.c has no implementation for with the LLVM backend
-target_link_libraries(snx_gpu PRIVATE snx_llvm)
+snx_component(gpu gpu/gpu.c gpu/maxwell/engines.c gpu/maxwell/mme.c gpu/maxwell/compute.c gpu/maxwell/fermi2d.c gpu/maxwell/dma.c gpu/maxwell/write_pages.c gpu/draw_state.c gpu/maxwell/draw_state.c gpu/maxwell/maxwell3d.c gpu/renderer.c
+              gpu/nvn/nvn_loader.c gpu/nvn/nvn_object.c gpu/nvn/nvn_cmd.c gpu/nvn/nvn_queue.c
+              gpu/nvn/nvn_tex.c gpu/nvn/nvn_driver.c gpu/nvn/nvn_tic.c gpu/nvn/nvn_replay.c gpu/nvn/nvn_draw.c gpu/nvn/nvn_copy.c gpu/nvn/nvn_state.c
+              gpu/shipped_pass.c)
+# the NVN functions nvn implements: their adapters and table, generated from gpu/nvn/nvn.hook
+snx_hookgen(snx_gpu SPEC "${CMAKE_CURRENT_SOURCE_DIR}/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
+include("${PROJECT_SOURCE_DIR}/cmake/ship_walk.cmake")
+snx_ship_walk(gpu/shipped_pass.c)
 
 include("${PROJECT_SOURCE_DIR}/cmake/controls_atlas.cmake")
 include("${PROJECT_SOURCE_DIR}/cmake/gui_themes.cmake")
-set(platform runtime/platform/plat.c runtime/platform/unattended.c runtime/platform/backend/sdl3.c
-             runtime/platform/backend/gamepad.c runtime/platform/backend/mobile_motion.c runtime/platform/backend/kbm.c runtime/platform/tracy.c
-             runtime/platform/overlay.c runtime/platform/touch.c runtime/platform/ui.c runtime/platform/vpad.c
-             runtime/platform/fatal_screen.c runtime/platform/prepare_screen.c
-             "${CMAKE_BINARY_DIR}/generated/controls_png.c")
+set(platform runtime/platform/plat.c runtime/platform/plat_sdl.c runtime/platform/unattended.c
+             runtime/platform/backend/sdl3.c
+             runtime/platform/backend/mobile_motion.c runtime/platform/backend/kbm.c runtime/platform/backend/gamepad.c runtime/platform/tracy.c
+             runtime/platform/hud.c runtime/platform/overlay.c runtime/platform/stats.c runtime/platform/touch.c
+             runtime/platform/ui.c runtime/platform/vpad.c runtime/platform/fatal_screen.c
+             runtime/platform/prepare_screen.c runtime/platform/gpu_driver_load.c
+             "${PROJECT_BINARY_DIR}/generated/controls_png.c")
 if(WIN32)
     list(APPEND platform runtime/platform/plat_win32.c runtime/platform/profiler_win32.c)
 else()
@@ -97,7 +107,10 @@ endif()
 snx_component(platform ${platform})
 
 snx_component(shader gpu/shader/shader.c gpu/shader/decode.c gpu/shader/corpus.c gpu/shader/shipped.c
-                     gpu/shader/spirv_translate.c gpu/shader/spirv_compute.c gpu/shader/structure.c)
+                     gpu/shader/spirv_translate.c gpu/shader/spirv_compute.c gpu/shader/structure.c
+                     gpu/shader/shared_reach.c gpu/shader/registers.c gpu/shader/forms.c gpu/shader/dataflow.c
+                     gpu/shader/emit_int.c gpu/shader/emit_float.c gpu/shader/emit_memory.c gpu/shader/emit_texture.c
+                     gpu/shader/emit_io.c gpu/shader/emit_flow.c gpu/shader/emit_thread.c)
 # Shader cache compatibility follows GPU source and compiler inputs, not the executable's ad-hoc signature or
 # unrelated launcher/runtime edits. Track contents as configure dependencies so an edit regenerates the key.
 file(GLOB_RECURSE snx_shader_cache_sources CONFIGURE_DEPENDS
@@ -120,19 +133,22 @@ file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/nx/gpu/vk/shader_cache_buil
 # the opcode enum and decoder, generated from gpu/shader/maxwell_opcodes.def
 include("${PROJECT_SOURCE_DIR}/cmake/shaderdec.cmake")
 snx_shaderdec(snx_shader)
-snx_component(vk gpu/vk/renderer.c gpu/vk/device.c gpu/vk/cmd.c gpu/vk/record.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/texture.c
-                 gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/compute.c
-                 gpu/vk/pending_pages.c gpu/vk/memory.c gpu/vk/renderdoc.c gpu/vk/astc.c gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/ui.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp gpu/vk/gpuprof.c gpu/vk/rtdump.c
-                 gpu/vk/ftz_probe.c
+snx_component(vk gpu/vk/renderer.c gpu/vk/device.c gpu/vk/descriptors.c gpu/vk/cmd.c gpu/vk/record.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/texture.c
+                 gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/display.c gpu/vk/compute.c
+                 gpu/vk/pending_pages.c gpu/vk/image_out.c gpu/vk/depth_pack.c gpu/vk/memory.c gpu/vk/renderdoc.c gpu/vk/astc.c gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/msaa.c gpu/vk/ui.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp gpu/vk/gpuprof.c gpu/vk/rtdump.c gpu/vk/uma.c
+                 gpu/vk/ftz_probe.c gpu/vk/vertex_input.c gpu/vk/draw_texture.c
                  "${volk_SOURCE_DIR}/volk.c")
 # the ASTC decoder's, the block linear deswizzle and swizzle's, the texture conversions', the VIC composition's and
 # the render enable predicates' SPIR-V, compiled from their GLSL at build time (cmake/glsl.cmake). The VIC shader is
 # built twice: for word aligned rows, and for the rest
 # (gpu/video/vic_compose.glsl)
 include("${PROJECT_SOURCE_DIR}/cmake/glsl.cmake")
-target_link_libraries(snx_vk PUBLIC snx_xxhash) # vk_hash (gpu/vk/cmd.c)
+# vk_hash (gpu/vk/cmd.c); the device setup the 3DS and the Vita share (src/common/gpu/vk); the shader file's units
+# (gpu/vk/pipeline_file.c)
+target_link_libraries(snx_vk PUBLIC snx_xxhash snx_vk_common PRIVATE snx_zstd)
 target_include_directories(snx_vk PRIVATE "${CMAKE_BINARY_DIR}/generated")
 snx_glsl_spirv(snx_vk SOURCE gpu/texture/astc.comp NAME astc_spv HEADER nx/gpu/texture/astc_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/texture/bc7.comp NAME bc7_spv HEADER nx/gpu/texture/bc7_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/texture/blocklinear.comp NAME blocklinear_spv HEADER nx/gpu/texture/blocklinear_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/texture/texconv.comp NAME texconv_spv HEADER nx/gpu/texture/texconv_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/video/vic.comp NAME vic_spv HEADER nx/gpu/video/vic_spv.h)
@@ -140,40 +156,39 @@ snx_glsl_spirv(snx_vk SOURCE gpu/video/vic.comp NAME vic_unaligned_spv HEADER nx
                DEFINES VIC_UNALIGNED)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/query_predicate.comp NAME query_predicate_spv
                HEADER nx/gpu/vk/query_predicate_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/query_count.comp NAME query_count_spv HEADER nx/gpu/vk/query_count_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/depth_pack.comp NAME depth_pack_spv HEADER nx/gpu/vk/depth_pack_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/query_compare.comp NAME query_compare_spv
+               HEADER nx/gpu/vk/query_compare_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/ftz_probe.comp NAME ftz_probe_spv HEADER nx/gpu/vk/ftz_probe_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/ftz_probe.comp NAME ftz_mode_probe_spv
                HEADER nx/gpu/vk/ftz_probe_spv.h DEFINES SNX_PROBE_FTZ_MODE=1)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/msaa.vert NAME msaa_vert_spv HEADER nx/gpu/vk/msaa_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/msaa.frag NAME msaa_unpack_spv HEADER nx/gpu/vk/msaa_spv.h DEFINES MS_UNPACK)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/msaa.frag NAME msaa_unpack_depth_spv HEADER nx/gpu/vk/msaa_spv.h
+               DEFINES MS_UNPACK_DEPTH)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/msaa.frag NAME msaa_pack_spv HEADER nx/gpu/vk/msaa_spv.h DEFINES MS_PACK)
 set(components core kernel hle video gpu platform shader vk)
 # third-party code (vma.cpp is VMA's implementation), cmake/dependencies.cmake
 set_source_files_properties("${volk_SOURCE_DIR}/volk.c" gpu/vk/vma.cpp PROPERTIES COMPILE_OPTIONS
                             "${snx_third_party_flags}")
 
 if(ANDROID)
-    # the app (dist/android): its game activity loads libscarletnx.so and calls its main; the menu runs the driver as
-    # libscarletnx-run.so, an executable named for the app's libraries folder, which takes only lib*.so
-    add_library(scarletnx SHARED runtime/entry.c)
-    # FFmpeg's assembly reaches its tables PC-relative, as its own shared libraries allow with this
-    target_link_options(scarletnx PRIVATE -Wl,-Bsymbolic)
+    # the menu runs the program (src/multicall's libscarletnx.so) as libscarletnx-run.so, an executable named for the
+    # app's libraries folder, which takes only lib*.so
     add_executable(scarletnx-run runtime/platform/android_run.c)
-    set_target_properties(scarletnx-run PROPERTIES OUTPUT_NAME libscarletnx-run.so RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    set_target_properties(scarletnx-run PROPERTIES OUTPUT_NAME libscarletnx-run.so RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
     target_link_libraries(scarletnx-run PRIVATE ${CMAKE_DL_LIBS})
-    install(TARGETS scarletnx scarletnx-run LIBRARY DESTINATION lib/${ANDROID_ABI} RUNTIME DESTINATION lib/${ANDROID_ABI})
-else()
-    add_executable(scarletnx runtime/entry.c)
-    # started with nothing to run, it opens the menu (src/gui), which runs games with it
-    if(TARGET scarletnx-gui)
-        target_link_libraries(scarletnx PRIVATE scarletnx-gui)
-        target_compile_definitions(scarletnx PRIVATE SNX_WITH_GUI)
+    if(SNX_JEMALLOC)
+        # jemalloc's malloc for the driver's whole process, its recompiles' LLVM threads among it
+        # (cmake/jemalloc.cmake): the C library's own calls to malloc and free and libscarletnx.so's bind to the ones
+        # the program exports
+        target_link_libraries(scarletnx-run PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,snx_jemalloc>")
+        list(TRANSFORM SNX_JEMALLOC_EXPORTS PREPEND "LINKER:--export-dynamic-symbol="
+             OUTPUT_VARIABLE snx_jemalloc_exports)
+        target_link_options(scarletnx-run PRIVATE ${snx_jemalloc_exports})
     endif()
-endif()
-if(IOS)
-    # the app (dist/apple): the menu and then the game it plays, in the one process an iOS app has
-    set_target_properties(scarletnx PROPERTIES MACOSX_BUNDLE ON
-                          MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/dist/apple/Info-iOS.plist"
-                          MACOSX_BUNDLE_GUI_IDENTIFIER org.inkypaint.mobile
-                          MACOSX_BUNDLE_BUNDLE_NAME inkypaint
-                          MACOSX_BUNDLE_SHORT_VERSION_STRING 0.1
-                          MACOSX_BUNDLE_BUNDLE_VERSION 1)
+    install(TARGETS scarletnx-run RUNTIME DESTINATION lib/${ANDROID_ABI})
 endif()
 if(SNX_IOS_AOT_ONLY)
     add_custom_command(TARGET scarletnx POST_BUILD
@@ -185,43 +200,17 @@ list(TRANSFORM components PREPEND snx_)
 add_library(scarletnx-nx STATIC)
 set_target_properties(scarletnx-nx PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(scarletnx-nx PUBLIC snx_nx_flags ${components} snx_driver)
-target_link_libraries(scarletnx PRIVATE scarletnx-nx)
-# VMA is C++: link with the C++ driver. It goes in the build folder itself, where
-# the native driver and CI look for it
-set_target_properties(scarletnx PROPERTIES LINKER_LANGUAGE CXX RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-if(WIN32)
-    # Prefer static toolchain/SDL libraries. LLVM may still use a DLL import library,
-    # resolved by cmake/llvm.cmake and bundled by CI. user32 provides message boxes and
-    # advapi32 the registry (the log's system line); winmm is loaded at run time, and the
-    # static SDL3 brings the libraries it needs
-    target_link_libraries(scarletnx PRIVATE user32 advapi32)
-    # The application manifest (src/common/platform/runtime.manifest): UTF-8 as the process's code page, long paths
-    enable_language(RC)
-    target_sources(scarletnx PRIVATE "${CMAKE_SOURCE_DIR}/src/common/platform/runtime.rc")
-    target_link_options(scarletnx PRIVATE -static)
-    target_link_options(scarletnx PRIVATE -mwindows)
-    # C++'s new and delete through mimalloc where the sysroot has it (scripts/windows-deps.py): LLVM's allocations,
-    # one compile a thread, which the Windows heap makes take turns (runtime/platform/alloc_win32.cpp)
-    find_library(SNX_MIMALLOC NAMES libmimalloc.a)
-    find_path(SNX_MIMALLOC_INCLUDE mimalloc-new-delete.h)
-    if(SNX_MIMALLOC AND SNX_MIMALLOC_INCLUDE)
-        # its header is in the sysroot's include folder, which the compiler searches already: naming it again would put
-        # it before libc++'s own
-        target_sources(scarletnx PRIVATE runtime/platform/alloc_win32.cpp)
-        target_link_libraries(scarletnx PRIVATE "${SNX_MIMALLOC}" bcrypt psapi)
-        message(STATUS "Windows: C++ allocations through mimalloc (${SNX_MIMALLOC})")
-    endif()
-else()
-    # No -rdynamic: the game module gets the runtime through RtAPI and imports nothing from it, and exporting every
-    # global would let a library loaded later (a GPU driver) bind its own symbols to ours by name
-    target_link_libraries(scarletnx PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
-    # but GDB's two JIT names (gdb_jit.c), which it finds by name: kept where a strip (quick-sharun's, the AppImage's)
-    # leaves no .symtab. A shared libLLVM's references to them bind to these already
-    if(NOT APPLE)
-        target_link_options(scarletnx PRIVATE "LINKER:--export-dynamic-symbol=__jit_debug_descriptor"
-                            "LINKER:--export-dynamic-symbol=__jit_debug_register_code")
-    endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "NetBSD")
+    target_link_libraries(scarletnx-nx PUBLIC execinfo) # backtrace, for the crash report's host frames (crash.c)
+endif()
+# The Switch driver's entry (runtime/entry.c's snx_switch_main), which scarletnx runs (src/multicall). Started with
+# nothing to run it opens the menu (src/gui), which runs games with it; Android's app has the menu as a library of its
+# own
+add_library(snx_switch_program STATIC runtime/entry.c)
+target_link_libraries(snx_switch_program PUBLIC scarletnx-nx SDL3::SDL3)
+if(TARGET scarletnx-gui AND NOT ANDROID)
+    target_link_libraries(snx_switch_program PUBLIC scarletnx-gui)
+    target_compile_definitions(snx_switch_program PRIVATE SNX_WITH_GUI)
 endif()
 
 # SDL3 is either the system package or the pinned static source build (cmake/dependencies.cmake)
@@ -229,12 +218,17 @@ include("${PROJECT_SOURCE_DIR}/cmake/window_icon.cmake")
 include("${PROJECT_SOURCE_DIR}/cmake/build_info.cmake")
 include("${PROJECT_SOURCE_DIR}/cmake/pad_sdl.cmake")
 target_link_libraries(snx_platform PRIVATE SDL3::SDL3 snx_window_icon snx_build_info snx_pad_sdl snx_splash)
+if(WIN32)
+    target_link_libraries(snx_platform PUBLIC synchronization powrprof) # plat_wait_word's WaitOnAddress, the power notification
+endif()
+if(APPLE AND NOT IOS) # plat_posix.c's power source: IOKit's notifications on CoreFoundation's run loop
+    target_link_libraries(snx_platform PUBLIC "-framework IOKit" "-framework CoreFoundation")
+endif()
 # the build is part of the key of the shader files, .vkshaders and .vkshipped (gpu/vk/pipeline.c)
 target_link_libraries(snx_vk PRIVATE snx_build_info FFmpeg::avutil) # vk/nvdec.c: FFmpeg's Vulkan device and pictures
 # the game's menu in YoRHa's colours, from src/gui/themes/yorha/theme.ini (cmake/gui_themes.cmake), and the shader
 # loading screen's when the launcher's theme can't be read
-target_include_directories(snx_platform PRIVATE "${CMAKE_BINARY_DIR}/generated")
-target_link_libraries(scarletnx PRIVATE SDL3::SDL3)
+target_include_directories(snx_platform PRIVATE "${PROJECT_BINARY_DIR}/generated")
 
 if(BUILD_TESTING)
     add_executable(snx-test-shader-direct "${PROJECT_SOURCE_DIR}/tests/shader_direct.c")
@@ -251,6 +245,13 @@ if(BUILD_TESTING)
         target_link_libraries(snx-test-shader-direct-regressions PRIVATE Threads::Threads m)
     endif()
     add_test(NAME shader_direct_regressions COMMAND $<TARGET_FILE:snx-test-shader-direct-regressions>)
+    add_executable(snx-test-shader-shared-reach "${PROJECT_SOURCE_DIR}/tests/shader_shared_reach.c")
+    snx_test_target(snx-test-shader-shared-reach 11)
+    target_link_libraries(snx-test-shader-shared-reach PRIVATE snx_shader)
+    if(NOT WIN32)
+        target_link_libraries(snx-test-shader-shared-reach PRIVATE Threads::Threads m)
+    endif()
+    add_test(NAME shader_shared_reach COMMAND $<TARGET_FILE:snx-test-shader-shared-reach>)
     add_test(NAME runtime_settings_list COMMAND "${CMAKE_COMMAND}" -DRUNTIME=$<TARGET_FILE:scarletnx>
              -P "${PROJECT_SOURCE_DIR}/tests/settings_list.cmake")
     add_test(NAME runtime_unknown_option COMMAND "${CMAKE_COMMAND}" -DRUNTIME=$<TARGET_FILE:scarletnx>
@@ -283,7 +284,7 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     add_executable(snx-test-vulkan "${PROJECT_SOURCE_DIR}/tests/vulkan_headless.c"
         "${PROJECT_SOURCE_DIR}/tests/spirv_emitter_fixture.c" "${PROJECT_SOURCE_DIR}/tests/support/nvdec_ref.c"
         "${PROJECT_SOURCE_DIR}/tests/support/vic_ref.c" "${PROJECT_SOURCE_DIR}/tests/support/dma_ref.c"
-        "${PROJECT_SOURCE_DIR}/tests/support/fermi2d_ref.c")
+        "${PROJECT_SOURCE_DIR}/tests/support/fermi2d_ref.c" "${PROJECT_SOURCE_DIR}/tests/support/half.c")
     target_link_libraries(snx-test-vulkan PRIVATE snx_nx_flags ${components} snx_driver FFmpeg::avutil Threads::Threads
                                                   ${CMAKE_DL_LIBS})
     set_target_properties(snx-test-vulkan PROPERTIES LINKER_LANGUAGE CXX)
@@ -296,6 +297,45 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     add_test(NAME vulkan_headless COMMAND snx-test-vulkan -H)
     set_tests_properties(vulkan_headless PROPERTIES TIMEOUT 60
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # every check again with graphics descriptors in descriptor buffers (gpu/vk/descriptors.c, vk_descriptors), also
+    # with guest memory read in place, under the validation layer when it is installed. A device without
+    # VK_EXT_descriptor_buffer skips them (77). The layer reports errors only: the targetless-stores check draws with
+    # a fragment output and no color target, as the console does, which the layer warns about with sets too
+    add_test(NAME vulkan_headless_descriptor_buffers COMMAND snx-test-vulkan -H --vk_descriptors=1 --vk_validation=1)
+    add_test(NAME vulkan_headless_descriptor_buffers_uma
+        COMMAND snx-test-vulkan -H --vk_descriptors=1 --vk_memory=2 --vk_validation=1)
+    set_tests_properties(vulkan_headless_descriptor_buffers vulkan_headless_descriptor_buffers_uma PROPERTIES
+        TIMEOUT 120 SKIP_RETURN_CODE 77 ENVIRONMENT "VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # every check again with each vertex layout in its pipeline: the default run sets it as dynamic state where the
+    # device has VK_EXT_vertex_input_dynamic_state (gpu/vk/vertex_input.c), and both find each draw's own layout
+    add_test(NAME vulkan_headless_vertex_input_off COMMAND snx-test-vulkan -H --vertex_input_dynamic_state=off)
+    set_tests_properties(vulkan_headless_vertex_input_off PROPERTIES TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # every check again with guest memory read in place where the device can import it (gpu/vk/uma.c)
+    add_test(NAME vulkan_headless_uma COMMAND snx-test-vulkan -H --vk_memory=2)
+    set_tests_properties(vulkan_headless_uma PROPERTIES TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # the write tracking's contract alone (tests/vulkan_write_tracking.inc), with each way the host tracks: its own
+    # (userfaultfd on Linux), page protection and the fault handler for the tracking and the traps (macOS, FreeBSD,
+    # Android, older Linux), and unified memory's reads in place
+    add_test(NAME vulkan_write_tracking COMMAND snx-test-vulkan -H)
+    add_test(NAME vulkan_write_tracking_protection COMMAND snx-test-vulkan -H --write_tracking=1 --memory_traps=1)
+    add_test(NAME vulkan_write_tracking_uma COMMAND snx-test-vulkan -H --vk_memory=2)
+    set_tests_properties(vulkan_write_tracking vulkan_write_tracking_protection vulkan_write_tracking_uma PROPERTIES
+        TIMEOUT 120 ENVIRONMENT "SNX_TEST_WW_ONLY=1" FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # an argument the test doesn't take stops it, named, before any device is made; the setting before it, as
+    # the runtime takes it, goes through
+    add_test(NAME vulkan_headless_options COMMAND snx-test-vulkan -H --memory_traps=2 --memory_trap=2)
+    set_tests_properties(vulkan_headless_options PROPERTIES TIMEOUT 10
+        PASS_REGULAR_EXPRESSION "--memory_trap=2 is not an option it takes")
+    # VIC only, under the validation layer when it is installed: its job binds the same buffer as a uniform and a
+    # storage buffer, which the layer checks against the buffer's usage flags (VUID-VkWriteDescriptorSet-
+    # descriptorType-00330). Without the layer this is VIC's own checks again.
+    add_test(NAME vulkan_headless_vic_validation COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_headless_vic_validation PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_VIC_ONLY=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     # the ASTC upload against the CPU decoder, block linear moves on the GPU against bl_offset's layout and texture
     # conversions against the CPU's, with the
     # backend's own frames, staging and allocations and the SPIR-V
@@ -303,60 +343,36 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     # images in pieces are tested too. `snx-test-astc-vulkan --large` decodes two 512 MiB textures (minutes on lavapipe)
     # cmd.c records the frame's commands through record.c's thread, with the platform's threads and locks
     if(WIN32)
-        set(snx_astc_plat runtime/platform/plat_win32.c)
+        set(snx_astc_plat runtime/platform/plat_win32.c runtime/platform/plat_sdl.c)
     else()
-        set(snx_astc_plat runtime/platform/plat_posix.c)
+        set(snx_astc_plat runtime/platform/plat_posix.c runtime/platform/plat_sdl.c)
     endif()
     add_executable(snx-test-astc-vulkan "${PROJECT_SOURCE_DIR}/tests/astc_vulkan.c" "${PROJECT_SOURCE_DIR}/tests/tracy_stubs.c"
         "${PROJECT_SOURCE_DIR}/tests/support/astc.c" gpu/vk/astc.c
         gpu/vk/blocklinear.c gpu/texture/blocklinear.c gpu/vk/texconv.c "${PROJECT_SOURCE_DIR}/tests/support/etc2.c"
         "${PROJECT_SOURCE_DIR}/tests/support/bcn.c"
-        gpu/vk/cmd.c gpu/vk/memory.c gpu/vk/record.c gpu/vk/vma.cpp ${snx_astc_plat} "${volk_SOURCE_DIR}/volk.c"
-        "${CMAKE_BINARY_DIR}/generated/spirv/astc_spv.c" "${CMAKE_BINARY_DIR}/generated/spirv/blocklinear_spv.c"
-        "${CMAKE_BINARY_DIR}/generated/spirv/texconv_spv.c")
+        gpu/vk/cmd.c gpu/vk/descriptors.c gpu/vk/memory.c gpu/vk/record.c gpu/vk/vma.cpp ${snx_astc_plat} "${volk_SOURCE_DIR}/volk.c"
+        "${PROJECT_BINARY_DIR}/generated/spirv/astc_spv.c" "${PROJECT_BINARY_DIR}/generated/spirv/blocklinear_spv.c"
+        "${PROJECT_BINARY_DIR}/generated/spirv/texconv_spv.c" "${PROJECT_BINARY_DIR}/generated/spirv/bc7_spv.c"
+        "${PROJECT_SOURCE_DIR}/tests/glsl/bc7_cpu.cpp")
+    target_include_directories(snx-test-astc-vulkan PRIVATE "${PROJECT_SOURCE_DIR}/tests/glsl")
     target_link_libraries(snx-test-astc-vulkan PRIVATE snx_nx_flags scarletnx-filesystem snx_xxhash Threads::Threads
-                                                      ${CMAKE_DL_LIBS})
+                                                      SDL3::SDL3 ${CMAKE_DL_LIBS})
+    if(WIN32)
+        target_link_libraries(snx-test-astc-vulkan PRIVATE powrprof)
+    endif()
+    if(APPLE AND NOT IOS) # plat_posix.c's power source: IOKit's notifications on CoreFoundation's run loop
+        target_link_libraries(snx-test-astc-vulkan PRIVATE "-framework IOKit" "-framework CoreFoundation")
+    endif()
     set_target_properties(snx-test-astc-vulkan PROPERTIES LINKER_LANGUAGE CXX)
     add_test(NAME astc_vulkan COMMAND snx-test-astc-vulkan)
     add_test(NAME astc_vulkan_pieces COMMAND snx-test-astc-vulkan --vk_max_allocation_mb=4)
-    set_tests_properties(astc_vulkan_pieces PROPERTIES PASS_REGULAR_EXPRESSION "memory in pieces")
+    # pieces, and then the line the program prints only once every comparison passed: a pass expression alone
+    # passes the test whatever the exit code
+    set_tests_properties(astc_vulkan_pieces PROPERTIES PASS_REGULAR_EXPRESSION
+                         "memory in pieces.*All ASTC Vulkan comparisons passed")
     set_tests_properties(astc_vulkan astc_vulkan_pieces PROPERTIES TIMEOUT 300)
 endif()
 if(BUILD_TESTING)
     snx_sanitizer_path() # tests/CMakeLists.txt: this folder's tests
-endif()
-
-# a sanitized build (SNX_TEST_SANITIZERS) is a test build, its runtime instrumented: it doesn't go next to the games
-if(SNX_DEPLOY AND SNX_TEST_SANITIZERS AND BUILD_TESTING)
-    message(STATUS "SNX_TEST_SANITIZERS: the runtime is not deployed to the games")
-elseif(SNX_DEPLOY)
-    # where scarletnx is also the 3DS driver (src/multicall), the 3DS games' copies are of it too; else scarletnx-3ds
-    # deploys them (src/3ds/CMakeLists.txt)
-    set(snx_ctr_deployed "")
-    set(snx_vita_deployed "")
-    add_custom_command(TARGET scarletnx POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" "-DRUNTIME=$<TARGET_FILE:scarletnx>" "-DCTR_RUNTIME=${snx_ctr_deployed}"
-                "-DVITA_RUNTIME=${snx_vita_deployed}"
-                "-DGAMES=${SNX_RECOMPILED_DIR}" "-DWINDOWS=${WIN32}" "-DMACOS=${APPLE}"
-                -P "${CMAKE_SOURCE_DIR}/cmake/deploy.cmake"
-        VERBATIM)
-endif()
-
-# scarletnx-switch: the Switch driver by name, beside scarletnx-3ds and scarletnx-gnuabi. An app has one program,
-# started by its icon
-if(WIN32)
-    add_custom_command(TARGET scarletnx POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:scarletnx>"
-                "${CMAKE_BINARY_DIR}/scarletnx-switch.exe" VERBATIM)
-    install(PROGRAMS "${CMAKE_BINARY_DIR}/scarletnx-switch.exe" DESTINATION bin)
-elseif(NOT ANDROID AND NOT IOS)
-    set(snx_names scarletnx-switch)
-    foreach(name IN LISTS snx_names)
-        # in place of the program of that name an older build made in this folder
-        add_custom_command(TARGET scarletnx POST_BUILD
-            COMMAND "${CMAKE_COMMAND}" -E rm -f "${CMAKE_BINARY_DIR}/${name}"
-            COMMAND "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE_NAME:scarletnx>" "${CMAKE_BINARY_DIR}/${name}"
-            VERBATIM)
-        install(PROGRAMS "${CMAKE_BINARY_DIR}/${name}" DESTINATION bin)
-    endforeach()
 endif()

@@ -37,25 +37,44 @@ endfunction()
 # what the tests reach that this list misses
 if(SNX_TEST_SANITIZERS)
     cmake_language(DEFER DIRECTORY "${PROJECT_SOURCE_DIR}" CALL snx_test_sanitize
-        # the common code: network, filesystems, LZ4 and xxHash
+        # the common code: network, filesystems, LZ4 and xxHash, the Vulkan setup the frontends share, the launcher's
+        # HTTPS and the roots it carries
         scarletnx-common scarletnx-net scarletnx-ldn scarletnx-filesystem snx_demangle snx_lz4
-        snx_xxhash
+        snx_xxhash snx_vk_common snx_https snx_cacert
         snx-logscan
         # the recompiler and its backends
-        snx_llvm snx_arm_llvm scarletnx-recompiler scarletnx-recompiler-shared
+        snx_llvm snx_arm_llvm snx_arm_decode scarletnx-recompiler scarletnx-recompiler-shared
         # the driver, its extraction, the first start's setup, the settings and the build's line
         snx_driver snx_nx_module snx_driver_llvm hactool_lib snx_setup snx_settings snx_settings_runtime snx_build_info
         snx-test-build-info
         # the Switch runtime: its components, the shader translator and the Vulkan backend
         scarletnx snx_core snx_kernel snx_hle snx_video snx_gpu snx_platform snx_shader snx_vk
+        snx_switch_program
         # the menu, its splash, icon and pads
         scarletnx-gui snx_gui_support snx_gui_ui snx_i18n snx_gui_languages snx_gui_languages_test snx_splash snx-test-splash
         snx_window_icon snx-test-window-icon snx_pad_sdl snx_gui_pad
+        # GLSL ES into SPIR-V
+        snx_glslc snx-glslc-cli snx-test-glslc-lex snx-test-glslc-parse snx-test-glslc-emit snx-test-glslc-fuzz
         # the code generators, which tests run on files they refuse
-        snx-swipc snx-svcgen snx-shaderdec snx-settingsgen snx-uigen snx-a64dec)
+        snx-swipc snx-svcgen snx-hookgen snx-shaderdec snx-settingsgen snx-uigen snx-a64dec)
 endif()
 # one Python for the scripted tests: without it they are left out
 find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME cpu_plan_tools COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cpu_plan_tools.py")
+endif()
+# the GNU extensions with an ISO C counterpart stay out of our own sources (#68)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME gnu_extensions COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/gnu_extensions.py"
+                                         --repo "${PROJECT_SOURCE_DIR}")
+endif()
+# CLAUDE.md and .claude/ in ASD-STE100 (.claude/skills/ste100), and the checker's own test
+if(Python3_Interpreter_FOUND)
+    add_test(NAME claude_ste100 COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/.claude/skills/ste100/check.py" --all)
+    if(UNIX)
+        add_test(NAME claude_ste100_checker COMMAND sh "${PROJECT_SOURCE_DIR}/.claude/skills/ste100/test/test-check.sh")
+    endif()
+endif()
 # x86-64, by any of the names hosts give it
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set(snx_test_x86 ON)
@@ -168,6 +187,12 @@ add_executable(snx-test-cheat-list cheat_list.c)
 snx_test_target(snx-test-cheat-list 99)
 target_link_libraries(snx-test-cheat-list PRIVATE scarletnx-common)
 add_test(NAME cheat_list COMMAND snx-test-cheat-list)
+# a GPU driver package's meta.json, folder name and library, the devices that load one, a run's check that it did, and
+# Freedreno's variables (common/utilities/gpu_driver.c)
+add_executable(snx-test-gpu-driver gpu_driver.c)
+snx_test_target(snx-test-gpu-driver 99)
+target_link_libraries(snx-test-gpu-driver PRIVATE scarletnx-common)
+add_test(NAME gpu_driver COMMAND snx-test-gpu-driver)
 # a mod's IPS, IPS32 and IPSwitch patches: their formats, which module takes one, the played mods' in their order
 add_executable(snx-test-patches patches.c)
 snx_test_target(snx-test-patches 99)
@@ -178,6 +203,14 @@ add_executable(snx-test-find-compiler find_compiler.c)
 snx_test_target(snx-test-find-compiler 99)
 target_link_libraries(snx-test-find-compiler PRIVATE scarletnx-common)
 add_test(NAME find_compiler COMMAND snx-test-find-compiler)
+# a recompiled game's stamp: what it is compared by, the made line after it, and the save states' copy of it
+add_executable(snx-test-game-stamp game_stamp.c)
+snx_test_target(snx-test-game-stamp 99)
+target_link_libraries(snx-test-game-stamp PRIVATE scarletnx-common)
+add_test(NAME game_stamp COMMAND snx-test-game-stamp)
+if(SNX_TEST_ARM_AOT)
+    include(arm_checked.cmake)
+endif()
 
 # Board/GUI-only builds do not configure either AOT runtime or LLVM. Do not
 # create CPU execution tests that link the absent backend targets in that case.
@@ -215,6 +248,12 @@ if(TARGET hactool_internals)
         add_test(NAME filesystem_dump_source COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump-source)
         add_test(NAME filesystem_dump_none COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump-none)
         add_test(NAME filesystem_dump_gone COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump-gone)
+        add_test(NAME filesystem_dump_keys COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump-keys)
+        add_test(NAME filesystem_dump_cut COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump-cut)
+        add_test(NAME filesystem_dump_romfs_cut
+                 COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump-romfs-cut)
+        add_test(NAME filesystem_dump_romfs_zeros
+                 COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump-romfs-zeros)
         add_test(NAME filesystem_dump_update COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump-update)
         add_test(NAME filesystem_mods_image COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> mods-image)
         add_test(NAME filesystem_dump_update_extracted
@@ -244,11 +283,28 @@ add_executable(snx-test-host-memory host_memory.c)
 snx_test_target(snx-test-host-memory 99)
 target_link_libraries(snx-test-host-memory PRIVATE scarletnx-common)
 add_test(NAME host_memory COMMAND snx-test-host-memory)
+# the threads that make its first call together, as the 3DS compile's workers do, all read the host's page
+add_executable(snx-test-host-page-threads host_page_threads.c)
+snx_test_target(snx-test-host-page-threads 11)
+target_link_libraries(snx-test-host-page-threads PRIVATE scarletnx-common Threads::Threads)
+add_test(NAME host_page_threads COMMAND snx-test-host-page-threads)
+# a compile thread's stack (compile_thread.h) takes the recursion LLVM's passes make over a game's biggest function
+add_executable(snx-test-compile-thread compile_thread.c)
+snx_test_target(snx-test-compile-thread 99)
+add_test(NAME compile_thread COMMAND snx-test-compile-thread)
 # RtAPI.cas128: the host's 16-byte compare-and-swap and the locked one, a pair stored whole or not at all
 add_executable(snx-test-cas128 cas128.c)
 snx_test_target(snx-test-cas128 11)
 target_link_libraries(snx-test-cas128 PRIVATE scarletnx-common Threads::Threads)
 add_test(NAME cas128 COMMAND snx-test-cas128)
+# bits.h's helpers with the compiler's builtins and 128-bit integer, and in ISO C alone, strict C99
+add_executable(snx-test-bits bits.c)
+snx_test_target(snx-test-bits 99)
+add_test(NAME bits COMMAND snx-test-bits)
+add_executable(snx-test-bits-portable bits.c)
+snx_test_target(snx-test-bits-portable 99)
+target_compile_definitions(snx-test-bits-portable PRIVATE SNX_BITS_PORTABLE)
+add_test(NAME bits_portable COMMAND snx-test-bits-portable)
 # guest byte order on any host (src/common/utilities/endian.h), strict C99 as the code that includes it
 add_executable(snx-test-endian endian.c)
 snx_test_target(snx-test-endian 99)
@@ -280,10 +336,20 @@ add_executable(snx-test-arm-decode arm_decode.c "${PROJECT_SOURCE_DIR}/src/commo
     "${PROJECT_SOURCE_DIR}/src/common/cpu/arm/vector_decode.c")
 snx_test_target(snx-test-arm-decode 11)
 add_test(NAME arm_decode COMMAND snx-test-arm-decode)
+add_executable(snx-test-arm-fp-host arm_fp_host.c)
+snx_test_target(snx-test-arm-fp-host 11)
+target_link_libraries(snx-test-arm-fp-host PRIVATE snx_arm_rt)
+add_test(NAME arm_fp_host COMMAND snx-test-arm-fp-host)
 add_executable(snx-test-arm-exec arm_exec_test.c)
 snx_test_target(snx-test-arm-exec 11)
 target_link_libraries(snx-test-arm-exec PRIVATE snx_llvm)
 add_test(NAME arm_exec_dry_svc COMMAND snx-test-arm-exec)
+# a checked block links into the AOT module for Windows x86-64, which has no compiler runtime
+add_executable(snx-test-arm-checked-link arm_checked_link.c)
+snx_test_target(snx-test-arm-checked-link 11)
+target_link_libraries(snx-test-arm-checked-link PRIVATE snx_llvm)
+add_test(NAME arm_checked_link COMMAND snx-test-arm-checked-link)
+set_tests_properties(arm_checked_link PROPERTIES SKIP_RETURN_CODE 77)
 
 # Small architectural witnesses need neither game assets nor an emulator.
 add_executable(snx-test-a64-fp a64_fp_test.c "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
@@ -300,6 +366,139 @@ add_executable(snx-test-crc32-helper crc32_helper.c llvm_steps.c)
 snx_test_target(snx-test-crc32-helper 11)
 target_link_libraries(snx-test-crc32-helper PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
 add_test(NAME crc32_helper COMMAND snx-test-crc32-helper)
+
+# the NVN header Part C builds on (src/nx/gpu/nvn/nvn.h, h1k421's, MIT) as strict C99, against docs/NVN_HLE.md's fields,
+# and the NVN functions' types that hookgen makes of gpu/nvn/nvn.hook, against prototypes in NVN's types
+add_executable(snx-test-nvn-header nvn_header.c)
+snx_test_target(snx-test-nvn-header 99)
+target_include_directories(snx-test-nvn-header PRIVATE "${PROJECT_SOURCE_DIR}/src")
+include("${PROJECT_SOURCE_DIR}/cmake/hookgen.cmake")
+snx_hookgen(snx-test-nvn-header SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
+add_test(NAME nvn_header COMMAND snx-test-nvn-header)
+# nvn's TIC and TSC encoders (src/nx/gpu/nvn/nvn_tic.c) read back through the renderer's decoders
+add_executable(snx-test-nvn-descriptors nvn_descriptors.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_tic.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_tex.c")
+snx_test_target(snx-test-nvn-descriptors 99)
+target_include_directories(snx-test-nvn-descriptors PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-nvn-descriptors PRIVATE m)
+add_test(NAME nvn_descriptors COMMAND snx-test-nvn-descriptors)
+# nvn's texture storage answers (src/nx/gpu/nvn/nvn_tex.c nvn_tex_storage) against the game driver's rules
+add_executable(snx-test-nvn-tex-storage nvn_tex_storage.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_tex.c")
+snx_test_target(snx-test-nvn-tex-storage 99)
+target_include_directories(snx-test-nvn-tex-storage PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME nvn_tex_storage COMMAND snx-test-nvn-tex-storage)
+# the vector FP instructions with fast paths through the LLVM steps against the soft-float helpers, lane by lane,
+# with lanes the host's arithmetic can and can't take in one vector
+add_executable(snx-test-llvm-vfp-lanes llvm_vfp_lanes.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-vfp-lanes 11)
+snx_cpu_helpers_flags(snx-test-llvm-vfp-lanes)
+target_link_libraries(snx-test-llvm-vfp-lanes PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_vfp_lanes COMMAND snx-test-llvm-vfp-lanes)
+# the same fast paths taken for normal operands, with FPCR.FZ clear and set and without FPSR's flags: no helper call
+# left once LLVM folds the guards
+add_executable(snx-test-llvm-fp-fast llvm_fp_fast.c llvm_steps.c)
+snx_test_target(snx-test-llvm-fp-fast 11)
+target_link_libraries(snx-test-llvm-fp-fast PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_fp_fast COMMAND snx-test-llvm-fp-fast)
+
+# Exact vector reciprocal-square-root estimates, through real O0/O2 AOT and JIT steps.
+add_executable(snx-test-llvm-rsqrte llvm_rsqrte.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-rsqrte 11)
+snx_cpu_helpers_flags(snx-test-llvm-rsqrte)
+target_link_libraries(snx-test-llvm-rsqrte PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_rsqrte COMMAND snx-test-llvm-rsqrte)
+
+# the helpers' host fast paths (helpers/fp_host.c) against the soft-float they front, bits and FPSR
+add_executable(snx-test-fp-host fp_host_test.c "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-fp-host 11)
+snx_cpu_helpers_flags(snx-test-fp-host)
+if(NOT WIN32)
+    target_link_libraries(snx-test-fp-host PRIVATE m)
+endif()
+add_test(NAME fp_host_witnesses COMMAND snx-test-fp-host)
+add_executable(snx-test-llvm-recpe llvm_recpe.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-recpe 11)
+snx_cpu_helpers_flags(snx-test-llvm-recpe)
+target_link_libraries(snx-test-llvm-recpe PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_recpe COMMAND snx-test-llvm-recpe)
+
+add_executable(snx-test-llvm-recpx llvm_recpx.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-recpx 11)
+snx_cpu_helpers_flags(snx-test-llvm-recpx)
+target_link_libraries(snx-test-llvm-recpx PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_recpx COMMAND snx-test-llvm-recpx)
+
+add_executable(snx-test-llvm-simd-shift llvm_simd_shift.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-simd-shift 11)
+snx_cpu_helpers_flags(snx-test-llvm-simd-shift)
+target_link_libraries(snx-test-llvm-simd-shift PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_simd_shift COMMAND snx-test-llvm-simd-shift)
+
+add_executable(snx-test-llvm-round llvm_round.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-round 11)
+snx_cpu_helpers_flags(snx-test-llvm-round)
+target_link_libraries(snx-test-llvm-round PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_round COMMAND snx-test-llvm-round)
+
+add_executable(snx-test-llvm-estimates llvm_estimates.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-estimates 11)
+snx_cpu_helpers_flags(snx-test-llvm-estimates)
+target_link_libraries(snx-test-llvm-estimates PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_estimates COMMAND snx-test-llvm-estimates)
+
+add_executable(snx-test-llvm-unsigned-estimates llvm_unsigned_estimates.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-unsigned-estimates 11)
+snx_cpu_helpers_flags(snx-test-llvm-unsigned-estimates)
+target_link_libraries(snx-test-llvm-unsigned-estimates PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_unsigned_estimates COMMAND snx-test-llvm-unsigned-estimates)
+
+add_executable(snx-test-llvm-half llvm_half.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-half 11)
+snx_cpu_helpers_flags(snx-test-llvm-half)
+target_link_libraries(snx-test-llvm-half PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_half COMMAND snx-test-llvm-half)
+
+add_executable(snx-test-llvm-fma-residual llvm_fma_residual.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-fma-residual 11)
+snx_cpu_helpers_flags(snx-test-llvm-fma-residual)
+target_link_libraries(snx-test-llvm-fma-residual PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_fma_residual COMMAND snx-test-llvm-fma-residual)
+
+add_executable(snx-test-llvm-vfp-residual llvm_vfp_residual.c llvm_steps.c
+    "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
+snx_test_target(snx-test-llvm-vfp-residual 11)
+snx_cpu_helpers_flags(snx-test-llvm-vfp-residual)
+target_link_libraries(snx-test-llvm-vfp-residual PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_vfp_residual COMMAND snx-test-llvm-vfp-residual)
+
+add_executable(snx-test-llvm-fp-helper-effects llvm_fp_helper_effects.c)
+snx_test_target(snx-test-llvm-fp-helper-effects 11)
+target_link_libraries(snx-test-llvm-fp-helper-effects PRIVATE snx_llvm snx_driver)
+add_test(NAME llvm_fp_helper_effects COMMAND snx-test-llvm-fp-helper-effects)
+
+# ir_promote_registers at every boundary (SVC, BL, BLR, poll, dispatch entry, stale code, each helper class, a
+# register left in the CPU structure) with every register kind, against a C model and the same program at O0
+add_executable(snx-test-llvm-promote-sync llvm_promote_sync.c llvm_steps.c)
+snx_test_target(snx-test-llvm-promote-sync 99)
+target_link_libraries(snx-test-llvm-promote-sync PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_promote_sync COMMAND snx-test-llvm-promote-sync)
+add_test(NAME llvm_promote_sync_portable COMMAND snx-test-llvm-promote-sync --portable)
+
+add_executable(snx-test-llvm-fp-reply-abi llvm_fp_reply_abi.c)
+snx_test_target(snx-test-llvm-fp-reply-abi 11)
+target_link_libraries(snx-test-llvm-fp-reply-abi PRIVATE snx_llvm snx_driver)
+add_test(NAME llvm_fp_reply_abi COMMAND snx-test-llvm-fp-reply-abi)
+set_tests_properties(llvm_fp_reply_abi PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(snx-test-a64-fp-arithmetic a64_fp_arithmetic_test.c
     "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")
@@ -353,6 +552,159 @@ set_tests_properties(network_icmp PROPERTIES TIMEOUT 30)
 # requests; the same output compiled as strict C99 against a stand-in for ipc.h;
 # and definitions the generator has to refuse, each with its line and message
 include("${PROJECT_SOURCE_DIR}/cmake/swipc.cmake")
+# tools/hookgen's adapters (tests/hook/test.hook), and declarations it has to refuse, each with its line and message
+include("${PROJECT_SOURCE_DIR}/cmake/hookgen.cmake")
+add_executable(snx-test-hook-adapters hook_adapters.c)
+snx_test_target(snx-test-hook-adapters 99)
+target_include_directories(snx-test-hook-adapters PRIVATE "${PROJECT_SOURCE_DIR}/src")
+snx_hookgen(snx-test-hook-adapters SPEC "${CMAKE_CURRENT_SOURCE_DIR}/hook/test.hook" A32)
+add_test(NAME hook_adapters COMMAND snx-test-hook-adapters)
+# versioned hooks and struct layouts (tests/hook/versions.hook): the entries by version, the layout variant each
+# adapter passes, the SDK labels a module's bytes hold and the entry hook_select picks for a module's version
+add_executable(snx-test-hook-versions hook_versions.c "${PROJECT_SOURCE_DIR}/src/nx/hle/hook/version.c")
+snx_test_target(snx-test-hook-versions 99)
+target_include_directories(snx-test-hook-versions PRIVATE "${PROJECT_SOURCE_DIR}/src")
+snx_hookgen(snx-test-hook-versions SPEC "${CMAKE_CURRENT_SOURCE_DIR}/hook/versions.hook")
+add_test(NAME hook_versions COMMAND snx-test-hook-versions)
+# the route list (src/nx/loader/hook_routes.c): hookgen --routes over two specs (tests/hook/routes.hook and
+# versions.hook), and the runtime's own list, its lookup and the hashes a module carries
+add_executable(snx-test-hook-routes hook_routes.c)
+snx_test_target(snx-test-hook-routes 99)
+target_link_libraries(snx-test-hook-routes PRIVATE snx_test_common snx_nx_module)
+snx_hook_routes(snx-test-hook-routes SPECS "${CMAKE_CURRENT_SOURCE_DIR}/hook/routes.hook"
+                "${CMAKE_CURRENT_SOURCE_DIR}/hook/versions.hook")
+add_test(NAME hook_routes COMMAND snx-test-hook-routes)
+# verify mode (src/nx/hle/hook/verify.c): pure hooks (tests/hook/verify.hook) checked against stand-ins for the
+# function's own code, on copies of their buffers, and each kind of difference it reports
+add_executable(snx-test-hook-verify hook_verify.c "${PROJECT_SOURCE_DIR}/src/nx/hle/hook/verify.c")
+snx_test_target(snx-test-hook-verify 99)
+target_include_directories(snx-test-hook-verify PRIVATE "${PROJECT_SOURCE_DIR}/src")
+snx_hookgen(snx-test-hook-verify SPEC "${CMAKE_CURRENT_SOURCE_DIR}/hook/verify.hook")
+add_test(NAME hook_verify COMMAND snx-test-hook-verify)
+# nn::diag's abort hook (src/nx/hle/hook/diag.c) on a fake abort: the values it logs, then its own code run
+add_executable(snx-test-diag-abort diag_abort.c "${PROJECT_SOURCE_DIR}/src/nx/hle/hook/diag.c")
+snx_test_target(snx-test-diag-abort 11) # log.h has _Thread_local
+target_include_directories(snx-test-diag-abort PRIVATE "${PROJECT_SOURCE_DIR}/src")
+snx_hookgen(snx-test-diag-abort)
+add_test(NAME diag_abort COMMAND snx-test-diag-abort)
+# the hooks' NVN key (tests/hook/nvn_versions.hook): the API version read from a driver's nvnDeviceGetInteger
+# (src/nx/gpu/nvn/nvn_driver.c), the entry hook_select picks for it, and the versions the log calls described
+add_executable(snx-test-nvn-versions nvn_versions.c "${PROJECT_SOURCE_DIR}/src/nx/hle/hook/version.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_driver.c")
+snx_test_target(snx-test-nvn-versions 99)
+target_include_directories(snx-test-nvn-versions PRIVATE "${PROJECT_SOURCE_DIR}/src")
+snx_hookgen(snx-test-nvn-versions SPEC "${CMAKE_CURRENT_SOURCE_DIR}/hook/nvn_versions.hook" PREFIX nvn
+    NAME gpu/nvn/nvn_versions.hook)
+add_test(NAME nvn_versions COMMAND snx-test-nvn-versions)
+# nvn's command buffers: recordings across segments, and CopyCommands' copies of them
+add_executable(snx-test-nvn-commands nvn_commands.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmd.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+snx_test_target(snx-test-nvn-commands 11)
+target_include_directories(snx-test-nvn-commands PRIVATE "${PROJECT_SOURCE_DIR}/src")
+snx_hookgen(snx-test-nvn-commands SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
+add_test(NAME nvn_commands COMMAND snx-test-nvn-commands)
+# nvn's constant banks and sprite origin against the game's driver: nvn_draw_init, a program's bind
+# and a draw's dynamic state, through the public records
+add_executable(snx-test-nvn-draw-banks nvn_draw_banks.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_draw.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+snx_test_target(snx-test-nvn-draw-banks 11)
+target_include_directories(snx-test-nvn-draw-banks PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-nvn-draw-banks PRIVATE m)
+snx_hookgen(snx-test-nvn-draw-banks SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
+add_test(NAME nvn_draw_banks COMMAND snx-test-nvn-draw-banks)
+# nvn's copies between textures of two formats: the 2D engine's converting blit, as the game's driver copies
+add_executable(snx-test-nvn-copy-formats nvn_copy_formats.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_copy.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+snx_test_target(snx-test-nvn-copy-formats 11)
+target_include_directories(snx-test-nvn-copy-formats PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-nvn-copy-formats PRIVATE m)
+snx_hookgen(snx-test-nvn-copy-formats SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
+add_test(NAME nvn_copy_formats COMMAND snx-test-nvn-copy-formats)
+# a window's present transform against the game's driver: lower left is queued to vi flipped
+add_executable(snx-test-nvn-present-flip nvn_present_flip.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_queue.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+snx_test_target(snx-test-nvn-present-flip 11)
+target_include_directories(snx-test-nvn-present-flip PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-nvn-present-flip PRIVATE m)
+snx_hookgen(snx-test-nvn-present-flip SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
+add_test(NAME nvn_present_flip COMMAND snx-test-nvn-present-flip)
+# the NvRm sync conversions against the driver's sync layout: what they hand its code and take back
+add_executable(snx-test-nvn-nvrm-sync nvn_nvrm_sync.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_object.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+snx_test_target(snx-test-nvn-nvrm-sync 11)
+target_include_directories(snx-test-nvn-nvrm-sync PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-nvn-nvrm-sync PRIVATE m)
+snx_hookgen(snx-test-nvn-nvrm-sync SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
+add_test(NAME nvn_nvrm_sync COMMAND snx-test-nvn-nvrm-sync)
+add_executable(snx-test-nvn-queue-lifetime nvn_queue_lifetime.c
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_replay.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c")
+snx_test_target(snx-test-nvn-queue-lifetime 11)
+add_dependencies(snx-test-nvn-queue-lifetime snx_settings)
+target_include_directories(snx-test-nvn-queue-lifetime PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_BINARY_DIR}/settingsgen")
+add_test(NAME nvn_queue_lifetime COMMAND snx-test-nvn-queue-lifetime)
+# the NVN functions of API 53 and 55 nvn took over last, by family: records and their replay into the draw
+# state (nvn_cmd.c, nvn_draw.c), the objects' getters and setters (nvn_object.c) and the queue and window (nvn_queue.c)
+add_executable(snx-test-nvn-names nvn_names.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmd.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_draw.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_object.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_queue.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_tex.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_tic.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+snx_test_target(snx-test-nvn-names 11)
+target_include_directories(snx-test-nvn-names PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-nvn-names PRIVATE m)
+snx_hookgen(snx-test-nvn-names SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
+add_test(NAME nvn_names COMMAND snx-test-nvn-names)
+foreach(bad IN ITEMS
+        unknown_type 2 "unknown type 'u128'"
+        stack_argument 2 "would be on the stack"
+        duplicate_symbol 4 "f is hooked on line 2 too"
+        handler_mismatch 3 "h takes other arguments on line 2"
+        argument_c 2 "'c' can't name an argument"
+        no_family 1 "after a family line"
+        family_twice 2 "family a is named twice"
+        version_overlap 4 "f's versions overlap line 3's"
+        version_mixed 3 "f is declared without @version on line 2"
+        version_keys 3 "f is versioned by sdk on line 2"
+        version_key 2 "unknown version key 'gpu'"
+        version_malformed 2 "malformed version '12.x'"
+        version_empty 2 "no version satisfies this @version"
+        version_dangling 2 "@version goes before a hook or a struct"
+        struct_field_type 2 "struct S's field a is a u64, and a u32 on line 1"
+        struct_field_missing 2 "struct S has no field b, which line 1's has"
+        struct_overlap 2 "struct S's versions overlap line 1's"
+        struct_mixed 3 "struct S is declared without @version on line 1"
+        struct_past_end 3 "field a runs past the end of struct S"
+        uses_unknown 2 "unknown struct 'T'"
+        uses_uncovered 3 "no declaration of struct S holds for f's versions"
+        buffer_length 2 "p's length names n, which isn't an argument"
+        buffer_impure 2 "only a pure hook's buffers are checked"
+        buffer_type 2 "only an addr or a pointer argument is a buffer, not p"
+        buffer_length_type 2 "p's length q is not an integer"
+        route_twice 3 "f is routed on line 1 too"
+        route_hooked 3 "f is hooked on line 2, which routes it already"
+        route_versioned 1 "@version goes before a hook or a struct"
+        argument_array 2 "v is an array, which the language doesn't take"
+        pointer_unknown 4 "unknown type 'NVNtextur'"
+        by_value_struct 3 "NVNtexture is passed by value, but it isn't nx/gpu/nvn/nvn.h's enum or pointer"
+        const_value 2 "const i32 has no '\\*' after it"
+        include_missing 2 "cannot find nx/none.h"
+        function_type_versions 4 "nvnQueueFinish takes other types on line 3"
+        handler_underived 2 "memcpy names no handler"
+        handler_derived 2 "nvn_DeviceFinalize is the handler that nvnDeviceFinalize names already")
+    if(NOT DEFINED bad_name)
+        set(bad_name "${bad}")
+    elseif(NOT DEFINED bad_line)
+        set(bad_line "${bad}")
+    else()
+        add_test(NAME hookgen_refuses_${bad_name} COMMAND snx-hookgen -I "${PROJECT_SOURCE_DIR}/src"
+                 --out "${CMAKE_CURRENT_BINARY_DIR}/refused.inc"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/hook/bad/${bad_name}.hook")
+        set_tests_properties(hookgen_refuses_${bad_name} PROPERTIES
+                             PASS_REGULAR_EXPRESSION "${bad_name}.hook:${bad_line}: .*${bad}")
+        unset(bad_name)
+        unset(bad_line)
+    endif()
+endforeach()
 add_executable(snx-test-swipc-dispatch swipc_dispatch.c)
 snx_test_target(snx-test-swipc-dispatch 23)
 snx_swipc(snx-test-swipc-dispatch ROOT "${PROJECT_SOURCE_DIR}" FILES tests/swipc/test.swipc tests/swipc/other.swipc)
@@ -463,12 +815,24 @@ if(TARGET OpenSSL::Crypto)
     set_tests_properties(ldn_lan ldn_service PROPERTIES RESOURCE_LOCK ldn_port)
 endif()
 
-# the Eden room of ldn=room (room.c): room='s address, users/online.ini's password, what stops the game before joining
+# the Eden room of ldn=room (room.c): room='s address, users/online.ini's password, what stops the game before joining,
+# and the stop when the room refuses it
 add_executable(snx-test-room-service room_service.c)
 snx_test_target(snx-test-room-service 23)
-target_link_libraries(snx-test-room-service PRIVATE scarletnx-ldn scarletnx-common)
+target_link_libraries(snx-test-room-service PRIVATE scarletnx-ldn scarletnx-common snx-test-fake-room)
 add_test(NAME room_service COMMAND snx-test-room-service)
 
+# the launcher's HTTPS client (common/network/https.c) against HTTP and TLS servers in the test
+if(TARGET snx_https)
+    add_executable(snx-test-https https.c)
+    snx_test_target(snx-test-https 11)
+    target_link_libraries(snx-test-https PRIVATE snx_https OpenSSL::SSL) # the test's certificates and servers
+    if(WIN32)
+        target_link_libraries(snx-test-https PRIVATE ws2_32)
+    endif()
+    add_test(NAME https COMMAND snx-test-https WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(https PROPERTIES TIMEOUT 60)
+endif()
 # ssl (ssl.c) against a TLS server in the test, on the game's bsd sockets (bsd.c, built beside). OpenSSL comes with
 # the NX, 3DS and hactool builds (cmake/dependencies.cmake), not with a GNU ABI-only one
 if(TARGET OpenSSL::SSL)
@@ -528,12 +892,13 @@ target_link_libraries(snx-test-am-nacp PRIVATE snx_test_common) # snx_nacp_aoc_b
 add_test(NAME am_nacp COMMAND snx-test-am-nacp)
 
 # acc.c and users.c: the console's users from users/users.ini, as acc lists them, every file that lists none refused,
-# and the picture of a user with none of its own, Wimsy as a 256x256 JPEG (the splash's drawing), decoded by plutovg
-if(NOT SNX_TOOLS_ONLY)
+# and the picture of a user with none of its own, Wimsy as a 256x256 JPEG (the splash's drawing), decoded by plutovg;
+# acc:su's registration makes a user's uid of OpenSSL's random bytes
+if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-acc-service acc_service.c grid0_off.c)
     snx_test_target(snx-test-acc-service 23)
     snx_service_swipc(snx-test-acc-service hle/services/acc.swipc)
-    target_link_libraries(snx-test-acc-service PRIVATE snx_splash scarletnx-common)
+    target_link_libraries(snx-test-acc-service PRIVATE snx_splash scarletnx-common OpenSSL::Crypto)
     target_include_directories(snx-test-acc-service SYSTEM PRIVATE "${plutovg_SOURCE_DIR}/include")
     target_compile_definitions(snx-test-acc-service PRIVATE PLUTOVG_BUILD_STATIC)
     set_target_properties(snx-test-acc-service PROPERTIES LINKER_LANGUAGE CXX)
@@ -584,23 +949,68 @@ add_executable(snx-test-overlay overlay.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/fatal_screen.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/prepare_screen.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-overlay 11)
 target_link_libraries(snx-test-overlay PRIVATE scarletnx-common snx_splash m)
 include("${PROJECT_SOURCE_DIR}/cmake/gui_themes.cmake")
-target_include_directories(snx-test-overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_include_directories(snx-test-overlay PRIVATE "${PROJECT_BINARY_DIR}/generated")
 add_test(NAME overlay COMMAND snx-test-overlay)
 
 add_executable(snx-test-vpad vpad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-vpad 11)
 target_link_libraries(snx-test-vpad PRIVATE scarletnx-common snx_splash m)
-target_include_directories(snx-test-vpad PRIVATE "${CMAKE_BINARY_DIR}/generated") # ui.c's theme
+target_include_directories(snx-test-vpad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
 add_test(NAME vpad COMMAND snx-test-vpad)
+
+add_executable(snx-test-hud hud.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/hud.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c")
+snx_test_target(snx-test-hud 11)
+target_link_libraries(snx-test-hud PRIVATE scarletnx-common snx_splash m)
+target_include_directories(snx-test-hud PRIVATE "${PROJECT_BINARY_DIR}/generated") # the theme's colours
+add_test(NAME hud COMMAND snx-test-hud)
+
+add_executable(snx-test-stats stats.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/stats.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/vpad.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
+snx_test_target(snx-test-stats 11)
+target_link_libraries(snx-test-stats PRIVATE scarletnx-common snx_splash m)
+target_include_directories(snx-test-stats PRIVATE "${PROJECT_BINARY_DIR}/generated") # the theme's colours
+add_test(NAME stats COMMAND snx-test-stats)
+
+# the game threads' costs in the log (runtime/guest_stats.c): the SVCs and misses of a window, a thread's time on the
+# processors read from another thread, and the lines that say them
+add_executable(snx-test-guest-stats guest_stats.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/guest_stats.c")
+snx_test_target(snx-test-guest-stats 11)
+target_include_directories(snx-test-guest-stats PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-guest-stats PRIVATE scarletnx-common scarletnx-filesystem)
+add_test(NAME guest_stats COMMAND snx-test-guest-stats)
+# nce_module (runtime/nce/nce.c): the modules of a layout that NCE moved up (Android), and the main thread's entry in
+# them, the moved one
+add_executable(snx-test-nce-module nce_module.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/nce/nce.c")
+snx_test_target(snx-test-nce-module 23)
+target_link_libraries(snx-test-nce-module PRIVATE snx_nx_flags snx_settings_runtime)
+# nce_module is the same on every host; on an AArch64 Linux one nce.c would also build NCE itself, which needs the rest
+# of the runtime
+target_compile_definitions(snx-test-nce-module PRIVATE SNX_NCE_HOST=0)
+add_test(NAME nce_module COMMAND snx-test-nce-module)
+# rt_miss (runtime/rtapi.c): a pc with no code runs the game's native code under NCE (an NVN memory callback), and the
+# JIT's without it
+add_executable(snx-test-rtapi-miss rtapi_miss.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/rtapi.c")
+snx_test_target(snx-test-rtapi-miss 23)
+target_link_libraries(snx-test-rtapi-miss PRIVATE snx_nx_flags snx_settings_runtime)
+add_test(NAME rtapi_miss COMMAND snx-test-rtapi-miss)
 
 add_executable(snx-test-ini-deprecated ini_deprecated.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-ini-deprecated 11)
 add_test(NAME ini_deprecated COMMAND snx-test-ini-deprecated)
+
+# options.c's TV mode Auto over a faked host power source, and a key its .ini gives twice; the rest of the runtime stubbed
+add_executable(snx-test-options-tv-mode options_tv_mode.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/options.c")
+snx_test_target(snx-test-options-tv-mode 23)
+target_link_libraries(snx-test-options-tv-mode PRIVATE scarletnx-common)
+add_test(NAME options_tv_mode COMMAND snx-test-options-tv-mode)
 
 add_executable(snx-test-pad-map pad_map.c)
 snx_test_target(snx-test-pad-map 11)
@@ -616,7 +1026,7 @@ add_executable(snx-test-gamepad gamepad.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-gamepad 11)
 target_link_libraries(snx-test-gamepad PRIVATE scarletnx-common snx_pad_sdl snx_splash m)
-target_include_directories(snx-test-gamepad PRIVATE "${CMAKE_BINARY_DIR}/generated") # ui.c's theme
+target_include_directories(snx-test-gamepad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
 add_test(NAME gamepad COMMAND snx-test-gamepad)
 
 add_executable(snx-test-kbm kbm.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/backend/kbm.c"
@@ -643,6 +1053,10 @@ add_test(NAME result_macros COMMAND snx-test-result-macros)
 
 # generated and checked in (the controls' atlas, their shaders): their sources must still make them
 if(Python3_Interpreter_FOUND)
+    add_test(NAME nvn_coverage COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nvn_coverage.py")
+    add_test(NAME gpu_tuner COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tune_gpu_test.py")
+    add_test(NAME nvn_draw_benchmark COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bench_nvn_draws_test.py")
+    add_test(NAME gpu_descriptor_benchmark COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bench_gpu_descriptors_test.py")
     add_test(NAME controls_atlas_current
         COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/build-controls.py" --check)
     add_test(NAME ui_shaders_current
@@ -657,8 +1071,15 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME tracked_material
              COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tracked_material.py" "${PROJECT_SOURCE_DIR}")
     set_tests_properties(tracked_material_self_test tracked_material PROPERTIES SKIP_RETURN_CODE 77)
+    # the docs held to the checkout (scripts/check-docs.py): their links and anchors, the ## Index of each long one,
+    # docs/README.md linking every doc, and docs/SETTINGS.md's keys and defaults against src/nx/runtime/settings.txt;
+    # then the checks on checkouts made to fail them
+    add_test(NAME docs_check COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/check-docs.py")
+    add_test(NAME docs_check_script COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/docs_test.py")
     # which GitHub Actions caches the cleanup workflow deletes (scripts/trim-caches.py)
     add_test(NAME trim_caches COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/trim_caches_test.py")
+    # the runs a closed pull request left going, which pr-closed.yml cancels (scripts/cancel-pr-runs.py)
+    add_test(NAME cancel_pr_runs COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cancel_pr_runs_test.py")
     # the check that keeps a pull request red while its title says donotmerge (scripts/pr-title.py, pr-checks.yml)
     add_test(NAME pr_title COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/pr_title_test.py")
     # the labels a title's [area] prefix asks for, which the same job adds (scripts/area-labels.py, pr-checks.yml)
@@ -736,9 +1157,16 @@ add_library(snx_test_common STATIC "${PROJECT_SOURCE_DIR}/src/common/utilities/c
     "${PROJECT_SOURCE_DIR}/src/common/utilities/ini_lines.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/game_ini.c"
     "${PROJECT_SOURCE_DIR}/src/common/utilities/script.c")
 snx_test_target(snx_test_common 99)
+target_link_libraries(snx_test_common PUBLIC snx_libdeflate) # a control.nacp's titles in deflate
 if(WIN32)
     target_link_libraries(snx_test_common PUBLIC advapi32)
 endif()
+
+# a collection's programs (common.h's snx_program_index, game_ini.h's hand-over, mods.h's own mods of a program)
+add_executable(snx-test-collection-programs collection_programs.c)
+snx_test_target(snx-test-collection-programs 99)
+target_link_libraries(snx-test-collection-programs PRIVATE scarletnx-common)
+add_test(NAME collection_programs COMMAND snx-test-collection-programs)
 
 # the console a game's folder plays and its copy of the runtime (common/utilities/game_ini.c), which the launcher reads
 add_executable(snx-test-game-system game_system.c)
@@ -752,22 +1180,54 @@ snx_test_target(snx-test-script 99)
 target_link_libraries(snx-test-script PRIVATE snx_test_common)
 add_test(NAME script COMMAND snx-test-script)
 
+# the summary's build line: its commit's day, and the days from it to the run (common/utilities/logscan.c)
+add_executable(snx-test-logscan-age logscan_age.c "${PROJECT_SOURCE_DIR}/src/common/utilities/logscan.c")
+snx_test_target(snx-test-logscan-age 99)
+add_test(NAME logscan_age COMMAND snx-test-logscan-age)
+
 add_executable(snx-test-driver driver_workflow.c
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/driver.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/game_name.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/setup.c" "${PROJECT_SOURCE_DIR}/src/nx/loader/loader.c"
-    "${PROJECT_SOURCE_DIR}/src/common/utilities/process.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/logscan.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/loader/match.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/process.c"
+    "${PROJECT_SOURCE_DIR}/src/common/utilities/logscan.c")
 snx_test_target(snx-test-driver 99)
-target_link_libraries(snx-test-driver PRIVATE snx_test_common snx_setup snx_lz4 OpenSSL::Crypto snx_demangle)
+target_link_libraries(snx-test-driver PRIVATE snx_test_common snx_setup snx_lz4 OpenSSL::Crypto snx_demangle snx_nx_module)
 set_target_properties(snx-test-driver PROPERTIES LINKER_LANGUAGE CXX)
 if(APPLE) # driver/setup.c's weak snx_menu_language, as snx_driver has it: ld64 wants it named
     target_link_options(snx-test-driver PRIVATE "LINKER:-U,_snx_menu_language")
 endif()
 add_test(NAME driver_workflow COMMAND snx-test-driver)
 set_tests_properties(driver_workflow PROPERTIES TIMEOUT 60)
+# the same driver as an app's child, which names the game it made ready (SNX_DRIVER_READY, the Android and iOS
+# driver's); its collection case, as the other runs need a game played
+if(NOT WIN32)
+    add_executable(snx-test-driver-ready driver_workflow.c
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/driver.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/game_name.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/setup.c" "${PROJECT_SOURCE_DIR}/src/nx/loader/loader.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/loader/match.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/process.c"
+        "${PROJECT_SOURCE_DIR}/src/common/utilities/logscan.c")
+    snx_test_target(snx-test-driver-ready 99)
+    target_compile_definitions(snx-test-driver-ready PRIVATE SNX_DRIVER_READY=1)
+    target_link_libraries(snx-test-driver-ready PRIVATE snx_test_common snx_setup snx_lz4 OpenSSL::Crypto snx_demangle
+                                                        snx_nx_module)
+    set_target_properties(snx-test-driver-ready PROPERTIES LINKER_LANGUAGE CXX)
+    if(APPLE)
+        target_link_options(snx-test-driver-ready PRIVATE "LINKER:-U,_snx_menu_language")
+    endif()
+    add_test(NAME driver_ready COMMAND snx-test-driver-ready)
+    set_tests_properties(driver_ready PROPERTIES TIMEOUT 60)
+endif()
 add_executable(snx-test-link-file link_file.c)
 snx_test_target(snx-test-link-file 99)
 target_link_libraries(snx-test-link-file PRIVATE snx_test_common)
 add_test(NAME link_file COMMAND snx-test-link-file)
+if(APPLE)
+    # MoltenVK, which the app carries and a game's runtime copy (outside the bundle) gets beside it (docs/APPLE.md)
+    add_executable(snx-test-vulkan-driver vulkan_driver.c)
+    snx_test_target(snx-test-vulkan-driver 99)
+    target_link_libraries(snx-test-vulkan-driver PRIVATE snx_test_common)
+    add_test(NAME vulkan_driver COMMAND snx-test-vulkan-driver)
+endif()
 add_executable(snx-test-launcher-name launcher_name.c)
 snx_test_target(snx-test-launcher-name 99)
 target_link_libraries(snx-test-launcher-name PRIVATE scarletnx-common)
@@ -818,16 +1278,22 @@ add_test(NAME run_ticking COMMAND snx-test-run-ticking)
 # C11 for hactool's headers, which build the synthetic dumps (hac_synth.h); extract.c itself stays C99 in the driver
 add_executable(snx-test-extract extract.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/extract.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/inkypaint.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/container.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/container.c" "${PROJECT_SOURCE_DIR}/src/nx/loader/loader.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/loader/match.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/game_name.c")
 snx_test_target(snx-test-extract 11)
-target_link_libraries(snx-test-extract PRIVATE snx_test_common hactool_internals)
+target_link_libraries(snx-test-extract PRIVATE snx_test_common hactool_internals snx_lz4 OpenSSL::Crypto snx_nx_module)
 add_test(NAME extraction_native COMMAND snx-test-extract)
 
 add_executable(snx-test-loader loader_test.c "${PROJECT_SOURCE_DIR}/src/nx/loader/loader.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/game_name.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/loader/match.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/game_name.c")
 snx_test_target(snx-test-loader 99)
-target_link_libraries(snx-test-loader PRIVATE snx_test_common snx_lz4 OpenSSL::Crypto)
+target_link_libraries(snx-test-loader PRIVATE snx_test_common snx_lz4 OpenSSL::Crypto snx_nx_module) # the route list
 add_test(NAME loader_native COMMAND snx-test-loader)
+# the read-only function matcher: names for a stripped module's functions from the sdk module's exports
+add_executable(snx-test-function-match function_match.c "${PROJECT_SOURCE_DIR}/src/nx/loader/match.c")
+snx_test_target(snx-test-function-match 99)
+target_link_libraries(snx-test-function-match PRIVATE scarletnx-common)
+add_test(NAME function_match COMMAND snx-test-function-match)
 
 add_executable(snx-test-runtime-nro runtime_nro.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/loader.c")
 snx_test_target(snx-test-runtime-nro 11)
@@ -845,9 +1311,8 @@ if(NOT WIN32)
     snx_cpu_helpers_flags(snx-test-ldr-service)
     add_test(NAME ldr_service COMMAND snx-test-ldr-service)
     # again as on a host with 64 KiB pages (PowerPC64), each holding sixteen guest pages
-    add_test(NAME ldr_service_64k_pages COMMAND snx-test-ldr-service)
+    add_test(NAME ldr_service_64k_pages COMMAND snx-test-ldr-service --host_page=65536)
     set_tests_properties(ldr_service ldr_service_64k_pages PROPERTIES TIMEOUT 60)
-    set_tests_properties(ldr_service_64k_pages PROPERTIES ENVIRONMENT SNX_HOST_PAGE=65536)
 endif()
 
 # Deterministic FFmpeg API double: no decoder dependency in tools-only builds.
@@ -957,7 +1422,7 @@ snx_test_target(snx-test-vp9-rebuild 23)
 add_test(NAME vp9_rebuild COMMAND snx-test-vp9-rebuild)
 # the 2D engine's blit in guest memory (fermi2d.c, dma.c's bl_span_ptr): block linear scaling, an odd window, the
 # renderer's hooks once a blit
-add_executable(snx-test-fermi2d-blit fermi2d_blit.c support/fermi2d_ref.c)
+add_executable(snx-test-fermi2d-blit fermi2d_blit.c support/fermi2d_ref.c support/half.c)
 snx_test_target(snx-test-fermi2d-blit 23)
 add_test(NAME fermi2d_blit COMMAND snx-test-fermi2d-blit)
 # vic.c's CPU composition, through vic_execute, with a renderer that declines the GPU
@@ -981,11 +1446,35 @@ if(NOT SNX_TOOLS_ONLY)
     add_test(NAME tex_upload_rows COMMAND snx-test-tex-upload-rows)
     # the file of shaders and pipelines kept across runs (gpu/vk/pipeline_file.c): records back as written, pipelines
     # by their shaders' records (a shipped shader's reference among them), a cut or changed record ending the reading,
-    # another key starting over, a full file; and the shipped shaders' file read through its mapping
+    # another key starting over, a full file; its records packed into zstd units and unpacked in their place, a unit
+    # cut, changed or not as it says ending the reading, a file of version 2 rebuilt; and the shipped shaders' file
+    # read through its mapping
     add_executable(snx-test-pipeline-file pipeline_file.c tracy_stubs.c)
     snx_test_target(snx-test-pipeline-file 23)
-    target_link_libraries(snx-test-pipeline-file PRIVATE snx_nx_flags scarletnx-common)
+    target_link_libraries(snx-test-pipeline-file PRIVATE snx_nx_flags snx_zstd scarletnx-common)
     add_test(NAME pipeline_file COMMAND snx-test-pipeline-file)
+    # graphics storage images' write-backs (gpu/vk/image_out.c) against a stand-in GPU: a draw over one whose copy is
+    # recorded goes on from it with no read or wait, and they land in order, each over the bytes the last one left
+    add_executable(snx-test-vk-image-out vk_image_out.c tracy_stubs.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/image_out.c")
+    snx_test_target(snx-test-vk-image-out 23)
+    target_link_libraries(snx-test-vk-image-out PRIVATE snx_nx_flags)
+    add_test(NAME vk_image_out COMMAND snx-test-vk-image-out)
+    # vertex_input_dynamic_state (gpu/vk/vertex_input.c): its values, read from a .ini without it and with it, the
+    # drivers' bans against stand-in devices and the log line of each case
+    add_executable(snx-test-vk-vertex-input vk_vertex_input.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/vertex_input.c"
+                   "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
+    snx_test_target(snx-test-vk-vertex-input 99)
+    target_link_libraries(snx-test-vk-vertex-input PRIVATE snx_nx_flags)
+    add_test(NAME vk_vertex_input COMMAND snx-test-vk-vertex-input)
+    # the GPU driver a run asks for (nx/runtime/platform/gpu_driver_load.c) where none loads: Freedreno's variables set,
+    # a wrong one, a package asked for here and a folder name that is none stopping the run with why, a run a case
+    add_executable(snx-test-gpu-driver-load gpu_driver_load.c
+                   "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/gpu_driver_load.c")
+    snx_test_target(snx-test-gpu-driver-load 11)
+    target_link_libraries(snx-test-gpu-driver-load PRIVATE snx_nx_flags scarletnx-common)
+    foreach(case IN ITEMS env badenv here badid)
+        add_test(NAME gpu_driver_load_${case} COMMAND snx-test-gpu-driver-load ${case})
+    endforeach()
 endif()
 
 add_executable(snx_recompiler_test recompiler_native.c)
@@ -1012,15 +1501,20 @@ if(NOT WIN32)
         add_dependencies(snx-test-llvm-qemu-differential snx_qemu_ref_runner)
         add_test(NAME llvm_qemu_differential COMMAND snx-test-llvm-qemu-differential "${SNX_QEMU_AARCH64}"
                  "${SNX_QEMU_REF_RUNNER}" "${CMAKE_CURRENT_BINARY_DIR}/llvm_qemu" "${snx_lqd_expected}" --quiet)
-        # the same steps loaded with the JIT's loader, and built without the host's extensions (the emitters'
-        # portable forms)
+        # the same steps loaded with the JIT's loader, built without the host's extensions (the emitters'
+        # portable forms), and built without its architecture too (the generic path PowerPC64, RISC-V, LoongArch and
+        # MIPS64 hosts take)
         add_test(NAME llvm_qemu_differential_jit COMMAND snx-test-llvm-qemu-differential "${SNX_QEMU_AARCH64}"
                  "${SNX_QEMU_REF_RUNNER}" "${CMAKE_CURRENT_BINARY_DIR}/llvm_qemu_jit" "${snx_lqd_expected}" --quiet
                  --jit)
         add_test(NAME llvm_qemu_differential_portable COMMAND snx-test-llvm-qemu-differential "${SNX_QEMU_AARCH64}"
                  "${SNX_QEMU_REF_RUNNER}" "${CMAKE_CURRENT_BINARY_DIR}/llvm_qemu_portable" "${snx_lqd_expected}"
                  --quiet --portable)
-        set_tests_properties(llvm_qemu_differential_jit llvm_qemu_differential_portable PROPERTIES TIMEOUT 600)
+        add_test(NAME llvm_qemu_differential_generic COMMAND snx-test-llvm-qemu-differential "${SNX_QEMU_AARCH64}"
+                 "${SNX_QEMU_REF_RUNNER}" "${CMAKE_CURRENT_BINARY_DIR}/llvm_qemu_generic" "${snx_lqd_expected}"
+                 --quiet --generic)
+        set_tests_properties(llvm_qemu_differential_jit llvm_qemu_differential_portable llvm_qemu_differential_generic
+                             PROPERTIES TIMEOUT 600)
         if(SNX_TEST_LLVM_SWEEP)
             add_test(NAME llvm_qemu_differential_sweep COMMAND snx-test-llvm-qemu-differential "${SNX_QEMU_AARCH64}"
                      "${SNX_QEMU_REF_RUNNER}" "${CMAKE_CURRENT_BINARY_DIR}/llvm_qemu_sweep" "${snx_lqd_expected}"
@@ -1031,6 +1525,43 @@ if(NOT WIN32)
         add_test(NAME llvm_qemu_differential COMMAND snx-test-llvm-qemu-differential --skip "${SNX_QEMU_REF_MISSING}")
     endif()
     set_tests_properties(llvm_qemu_differential PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    # The lowering census (llvm_lowering.c): each A64 SIMD, FP and crypto op's class on four emitter paths against
+    # llvm_lowering_expected.txt, which a change that moves an op updates in the same commit (--update)
+    add_executable(snx-test-llvm-lowering llvm_lowering.c llvm_qemu_words.c)
+    snx_test_target(snx-test-llvm-lowering 99)
+    target_include_directories(snx-test-llvm-lowering PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(snx-test-llvm-lowering PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+    snx_a64dec(snx-test-llvm-lowering)
+    add_test(NAME llvm_lowering COMMAND snx-test-llvm-lowering "${CMAKE_CURRENT_SOURCE_DIR}/llvm_lowering_expected.txt")
+    set_tests_properties(llvm_lowering PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_executable(snx-test-llvm-block-fuzz llvm_block_fuzz.c llvm_steps.c qemu_ref/qemu_ref.c)
+    snx_test_target(snx-test-llvm-block-fuzz 11)
+    target_link_libraries(snx-test-llvm-block-fuzz PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+    if(SNX_QEMU_REF)
+        add_dependencies(snx-test-llvm-block-fuzz snx_qemu_ref_runner)
+        foreach(mode default o0 jit portable jit_o0 mutant exclusive_mutant)
+            set(args)
+            if(mode STREQUAL o0)
+                list(APPEND args --opt=0)
+            elseif(mode STREQUAL jit)
+                list(APPEND args --jit --hook)
+            elseif(mode STREQUAL portable)
+                list(APPEND args --portable --volatile)
+            elseif(mode STREQUAL jit_o0)
+                list(APPEND args --jit --opt=0 --hook --volatile)
+            elseif(mode STREQUAL mutant)
+                list(APPEND args --self-test)
+            elseif(mode STREQUAL exclusive_mutant)
+                list(APPEND args --self-test-exclusive)
+            endif()
+            add_test(NAME llvm_block_fuzz_${mode} COMMAND snx-test-llvm-block-fuzz "${SNX_QEMU_AARCH64}"
+                "${SNX_QEMU_REF_RUNNER}" "${CMAKE_CURRENT_BINARY_DIR}/block_fuzz_${mode}" ${args})
+            set_tests_properties(llvm_block_fuzz_${mode} PROPERTIES TIMEOUT 180)
+        endforeach()
+    else()
+        add_test(NAME llvm_block_fuzz COMMAND snx-test-llvm-block-fuzz --skip "${SNX_QEMU_REF_MISSING}")
+        set_tests_properties(llvm_block_fuzz PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 endif()
 # the variant table's hash, which must match jit_service.c's cache hash
 add_executable(snx-test-variants variants.c)
@@ -1043,17 +1574,32 @@ snx_test_target(snx-test-aot-variants 11)
 target_link_libraries(snx-test-aot-variants PRIVATE snx_driver_llvm ${CMAKE_DL_LIBS})
 add_test(NAME aot_variants COMMAND snx-test-aot-variants)
 set_tests_properties(aot_variants PROPERTIES TIMEOUT 120)
-# the code units' cache (nx/loader/unit_cache.c) under the LLVM module build: reuse, keys, broken objects, the limit
+# the code units' cache (nx/loader/unit_cache.c) under the LLVM module builds, a 32-bit game's too: reuse, keys, broken
+# objects, the limit
 add_executable(snx-test-unit-cache unit_cache.c)
 snx_test_target(snx-test-unit-cache 11)
 target_link_libraries(snx-test-unit-cache PRIVATE snx_driver_llvm ${CMAKE_DL_LIBS})
 add_test(NAME unit_cache COMMAND snx-test-unit-cache)
 set_tests_properties(unit_cache PROPERTIES TIMEOUT 120)
+# a 32-bit game's blocks going on to the next by themselves (nx/loader/module_arm.c): loops, interworking, the poll
+add_executable(snx-test-arm-module-chain arm_module_chain.c)
+snx_test_target(snx-test-arm-module-chain 11)
+target_link_libraries(snx-test-arm-module-chain PRIVATE snx_driver_llvm ${CMAKE_DL_LIBS})
+add_test(NAME arm_module_chain COMMAND snx-test-arm-module-chain)
+set_tests_properties(arm_module_chain PROPERTIES TIMEOUT 120)
 # the runtime looking a pc up in the AOT variant table instead of compiling it
 add_executable(snx-test-runtime-variants runtime_variants.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/guest_jit.c")
 snx_test_target(snx-test-runtime-variants 11)
 target_link_libraries(snx-test-runtime-variants PRIVATE scarletnx-common scarletnx-filesystem snx_settings)
 add_test(NAME runtime_variants COMMAND snx-test-runtime-variants)
+# a hand-edited jit_opt the JIT does not take, a letter and an empty value
+add_test(NAME runtime_variants_jit_opt_letter COMMAND snx-test-runtime-variants --jit-opt=x)
+add_test(NAME runtime_variants_jit_opt_empty COMMAND snx-test-runtime-variants --jit-opt=)
+add_executable(snx-test-runtime-hints runtime_hints.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/hints.c")
+snx_test_target(snx-test-runtime-hints 11)
+target_link_libraries(snx-test-runtime-hints PRIVATE scarletnx-common scarletnx-filesystem snx_settings Threads::Threads)
+add_test(NAME runtime_hints COMMAND snx-test-runtime-hints)
+set_tests_properties(runtime_hints PROPERTIES TIMEOUT 15)
 # the runtime taking a module of SNX_ABI and refusing any other, on modules that are a descriptor alone (the fixture,
 # also built as a 32-bit program's): plain C99, without sanitizers the runtime may lack
 foreach(snx_fixture module-abi module-abi-arm)
@@ -1068,6 +1614,56 @@ snx_test_target(snx-test-runtime-module-abi 99)
 target_link_libraries(snx-test-runtime-module-abi PRIVATE snx_test_common)
 add_test(NAME runtime_module_abi COMMAND snx-test-runtime-module-abi $<TARGET_FILE:scarletnx>
     $<TARGET_FILE:snx-test-module-abi> $<TARGET_FILE:snx-test-module-abi-arm>)
+# edenprobe (docs/EDENPROBE.md) as CI runs it, against its baseline, once with guest buffers copied and once read in
+# place (vk_memory=2: the path a GPU that shares memory takes, lavapipe's in CI). -DSNX_TEST_EDENPROBE=/path/to/
+# edenprobe.nro, the release that .github/workflows/build.yml pins
+if(SNX_TEST_EDENPROBE AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    get_filename_component(snx_edenprobe_nro "${SNX_TEST_EDENPROBE}" ABSOLUTE)
+    foreach(snx_memory 1 2)
+        add_test(NAME edenprobe_vk_memory_${snx_memory}
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/scripts/edenprobe.py" run
+                --runtime $<TARGET_FILE:scarletnx> --nro "${snx_edenprobe_nro}"
+                --mode "quick notime fatal cpu fs video display kernel audio"
+                --out "${CMAKE_CURRENT_BINARY_DIR}/edenprobe-vk_memory-${snx_memory}"
+                --baseline "${PROJECT_SOURCE_DIR}/tests/edenprobe/linux-x86_64.txt" --timeout 120
+                --setting vk_memory=${snx_memory})
+        set_tests_properties(edenprobe_vk_memory_${snx_memory} PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE LABELS external)
+    endforeach()
+endif()
+# the program's malloc is the pinned jemalloc's (SNX_JEMALLOC). On macOS its prefix, je_, names the options' variable
+if(SNX_JEMALLOC AND NOT CMAKE_CROSSCOMPILING)
+    if(APPLE)
+        set(snx_jemalloc_conf JE_MALLOC_CONF)
+        set(snx_jemalloc_nm "")
+        set(snx_jemalloc_preload "")
+        # inserted into the program, it names the zone a new allocation comes from, which must be jemalloc's. A dylib:
+        # dyld inserts no bundle
+        add_library(snx-test-jemalloc-zone SHARED jemalloc_zone.c)
+        set(snx_jemalloc_zone "$<TARGET_FILE:snx-test-jemalloc-zone>")
+        # a program with the system's malloc, for which the library must name another zone
+        add_executable(snx-test-jemalloc-zone-control jemalloc_zone_control.c)
+        set(snx_jemalloc_zone_control "$<TARGET_FILE:snx-test-jemalloc-zone-control>")
+    else()
+        set(snx_jemalloc_conf MALLOC_CONF)
+        set(snx_jemalloc_nm "${CMAKE_NM}")
+        # a preloaded pthread_cond_init that allocates, as the AppImage's cross-libc-dlopen.so
+        add_library(snx-test-jemalloc-preload MODULE jemalloc_preload.c)
+        target_link_libraries(snx-test-jemalloc-preload PRIVATE ${CMAKE_DL_LIBS})
+        set(snx_jemalloc_preload "$<TARGET_FILE:snx-test-jemalloc-preload>")
+        set(snx_jemalloc_zone "")
+        set(snx_jemalloc_zone_control "")
+    endif()
+    add_test(NAME jemalloc COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:scarletnx>"
+        "-DVERSION=${snx_jemalloc_version}" "-DCONF=${snx_jemalloc_conf}" "-DNM=${snx_jemalloc_nm}"
+        "-DPRELOAD=${snx_jemalloc_preload}" "-DZONE=${snx_jemalloc_zone}"
+        "-DZONE_CONTROL=${snx_jemalloc_zone_control}" -P "${CMAKE_CURRENT_SOURCE_DIR}/jemalloc.cmake")
+elseif(SNX_JEMALLOC AND ANDROID)
+    # Android's program, the driver's executable (src/nx), runs on a device only: what it exports is read here
+    list(JOIN SNX_JEMALLOC_EXPORTS "," snx_jemalloc_names)
+    add_test(NAME jemalloc COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:scarletnx-run>" "-DNM=${CMAKE_NM}"
+        "-DNAMES=${snx_jemalloc_names}" -P "${CMAKE_CURRENT_SOURCE_DIR}/jemalloc.cmake")
+endif()
 # the module contract's layout as recorded when SNX_ABI last rose (docs/ARCHITECTURE.md, Module ABI)
 add_executable(snx-test-module-contract module_contract.c)
 snx_test_target(snx-test-module-contract 99)
@@ -1093,6 +1689,10 @@ snx_test_target(snx-test-jit-service 11)
 target_link_libraries(snx-test-jit-service PRIVATE snx_llvm Threads::Threads)
 add_test(NAME jit_service COMMAND snx-test-jit-service)
 set_tests_properties(jit_service PROPERTIES TIMEOUT 120)
+# Offline replay of captured executable images. It compiles code but never executes guest instructions.
+add_executable(snx-bench-jit-latency jit_latency.c)
+snx_test_target(snx-bench-jit-latency 11)
+target_link_libraries(snx-bench-jit-latency PRIVATE snx_llvm Threads::Threads)
 # longjmp across the loader's code, which on Windows unwinds through its registered function table
 add_executable(snx-test-code-loader-unwind code_loader_unwind.c)
 snx_test_target(snx-test-code-loader-unwind 11)
@@ -1117,6 +1717,14 @@ endif()
 add_executable(snx-llvm-bench llvm_bench.c)
 snx_test_target(snx-llvm-bench 11)
 target_link_libraries(snx-llvm-bench PRIVATE snx_driver ${CMAKE_DL_LIBS})
+# not a test: a game's functions recompiled on their own (llvm_pieces DUMP ADDR...), for the recompile's time and output
+add_executable(snx-llvm-pieces llvm_pieces.c)
+snx_test_target(snx-llvm-pieces 11)
+target_link_libraries(snx-llvm-pieces PRIVATE scarletnx-recompiler)
+# the backend's own switches (ir.h), in the library's objects: its headers, not its target, whose objects the library
+# holds already
+target_include_directories(snx-llvm-pieces PRIVATE "$<TARGET_PROPERTY:snx_llvm,INTERFACE_INCLUDE_DIRECTORIES>")
+target_include_directories(snx-llvm-pieces SYSTEM PRIVATE "${SNX_LLVM_INCLUDE_DIR}")
 # A32 emits self-contained host objects, without the A64 interpreter or RtAPI.
 add_executable(snx-test-arm-emit arm_emit.c)
 snx_test_target(snx-test-arm-emit 11)
@@ -1128,27 +1736,43 @@ target_link_libraries(snx-test-thumb-emit PRIVATE snx_arm_llvm)
 option(SNX_TEST_ARM_DIFF "Compare A32 LLVM execution with Python unicorn 2.1.4" OFF)
 if(UNIX AND NOT CMAKE_CROSSCOMPILING)
     if(Python3_Interpreter_FOUND)
-        add_test(NAME arm_llvm_witnesses COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/arm_test.py"
+        # the ARM tests run emitted code and Unicorn in Python: -X faulthandler names where a crash in either was
+        add_test(NAME arm_llvm_witnesses COMMAND "${Python3_EXECUTABLE}" -X faulthandler
+            "${CMAKE_CURRENT_SOURCE_DIR}/arm_test.py"
             --emitter $<TARGET_FILE:snx-test-arm-emit> --runtime $<TARGET_FILE:snx_arm_rt> --cc "${CMAKE_C_COMPILER}")
-        add_test(NAME arm7tdmi_witnesses COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/arm7tdmi_test.py"
+        add_test(NAME arm7tdmi_witnesses COMMAND "${Python3_EXECUTABLE}" -X faulthandler
+            "${CMAKE_CURRENT_SOURCE_DIR}/arm7tdmi_test.py"
             --arm-emitter $<TARGET_FILE:snx-test-arm-emit> --thumb-emitter $<TARGET_FILE:snx-test-thumb-emit>
             --runtime $<TARGET_FILE:snx_arm_rt> --cc "${CMAKE_C_COMPILER}")
         if(SNX_TEST_ARM_DIFF)
-            add_test(NAME arm_llvm_differential COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/arm_test.py"
+            add_test(NAME arm_llvm_differential COMMAND "${Python3_EXECUTABLE}" -X faulthandler
+                "${CMAKE_CURRENT_SOURCE_DIR}/arm_test.py"
                 --emitter $<TARGET_FILE:snx-test-arm-emit> --runtime $<TARGET_FILE:snx_arm_rt> --cc "${CMAKE_C_COMPILER}" --unicorn)
             set_tests_properties(arm_llvm_differential PROPERTIES TIMEOUT 900)
             # VFP/NEON uses the same emitter plus the raw-bit FP and crypto runtime library.
             get_filename_component(snx_llvm_bin "${SNX_LLVM_CONFIG}" DIRECTORY)
             find_program(SNX_LLVM_MC llvm-mc HINTS "${snx_llvm_bin}" NO_DEFAULT_PATH)
             if(SNX_LLVM_MC)
-                add_test(NAME arm_llvm_vector COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/arm_vector_test.py"
+                add_test(NAME arm_llvm_vector COMMAND "${Python3_EXECUTABLE}" -X faulthandler
+                    "${CMAKE_CURRENT_SOURCE_DIR}/arm_vector_test.py"
                     --emitter $<TARGET_FILE:snx-test-arm-emit> --runtime $<TARGET_FILE:snx_arm_rt>
                     --mc "${SNX_LLVM_MC}" --cc "${CMAKE_C_COMPILER}")
                 set_tests_properties(arm_llvm_vector PROPERTIES TIMEOUT 1800)
-                add_test(NAME thumb_llvm COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/thumb_test.py"
+                add_test(NAME thumb_llvm COMMAND "${Python3_EXECUTABLE}" -X faulthandler
+                    "${CMAKE_CURRENT_SOURCE_DIR}/thumb_test.py"
                     --emitter $<TARGET_FILE:snx-test-thumb-emit> --runtime $<TARGET_FILE:snx_arm_rt> --mc "${SNX_LLVM_MC}"
                     --cc "${CMAKE_C_COMPILER}")
                 set_tests_properties(thumb_llvm PROPERTIES TIMEOUT 900)
+                # random encodings of every class, llvm-objdump keeping the A57's, from random FP and flag state
+                find_program(SNX_LLVM_OBJDUMP llvm-objdump HINTS "${snx_llvm_bin}" NO_DEFAULT_PATH)
+                if(SNX_LLVM_OBJDUMP)
+                    add_test(NAME arm_llvm_fuzz COMMAND "${Python3_EXECUTABLE}" -X faulthandler
+                        "${CMAKE_CURRENT_SOURCE_DIR}/arm_fuzz.py"
+                        --arm-emitter $<TARGET_FILE:snx-test-arm-emit> --thumb-emitter $<TARGET_FILE:snx-test-thumb-emit>
+                        --runtime $<TARGET_FILE:snx_arm_rt> --mc "${SNX_LLVM_MC}" --objdump "${SNX_LLVM_OBJDUMP}"
+                        --cc "${CMAKE_C_COMPILER}" --count 1500)
+                    set_tests_properties(arm_llvm_fuzz PROPERTIES TIMEOUT 1800)
+                endif()
             endif()
         endif()
     endif()
@@ -1159,15 +1783,26 @@ add_executable(snx-test-llvm-tuning llvm_tuning.c)
 snx_test_target(snx-test-llvm-tuning 11)
 target_link_libraries(snx-test-llvm-tuning PRIVATE snx_driver)
 add_test(NAME llvm_tuning COMMAND snx-test-llvm-tuning)
+# the offline branch profile (ir_profile.c, the setting ir_branch_profile): weights where address and word match, and
+# what it cannot read said
+add_executable(snx-test-llvm-branch-profile llvm_branch_profile.c)
+snx_test_target(snx-test-llvm-branch-profile 11)
+target_link_libraries(snx-test-llvm-branch-profile PRIVATE snx_driver)
+add_test(NAME llvm_branch_profile COMMAND snx-test-llvm-branch-profile "${CMAKE_CURRENT_BINARY_DIR}")
 # the X registers' cache within a block (ir_state.c)
 add_executable(snx-test-llvm-gpr-cache llvm_gpr_cache.c)
 snx_test_target(snx-test-llvm-gpr-cache 11)
 target_link_libraries(snx-test-llvm-gpr-cache PRIVATE snx_llvm snx_driver)
 add_test(NAME llvm_gpr_cache COMMAND snx-test-llvm-gpr-cache)
+add_executable(snx-test-llvm-fp-store llvm_fp_store.c llvm_steps.c)
+snx_test_target(snx-test-llvm-fp-store 11)
+target_link_libraries(snx-test-llvm-fp-store PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
+add_test(NAME llvm_fp_store COMMAND snx-test-llvm-fp-store)
 add_executable(snx-test-llvm-module llvm_module.c llvm_steps.c)
 snx_test_target(snx-test-llvm-module 11)
 target_link_libraries(snx-test-llvm-module PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
 add_test(NAME llvm_module COMMAND snx-test-llvm-module $<TARGET_FILE:scarletnx> "${PROJECT_SOURCE_DIR}")
+add_test(NAME llvm_module_stats COMMAND snx-test-llvm-module $<TARGET_FILE:scarletnx> "${PROJECT_SOURCE_DIR}" --stats)
 # the recompiler as a library (snx_recompiler.h): A64 on every backend built, A32, from code in memory
 add_executable(snx-test-recompiler-library recompiler_library.c)
 snx_test_target(snx-test-recompiler-library 11)
@@ -1220,6 +1855,69 @@ snx_test_target(snx_codegen_test 99)
 target_link_libraries(snx_codegen_test PRIVATE snx_llvm snx_driver ${CMAKE_DL_LIBS})
 add_test(NAME native_codegen COMMAND snx_codegen_test)
 
+# NCE's patcher (src/nx/runtime/nce/nce_patch.c) on a synthetic module: the words that Eden's patcher changes, found
+# in the code and kept where the code reads them as data, and the words of their stubs. Words only, on any host
+add_executable(snx-test-nce-patch nce_patch.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/nce/nce_net.c")
+snx_test_target(snx-test-nce-patch 99)
+target_link_libraries(snx-test-nce-patch PRIVATE snx_llvm snx_driver Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME nce_patch COMMAND snx-test-nce-patch "${CMAKE_CURRENT_BINARY_DIR}")
+
+# NCE's machine layer (src/nx/runtime/nce/nce_host.c): guest code, patched with the patcher's stubs, runs natively.
+# Its outcalls keep the guest's state, a hook runs its handler or the function's own code, the runs nest, a kick stops
+# a loop and BRK stops in the runtime. On an AArch64 Linux host it runs as it is. Elsewhere Clang builds it for
+# aarch64-linux-gnu against SNX_AARCH64_SYSROOT (a glibc sysroot; SNX_AARCH64_GCC_TOOLCHAIN gives its crt files), and
+# it runs under qemu-aarch64. Without them there is no such test
+set(SNX_AARCH64_SYSROOT "" CACHE PATH "A glibc sysroot of aarch64-linux-gnu, for the NCE test under qemu-aarch64")
+set(SNX_AARCH64_GCC_TOOLCHAIN "" CACHE PATH "The GCC toolchain of SNX_AARCH64_SYSROOT (Clang's --gcc-toolchain)")
+set(nce_host_sources "${CMAKE_CURRENT_SOURCE_DIR}/nce_host.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/nce/nce_host.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/nce/nce_net.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/clock.c")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    # twice: as Linux runs it, and in Android's indirect form (TLS_SLOT_APP), with an initial-exec pointer as the word
+    foreach(form "" "-indirect")
+        add_executable(snx-test-nce-host${form} ${nce_host_sources})
+        snx_test_target(snx-test-nce-host${form} 11) # nce_host.c's _Thread_local and _Noreturn
+        target_compile_definitions(snx-test-nce-host${form} PRIVATE _GNU_SOURCE
+                                   $<$<STREQUAL:${form},-indirect>:SNX_NCE_INDIRECT=1>)
+        target_link_libraries(snx-test-nce-host${form} PRIVATE snx_driver Threads::Threads)
+        string(REPLACE "-" "_" test_name "nce_host${form}")
+        add_test(NAME ${test_name} COMMAND snx-test-nce-host${form})
+    endforeach()
+else()
+    find_program(SNX_QEMU_AARCH64 qemu-aarch64)
+    if(SNX_QEMU_AARCH64 AND SNX_AARCH64_SYSROOT AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+        set(nce_host_toolchain "")
+        if(SNX_AARCH64_GCC_TOOLCHAIN)
+            set(nce_host_toolchain "--gcc-toolchain=${SNX_AARCH64_GCC_TOOLCHAIN}")
+        endif()
+        # both forms, as natively. The scanner's half of nce_patch.c is never called: --gc-sections drops it, with
+        # what it needs of the build
+        foreach(form "" "_indirect")
+            set(nce_host_out "${CMAKE_CURRENT_BINARY_DIR}/nce_host${form}_aarch64")
+            set(nce_host_form "")
+            if(form)
+                set(nce_host_form "-DSNX_NCE_INDIRECT=1")
+            endif()
+            add_custom_command(OUTPUT "${nce_host_out}"
+                COMMAND "${CMAKE_C_COMPILER}" --target=aarch64-linux-gnu "--sysroot=${SNX_AARCH64_SYSROOT}"
+                        ${nce_host_toolchain} -fuse-ld=lld -static -O2 -std=c11 -pedantic -Wall -Wextra -Werror
+                        ${nce_host_form} -ffunction-sections -fdata-sections -Wl,--gc-sections
+                        "-I${PROJECT_SOURCE_DIR}/src" "-I${PROJECT_BINARY_DIR}/src/common/a64dec" ${nce_host_sources}
+                        "${PROJECT_SOURCE_DIR}/src/nx/runtime/nce/nce_patch.c" -lpthread -o "${nce_host_out}"
+                DEPENDS ${nce_host_sources} "${PROJECT_SOURCE_DIR}/src/nx/runtime/nce/nce_patch.c"
+                        "${PROJECT_SOURCE_DIR}/src/nx/runtime/nce/nce_patch.h"
+                        "${PROJECT_SOURCE_DIR}/src/nx/runtime/nce/nce_host.h"
+                        "${PROJECT_BINARY_DIR}/src/common/a64dec/a64_decode.h"
+                COMMENT "Building NCE's machine-layer test for AArch64${form}" VERBATIM)
+            add_custom_target(snx-test-nce-host${form}-aarch64 ALL DEPENDS "${nce_host_out}")
+            add_test(NAME nce_host${form} COMMAND "${SNX_QEMU_AARCH64}" "${nce_host_out}")
+            set_tests_properties(nce_host${form} PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+        endforeach()
+    else()
+        message(STATUS "NCE machine-layer test skipped: not an AArch64 Linux host, and no qemu-aarch64 with "
+                       "SNX_AARCH64_SYSROOT")
+    endif()
+endif()
+
 # A64 cases ported from rEden's dynarmic tests (a64_ported_cases.h) through the LLVM backend's steps, loaded with the
 # JIT's loader (llvm_steps.c): their expected values on any host and, where qemu_ref runs, each run against QEMU
 # from the same state
@@ -1238,29 +1936,42 @@ endif()
 add_executable(snx-test-astc astc_decode.c support/astc.c)
 snx_test_target(snx-test-astc 23)
 add_test(NAME astc_decode COMMAND snx-test-astc)
+# the generated MiiModel archive (hle/filesystem/mii_model.c, which the test includes): its tables against the
+# console's part list and layout, every part's zlib stream, its textures decoded by the CPU references against what
+# they were drawn from, its shapes' attributes and triangles, each file no bigger than the console's
+add_executable(snx-test-mii-model mii_model.c support/astc.c support/bcn.c
+               "${PROJECT_SOURCE_DIR}/src/common/utilities/mii_db.c")
+snx_test_target(snx-test-mii-model 99)
+target_include_directories(snx-test-mii-model PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-mii-model PRIVATE snx_libdeflate) # mii_model.c deflates the parts, the test inflates
+if(NOT WIN32)
+    target_link_libraries(snx-test-mii-model PRIVATE m)
+endif()
+add_test(NAME mii_model COMMAND snx-test-mii-model)
 # the ASTC shader's GLSL run on the CPU (tests/glsl/glsl.hpp) against the same decoder: no GPU needed
 add_executable(snx-test-astc-glsl glsl/astc_glsl.cpp support/astc.c)
 snx_test_target(snx-test-astc-glsl 23)
-target_compile_options(snx-test-astc-glsl PRIVATE -fwrapv)
 target_include_directories(snx-test-astc-glsl PRIVATE glsl)
 add_test(NAME astc_glsl COMMAND snx-test-astc-glsl)
+# the BC7 encoder's GLSL run on the CPU (tests/glsl/glsl.hpp), its blocks decoded by the CPU reference: no GPU needed
+add_executable(snx-test-bc7-glsl glsl/bc7_glsl.cpp glsl/bc7_cpu.cpp support/bcn.c)
+snx_test_target(snx-test-bc7-glsl 23)
+target_include_directories(snx-test-bc7-glsl PRIVATE glsl)
+add_test(NAME bc7_glsl COMMAND snx-test-bc7-glsl)
 # the VIC shader's GLSL, both builds, run on the CPU against vic.c's composition of random jobs: no GPU needed
 add_executable(snx-test-vic-glsl glsl/vic_jobs.c glsl/vic_glsl.cpp support/vic_ref.c)
 snx_test_target(snx-test-vic-glsl 23)
-target_compile_options(snx-test-vic-glsl PRIVATE -fwrapv)
 target_include_directories(snx-test-vic-glsl PRIVATE glsl)
 add_test(NAME vic_glsl COMMAND snx-test-vic-glsl)
 # the block linear deswizzle and swizzle shader's GLSL run on the CPU against bl_offset's layout: no GPU needed
 add_executable(snx-test-blocklinear-glsl glsl/blocklinear_glsl.cpp)
 snx_test_target(snx-test-blocklinear-glsl 23)
-target_compile_options(snx-test-blocklinear-glsl PRIVATE -fwrapv)
 target_include_directories(snx-test-blocklinear-glsl PRIVATE glsl)
 add_test(NAME blocklinear_glsl COMMAND snx-test-blocklinear-glsl)
 # the texture conversion shader's GLSL run on the CPU against the CPU's conversions and ETC2 and BCn decoders: no GPU
 # needed
-add_executable(snx-test-texconv-glsl glsl/texconv_glsl.cpp support/etc2.c support/bcn.c)
+add_executable(snx-test-texconv-glsl glsl/texconv_glsl.cpp support/etc2.c support/bcn.c support/half.c)
 snx_test_target(snx-test-texconv-glsl 23)
-target_compile_options(snx-test-texconv-glsl PRIVATE -fwrapv)
 target_include_directories(snx-test-texconv-glsl PRIVATE glsl)
 add_test(NAME texconv_glsl COMMAND snx-test-texconv-glsl)
 
@@ -1279,7 +1990,7 @@ add_test(NAME nvn_control COMMAND snx-test-nvn-control)
 
 # the shared fonts pl.c hands out when a game folder has none: the stand-ins compiled in (cmake/shared_fonts.cmake)
 if(NOT SNX_TOOLS_ONLY)
-    add_executable(snx-test-pl-fonts pl_fonts.c "${CMAKE_BINARY_DIR}/generated/shared_fonts.c")
+    add_executable(snx-test-pl-fonts pl_fonts.c "${PROJECT_SOURCE_DIR}/src/nx/hle/services/pl_font.c" "${PROJECT_BINARY_DIR}/generated/shared_fonts.c")
     snx_test_target(snx-test-pl-fonts 23)
     snx_service_swipc(snx-test-pl-fonts hle/services/pl.swipc)
     add_test(NAME pl_fonts COMMAND snx-test-pl-fonts)
@@ -1321,30 +2032,45 @@ snx_test_target(snx-test-audren-host 23)
 add_test(NAME audren_host COMMAND snx-test-audren-host)
 
 add_executable(snx-test-render-enable render_enable.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/draw_state.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/draw_state.c")
 snx_test_target(snx-test-render-enable 23)
 add_test(NAME render_enable COMMAND snx-test-render-enable)
+
+add_executable(snx-test-draw-state-groups draw_state_groups.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/draw_state.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/draw_state.c")
+snx_test_target(snx-test-draw-state-groups 23)
+add_test(NAME draw_state_groups COMMAND snx-test-draw-state-groups)
 
 add_executable(snx-test-clear-flags clear_flags.c)
 snx_test_target(snx-test-clear-flags 23)
 add_test(NAME clear_flags COMMAND snx-test-clear-flags)
 
 add_executable(snx-test-instance-array instance_array.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/draw_state.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/draw_state.c")
 snx_test_target(snx-test-instance-array 23)
 add_test(NAME instance_array COMMAND snx-test-instance-array)
 
 add_executable(snx-test-draw-texture draw_texture.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/draw_state.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/draw_state.c")
 snx_test_target(snx-test-draw-texture 23)
 add_test(NAME draw_texture COMMAND snx-test-draw-texture)
+# its blit's rectangles, cut together to both images at the console's pixels (gpu/vk/draw_texture.c)
+add_executable(snx-test-vk-draw-texture-blit vk_draw_texture_blit.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/draw_texture.c")
+snx_test_target(snx-test-vk-draw-texture-blit 99)
+target_link_libraries(snx-test-vk-draw-texture-blit PRIVATE m)
+add_test(NAME vk_draw_texture_blit COMMAND snx-test-vk-draw-texture-blit)
 
 # gpu.c's queue over the real puller, 3D engine and macros: a channel waiting on a semaphore, a syncpoint, a fence or
 # inside a macro lets the others run, and goes on where it stopped (its platform stand-ins are pthreads)
 if(UNIX)
     add_executable(snx-test-gpu-park gpu_park.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/gpu.c"
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/engines.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/maxwell3d.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme_hle.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/draw_state.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/draw_state.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme.c"
         "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/dma.c"
         support/dma_ref.c own_stub.c)
     snx_test_target(snx-test-gpu-park 23)
@@ -1352,23 +2078,6 @@ if(UNIX)
         add_test(NAME gpu_park COMMAND snx-test-gpu-park)
     set_tests_properties(gpu_park PROPERTIES TIMEOUT 30) # a deadlock in the queue would otherwise hang ctest
 endif()
-
-# mme.c's native macros chosen by the hash of their code, the interpreter for unknown code, and the verify mode
-add_executable(snx-test-mme-native mme_native.c)
-snx_test_target(snx-test-mme-native 23)
-add_test(NAME mme_native COMMAND snx-test-mme-native)
-
-# mme_hle.c's native macros against the interpreter, each over a macro written in the test from what it does
-add_executable(snx-test-mme-hle mme_hle.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/mme_hle.c")
-snx_test_target(snx-test-mme-hle 23)
-add_test(NAME mme_hle COMMAND snx-test-mme-hle)
-
-# the macros mme_hle.c has no implementation for, compiled by mme_jit.c: every instruction and branch case compared
-# with the interpreter's, then seeded random programs
-add_executable(snx-test-mme-jit mme_jit.c)
-snx_test_target(snx-test-mme-jit 23)
-target_link_libraries(snx-test-mme-jit PRIVATE snx_llvm)
-add_test(NAME mme_jit COMMAND snx-test-mme-jit)
 
 # the shader programs a game ships, found in containers built by the test (gpu/shader/shipped.c)
 add_executable(snx-test-shipped-shaders shipped_shaders.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/shader/shipped.c")
@@ -1378,6 +2087,8 @@ add_test(NAME shipped_shaders COMMAND snx-test-shipped-shaders)
 add_executable(snx-test-shipped-pass shipped_pass.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/shipped_pass.c"
                "${PROJECT_SOURCE_DIR}/src/nx/gpu/shader/shipped.c")
 snx_test_target(snx-test-shipped-pass 99)
+include("${PROJECT_SOURCE_DIR}/cmake/ship_walk.cmake")
+snx_ship_walk("${PROJECT_SOURCE_DIR}/src/nx/gpu/shipped_pass.c")
 add_test(NAME shipped_pass COMMAND snx-test-shipped-pass)
 
 add_executable(snx-test-etc2 etc2_decode.c support/etc2.c)
@@ -1402,12 +2113,30 @@ if(UNIX)
     add_executable(snx-test-kernel-cores kernel_cores.c)
     snx_test_target(snx-test-kernel-cores 11)
         add_test(NAME kernel_cores COMMAND snx-test-kernel-cores)
+    # g_hle holds no pointer and nothing of the host's, so a save state writes it as it is (hle_flat.c)
+    add_executable(snx-test-hle-flat hle_flat.c)
+    snx_test_target(snx-test-hle-flat 11)
+        add_test(NAME hle_flat COMMAND snx-test-hle-flat)
+    if(NOT WIN32)
+        # a save state's file: sections read back, damage refused, a failed save leaves the old state (state_file.c)
+        add_executable(snx-test-state-file state_file.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/state_file.c")
+        snx_test_target(snx-test-state-file 11)
+        target_link_libraries(snx-test-state-file PRIVATE snx_zstd scarletnx-common)
+        add_test(NAME state_file COMMAND snx-test-state-file "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(snx-test-plat-cpus plat_cpus.c)
     snx_test_target(snx-test-plat-cpus 11)
+    target_link_libraries(snx-test-plat-cpus PRIVATE SDL3::SDL3) # plat_posix.c's threads end SDL's per-thread state
     add_test(NAME plat_cpus COMMAND snx-test-plat-cpus)
 endif()
+
+# the process's memory as common.c reads it, which memory_fit takes (process_memory.c)
+add_executable(snx-test-process-memory process_memory.c)
+snx_test_target(snx-test-process-memory 11)
+target_link_libraries(snx-test-process-memory PRIVATE scarletnx-common)
+add_test(NAME process_memory COMMAND snx-test-process-memory)
 
 # EAC worked examples and edenprobe's blocks from rEden's decode_eac test (eac_blocks.c)
 add_executable(snx-test-eac-blocks eac_blocks.c support/etc2.c)
@@ -1426,20 +2155,48 @@ if(UNIX)
         "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/memory/own.c"
         "${PROJECT_SOURCE_DIR}/src/nx/hle/svc/svc_mem.c"
         "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_posix.c"
-        "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
     snx_test_target(snx-test-memory-alias 11)
-    target_link_libraries(snx-test-memory-alias PRIVATE ${CMAKE_DL_LIBS})
+    target_link_libraries(snx-test-memory-alias PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS})
+    if(APPLE AND NOT IOS) # plat_posix.c's power source: IOKit's notifications on CoreFoundation's run loop
+        target_link_libraries(snx-test-memory-alias PRIVATE "-framework IOKit" "-framework CoreFoundation")
+    endif()
     add_test(NAME memory_alias COMMAND snx-test-memory-alias)
     set_tests_properties(memory_alias PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # the same calls with the alias pool off (alias_pool=0): views are copies, as on Windows
+    add_test(NAME memory_alias_copies COMMAND snx-test-memory-alias --copies)
+    set_tests_properties(memory_alias_copies PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    # views over pages the write tracking protects (write_tracking=1: the tracking of hosts without Linux 6.7's)
+    add_test(NAME memory_alias_signal_ww COMMAND snx-test-memory-alias --write_tracking=1)
+    set_tests_properties(memory_alias_signal_ww PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # the write tracking in NCE's layout (g_mem 0, moved up from 64 GiB), each kind: Android's is the protection
+    add_test(NAME memory_alias_nce COMMAND snx-test-memory-alias --nce)
+    set_tests_properties(memory_alias_nce PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    add_test(NAME memory_alias_nce_signal_ww COMMAND snx-test-memory-alias --nce --write_tracking=1)
+    set_tests_properties(memory_alias_nce_signal_ww PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     # GPU-owned memory over the real pool and traps, owners whose GPU copy is host memory (77 without traps)
     add_executable(snx-test-memory-own memory_own.c
         "${PROJECT_SOURCE_DIR}/src/nx/memory/mem.c" "${PROJECT_SOURCE_DIR}/src/nx/memory/own.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_posix.c"
-        "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c" "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
     snx_test_target(snx-test-memory-own 11)
-    target_link_libraries(snx-test-memory-own PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(snx-test-memory-own PRIVATE Threads::Threads SDL3::SDL3 ${CMAKE_DL_LIBS})
+    if(APPLE AND NOT IOS) # plat_posix.c's power source: IOKit's notifications on CoreFoundation's run loop
+        target_link_libraries(snx-test-memory-own PRIVATE "-framework IOKit" "-framework CoreFoundation")
+    endif()
     add_test(NAME memory_own COMMAND snx-test-memory-own)
     set_tests_properties(memory_own PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # traps over pages the write tracking protects (write_tracking=1)
+    add_test(NAME memory_own_signal_ww COMMAND snx-test-memory-own --write_tracking=1)
+    # traps by protection and the fault handler (memory_traps=1: those of Linux before 5.13 and Android), beside
+    # userfaultfd's write tracking and beside the tracking by protection
+    add_test(NAME memory_own_signal_traps COMMAND snx-test-memory-own --memory_traps=1)
+    add_test(NAME memory_own_signal_both COMMAND snx-test-memory-own --memory_traps=1 --write_tracking=1)
+    # no traps, asked for (memory_traps=2) and where the protection has no pool to trap: the log says which
+    add_test(NAME memory_own_no_traps COMMAND snx-test-memory-own --memory_traps=2)
+    add_test(NAME memory_own_signal_traps_no_pool COMMAND snx-test-memory-own --memory_traps=1 --alias_pool=0)
+    set_tests_properties(memory_own_signal_ww memory_own_signal_traps memory_own_signal_both memory_own_no_traps
+                         memory_own_signal_traps_no_pool PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 endif()
 
 endif() # SNX_BUILD_NX
@@ -1462,23 +2219,66 @@ add_test(NAME depth_texel COMMAND snx-test-depth-texel)
 add_executable(snx-test-write-pages write_pages.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c")
 snx_test_target(snx-test-write-pages 23)
 add_test(NAME write_pages COMMAND snx-test-write-pages)
+add_executable(snx-test-draw-state-mx draw_state_mx.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/draw_state.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/draw_state.c")
+snx_test_target(snx-test-draw-state-mx 99)
+add_test(NAME draw_state_mx COMMAND snx-test-draw-state-mx)
+add_executable(snx-bench-write-pages EXCLUDE_FROM_ALL bench_write_pages.c
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/maxwell/write_pages.c")
+snx_test_target(snx-bench-write-pages 11)
 add_executable(snx-test-pending-pages pending_pages.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/pending_pages.c")
 snx_test_target(snx-test-pending-pages 23)
 add_test(NAME pending_pages COMMAND snx-test-pending-pages)
+# indexed quads made into triangles on the CPU, in the order the GPU's conversion makes them
+add_executable(snx-test-quad-indices quad_indices.c)
+snx_test_target(snx-test-quad-indices 99)
+target_include_directories(snx-test-quad-indices PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME quad_indices COMMAND snx-test-quad-indices)
 add_executable(snx-test-unattended-script unattended_script.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-unattended-script 11)
 target_link_libraries(snx-test-unattended-script PRIVATE m)
 add_test(NAME unattended_script COMMAND snx-test-unattended-script)
+# the environment variables an older runtime read, this run's values for their settings and said with them
+add_executable(snx-test-deprecated-env deprecated_env.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/deprecated_env.c")
+snx_test_target(snx-test-deprecated-env 11)
+add_test(NAME deprecated_env COMMAND snx-test-deprecated-env)
 # the log's file, early lines, stamps, redirect, limits, fatal and crash mode (platform/plat.c)
 add_executable(snx-test-platform-log platform_log.c "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
 snx_test_target(snx-test-platform-log 11)
+target_link_libraries(snx-test-platform-log PRIVATE scarletnx-common) # the runs' logs: snx_list_dir, snx_file_time
 add_test(NAME platform_log COMMAND snx-test-platform-log "${CMAKE_CURRENT_BINARY_DIR}")
-if(NOT WIN32)
-    # written-page tracking, decommit, pread, file maps, replace, folders, waits and threads (platform/plat_posix.c)
-    add_executable(snx-test-platform-posix platform_posix.c "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+if(NOT WIN32 AND TARGET SDL3::SDL3) # SDL3 is there with a driver that draws (cmake/dependencies.cmake)
+    # written-page tracking, decommit, pread, file maps, replace, folders, waits and threads (platform/plat_posix.c and
+    # plat_sdl.c)
+    add_executable(snx-test-platform-posix platform_posix.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c"
+        "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
     snx_test_target(snx-test-platform-posix 11)
-    target_link_libraries(snx-test-platform-posix PRIVATE ${CMAKE_DL_LIBS})
+    target_link_libraries(snx-test-platform-posix PRIVATE SDL3::SDL3 ${CMAKE_DL_LIBS})
+    if(APPLE AND NOT IOS) # plat_posix.c's power source: IOKit's notifications on CoreFoundation's run loop
+        target_link_libraries(snx-test-platform-posix PRIVATE "-framework IOKit" "-framework CoreFoundation")
+    endif()
     add_test(NAME platform_posix COMMAND snx-test-platform-posix "${CMAKE_CURRENT_BINARY_DIR}")
+    # the written-page tracking macOS, FreeBSD, Android and older Linux have: protection and the fault handler; and
+    # none: the scan says so, and the caches compare contents. Each in a folder of its own, as ctest may run them at
+    # once and each writes and replaces the same files
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/platform_posix_signal_ww"
+         "${CMAKE_CURRENT_BINARY_DIR}/platform_posix_no_tracking")
+    add_test(NAME platform_posix_signal_ww
+             COMMAND snx-test-platform-posix "${CMAKE_CURRENT_BINARY_DIR}/platform_posix_signal_ww" --write_tracking=1)
+    add_test(NAME platform_posix_no_tracking
+             COMMAND snx-test-platform-posix "${CMAKE_CURRENT_BINARY_DIR}/platform_posix_no_tracking" --write_tracking=2)
+endif()
+if(WIN32 AND TARGET SDL3::SDL3)
+    # the write watch of the reservation, the kernel's writes included (platform/plat_win32.c)
+    add_executable(snx-test-platform-win32 platform_win32.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/plat_sdl.c"
+        "${PROJECT_SOURCE_DIR}/src/common/filesystem/host.c")
+    snx_test_target(snx-test-platform-win32 11)
+    target_link_libraries(snx-test-platform-win32 PRIVATE SDL3::SDL3 synchronization powrprof)
+    add_test(NAME platform_win32 COMMAND snx-test-platform-win32 "${CMAKE_CURRENT_BINARY_DIR}")
+    # the protection's tracking has no Windows version: the watch tracks, said; and none, which the scan says
+    add_test(NAME platform_win32_protection COMMAND snx-test-platform-win32 "${CMAKE_CURRENT_BINARY_DIR}"
+                                                    --write_tracking=1)
+    add_test(NAME platform_win32_no_tracking COMMAND snx-test-platform-win32 "${CMAKE_CURRENT_BINARY_DIR}"
+                                                     --write_tracking=2)
 endif()
 if(SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-shader-brx shader_brx.c)
@@ -1524,6 +2324,14 @@ if(SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
         add_test(NAME settingsgen COMMAND "${CMAKE_COMMAND}" "-DSETTINGSGEN=$<TARGET_FILE:snx-settingsgen>"
                  "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/settingsgen-test"
                  -P "${CMAKE_CURRENT_SOURCE_DIR}/settingsgen.cmake")
+        # its output where iOS compiles it: a default-if SNX_IOS value, which needs common.h. Not on Apple hosts, whose
+        # own headers read the TargetConditionals.h the test puts in their place
+        if(NOT APPLE)
+            add_test(NAME settingsgen_ios COMMAND "${CMAKE_COMMAND}" "-DSETTINGSGEN=$<TARGET_FILE:snx-settingsgen>"
+                     "-DCC=${CMAKE_C_COMPILER}" "-DSRC=${PROJECT_SOURCE_DIR}/src"
+                     "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/settingsgen-ios-test"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/settingsgen_ios.cmake")
+        endif()
         if(UNIX) # the opts the test runs are shell scripts
             # cmake/llvm_opt.cmake: the pipelines of an opt of the LLVM's exact version, and what another opt gets
             add_test(NAME llvm_opt COMMAND "${CMAKE_COMMAND}"
@@ -1543,6 +2351,16 @@ if(SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-vulkan-backing vulkan_backing.c)
     snx_test_target(snx-test-vulkan-backing 11)
     add_test(NAME vulkan_backing COMMAND snx-test-vulkan-backing)
+    add_executable(snx-test-astc-bc-suggest astc_bc_suggest.c)
+    snx_test_target(snx-test-astc-bc-suggest 99)
+    add_test(NAME astc_bc_suggest COMMAND snx-test-astc-bc-suggest)
+    add_executable(snx-test-vk-uma-budget vk_uma_budget.c)
+    snx_test_target(snx-test-vk-uma-budget 99)
+    add_test(NAME vk_uma_budget COMMAND snx-test-vk-uma-budget)
+    add_executable(snx-test-vk-descriptor-key vk_descriptor_key.c)
+    snx_test_target(snx-test-vk-descriptor-key 11)
+    target_link_libraries(snx-test-vk-descriptor-key PRIVATE Vulkan::Headers)
+    add_test(NAME vk_descriptor_key COMMAND snx-test-vk-descriptor-key)
 endif()
 # these recompile with --repo of the checkout, which keeps the code units (nx/loader/unit_cache.c) in the user's cache
 # folder: a folder of the build tree's instead, where XDG names it

@@ -4,16 +4,21 @@
    any host: every AArch64 relocation type and veneer against encodings worked out by hand from the Arm ARM, PowerPC64's
    instruction fields and veneer from the ELF V2 ABI, then
    AArch64 objects from the LLVM backend (when its LLVM has the AArch64 target) linked into a module and loaded into a
-   code arena whose code is only read, never run: calls out of reach must land on stubs that reach their targets, and
-   GOT slots must hold their symbols' addresses. */
+   code arena whose code is only read, never run: calls out of reach must land on stubs that reach their targets (in a
+   load larger than B's reach, on the veneers after each object's code), and GOT slots must hold their symbols'
+   addresses. An arena sized by snx_code_need must hold what it counted. */
 #include "common/utilities/common.h"
 #include "common/cpu/recompiler/llvm/elf_object.h"
-#include "common/cpu/recompiler/llvm/code_loader.h"
+#include "common/cpu/recompiler/llvm/code_loader_int.h" /* the regions' use, against snx_code_need's */
 #include "common/cpu/recompiler/llvm/ir.h"
 #include <llvm-c/Target.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__mips64) || defined(__s390x__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 static int failures;
 
@@ -356,6 +361,143 @@ static void loongarch_relocations(void) {
           "LoongArch relocation classes");
 }
 
+/* MIPS64's instruction relocated, in the host's byte order as its objects are: whether snx_elf_relocate gave rc and
+   left want */
+static void mips_insn(const char* what, uint32_t insn, unsigned type, uint64_t S, int64_t A, uint64_t gp, uint64_t slot,
+                      int rc, uint32_t want) {
+    unsigned char p[4];
+    int got;
+    set32(p, insn);
+    got = snx_elf_relocate(EM_MIPS, p, sizeof(p), type, S, A, 0, gp, slot);
+    if (got != rc || host32(p) != want) {
+        printf("FAIL: MIPS64 %s: rc %d (want %d), %08x (want %08x)\n", what, got, rc, (unsigned)host32(p),
+               (unsigned)want);
+        ++failures;
+    }
+}
+
+/* MIPS64's (n64) fields, from the MIPS64 ISA's I-type immediate and the ELF64 ABI's composites, and its r_info, the
+   symbol word then a special symbol and three types last to first, in either byte order */
+static void mips_relocations(void) {
+    const uint64_t gp = 0x20007FF0; /* a GOT at 0x20000000 */
+    unsigned char p[8], b[8];
+    uint32_t word = 0x01020304;
+    Elf64_Xword info;
+    /* lui $1, %hi(%neg(%gp_rel(f))) and daddiu $gp, $1, %lo(...): gp - f, rounded for the %lo added sign-extended */
+    mips_insn("GPREL HI", 0x3C010000u, SNX_MIPS_GPREL_HI, 0x1000, 0, gp, 0, 0, 0x3C012000u);
+    mips_insn("GPREL LO", 0x643C0000u, SNX_MIPS_GPREL_LO, 0x1000, 0, gp, 0, 0, 0x643C6FF0u);
+    mips_insn("GPREL HI rounded", 0x3C010000u, SNX_MIPS_GPREL_HI, 0x9000, 0, gp, 0, 0, 0x3C012000u);
+    mips_insn("GPREL LO negative", 0x643C0000u, SNX_MIPS_GPREL_LO, 0x9000, 0, gp, 0, 0, 0x643CEFF0u);
+    mips_insn("GPREL HI, f above gp", 0x3C010000u, SNX_MIPS_GPREL_HI, 0x30000000, 0, gp, 0, 0, 0x3C01F000u);
+    mips_insn("GPREL HI at 2 GiB", 0x3C010000u, SNX_MIPS_GPREL_HI, gp - 0x80000000u, 0, gp, 0, SNX_LINK_RANGE,
+              0x3C010000u);
+    /* ld $1, %got_page(x)($gp) and daddiu $2, $1, %got_ofst(x): the page's slot from gp, x from its page */
+    mips_insn("GOT_PAGE", 0xDF810000u, SNX_MIPS_GOT_PAGE, 0x12345678, 0, gp, 0x20000018, 0, 0xDF818028u);
+    mips_insn("GOT_PAGE out of reach", 0xDF810000u, SNX_MIPS_GOT_PAGE, 0, 0, gp, gp + 0x8000, SNX_LINK_RANGE,
+              0xDF810000u);
+    mips_insn("GOT_OFST", 0x64220000u, SNX_MIPS_GOT_OFST, 0x12345678, 0, gp, 0, 0, 0x64225678u);
+    mips_insn("GOT_OFST negative", 0x64220000u, SNX_MIPS_GOT_OFST, 0x1234ABC0, 0xD, gp, 0, 0, 0x6422ABCDu);
+    check(snx_elf_mips_page(0x12345678) == 0x12340000 && snx_elf_mips_page(0x1234ABCD) == 0x12350000,
+          "MIPS64 GOT_PAGE's page, rounded to the nearest");
+    /* lui $1, %call_hi(f); daddu $1, $1, $gp; ld $25, %call_lo(f)($1): the slot from gp in 32 bits */
+    mips_insn("CALL_HI16", 0x3C010000u, SNX_MIPS_CALL_HI16, 0, 0, gp, gp + 0x12348, 0, 0x3C010001u);
+    mips_insn("CALL_LO16", 0xDC390000u, SNX_MIPS_CALL_LO16, 0, 0, gp, gp + 0x12348, 0, 0xDC392348u);
+    mips_insn("GOT_HI16 rounded", 0x3C010000u, SNX_MIPS_GOT_HI16, 0, 0, gp, gp + 0x18000, 0, 0x3C010002u);
+    mips_insn("GOT_LO16 negative", 0xDC220000u, SNX_MIPS_GOT_LO16, 0, 0, gp, gp + 0x18000, 0, 0xDC228000u);
+    mips_insn("CALL16", 0xDF990000u, SNX_MIPS_CALL16, 0, 0, gp, gp - 0x7FF0, 0, 0xDF998010u);
+    mips_insn("GOT_DISP", 0xDF820000u, SNX_MIPS_GOT_DISP, 0, 0, gp, gp + 0x10, 0, 0xDF820010u);
+    mips_insn("CALL_HI16 with an addend", 0x3C010000u, SNX_MIPS_CALL_HI16, 0x40, 8, gp, gp + 8, SNX_LINK_UNSUPPORTED,
+              0x3C010000u);
+    mips_insn("JALR, a hint", 0x0320F809u, SNX_MIPS_JALR, 0x1234, 0, gp, 0, 0, 0x0320F809u);
+    mips_insn("HI16, absolute", 0x3C010000u, SNX_MIPS_HI16, 0x12345678, 0, gp, 0, SNX_LINK_UNSUPPORTED, 0x3C010000u);
+    memset(p, 0xAA, sizeof(p));
+    check(snx_elf_relocate(EM_MIPS, p, 2, SNX_MIPS_GOT_OFST, 0, 0, 0, gp, 0) == SNX_LINK_OUTSIDE && p[0] == 0xAA,
+          "MIPS64 instruction past its section");
+    /* .dword f and a jump table's .gpdword, 64 bits */
+    check(!snx_elf_relocate(EM_MIPS, p, 8, SNX_MIPS_64, 0x1122334455667788ull, 8, 0, gp, 0) &&
+              !memcmp(p, &(uint64_t){0x1122334455667790ull}, 8),
+          "MIPS64 64");
+    check(!snx_elf_relocate(EM_MIPS, p, 8, SNX_MIPS_GPREL32_64, 0x1000, 0x10, 0, gp, 0) &&
+              !memcmp(p, &(uint64_t){0x1010 - gp}, 8),
+          "MIPS64 GPREL32 with 64, a label below gp");
+    check(snx_elf_relocate(EM_MIPS, p, 8, SNX_MIPS_GPREL32_64, gp + 0x80000000u, 0, 0, gp, 0) == SNX_LINK_RANGE,
+          "MIPS64 GPREL32 with 64 at 2 GiB");
+    /* .eh_frame's pointer to its function, 32 bits from P */
+    memset(p, 0xAA, sizeof(p));
+    check(!snx_elf_relocate(EM_MIPS, p, 4, SNX_MIPS_PC32, 0x1000, 4, 0x2000, gp, 0) && host32(p) == 0xFFFFF004u &&
+              p[4] == 0xAA,
+          "MIPS64 PC32 backwards, 4 bytes");
+    check(snx_elf_relocate(EM_MIPS, p, 4, SNX_MIPS_PC32, 0x80001000u, 0, 0x1000, gp, 0) == SNX_LINK_RANGE,
+          "MIPS64 PC32 at 2 GiB");
+    check(snx_elf_got_relocation(EM_MIPS, SNX_MIPS_CALL_HI16) && snx_elf_got_relocation(EM_MIPS, SNX_MIPS_GOT_LO16) &&
+              !snx_elf_got_relocation(EM_MIPS, SNX_MIPS_GOT_PAGE) &&
+              snx_elf_mips_page_relocation(EM_MIPS, SNX_MIPS_GOT_PAGE) &&
+              !snx_elf_mips_page_relocation(EM_RISCV, SNX_MIPS_GOT_PAGE) &&
+              snx_elf_absolute_relocation(EM_MIPS, SNX_MIPS_64) && !snx_elf_call_relocation(EM_MIPS, SNX_MIPS_CALL16) &&
+              snx_elf_relative_type(EM_MIPS) == (SNX_MIPS_REL32 | SNX_MIPS_64 << 8),
+          "MIPS64 relocation classes");
+    /* r_info as the ABI lays it out: the symbol word, then ssym, type3, type2, type1 */
+    memcpy(b, &word, 4);
+    b[4] = 0;
+    b[5] = SNX_MIPS_HI16;
+    b[6] = SNX_MIPS_SUB;
+    b[7] = SNX_MIPS_GPREL16;
+    memcpy(&info, b, 8);
+    check(snx_elf_type(EM_MIPS, info) == SNX_MIPS_GPREL_HI && snx_elf_symbol(EM_MIPS, info) == 0x01020304 &&
+              snx_elf_info(EM_MIPS, 0x01020304, SNX_MIPS_GPREL_HI) == info,
+          "MIPS64 r_info: the symbol word, then the types last to first");
+    check(snx_elf_type(EM_X86_64, ELF64_R_INFO(7ull, 9u)) == 9 &&
+              snx_elf_symbol(EM_X86_64, ELF64_R_INFO(7ull, 9u)) == 7 &&
+              snx_elf_info(EM_RISCV, 7, 9) == ELF64_R_INFO(7ull, 9u),
+          "r_info of the other machines, ELF64_R_TYPE and ELF64_R_SYM");
+}
+
+/* s390x's fields, big-endian on its host as its objects are and in the host's order here: a DBL field counts
+   halfwords from P, the field's own place (larl's and brasl's immediate, 2 bytes into the instruction) */
+static void s390x_relocations(void) {
+    unsigned char p[8];
+    uint64_t d;
+    memset(p, 0, sizeof(p));
+    check(!snx_elf_relocate(EM_S390, p, 4, SNX_390_PC32DBL, 0x2000, 2, 0x1002, 0, 0) && host32(p) == 0x800,
+          "s390x PC32DBL");
+    check(!snx_elf_relocate(EM_S390, p, 4, SNX_390_PLT32DBL, 0x1000, 2, 0x3002, 0, 0) && host32(p) == 0xFFFFF000u,
+          "s390x PLT32DBL backwards");
+    check(snx_elf_relocate(EM_S390, p, 4, SNX_390_PC32DBL, 0x2001, 2, 0x1002, 0, 0) == SNX_LINK_MISALIGNED,
+          "s390x PC32DBL to an odd address");
+    check(!snx_elf_relocate(EM_S390, p, 4, SNX_390_PLT32DBL, 0x1002 + 0xFFFFFFFEull, 0, 0x1002, 0, 0) &&
+              host32(p) == 0x7FFFFFFFu &&
+              snx_elf_relocate(EM_S390, p, 4, SNX_390_PLT32DBL, 0x1002 + 0x100000000ull, 0, 0x1002, 0, 0) ==
+                  SNX_LINK_RANGE,
+          "s390x PLT32DBL at 4 GiB");
+    set16(p, 0);
+    check(!snx_elf_relocate(EM_S390, p, 2, SNX_390_PC16DBL, 0x1102, 0, 0x1002, 0, 0) && host16(p) == 0x80 &&
+              snx_elf_relocate(EM_S390, p, 2, SNX_390_PC16DBL, 0x11002, 0, 0x1002, 0, 0) == SNX_LINK_RANGE,
+          "s390x PC16DBL, and at 64 KiB");
+    check(!snx_elf_relocate(EM_S390, p, 4, SNX_390_GOTENT, 0x9999, 2, 0x1002, 0, 0x5000) && host32(p) == 0x2000,
+          "s390x GOTENT, the slot's halfwords from P");
+    check(!snx_elf_relocate(EM_S390, p, 8, SNX_390_64, 0x1122334455667788ull, 8, 0, 0, 0) &&
+              !memcmp(p, &(uint64_t){0x1122334455667790ull}, 8),
+          "s390x 64");
+    check(!snx_elf_relocate(EM_S390, p, 8, SNX_390_PC64, 0x1000, 0, 0x3000, 0, 0) &&
+              !memcmp(p, &(uint64_t){(uint64_t)-0x2000}, 8),
+          "s390x PC64 backwards");
+    memset(p, 0xAA, sizeof(p));
+    check(!snx_elf_relocate(EM_S390, p, 4, SNX_390_PC32, 0x1000, 0, 0x2000, 0, 0) && host32(p) == 0xFFFFF000u &&
+              p[4] == 0xAA,
+          "s390x PC32 backwards, 4 bytes");
+    d = 0x80000000u;
+    check(snx_elf_relocate(EM_S390, p, 4, SNX_390_PC32, 0x1000 + d, 0, 0x1000, 0, 0) == SNX_LINK_RANGE,
+          "s390x PC32 at 2 GiB");
+    check(snx_elf_relocate(EM_S390, p, 2, SNX_390_PC32DBL, 0x2000, 2, 0x1002, 0, 0) == SNX_LINK_OUTSIDE &&
+              snx_elf_relocate(EM_S390, p, 4, 4 /* R_390_32 */, 0x2000, 0, 0, 0, 0) == SNX_LINK_UNSUPPORTED &&
+              !snx_elf_relocate(EM_S390, p, 0, SNX_390_NONE, 0, 0, 0, 0, 0),
+          "s390x field past its section, 32-bit address refused, NONE");
+    check(snx_elf_got_relocation(EM_S390, SNX_390_GOTENT) && !snx_elf_got_relocation(EM_S390, SNX_390_PC32DBL) &&
+              snx_elf_absolute_relocation(EM_S390, SNX_390_64) && !snx_elf_call_relocation(EM_S390, SNX_390_PLT32DBL) &&
+              snx_elf_relative_type(EM_S390) == SNX_390_RELATIVE,
+          "s390x relocation classes");
+}
+
 /* ---- the LLVM backend's AArch64 objects ---- */
 
 static int64_t sign(uint64_t value, unsigned bits) {
@@ -411,6 +553,7 @@ static int object(const char* callee_name, const char* data_name, const char* ca
                   size_t* size) {
     return object_for("aarch64-unknown-linux-gnu", callee_name, data_name, caller_name, data, size);
 }
+#endif
 
 /* the definitions object() calls into */
 static int definitions_for(const char* triple, unsigned char** data, size_t* size) {
@@ -429,6 +572,7 @@ static int definitions_for(const char* triple, unsigned char** data, size_t* siz
     snx_ir_free(ir);
     return 0;
 }
+#ifndef __APPLE__
 static int definitions(unsigned char** data, size_t* size) {
     return definitions_for("aarch64-unknown-linux-gnu", data, size);
 }
@@ -523,12 +667,235 @@ static int jit_objects(const char* triple) {
     return 0;
 }
 
+/* an object of nothing but bytes of code, which makes a load's code as large as bytes say. Module assembly: LLVM gives
+   a global's section the global's flags, so a global in a section named .text would be data */
+static int filler_object(const char* triple, size_t bytes, unsigned char** data, size_t* size) {
+    char error[1024], text[128];
+    SnxIr* ir = snx_ir_new_target("filler", '2', triple, error, sizeof(error));
+    if (!ir) return snx_error("%s", error);
+    snprintf(text, sizeof text, ".section .text.filler,\"ax\",%%progbits\n.space %zu\n", bytes);
+    LLVMSetModuleInlineAsm2(ir->mod, text, strlen(text));
+    if (snx_ir_object(ir, '2', data, size, error, sizeof(error))) return snx_error("%s", error);
+    snx_ir_free(ir);
+    return 0;
+}
+
+/* JIT: a game's whole code is one load of more than B and BL reach (128 MiB). A call from its first object to a
+   definition in its third goes through a veneer in the island after the caller's code, which the call reaches, and
+   the veneer to the definition, which the call does not; a call from its last object to this executable, outside the
+   arena, through that object's own veneer and a GOT slot of its own, beside the one of the data it reads */
+static int large_load(const char* triple) {
+    static const char* const objects[4] = {"caller", "filler", "definitions", "outward"};
+    const char* names[4] = {"caller", "ext_fn", "outward", "ext_data"};
+    char error[1024];
+    unsigned char* data[4];
+    size_t size[4], i;
+    SnxLinkInput inputs[4];
+    SnxU64 address[4], veneer, slot, data_slot;
+    SnxCodeLoader* loader;
+    size_t need[3];
+    char what[160];
+    int indirect = -1;
+    if (object_for(triple, "ext_fn", "ext_data", "caller", &data[0], &size[0]) ||
+        filler_object(triple, (size_t)140 << 20, &data[1], &size[1]) || definitions_for(triple, &data[2], &size[2]) ||
+        object_for(triple, "probe_far", "ext_data", "outward", &data[3], &size[3]))
+        return 1;
+    for (i = 0; i < 4; ++i) {
+        inputs[i].data = data[i];
+        inputs[i].size = size[i];
+        inputs[i].name = objects[i];
+    }
+    /* the arena snx_code_need sizes, which must hold the islands too */
+    if (snx_code_need(inputs, 4, need, error, sizeof(error))) return snx_error("need (%s): %s", triple, error);
+    loader = snx_code_loader_new_regions_machine(need, EM_AARCH64, error, sizeof(error));
+    if (!loader) return snx_error("loader: %s", error);
+    if (snx_code_define(loader, "probe_far", (SnxU64)(size_t)&probe_fn)) return snx_error("loader: defined twice");
+    if (snx_code_load(loader, inputs, 4, names, 4, address, error, sizeof(error)))
+        return snx_error("large load (%s): %s", triple, error);
+    veneer = first_branch(address[0]);
+    check(veneer > address[0] && veneer - address[0] < ((SnxU64)128 << 20),
+          "a large load's call reaches the veneer after its object's code");
+    check(stub_target(veneer, &indirect) == address[1] && indirect == 0, "the veneer jumps to the definition directly");
+    check(address[1] - address[0] >= ((SnxU64)128 << 20), "the definition is beyond B's reach");
+    veneer = first_branch(address[2]);
+    if (veneer == (SnxU64)(size_t)&probe_fn)
+        printf("the arena is within 128 MiB of this executable: no far call from a large load to check\n");
+    else {
+        slot = stub_target(veneer, &indirect);
+        check(veneer > address[2] && veneer - address[2] < ((SnxU64)128 << 20) && indirect == 1 && slot &&
+                  get64((const unsigned char*)(size_t)slot) == (SnxU64)(size_t)&probe_fn,
+              "a large load's far call through its object's veneer and GOT slot");
+    }
+    data_slot = first_got_load(address[2]);
+    check(data_slot && get64((const unsigned char*)(size_t)data_slot) == address[3],
+          "a large load's data GOT slot, beside its far call's");
+    for (i = 0; i < 3; ++i) {
+        snprintf(what, sizeof what,
+                 "%s: a large load's region %zu holds what snx_code_need counted (%zu bytes used of %zu)", triple, i,
+                 loader->region[i].used, need[i]);
+        check(loader->region[i].used <= need[i], what);
+    }
+    snx_code_loader_free(loader);
+    for (i = 0; i < 4; ++i) free(data[i]);
+    return 0;
+}
+
+/* An object of two functions, the first reading data1 (volatile, through the GOT) and calling call1 with it, the
+   second the same with data2 and call2: each function's code is its own, the same size whether the two of a pair are
+   one name or two */
+static int need_object(const char* triple, const char* call1, const char* call2, const char* data1, const char* data2,
+                       SnxLinkInput* input) {
+    const char* calls[2] = {call1, call2};
+    const char* reads[2] = {data1, data2};
+    char error[1024], name[8];
+    SnxIr* ir = snx_ir_new_target("need", '2', triple, error, sizeof(error));
+    LLVMValueRef callee, datum, fn, v, args[1];
+    LLVMTypeRef params[1];
+    unsigned char* data;
+    size_t size;
+    int i;
+    if (!ir) return snx_error("%s", error);
+    params[0] = ir->t_i64;
+    for (i = 0; i < 2; ++i) {
+        callee = LLVMGetNamedFunction(ir->mod, calls[i]);
+        if (!callee) callee = ir_extern(ir, calls[i], ir->t_i64, params, 1);
+        datum = LLVMGetNamedGlobal(ir->mod, reads[i]);
+        if (!datum) datum = LLVMAddGlobal(ir->mod, ir->t_i64, reads[i]);
+        snprintf(name, sizeof name, "need%d", i);
+        fn = LLVMAddFunction(ir->mod, name, LLVMFunctionType(ir->t_i64, params, 1, 0));
+        LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, fn, "entry"));
+        v = LLVMBuildLoad2(ir->b, ir->t_i64, datum, "v");
+        LLVMSetVolatile(v, 1);
+        args[0] = LLVMBuildAdd(ir->b, LLVMGetParam(fn, 0), v, "a");
+        args[0] = LLVMBuildCall2(ir->b, LLVMGlobalGetValueType(callee), callee, args, 1, "c");
+        LLVMBuildRet(ir->b, LLVMBuildAdd(ir->b, args[0], LLVMConstInt(ir->t_i64, 1, 0), "r"));
+    }
+    if (snx_ir_object(ir, '2', &data, &size, error, sizeof(error))) return snx_error("%s", error);
+    snx_ir_free(ir);
+    input->data = data;
+    input->size = size;
+    input->name = "need";
+    return 0;
+}
+
+/* snx_code_need's counts: a stub (stub bytes on this machine) and a GOT slot for each symbol an object calls, a GOT
+   slot for each it reads through the GOT, two references to one symbol counted once */
+static int need_counts(const char* triple, uint64_t stub) {
+    SnxLinkInput one, calls, reads;
+    size_t need_one[3], need_calls[3], need_reads[3];
+    char error[1024], what[160];
+    if (need_object(triple, "f", "f", "a", "a", &one) || need_object(triple, "f", "g", "a", "a", &calls) ||
+        need_object(triple, "f", "f", "a", "b", &reads))
+        return 1;
+    if (snx_code_need(&one, 1, need_one, error, sizeof(error)) ||
+        snx_code_need(&calls, 1, need_calls, error, sizeof(error)) ||
+        snx_code_need(&reads, 1, need_reads, error, sizeof(error)))
+        return snx_error("need (%s): %s", triple, error);
+    snprintf(what, sizeof what,
+             "%s: a second callee needs a stub of %llu bytes and a GOT slot (code %zu to %zu, "
+             "read-only data %zu to %zu)",
+             triple, (unsigned long long)stub, need_one[0], need_calls[0], need_one[1], need_calls[1]);
+    check(need_calls[0] == need_one[0] + stub && need_calls[1] == need_one[1] + 8 && need_calls[2] == need_one[2],
+          what);
+    snprintf(what, sizeof what, "%s: a second datum needs a GOT slot (code %zu to %zu, read-only data %zu to %zu)",
+             triple, need_one[0], need_reads[0], need_one[1], need_reads[1]);
+    check(need_reads[0] == need_one[0] && need_reads[1] == need_one[1] + 8 && need_reads[2] == need_one[2], what);
+    free((void*)one.data);
+    free((void*)calls.data);
+    free((void*)reads.data);
+    return 0;
+}
+
+/* An object of data only: other_data (data), a table of constants (read-only data) and 4 KiB of zeros (bss) */
+static int held_object(const char* triple, SnxLinkInput* input) {
+    char error[1024];
+    SnxIr* ir = snx_ir_new_target("held", '2', triple, error, sizeof(error));
+    LLVMValueRef value, table[64];
+    LLVMTypeRef zeros;
+    unsigned char* data;
+    size_t size;
+    int i;
+    if (!ir) return snx_error("%s", error);
+    value = LLVMAddGlobal(ir->mod, ir->t_i64, "other_data");
+    LLVMSetInitializer(value, LLVMConstInt(ir->t_i64, 7, 0));
+    for (i = 0; i < 64; ++i) table[i] = LLVMConstInt(ir->t_i64, (unsigned long long)i * 3 + 1, 0);
+    value = LLVMAddGlobal(ir->mod, LLVMArrayType(ir->t_i64, 64), "held_table");
+    LLVMSetInitializer(value, LLVMConstArray(ir->t_i64, table, 64));
+    LLVMSetGlobalConstant(value, 1);
+    zeros = LLVMArrayType(ir->t_i8, 4096);
+    value = LLVMAddGlobal(ir->mod, zeros, "held_zeros");
+    LLVMSetInitializer(value, LLVMConstNull(zeros));
+    if (snx_ir_object(ir, '2', &data, &size, error, sizeof(error))) return snx_error("%s", error);
+    snx_ir_free(ir);
+    input->data = data;
+    input->size = size;
+    input->name = "held";
+    return 0;
+}
+
+/* Two loads into an arena of the regions snx_code_need gives them, as a game's runtime library and pack: each region
+   holds them, a call out of the arena and one to the first load through stubs and GOT slots included, and the second
+   load's data, read-only data and bss */
+static int need_holds(const char* triple) {
+    SnxLinkInput first, second[3];
+    const char* names[1] = {"caller"};
+    size_t need_first[3], need_second[3], need[3], i;
+    SnxU64 caller;
+    SnxCodeLoader* loader;
+    char error[1024], what[160];
+    unsigned char* data;
+    size_t size;
+    if (object_for(triple, "ext_fn", "ext_data", "caller", &data, &size)) return 1;
+    first.data = data;
+    first.size = size;
+    first.name = "caller";
+    if (object_for(triple, "caller", "ext_data", "second", &data, &size) ||
+        need_object(triple, "caller", "ext_fn", "ext_data", "other_data", &second[1]) ||
+        held_object(triple, &second[2]))
+        return 1;
+    second[0].data = data;
+    second[0].size = size;
+    second[0].name = "second";
+    if (snx_code_need(&first, 1, need_first, error, sizeof(error)) ||
+        snx_code_need(second, 3, need_second, error, sizeof(error)))
+        return snx_error("need (%s): %s", triple, error);
+    for (i = 0; i < 3; ++i) need[i] = need_first[i] + need_second[i];
+    loader = snx_code_loader_new_regions_machine(need, EM_AARCH64, error, sizeof(error));
+    if (!loader) return snx_error("loader: %s", error);
+    if (snx_code_define(loader, "ext_fn", (SnxU64)(size_t)&probe_fn) ||
+        snx_code_define(loader, "ext_data", (SnxU64)(size_t)&probe_data))
+        return snx_error("loader: defined twice");
+    if (snx_code_load(loader, &first, 1, names, 1, &caller, error, sizeof(error)) ||
+        snx_code_load(loader, second, 3, NULL, 0, NULL, error, sizeof(error)))
+        return snx_error("loads into the arena snx_code_need sized (%s): %s", triple, error);
+    for (i = 0; i < 3; ++i) {
+        snprintf(what, sizeof what, "%s: region %zu holds what snx_code_need counted (%zu bytes used of %zu)", triple,
+                 i, loader->region[i].used, need[i]);
+        check(loader->region[i].used <= need[i], what);
+    }
+    snx_code_loader_free(loader);
+    free((void*)first.data);
+    for (i = 0; i < 3; ++i) free((void*)second[i].data);
+    return 0;
+}
+
+/* an arena past 2 GiB refused, with the sizes asked */
+static void need_too_large(void) {
+    size_t size[3] = {(size_t)3 << 30, (size_t)1 << 20, (size_t)1 << 20};
+    char error[1024];
+    SnxCodeLoader* loader = snx_code_loader_new_regions_machine(size, EM_AARCH64, error, sizeof(error));
+    check(!loader && strstr(error, "3072.0 MiB of code, 1.0 MiB of read-only data and 1.0 MiB of data"),
+          "an arena of more than 2 GiB refused, saying the sizes asked");
+    snx_code_loader_free(loader);
+}
+
 static int llvm_objects(void) {
     char error[1024];
     LLVMInitializeAllTargetInfos();
     LLVMInitializeAllTargets();
     LLVMInitializeAllTargetMCs();
     LLVMInitializeAllAsmPrinters();
+    LLVMInitializeAllAsmParsers(); /* large_load's filler is module assembly */
     if (snx_ir_init(error, sizeof(error))) return snx_error("%s", error);
     {
         SnxIr* probe = snx_ir_new_target("probe", '2', "aarch64-unknown-linux-gnu", error, sizeof(error));
@@ -578,7 +945,19 @@ static int llvm_objects(void) {
 #endif
     /* the JIT's objects on Linux and on macOS, where they are ELF with Darwin's calling convention (ir.c): both are
        what elf_object.c reads, with the same relocations, and Darwin's names have no leading underscore in ELF */
-    return jit_objects("aarch64-unknown-linux-gnu") || jit_objects("arm64-apple-macosx11.0.0-elf");
+    if (jit_objects("aarch64-unknown-linux-gnu") || jit_objects("arm64-apple-macosx11.0.0-elf") ||
+        need_counts("aarch64-unknown-linux-gnu", SNX_ELF_VENEER_SIZE) || need_holds("aarch64-unknown-linux-gnu") ||
+        large_load("aarch64-unknown-linux-gnu"))
+        return 1;
+    {
+        SnxIr* probe = snx_ir_new_target("probe", '2', "x86_64-unknown-linux-gnu", error, sizeof(error));
+        if (!probe) {
+            printf("skipped snx_code_need's x86-64 counts: %s\n", error);
+            return 0;
+        }
+        snx_ir_free(probe);
+    }
+    return need_counts("x86_64-unknown-linux-gnu", 8); /* jmp *slot(%rip) and two int3 */
 }
 
 #ifndef __APPLE__ /* AOT modules */
@@ -702,6 +1081,78 @@ static int ppc64le_tail_call(void) {
     return 0;
 }
 
+/* an AArch32 block going on to the next block, in another object, as module_arm.c's chain_block makes it: after the
+   load of a hidden global the other object defines, a one-argument musttail call of a declaration, which ir.c makes a
+   stub of on PowerPC64. The two link, and the block's jump lands on a branch to the next block's local entry */
+static int ppc64le_block_chain(void) {
+    char error[1024];
+    const char* exports[2] = {"A_00201000", "A_00201008"};
+    const char* triple = "powerpc64le-unknown-linux-gnu";
+    unsigned char* data[2];
+    size_t size[2], i;
+    SnxLinkInput inputs[2];
+    SnxLinkOutput linked;
+    uint64_t block, next, at, stub = 0, target = 0;
+    if (snx_elf_host_data() != ELFDATA2LSB) return 0;
+    LLVMInitializeAllAsmParsers(); /* the stub is inline assembly */
+    for (i = 0; i < 2; ++i) {
+        SnxIr* ir = snx_ir_new_target(i ? "next" : "block", '2', triple, error, sizeof(error));
+        LLVMTypeRef type;
+        LLVMValueRef fn, global;
+        if (!ir) {
+            printf("skipped the PowerPC64 block chain: %s\n", error);
+            return 0;
+        }
+        type = LLVMFunctionType(ir->t_void, &ir->t_ptr, 1, 0);
+        global = LLVMAddGlobal(ir->mod, ir->t_i64, "snx_arm_poll_offset");
+        LLVMSetVisibility(global, LLVMHiddenVisibility);
+        fn = LLVMAddFunction(ir->mod, exports[i], type);
+        LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, fn, "entry"));
+        if (i) {
+            LLVMSetInitializer(global, LLVMConstInt(ir->t_i64, 0, 0));
+            LLVMBuildRetVoid(ir->b);
+        } else {
+            LLVMBasicBlockRef go = LLVMAppendBasicBlockInContext(ir->ctx, fn, "go"),
+                              out = LLVMAppendBasicBlockInContext(ir->ctx, fn, "out");
+            LLVMValueRef cpu = LLVMGetParam(fn, 0), off = LLVMBuildLoad2(ir->b, ir->t_i64, global, ""), call;
+            LLVMValueRef poll = LLVMBuildLoad2(ir->b, ir->t_i32, LLVMBuildGEP2(ir->b, ir->t_i8, cpu, &off, 1, ""), "");
+            LLVMBuildCondBr(ir->b, LLVMBuildICmp(ir->b, LLVMIntEQ, poll, LLVMConstInt(ir->t_i32, 0, 0), ""), go, out);
+            LLVMPositionBuilderAtEnd(ir->b, go);
+            call = LLVMBuildCall2(ir->b, type, LLVMAddFunction(ir->mod, exports[1], type), &cpu, 1, "");
+            LLVMSetTailCallKind(call, LLVMTailCallKindMustTail);
+            LLVMBuildRetVoid(ir->b);
+            LLVMPositionBuilderAtEnd(ir->b, out);
+            LLVMBuildRetVoid(ir->b);
+        }
+        if (snx_ir_object(ir, '2', &data[i], &size[i], error, sizeof(error)))
+            return snx_error("PowerPC64 block chain: %s", error);
+        snx_ir_free(ir);
+        inputs[i].data = data[i];
+        inputs[i].size = size[i];
+        inputs[i].name = exports[i];
+    }
+    if (snx_link(inputs, 2, exports, 2, "block.so", &linked, error, sizeof(error))) {
+        printf("FAIL: a PowerPC64 block's tail call of the next block links: %s\n", error);
+        ++failures;
+    } else {
+        block = export_address(linked.data, exports[0]);
+        next = export_address(linked.data, exports[1]);
+        for (at = block; block && at < block + 64 && !stub; at += 4) {
+            uint32_t insn = host32(linked.data + at);
+            if ((insn & 0xFC000003u) == 0x48000000u) /* b */
+                stub = at + (uint64_t)(int64_t)(int32_t)((insn & 0x03FFFFFCu) << 6) / 64;
+        }
+        if (stub && (host32(linked.data + stub) & 0xFC000003u) == 0x48000000u)
+            target = stub + (uint64_t)(int64_t)(int32_t)((host32(linked.data + stub) & 0x03FFFFFCu) << 6) / 64;
+        check(next && (target == next || (target == next + 8 && (host32(linked.data + next) >> 16) == 0x3C4Cu)),
+              "PowerPC64 block's jump to its stub, a branch to the next block's local entry");
+        free(linked.data);
+    }
+    free(data[0]);
+    free(data[1]);
+    return 0;
+}
+
 /* Where caller's first call and first GOT load go, decoded from the module: RISC-V's AUIPC with the JALR or LD after
    it (compressed instructions skipped by their length), LoongArch's PCADDU18I with JIRL and PCALAU12I with LD.D */
 static void decode_caller(unsigned machine, const unsigned char* module, uint64_t caller, uint64_t* call,
@@ -806,6 +1257,256 @@ static int other_objects(const char* triple, unsigned machine, const char* what)
     free(defs_data);
     return 0;
 }
+
+#if defined(__mips64) || defined(__s390x__)
+/* ---- modules made, linked and run on a host whose objects only the AOT linker takes (code_loader.h), from the
+   recompiler's objects for this host alone: MIPS64's (+xgot, MIPS64r2 and its tail calls) and s390x's (z13), ir.c ----
+   */
+#if defined(__mips64)
+#define HOST_EM   EM_MIPS
+#define HOST_NAME "MIPS64"
+#else
+#define HOST_EM   EM_S390
+#define HOST_NAME "s390x"
+#endif
+
+/* a dynamic tag's value in a linked module, and whether it has the tag */
+static int dynamic_tag(const unsigned char* module, int64_t tag, uint64_t* value) {
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)(const void*)module;
+    const Elf64_Shdr* sh = (const Elf64_Shdr*)(const void*)(module + eh->e_shoff);
+    for (size_t i = 0; i < eh->e_shnum; ++i)
+        if (sh[i].sh_type == SHT_DYNAMIC) {
+            const Elf64_Dyn* d = (const Elf64_Dyn*)(const void*)(module + sh[i].sh_offset);
+            for (size_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Dyn) && d[k].d_tag != DT_NULL; ++k)
+                if (d[k].d_tag == tag) {
+                    *value = d[k].d_un.d_val;
+                    return 1;
+                }
+        }
+    return 0;
+}
+
+/* the module's section of a name; NULL for none */
+static const Elf64_Shdr* section_named(const unsigned char* module, const char* name) {
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)(const void*)module;
+    const Elf64_Shdr* sh = (const Elf64_Shdr*)(const void*)(module + eh->e_shoff);
+    const char* names = (const char*)module + sh[eh->e_shstrndx].sh_offset;
+    for (size_t i = 0; i < eh->e_shnum; ++i)
+        if (!strcmp(names + sh[i].sh_name, name)) return &sh[i];
+    return NULL;
+}
+
+/* how many of an object's relocations are of type */
+static size_t object_relocations(const unsigned char* object, unsigned type) {
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)(const void*)object;
+    const Elf64_Shdr* sh = (const Elf64_Shdr*)(const void*)(object + eh->e_shoff);
+    size_t n = 0;
+    for (size_t i = 0; i < eh->e_shnum; ++i)
+        if (sh[i].sh_type == SHT_RELA) {
+            const Elf64_Rela* r = (const Elf64_Rela*)(const void*)(object + sh[i].sh_offset);
+            for (size_t k = 0; k < sh[i].sh_size / sizeof(Elf64_Rela); ++k)
+                n += snx_elf_type(HOST_EM, r[k].r_info) == type;
+        }
+    return n;
+}
+
+/* caller() = ext_fn(ext_data + 1) + 1; pick(x) one of six operations on ext_data by x, a jump table; tail_direct(x)
+   and tail_pointer(x) are musttail calls of ext_fn, declared with default visibility, and of ext_pointer's function;
+   third() = ext_table[2] */
+static int host_caller_object(unsigned char** data, size_t* size) {
+    char error[1024];
+    SnxIr* ir = snx_ir_new("caller", '2', error, sizeof(error));
+    if (!ir) return snx_error("%s", error);
+    LLVMTypeRef i64 = ir->t_i64, unary = LLVMFunctionType(i64, &i64, 1, 0);
+    LLVMValueRef value = LLVMAddGlobal(ir->mod, i64, "ext_data");
+    LLVMValueRef pointer = LLVMAddGlobal(ir->mod, ir->t_ptr, "ext_pointer");
+    LLVMValueRef ext_fn = LLVMAddFunction(ir->mod, "ext_fn", unary);
+    LLVMValueRef caller = LLVMAddFunction(ir->mod, "caller", LLVMFunctionType(i64, NULL, 0, 0));
+    LLVMValueRef one = LLVMConstInt(i64, 1, 0), args[1], result, site;
+    LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, caller, "entry"));
+    args[0] = LLVMBuildAdd(ir->b, LLVMBuildLoad2(ir->b, i64, value, ""), one, "");
+    result = LLVMBuildCall2(ir->b, unary, ext_fn, args, 1, "");
+    LLVMBuildRet(ir->b, LLVMBuildAdd(ir->b, result, one, ""));
+
+    LLVMValueRef pick = LLVMAddFunction(ir->mod, "pick", unary);
+    LLVMBasicBlockRef entry = LLVMAppendBasicBlockInContext(ir->ctx, pick, "entry");
+    LLVMBasicBlockRef other = LLVMAppendBasicBlockInContext(ir->ctx, pick, "other");
+    LLVMPositionBuilderAtEnd(ir->b, other);
+    LLVMBuildRet(ir->b, LLVMConstInt(i64, 0, 0));
+    LLVMPositionBuilderAtEnd(ir->b, entry);
+    LLVMValueRef d = LLVMBuildLoad2(ir->b, i64, value, "");
+    LLVMValueRef choice = LLVMBuildSwitch(ir->b, LLVMGetParam(pick, 0), other, 6);
+    for (unsigned k = 0; k < 6; ++k) {
+        LLVMBasicBlockRef block = LLVMAppendBasicBlockInContext(ir->ctx, pick, "case");
+        LLVMAddCase(choice, LLVMConstInt(i64, k, 0), block);
+        LLVMPositionBuilderAtEnd(ir->b, block);
+        LLVMValueRef c = LLVMConstInt(i64, k == 0 ? 100 : k == 1 ? 3 : k == 2 ? 7 : k == 3 ? 0xFF : k == 4 ? 4 : 2, 0);
+        LLVMBuildRet(ir->b, k == 0   ? LLVMBuildAdd(ir->b, d, c, "")
+                            : k == 1 ? LLVMBuildMul(ir->b, d, c, "")
+                            : k == 2 ? LLVMBuildSub(ir->b, d, c, "")
+                            : k == 3 ? LLVMBuildXor(ir->b, d, c, "")
+                            : k == 4 ? LLVMBuildShl(ir->b, d, c, "")
+                                     : LLVMBuildUDiv(ir->b, d, c, ""));
+    }
+
+    LLVMValueRef direct = LLVMAddFunction(ir->mod, "tail_direct", unary);
+    LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, direct, "entry"));
+    args[0] = LLVMGetParam(direct, 0);
+    site = LLVMBuildCall2(ir->b, unary, ext_fn, args, 1, "");
+    LLVMSetTailCallKind(site, LLVMTailCallKindMustTail);
+    LLVMBuildRet(ir->b, site);
+
+    LLVMValueRef through = LLVMAddFunction(ir->mod, "tail_pointer", unary);
+    LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, through, "entry"));
+    args[0] = LLVMGetParam(through, 0);
+    site = LLVMBuildCall2(ir->b, unary, LLVMBuildLoad2(ir->b, ir->t_ptr, pointer, ""), args, 1, "");
+    LLVMSetTailCallKind(site, LLVMTailCallKindMustTail);
+    LLVMBuildRet(ir->b, site);
+
+    LLVMValueRef table = LLVMAddGlobal(ir->mod, i64, "ext_table");
+    LLVMValueRef third = LLVMAddFunction(ir->mod, "third", LLVMFunctionType(i64, NULL, 0, 0));
+    LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, third, "entry"));
+    LLVMValueRef two = LLVMConstInt(i64, 2, 0);
+    LLVMBuildRet(ir->b, LLVMBuildLoad2(ir->b, i64, LLVMBuildGEP2(ir->b, i64, table, &two, 1, ""), ""));
+    if (snx_ir_object(ir, '2', data, size, error, sizeof(error))) return snx_error("%s", error);
+    snx_ir_free(ir);
+    return 0;
+}
+
+/* ext_data = 41, ext_fn(x) = 3x, and ext_pointer = ext_fn, an address in data */
+static int host_definitions_object(unsigned char** data, size_t* size) {
+    char error[1024];
+    SnxIr* ir = snx_ir_new("definitions", '2', error, sizeof(error));
+    if (!ir) return snx_error("%s", error);
+    LLVMTypeRef i64 = ir->t_i64, unary = LLVMFunctionType(i64, &i64, 1, 0);
+    LLVMValueRef value = LLVMAddGlobal(ir->mod, i64, "ext_data");
+    LLVMSetInitializer(value, LLVMConstInt(i64, 41, 0));
+    LLVMValueRef ext_fn = LLVMAddFunction(ir->mod, "ext_fn", unary);
+    LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, ext_fn, "entry"));
+    LLVMBuildRet(ir->b, LLVMBuildMul(ir->b, LLVMGetParam(ext_fn, 0), LLVMConstInt(i64, 3, 0), ""));
+    LLVMValueRef pointer = LLVMAddGlobal(ir->mod, ir->t_ptr, "ext_pointer");
+    LLVMSetInitializer(pointer, ext_fn);
+    if (snx_ir_object(ir, '2', data, size, error, sizeof(error))) return snx_error("%s", error);
+    snx_ir_free(ir);
+    return 0;
+}
+
+/* ext_table = {5, 6, 7}, an object of data alone (whose e_flags on MIPS64 have no noreorder, as the code's do) */
+static int host_table_object(unsigned char** data, size_t* size) {
+    char error[1024];
+    SnxIr* ir = snx_ir_new("table", '0', error, sizeof(error));
+    if (!ir) return snx_error("%s", error);
+    LLVMValueRef values[3] = {LLVMConstInt(ir->t_i64, 5, 0), LLVMConstInt(ir->t_i64, 6, 0),
+                              LLVMConstInt(ir->t_i64, 7, 0)};
+    LLVMValueRef table = LLVMAddGlobal(ir->mod, LLVMArrayType2(ir->t_i64, 3), "ext_table");
+    LLVMSetInitializer(table, LLVMConstArray2(ir->t_i64, values, 3));
+    if (snx_ir_object(ir, '0', data, size, error, sizeof(error))) return snx_error("%s", error);
+    snx_ir_free(ir);
+    return 0;
+}
+
+/* The module the three objects link into, loaded with dlopen as library.c's load_image does: its code runs (calls
+   and loads through the GOT, the jump table, the musttail calls as jumps, a load from the object of data), and its
+   header and dynamic section are what the system's loader takes. MIPS64: the objects' e_flags but noreorder, the GOT
+   glibc's MIPS loader relocates itself (DT_PLTGOT and DT_MIPS_LOCAL_GOTNO its slots, no dynamic symbol with a slot),
+   and its only dynamic relocations REL32 with 64, without DT_RELACOUNT, which glibc's MIPS loader would skip. s390x:
+   calls (PLT32DBL) and GOT slots (GOTENT) relative to the code, and every dynamic relocation R_390_RELATIVE */
+static int host_module(void) {
+    typedef int64_t (*Unary)(int64_t);
+    char error[1024];
+    const char* exports[5] = {"caller", "pick", "tail_direct", "tail_pointer", "third"};
+    unsigned char *caller_data, *defs_data, *table_data;
+    size_t caller_size, defs_size, table_size, relatives = 0, others = 0;
+    SnxLinkInput inputs[3];
+    SnxLinkOutput linked;
+    uint64_t count = 0;
+    if (host_caller_object(&caller_data, &caller_size) || host_definitions_object(&defs_data, &defs_size) ||
+        host_table_object(&table_data, &table_size))
+        return 1;
+#if defined(__mips64)
+    check(!(((const Elf64_Ehdr*)(const void*)table_data)->e_flags & SNX_EF_MIPS_NOREORDER) &&
+              (((const Elf64_Ehdr*)(const void*)caller_data)->e_flags & SNX_EF_MIPS_NOREORDER),
+          "MIPS64 objects: noreorder on the code's e_flags, not on the data's");
+    check(object_relocations(caller_data, SNX_MIPS_CALL_HI16) && object_relocations(caller_data, SNX_MIPS_GOT_HI16) &&
+              object_relocations(caller_data, SNX_MIPS_GPREL_HI) &&
+              object_relocations(caller_data, SNX_MIPS_GOT_PAGE) &&
+              object_relocations(caller_data, SNX_MIPS_GPREL32_64) && !object_relocations(caller_data, SNX_MIPS_CALL16),
+          "MIPS64 caller object: 32-bit GOT offsets, gp from its address and a jump table");
+#else
+    check(object_relocations(caller_data, SNX_390_PLT32DBL) && object_relocations(caller_data, SNX_390_GOTENT),
+          "s390x caller object: calls and GOT slots relative to the code");
+#endif
+    inputs[0].data = caller_data;
+    inputs[0].size = caller_size;
+    inputs[0].name = "caller";
+    inputs[1].data = defs_data;
+    inputs[1].size = defs_size;
+    inputs[1].name = "definitions";
+    inputs[2].data = table_data;
+    inputs[2].size = table_size;
+    inputs[2].name = "table";
+    if (snx_link(inputs, 3, exports, 5, "caller.so", &linked, error, sizeof(error)))
+        return snx_error(HOST_NAME " link: %s", error);
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)(const void*)linked.data;
+    const Elf64_Shdr *got_section = section_named(linked.data, ".got"), *dynsym = section_named(linked.data, ".dynsym"),
+                     *rela = section_named(linked.data, ".rela.dyn");
+    for (size_t k = 0; rela && k < rela->sh_size / sizeof(Elf64_Rela); ++k) {
+        const Elf64_Rela* r = (const Elf64_Rela*)(const void*)(linked.data + rela->sh_offset) + k;
+        snx_elf_type(HOST_EM, r->r_info) == snx_elf_relative_type(HOST_EM) && !snx_elf_symbol(HOST_EM, r->r_info)
+            ? ++relatives
+            : ++others;
+    }
+#if defined(__mips64)
+    uint64_t got = 0, local = 0, gotsym = 0, symtabno = 0;
+    check(eh->e_machine == EM_MIPS && eh->e_type == ET_DYN &&
+              eh->e_flags == ((const Elf64_Ehdr*)(const void*)caller_data)->e_flags,
+          "MIPS64 module header, the objects' e_flags");
+    check(got_section && dynsym && rela && dynamic_tag(linked.data, DT_PLTGOT, &got) && got == got_section->sh_addr &&
+              dynamic_tag(linked.data, 0x7000000a, &local) && local == got_section->sh_size / 8 &&
+              dynamic_tag(linked.data, 0x70000013, &gotsym) && dynamic_tag(linked.data, 0x70000011, &symtabno) &&
+              gotsym == symtabno && symtabno == dynsym->sh_size / sizeof(Elf64_Sym) &&
+              !dynamic_tag(linked.data, 0x6ffffff9, &count),
+          "MIPS64 module's GOT tags: every slot local, no DT_RELACOUNT");
+    check(relatives == 1 && !others, "MIPS64 module's dynamic relocation, ext_pointer's REL32 with 64");
+#else
+    const Elf64_Shdr* hash = section_named(linked.data, ".hash");
+    check(eh->e_machine == EM_S390 && eh->e_type == ET_DYN && !eh->e_flags && got_section && dynsym && hash &&
+              hash->sh_entsize == 8 && hash->sh_size == 8 * (2 + 5 + dynsym->sh_size / sizeof(Elf64_Sym)),
+          "s390x module header, and its .hash of 64-bit words (glibc's Elf_Symndx there)");
+    check(rela && relatives >= 2 && !others && dynamic_tag(linked.data, 0x6ffffff9, &count) && count == relatives,
+          "s390x module's dynamic relocations, every one R_390_RELATIVE and counted");
+#endif
+    /* loaded and run by the system's loader, as library.c's load_image does */
+    char path[4096];
+    const char* tmp = getenv("TMPDIR");
+    snprintf(path, sizeof path, "%s/snx-host-module-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    int fd = mkstemp(path);
+    if (fd < 0 || write(fd, linked.data, linked.size) != (ssize_t)linked.size)
+        return snx_error("%s: cannot write", path);
+    close(fd);
+    void* module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    unlink(path);
+    if (!module) return snx_error(HOST_NAME " module: dlopen: %s", dlerror());
+    Unary pick = (Unary)(uintptr_t)dlsym(module, "pick");
+    Unary direct = (Unary)(uintptr_t)dlsym(module, "tail_direct");
+    Unary through = (Unary)(uintptr_t)dlsym(module, "tail_pointer");
+    int64_t (*caller)(void) = (int64_t (*)(void))(uintptr_t)dlsym(module, "caller");
+    int64_t (*third)(void) = (int64_t (*)(void))(uintptr_t)dlsym(module, "third");
+    check(caller && caller() == 127, HOST_NAME " module's call through its GOT: ext_fn(ext_data + 1) + 1");
+    check(pick && pick(0) == 141 && pick(1) == 123 && pick(2) == 34 && pick(3) == (41 ^ 0xFF) && pick(4) == 656 &&
+              pick(5) == 20 && pick(6) == 0,
+          HOST_NAME " module's jump table");
+    check(direct && direct(5) == 15, HOST_NAME " module's musttail call of a declared function");
+    check(through && through(7) == 21, HOST_NAME " module's musttail call through a pointer");
+    check(third && third() == 7, HOST_NAME " module's load from the object of data");
+    dlclose(module);
+    free(linked.data);
+    free(caller_data);
+    free(defs_data);
+    free(table_data);
+    return 0;
+}
+#endif
 #endif
 
 int main(void) {
@@ -815,12 +1516,18 @@ int main(void) {
     ppc_relocations();
     riscv_relocations();
     loongarch_relocations();
+    mips_relocations();
+    s390x_relocations();
+    need_too_large();
     if (llvm_objects()) ++failures;
 #ifndef __APPLE__ /* AOT modules, which macOS doesn't link as ELF (link_elf.c) */
-    if (ppc64le_objects() || ppc64le_tail_call()) ++failures;
+    if (ppc64le_objects() || ppc64le_tail_call() || ppc64le_block_chain()) ++failures;
     if (other_objects("riscv64-unknown-linux-gnu", EM_RISCV, "RISC-V") ||
         other_objects("loongarch64-unknown-linux-gnu", EM_LOONGARCH, "LoongArch"))
         ++failures;
+#if defined(__mips64) || defined(__s390x__)
+    if (host_module()) ++failures;
+#endif
 #endif
     if (failures) {
         printf("%d failures\n", failures);

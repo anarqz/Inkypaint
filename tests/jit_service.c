@@ -15,6 +15,7 @@
    code changed (and compiles the new code), and reads the records before one a run left unfinished. A change in the
    middle of a function drops its whole unit */
 #include "common/cpu/recompiler/llvm/jit_service.h"
+#include "common/cpu/recompiler/llvm/jit_cache.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,7 +104,7 @@ static void report(const SnxJitReport* r) {
     }
 }
 
-/* the function at 0x3400 behind a wrapper, as gpu/nvn_trace.c puts one into an empty slot: its original is the miss */
+/* the function at 0x3400 behind a wrapper put into an empty slot: its original is the miss */
 static void wrapper(CPU* c, u64 e) {
     __atomic_fetch_add(&wrapped, 1, __ATOMIC_RELAXED);
     rt.miss(c, e);
@@ -125,6 +126,7 @@ static void run(CPU* c, u64 pc) { snx_lookup(c, pc)(c, pc); }
 
 /* a fresh table, with only the module's function, and a service over it */
 static const char* cache_path; /* start's config.cache_path */
+static size_t region_limit, discovery_budget; /* the bounded-region witnesses below */
 
 static SnxJitService* start(size_t batch, unsigned threads) {
     SnxJitConfig config;
@@ -151,6 +153,8 @@ static SnxJitService* start(size_t batch, unsigned threads) {
     config.aot_functions = aot_functions;
     config.aot_count = 1;
     config.batch = batch;
+    config.region_instructions = region_limit;
+    config.budget = discovery_budget;
     config.threads = threads;
     config.report = report;
     config.cache_path = cache_path;
@@ -428,6 +432,18 @@ static void test_cache(void) {
     snx_jit_stats(service, &stats);
     printf("cache: second run %lu units loaded, %lu pcs compiled\n", stats.cached, stats.compiled);
     CHECK(stats.cached >= 1 && !stats.compiled);
+    /* 0x3000 invalidated with its code unchanged (a permission change over it, as a mod loader's patching makes): its
+       next miss loads its unit again instead of compiling it */
+    {
+        unsigned long loaded = stats.cached;
+        snx_jit_invalidate(service, 0x3000, 8);
+        CHECK(run_pair() == expected);
+        snx_jit_drain(service);
+        snx_jit_stats(service, &stats);
+        printf("cache: after an invalidation of unchanged code %lu units loaded, %lu pcs compiled\n", stats.cached,
+               stats.compiled);
+        CHECK(stats.cached > loaded && !stats.compiled);
+    }
     snx_jit_service_free(service);
     /* 0x3000 changes: its unit is refused, the new code compiles */
     put(0x3000, f3_changed, 2);
@@ -462,6 +478,28 @@ static void test_cache(void) {
         CHECK(run_pair() == expected);
         snx_jit_service_free(service);
     }
+#ifndef _WIN32
+    /* a file past the cache's limit (an earlier build's appends had none) keeps the records the limit holds: the
+       service loads them and rewrites the file with them alone. Refused whole, a full cache ran cold every other run.
+       The padding is a hole, so the file takes no disk */
+    f = fopen(path, "r+b"); /* not "ab", whose writes all go to the end */
+    CHECK(f && !fseek(f, (long)(SNX_JIT_CACHE_MAX + 4096), SEEK_SET) && fputc(0, f) == 0);
+    if (f) fclose(f);
+    service = start(0, 1);
+    if (service) {
+        CHECK(run_pair() == expected);
+        snx_jit_drain(service);
+        snx_jit_stats(service, &stats);
+        printf("cache: a file past the limit: %lu units loaded, %lu pcs compiled\n", stats.cached, stats.compiled);
+        CHECK(stats.cached >= 1 && !stats.compiled);
+        snx_jit_service_free(service);
+    }
+    f = fopen(path, "rb");
+    size = -1;
+    if (f && !fseek(f, 0, SEEK_END)) size = ftell(f);
+    if (f) fclose(f);
+    CHECK(size > 64 && size < (1 << 20));
+#endif
     remove(path);
     cache_path = NULL;
 }
@@ -627,7 +665,70 @@ static void test_image_map(void) {
     snx_jit_service_free(service);
 }
 
-int main(void) {
+/* A loop crosses several bounded regions, calls a function outside the discovered work, then branches back to an
+   interior entry. Every continuation must preserve registers, flags, LR and return through dispatch correctly. */
+static void test_region_limit(int benchmark) {
+    const u64 begin = 0x4000, helper = 0x18000;
+    static const u32 called[] = {0x91001400u, 0xD65F03C0u}; /* add x0,x0,#5; ret */
+    put(helper, called, sizeof called / sizeof called[0]);
+    static const size_t limits[] = {32, 64, 256, 0, SIZE_MAX};
+    discovery_budget = 1;
+    size_t count = sizeof limits / sizeof limits[0] - !benchmark;
+    for (size_t i = 0; i < count; i++) {
+        region_limit = limits[i];
+        unsigned adds = benchmark || region_limit ? 512 : 8192;
+        u32* words = calloc(adds + 7, sizeof *words);
+        CHECK(words != NULL);
+        if (!words) continue;
+        words[0] = 0xAA1E03F4u; /* mov x20,x30 */
+        words[1] = 0xD2800061u; /* mov x1,#3 */
+        for (unsigned j = 2; j < adds + 2; j++) words[j] = 0x91000400u; /* add x0,x0,#1 */
+        words[adds + 2] = 0x94000000u | (u32)((helper - (begin + (adds + 2) * 4)) / 4);
+        words[adds + 3] = 0xF1000421u; /* subs x1,x1,#1 */
+        words[adds + 4] = 0x54000001u | ((u32)(-(i32)(adds + 2)) & 0x7ffffu) << 5;
+        words[adds + 5] = 0xAA1403FEu; /* mov x30,x20 */
+        words[adds + 6] = 0xD65F03C0u;
+        put(begin, words, adds + 7);
+        free(words);
+        service = start(1, 2);
+        CHECK(service != NULL);
+        if (!service) continue;
+        CHECK(snx_jit_wait(service, begin) != NULL);
+        SnxJitStats first;
+        snx_jit_stats(service, &first);
+        CHECK(first.instructions && (benchmark || first.instructions <=
+              (region_limit ? region_limit : SNX_JIT_OVERFLOW_INSTRUCTIONS)));
+        CPU c;
+        cpu_init(&c, 0x8000);
+        run(&c, begin);
+        CHECK(c.x[0] == 3 * (adds + 5) && c.x[1] == 0 && c.x[20] == RETURN && c.x[30] == RETURN);
+        CHECK(c.pc == RETURN && c.z == 1 && c.n == 0 && c.cf == 1 && c.vf == 0);
+        snx_jit_drain(service);
+        SnxJitStats stats;
+        snx_jit_stats(service, &stats);
+        CHECK(!stats.failures && (benchmark || stats.batches > 1));
+        if (benchmark) {
+            double start_time = snx_seconds();
+            for (unsigned repetition = 0; repetition < 100000; repetition++) {
+                cpu_init(&c, 0x8000);
+                run(&c, begin);
+            }
+            double elapsed = snx_seconds() - start_time;
+            SnxJitStats after;
+            snx_jit_stats(service, &after);
+            CHECK(after.batches == stats.batches && !after.failures);
+            CHECK(c.x[0] == 3 * (adds + 5) && c.pc == RETURN);
+            printf("region warm execution: limit=%zu, %.3f ns/run, %lu compiled batches\n",
+                   region_limit, elapsed * 1e9 / 100000, after.batches);
+        }
+        snx_jit_service_free(service);
+    }
+    region_limit = discovery_budget = 0;
+}
+
+int main(int argc, char** argv) {
+    int benchmark = argc == 2 && !strcmp(argv[1], "--region-bench");
+    if (argc > 1 && !benchmark) return 2;
     /* 0x1000: x0 = x0 * 3 + 1, then the AOT function at 0x2000, then 0x3000, which the same batch may find */
     static const u32 f1[] = {0xD2800061, 0x9B017C00, 0x91000400, 0xA9BF7BFD,
                              0x940003FC, 0x940007FB, 0xA8C17BFD, 0xD65F03C0};
@@ -666,6 +767,11 @@ int main(void) {
     rt.miss = miss;
     rt.poll = poll;
     rt.undef = undef;
+    if (benchmark) {
+        test_region_limit(1);
+        free(memory);
+        return failures != 0;
+    }
     service = start(0, 0);
     if (!service) return 1;
 
@@ -818,6 +924,7 @@ int main(void) {
     test_invalidate_middle();
     test_invalidate_in_flight();
     test_image_map();
+    test_region_limit(0);
     free(memory);
     if (failures) return 1;
     printf("jit service: passed\n");

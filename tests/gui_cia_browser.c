@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 #include "gui/browser.h"
 #include "common/utilities/common.h"
+#include "common/utilities/game_ini.h"
 #include <assert.h>
 #include <errno.h>
 #ifndef _WIN32
@@ -24,7 +25,8 @@ int main(void) {
     char error[256];
     char* dir = snx_temp_dir(NULL);
     const char* files[] = {"Alpha.CIA",    "game with spaces.cia", ".hidden.cia",
-                           "wrong.cia.so", "launch.exe",           "note.txt"};
+                           "wrong.cia.so", "launch.exe",           "note.txt",
+                           "card.3DS",     "card.cci",             "homebrew.3dsx"};
     assert(dir);
     for (size_t i = 0; i < sizeof files / sizeof *files; ++i) {
         char* path = snx_path_join(dir, files[i]);
@@ -40,10 +42,10 @@ int main(void) {
         char* elsewhere = snx_temp_dir(NULL);
         char* big = snx_path_join(elsewhere, "big.bin");
         assert(!snx_write_file(deep, "123", 3) && !snx_write_file(big, "0123456789", 10));
-        assert(gui_tree_size(dir, &stop) == 6 * 7 + 3);
+        assert(gui_tree_size(dir, &stop) == 9 * 7 + 3);
 #ifndef _WIN32
         char* link = snx_path_join(dir, "link");
-        assert(!symlink(elsewhere, link) && gui_tree_size(dir, &stop) == 6 * 7 + 3);
+        assert(!symlink(elsewhere, link) && gui_tree_size(dir, &stop) == 9 * 7 + 3);
         assert(!remove(link));
         free(link);
 #endif
@@ -57,7 +59,8 @@ int main(void) {
         free(deep);
     }
     assert(gui_games_scan(&games, dir, true, error, sizeof error) && !error[0]);
-    assert(games.count == 2 && !strcmp(games.names[0], "Alpha.CIA") && !strcmp(games.names[1], "game with spaces.cia"));
+    assert(games.count == 4 && !strcmp(games.names[0], "Alpha.CIA") && !strcmp(games.names[1], "card.3DS") &&
+           !strcmp(games.names[2], "card.cci") && !strcmp(games.names[3], "game with spaces.cia"));
     /* each with where it is */
     {
         char* alpha = snx_path_join(dir, "Alpha.CIA");
@@ -69,11 +72,11 @@ int main(void) {
         char* more = snx_temp_dir(NULL);
         char* beta = snx_path_join(more, "beta.cia");
         assert(more && !snx_write_file(beta, "fixture", 7));
-        assert(gui_games_add(&games, more, GUI_GAMES_CIA, error, sizeof error) && !error[0] && games.count == 3);
-        assert(!strcmp(games.names[2], "beta.cia") && !strcmp(games.paths[2], beta));
-        assert(gui_games_add(&games, more, GUI_GAMES_RUN, error, sizeof error) && games.count == 3); /* no CIA */
+        assert(gui_games_add(&games, more, GUI_GAMES_CIA, error, sizeof error) && !error[0] && games.count == 5);
+        assert(!strcmp(games.names[4], "beta.cia") && !strcmp(games.paths[4], beta));
+        assert(gui_games_add(&games, more, GUI_GAMES_RUN, error, sizeof error) && games.count == 5); /* no CIA */
         assert(!gui_games_add(&games, "/nonexistent/snx-games", GUI_GAMES_CIA, error, sizeof error));
-        assert(strstr(error, "/nonexistent/snx-games") && games.count == 3);
+        assert(strstr(error, "/nonexistent/snx-games") && games.count == 5);
         assert(!snx_remove_tree(more));
         free(beta);
         free(more);
@@ -160,7 +163,9 @@ int main(void) {
         static const char* const data[] = {"0100ABCD12340000_data", "0100ABCD12340000_0100ABCD12341002_data",
                                            "0100ABCD12340000_0100ABCD12340800_data",
                                            "0100ABCD12340000_0100ABCD12341005_data",
-                                           "0100ABCD12340000_0100ABCD5555A001_data", "0100ABCD12340000_junk_data"};
+                                           "0100ABCD12340000_0100ABCD5555A001_data", "0100ABCD12340000_junk_data",
+                                           /* a collection's program 3, its code beside it: no add-on */
+                                           "0100ABCD12340000_0100ABCD12340003_data"};
         static unsigned char nacp[0x4000];
         char *ready = snx_temp_dir(NULL), *path, *folder, *game, *update;
         GuiGames addons = {0};
@@ -198,6 +203,33 @@ int main(void) {
         assert(!strcmp(addons.names[3], "0100ABCD12340000_0100ABCD5555A001") &&
                !strcmp(addons.shown[3], "DLC 0100ABCD5555A001"));
         assert(!gui_game_addons(update, &addons) && !addons.count); /* an add-on has none of its own */
+        { /* the collection's program 3, made: a program of the game's, which gui_game_programs lists */
+            int programs[SNX_PROGRAMS_MAX];
+            char* code = snx_program_code(folder, "0100ABCD12340000_0100ABCD12340003");
+            assert(gui_game_programs(game, programs) == 0); /* its data folder alone: not made */
+            assert(!snx_write_file(code, "code", 4));
+            assert(gui_game_programs(game, programs) == 1 && programs[0] == 3);
+            assert(gui_game_addons(game, &addons) && addons.count == 4);
+            free(code);
+        }
+        { /* the game a run of the driver made ready, which a phone plays: the program its Ready line names beside the
+             update's program 0 the box ran (--program 3 there), and a dump's in games/ */
+            char *played = gui_ready_game(update, ready, "0100ABCD12340000_0100ABCD12340003"),
+                 *want = snx_path_join(folder, "0100ABCD12340000_0100ABCD12340003");
+            assert(!strcmp(played, want));
+            free(played);
+            free(want);
+            played = gui_ready_game(update, ready, "0100ABCD12340000_0100ABCD12340800"); /* the one it ran */
+            want = snx_path_join(folder, "0100ABCD12340000_0100ABCD12340800");
+            assert(!strcmp(played, want));
+            free(played);
+            free(want);
+            played = gui_ready_game(NULL, ready, "0100ABCD12340000");
+            want = snx_path_join(folder, "0100ABCD12340000");
+            assert(!strcmp(played, want));
+            free(played);
+            free(want);
+        }
         gui_games_free(&addons);
         free(game);
         free(update);

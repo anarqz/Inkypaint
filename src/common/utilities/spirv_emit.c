@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
+#include "common/utilities/bits.h"
 #include "common/utilities/spirv_emit.h"
 #include <assert.h>
 #include <stdlib.h>
@@ -53,8 +54,8 @@ static void put_str(SpvWords* s, const char* str) {
 /* a type (the id first, at = 1) or constant (its type first, the id second, at = 2) of these words in types, made
    once */
 static uint32_t known(SpvEmitter* e, uint32_t op, size_t at, const uint32_t* operands, size_t count) {
-    uint64_t h = 0xcbf29ce484222325ull ^ op;
-    for (size_t i = 0; i < count; i++) h = (h ^ operands[i]) * 0x100000001b3ull;
+    uint64_t h = SNX_FNV_BASIS ^ op;
+    for (size_t i = 0; i < count; i++) h = snx_fnv_step(h, operands[i]);
     for (size_t k = 0; k < e->known_count; k++) {
         if (e->known[k].hash != h) continue;
         const uint32_t* w = e->types.words + e->known[k].at;
@@ -81,7 +82,7 @@ static uint32_t known(SpvEmitter* e, uint32_t op, size_t at, const uint32_t* ope
 }
 
 void spv_emit_init(SpvEmitter* e, size_t estimated_function_words) {
-    memset(e, 0, sizeof *e);
+    *e = (SpvEmitter){0};
     e->next_id = 1;
     e->version = 0x00010600; /* SPIR-V 1.6 */
     /* Most instructions are in function bodies. Reserve from the guest program size once. */
@@ -97,7 +98,7 @@ void spv_emit_destroy(SpvEmitter* e) {
     free(e->nonuniform);
     free(e->constants);
     free(e->constant_ids);
-    memset(e, 0, sizeof *e);
+    *e = (SpvEmitter){0};
 }
 
 uint32_t spv_emit_id(SpvEmitter* e) {
@@ -137,6 +138,8 @@ void spv_emit_subgroup_capabilities(SpvEmitter* e) {
     spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM_BALLOT);
     spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM_SHUFFLE);
 }
+
+void spv_emit_subgroup_quad_capability(SpvEmitter* e) { spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM_QUAD); }
 
 void spv_emit_image_gather_extended_capability(SpvEmitter* e) {
     spv_emit_capability(e, SPV_CAPABILITY_IMAGE_GATHER_EXTENDED);
@@ -558,20 +561,24 @@ uint32_t spv_emit_uniform_component(SpvEmitter* e, uint32_t pointer_type, uint32
 }
 
 uint32_t spv_emit_push_vec4(SpvEmitter* e, uint32_t vec4_type, uint32_t f32_type, uint32_t offset,
-                            uint32_t* component_pointer_type) {
+                            uint32_t second_type, uint32_t* component_pointer_type) {
     assert(component_pointer_type && !(offset & 15));
+    uint32_t members = second_type ? 2 : 1;
     uint32_t structure = spv_emit_id(e);
     instruction(&e->decorations, SPV_OP_DECORATE, 3);
     put(&e->decorations, structure);
     put(&e->decorations, 2); /* Block */
-    instruction(&e->decorations, SPV_OP_MEMBER_DECORATE, 5);
-    put(&e->decorations, structure);
-    put(&e->decorations, 0);
-    put(&e->decorations, 35); /* Offset */
-    put(&e->decorations, offset);
-    instruction(&e->types, SPV_OP_TYPE_STRUCT, 3);
+    for (uint32_t m = 0; m < members; m++) {
+        instruction(&e->decorations, SPV_OP_MEMBER_DECORATE, 5);
+        put(&e->decorations, structure);
+        put(&e->decorations, m);
+        put(&e->decorations, 35); /* Offset */
+        put(&e->decorations, offset + 16 * m);
+    }
+    instruction(&e->types, SPV_OP_TYPE_STRUCT, 2 + members);
     put(&e->types, structure);
     put(&e->types, vec4_type);
+    if (second_type) put(&e->types, second_type);
     uint32_t pointer = spv_emit_type_pointer(e, 9, structure); /* PushConstant */
     uint32_t variable = spv_emit_id(e);
     instruction(&e->types, SPV_OP_VARIABLE, 4);
@@ -633,8 +640,8 @@ uint32_t spv_emit_output_component(SpvEmitter* e, uint32_t type, uint32_t locati
 
 void spv_emit_xfb_capture(SpvEmitter* e, uint32_t variable, uint32_t buffer, uint32_t stride, uint32_t offset) {
     static const uint32_t decorations[3] = {36, 37, 35}; /* XfbBuffer, XfbStride, Offset */
-    uint32_t values[3] = {buffer, stride, offset}, i;
-    for (i = 0; i < 3; i++) {
+    uint32_t values[3] = {buffer, stride, offset};
+    for (uint32_t i = 0; i < 3; i++) {
         instruction(&e->decorations, SPV_OP_DECORATE, 4);
         put(&e->decorations, variable);
         put(&e->decorations, decorations[i]);
@@ -661,14 +668,12 @@ uint32_t spv_emit_layer_output(SpvEmitter* e, uint32_t i32_type) {
 uint32_t spv_emit_clip_distance_output(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, uint32_t length) {
     uint32_t length_id = spv_emit_constant_u32(e, u32_type, length);
     uint32_t array_type = spv_emit_id(e);
-    uint32_t pointer_type;
-    uint32_t id;
     instruction(&e->types, SPV_OP_TYPE_ARRAY, 4);
     put(&e->types, array_type);
     put(&e->types, f32_type);
     put(&e->types, length_id);
-    pointer_type = spv_emit_type_pointer(e, 3, array_type);
-    id = spv_emit_id(e);
+    uint32_t pointer_type = spv_emit_type_pointer(e, 3, array_type);
+    uint32_t id = spv_emit_id(e);
     instruction(&e->decorations, SPV_OP_DECORATE, 4);
     put(&e->decorations, id);
     put(&e->decorations, 11); /* BuiltIn */
@@ -743,7 +748,7 @@ void spv_emit_capability(SpvEmitter* e, uint32_t capability) {
 
 uint32_t spv_emit_interface_variable(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t u32_type, uint32_t count,
                                      uint32_t builtin, uint32_t location, int patch) {
-    uint32_t id = spv_emit_id(e), pointer_type;
+    uint32_t id = spv_emit_id(e);
     assert(storage == 1 || storage == 3);
     if (count) {
         uint32_t length = spv_emit_constant_u32(e, u32_type, count);
@@ -754,7 +759,7 @@ uint32_t spv_emit_interface_variable(SpvEmitter* e, uint32_t storage, uint32_t t
         put(&e->types, length);
         type = array_type;
     }
-    pointer_type = spv_emit_type_pointer(e, storage, type);
+    uint32_t pointer_type = spv_emit_type_pointer(e, storage, type);
     instruction(&e->decorations, SPV_OP_DECORATE, 4);
     put(&e->decorations, id);
     put(&e->decorations, builtin == SPV_NOT_BUILTIN ? 30 : 11); /* Location, BuiltIn */
@@ -821,8 +826,7 @@ static void nonuniform(SpvEmitter* e, uint32_t id) {
     put(&e->decorations, 5300); /* NonUniform */
 }
 static int is_nonuniform(const SpvEmitter* e, uint32_t id) {
-    size_t i;
-    for (i = 0; i < e->nonuniform_count; i++)
+    for (size_t i = 0; i < e->nonuniform_count; i++)
         if (e->nonuniform[i] == id) return 1;
     return 0;
 }
@@ -846,11 +850,10 @@ static uint32_t image_of(const SpvEmitter* e, uint32_t sampled_type) {
 
 uint32_t spv_emit_sampler_image(SpvEmitter* e, uint32_t scalar_type, uint32_t set, uint32_t binding, uint32_t type,
                                 int array, int shadow, int multisample, uint32_t* sampled_type) {
-    uint32_t pointer, sampler;
     assert(sampled_type);
     *sampled_type = sampled_image_type(e, scalar_type, type, array, shadow, multisample);
-    pointer = spv_emit_type_pointer(e, 0, *sampled_type); /* UniformConstant */
-    sampler = spv_emit_id(e);
+    uint32_t pointer = spv_emit_type_pointer(e, 0, *sampled_type); /* UniformConstant */
+    uint32_t sampler = spv_emit_id(e);
     instruction(&e->decorations, SPV_OP_DECORATE, 4);
     put(&e->decorations, sampler);
     put(&e->decorations, 34); /* DescriptorSet */
@@ -927,18 +930,17 @@ uint32_t spv_emit_image_texel_pointer(SpvEmitter* e, uint32_t scalar_type, uint3
 uint32_t spv_emit_sampler_image_array(SpvEmitter* e, uint32_t scalar_type, uint32_t u32_type, uint32_t set,
                                       uint32_t binding, uint32_t type, int array, int shadow, uint32_t count,
                                       uint32_t* sampled_type) {
-    uint32_t length, array_type, pointer, variable;
     *sampled_type = sampled_image_type(e, scalar_type, type, array, shadow, 0);
     spv_emit_capability(e, SPV_CAPABILITY_SHADER_NON_UNIFORM);
     spv_emit_capability(e, SPV_CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
-    length = spv_emit_constant_u32(e, u32_type, count);
-    array_type = spv_emit_id(e);
+    uint32_t length = spv_emit_constant_u32(e, u32_type, count);
+    uint32_t array_type = spv_emit_id(e);
     instruction(&e->types, SPV_OP_TYPE_ARRAY, 4);
     put(&e->types, array_type);
     put(&e->types, *sampled_type);
     put(&e->types, length);
-    pointer = spv_emit_type_pointer(e, 0, array_type); /* UniformConstant */
-    variable = spv_emit_id(e);
+    uint32_t pointer = spv_emit_type_pointer(e, 0, array_type); /* UniformConstant */
+    uint32_t variable = spv_emit_id(e);
     instruction(&e->decorations, SPV_OP_DECORATE, 4);
     put(&e->decorations, variable);
     put(&e->decorations, 34); /* DescriptorSet */
@@ -1274,6 +1276,19 @@ uint32_t spv_emit_flush_subnormal(SpvEmitter* e, uint32_t f32_type, uint32_t u32
     return spv_emit_bitcast(e, f32_type, flushed);
 }
 
+/* PTX's add, sub, mul, fma and cvt .sat flush a NaN result to +0, and GLSL.std.450 leaves FClamp's result undefined for
+   a NaN. The NaN is found on the bits: without SignedZeroInfNanPreserve a driver may take no float for a NaN, and an
+   OpIsNan for false */
+uint32_t spv_emit_saturate(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, uint32_t bool_type, uint32_t glsl,
+                           uint32_t value) {
+    uint32_t zero = spv_emit_constant_u32(e, f32_type, 0), one = spv_emit_constant_u32(e, f32_type, 0x3f800000u);
+    uint32_t clamped = spv_emit_glsl_ternary(e, f32_type, glsl, SPV_GLSL_F_CLAMP, value, zero, one);
+    uint32_t magnitude = spv_emit_bitwise_and_u32(e, u32_type, spv_emit_bitcast(e, u32_type, value),
+                                                  spv_emit_constant_u32(e, u32_type, 0x7fffffffu));
+    uint32_t nan = spv_emit_u_less(e, bool_type, spv_emit_constant_u32(e, u32_type, 0x7f800000u), magnitude);
+    return spv_emit_select(e, f32_type, nan, zero, clamped);
+}
+
 uint32_t spv_emit_bool_not(SpvEmitter* e, uint32_t bool_type, uint32_t value) {
     uint32_t id = spv_emit_id(e);
     instruction(&e->functions, SPV_OP_LOGICAL_NOT, 4);
@@ -1414,6 +1429,17 @@ uint32_t spv_emit_subgroup_shuffle_u32(SpvEmitter* e, uint32_t u32_type, uint32_
     put(&e->functions, spv_emit_constant_u32(e, u32_type, 3)); /* Subgroup scope */
     put(&e->functions, value);
     put(&e->functions, lane);
+    return id;
+}
+
+uint32_t spv_emit_subgroup_quad_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value, int swap, uint32_t operand) {
+    uint32_t id = spv_emit_id(e);
+    instruction(&e->functions, swap ? SPV_OP_GROUP_NON_UNIFORM_QUAD_SWAP : SPV_OP_GROUP_NON_UNIFORM_QUAD_BROADCAST, 6);
+    put(&e->functions, u32_type);
+    put(&e->functions, id);
+    put(&e->functions, spv_emit_constant_u32(e, u32_type, 3)); /* Subgroup scope */
+    put(&e->functions, value);
+    put(&e->functions, operand);
     return id;
 }
 
@@ -1670,14 +1696,12 @@ uint32_t spv_emit_imul_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint
 
 uint32_t spv_emit_umul_high_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint32_t right) {
     uint32_t pair_type = spv_emit_id(e);
-    uint32_t pair;
-    uint32_t high;
     instruction(&e->types, SPV_OP_TYPE_STRUCT, 4);
     put(&e->types, pair_type);
     put(&e->types, u32_type);
     put(&e->types, u32_type);
-    pair = binary(e, SPV_OP_U_MUL_EXTENDED, pair_type, left, right);
-    high = spv_emit_id(e);
+    uint32_t pair = binary(e, SPV_OP_U_MUL_EXTENDED, pair_type, left, right);
+    uint32_t high = spv_emit_id(e);
     instruction(&e->functions, SPV_OP_COMPOSITE_EXTRACT, 5);
     put(&e->functions, u32_type);
     put(&e->functions, high);
@@ -1872,13 +1896,14 @@ void spv_emit_member_decorate(SpvEmitter* e, uint32_t type, uint32_t member, uin
     put(&e->decorations, decoration);
     for (size_t i = 0; i < count; i++) put(&e->decorations, operands[i]);
 }
-uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type) {
+static uint32_t variable(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t initializer) {
     uint32_t pointer = spv_emit_type_pointer(e, storage, type), id = spv_emit_id(e);
     assert(storage != SPV_STORAGE_FUNCTION);
-    instruction(&e->types, SPV_OP_VARIABLE, 4);
+    instruction(&e->types, SPV_OP_VARIABLE, initializer ? 5 : 4);
     put(&e->types, pointer);
     put(&e->types, id);
     put(&e->types, storage);
+    if (initializer) put(&e->types, initializer);
     if (storage == SPV_STORAGE_INPUT || storage == SPV_STORAGE_OUTPUT) {
         if (e->interface_count == e->interface_capacity) {
             size_t capacity = e->interface_capacity ? e->interface_capacity * 2 : 16;
@@ -1890,6 +1915,14 @@ uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type) {
         e->interface[e->interface_count++] = id;
     }
     return id;
+}
+uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type) { return variable(e, storage, type, 0); }
+uint32_t spv_emit_variable_zeroed(SpvEmitter* e, uint32_t storage, uint32_t type) {
+    uint32_t zero = spv_emit_id(e);
+    instruction(&e->types, SPV_OP_CONSTANT_NULL, 3);
+    put(&e->types, type);
+    put(&e->types, zero);
+    return variable(e, storage, type, zero);
 }
 uint32_t spv_emit_resource(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t set, uint32_t binding) {
     uint32_t id = spv_emit_variable(e, storage, type);

@@ -8,11 +8,13 @@ The NX runtime runs 32-bit programs with it. The recompiler compiles a 32-bit pr
 
 - `arm.h`: separate, versioned `SnxArmCPU` state and exit reasons, the backend's `SnxArmRt`, plus the Thumb decode model.
 - `rt_helpers.c`: the runtime library's calls into the backend (`snx_arm_undefined`, `snx_arm_coproc`), with the defaults for no backend.
-- `a32.c`: validated A32 decoder. No LLVM dependency.
+- `a32.c`: validated A32 decoder. No LLVM dependency. With `thumb_decode.c`, `vector_decode.c` and `profile.c` it
+  forms the `snx_arm_decode` target. `snx_arm_llvm` links it, and the 3DS CPU backend links it alone.
 - `thumb_decode.c`: validated Thumb16/Thumb32 decoder to an explicit operand model.
 - `llvm.h`, `llvm.c`, `llvm_vector.inc`, `llvm_thumb.inc`: `snx_arm_llvm_block(module, name, words, count, pc, &consumed)` and `snx_thumb_llvm_block(module, name, halfwords, count, pc, &consumed)` emit `void name(SnxArmCPU*)` into a **host-target** LLVM module.
 - `tests/arm_emit.c`, `tests/thumb_emit.c`: object generators demonstrating module creation, verification, optimization and native object emission.
 - `tests/arm_test.py`, `tests/arm_vector_test.py`, `tests/thumb_test.py`: native execution witnesses and optional independent Unicorn comparisons.
+- `tests/arm_fuzz.py`: random encodings of each class, A32 and Thumb, against Unicorn from random FP and flag state (`--only ISA:HEX` replays one).
 
 Input words are host integers decoded from little-endian guest code (A32 words, or Thumb halfwords). A block consumes at most `count` instructions (or halfwords for Thumb) and stops at a control transfer, including a conditional transfer. `consumed` reports the compiled length. Bad input returns NULL before changing the module.
 
@@ -41,7 +43,9 @@ Programs linking blocks link `snx_arm_rt`. The executor (`exec.h`, built into `s
 
 ## Thumb32 instructions with A32 twins
 
-Many Thumb32 instructions are A32 ones with their fields elsewhere: coprocessor, VFP and Advanced SIMD (the same bits, or the top byte moved), LDM/STM and PUSH.W/POP.W, the exclusives and acquire/release, barriers, MRS/MSR, long multiplies and divides, REV/RBIT/CLZ and the extends with add. `thumb_decode.c` decodes them to `TH_A32`, the A32 word and its kind, and the A32 emitter runs them reading Thumb's PC. A doubleword exclusive's second register, which Thumb names freely, comes with it. LDRD/STRD (`TH_DUAL`) are Thumb's own, as their register pair and offset are.
+Many Thumb32 instructions are A32 ones with their fields elsewhere: coprocessor, VFP and Advanced SIMD (the same bits, or the top byte moved), LDM/STM and PUSH.W/POP.W, the exclusives and acquire/release, barriers, MRS/MSR, long multiplies and divides, REV/RBIT/CLZ and the extends with add. `thumb_decode.c` decodes them to `TH_A32`, the A32 word and its kind, and the A32 emitter runs them reading Thumb's PC. A doubleword exclusive's second register, which Thumb names freely, comes with it, as does the offset T1's LDREX and STREX add to their base. LDRD/STRD (`TH_DUAL`) are Thumb's own, as their register pair and offset are.
+
+An IT block's conditions are its block's, decided when the block compiles: an instruction that traps under a condition that fails lets the block go on. A block the code ends inside an IT block (callers give the rest of the code, so only at its end), or an SVC or BKPT inside one, leaves ITSTATE in CPSR, and a Thumb block entered with ITSTATE there stops with `SNX_ARM_IT_ENTRY`, the ITSTATE its syndrome. A block compiled again from the halfwords it consumed is the same block, which the AOT compilers check.
 
 ## Opt-in ARM11 profile and checked memory
 
@@ -67,10 +71,15 @@ NEON, VFPv3/v4 and D16..D31. It recognizes the ARM11 CP15 barrier forms.
 Scalar VFPv2 F32/F64 arithmetic, non-fused multiply/accumulate, compares,
 conversions, register/status transfers and up-to-128-byte memory transfers are
 implemented. Arithmetic uses the shared raw-bit integer FP primitives, not host
-floating point or ARMv8 fused replacements. LEN/STRIDE and exception enables must
-be zero for arithmetic. FPSCR writes outside NZCV, rounding mode, DN/FZ and
-cumulative exceptions stop before mutation; short vectors, traps, legacy
-FLDMX/FSTMX format words and larger transfers remain explicitly unsupported.
+floating point or ARMv8 fused replacements. Compares and conversions are scalar
+under any LEN/STRIDE. A non-zero LEN/STRIDE stops the other data-processing words
+as `SNX_ARM_BACKEND_UNSUPPORTED`, and an enabled exception stops every one of them.
+The 3DS runtime's backend (`src/3ds/cpu/cpu.c`) then runs the short-vector FMLA,
+FMLS, FNMLA, FNMLS, FMUL, FNMUL, FADD, FSUB, FDIV, FCPY, FABS, FNEG and FSQRT, and
+leaves enabled exceptions and a first source in the first bank unsupported. FPSCR
+writes outside NZCV, rounding mode, DN/FZ, LEN/STRIDE and cumulative exceptions stop
+before mutation. Traps, legacy FLDMX/FSTMX format words and larger transfers remain
+explicitly unsupported.
 Checked VFP memory operations are aligned to four bytes and staged as one
 RAM-only transaction before register/base writeback. This is not complete VFPv2
 or a complete ARM11 ISA model; A57 checked vector operations remain unsupported.
@@ -206,6 +215,14 @@ flush-to-zero, default-NaN, and alternate-half-precision modes. Rounding modes R
 per lane. Reciprocal step instructions round the product before subtracting, as ARMv8-A specifies, which is
 not the same as a fused step.
 
+The host's floating point gives the same bits where IEEE 754 makes it: with round to nearest, no trap enabled, the
+sticky inexact flag already set, and operands and results that are finite and normal (or zero, where no underflow
+hides in it), an add, subtract, multiply, divide, non-fused multiply-accumulate, compare, integer conversion or
+single/double conversion can raise no other flag, and flush-to-zero and default-NaN don't apply. The emitter computes
+those natively inline and calls `snx_arm_fp` only when a condition fails (`fp_call` in `llvm_vector.inc`), and the
+helper takes the same path first (`host_fp` in `fp_helpers.c`). `tests/arm_fp_host.c` holds the helper's two paths
+to the same bits and FPSCR; one game spent most of its CPU time in the software path before.
+
 Thumb16 and Thumb32 are supported (see `thumb_decode.c`, `llvm_thumb.inc`): integer data processing, loads/stores (immediate, literal, register, pre/post-indexed, unprivileged), push/pop, LDM/STM, branches (B/Bcc/BL/BLX/BX, CBZ/CBNZ, TBB/TBH), bitfield (SBFX/UBFX/BFI/BFC), extends, MOVW/MOVT/ADDW/SUBW, MUL/MLA/MLS, wide data-processing with shifted and modified-immediate operands, and IT blocks (conditions applied per instruction against current flags, as ARMv8-A specifies). Thumb32 coprocessor (VFP/NEON) shares the A32 vector emitter.
 
 ## Limits and memory model
@@ -248,6 +265,9 @@ CPSR, FPSCR and guest memory for 1,490 encodings over 80 initial states each at 
 comparisons per level), including FP edge cases (NaNs, denormals, infinities, rounding-mode and FPSCR
 combinations) and SIMD saturation/shift boundaries. The Thumb suite compares all GPRs, CPSR and guest memory
 for 141 instruction/IT sequences at O0 and O2, covering Thumb16 and Thumb32 data processing, loads/stores,
-branches, bitfield and IT blocks. Decode tests check both accepted and rejected encodings
+branches, bitfield and IT blocks, and witnesses blocks that end or begin around an IT block. `arm_fuzz.py` draws
+encodings at random from each class, keeps those llvm-objdump decodes for the Cortex-A57, and fails on any
+difference in state; what it reports besides (missing, extra, faults) is mostly UNPREDICTABLE encodings, and
+QEMU 5's missing alignment checks. Decode tests check both accepted and rejected encodings
 against llvm-objdump on cortex-a57. Unicorn's ARMv8-capable AArch32 model is the reference, not Cortex-A57
 hardware. Tests use no game assets.

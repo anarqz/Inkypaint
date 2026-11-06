@@ -32,6 +32,8 @@ int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
     test_fail("a dequeue that would wait forever", __LINE__);
     return 1;
 }
+int kthread_wait(PCond* c, PMutex* m, i64 timeout_ns) { return pc_wait(c, m, timeout_ns); }
+void kthread_commit(void) {}
 void logf_(int level, const char* format, ...) {
     (void)level;
     (void)format;
@@ -46,6 +48,7 @@ SvcObj* svcobj_new(const char* name, int (*dispatch)(SvcObj*, IpcCtx*)) {
     return obj;
 }
 #include "svcobj_data.h"
+#include "kobj_ids.h" /* the kernel objects the stubs make, as ids */
 void svcobj_unref(SvcObj* obj) {
     if (!obj || --obj->refs) return;
     test_svcobj_data_free(obj);
@@ -81,7 +84,7 @@ void kobj_unref(KObj* o) {
 KEvent* kevent_new(const char* name) {
     KEvent* e = calloc(1, sizeof *e);
     e->o.type = KO_EVENT;
-    e->o.name = name;
+    kobj_set_name(&e->o, name);
     test_kobjs++;
     return e;
 }
@@ -90,7 +93,7 @@ u32 h_new(KObj* o) {
     kobj_ref(o);
     return test_next_handle++;
 }
-u32 ev_handle(KEvent* e) { return h_new(&e->o); }
+u32 ev_handle(u32 ev) { return h_new(kobj_at(ev)); }
 int new_event(u32* event, const char* name, int signaled) {
     KEvent* e = kevent_new(name);
     e->signaled = signaled;
@@ -99,10 +102,10 @@ int new_event(u32* event, const char* name, int signaled) {
     test_kobjs--;
     return 0;
 }
-KEvent* owned_event(const char* name) {
+u32 owned_event(const char* name) {
     KEvent* e = kevent_new(name);
     kobj_ref(&e->o);
-    return e;
+    return kobj_id(&e->o);
 }
 
 /* the GPU thread runs the present at once, or keeps it for later while hold is set (a frame whose fences are still
@@ -122,13 +125,16 @@ void nv_gpu_call_after(u32 n, u32* id, const u32* val, void (*fn)(void*), void* 
         fn(arg);
 }
 void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
-                    u32 transform) {
-    (void)offset, (void)crop, (void)transform;
+                    u32 transform, int slot) {
+    (void)offset, (void)crop, (void)transform, (void)slot;
     shown_n++;
     shown_nvmap = nvmap_id, shown_w = w, shown_h = h, shown_pitch = pitch;
     shown_layout = layout, shown_bhl = bhl, shown_fmt = fmt;
 }
-void present_pace(u32 interval) { paced = interval; }
+void present_pace(u32 interval, int slot) {
+    (void)slot;
+    paced = interval;
+}
 
 static u32 rd32(u64 a) { return snx_ld_le32(g_mem + a); } /* the parcels' words are the guest's, little-endian */
 /* a request parcel at 0x2000: the header, the interface token, then the payload */
@@ -157,10 +163,6 @@ static u32 transact(u32 code, const void* payload, u32 n) {
     return rd32(0x4000); /* the data's size; it starts at 0x4010 and ends with the status */
 }
 
-int kobj_never_signaled(KObj* o) {
-    (void)o;
-    return 0;
-}
 
 int main(void) {
     g_settings.tv_mode = 0; /* handheld, as the test was written for */
@@ -173,6 +175,26 @@ int main(void) {
     IpcBuf window = {0x1000, 0x100, 0};
     g_mem = calloc(1, 0x10000);
     svc_vi_init();
+
+    /* the display's hotplug and mode changed events: one event of each, kept across the asks, and signaled when
+       docked's Auto changes the mode while the game runs */
+    {
+        u32 hotplug = 0, changed = 0;
+        CHECK(nn_visrv_sf_IManagerDisplayService_GetDisplayHotplugEvent(NULL, 0, &hotplug) == 0);
+        CHECK(nn_visrv_sf_IManagerDisplayService_GetDisplayModeChangedEvent(NULL, 0, &changed) == 0);
+        CHECK(hotplug && changed && g_hle.vi.hotplug && g_hle.vi.mode_changed);
+        CHECK(!kev(g_hle.vi.hotplug)->signaled && !kev(g_hle.vi.mode_changed)->signaled);
+        g_settings.tv_mode = 1;
+        vi_vsync_tick();
+        CHECK(kev(g_hle.vi.hotplug)->signaled && kev(g_hle.vi.mode_changed)->signaled);
+        kev(g_hle.vi.hotplug)->signaled = 0;
+        kev(g_hle.vi.mode_changed)->signaled = 0;
+        vi_vsync_tick(); /* the same mode again is no change */
+        CHECK(!kev(g_hle.vi.hotplug)->signaled && !kev(g_hle.vi.mode_changed)->signaled);
+        g_settings.tv_mode = 0;
+        vi_vsync_tick();
+        CHECK(kev(g_hle.vi.hotplug)->signaled && kev(g_hle.vi.mode_changed)->signaled);
+    }
 
     /* the native window: a parcel with one flattened binder, id 1 */
     memset(&name, 0, sizeof name);
@@ -316,6 +338,21 @@ int main(void) {
         memset(g_mem + 0x1000, 0xcc, 0x100);
         CHECK(nn_visrv_sf_IApplicationDisplayService_CreateStrayLayer(NULL, 0, 0, small, &layer, &size) == 0);
         CHECK(size == 0x3c && g_mem[0x1000] == 0xcc);
+    }
+
+    /* IManagerDisplayService 6002, SetLayerVisibility: Minecraft calls it at boot. The runtime has one layer and
+       always presents it, so the command succeeds and changes nothing */
+    {
+        SvcObj* manager = nn_visrv_sf_IManagerDisplayService_new();
+        IpcCtx c;
+        u8 raw[16];
+        memset(raw, 0, sizeof raw);
+        memset(&c, 0, sizeof c);
+        c.cmd = 6002;
+        c.raw = raw;
+        c.raw_size = sizeof raw;
+        CHECK(manager->dispatch(manager, &c) == 0 && c.out_size == 0);
+        svcobj_unref(manager);
     }
 
     printf("vi_service: %u checks passed\n", test_checks);

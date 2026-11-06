@@ -95,6 +95,7 @@ enum {
     SPV_OP_CONSTANT_FALSE = 42,
     SPV_OP_CONSTANT = 43,
     SPV_OP_CONSTANT_COMPOSITE = 44,
+    SPV_OP_CONSTANT_NULL = 46,
     SPV_OP_FUNCTION = 54,
     SPV_OP_FUNCTION_PARAMETER = 55,
     SPV_OP_FUNCTION_END = 56,
@@ -221,6 +222,8 @@ enum {
     SPV_OP_GROUP_NON_UNIFORM_BALLOT = 339,
     SPV_OP_GROUP_NON_UNIFORM_SHUFFLE = 345,
     SPV_OP_GROUP_NON_UNIFORM_U_MIN = 354,
+    SPV_OP_GROUP_NON_UNIFORM_QUAD_BROADCAST = 365,
+    SPV_OP_GROUP_NON_UNIFORM_QUAD_SWAP = 366,
     SPV_OP_READ_CLOCK_KHR = 5056,
     SPV_OP_DEMOTE_TO_HELPER_INVOCATION = 5380,
     SPV_OP_IS_HELPER_INVOCATION = 5381
@@ -245,6 +248,7 @@ enum {
     SPV_DECORATION_FLAT = 14,
     SPV_DECORATION_PATCH = 15,
     SPV_DECORATION_INVARIANT = 18,
+    SPV_DECORATION_NON_WRITABLE = 24,
     SPV_DECORATION_LOCATION = 30,
     SPV_DECORATION_COMPONENT = 31,
     SPV_DECORATION_BINDING = 33,
@@ -284,11 +288,13 @@ enum {
     SPV_CAPABILITY_IMAGE_BUFFER = 47,
     SPV_CAPABILITY_IMAGE_QUERY = 50,
     SPV_CAPABILITY_TRANSFORM_FEEDBACK = 53,
+    SPV_CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT = 55,
     SPV_CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT = 56,
     SPV_CAPABILITY_GROUP_NON_UNIFORM = 61,
     SPV_CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC = 63,
     SPV_CAPABILITY_GROUP_NON_UNIFORM_BALLOT = 64,
     SPV_CAPABILITY_GROUP_NON_UNIFORM_SHUFFLE = 65,
+    SPV_CAPABILITY_GROUP_NON_UNIFORM_QUAD = 68,
     SPV_CAPABILITY_SHADER_LAYER = 69,
     SPV_CAPABILITY_DRAW_PARAMETERS = 4427,
     SPV_CAPABILITY_DENORM_FLUSH_TO_ZERO = 4465,
@@ -363,6 +369,7 @@ uint32_t spv_emit_clip_distance_output(SpvEmitter* e, uint32_t f32_type, uint32_
 uint32_t spv_emit_output_element_pointer(SpvEmitter* e, uint32_t f32_type, uint32_t array, uint32_t index);
 void spv_emit_image_query_capability(SpvEmitter* e);
 void spv_emit_subgroup_capabilities(SpvEmitter* e);
+void spv_emit_subgroup_quad_capability(SpvEmitter* e);
 void spv_emit_image_gather_extended_capability(SpvEmitter* e);
 void spv_emit_entry_str(SpvEmitter* e, SpvShaderStage stage, uint32_t function, const char* name,
                         const uint32_t* interfaces, size_t interface_count);
@@ -425,8 +432,9 @@ uint32_t spv_emit_uniform_vec4_array(SpvEmitter* e, uint32_t vec4_type, uint32_t
                                      uint32_t* component_pointer_type);
 uint32_t spv_emit_uniform_component(SpvEmitter* e, uint32_t pointer_type, uint32_t buffer, uint32_t member,
                                     uint32_t element, uint32_t component, uint32_t component_type);
+/* a push constant block: a vec4 at offset, then a 16-byte member of second_type unless it is 0 */
 uint32_t spv_emit_push_vec4(SpvEmitter* e, uint32_t vec4_type, uint32_t f32_type, uint32_t offset,
-                            uint32_t* component_pointer_type);
+                            uint32_t second_type, uint32_t* component_pointer_type);
 uint32_t spv_emit_push_component_f32(SpvEmitter* e, uint32_t pointer_type, uint32_t block, uint32_t member,
                                      uint32_t component, uint32_t f32_type);
 uint32_t spv_emit_output_vec4(SpvEmitter* e, uint32_t vec4_type, uint32_t location);
@@ -535,11 +543,17 @@ uint32_t spv_emit_select(SpvEmitter* e, uint32_t result_type, uint32_t condition
    when the module preserves signed zeros (SignedZeroInfNanPreserve), else on its bits */
 uint32_t spv_emit_flush_subnormal(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, uint32_t bool_type, uint32_t glsl,
                                   uint32_t value, int signed_zeros);
+/* a 32-bit float saturated as the console's .SAT does it: clamped to [0, 1], and +0 for a NaN */
+uint32_t spv_emit_saturate(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, uint32_t bool_type, uint32_t glsl,
+                           uint32_t value);
 uint32_t spv_emit_vec4_extract(SpvEmitter* e, uint32_t component_type, uint32_t vector, uint32_t component);
 uint32_t spv_emit_subgroup_ballot(SpvEmitter* e, uint32_t vec4_type, uint32_t u32_type, uint32_t predicate);
 uint32_t spv_emit_subgroup_umin_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value);
 void spv_emit_subgroup_arithmetic_capability(SpvEmitter* e);
 uint32_t spv_emit_subgroup_shuffle_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value, uint32_t lane);
+/* value from a lane of the invocation's quad: the lane (0-3) when swap is 0, else the neighbour across direction (0
+   horizontal, 1 vertical, 2 diagonal); lane and direction are constants. Helper invocations take part */
+uint32_t spv_emit_subgroup_quad_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value, int swap, uint32_t operand);
 uint32_t spv_emit_vec4_insert(SpvEmitter* e, uint32_t vec4_type, uint32_t vector, uint32_t component_value,
                               uint32_t component);
 uint32_t spv_emit_vec4_construct(SpvEmitter* e, uint32_t vec4_type, const uint32_t components[4]);
@@ -625,6 +639,9 @@ void spv_emit_member_decorate(SpvEmitter* e, uint32_t type, uint32_t member, uin
 /* a module-scope variable of type (the pointer is made here); an Input or Output one is kept in interface, the
    entry point's */
 uint32_t spv_emit_variable(SpvEmitter* e, uint32_t storage, uint32_t type);
+/* a Private (or Output) one that starts as zeros: a variable without an initializer holds undefined values until
+   written, which drivers give differently */
+uint32_t spv_emit_variable_zeroed(SpvEmitter* e, uint32_t storage, uint32_t type);
 /* a decorated resource: a Uniform block or a UniformConstant image or sampler at set and binding */
 uint32_t spv_emit_resource(SpvEmitter* e, uint32_t storage, uint32_t type, uint32_t set, uint32_t binding);
 /* an Input or Output at a location, or a built-in */

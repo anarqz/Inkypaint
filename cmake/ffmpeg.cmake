@@ -6,31 +6,31 @@
 # with FFmpeg's own configure and make, which it has instead of a CMake build. NVDEC's VP9 jobs need a change to its VP9
 # decoder (cmake/ffmpeg-vp9-nvdec.patch), so it builds from a patched copy of the release in the build tree. Only the
 # decoders NVDEC handles are in (H.264, VP8, VP9), Opus for hwopus (FFmpeg's Opus decoder resamples its SILK layer with
-# libswresample, which is why that library is in), and for the Vita AAC, ATRAC9, the MP4 demuxer and H.264's Annex B
-# filter: no programs, other formats, filters, devices, network or autodetected system libraries, so the result needs
-# nothing but libc and builds the same everywhere. All of it is LGPL (no --enable-gpl). It needs a POSIX shell and make
-# (gmake on the BSDs), and NASM for the x86-64 assembly. macOS and iOS build it with Xcode's Clang and SDK
-# (cmake/apple.cmake), iOS as a cross build. This file is included into the top-level scope: its variables carry the
-# snx_ffmpeg_ prefix.
-set(snx_ffmpeg_src "${CMAKE_BINARY_DIR}/_deps/ffmpeg-patched")
-set(snx_ffmpeg_prefix "${CMAKE_BINARY_DIR}/ffmpeg")
+# libswresample, which is why that library is in), for the 3DS DSP's AAC, and for the Vita AAC, ATRAC9, the MP4 demuxer
+# and H.264's Annex B filter: no programs, other formats, filters, devices, network or autodetected system libraries, so
+# the result needs nothing but libc and builds the same everywhere. All of it is LGPL (no --enable-gpl). It needs a
+# POSIX shell and make (gmake on the BSDs), and NASM for the x86-64 assembly. macOS and iOS build it with Xcode's Clang
+# and SDK (cmake/apple.cmake), iOS as a cross build. This file is included into the top-level scope: its variables carry
+# the snx_ffmpeg_ prefix.
+set(snx_ffmpeg_src "${PROJECT_BINARY_DIR}/_deps/ffmpeg-patched")
+set(snx_ffmpeg_prefix "${PROJECT_BINARY_DIR}/ffmpeg")
 # FFmpeg's configure stops on a source path with a space in it, which would only show at build time
 if(snx_ffmpeg_src MATCHES "[ \t]")
     message(FATAL_ERROR "FFmpeg can't be built from a path with spaces in it (${snx_ffmpeg_src}). Use a build folder "
                         "whose path has none. FFmpeg is required by the NX runtime.")
 endif()
-set(snx_ffmpeg_patch "${CMAKE_SOURCE_DIR}/cmake/ffmpeg-vp9-nvdec.patch")
+set(snx_ffmpeg_patch "${PROJECT_SOURCE_DIR}/cmake/ffmpeg-vp9-nvdec.patch")
 file(SHA256 "${snx_ffmpeg_patch}" snx_ffmpeg_patch_sha256)
 set(snx_ffmpeg_patched libavcodec/vp9.c 459e8ca79e45680c98ba70ac574172e2389b177c6d19e5466fa63c3f0ff652e1)
 if(CMAKE_C_BYTE_ORDER STREQUAL "BIG_ENDIAN")
     # the H.264 decoder's byte swaps, which only a big-endian host's build calls
-    set(snx_ffmpeg_be_patch "${CMAKE_SOURCE_DIR}/cmake/ffmpeg-h264-bigendian.patch")
+    set(snx_ffmpeg_be_patch "${PROJECT_SOURCE_DIR}/cmake/ffmpeg-h264-bigendian.patch")
     file(SHA256 "${snx_ffmpeg_be_patch}" snx_ffmpeg_be_patch_sha256)
     list(APPEND snx_ffmpeg_patch "${snx_ffmpeg_be_patch}")
     string(APPEND snx_ffmpeg_patch_sha256 " ${snx_ffmpeg_be_patch_sha256}")
     list(APPEND snx_ffmpeg_patched configure f718d0d3a53e6f905299f21938d2f22332a9046f43c6f94dfc867efdfcc0ecef)
 endif()
-include("${CMAKE_SOURCE_DIR}/cmake/patched_copy.cmake")
+include("${PROJECT_SOURCE_DIR}/cmake/patched_copy.cmake")
 snx_patched_copy(SOURCE "${FFmpeg_SOURCE_DIR}" DEST "${snx_ffmpeg_src}" PATCHES ${snx_ffmpeg_patch}
                  FILES ${snx_ffmpeg_patched})
 # sh before bash: on Windows a bash.exe in System32 is WSL's launcher, and w64devkit's sh is the one to use
@@ -124,11 +124,6 @@ if(SNX_TARGET_FLAGS)
     list(APPEND snx_ffmpeg_args "--extra-cflags=${snx_ffmpeg_target_flags}"
          "--extra-ldflags=${snx_ffmpeg_target_flags} ${snx_ffmpeg_target_ldflags}")
 endif()
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ppc64|ppc64le|powerpc64|powerpc64le)$")
-    # configure's name for both byte orders (cmake/cross.cmake's SNX_PPC64_CPU); its AltiVec and VSX code is chosen
-    # by --cpu
-    list(APPEND snx_ffmpeg_args --cpu=${SNX_PPC64_CPU})
-endif()
 if(CMAKE_CROSSCOMPILING)
     # configure builds a few helper programs for the machine doing the build, which needs its own C compiler
     include("${CMAKE_CURRENT_LIST_DIR}/host_cc.cmake")
@@ -167,7 +162,7 @@ else()
         SOURCE_DIR "${snx_ffmpeg_src}"
         # configure leaves a src link to its source there: a tree that built the release's own folder before would
         # keep compiling that one
-        BINARY_DIR "${CMAKE_BINARY_DIR}/ffmpeg-build-patched"
+        BINARY_DIR "${PROJECT_BINARY_DIR}/ffmpeg-build-patched"
         INSTALL_DIR "${snx_ffmpeg_prefix}"
         CONFIGURE_COMMAND "${SNX_FFMPEG_SH}" "${snx_ffmpeg_src}/configure" --prefix=${snx_ffmpeg_prefix}
                           ${snx_ffmpeg_args}
@@ -197,7 +192,7 @@ else()
     ExternalProject_Add_Step(ffmpeg_build private
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${snx_ffmpeg_prefix}/private"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different config.h "${snx_ffmpeg_prefix}/private/config.h"
-        WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/ffmpeg-build-patched"
+        WORKING_DIRECTORY "${PROJECT_BINARY_DIR}/ffmpeg-build-patched"
         BYPRODUCTS "${snx_ffmpeg_prefix}/private/config.h"
         DEPENDEES build
         DEPENDERS install)

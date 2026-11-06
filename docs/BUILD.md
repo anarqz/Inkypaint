@@ -123,11 +123,15 @@ sudo pacman -Syu --needed base-devel git cmake ninja clang llvm nasm perl pkgcon
 
 ### FreeBSD
 
-FreeBSD provides Clang in the base system. Install the remaining tools and the SDL3 package:
+FreeBSD provides Clang in the base system. Install the remaining tools, the SDL3 package, and libusb, which SDL's
+HIDAPI loads at run time to read controllers (an Xbox pad is only read that way):
 
 ```sh
-sudo pkg install git cmake ninja gmake nasm perl5 pkgconf python3 sdl3 llvm
+sudo pkg install git cmake ninja gmake nasm perl5 pkgconf python3 sdl3 llvm libusb
 ```
+
+The build uses that `sdl3` package by default (`SNX_SYSTEM_SDL3`, see [SDL3 troubleshooting](#sdl3-troubleshooting));
+pass `-DSNX_SYSTEM_SDL3=OFF` for CPM's pinned SDL3 source build instead.
 
 ### Configure and build
 
@@ -142,6 +146,11 @@ cmake --preset default -B build && cmake --build build
 On all platforms, CPM first looks for a compatible SDL3 development package (3.4.18 or newer) through
 `SDL3Config.cmake`. If none is found, CPM downloads and builds the SHA-256-pinned SDL3. The fallback is static, so no separate SDL3 runtime
 installation is needed. It still needs your platform's window-system development libraries.
+
+- `SNX_SYSTEM_SDL3=ON` (the default on FreeBSD) takes the system's package from `find_package` whatever its version,
+  needing only 3.4.16, the version every SDL call in the tree is in, and never downloads. FreeBSD's ports `sdl3`
+  (3.4.16) is older than the pin, so without it CPM's version check builds SDL3 from source. `SNX_SYSTEM_SDL3=OFF`
+  keeps the pinned build everywhere.
 
 - An old checkout showing `Could not find a package configuration file provided by SDL3` needs either
   the SDL3 **development** package or this updated fallback. Pull the latest checkout and configure again.
@@ -162,7 +171,9 @@ installation is needed. It still needs your platform's window-system development
   an SDL mapping in `gamecontrollerdb.txt`, as described in [USAGE](USAGE.md). If no joystick appears on Linux,
   check whether `/dev/input/event*` is readable and whether udev marks its event node `ID_INPUT_JOYSTICK=1`.
   The supplied `dist/72-scarletnx-input.rules` grants seat access to recognized joystick event nodes and to the
-  hidraw nodes of the console's controllers. Other HIDAPI controllers may need their vendor's own udev rule. If
+  hidraw nodes of the console's controllers. Other HIDAPI controllers may need their vendor's own udev rule. On
+  FreeBSD the gamepad comes from HIDAPI over libusb or `/dev/uhid*`, never from `/dev/input/event*`: a pad `xb360gp(4)`,
+  `hgame(4)` or `webcamd` claimed is invisible to SDL. See [USAGE](USAGE.md) for the access rules and the packages. If
   the gamepad opens but sends no input, compare the log's controller name and GUID with its mapping and test its
   event node with `evtest`.
 
@@ -195,12 +206,11 @@ brew install cmake ninja
    Homebrew's LLVM also works (`brew install llvm`). Pass `-DSNX_LLVM_CONFIG="$(brew --prefix llvm)/bin/llvm-config"`
    to the configure step below in place of `-DLLVM_DIR`.
 
-2. **Configure, build and install:**
+2. **Configure and build:**
 
    ```sh
    cmake --preset macos -DLLVM_DIR=$HOME/apple-llvm/macos/lib/cmake/llvm
    cmake --build --preset macos
-   cmake --install build/macos --prefix stage
    # -> build/macos/{scarletnx,snx-shaderc}
    ```
 
@@ -210,14 +220,16 @@ brew install cmake ninja
 3. **The app** (optional), for a double-clickable `ScarletNX.app` that carries its own MoltenVK:
 
    ```sh
-   scripts/apple-app.sh macos stage out <moltenvk>   # out/ScarletNX.app
+   cmake build/macos -DSNX_MOLTENVK=<moltenvk>
+   cpack --config build/macos/CPackConfig.cmake -B out   # out/ScarletNX-macos-arm64.zip
    ```
 
    `<moltenvk>` is the extracted `MoltenVK-macos.tar` of the
    [Ryujinx MoltenVK release](https://github.com/V380-Ori/Ryujinx.MoltenVK/releases) that
    `scripts/package-launcher.sh` locates for the inkypaint app. **Do not leave it out.** Without it the
    app has no MoltenVK, and on a Mac without Homebrew's it stops at startup with
-   `SDL could not open a Vulkan window: Failed to load Vulkan Portability library`.
+   `SDL could not open a Vulkan window: Failed to load Vulkan Portability library`. A game's folder gets the library
+   beside its copy of the runtime (`snx_deploy_runtime`), which is what the game's own process loads.
 
 CI's `macOS and iOS (arm64)` job builds the app on every push, and its zip, `ScarletNX-macos-arm64-<commit>.zip`,
 already has MoltenVK. The app is signed ad hoc, so a downloaded copy may need *Open* from the Finder's menu the first
@@ -320,13 +332,14 @@ matching `Game_code.so/.dll`, in the data folder's `recompiled/` ([USAGE](USAGE.
 CPM uses [pinned sources](../cmake/dependencies.cmake) and a shared `.cache/cpm` cache. Archive downloads are
 checked by SHA-256. Offline configuration needs the matching sources already in the cache. Cached sources stay unmodified: FFmpeg's patch goes on a copy in the build tree.
 With tests on (`BUILD_TESTING`, the default) and the runtime, libvpx's VP9 test vectors download there too ([tests](../tests/CMakeLists.txt)).
+The Switch runtime's shared font stand-ins download only when it is built ([SHARED_FONTS.md](SHARED_FONTS.md)).
 Override via CMake/env `CPM_SOURCE_CACHE`. SDL3 uses CPM's system-package discovery with a pinned static
 source fallback. Use `-DCPM_DOWNLOAD_SDL3=ON` to request the bundled source build.
 
-FFmpeg and OpenSSL build with their own configure and make, in each build tree. With `SNX_DEPS_CACHE` (CMake or env)
-naming a folder, a tree reuses a finished build there whose inputs match (source, configure line, compiler, C headers
-and the cmake file that builds it, see [deps_cache.cmake](../cmake/deps_cache.cmake)) and publishes the ones it
-builds, so other trees and branches skip both. A change to any input is a new folder; old ones are only left behind.
+FFmpeg, OpenSSL and jemalloc build with their own configure and make, in each build tree. With `SNX_DEPS_CACHE` (CMake
+or env) naming a folder, a tree reuses a finished build there whose inputs match (source, configure line, compiler, C
+headers and the cmake file that builds it, see [deps_cache.cmake](../cmake/deps_cache.cmake)) and publishes the ones
+it builds, so other trees and branches skip them. A change to any input is a new folder; old ones are only left behind.
 
 ## Build variants
 
@@ -342,6 +355,10 @@ cmake --preset default -B build -DSNX_FFMPEG_ASM=OFF && cmake --build build
 - `-DSNX_FFMPEG_ASM=OFF`: omit x86-64 NASM assembly; slower FFmpeg decoding.
 - `-DCPM_DOWNLOAD_SDL3=ON`: build the pinned SDL3 instead of using a system SDL3 development package.
 - `-DSNX_DEPLOY=OFF`: disable runtime deployment.
+- `-DSNX_JEMALLOC=OFF`: keep the C library's malloc in `scarletnx` instead of the pinned jemalloc (default ON on Linux,
+  FreeBSD, macOS and Android, where it goes into the driver's executable `libscarletnx-run.so` that runs recompiles;
+  refused elsewhere and with `SNX_TEST_SANITIZERS`). A recompile's LLVM threads spend less time in malloc with
+  jemalloc.
 - `-DSNX_TRACY=ON`: build the runtime with the pinned Tracy profiler client (default OFF). For development builds
   only; not available on iOS. It turns `SNX_DEPLOY` off, since the profiling runtime must not be copied over a
   game; the `tracy` preset sets both. See [profiling](DEVELOPMENT.md#profiling).
@@ -349,14 +366,16 @@ cmake --preset default -B build -DSNX_FFMPEG_ASM=OFF && cmake --build build
   tree's driver uses). `SNX_GAMES_DIR`, its name before, is still taken while it is empty, said as it configures. A
   tree whose value is the checkout's `games/`, the default before, is set back to empty.
 - `-DCPM_SOURCE_CACHE=/path`: override source-download cache.
-- `-DSNX_DEPS_CACHE=/path`: reuse and publish finished FFmpeg and OpenSSL builds there (default: the environment's
-  `SNX_DEPS_CACHE`, else none).
+- `-DSNX_DEPS_CACHE=/path`: reuse and publish finished FFmpeg, OpenSSL and jemalloc builds there (default: the
+  environment's `SNX_DEPS_CACHE`, else none).
 - `-DSNX_BUILD_NX=OFF`: omit the Switch runtime (default ON).
 - `-DSNX_BUILD_GUI=OFF`: omit the SDL3 launcher. The default is ON when `SNX_BUILD_NX` is on and `SNX_TOOLS_ONLY`
   is not, OFF otherwise.
 - `-DSNX_TOOLS_ONLY=ON`: build the extraction/recompilation driver without the runtime, see below (default OFF).
 - `-DSNX_RECOMPILER_SHARED=ON`, `-DSNX_RECOMPILER_INSTALL=ON`: also build the recompiler as a shared library, and
   install the library, see [LIBRARY.md](LIBRARY.md) (defaults OFF and the value of `SNX_TOOLS_ONLY`).
+- `-DSNX_BUILD_TESTING=OFF`: leave the tests out whatever `BUILD_TESTING` says. ON by default when ScarletNX is the
+  top-level project, OFF when another project adds it with CPM or `add_subdirectory` ([LIBRARY.md](LIBRARY.md)).
 
 Test options, read when `BUILD_TESTING` is on (CTest's default), all OFF by default:
 
@@ -365,6 +384,8 @@ Test options, read when `BUILD_TESTING` is on (CTest's default), all OFF by defa
   CI's `Linux (x86_64, ASan + UBSan)` job runs the tests this way, with `LSAN_OPTIONS=use_stacks=0:use_registers=0`
   so the leak check finds the same leaks on every machine.
 - `-DSNX_TEST_VULKAN=ON`: add the offscreen Vulkan integration tests, see below.
+- `-DSNX_TEST_EDENPROBE=/path/to/edenprobe.nro`: add `edenprobe_vk_memory_1` and `edenprobe_vk_memory_2`, which run
+  edenprobe as CI does against its baseline, with guest buffers copied and read in place (docs/EDENPROBE.md).
 - `-DSNX_TEST_VP9_VECTORS=ON`: add the `nvdec_vp9_*` tests, which run NVDEC's VP9 jobs on libvpx's test vectors;
   configure downloads the 32 files from the WebM project into `CPM_SOURCE_CACHE` once. CI's Linux, ASan, Windows and
   macOS jobs run them.
@@ -398,7 +419,8 @@ ctest --test-dir build/headless-vk -R vulkan_headless --output-on-failure
 
 The test uses synthetic pixels, not a game. It checks offscreen submissions, frame recycling, cropping,
 readback hashes and PPM contents without WSI. Validation requires the Khronos validation layer to be installed.
-`SNX_TEST_VULKAN` is off by default so ordinary unit tests do not require an ICD.
+It takes the runtime's settings as `--KEY=VALUE` (`--vk_memory=2`, `--memory_traps=2`) and stops on any
+other argument. `SNX_TEST_VULKAN` is off by default so ordinary unit tests do not require an ICD.
 
 A cross-built driver extracts too: hactool is part of it. The recompiler still requires LLVM development
 files for the target. `SNX_LLVM_CONFIG` must run on the build machine and describe that target installation,
@@ -459,5 +481,16 @@ and with `SNX_SYSROOT` set it cross-builds for another architecture. `SNX_A64_DI
 
 inkypaint's Linux package is a portable `.tar.gz`, rather than the upstream AppImage. use
 `scripts/package-linux.sh` for that. the removed console and Linux ABI drivers aren't built by this fork.
+`scarletnx` is every driver the build has (`src/multicall`): each driver is a library with no `main` of its own,
+and the program, whichever drivers are on (`SNX_BUILD_NX` among them), runs the one its name says, so LLVM, SDL and
+the code the drivers share are in it once. `scarletnx-switch`, `scarletnx-3ds`, `scarletnx-vita`, `scarletnx-gnuabi`
+and `scarletnx-agb` are links to it on Linux and macOS, made in the build folder and installed. Windows, whose zips
+keep no links, installs `scarletnx.exe` alone, which takes a driver's name as its first argument
+(`scarletnx.exe scarletnx-3ds ...`, how the launcher runs them); its build folder has hard links of those names, for
+the tests. Android's and iOS's apps start the program their own way.
+
+[Nightly AppImages](https://github.com/scarletnx/nightly/releases/latest), x86_64 and aarch64 · [Launch](USAGE.md).
+
+A pull request's own builds are linked from a comment on it once CI has built them.
 
 [Licenses/credits](CREDITS.md) · [Architecture](ARCHITECTURE.md) · [Roadmap](ROADMAP.md).

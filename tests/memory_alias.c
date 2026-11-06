@@ -3,16 +3,26 @@
 /* Views of guest memory through the alias pool, with the real POSIX platform layer (memfd, userfaultfd write
    tracking): MapMemory's view and its source, code memory's owner and slave, ldr:ro's code view and shared memory are
    the same pages; the pool gives everything back; write tracking keeps working over remapped ranges. Skips (77)
-   where the host has no pool */
+   where the host has no pool. --copies runs the same calls with alias_pool=0, as Windows has them: views are
+   copies, and a flush of a line written through one copies it back into the code. --nce checks the write tracking in
+   NCE's layout, as on Android: g_mem 0, the guest's addresses the host's, moved up from 64 GiB */
 #include "nx/hle/kernel/kernel_int.h"
+#include "nx/runtime/nce/nce.h"
 #include "nx/hle/hle.h"
 #include "nx/gpu/gpu.h"
 #include "nx/runtime/clock.h"
+#include "nx/runtime/ini.h"
+#include "snx_settings.h"
 #include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#endif
 
 #define MIB (1ull << 20)
 static unsigned checks;
@@ -39,6 +49,13 @@ void fatal(const char* fmt, ...) {
     abort();
 }
 void log_crash_mode(void) {}
+/* nce.c, whose NCE no game here is of: mem.c's reservation asks it first, and the crash handler gives it the
+   signal's context */
+int nce_wanted(void) { return 0; }
+void nce_crash_context(const void* context, const void* fault) {
+    (void)context;
+    (void)fault;
+}
 void crash_report(void* host_pc, void* fault, int sig) {
     (void)host_pc;
     (void)fault;
@@ -81,8 +98,15 @@ KObj* h_get_ref(u32 h, int type) {
     return test_handle;
 }
 void kobj_ref(KObj* o) { o->refs++; }
+/* the destroys of the types svc_mem.c makes, as kernel.c's kobj_destroy picks them */
 void kobj_unref(KObj* o) {
-    if (!--o->refs && o->destroy) o->destroy(o);
+    if (--o->refs) return;
+    if (o->type == KO_SHMEM)
+        kshmem_destroy(o);
+    else if (o->type == KO_TMEM)
+        tmem_destroy(o);
+    else if (o->type == KO_CODEMEM)
+        kcodemem_destroy(o);
 }
 
 static u32 state(u64 a) {
@@ -209,7 +233,7 @@ static void test_code_memory(void) {
     gw32(owner + 0x10000 + 4, 0x22);
     CHECK(gr32(slave + 4) == 0x22);
     CHECK(svc_codemem_control(o, 0, owner, 0x4000, PERM_RW) == R_BADSTATE);
-    o->destroy(o);
+    kcodemem_destroy(o);
     CHECK(mem_pool_used() == 0 && state(owner + 0x10000) == MS_FREE && state(slave) == MS_FREE);
     mem_query(src, &b);
     CHECK(b.perm == PERM_RW && b.attr == 0 && b.pool == 0);
@@ -237,6 +261,39 @@ static void test_code_view(void) {
     mem_query(m.bss, &b);
     CHECK(b.perm == PERM_RW && b.attr == 0 && b.pool == 0);
     check_tracking(m.source, 0x3000);
+}
+
+/* MapProcessMemory on a host without the pool (Windows, or alias_pool=0): the view is a copy, and a mod that
+   keeps it mapped writes its hook pool through the RW bytes and flushes the line it wrote (IC IVAU). The flush must
+   copy the line back into the code before the runtime compiles it, as a host with the pool gets for free */
+static void test_process_memory_copies(void) {
+    KObj process = {0};
+    u64 src = HEAP_BASE + 0x1000, dst = STACK_BASE + 0x20000, code;
+    int i;
+    process.type = KO_PROCESS;
+    process.refs = 1;
+    test_handle = &process;
+    CHECK(mem_map(src, 0x2000, MS_CODE, PERM_RX) == 0);
+    memset(GP(src), 0, 0x2000); /* the module's hook pool, zeros until the mod writes it */
+    CHECK(svc_map_process_memory(dst, 0x1234, src, 0x2000) == 0);
+    CHECK(state(dst) == MS_SHAREDCODE && state(src) == MS_CODE);
+    CHECK(gr32(dst) == 0 && gr32(src) == 0);
+    gw32(dst + 0x40, 0xD65F03C0); /* a trampoline, through the writable view */
+    CHECK(gr32(src + 0x40) == 0); /* the view is a copy here */
+    CHECK(svc_code_line(dst + 0x40, &code) == 1 && code == src + 0x40);
+    CHECK(gr32(src + 0x40) == 0xD65F03C0);
+    CHECK(svc_code_line(dst + 0x40, &code) == 0); /* the snapshot has it now */
+    /* a patcher flushes the code address, not the view */
+    gw32(dst + 0x100, 0xD503201F);
+    CHECK(svc_code_line(src + 0x100, &code) == 1 && code == src + 0x100);
+    CHECK(gr32(src + 0x100) == 0xD503201F);
+    /* a line the view didn't write is no change */
+    for (i = 0; i < 0x2000; i += 0x40)
+        if (i != 0x40 && i != 0x100) CHECK(svc_code_line(src + (u64)i, &code) == 0);
+    CHECK(svc_unmap_process_memory(dst, 0x1234, src, 0x2000) == 0);
+    CHECK(state(dst) == MS_FREE && gr32(src + 0x40) == 0xD65F03C0 && gr32(src + 0x100) == 0xD503201F);
+    CHECK(mem_unmap(src, 0x2000) == 0);
+    test_handle = NULL;
 }
 
 /* shared memory: the service's pointer and every guest mapping are the same pages */
@@ -288,7 +345,7 @@ static void test_pool_full(u64 info) {
     CHECK(info_attr_perm(info, src, &perm) == 0 && perm == PERM_RW);
     s = kshmem_new(0x2000, "copy");
     CHECK(s && !s->pool && kshmem_ptr(s) == s->host);
-    s->o.destroy(&s->o);
+    kshmem_destroy(&s->o);
     CHECK(svc_map_memory(dst, src, 0x1000) == 0 && mem_pool_used() == 0x1000); /* what fits */
     CHECK(svc_unmap_memory(dst, src, 0x1000) == 0 && mem_pool_used() == 0);
     g_pool_size = keep;
@@ -307,7 +364,7 @@ static void test_cycles(void) {
         CHECK(gr32(dst + (u64)(i & 7) * 0x10000) == (u32)i);
         CHECK(svc_unmap_memory(dst + (u64)(i & 7) * 0x10000, src, 0x8000) == 0);
         s = kshmem_new(0x1000, "cycle");
-        s->o.destroy(&s->o);
+        kshmem_destroy(&s->o);
     }
     CHECK(mem_pool_used() == 0 && count_fds() == fds);
     CHECK(count_maps() <= maps + 2);
@@ -315,10 +372,123 @@ static void test_cycles(void) {
     check_tracking(HEAP_BASE, 0x3000); /* the heap's own pages beside it */
 }
 
-int kobj_never_signaled(KObj* o) {
-    (void)o;
+#if defined(__linux__)
+/* a buffer a GPU would share (an AHardwareBuffer's on Android), a memfd here, and another view of its pages */
+static int buffer(u64 size, u8** view) {
+    int fd = (int)syscall(SYS_memfd_create, "snx-test-gpu", 1u /* MFD_CLOEXEC */);
+    CHECK(fd >= 0 && ftruncate(fd, (off_t)size) == 0);
+    *view = (u8*)mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(*view != (u8*)MAP_FAILED);
+    return fd;
+}
+static u8 fill(u64 i) { return (u8)(i * 7 + 3); }
+/* Guest memory moved to a buffer's pages (mem_migrate, as gpu/vk/uma.c moves it where the GPU can't import host
+   memory) and back: the same bytes at the same addresses, one memory with the buffer's other view while moved, moved on
+   from one buffer into a bigger one, back in the reservation's own pages; a part unmapped while moved reads zero when
+   mapped again and the buffer keeps its bytes; only the guest's data on the reservation's own pages moves, and write
+   tracking keeps working over all of it */
+static void test_migrate(void) {
+    const u64 a = HEAP_BASE + 32 * MIB, size = MIB, src = HEAP_BASE + MIB, dst = STACK_BASE + 0x200000;
+    u8 *v1, *v2;
+    int f1 = buffer(size, &v1), f2 = buffer(2 * size, &v2), zero = 1;
+    CHECK(mem_map(a, 2 * size, MS_NORMAL, PERM_RW) == 0);
+    u8* g = GP(a);
+    for (u64 i = 0; i < 2 * size; i++) g[i] = fill(i);
+    CHECK(mem_movable(a, 2 * size) && !mem_movable(a, 2 * size + 0x1000) && !mem_movable(a + 0x800, 0x1000));
+    CHECK(mem_migrate(a, size, f1) == 0);
+    for (u64 i = 0; i < size; i += 4093) CHECK(v1[i] == fill(i) && g[i] == v1[i]);
+    g[100] = 0x77;
+    v1[200] = 0x55;
+    CHECK(v1[100] == 0x77 && g[200] == 0x55);
+    check_tracking(a, size);
+    /* the first megabyte moves on from f1's pages, with the second from the reservation's */
+    CHECK(mem_migrate(a, 2 * size, f2) == 0);
+    CHECK(v2[100] == 0x77 && v2[200] == 0x55 && v2[size + 5] == fill(size + 5));
+    g[300] = 0x11;
+    CHECK(v2[300] == 0x11 && v1[300] != 0x11);
+    /* a part unmapped: fresh pages when mapped again, the buffer keeps its bytes, the rest stays moved */
+    CHECK(mem_unmap(a + size, 0x10000) == 0 && mem_map(a + size, 0x10000, MS_NORMAL, PERM_RW) == 0);
+    CHECK(g[size] == 0 && g[size + 0xFFFF] == 0 && v2[size] == fill(size));
+    g[size] = 0x22;
+    g[400] = 0x33;
+    CHECK(v2[size] != 0x22 && v2[400] == 0x33);
+    /* back in the reservation's own pages, each with its bytes */
+    CHECK(mem_unmigrate(a, 2 * size) == 0);
+    g[500] = 0x44;
+    CHECK(v2[500] != 0x44 && g[100] == 0x77 && g[300] == 0x11 && g[400] == 0x33 && g[size] == 0x22 &&
+          g[size + 0x10000] == fill(size + 0x10000));
+    check_tracking(a, 2 * size);
+    CHECK(mem_unmigrate(a, 2 * size) == 0); /* none moved */
+    /* moved, then unmapped: zero when mapped again, the buffer's bytes its own */
+    g[100] = 0x99;
+    CHECK(mem_migrate(a, size, f1) == 0 && mem_unmap(a, 2 * size) == 0 &&
+          mem_map(a, 2 * size, MS_NORMAL, PERM_RW) == 0);
+    for (u64 i = 0; i < 2 * size && zero; i += 512) zero = g[i] == 0;
+    CHECK(zero && v1[100] == 0x99);
+    /* moved, then the source of a view (MapMemory): its pages move on into the pool, which a move back leaves alone */
+    gw32(src, 0x600d);
+    CHECK(mem_migrate(src, 0x4000, f1) == 0 && svc_map_memory(dst, src, 0x4000) == 0 && gr32(dst) == 0x600d);
+    CHECK(mem_unmigrate(src, 0x4000) == 0);
+    gw32(src, 0x1234abcd);
+    CHECK(gr32(dst) == 0x1234abcd && snx_ld_le32(v1) == 0x600d); /* the buffer keeps what it had */
+    /* only the guest's data on the reservation's own pages: not past the mapped pages, not code, not the pool's */
+    CHECK(mem_migrate(a + 2 * size - 0x1000, 0x2000, f1) == MEM_BADSTATE);
+    CHECK(mem_map(a + 4 * size, 0x1000, MS_CODE, PERM_RX) == 0);
+    CHECK(!mem_movable(a + 4 * size, 0x1000) && mem_migrate(a + 4 * size, 0x1000, f1) == MEM_BADSTATE);
+    CHECK(!mem_movable(src, 0x4000) && mem_migrate(src, 0x4000, f1) == MEM_BADSTATE);
+    CHECK(svc_unmap_memory(dst, src, 0x4000) == 0);
+    CHECK(mem_unmap(a, 2 * size) == 0 && mem_unmap(a + 4 * size, 0x1000) == 0);
+    munmap(v1, (size_t)size);
+    munmap(v2, (size_t)(2 * size));
+    close(f1);
+    close(f2);
+}
+/* The renderer's placed windows (mem_set_placed) and the moves into a GPU's buffer never take the same window: a
+   window the renderer holds doesn't move, and the rest of a window with pages moved isn't offered to the renderer when
+   physical memory commits it (host pages then) */
+static u64 g_fake_held, g_fake_ask; /* the window the renderer holds; the one whose commits it counts */
+static u32 g_fake_asked;
+static int fake_commit(u64 a, u64 size) {
+    (void)size;
+    if ((a & ~(MEM_PLACED - 1)) == g_fake_ask) g_fake_asked++;
+    return -1;
+}
+static int fake_decommit(u64 a, u64 size) {
+    (void)a;
+    (void)size;
     return 0;
 }
+static int fake_held(u64 a, u64 size) { return g_fake_held && a < g_fake_held + MEM_PLACED && g_fake_held < a + size; }
+static int fake_view(u64 dst, u64 src, u64 size) {
+    (void)dst;
+    (void)src;
+    (void)size;
+    return -1;
+}
+static void test_migrate_placed(void) {
+    static const MemPlaced fake = {fake_commit, fake_decommit, fake_held, fake_view};
+    const u64 a = HEAP_BASE + 40 * MIB, p = (ALIAS_BASE + 0x4000000 + MEM_PLACED - 1) & ~(MEM_PLACED - 1);
+    u8* v;
+    int f = buffer(MIB, &v);
+    mem_set_placed(&fake);
+    CHECK(mem_map(a, 2 * MIB, MS_NORMAL, PERM_RW) == 0);
+    g_fake_held = a; /* the renderer's: it stays */
+    CHECK(!mem_movable(a, MIB) && mem_migrate(a, MIB, f) == MEM_BADSTATE);
+    g_fake_held = 0;
+    CHECK(mem_movable(a, MIB));
+    CHECK(mem_unmap(a, 2 * MIB) == 0);
+    g_fake_ask = p; /* half a window of physical memory, moved, then the other half committed */
+    CHECK(mem_map_physical(p, MIB, 1ull << 30) == 0 && g_fake_asked == 1);
+    CHECK(mem_migrate(p, MIB, f) == 0);
+    CHECK(mem_map_physical(p + MIB, MIB, 1ull << 30) == 0);
+    if (g_fake_asked != 1) fprintf(stderr, "placed: the renderer was offered a window with moved pages\n");
+    CHECK(g_fake_asked == 1);
+    CHECK(mem_unmap_physical(p, 2 * MIB) == 0);
+    mem_set_placed(NULL);
+    munmap(v, (size_t)MIB);
+    close(f);
+}
+#endif
 
 /* GPU-owned physical pages retain their normal guest state after moving into the alias pool. */
 static void test_physical_pool(void)
@@ -345,28 +515,80 @@ static void test_physical_pool(void)
 	CHECK(mem_unmap_physical(a, 0x4000) == 0);
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+    int copies = 0, nce = 0;
+    /* Debug settings as the runtime takes them, --key=value (--write_tracking=1: the tracking of hosts without Linux
+       6.7's); --copies runs the Windows path on a host that has a pool (alias_pool=0); --nce NCE's layout */
+    for (int i = 1; i < argc; i++) {
+        const char* eq = strchr(argv[i], '=');
+        char key[64];
+        if (!strcmp(argv[i], "--copies")) {
+            copies = 1;
+            g_settings.alias_pool = 0;
+            continue;
+        }
+        if (!strcmp(argv[i], "--nce")) {
+            nce = 1;
+            continue;
+        }
+        CHECK(!strncmp(argv[i], "--", 2) && eq && (size_t)(eq - argv[i] - 2) < sizeof key);
+        snprintf(key, sizeof key, "%.*s", (int)(eq - argv[i] - 2), argv[i] + 2);
+        CHECK(ini_find(g_debug_ini, key));
+        ini_read(ini_find(g_debug_ini, key), eq + 1);
+    }
     hle_init();
-    u64 info = STACK_BASE, off;
+    u64 info = STACK_BASE, off, mapped = 0, hole = 0;
     u8* p;
+    /* the address space as plat_posix.c reads it, which a host thread that cannot start logs: told on Linux and on
+       Apple's systems, every host's pages whatever their size */
+#if defined(__linux__) || defined(__APPLE__)
+    CHECK(plat_address_space(&mapped, &hole) && mapped > 0 && hole > 0);
+#else
+    CHECK(!plat_address_space(&mapped, &hole));
+#endif
     if (sysconf(_SC_PAGESIZE) != 4096) {
         printf("skipped: this host's pages are %ld bytes, and guest memory needs 4 KiB ones\n", sysconf(_SC_PAGESIZE));
         return 77;
     }
+    if (nce) {
+        /* Linux only (a reservation at an address), and not under ASan, whose shadow holds those addresses */
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
+        if (!mem_reserve_identity(64ull << 30)) {
+            printf("skipped: no 5 GiB from 64 GiB up are free in this process for NCE's layout\n");
+            return 77;
+        }
+        CHECK(mem_identity() && g_mem == NULL && mem_moved() >= 64ull << 30);
+#else
+        printf("skipped: NCE's layout is reserved at fixed addresses, which this build cannot take\n");
+        return 77;
+#endif
+    }
     mem_init();
+    if (copies) {
+        test_process_memory_copies();
+        CHECK(mapping_depth == 0);
+        printf("memory alias copies: %u checks passed\n", checks);
+        return 0;
+    }
     p = mem_pool_host(0x1000, &off);
     if (!p) {
         printf("skipped: no alias pool on this host (views are copies)\n");
         return 77;
     }
     mem_pool_host_free(p, off, 0x1000);
-    g_ww = plat_ww_scan(g_mem, 4096, on_written) == 0;
+    /* the runtime's probe (vk_written_since): in NCE's layout too, every host tracks writes but with write_tracking=2 */
+    g_ww = mem_ww_probe(on_written) == 0;
+    if (nce) CHECK(g_ww == (g_settings.write_tracking != 2));
     if (!g_ww) printf("written-page tracking unavailable here: not checking it\n");
     g_code_memory = 55 * MIB;
     g_main_stack_size = MIB;
     CHECK(svc_set_heap_size(2 * MIB) == 0);
     CHECK(mem_map(info, 0x1000, MS_STACK, PERM_RW) == 0);
     check_tracking(HEAP_BASE, 2 * MIB);
+    if (nce) { /* the tracking that the runtime's probe found, at the moved heap */
+        printf("memory alias in NCE's layout: %u checks passed%s\n", checks, g_ww ? "" : " (no write tracking)");
+        return 0;
+    }
     test_map_memory(info);
     test_code_memory();
     test_code_view();
@@ -374,6 +596,10 @@ int main(void) {
     test_pool_full(info);
     test_cycles();
     test_physical_pool();
+#if defined(__linux__)
+    test_migrate();
+    test_migrate_placed();
+#endif
     CHECK(mapping_depth == 0);
     if (g_ww) CHECK(plat_ww_scan(g_mem, AS_SIZE, on_written) == 0); /* tracking never went off */
     printf("memory alias: %u checks passed%s\n", checks, g_ww ? "" : " (no write tracking)");

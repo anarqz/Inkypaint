@@ -5,6 +5,15 @@
 For the inkypaint iPhone prototype and its default **signed, JIT-free AOT** path,
 see [inkypaint on iOS](IOS-INKYPAINT.md). The object-pack/JIT workflow below is the
 upstream optional on-device preparation path, not the new prototype's default.
+## Index
+
+* [The frontend](#the-frontend)
+  * [macOS](#macos)
+  * [iOS](#ios)
+  * [Running a game on iOS](#running-a-game-on-ios)
+  * [Installing from a Mac](#installing-from-a-mac)
+* [What is missing](#what-is-missing)
+* [Building](#building)
 
 Both build on a Mac with Xcode, for Apple silicon (arm64), with Xcode's Clang, and the CI builds both on every push
 (`.github/workflows/build.yml`). They are new. On a Mac, one game's module loads and runs as far as its title
@@ -19,21 +28,32 @@ same shape as Android's `MainActivity` and `src/gui/android.c`:
 - `src/gui/apple.m` (Objective-C) is the menu's side: the data folder, the game the menu plays, and the SDL window's
   `UIWindow` or `NSWindow` for the Swift to present over.
 - `dist/apple/Frontend.swift` (Swift) is the system's side, called from `apple.m` through `@_cdecl` functions: on iOS,
-  the document picker SDL lacks there and the share sheet; on macOS, the Finder showing the saved log.
+  the document picker SDL lacks there.
 
 ### macOS
 
 `ScarletNX.app` is the desktop program in a bundle: `scarletnx` in `Contents/MacOS`, the themes and the
 licenses in `Contents/share`, where an installed copy looks for them. It works as on Linux. The menu extracts and
 recompiles through the driver as a child process, with SDL's own file and folder dialogs. Its data folder is
-`~/Library/Application Support/scarletnx`. *Share Log* saves the log and selects it in a Finder window. The app is
-signed ad hoc, as Apple silicon runs no unsigned code. A copy from a download may need *Open* from the Finder's menu
-the first time.
+`~/Library/Application Support/scarletnx`. *Share Log* saves the logs' zip in the Logs folder's `share/` and opens it in
+the Finder. The app is signed ad hoc, as Apple silicon runs no unsigned code. A copy from a download may need *Open*
+from the Finder's menu the first time.
 
 The Vulkan driver is MoltenVK, Ryujinx's build of it ([V380-Ori/Ryujinx.MoltenVK](https://github.com/V380-Ori/Ryujinx.MoltenVK)),
 which carries the patches an emulator's pipelines need and mainline MoltenVK lacks. Both apps carry it in their
-`Frameworks`, where the runtime has SDL load it (`backend/sdl3.c`). The bare `scarletnx` outside the app uses the
-system's Vulkan loader instead (Homebrew's `molten-vk` and `vulkan-loader`).
+`Frameworks`, and a game's folder gets that library beside its copy of the runtime (`snx_deploy_runtime`), a second name
+where the disk allows one and a copy where it does not, as a read-only app image or one macOS translocated leaves. A
+game plays as `<data folder>/recompiled/<id>/<id>`, outside the bundle, where SDL's own search of
+`@executable_path/../Frameworks` reaches nothing. The runtime hands SDL the library its own folder holds
+(`backend/sdl3.c`), and a run with no window loads the same file without SDL's video. The bare `scarletnx` of a
+checkout has no library to deploy and no bundle around it, so it uses the system's Vulkan loader (Homebrew's
+`molten-vk` and `vulkan-loader`).
+
+The 3DS and the Vita's windows open through `common/gpu/vk/window.c`, which names the same library to SDL and takes
+its own entry points from it. One process must hold one copy of MoltenVK: a second copy's `MVKInstance` is a
+different type, so the surface call hands one copy's instance to the other's `vkGetInstanceProcAddr` and the process
+segfaults. That is what a Mac with Homebrew's `molten-vk` in the loader's ICD folders saw when volk took the system
+loader and SDL took the bundle's library.
 
 ### iOS
 
@@ -49,10 +69,13 @@ menu's driver:
   copied into it first. The thread has a 64 MiB stack, which LLVM's passes need.
 - **A game** runs in the app's process once the menu closes (`src/nx/runtime/entry.c`): the runtime starts once per
   process, so the app ends with the game.
-- **Share Log** opens the share sheet with `scarletnx.log`.
-- **Logs.** Everything the app prints goes to `logs/scarletnx-console.log` in its Documents, after a banner with the
-  device, the system and the limits the app has, and a fatal error is also written to `logs/scarletnx-error.log`. A
-  phone shows no console, so these are what to read when a run fails.
+- **Share Log** asks how, then saves `scarletnx-logs-<date>.zip` or `scarletnx.log` in `logs/share/` of its Documents
+  and opens that folder in the Files app, or opens `logs/`.
+- **Logs.** Everything the app prints goes to the day it starts on's `logs/scarletnx-console-<date>.log` in its
+  Documents (the 14 newest days kept), after a banner with the
+  device, the system and the limits the app has, with the menu's own lines ([GUI](GUI.md)), and a fatal error, the
+  menu's or a game's, is also written to `logs/scarletnx-error.log`. A phone shows no console, so these are what to read
+  when a run fails; Share Log sends both.
 
 The IPA is unsigned: AltStore, SideStore or a developer account signs it for the device (a Mac can too:
 [Installing from a Mac](#installing-from-a-mac)), with
@@ -97,7 +120,7 @@ A Mac still prepares a game the same way (`scarletnx -x "Game.nsp" --name Game`,
 `scarletnx -r work/Game --target ios --outdir recompiled`), and its `recompiled/<id>/` can be copied into the app.
 
 Limits found on an iPhone 14 Pro (iOS 26.6.1): without the paid extended-virtual-addressing entitlement the app has
-about 13 GiB of address space and about 3 GB of memory, so the runtime takes the largest free run it can (128 GiB
+about 13 GiB of address space and about 3 GB of memory, so the runtime takes the largest free run it can (512 GiB
 down to 5 GiB) and lays the guest out to fit, with no alias region below 12 GiB.
 
 ### Installing from a Mac
@@ -161,23 +184,23 @@ scripts/apple-llvm.sh ios ~/apple-llvm/ios
 macOS, then the app:
 
 ```sh
-cmake --preset macos -DLLVM_DIR=$HOME/apple-llvm/macos/lib/cmake/llvm
+cmake --preset macos -DLLVM_DIR=$HOME/apple-llvm/macos/lib/cmake/llvm -DSNX_MOLTENVK=$HOME/moltenvk-macos
 cmake --build --preset macos
-cmake --install build/macos --prefix stage
-scripts/apple-app.sh macos stage out moltenvk   # out/ScarletNX.app
+cpack --config build/macos/CPackConfig.cmake -B out   # out/ScarletNX-macos-arm64.zip, ScarletNX.app in it
 ```
 
-`moltenvk` is the release's `MoltenVK-macos.tar`, extracted (`MoltenVK-ios.tar` for iOS). The CI pins the release and
+`SNX_MOLTENVK` is the release's `MoltenVK-macos.tar`, extracted (`MoltenVK-ios.tar` for iOS). CPack installs the app
+into its own folder, signs it ad hoc and zips it (`-G DragNDrop` makes a disk image instead).
+`cmake --install build/macos --prefix out/ScarletNX.app/Contents` makes the same app without the zip. The CI pins the release and
 its SHA-256 (`.github/workflows/build.yml`). Homebrew's LLVM works too, with every code generator:
 `-DSNX_LLVM_CONFIG="$(brew --prefix llvm)/bin/llvm-config"` in place of `LLVM_DIR`.
 
 iOS, then the IPA:
 
 ```sh
-cmake --preset ios -DLLVM_DIR=$HOME/apple-llvm/ios/lib/cmake/llvm
+cmake --preset ios -DLLVM_DIR=$HOME/apple-llvm/ios/lib/cmake/llvm -DSNX_MOLTENVK=$HOME/moltenvk-ios
 cmake --build --preset ios
-cmake --install build/ios --prefix stage
-scripts/apple-app.sh ios stage out moltenvk     # out/ScarletNX.ipa
+cpack --config build/ios/CPackConfig.cmake -B out     # out/ScarletNX-ios-arm64.ipa
 ```
 
 `MACOS_VERSION` (default 13.0) and `IOS_VERSION` (default 16.0) are the oldest systems `apple-llvm.sh` builds for,

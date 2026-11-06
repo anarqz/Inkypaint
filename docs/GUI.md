@@ -17,9 +17,12 @@
 name beside it, opens its launcher: a small SDL3 menu for the command-line drivers. A copy named
 after a game, without its code, says so and never opens it. It uses an
 embedded public-domain 8x16 VGA BIOS font, with GNU Unifont's 8x16 glyphs fitted to it for the Latin letters its CP437
-lacks and its 16x16 ones, two columns each, for the wide letters a language shows (Chinese), and nearest-neighbor
-integer scaling; its words are English or a language compiled into it ([Languages](#languages)). No font files or
-localization packages are needed.
+lacks and its 16x16 ones, two columns each, for the letters game titles are written in (Chinese, Japanese and Korean)
+and the wide letters a language shows, and nearest-neighbor
+integer scaling; its words are English or a language compiled into it ([Languages](#languages)). An item of a menu
+has an icon beside its name, 16x16 in the font's stroke (`src/gui/icons.hex`): the menu's, the groups of the Settings and
+their rows that open a screen or do something (the others keep its columns), a game's box's actions, the setup's pages
+and the game's menu's. No font files or localization packages are needed.
 
 ```sh
 ./build/scarletnx
@@ -28,6 +31,8 @@ localization packages are needed.
 The window's title tells which build it is, as `ScarletNX <branch> <commit> (<compiler>, <OS> <arch>)`, for example
 `ScarletNX main 43bf71a (clang 22.1.8, Linux x86_64)`; the commit ends in `-dirty` when the tree had changes, a
 build of a detached checkout outside CI says `detached`, and both read `unknown` outside a git checkout. A game's window carries the same line after the game's name.
+The logs' line adds the day that commit was made (UTC), `ScarletNX main 43bf71a, committed 2026-11-02 (clang 22.1.8,
+Linux x86_64)`, `committed unknown` outside a git checkout.
 
 It opens on a splash: Wimsy, or Fuddles (`dist/splash/`), picked at random each start, a third of the window's
 shorter side on the theme's `[splash] page` for its `ms`; a key, a click or a finger ends it. The drawings are SVGs
@@ -44,28 +49,35 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
 - A gamepad drives the menu as the keys do (`src/gui/pad_menu.c`): the D-pad and the left stick are the arrows, the
   button labelled A (or Cross) is Enter, B (or Circle) ESC, X (or Square) Del and Y (or Triangle) R, wherever the pad
   has them (a Switch pad's A is east, its X north), LB and RB are Shift+Tab and Tab, LT and RT are PgUp and PgDn, L3
-  and R3 are M and B (Games' mods and AOT pack), Start is F5 and Back (View, Minus, Select) F1. A held arrow or
+  and R3 are M and B (Games' mods and AOT pack), the right stick pushed any way is L (Games' Play, once until it is
+  back), Start is F5 and Back (View, Minus, Select) F1. On Games, X opens
+  the focused game's save states, as S does, and in that box it deletes one, as Del does. A held arrow or
   page repeats. A press on the pad hides the mouse's cursor and the foot names the pad's buttons, a PlayStation pad's
   by their shapes; a key or the mouse moving past a few pixels shows the keyboard's again, and so do a click and a
   finger once they have pressed what the foot showed under them: the press that switched does what it does. The Button
   map page and a Controller row waiting for a press read the pads themselves. While a run goes the menu lets go of the
   pads, for the game.
 - The keys at the foot are buttons: a click or a tap on one presses it, as the keyboard does (ESC or
-  Back goes back, Tab to the next screen, Enter or Tap selects, Swipe turns the page). A key of
+  Back goes back, Tab to the next screen, Enter or Tap selects; Drag says what the finger does). A key of
   words between slashes presses the word clicked, `Left` or `Right` of `Left/Right`; the text after it
   presses the key when its words all press one. `Arrows`, `mouse`, `pad` and `D-pad` press nothing.
-- The menu, top to bottom: the three loads, **Install Keys**, **Settings**, **Share Log**, on
-  Android **Open Data Folder**, and **Exit**. The games, and the recent ones, are the Games tab's.
+- The menu, top to bottom: the three loads, **Install Keys**, **Settings**, **Share Log**,
+  **Folders**, and **Exit**. The games, and the recent ones, are the Games tab's. A load whose driver
+  is neither beside ScarletNX nor on PATH, as those an app leaves out ([APPLE](APPLE.md)), is greyed out, still there,
+  and Enter or a tap on it says which driver it misses rather than opening its screen; the drivers are looked for
+  again each second, and with F5.
 - Space, Enter or a left click explicitly activates an item, marking it bright
   pink. Activation is tracked separately from hover/focus, so the activated item
   stays pink while another item is hovered in yellow. Mouse controls also work
   on Games' rows.
-- A finger taps an item anywhere on its row, as a click does on its label, and a drag up or down on the menu or the
-  Settings moves the focus a row each time it passes one, whether or not the rows all fit; a swipe turns Games'
-  pages, left or up to the next as a phone's lists scroll, right or down back; a tap on a finished run returns to the menu, and one on a
+- A finger taps an item anywhere on its row, as a click does on its label. A drag up or down on any list whose rows
+  do not all show, Games' grid too, moves its rows with the finger, the focus where it was, and let go fast they glide
+  on, slowing to a stop; on the Settings, the side panel a list, the drag that passes onto it opens the group in
+  focus there, its rows taking the focus, and back onto the groups they take it back, the panel showing the group in
+  focus again. A tap on a finished run returns to the menu, and one on a
   running run's ESC line aborts it. Android's back button is ESC. On a screen packed with
   pixels (a phone) the text takes the display's own scale, as far as the menu still fits.
-- **Load Switch NSP/XCI/NRO**, **Load Linux ARM ELF**, **Load 3DS CIA**, **Load Vita VPK** and
+- **Load Switch NSP/XCI/NRO**, **Load Linux ARM ELF**, **Load 3DS game**, **Load Vita VPK** and
   **Load GBA ROM** open a screen as the keys': a click on its blinking **[ Pick or drop a file ]**, or Enter, opens the system's file
   picker (on Linux the desktop's, else zenity's). Dropping a file on the window and Ctrl+V with
   a path work too. ESC returns to the menu. On Android the picker opens at once. A dump is read where it lies
@@ -76,8 +88,9 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   take a game (its Main, and each Extra that can be written and runs programs), a box asks which the dump's game goes
   in, **Recompile** on its tab: each folder with what it is and its free room, the Main first and in focus; ESC runs
   nothing. The one taken is the run's `--outdir`, and the room asked about is that folder's.
-- **Load 3DS CIA** uses `scarletnx-3ds`. Its `games/` browser lists CIA inputs,
-  not host executables. The driver reads supported decrypted application CIAs where they lie, or extracts them with *Extract dump*.
+- **Load 3DS game** uses `scarletnx-3ds`. Its `games/` browser lists CIA, CCI, 3DS, CXI, APP, HBB, BCCI/BCXI/BCIA and ZCCI/ZCXI/ZCIA inputs,
+  not host executables. The driver reads supported decrypted application CIAs, cartridge images (a card's
+  update partition played as the update) and bare NCCHs where they lie, or extracts them with *Extract dump*.
   The driver then compiles the ARM11 code ahead of time and runs it, on Linux and
   Windows. Larger images use bounded conservative discovery (16 MiB text cap).
   SuperTux shows its title screen and plays its music, but takes no input yet.
@@ -92,12 +105,16 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   the game's folder of `recompiled/` (named after the ROM's file), its module and its copy of the runtime, and plays
   it in a window. See [AGB board](AGB.md).
 - **Install Keys**, immediately after the five load entries, blinks red (the theme's `failure` colour, at its
-  `blink_ms`) while no `prod.keys` is in use. It prompts you to
-  pick `prod.keys` (a click on the blinking **[ Pick or drop prod.keys ]** in the middle of
-  the screen, the theme's `[prompt]`, or Enter), drop it, or paste its path with Ctrl+V. It installs the file to `~/.switch/prod.keys`, or
-  `%USERPROFILE%\.switch\prod.keys` on Windows; on Linux, in the user's data folder, it puts it there
-  instead (`~/.local/share/scarletnx/prod.keys`), which the driver reads before
-  `~/.switch`, and names the keys of `~/.switch` it would use until then. It creates the
+  `blink_ms`) while no keys are in use, the Switch's or the 3DS's. It prompts you to
+  pick a keys file (a click on the blinking **[ Pick or drop a keys file ]** in the middle of
+  the screen, the theme's `[prompt]`, or Enter), drop it, or paste its path with Ctrl+V. The file's name says which
+  console's keys it is: a `prod.keys` is the Switch's and is installed to `~/.switch/prod.keys` (or
+  `%USERPROFILE%\.switch\prod.keys` on Windows; on Linux, in the user's data folder, it is put there
+  instead, `~/.local/share/scarletnx/prod.keys`, which the driver reads before
+  `~/.switch`, and names the keys of `~/.switch` it would use until then), and an `aes_keys.txt` is the 3DS's, installed
+  to `~/.3ds/aes_keys.txt` (`%USERPROFILE%\.3ds` on Windows), where the 3DS driver reads it. The screen shows both
+  destinations, *Installs to* for the Switch's and *3DS keys to* for the 3DS's. Only **encrypted** 3DS files need the
+  3DS keys: a decrypted or homebrew 3DS game runs without an `aes_keys.txt`. It creates the
   folder if needed. Existing keys trigger the bright-red warning
   **Keys already setup. This will overwrite the previous ones**. The screen then says what the try
   did, *Installed* or *Not installed* and why, and goes back to the menu by itself after 3 seconds
@@ -114,8 +131,9 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   side with the console button it sends (where the console's is, unless the player's map says otherwise, A and B
   swapped when the group's **Swap A/B** is on), and what the focus does at the bottom. Up/Down move, Left/Right
   change a control's button and Enter (or the pad's A) waits for a press on the pad, which takes it; a change keeps
-  the whole map as `gamepad_map`, and Del puts it back to the `.ini`'s. The first pad plugged in is shown, its held
-  buttons lit; with none, the middle says why (a joystick SDL has no mapping for is named, with its GUID and the
+  the whole map as `gamepad_map`, and Del puts it back to the `.ini`'s. The first pad plugged in is shown, on a
+  player's map that player's, as the games give the pads their players (each in the order it came takes the player
+  whose *Controller* names it, else the first naming none), its held buttons lit; with none, the middle says why (a joystick SDL has no mapping for is named, with its GUID and the
   file its line goes in). The launcher reads pads only on this page.
   Controllers' **Player** row, first, goes round *All* and 1 to 8, as Eden's tabs (Left/Right or Enter): *All*
   shows the settings every player shares; a player its own, *Controller*, *Connected*, *Type*, *Swap A/B*,
@@ -123,8 +141,8 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   dead zone, background input, Joy-Cons). A player's *Controller* is *Any*, the next to connect, until Enter on it
   and a press on a controller give it that one (ESC leaves it as it was, Del makes it *Any* again); its *Button
   map* is the page above on its own keys, its A and B as its *Swap A/B* says.
-  **App** holds **Theme** and **Language**, which Left/Right or Enter go round either way, **UI scale**, which opens
-  its box of sizes (below), **Animations** (On by default, `animations = 1` in `app.ini`: a screen comes in from the
+  **App** holds **Theme** and **Language**, which Left/Right or Enter go round either way, **UI scale**, a dialog
+  (below), **Animations** (On by default, `animations = 1` in `app.ini`: a screen comes in from the
   page's colour and a box's shade comes and goes, 0.15 s each; Off shows each at once), **Side panel** (below, F2 too),
   **Background recompile** (*Full*, `recompile_background = full` in `app.ini`: the queue's recompiles take every
   core, or the AOT threads picked; *Gentle*, `gentle`: half of them, at a low priority, ten steps of nice under the
@@ -134,13 +152,42 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   back to App, and **Folders**, every folder on one screen, the whole of it, a box a group:
   - **App Folders**: **Data** (`recompiled/`, `dumps/`, `themes/` and `prod.keys`), **Settings**, shown only
     (`app.ini`, which names the others, and each game's `.ini`: `XDG_CONFIG_HOME` moves it, a portable copy keeps its
-    own), **Logs** (the games' logs and `threads.txt`, `recent.txt`, `last-run.log` and `last-recompile.log`), **Caches** (the recompile's
+    own), **Logs** (the games' logs and `threads.txt`, `recent.txt`, `last-run.log`, `last-recompile.log` and the
+    launcher's `scarletnx-console-<date>.log` and `scarletnx-error.log`), **Caches** (the recompile's
     `units/`, the shader caches, the dumps' icons, and Extractions by default) and **Extractions**;
-  - **Recompiled Library**: its **Main**, `recompiled/`, where recompiled games go, then its **Extra** folders, whose games
-    ready to run Games lists too, and **Add a folder**;
   - **Dumps Library**: its **Main**, the data folder's `dumps/` (with its subfolders, going with the data folder), then its
-    **Extra** folders, whose dumps Games lists, and **Add a folder**;
+    **Extra** folders, whose dumps Games lists, and **Add a folder**. Main's box, or Del on it, has **Remove from
+    Library**, which asks first: Games no longer lists it and ScarletNX no longer makes it as it starts, its files kept;
+    its row then says `not listed`, greyed, and **Add to Library** puts it back;
+  - **Recompiled Library**: its **Main**, `recompiled/`, where recompiled games go, then its **Extra** folders, whose games
+    ready to run Games lists too, and **Add a folder**. Main's box has **Remove from Library** too, asked first: its
+    games stay where they are, unlisted, and a new game of any load goes to an Extra, asked among several, a run
+    refused with none; **Add to Library** puts it back;
   - **Reset to Defaults**, last, which asks first.
+
+  **GPU Drivers** lists the Vulkan driver packages added (a zip of a `meta.json` and the driver's libraries, as
+  Turnip's releases are, in libadrenotools' format) and picks the one every game runs with: **System driver**, the
+  system's own, its GPU, Vulkan version and driver version said, then a row a package, then **Add Driver**, the
+  system's file picker. A package is checked whole before anything is written (its `meta.json`, its files at the
+  zip's top, its library an arm64 one, its `minApi` at most the device's API level) and unpacked into a folder of
+  `gpu_drivers/` of the user's data folder named after the zip; a refusal says what is wrong, with the value. A
+  package's box has **Use** and **Remove** (Del removes too), which asks first; one added is picked where packages
+  load. **Download Driver** lists, from GitHub, the releases of the driver repositories Eden's driver fetcher lists
+  (Mr. Purple Turnip, GameHub Adreno 8xx, KIMCHI Turnip, Weab-Chan Freedreno, Whitebelyash Turnip), fetched as it
+  opens, with the GPU and the driver Eden recommends for it; a repository that failed says why, and Enter fetches the
+  lists again. A release's box lists its downloads with their sizes, a GPU maker's own drivers (every GameHub one, and
+  one named Qualcomm) marked *proprietary, no license*; the one picked is downloaded, its progress in the note, and
+  added as Add Driver adds a zip. They load on Android 9 or newer, arm64, with an Adreno GPU (`/dev/kgsl-3d0`): the page's first line says
+  what this device is and, anywhere else, why games there use the system driver, and Use is refused there with that
+  line. A game whose package does not load stops, saying why. **Freedreno Settings** sets Mesa's Freedreno and Turnip
+  variables (`TU_DEBUG`, `FD_MESA_DEBUG`, `IR3_SHADER_DEBUG`, `FD_RD_DUMP`...) every game starts with: Eden's presets
+  first (Debug - CPU Memory, `TU_DEBUG=sysmem`, and the others), a row a variable set (a press, or Del, takes it out),
+  **Variable Name** and **Variable Value** typed and **Add Variable**, **Clear All**, then **Save**, which keeps them.
+  A name is capitals, digits and `_` starting `TU_`, `FD_` or `IR3_`. A game's box has both for that game alone.
+
+  A row with nothing to do now is greyed, still there, and Enter on it says why: Clean Old Settings with nothing to
+  clean, Move Old Files with nothing left, App's Reset to Defaults with every setting at its default, Folders' with
+  every folder its default.
 
   A row is its name, its folder (one too long for the row cut in its middle: its root and first folder, `...`, as
   many of its last folders as fit; the whole path under the boxes) and what it is. Data, Logs, Caches, Extractions and
@@ -173,14 +220,27 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   rest did not: one already there, one on another disk, a game laid out beside others, which moves from its dump.
   **Reset to Defaults**, the last row, puts every setting of the groups after App back to its default, asking first with how
   many change. A group of settings shows
-  a row each, its help above, Left/Right going round its values, Enter typing one. A setting not picked shows the runtime's default and `[default]` (*Off [default]*):
-  the run takes the game's `.ini`'s, which starts as that; one picked goes to every
-  Switch run as `--key=value`, over the `.ini` ([USAGE](USAGE.md)), and is kept for every game:
+  a row each, its help above, Left/Right going round its values, Enter typing one. A value typed (a number, a text, a
+  nickname, a theme's key, a color's `#RRGGBB`) is typed in a dialog, as UI scale's, never in the row: the row's label
+  its title, the text with its cursor in a field, what the row takes under it with its numbers (`A number from 0.25 to
+  16, two decimals at most; empty, the default 1`), then OK and Cancel. Enter or A is OK, ESC or B Cancel, Backspace
+  takes a letter out; a click off the dialog is Cancel. A phone's keyboard comes up with it, its number pad for a whole
+  number never under 0 (SDL's pad has no point and no minus). Nothing changes before OK, and OK takes nothing the
+  row does not take whole, a number past its range too: the dialog stays, saying the value typed and what holds
+  (`20 is not a number from 0.25 to 16, two decimals at most`, `Ab is not a nickname: ...`). A setting's words are
+  its values alone, the runtime's default marked `[default]` (*Off [default]*, *On*); one typed shows its default and
+  `[default]` while it is empty (*1 [default]*). At its default the run takes the game's `.ini`'s, which starts as
+  that. Where a row's default is none of its words (a control not yet shown or hidden, LLVM's own options),
+  `[default]` is a value of its own, the same way. Another value, and a number typed even as its default (Current
+  user 1 over a game's `.ini` that has another), goes to every Switch run as `--key=value`, over the `.ini`
+  ([USAGE](USAGE.md)), and is kept for every game:
   what was changed, by the `.ini`'s sections and keys, in `settings.ini` of the config folder on
   Linux (`~/.config/scarletnx/`), else the data folder's `config/`. A run takes a setting from what that
   run picks, then from the game's own picks (to come), then from these, and last from the game's
-  `.ini`. Del puts a setting back to its default, and App's **Reset to Defaults** every one. The launcher's own choices start picked: `fullscreen` 0, `controls` 0 (on Android 1,
-  and `fullscreen` puts the launcher itself on the whole screen too).
+  `.ini`. Del puts a setting back to its default, and App's **Reset to Defaults** every one. **Fullscreen** and
+  **Show controls** are the launcher's own choices, Off or On, passed to every run over the `.ini`; `[default]` marks
+  the one the launcher starts with: Off on a computer, On on a phone, where Fullscreen puts the launcher itself on the
+  whole screen too.
   **gdbstub** passes `-S` and `-s`, the
   runtime's stub on port 1234 waiting for the debugger at startup (UNIX only), and **Extract to tmpfs**
   passes `--tmpfs`: a dump's extraction goes to `/tmp/scarletnx/work/<title ID>` (`$TMPDIR` when set, the
@@ -196,7 +256,9 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   is read the same way. On, a dump is extracted as before, into the game's folder or with *Extract to tmpfs* into
   tmpfs, which implies it. Turning it off again takes a game's extraction away on its next run.
   **Optimization level** (0, 1, 2, 3 or z, 2 by default) is LLVM's level for the game's code, **AOT threads** the
-  threads compiling it (0, the default, one for each core), **Unit cache limit** the GB the compiled code units kept
+  threads compiling it (0, the default Auto: the machine's cores with a quarter left free, the physical cores
+  where it says them, at most 75%, so a recompile does not make the computer stutter), **Unit cache limit** the GB
+  the compiled code units kept
   for the next recompile may hold (20 by default, 0 for no limit; [USAGE](USAGE.md)), and the **LLVM Internals** page
   turns each pass of LLVM's pipelines off and sets the options LLVM's C API takes, its **All** stepping every row. They
   are passed as `--key=value` when the game is recompiled: by **R**, or by a run that has to (a dump played the first
@@ -212,9 +274,17 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   and YoRHa, then each folder of `themes/` (see [Themes](#themes)). The menu opens in YoRHa until one is picked.
   It is kept for the next start,
   as are UI scale and Language, in `app.ini` beside `settings.ini`: `[app]` with `theme` (a theme's folder
-  name), `ui_scale` (`auto`, `0.25`, `0.5`, `0.75` or 1 to 4; `text_size` before, still read and written again
-  as `ui_scale`, said once), `recompile_background` (`full`, the default, or `gentle`; a word it does not know named
-  with the one kept, `recompile_background = slow (it keeps full)`) and `language` (`auto`, `en` or a language's BCP 47
+  name), `ui_scale` (1 to 4; a start without it takes twice the display's
+  scale, as many as fit 16 rows (30 on a phone), and writes it; `text_size` before, still read and written again as
+  `ui_scale`, said once; `auto`, `0.25`, `0.5` and `0.75` of older versions read as that number and written again so,
+  said once), `recompile_background` (`full`, the default, or `gentle`; a word it does not know named
+  with the one kept, `recompile_background = slow (it keeps full)`), `dumps_subfolders` (`on`, the default: dumps/'s
+  subfolders' dumps listed too; `off`: its own alone; Folders' row of it switches it), `dumps_main` (`on`, the default:
+  dumps/ listed and made as ScarletNX starts; `off`: neither, Remove from Library's), `recompiled_main` (`on`, the
+  default; `off`: recompiled/ not listed, new games going to an Extra), `gpu_driver` (GPU Drivers' pick, a folder of
+`gpu_drivers/`; left out, the system's driver), `freedreno_env` (Freedreno Settings', `NAME=value` with a `;` between
+two; left out, none) and `language` (`auto`, `en` or a
+  language's BCP 47
   tag, as `pt-BR` or `zh-Hans-CN`), and once one
   is picked `[folders]` with Folders' `data`, `recompiled`, `work`, `state` (Logs) and `cache` (Caches) (a full path,
   nothing for the default). A value the
@@ -232,9 +302,17 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   Save (or Ctrl+S) writes `themes/<folder>/theme.ini` in the data folder and switches to it;
   a built-in is saved as a new theme, `mytheme` until renamed. ESC leaves, asking first if
   there are unsaved changes.
-- Settings > App's **UI scale** opens a box of sizes: a quarter, half or three quarters of Auto (Auto's scale times
-  it, rounded, 1x at the least), Auto (fit the screen), then 1x to 4x. The size picked is used at once, and a question
-  asks to keep it: Keep keeps it in `app.ini`; Back, ESC or no answer in 15 s bring the one before it back. Bigger
+- Settings > App's **UI scale** row shows the size in use, 1x to 4x, the letters' whole sizes. Enter, a click or a
+  tap on it opens its dialog, and so do Left/Right, a step that way: a box in the middle of the screen whatever the
+  theme's dialogs, as the View box, its title on its head, then a slider, a tick a size, as wide whatever the size,
+  the size picked named after it, and under them OK and Cancel. A size the window is too short for (16 rows of its
+  letters, 256 pixels high a scale: 3x and 4x in one 720 high) is greyed, its tick and its name: the slider still
+  goes over it, saying why, `4x needs a window 1024 pixels high: this one is 720`, and OK, greyed too, takes nothing
+  there. A size kept that the window cannot hold stays kept, shown at the largest that fits, the row saying
+  `4x (2x in this window)`. Left/Right, a click or a tap
+  on the bar (a drag along it following) pick a size, and nothing else changes until OK; Cancel or ESC close it as it
+  was. OK uses the size picked, and the dialog asks there to keep it,
+  Back in focus: Keep keeps it in `app.ini`; Back, ESC or no answer in 15 s bring the one before it back. Bigger
   letters scroll the menu. The foot's letters (its keys, and the tips when they are
   there) are a size under the rest's, 1x at the least.
 - Settings > App's **Language** goes round Auto, English and each language compiled in, by its own name. Auto,
@@ -244,13 +322,39 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   which it took. A language written in two scripts goes by its script, written or implied by its country (`zh-CN`,
   `zh-SG` simplified, `zh-TW`, `zh-HK`, `zh-MO` traditional): a system in one never takes a catalog of the other. The
   words change at once; a phrase the language has not translated stays English.
-- **Share Log** saves the last run's output, the queue's recompiles' (`last-recompile.log`) and the game log to
-  `scarletnx.log`. After a run or a recompile of the queue that ended abnormally (not by ESC) it blinks red, as
-  Install Keys does, until its log is saved or a run ends well. On the
-  desktop it goes in the working folder with its path copied. On Android it goes to the
-  data folder's `state/` and is shared.
-- **Open Data Folder**, on Android, opens the data folder, the app's own storage, in the
-  system's Files app ([ANDROID](ANDROID.md)).
+- **Share Log** asks how. **Share Zip** saves `scarletnx-logs-2026-10-28_14-05-33.zip`. Its `summary.txt` holds the message on the screen,
+  the summary of the last run's game log (its build line says how many days before the run its commit was made, by
+  when the run wrote that log), the last run's output, the queue's recompiles' (`last-recompile.log`), the
+  launcher's own log and its fatal errors (below) and that game log: the one the run's output names (`log: written to
+  <path>`, which the runtime prints as it makes it), an update's named after its program. A run that names none (it
+  ended before its game's code loaded) shares `== no game log ==` and why, never another game's log; with no run kept,
+  the newest game log. Beside it, whole, the launcher's logs (`launcher/`) and the games' logs of the last 14 days, each
+  game's runs, its updates' too, under `games/<its name> [<its folder>]/` by when each was last written; in every file
+  a home folder is written `~`. **Share Log** saves that summary alone as `scarletnx.log`. Either
+  goes in `share/` of Folders' Logs (`~/.local/state/scarletnx/share/`; on iOS Documents' `logs/share/`, which the Files
+  app shows), emptied of what was shared before, and that folder opens in the system's file manager, to share from
+  there. **Open Logs Folder** opens Folders' Logs, where they all are. After a run or a recompile of the queue that
+  ended abnormally (not by ESC) it blinks red, as Install Keys does, until its logs are saved or a run ends well.
+- **Folders** opens Settings > App > Folders (ESC comes back to the menu). There Enter, or a tap, on a folder gives
+  **Open Folder**, which opens it in the system's file manager (on Android its Files app, the data folder through the
+  app's own storage, [ANDROID](ANDROID.md)), **Change Folder** and **Reset to Default**; on an Extra of a library
+  Open Folder and **Remove from Library**; on dumps/ and Settings, Open Folder. A row of the Dumps Library, dumps/ or an
+  Extra, also gives **Subfolders**, `(*)` while its subfolders' dumps are listed and `( )` while not: Enter switches
+  it, the box staying, kept at once (dumps/ in `app.ini`, an Extra in `folders.txt`). Del still puts a folder back to
+  its default, or takes an Extra off.
+- The launcher's log, a file a day, `scarletnx-console-2026-10-28.log` in its state folder (Settings > App > Folders'
+  Logs; on iOS in `logs/` of the app's Documents, [APPLE](APPLE.md)), the 14 newest days kept (a day's first line
+  deletes the older ones; the `scarletnx-console.log` older versions wrote stays as it is), holds what it says: its
+  start (its build and data folder), each failure
+  once in a session (what the box over the screen says, shown or not), the warnings it gives as it opens, a dump whose
+  icon the driver did not give with what the driver said. Each line starts with the time and the launcher's process
+  ID, `2026-10-25 11:30:02 [4242] `, so two launchers open at once write theirs apart, and the lines go to stderr
+  too. A fatal error, the launcher's that stops it as it starts or a game's, is also kept in `scarletnx-error.log`
+  beside it, a game's after its name (a game of no data folder, an `--outdir`'s, beside its own log). Each start adds
+  to them. Launchers open at once on one Logs folder each keep their runs' output apart: the first `last-run.log` and
+  `last-recompile.log`, the next `last-run-2.log` and `last-recompile-2.log`, and on to 8, each held while its
+  launcher is open (a lock on the file, which leaves it to be read); the log says which a launcher took, and Share Log
+  sends its own.
 - **Exit** closes the launcher, once asked (ESC on the menu asks too, and while a recompile of the queue runs or waits
   the question names it), a screen saying for half a second which of its
   files it keeps for the next start (Settings, the picks of Settings > App, the libraries' folders, the recent games), a second
@@ -270,8 +374,10 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   they go while the app is in testing: Android's Settings > Apps > ScarletNX > Storage > Clear storage, which takes
   every game, save and key in the app with them. The menu never reads them: it starts from its defaults.
 - **Recent Games**, at the top of Games, lists the last games run, newest first, three and a row that
-  shows the rest, by the name their run gave (the runner's `ScarletNX - <name>` line), else their file's.
-  The focus moves between them and the page's games in one ring, and the tips show the focused
+  shows the rest, by the name their run gave (the runner's `ScarletNX - <name>` line), else their file's. A dump not
+  made into a game yet stays in the list but has no row, as opening it would compile it; once made, by any run, its
+  game takes its place.
+  The focus moves between them and the games in one ring, and the tips show the focused
   game's path. Choosing one runs it again with the driver it was
   loaded with and the options the menu has now; a game whose file is gone leaves the
   list instead. The list is kept in `recent.txt`, beside `last-run.log`, at the root of the menu's state
@@ -304,10 +410,11 @@ its defaults have it, what Next, OK or Enter on each would take (the notices rea
 they are, Keep, Later, the nickname `Player`), writes `setup.ini` and opens the menu; a page whose default fails (a
 `users.ini` that cannot be written) stays, saying why.
 
-- **Appearance**: a box of Settings > App's Language, Theme and UI scale, a row each, and Next (with Skip, on the first
-  page) under them. Up/Down go over the rows and Next; Left/Right (or a click, on the left arrow back) change the language among
-  the menu's and the theme, at once, the screen with them; UI scale opens its box of sizes, the size picked asked
-  about for 15 s as App's is; Enter does as App's (the language or the theme a step on, UI scale's box), and on
+- **Appearance**: a box of Settings > App's Language, Theme, UI scale and Side panel, and Games' View and Icon size
+  as its View box has them (Icon size greyed in the list), a row each, and Next (with Skip, on the first page) under
+  them. Up/Down go over the rows and Next; Left/Right (or a click, on the left arrow back) change the language among
+  the menu's, the theme and the others, at once, the screen with them; UI scale opens App's dialog, the size taken
+  asked about for 15 s as App's is; Enter does as App's (the language or the theme a step on, UI scale's dialog), and on
   Next goes on. What was changed is kept in `app.ini` once the setup is done, in the folders Install picks; Auto
   stays Auto while the language is the system's.
 - **Install**: Installed, or Portable, which makes `.scarletnx/` beside the program and moves the menu's own files
@@ -318,8 +425,9 @@ they are, Keep, Later, the nickname `Player`), writes `setup.ini` and opens the 
 - **Folders**: Keep, Change recompiled folder (Settings > App > Folders, the recompiled library's Main) or Add a folder
   (an Extra of Settings > App > Folders), each through the folder picker, the page listing what is there now: Recompiled, Dumps
   (the data folder's `dumps/`, with its subfolders), then the player's folders.
-- **Keys**: `prod.keys` and `title.keys` where the driver reads them; Use these, Choose folder (a folder with
-  `prod.keys`, and `title.keys` if it has one, installed where Install Keys installs them) or Later.
+- **Keys**: `prod.keys` and `title.keys` where the Switch driver reads them, and `aes_keys.txt` in `~/.3ds`, for the
+  encrypted 3DS games; Use these, Choose folder (a folder with `prod.keys`, `title.keys` if it has one, and
+  `aes_keys.txt` if it has one, installed where Install Keys installs them) or Later.
 - **User**: with `users/users.ini` there, its users with their pictures and uids, then Keep or Overwrite; without one,
   or to overwrite it, the nickname typed (`Player` to start with; Backspace takes a letter out) and Enter. A nickname
   the rooms' rule refuses is said, and the page stays.
@@ -336,16 +444,20 @@ GBA's. It reads the `recompiled/` of the
 folder the driver works in, which the menu passes it as `--data`: a portable copy's `.scarletnx/` beside the
 AppImage (or the GUI), else the user's data folder, a build tree's menu's too ([USAGE](USAGE.md#folders)), then each
 Extra of Settings > App > Folders. Each game is shown by the name in its `control.nacp`, which the recompile copies into
-its data, else by its folder's or file's name, sorted by it in each folder. Only immediate files are listed:
-executables (execute permission on UNIX, `.exe` on Windows), `.cia` files (case-insensitive,
-no execute permission needed), which run with the 3DS driver, and `.vpk` files, which run with the Vita driver. Hidden files, shared libraries and
+its data, else by its folder's or file's name, sorted by it in each folder, with its icon (Wimsy in grey for one with
+none): a game's own, a dump's
+the one its driver gives (`scarletnx -x --icon`), asked once a session into Caches' `icons/`. A dump the driver gave
+none for says why after its kind (the side box, the tips), and the launcher's log has all the driver said (above); the
+next start asks again. Only immediate files are listed:
+executables (execute permission on UNIX, `.exe` on Windows), `.cia`, `.cci`, `.3ds`, `.cxi`, `.app`, `.hbb`, `.bcci`, `.bcxi`, `.bcia`, `.zcci`, `.zcxi` and `.zcia` files
+(case-insensitive, no execute permission needed), which run with the 3DS driver, and `.vpk` files, which run with the Vita driver. Hidden files, shared libraries and
 directories are excluded. The folders are looked at once a second while the menu is open (their
 names only), so a game put in or taken out shows in the open list; a folder that
 cannot be read is named and the others still listed.
 
 - **P** (on a phone a tap on *Folders* at the foot) opens Settings > App > Folders at the recompiled library's Add a
-  folder, where ESC comes back to Games and its list read again. The recent games are over every page, then the
-  page's games. ESC returns to the menu.
+  folder, where ESC comes back to Games and its list read again. The recent games are over the games. ESC returns to
+  the menu.
 - **V** (on a phone a tap on *View* at the foot) opens the View box over the list, an option a row, its value between
   the arrows: **Recent Games** (*On*, `recent_games = on` in `app.ini`: the recent games over the list; *Off*: none),
   **Dumps** (*On*, `games_dumps = on`: the dumps of `dumps/` and of the dumps library's folders under their
@@ -353,11 +465,11 @@ cannot be read is named and the others still listed.
   `games_sort = title`: by the name shown, in each folder; *Last opened*, `games_sort = last_opened`: the game whose
   log a run wrote last first, as every run writes its game's log again, then the games never run in their order,
   each group on its own, its dumps, CIAs and VPKs in theirs) and **View** (*List*, `games_view = list`: a row a game,
-  in pages; *Grid*, `games_view = grid`: a tile a game, its icon over its name, as many a line as fit, on one page
+  all on one page that scrolls; *Grid*, `games_view = grid`: a tile a game, its icon over its name, as many a line as fit, on one page
   that scrolls, the list three fifths of the screen as a run's output is, Recent Games and a group's heading each on
   a line of its own; the arrows go to the tile beside, above or under the focus, its column or the line's last,
   PgUp and PgDn by the lines that show, a click or a tap on a tile opens it, and the side box says the focused one as
-  the list's does); in the grid alone **Icon size** (*Medium*, `games_icons = medium`: a tile 12 cells by 4 rows;
+  the list's does); **Icon size**, the grid's, greyed in the list and saying so there (*Medium*, `games_icons = medium`: a tile 12 cells by 4 rows;
   *Small*, `small`: 8 by 3; *Large*, `large`: 16 by 6), then the **Side panel** of Settings > App (`side_box`, which
   F2 turns too). Enter, Left, Right or
   a click change the focused one,
@@ -371,6 +483,11 @@ cannot be read is named and the others still listed.
   first (Tab), the tips say it is ready, and Enter then plays it. One a game was made from already, in `recompiled/` or
   a recompiled folder of the Library, asks first, naming the game and its folder: **Play**, in focus, plays it,
   **Recompile** recompiles it where it is, as R does, and Back does neither.
+- **L** (on Android a tap on *Play* at the foot, on a pad the right stick) plays the game in focus, recent or on the
+  page, as Enter does, but a game with updates, DLCs, mods or cheats beside it plays as its box's **Play** does, with
+  the ones the box keeps for it (its `.ini`'s `addons=`, `mods_off=` and `cheats_off=`), without showing the box or
+  writing them. The queue of compiles and the question of a game made already come as they do for Enter. On a heading,
+  or the row that shows every recent game, it says there is no game to play.
 - **R** (on Android a tap on *Recompile* at the foot) recompiles the game in focus, recent or on the page, whichever
   console's, where it is, or makes its dump or package again: its driver's `-r` (`scarletnx -r`, `scarletnx-3ds -r`,
   `scarletnx-vita -r`, `scarletnx-agb -r`). It plays nothing, and goes in the queue of compiles, which runs them one
@@ -380,13 +497,26 @@ cannot be read is named and the others still listed.
   program, or another row, R says why it does nothing. **B** builds the focused game's AOT pack from its JIT cache
   ([AOT packs](AOT_PACKS.md)) through the same queue.
 - **M** (on Android a tap on *Mods* at the foot) opens the box of the recompiled Switch game in focus, recent or on
-  the page, that Enter opens for a game with updates, DLCs, mods or cheats beside it, and for a game with none of them
-  too, whose **Add Mod** and **Add Cheats** copy a folder or a `.txt` the system's picker gives into the game's mods
-  and cheats ([USAGE](USAGE.md#mods)). On another row, a dump, a package or another console's game, it says what it
-  opens.
-- In the list, Left/Right and PgUp/PgDown go to the previous/next page. The page number and
-  total file count are shown. Paging stops at the first and last pages.
-- Resizing adjusts the page size while keeping the selected file visible.
+  the page, that Enter opens for a game with updates, DLCs, mods, cheats or other programs beside it, and for a game
+  with none of them too, whose **Add Mod** and **Add Cheats** copy a folder or a `.txt` the system's picker gives
+  into the game's mods and cheats, **Open Folder** lists the game's folders to open (its dump's, its own, saves, settings, logs, caches; one
+  not there greyed), **Save States** opens the box of its save states that S opens (greyed for a dump, which has
+  none; on a phone the way to them, with a tap on *Save states* at the foot), **Clean Cache** deletes its shader
+  and code caches, asked first ([USAGE](USAGE.md#mods)), and **GPU Driver** and **Freedreno Settings** open
+  Settings > App's pages for that game alone: GPU Driver's first row, **Global**, follows the launcher's pick, the
+  game's own kept as `gpu_driver=` in its `.ini` (nothing: the system's driver); Freedreno Settings with none of its
+  own takes the launcher's. A collection's game ([USAGE](USAGE.md#collections)) has a **Play Program N** row for
+  each other program it has made, which plays that program directly as Play plays the game's own (its menu, program
+  0), the box's picks kept. On
+  another row, a dump, a package or another console's game, it says what it opens. The side panel of a recompiled
+  game says how its code was made (`Made with: O2, AOT 81%`, `?` for one an older version made), or, in the failure
+  colour, `Needs Recompile` when Play compiles it first: of the program Play runs, the checked update's when it has
+  one.
+- The list is one page that scrolls, by pixels: past its height a scroll bar at its right, as every list has (below),
+  which a click and a finger take. Up/Down move the focus
+  and the rows glide to show it (at once with Animations off); Left/Right and PgUp/PgDown move it a screen of rows,
+  stopping at the first and the last; a notch of the wheel glides the rows three rows, the focus staying. The count
+  of the games is shown beside them.
 - Empty or missing directories show a diagnostic, and the side box says P adds a folder.
 
 A recompiled game, in a folder of its own (`recompiled/<id>/<id>`), runs with the Settings through the menu's own
@@ -487,10 +617,12 @@ a long one sliding, or wrap over its rows with `[tips] wrap`, the last sliding w
 screen's keys, the whole width (the setup's beside its tips), in letters a size under the rest's: its own keys, ESC alone
 at the left of the row, **F1** last, which opens a box over the screen with every key it has, those every screen has too
 (the arrows and the mouse, Enter, Space and a click, the pages, Tab and F2), until any key or a click closes it; on a
-phone, the words to tap, whole, in the text's letters, each row of them as tall as a list's row (40 pixels times
-the text's size) for a finger. The tips and the keys each in a box with a bar down
-its left (`[tips] box`, `[footer] box`) or on the page. Games lists the recent games and a
-page of the games, as many as the list's box holds, the focused one's path and kind beside them; the keys'
+phone, the words to tap, whole, in the text's letters, each row of them as tall as a list's row (48 pixels times
+the text's size) for a finger, and so are the tabs. The tips and the keys each in a box with a bar down
+its left (`[tips] box`, `[footer] box`) or on the page, each key with what it does a button as a tab is: a box as the
+theme's are (filled in the dim colour, framed in it, or on the foot's band framed in the soft one), its text a column
+inside, a column between two, as tall as a tab where it has a row of its own. Games lists the recent games and the
+games, as many as the list's box holds and the rest a scroll away, the focused one's path and kind beside them; the keys'
 screen, and a load's, is one box with where the keys go, the waiting line in its middle (a click in the box
 opens the picker). The Settings list their groups, and beside them the focused group's
 rows: Enter, or a click on a row, opens the group, its rows taking the focus, the group shown as the focused one; a
@@ -506,13 +638,18 @@ every screen, 20 columns at the least, and a window under 45 columns shows the l
 Screen and Wide (a theme's `[head] place`, `[tips] place` and `[body] sizing` are deprecated, said as it loads:
 [DEPRECATIONS](DEPRECATIONS.md)), and so is every list
 (a theme's `[body] gap` and `[body] scroll` are deprecated too): the menu's, Games',
-the Settings' two, the theme editor's, the choices of a question, of UI scale's box, of the Recompile box and of the
+the Settings' two, the theme editor's, the choices of a question, of UI scale's dialog, of the Recompile box and of the
 setup's pages, the setup's Appearance rows, the box of users, that of a game's updates, DLCs and mods, and the OK of
-a box of files. Their rows are 2 pixels apart times the text's size (on Android and iOS 40 pixels high, about Android's 48 dp
-touch target at the 3x a phone held wide gets, where the desktop's are 17), the focused one kept in the middle (on a
-group's screen, the group open in the groups' list; Games' grid by its lines) as the keys, a pad, the wheel or a drag
-move it, and a list still when the mouse, a pen or a tap moves it, the cursor and the arrows of hidden rows inside
-each row, which a click takes whole as a tap does. That is the **Side panel**'s *Auto*, the
+a box of files. Their rows are 2 pixels apart times the text's size (on Android and iOS 48 pixels high: a phone held wide gets
+2x by default, so 96, about 37 dp at a density of 2.6, Android's 48 dp touch target at 3x; the desktop's are 17), the focused one kept in the middle (on a
+group's screen, the group open in the groups' list; Games' grid by its lines) as the keys, a pad or the wheel move
+it, and a list still when the mouse, a pen or a tap moves it, the cursor inside each row, which a click takes
+whole as a tap does. A row's text too long for it shows its start and ends in `...`, but for the focused row's, which
+slides where the theme slides (`scroll_ms`): one name moves at a time. Every list whose rows do not all show, Games' grid too, has a scroll bar a letter wide at its
+right, the rows beside it: its thumb as tall as the share of the rows shown and where they are, which a click takes
+there and drags, and a finger too from two letters of the bar's right edge; the rows stay where the thumb or a finger
+put them, the focus where it was, until a key, a pad or the wheel moves the focus. Under a box over the screen, only the box's
+bars take a press. That is the **Side panel**'s *Auto*, the
 default (`side_box = auto` in `app.ini`, Settings > App); *On* shows it on every screen, under the list where both do
 not fit, and *Off* never, the list taking the whole width without the Status box, a group's rows its column. F2 shows
 it where it is hidden and hides it where it shows, kept as *On* or *Off*. A text too long for its box wraps over
@@ -717,7 +854,8 @@ ErET needs `[theme] layout`, so the built-in files carry one: `debug` and `menu`
 The menu's phrases are English in its code, each through `snx_tr` (`src/gui/i18n.h`), and so are the setup's notices,
 marked in `src/common/utilities/setup.c`, which the terminal shows as they are. `po/scarletnx.pot` lists
 them, made from the code by `scripts/build-languages.py --pot`; the `gui_languages_pot` test fails when it is not what
-the code says. A language is a `po/<tag>.po`, named by its BCP 47 tag as language-Script-REGION, each part only
+the code says, and only warns where a `.po` lags it (a phrase missing or one the code dropped): the menu shows such a
+phrase in English, and `--pot` adds each one untranslated. A language is a `po/<tag>.po`, named by its BCP 47 tag as language-Script-REGION, each part only
 when it tells the language apart (`de.po`, `pt-BR.po`, `zh-Hans-CN.po`), in gettext's format: the build makes each one a
 catalog of gettext's `.mo` format compiled into the menu, which reads it with musl's `__mo_lookup`
 (`src/gui/i18n.c`). A new one starts as a copy of the `.pot` whose header names it, in UTF-8:
@@ -738,13 +876,17 @@ brings a translation up to the code; a phrase it leaves empty, or marks `fuzzy`,
   same file translates it (`#, snx-key`, as `Back`), since a click on the foot finds a key by its word, and a sentence
   greyed (`~`, one its screen cannot do now) stays greyed;
 - has a letter the menu's font does not draw, which would show as `?`: the font is CP437, the Latin letters of
-  U+00A0 to U+024F past it and the wide letters the languages show, GNU Unifont's. `scripts/build-glyphs.py --from`
-  keeps them from a Unifont `.hex` (`unifont-<version>.hex` or `unifont_all-<version>.hex`): the Latin ones in
-  `src/gui/unifont-latin.hex`, which the build draws with the VGA font's stems and baseline, and in
-  `src/gui/unifont-wide.hex` the 16x16 glyphs of every other letter of `po/*.po` and `tests/po/*.po`, as Chinese,
-  which the menu draws two columns wide: every width, cut, wrap and slide of its text counts them so (`src/gui/wide.h`),
-  and a row breaks after one as at a space. A language that shows a new letter runs it again; the `gui_glyphs_kept`
-  test checks the files hold each of them once, and no other;
+  U+00A0 to U+024F past it, the blocks game titles are written in and the wide letters the languages show, GNU
+  Unifont's. `scripts/build-glyphs.py --from` keeps them from a Unifont `.hex` (`unifont-<version>.hex` or
+  `unifont_all-<version>.hex`): the Latin ones in `src/gui/unifont-latin.hex`, which the build draws with the VGA
+  font's stems and baseline; in `src/gui/unifont-titles.hex` every code point of the CJK and Hangul blocks of its
+  `TITLE_RANGES` (CJK Unified Ideographs without Extension A, Hiragana, Katakana, Hangul Syllables, their punctuation
+  and the halfwidth and fullwidth forms), whatever the languages show; and in `src/gui/unifont-wide.hex` the 16x16
+  glyphs of every other letter of `po/*.po` and `tests/po/*.po`. The menu draws a 16x16 one two columns wide: every
+  width, cut, wrap and slide of its text counts them so (`src/gui/wide.h`), and a row breaks after one as at a space.
+  The font's texture holds the others whole and 2048 of the 16x16 ones at a time, those drawn longest ago giving their
+  place to the next. A language that shows a new letter runs it again; the `gui_glyphs_kept` test checks the files
+  hold each of them once, and no other, and `--check --from` the `.hex` compares their glyphs with Unifont's too;
 - has contexts (`msgctxt`), plurals (`msgid_plural`), a phrase twice, or is not UTF-8.
 
 The runtime's settings stay as the runtime names them (their groups, names, help and words come from
@@ -793,10 +935,10 @@ the keys, the first user) and refuses, users.ini kept or overwritten, the fixed 
 alone after an update, `--no-setup`, and the question where `options-dialog` puts it.
 Language tests cover a catalog's search in either byte order, catalogs cut or pointing out of themselves, the language
 Auto picks from the system's locales, English where a language has none, the Language row and `app.ini`'s key, and
-the script's refusals; they use a language of their own, `tests/po/xx.po`. Glyph tests cover the Latin and the wide
-letters' lookup, each way the menu draws a line with them (a wide one's two columns in widths, cuts, wraps, slides, a
-foot's keys and typed text), UTF-8 read with a `?` for each byte no character starts, and the script that keeps
-them.
+the script's refusals; they use a language of their own, `tests/po/xx.po`. Glyph tests cover the Latin, the titles'
+and the wide letters' lookup and rows against Unifont's, each way the menu draws a line with them (a wide one's two
+columns in widths, cuts, wraps, slides, a foot's keys and typed text), more wide letters on a row than the texture's
+slots, UTF-8 read with a `?` for each byte no character starts, and the script that keeps them.
 Settings tests cover the runtime's list read into rows, picks, the options each combination
 passes, and the screens of its groups and App; menu tests cover mouse hover versus explicit
 activation, the menu without the games and Games with its recent games' show-more row and P,

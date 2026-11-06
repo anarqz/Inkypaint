@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the ScarletNX contributors
-"""Check source include ownership and optional CMake Graphviz dependency closure."""
+"""Check source include ownership, the environment variables src/ reads, and optional CMake Graphviz dependency
+closure."""
 
 import argparse
 import json
@@ -12,6 +13,8 @@ from pathlib import Path
 BOUNDARIES = {
     'common': {'common'},
     'nx': {'nx', 'common'},
+    'multicall': {'multicall', 'nx', 'gui', 'common'},
+    'glslc': {'glslc'},
 }
 INCLUDE = re.compile(r'^\s*#\s*include\s*(["<])([^">]+)[">]', re.MULTILINE)
 
@@ -60,6 +63,152 @@ def check_sources(repo):
     return errors
 
 
+# The environment variables the code in src/ reads: the system's, SDL's and the package's (CLAUDE.md, "Settings, not
+# environment variables, in src/"). An option of a program in src/ is a setting of src/nx/runtime/settings.txt, or a
+# command-line option of a driver with no settings table
+ENV_SYSTEM = {
+    'HOME',
+    'USERPROFILE',
+    'APPDATA',
+    'PATH',
+    'TMPDIR',
+    'LANG',
+    'APPIMAGE',
+    'APPDIR',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    'SDL_GAMECONTROLLERCONFIG_FILE',
+}
+ENV_SYSTEM_PREFIXES = ('XDG_',)
+# The variables an older version read for what are settings or options now, still read for one version
+# (docs/DEPRECATIONS.md), each in the files named here alone. The change that removes one removes its row
+ENV_DEPRECATED = {
+    'SNX_WW': {'src/nx/runtime/deprecated_env.c'},
+    'SNX_NO_WW': {'src/nx/runtime/deprecated_env.c'},
+    'SNX_TRAPS': {'src/nx/runtime/deprecated_env.c'},
+    'SNX_NO_TRAPS': {'src/nx/runtime/deprecated_env.c'},
+    'SNX_HOST_PAGE': {'src/nx/runtime/deprecated_env.c', 'src/gnuabi/runtime/main.c'},
+    'SNX_ALIAS_CHECK': {'src/nx/runtime/deprecated_env.c'},
+    'SNX_DIRTY_CHECK': {'src/nx/runtime/deprecated_env.c'},
+    'SNX_LLVM_BRANCH_PROFILE': {
+        'src/nx/runtime/deprecated_env.c',
+        'src/nx/runtime/driver/recompile.c',
+        'src/gnuabi/runtime/main.c',
+    },
+    'SNX_3DS_UDS_PACKET_TRACE': {'src/3ds/runtime/main.c'},
+    'SNX_3DS_ROOM': {'src/3ds/services/uds.c'},
+    'SNX_3DS_ROOM_PASSWORD': {'src/3ds/services/uds.c'},
+    'SNX_3DS_NICKNAME': {'src/3ds/services/uds.c'},
+    'VITA_LOCKSTEP': {'src/vita/runtime/main.c'},
+    'VITA_LOCKSTEP_STEPS': {'src/vita/runtime/main.c'},
+    'SNX_GNU_STRACE': {'src/gnuabi/runtime/main.c'},
+    'SNX_GNU_SAMPLE': {'src/gnuabi/runtime/main.c'},
+    'SNX_LINUX_SYSROOT': {'src/gnuabi/runtime/main.c'},
+}
+# the calls that read one variable, and which argument names it (_dupenv_s: the third)
+ENV_READ = re.compile(
+    r'(?<![A-Za-z0-9_])(getenv|SDL_getenv|SDL_getenv_unsafe|secure_getenv|_wgetenv|_dupenv_s|_wdupenv_s|'
+    r'GetEnvironmentVariable[AW]?)\s*\('
+)
+ENV_NAME_ARGUMENT = {'_dupenv_s': 2, '_wdupenv_s': 2}
+ENV_LITERAL = re.compile(r'^(?:L|u8)?"([^"\\]*)"$')
+
+
+def without_comments(source, literals=True):
+    """source with each comment's characters blank and its newlines kept; string and character literals as they are,
+    or with literals=False their insides blank too"""
+    out, i, n = [], 0, len(source)
+    while i < n:
+        c = source[i]
+        if source.startswith('//', i):
+            end = source.find('\n', i)
+            end = n if end < 0 else end
+            out.append(' ' * (end - i))
+            i = end
+        elif source.startswith('/*', i):
+            end = source.find('*/', i + 2)
+            end = n if end < 0 else end + 2
+            out.append(''.join(ch if ch == '\n' else ' ' for ch in source[i:end]))
+            i = end
+        elif c in '"\'':
+            j = i + 1
+            while j < n and source[j] != c and source[j] != '\n':
+                j += 2 if source[j] == '\\' else 1
+            text = source[i : j + 1]
+            if not literals and len(text) > 1:
+                text = c + ' ' * (len(text) - 2) + text[-1]
+            out.append(text)
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return ''.join(out)
+
+
+def call_arguments(source, start):
+    """the top-level arguments of the call whose ( is at start, each stripped"""
+    arguments, depth, i, begin = [], 0, start, start + 1
+    while i < len(source):
+        c = source[i]
+        if c in '"\'':
+            j = i + 1
+            while j < len(source) and source[j] != c:
+                j += 2 if source[j] == '\\' else 1
+            i = j
+        elif c in '([{':
+            depth += 1
+        elif c in ')]}':
+            depth -= 1
+            if not depth:
+                arguments.append(source[begin:i].strip())
+                return arguments
+        elif c == ',' and depth == 1:
+            arguments.append(source[begin:i].strip())
+            begin = i + 1
+        i += 1
+    return arguments
+
+
+def check_environment(repo):
+    """every read of an environment variable in src/ names one of ENV_SYSTEM, or a deprecated one in its own files"""
+    errors = []
+    src = repo / 'src'
+    for path in sorted(src.rglob('*')):
+        if path.suffix not in {'.c', '.h', '.cpp', '.hpp', '.inc'}:
+            continue
+        text = path.read_text(encoding='utf-8', errors='replace')
+        source = without_comments(text)
+        shown = path.relative_to(repo).as_posix()
+        for match in ENV_READ.finditer(without_comments(text, literals=False)):  # a call, not a string naming one
+            line = source.count('\n', 0, match.start()) + 1
+            call = match.group(1)
+            arguments = call_arguments(source, match.end() - 1)
+            index = ENV_NAME_ARGUMENT.get(call, 0)
+            literal = ENV_LITERAL.match(arguments[index]) if index < len(arguments) else None
+            if not literal:
+                errors.append(
+                    f'{shown}:{line}: {call} of a name that is not a string literal: name the variable, so this check '
+                    "can tell whether it is the system's"
+                )
+                continue
+            name = literal.group(1)
+            if name in ENV_SYSTEM or name.startswith(ENV_SYSTEM_PREFIXES):
+                continue
+            if shown in ENV_DEPRECATED.get(name, ()):
+                continue
+            where = (
+                f'deprecated, and read only in {", ".join(sorted(ENV_DEPRECATED[name]))}'
+                if name in ENV_DEPRECATED
+                else "not the system's, SDL's or the package's"
+            )
+            errors.append(
+                f'{shown}:{line}: {call}("{name}"): {name} is {where}. An option is a setting of '
+                'src/nx/runtime/settings.txt, or a command-line option of a driver with no settings table (CLAUDE.md, '
+                '"Settings, not environment variables, in src/")'
+            )
+    return errors
+
+
 def check_graph(graph):
     source = graph.read_text(encoding='utf-8')
     nodes = {
@@ -82,8 +231,52 @@ def check_graph(graph):
 
     errors = []
     for owner, forbidden in (
-        # inkypaint keeps the Switch runtime alone: the shared code still doesn't reach into it
-        ('scarletnx-common', ('scarletnx-nx',)),
+        (
+            'scarletnx-common',
+            (
+                'scarletnx-nx',
+                'scarletnx-gnuabi',
+                'scarletnx-3ds',
+                'scarletnx-agb',
+                'snx_ctr_board',
+                'snx_ctr_memory',
+                'snx_ctr_loader',
+            ),
+        ),
+        (
+            'scarletnx-nx',
+            ('scarletnx-gnuabi', 'scarletnx-3ds', 'scarletnx-agb', 'snx_ctr_board', 'snx_ctr_memory', 'snx_ctr_loader'),
+        ),
+        (
+            'scarletnx-gnuabi',
+            ('scarletnx-nx', 'scarletnx-3ds', 'scarletnx-agb', 'snx_ctr_board', 'snx_ctr_memory', 'snx_ctr_loader'),
+        ),
+        ('scarletnx-3ds', ('scarletnx-nx', 'scarletnx-gnuabi', 'scarletnx-agb', 'snx_driver', 'snx_nx_module')),
+        (
+            'scarletnx-agb',
+            (
+                'scarletnx-nx',
+                'scarletnx-gnuabi',
+                'scarletnx-3ds',
+                'snx_ctr_board',
+                'snx_ctr_memory',
+                'snx_ctr_loader',
+                'snx_driver',
+                'snx_nx_module',
+            ),
+        ),
+        ('snx_ctr_program', ('scarletnx-nx', 'scarletnx-gnuabi', 'scarletnx-agb', 'snx_driver', 'snx_nx_module')),
+        ('snx_agb_program', ('scarletnx-nx', 'scarletnx-gnuabi', 'scarletnx-3ds', 'snx_driver', 'snx_nx_module')),
+        (
+            'snx_switch_program',
+            ('scarletnx-gnuabi', 'scarletnx-3ds', 'scarletnx-agb', 'snx_ctr_board', 'snx_ctr_memory', 'snx_ctr_loader'),
+        ),
+        ('snx_ctr_board', ('scarletnx-nx', 'scarletnx-gnuabi')),
+        ('snx_ctr_memory', ('scarletnx-nx', 'scarletnx-gnuabi')),
+        ('snx_ctr_loader', ('scarletnx-nx', 'scarletnx-gnuabi', 'snx_driver', 'snx_nx_module')),
+        ('snx_ctr_cpu', ('scarletnx-nx', 'scarletnx-gnuabi', 'snx_driver', 'snx_nx_module', 'snx_arm_llvm')),
+        ('snx_ctr_process', ('scarletnx-nx', 'scarletnx-gnuabi', 'snx_driver', 'snx_nx_module', 'snx_arm_llvm')),
+        ('snx_ctr_native', ('scarletnx-nx', 'scarletnx-gnuabi', 'snx_driver', 'snx_nx_module', 'snx_arm_llvm')),
     ):
         if owner not in by_name:
             if owner == 'scarletnx-common':
@@ -93,7 +286,7 @@ def check_graph(graph):
         for target in forbidden:
             if target in dependencies:
                 errors.append(f'{owner} transitively links forbidden target {target}')
-        if owner == 'scarletnx-common':
+        if owner in ('scarletnx-common', 'scarletnx-gnuabi', 'scarletnx-agb'):
             for target in dependencies:
                 if re.search(
                     r'(?:^|[-_:])(gpu|maxwell|vulkan|volk|glslang|sdl3|ffmpeg|spirv)(?:$|[-_:])', target, re.IGNORECASE
@@ -249,6 +442,8 @@ def check_target_sources(repo, build):
             owner = {
                 'scarletnx-common': 'common',
                 'scarletnx-nx': 'nx',
+                'scarletnx-gnuabi': 'gnuabi',
+                'scarletnx-agb': 'agb',
             }.get(entry['name'])
             target = json.loads((reply / entry['jsonFile']).read_text(encoding='utf-8'))
             directory = (repo / target.get('paths', {}).get('source', '')).resolve()
@@ -269,6 +464,58 @@ def check_target_sources(repo, build):
                 boundary = path.relative_to(src).parts[0]
                 if boundary != owner and not (boundary == 'common' and path.suffix == '.rc'):
                     errors.append(f'{entry["name"]} compiles a source owned by another runtime: {path}')
+    return errors
+
+
+# a header whose functions only its library defines: a target compiling a source that includes it links that library,
+# itself or through what it links, or a build without another target that links it fails at its link
+LINK_NEEDS = {'common/utilities/build_info.h': 'snx_build_info'}
+
+
+def check_link_needs(repo, build, graph):
+    source = graph.read_text(encoding='utf-8')
+    nodes = {
+        node: label.split('\\n', 1)[0] for node, label in re.findall(r'"([^"]+)"\s*\[\s*label\s*=\s*"([^"]+)"', source)
+    }
+    edges = {}
+    for left, right in re.findall(r'"([^"]+)"\s*->\s*"([^"]+)"', source):
+        edges.setdefault(nodes.get(left, left), set()).add(nodes.get(right, right))
+
+    def links(name):
+        result, pending = set(), [name]
+        while pending:
+            for child in edges.get(pending.pop(), ()):
+                if child not in result:
+                    result.add(child)
+                    pending.append(child)
+        return result
+
+    reply = build / '.cmake/api/v1/reply'
+    indexes = sorted(reply.glob('index-*.json'))
+    if not indexes:
+        return ['CMake file API did not produce a target/source snapshot']
+    index = json.loads(indexes[-1].read_text(encoding='utf-8'))
+    model = json.loads((reply / index['reply']['codemodel-v2']['jsonFile']).read_text(encoding='utf-8'))
+    errors = []
+    for configuration in model['configurations']:
+        for entry in configuration['targets']:
+            target = json.loads((reply / entry['jsonFile']).read_text(encoding='utf-8'))
+            needs = set()
+            for item in target.get('sources', ()):
+                path = Path(item['path'])
+                path = (path if path.is_absolute() else repo / path).resolve()
+                if path.suffix not in {'.c', '.cpp'} or not path.is_file() or not path.is_relative_to(repo.resolve()):
+                    continue
+                for match in INCLUDE.finditer(path.read_text(encoding='utf-8', errors='replace')):
+                    library = LINK_NEEDS.get(match.group(2))
+                    if library and library != entry['name']:
+                        needs.add((library, match.group(2), path.relative_to(repo.resolve())))
+            linked = links(entry['name'])
+            for library, header, path in sorted(needs):
+                if library not in linked:
+                    errors.append(
+                        f'{entry["name"]} compiles {path}, which includes {header}, but does not link {library}'
+                    )
     return errors
 
 
@@ -376,7 +623,11 @@ def main():
     args = parser.parse_args()
     if args.sanitizers and not args.build:
         parser.error('--sanitizers checks the build tree --build names')
-    errors = check_sources(args.repo.resolve()) + check_include_flags(args.repo.resolve())
+    errors = (
+        check_sources(args.repo.resolve())
+        + check_include_flags(args.repo.resolve())
+        + check_environment(args.repo.resolve())
+    )
     if args.build:
         graph = args.build.resolve() / 'architecture-targets.dot'
         query = args.build.resolve() / '.cmake/api/v1/query/codemodel-v2'
@@ -394,6 +645,7 @@ def main():
             return result.returncode
         errors.extend(check_graph(graph))
         errors.extend(check_target_sources(args.repo.resolve(), args.build.resolve()))
+        errors.extend(check_link_needs(args.repo.resolve(), args.build.resolve(), graph))
         errors.extend(check_include_shadows(args.repo.resolve(), args.build.resolve()))
         errors.extend(check_include_roots(args.repo.resolve(), args.build.resolve()))
         if args.sanitizers:
@@ -418,7 +670,7 @@ def main():
     if errors:
         print('\n'.join(errors), file=sys.stderr)
         return 1
-    print('Runtime source boundaries and requested CMake dependency graph passed.')
+    print('Runtime source boundaries, the environment src/ reads and requested CMake dependency graph passed.')
     return 0
 
 

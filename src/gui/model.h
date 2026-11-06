@@ -18,9 +18,7 @@ enum {
     GUI_KEYS,
     GUI_SETTINGS, /* the game's .ini settings, the launcher's own for the runs and its App: settings.h */
     GUI_LOG,      /* the logs in one file, for a bug report: a phone has no terminal to copy them from */
-#ifdef __ANDROID__
-    GUI_DATA, /* the data folder, the app's own storage, in the system's Files app (dist/android's DataProvider) */
-#endif
+    GUI_FOLDERS,  /* Settings > App > Folders, where each folder opens */
     GUI_EXIT,
     GUI_ITEM_COUNT
 };
@@ -34,11 +32,11 @@ typedef struct {
     bool activated;
     GuiLoadView view;
     bool running, quit;
-    /* the font's scale, 1 to GUI_TEXT_MAX; 0 fits the screen (Auto); -1 to -3 that many quarters of Auto's */
+    /* the font's scale, 1 to GUI_TEXT_MAX; 0 fits the screen (Auto) */
     int text_size;
 } GuiMenu;
 /* what a key on the menu asks of the GUI: nothing more, the Settings or the logs shared */
-typedef enum { GUI_MENU_STAY, GUI_MENU_SETTINGS, GUI_MENU_LOG, GUI_MENU_DATA } GuiMenuDo;
+typedef enum { GUI_MENU_STAY, GUI_MENU_SETTINGS, GUI_MENU_LOG, GUI_MENU_FOLDERS } GuiMenuDo;
 GuiMenuDo gui_menu_key(GuiMenu* menu, GuiKey key);
 /* The menu's questions, one box for all (main.c's render_ask): shown or not, which one, the choice in focus (the first
    stays first: it keeps things as they are), and whether its second choice takes a second press */
@@ -49,7 +47,6 @@ typedef enum {
     GUI_ASK_DEEP,    /* a folder picked with folders in it: are their games listed too */
     GUI_ASK_OUTSIDE, /* a folder picked in Folders outside the app's own storage, which Android slows */
     GUI_ASK_ROOM,    /* a run whose extraction may not fit (gui_room) */
-    GUI_ASK_TEXT,    /* a UI scale just picked: kept, or the one before it back */
     /* a change to the player's settings or folders, what it changes in the question (main.c's ask_line) */
     GUI_ASK_CLEAN,  /* App's Clean Old Settings: the [Deprecated] sections and old keys taken out */
     GUI_ASK_RESET,  /* Settings' Reset to Defaults: the settings not at their default */
@@ -57,8 +54,11 @@ typedef enum {
     GUI_ASK_PLACE,  /* a folder picked in Folders, or the Library's recompiled/, back to its default */
     GUI_ASK_FOLDER, /* a game folder taken off the Library */
     GUI_ASK_MOVE,   /* App's Move Old Files: how many entries move, how many stay */
+    GUI_ASK_STATE,  /* a save state deleted (the box of a game's save states) */
+    GUI_ASK_CACHE,  /* a game's shader cache and code cache deleted (its box's Clean Cache) */
     GUI_ASK_CLOSE,  /* the window closed while a run goes: it ends with the menu */
     GUI_ASK_MADE,   /* a dump, package or ROM a game was made from already: play the game, or recompile it */
+    GUI_ASK_DRIVER, /* a GPU driver package removed (Settings > App > GPU Drivers) */
     GUI_ASK_ERROR   /* a failure of the system's, said whole (main.c's say_failure): OK alone, which closes it */
 } GuiAsk;
 typedef struct {
@@ -75,15 +75,24 @@ typedef struct {
 } GuiChoice;
 typedef enum { GUI_CHOICE_STAY, GUI_CHOICE_TAKE, GUI_CHOICE_BACK } GuiChoiceDo;
 GuiChoiceDo gui_choice_key(GuiChoice* choice, GuiKey key);
-/* The setup's first step, Appearance: Language, Theme and UI scale a row each, as Settings > App has them, and Next
-   under them. Up and Down move round the four; Left and Right change Language's or Theme's value a step either way and
-   open UI scale's box; Select steps Language's or Theme's value on and opens UI scale's box, as Settings > App's
-   Enter does, and goes on from Next; Cancel goes back */
-enum { GUI_APPEARANCE_LANGUAGE, GUI_APPEARANCE_THEME, GUI_APPEARANCE_TEXT, GUI_APPEARANCE_NEXT, GUI_APPEARANCE_ROWS };
+/* The setup's first step, Appearance: Language, Theme and UI scale a row each, as Settings > App has them, the Side
+   panel, and Games' View and Icon size as its View box has them, then Next under them. Up and Down move round them all;
+   Left and Right change a row's value a step either way, UI scale's open its dialog; Select steps a row's value on and
+   opens UI scale's dialog, as Settings > App's Enter does, and goes on from Next; Cancel goes back */
+enum {
+    GUI_APPEARANCE_LANGUAGE,
+    GUI_APPEARANCE_THEME,
+    GUI_APPEARANCE_TEXT,
+    GUI_APPEARANCE_SIDE,
+    GUI_APPEARANCE_VIEW,
+    GUI_APPEARANCE_ICONS,
+    GUI_APPEARANCE_NEXT,
+    GUI_APPEARANCE_ROWS
+};
 typedef enum {
     GUI_APPEARANCE_STAY,
     GUI_APPEARANCE_CHANGE, /* the row's value, *step (-1 or 1) away */
-    GUI_APPEARANCE_SIZES,  /* UI scale's box opened */
+    GUI_APPEARANCE_SIZES,  /* UI scale's dialog opened */
     GUI_APPEARANCE_ON,     /* the next step */
     GUI_APPEARANCE_BACK
 } GuiAppearanceDo;

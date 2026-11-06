@@ -43,9 +43,39 @@ void pm_unlock(PMutex* m) { pthread_mutex_unlock(&m->l); }
 #endif
 /* memory/own.c: nothing is GPU-owned here */
 void own_acquire(u64 addr, u64 size) { (void)addr, (void)size; }
+/* platform/plat_posix.c: no page here is protected for the write tracking */
+void plat_ww_open(u8* p, u64 size) { (void)p, (void)size; }
+void plat_ww_close(u8* p, u64 size) { (void)p, (void)size; }
+/* the log, which players attach to public reports: kept since log_reset for what ldn.c says of the nodes, never their
+   nicknames. The transport's thread may write it too */
+static struct {
+    PMutex lk;
+    char text[4096];
+} g_log;
 void logf_(int level, const char* format, ...) {
+    va_list args;
+    size_t n;
     (void)level;
-    (void)format;
+    pm_lock(&g_log.lk);
+    n = strlen(g_log.text);
+    va_start(args, format);
+    vsnprintf(g_log.text + n, sizeof g_log.text - n, format, args);
+    va_end(args);
+    pm_unlock(&g_log.lk);
+}
+static void log_reset(void) {
+    pm_lock(&g_log.lk);
+    g_log.text[0] = 0;
+    pm_unlock(&g_log.lk);
+}
+/* whether the log since log_reset has text and none of the nodes' nicknames */
+static int logged_unnamed(const char* text) {
+    int ok;
+    pm_lock(&g_log.lk);
+    ok = strstr(g_log.text, text) && !strstr(g_log.text, "Host") && !strstr(g_log.text, "Station");
+    if (!ok) fprintf(stderr, "ldn_service: the log, wanting %s without a nickname:\n%s", text, g_log.text);
+    pm_unlock(&g_log.lk);
+    return ok;
 }
 void fatal(const char* format, ...) {
     va_list args;
@@ -64,6 +94,7 @@ SvcObj* svcobj_new(const char* name, int (*dispatch)(SvcObj*, IpcCtx*)) {
     return obj;
 }
 #include "svcobj_data.h"
+#include "kobj_ids.h" /* the kernel objects the stubs make, as ids */
 void svcobj_unref(SvcObj* obj) {
     if (!obj || --obj->refs) return;
     if (obj->destroy) obj->destroy(obj);
@@ -106,7 +137,6 @@ void kobj_ref(KObj* o) { o->refs++; }
 void kobj_unref(KObj* o) {
     CHECK(o->refs > 0);
     if (--o->refs) return;
-    if (o->destroy) o->destroy(o);
     free(o);
     test_kobjs--;
 }
@@ -114,7 +144,7 @@ KEvent* kevent_new(const char* name) {
     KEvent* e = calloc(1, sizeof *e);
     CHECK(e != NULL);
     e->o.type = KO_EVENT;
-    e->o.name = name;
+    kobj_set_name(&e->o, name);
     test_kobjs++;
     return e;
 }
@@ -134,17 +164,17 @@ static void close_handles(void) {
     for (u32 h = 0x100; h < test_next_handle; h++) kobj_unref(test_handles[h - 0x100]);
     test_next_handle = 0x100;
 }
-u32 ev_handle(KEvent* e) { return h_new(&e->o); }
+u32 ev_handle(u32 ev) { return h_new(kobj_at(ev)); }
 int new_event(u32* event, const char* name, int signaled) {
     KEvent* e = kevent_new(name);
     e->signaled = signaled;
     *event = h_new(&e->o);
     return 0;
 }
-KEvent* owned_event(const char* name) {
+u32 owned_event(const char* name) {
     KEvent* e = kevent_new(name);
     kobj_ref(&e->o);
-    return e;
+    return kobj_id(&e->o);
 }
 /* a poll with nothing to poll sleeps */
 static void sleep_ms(int ms) { snx_net_poll(NULL, 0, ms); }
@@ -345,12 +375,52 @@ static void in_a_room(SvcObj* creator, SvcObj* bsd) {
     fake_room_stop(room);
 }
 
-int kobj_never_signaled(KObj* o) {
-    (void)o;
-    return 0;
+/* a listener on 127.0.0.n's ldn port, as another console on this host holds it: 0, or the bind's -SNX_E*. Bound as
+   the service binds, or ldn_lan's sessions, left in TIME_WAIT, would keep from this a port the service still gets */
+static int take_port(SnxSocket** out, int n) {
+    SnxSockAddr a;
+    int r = snx_socket_open(out, SNX_AF_INET, SNX_SOCK_STREAM, 0);
+    if (r) {
+        *out = NULL;
+        return r;
+    }
+#ifndef _WIN32
+    {
+        int one = 1;
+        snx_socket_setsockopt(*out, SNX_SOL_SOCKET, SNX_SO_REUSEADDR, &one, sizeof one);
+    }
+#endif
+    memset(&a, 0, sizeof a);
+    a.family = SNX_AF_INET;
+    a.port = (u16)(((SNX_LDN_PORT & 0xFF) << 8) | (SNX_LDN_PORT >> 8)); /* network order */
+    a.addr[0] = 127;
+    a.addr[3] = (u8)n;
+    r = snx_socket_bind(*out, &a);
+    if (!r) r = snx_socket_listen(*out, 1);
+    if (r) {
+        snx_socket_unref(*out);
+        *out = NULL;
+    }
+    return r;
+}
+/* the ldn port of every loopback address this host has, held here (on a host with 127.0.0.1 alone, as macOS, the
+   rest are refused to the service as to this). A port another process holds is asked again for up to two seconds,
+   since it may let it go between this and the service: 1 when every one is held here or nowhere to be had */
+static int take_ports(SnxSocket* taken[254]) {
+    int i, tries, busy = 1;
+    for (i = 0; i < 254; i++) taken[i] = NULL;
+    for (tries = 0; busy && tries < 200; tries++) {
+        busy = 0;
+        for (i = 0; i < 254; i++)
+            if (!taken[i] && take_port(&taken[i], i + 1) == -SNX_EADDRINUSE) busy = 1;
+        if (busy) sleep_ms(10);
+    }
+    return !busy;
 }
 
+
 int main(void) {
+    pm_init(&g_log.lk);
     hle_init();
     SvcObj *creator, *a, *b, *bsd;
     KEvent *ev_a, *ev_b;
@@ -397,23 +467,69 @@ int main(void) {
     ev_b = handle_event(r.c.out_copy[0]);
 
     /* ldn=off is a console with local wireless disabled, airplane_mode one in airplane mode, and ldn=room one out of
-       its room: none initializes, each with its result */
+       its room: none initializes, each with its result, and GetState says Error after it */
     g_opt_ldn = SNX_OPT_LDN_OFF;
     request(&r, 400);
     r.c.has_pid = 1;
-    CHECK(call(a, &r) == LDN_RC(22) && get_state(a) == 0);
+    CHECK(call(a, &r) == LDN_RC(22) && get_state(a) == 6);
     g_opt_ldn = SNX_OPT_LDN_LAN;
     g_settings.airplane_mode = 1;
     request(&r, 400);
     r.c.has_pid = 1;
-    CHECK(call(a, &r) == LDN_RC(23) && get_state(a) == 0);
+    CHECK(call(a, &r) == LDN_RC(23) && get_state(a) == 6);
     g_settings.airplane_mode = 0;
     g_opt_ldn = SNX_OPT_LDN_ROOM;
     request(&r, 400);
     r.c.has_pid = 1;
-    CHECK(call(a, &r) == LDN_RC(33) && get_state(a) == 0);
+    CHECK(call(a, &r) == LDN_RC(33) && get_state(a) == 6);
     g_opt_ldn = SNX_OPT_LDN_LAN;
     CHECK(!ev_a->signaled);
+
+    /* no address of its own: Initialize refused, and GetState says Error until an Initialize is taken, Finalize or
+       not, as Eden and Ryujinx answer a console with no wireless to give; each refusal above on a service of its own */
+    {
+        static const struct {
+            int ldn, airplane;
+            u32 rc;
+        } refusals[3] = {
+            {SNX_OPT_LDN_OFF, 0, LDN_RC(22)}, {SNX_OPT_LDN_LAN, 1, LDN_RC(23)}, {SNX_OPT_LDN_ROOM, 0, LDN_RC(33)}};
+        SnxSocket* taken[254];
+        SvcObj* c;
+        int i;
+        for (i = 0; i < 3; i++) {
+            g_opt_ldn = refusals[i].ldn;
+            g_settings.airplane_mode = refusals[i].airplane;
+            request(&r, 0);
+            CHECK(call(creator, &r) == 0 && r.c.nout_objs == 1);
+            c = r.c.out_objs[0];
+            request(&r, 400);
+            r.c.has_pid = 1;
+            CHECK(call(c, &r) == refusals[i].rc && get_state(c) == 6);
+            svcobj_unref(c);
+        }
+        g_opt_ldn = SNX_OPT_LDN_LAN;
+        g_settings.airplane_mode = 0;
+        g_settings.network = 0;
+        request(&r, 0);
+        CHECK(call(creator, &r) == 0 && r.c.nout_objs == 1);
+        c = r.c.out_objs[0];
+        CHECK(get_state(c) == 0);
+        if (!take_ports(taken)) {
+            printf("ldn_service: skipped the refused Initialize: another process kept an ldn port two seconds\n");
+        } else {
+            request(&r, 400);
+            r.c.has_pid = 1;
+            CHECK(call(c, &r) == LDN_RC(33) && get_state(c) == 6);
+            CHECK(simple(c, 200) == LDN_RC(32) && network_info(c, &info) == LDN_RC(32));
+            CHECK(simple(c, 401) == 0 && get_state(c) == 6);
+        }
+        for (i = 0; i < 254; i++) snx_socket_unref(taken[i]);
+        request(&r, 400);
+        r.c.has_pid = 1;
+        CHECK(call(c, &r) == 0 && get_state(c) == 1);
+        CHECK(simple(c, 401) == 0 && get_state(c) == 0);
+        svcobj_unref(c);
+    }
 
     /* Initialize: each console gets a loopback address of its own, offline */
     g_settings.network = 0;
@@ -583,7 +699,9 @@ int main(void) {
     memcpy(GP(BUF1), &found[0], sizeof found[0]);
     in_x(&r, BUF1, sizeof found[0]);
     CHECK(call(a, &r) == LDN_RC(32)); /* the host isn't a station */
+    log_reset();
     CHECK(call(b, &r) == 0 && get_state(b) == 5 && took_signal(ev_b, 0));
+    CHECK(logged_unnamed("ldn: connecting to the host at 127.0.0.1\n"));
     CHECK(took_signal(ev_a, 2000));
     CHECK(latest_update(a, &info, updates, 8) == 0);
     CHECK(info.node_count == 2 && info.nodes[1].is_connected && !strcmp((char*)info.nodes[1].user_name, "Station"));

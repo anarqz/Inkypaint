@@ -11,26 +11,25 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* the PowerPC64 CPU the runtime library is built for (cmake/cross.cmake), and a module for another host's */
-#ifdef SNX_PPC64_LLVM_CPU
-#define SNX_PPC_CPU SNX_PPC64_LLVM_CPU
-#else
-#define SNX_PPC_CPU "pwr8"
-#endif
-
 /* ---- setup ---- */
 
 SnxIrFeatures snx_ir_host;
 /* snx_ir_slp's */
 static struct {
     int slp_off;
+    int domain_off; /* snx_ir_init's, of X86DomainReassignment */
+    int region_budget; /* snx_ir_init's, of the greedy allocator's growRegion */
+    int fpsr_loose; /* snx_ir_fpsr_flags(0)'s */
+    int volatile_memory; /* snx_ir_volatile_memory's */
+    int mips_tail_calls; /* snx_ir_init's, of LLVM's MIPS tail calls */
+    int stats, dump;     /* snx_ir_diagnostics's: ir_stats, and whether ir_dump_pc names a function */
+    SnxU64 dump_pc;
 } g_ir;
 static const SnxIrFeatures generic_features;
 
 static int has_feature(const char* features, const char* name) {
     size_t n = strlen(name);
-    const char* p;
-    for (p = features; (p = strstr(p, name)) != NULL; p += n)
+    for (const char* p = features; (p = strstr(p, name)) != NULL; p += n)
         if (p > features && p[-1] == '+' && (p[n] == ',' || !p[n])) return 1;
     return 0;
 }
@@ -47,28 +46,63 @@ void snx_ir_slp_vectorizer(int on) {
     g_ir.slp_off = 1;
 }
 int snx_ir_slp(void) { return !g_ir.slp_off; }
+void snx_ir_fpsr_flags(int exact) { g_ir.fpsr_loose = !exact; }
+int snx_ir_fpsr_exact(void) { return !g_ir.fpsr_loose; }
+void snx_ir_volatile_memory(int on) { g_ir.volatile_memory = on != 0; }
+void snx_ir_diagnostics(int stats, const char* dump_pc) {
+    char* end = NULL;
+    g_ir.stats = stats != 0;
+    g_ir.dump_pc = dump_pc && *dump_pc ? strtoull(dump_pc, &end, 16) : 0;
+    g_ir.dump = end && end != dump_pc && !*end;
+}
+int snx_ir_volatile(void) { return g_ir.volatile_memory; }
 int snx_ir_init(char* error, size_t error_size) {
-    char* triple;
-    int x86, arm, ppc, other;
     /* the asm parser for the runtime library's inline assembly (rtlib.c's divq, cpu.h's compiler barrier) */
     if (LLVMInitializeNativeTarget() || LLVMInitializeNativeAsmPrinter() || LLVMInitializeNativeAsmParser()) {
         snprintf(error, error_size, "LLVM has no code generator for this host");
         return -1;
     }
-    /* x86-64, AArch64, PowerPC64, RISC-V and LoongArch hosts: the guest's barriers, acquires, releases and exclusives
-       are fences and seq_cst atomics (cpu.h), so its plain accesses need no ordering of their own from the host. POWER
-       is not multi-copy atomic as ARMv8 is, which only a program ordering plain accesses on three threads without
-       barriers could see; its seq_cst fence (hwsync) is cumulative, as DMB is */
-    triple = LLVMGetDefaultTargetTriple();
-    x86 = !strncmp(triple, "x86_64", 6);
-    arm = !strncmp(triple, "aarch64", 7) || !strncmp(triple, "arm64", 5); /* Apple names AArch64 arm64 */
-    ppc = !strncmp(triple, "powerpc64", 9) || !strncmp(triple, "ppc64", 5);
-    other = riscv_triple(triple) || loongarch_triple(triple);
+    /* x86-64, AArch64, PowerPC64, RISC-V, LoongArch, MIPS64 and s390x hosts: the guest's barriers, acquires, releases
+       and exclusives are fences and seq_cst atomics (cpu.h), so its plain accesses need no ordering of their own from
+       the host. POWER is not multi-copy atomic as ARMv8 is, which only a program ordering plain accesses on three
+       threads without barriers could see; its seq_cst fence (hwsync) is cumulative, as DMB is */
+    char* triple = LLVMGetDefaultTargetTriple();
+    int x86 = !strncmp(triple, "x86_64", 6);
+    int arm = !strncmp(triple, "aarch64", 7) || !strncmp(triple, "arm64", 5); /* Apple names AArch64 arm64 */
+    int ppc = !strncmp(triple, "powerpc64", 9) || !strncmp(triple, "ppc64", 5);
+    int other = riscv_triple(triple) || loongarch_triple(triple) || !strncmp(triple, "mips64", 6) ||
+                !strncmp(triple, "s390x", 5);
     if (!x86 && !arm && !ppc && !other)
         snprintf(error, error_size,
-                 "the LLVM backend targets x86-64, AArch64, PowerPC64, RISC-V and LoongArch hosts, this one is %s",
+                 "the LLVM backend targets x86-64, AArch64, PowerPC64, RISC-V, LoongArch, MIPS64 and s390x hosts, this "
+                 "one is %s",
                  triple);
     LLVMDisposeMessage(triple);
+    if (x86 && !g_ir.domain_off) {
+        /* X86DomainReassignment, which moves chains of i1 and i8 logic into AVX-512 mask registers, takes time
+           quadratic in their size on a function's NZCV and FP fast-path tests: 23 s of one game function's 26 s of
+           code generation, for the same code. Once per process: LLVM's command line is the process's */
+        static const char* const off[] = {"scarletnx", "-disable-x86-domain-reassignment"};
+        LLVMParseCommandLineOptions(2, off, NULL);
+        g_ir.domain_off = 1;
+    }
+#if defined(__mips64)
+    if (!g_ir.mips_tail_calls) {
+        /* LLVM's MIPS backend makes a call a jump only with this option, and a musttail one that it can't make a jump
+           a fatal error: every guest tail call. It jumps to a pointer, or to a function that it may take for the
+           module's own, local or hidden, as mips_tail_callees makes them. Once per process, as the others */
+        static const char* const tail[] = {"scarletnx", "-mips-tail-calls"};
+        LLVMParseCommandLineOptions(2, tail, NULL);
+        g_ir.mips_tail_calls = 1;
+    }
+#endif
+    if (!g_ir.region_budget) {
+        /* the greedy allocator's growRegion, at LLVM's budget of 10000, did not end on a 4310-block function with a
+           cold helper call at each of its 714 vector FP sites; at 2000 that function takes 4 s, and its whole unit 76 s */
+        static const char* const budget[] = {"scarletnx", "-grow-region-complexity-budget=2000"};
+        LLVMParseCommandLineOptions(2, budget, NULL);
+        g_ir.region_budget = 1;
+    }
     if (x86 && !snx_ir_host.x86) {
         char* f = LLVMGetHostCPUFeatures();
         snx_ir_host.sse42 = has_feature(f, "sse4.2");
@@ -78,6 +112,7 @@ int snx_ir_init(char* error, size_t error_size) {
         snx_ir_host.sha_ni = has_feature(f, "sha");
         snx_ir_host.gfni = has_feature(f, "gfni");
         snx_ir_host.fma = has_feature(f, "fma");
+        snx_ir_host.f16c = has_feature(f, "f16c");
         snx_ir_host.avx2 = has_feature(f, "avx2");
         snx_ir_host.avx512bw = has_feature(f, "avx512bw");
         snx_ir_host.avx512vl = has_feature(f, "avx512vl");
@@ -146,15 +181,16 @@ SnxIr* snx_ir_new_target(const char* name, char opt, const char* target_triple, 
 }
 
 static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int jit, char* error, size_t error_size) {
-    SnxIr* ir;
-    char *triple, *cpu, *features, *message = NULL, *layout;
-    int ppc;
+    char *cpu, *features, *message = NULL;
     LLVMTargetRef target;
-    LLVMTargetDataRef data;
     LLVMTypeRef params[2];
-    ir = (SnxIr*)calloc(1, sizeof(*ir));
+    SnxIr* ir = (SnxIr*)calloc(1, sizeof(*ir));
     if (!ir) return NULL;
-    triple = target_triple ? LLVMCreateMessage(target_triple) : host_triple(jit);
+    ir->promote = opt != '0';
+    ir->stats.enabled = g_ir.stats;
+    ir->dump_pc = g_ir.dump_pc;
+    ir->dump_function = g_ir.dump;
+    char* triple = target_triple ? LLVMCreateMessage(target_triple) : host_triple(jit);
     if (LLVMGetTargetFromTriple(triple, &target, &message)) {
         snprintf(error, error_size, "LLVM target %s: %s", triple, message ? message : "unavailable");
         LLVMDisposeMessage(message);
@@ -165,7 +201,7 @@ static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int 
     /* -march=native -mtune=native, -fPIC (toolchain.c). Another triple gets its architecture's baseline: x86-64 with
        CMPXCHG16B as rtlib is built, POWER8 on PowerPC64, rv64gc and LA64 below, anything else (AArch64) the generic CPU,
        since an x86 CPU name crashes another target's instruction selection */
-    ppc = !strncmp(triple, "powerpc64", 9) || !strncmp(triple, "ppc64", 5);
+    int ppc = !strncmp(triple, "powerpc64", 9) || !strncmp(triple, "ppc64", 5);
     if (!target_triple) {
         cpu = LLVMGetHostCPUName();
         features = LLVMGetHostCPUFeatures();
@@ -173,15 +209,8 @@ static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int 
         cpu = LLVMCreateMessage("x86-64");
         features = LLVMCreateMessage("+cx16");
     } else {
-        cpu = LLVMCreateMessage(ppc ? SNX_PPC_CPU : "generic");
+        cpu = LLVMCreateMessage("generic");
         features = LLVMCreateMessage("");
-    }
-    /* The CPU cmake/cross.cmake builds the runtime library for at least (POWER8 unless the build names an older
-       big-endian machine), whose modules then call RtAPI.cas128 for the 16-byte compare-and-swap. The host's name is
-       "generic" where /proc/cpuinfo has no POWER line, as under qemu-user */
-    if (ppc && (!strcmp(cpu, "generic") || !strcmp(cpu, "ppc64") || !strcmp(cpu, "ppc64le") || !*cpu)) {
-        LLVMDisposeMessage(cpu);
-        cpu = LLVMCreateMessage(SNX_PPC_CPU);
     }
     /* RISC-V and LoongArch: rv64gc and LA64 with double floats at least, as the runtime is built, so a module's float
        ABI (lp64d) is the runtime's whatever the host reports (qemu-user may report nothing), and no linker relaxation:
@@ -200,6 +229,33 @@ static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int 
             cpu = LLVMCreateMessage(riscv_triple(triple) ? "generic-rv64" : "generic-la64");
         }
     }
+#if defined(__mips64)
+    /* MIPS64: MIPS64 Release 2 at least, as cmake/cross.cmake builds the runtime, where LLVM names no CPU (it has no
+       MIPS host detection, and its generic CPU is Release 1). +xgot: a call or an address through a GOT slot takes a
+       32-bit offset from gp (lui, daddu, ld), as a game's calls between its units need more slots than a 16-bit
+       offset reaches (8190); link_elf.c lays the GOT out */
+    if (!target_triple) {
+        char* all = (char*)malloc(strlen(features) + sizeof(",+xgot"));
+        if (all) {
+            sprintf(all, "%s%s+xgot", features, *features ? "," : "");
+            LLVMDisposeMessage(features);
+            features = LLVMCreateMessage(all);
+            free(all);
+        }
+        if (!*cpu || !strcmp(cpu, "generic")) {
+            LLVMDisposeMessage(cpu);
+            cpu = LLVMCreateMessage("mips64r2");
+        }
+    }
+#endif
+#if defined(__s390x__)
+    /* s390x: z13 at least, as cmake/cross.cmake builds the runtime, where LLVM names no CPU (/proc/cpuinfo has no
+       machine number it knows): its generic CPU calls libgcc for 128-bit shifts */
+    if (!target_triple && (!*cpu || !strcmp(cpu, "generic"))) {
+        LLVMDisposeMessage(cpu);
+        cpu = LLVMCreateMessage("z13");
+    }
+#endif
     /* PowerPC64's ABI. The host's code is the runtime's own, which a triple doesn't settle: big-endian glibc is ELFv1
        on Debian's ports and ELFv2 on Arch POWER, and their LLVMs pick each for powerpc64-*-linux-gnu. Another
        triple's is what Clang picks for it: ELFv2 for little-endian and musl, ELFv1 for big-endian glibc */
@@ -220,8 +276,11 @@ static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int 
         ir->tm = LLVMCreateTargetMachineWithOptions(target, triple, options);
         LLVMDisposeTargetMachineOptions(options);
     } else {
+        /* LoongArch's calls as PCADDU18I and JIRL (CALL36, 128 GiB either way), which the medium code model makes: the
+           small one's BL (B26) reaches 128 MiB, less than a game's code, and is LLVM 19's default (later ones make
+           medium the default) */
         ir->tm = LLVMCreateTargetMachine(target, triple, cpu, features, codegen_level(opt), LLVMRelocPIC,
-                                         LLVMCodeModelDefault);
+                                         loongarch_triple(triple) ? LLVMCodeModelMedium : LLVMCodeModelDefault);
     }
 #ifdef __ANDROID__
     /* AArch64's machine outliner holds a unit's functions in memory and outlines nothing at O2: on Android that memory
@@ -233,9 +292,9 @@ static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int 
     ir->ctx = LLVMContextCreate();
     ir->mod = LLVMModuleCreateWithNameInContext(name, ir->ctx);
     LLVMSetTarget(ir->mod, triple);
-    data = LLVMCreateTargetDataLayout(ir->tm);
+    LLVMTargetDataRef data = LLVMCreateTargetDataLayout(ir->tm);
     ir->big_endian = LLVMByteOrder(data) == LLVMBigEndian;
-    layout = LLVMCopyStringRepOfTargetData(data);
+    char* layout = LLVMCopyStringRepOfTargetData(data);
     LLVMSetDataLayout(ir->mod, layout);
     LLVMDisposeMessage(layout);
     LLVMDisposeTargetData(data);
@@ -256,14 +315,14 @@ static SnxIr* new_ir(const char* name, char opt, const char* target_triple, int 
     ir->t_guest = LLVMFunctionType(ir->t_void, params, 2, 0);
     {
         /* !alias.scope/!noalias: one domain, two scopes, uniqued by name */
-        LLVMMetadataRef domain, cpu[2], guest[2], list;
+        LLVMMetadataRef cpu[2], guest[2];
         LLVMMetadataRef name = LLVMMDStringInContext2(ir->ctx, "snx.domain", 10);
-        domain = LLVMMDNodeInContext2(ir->ctx, &name, 1);
+        LLVMMetadataRef domain = LLVMMDNodeInContext2(ir->ctx, &name, 1);
         cpu[0] = LLVMMDStringInContext2(ir->ctx, "snx.cpu", 7);
         cpu[1] = domain;
         guest[0] = LLVMMDStringInContext2(ir->ctx, "snx.guest", 9);
         guest[1] = domain;
-        list = LLVMMDNodeInContext2(ir->ctx, cpu, 2);
+        LLVMMetadataRef list = LLVMMDNodeInContext2(ir->ctx, cpu, 2);
         ir->scope_cpu = LLVMMetadataAsValue(ir->ctx, LLVMMDNodeInContext2(ir->ctx, &list, 1));
         list = LLVMMDNodeInContext2(ir->ctx, guest, 2);
         ir->scope_guest = LLVMMetadataAsValue(ir->ctx, LLVMMDNodeInContext2(ir->ctx, &list, 1));
@@ -279,6 +338,7 @@ void snx_ir_free(SnxIr* ir) {
     LLVMDisposeModule(ir->mod);
     LLVMContextDispose(ir->ctx);
     LLVMDisposeTargetMachine(ir->tm);
+    ir_summaries_free(ir);
     free(ir);
 }
 
@@ -290,27 +350,22 @@ void snx_ir_free(SnxIr* ir) {
    without touching r2 or the arguments. A declared callee's stub is a branch to it, which the linker points at its
    local entry (ELFv2) or code (ELFv1's descriptor); a pointer's stub repeats snx_lookup (cpu.h) and jumps through the
    count register, with r12 at the global entry as ELFv2 expects, or through the descriptor (ELFv1) */
-static void attribute(SnxIr* ir, LLVMValueRef function, LLVMAttributeIndex index, const char* name) {
-    unsigned kind = LLVMGetEnumAttributeKindForName(name, strlen(name));
-    LLVMAddAttributeAtIndex(function, index, LLVMCreateEnumAttribute(ir->ctx, kind, 0));
-}
 static int ppc_target(const SnxIr* ir) {
     const char* target = LLVMGetTarget(ir->mod);
     return !strncmp(target, "powerpc64", 9) || !strncmp(target, "ppc64", 5);
 }
 static LLVMValueRef ppc_stub(SnxIr* ir, LLVMTypeRef type, const char* name, const char* text) {
-    LLVMValueRef stub = LLVMGetNamedFunction(ir->mod, name), body;
-    LLVMBuilderRef b;
+    LLVMValueRef stub = LLVMGetNamedFunction(ir->mod, name);
     if (stub) return stub;
     stub = LLVMAddFunction(ir->mod, name, type);
     LLVMSetLinkage(stub, LLVMInternalLinkage);
-    attribute(ir, stub, LLVMAttributeFunctionIndex, "naked");
-    attribute(ir, stub, LLVMAttributeFunctionIndex, "noinline");
-    attribute(ir, stub, LLVMAttributeFunctionIndex, "nounwind");
-    b = LLVMCreateBuilderInContext(ir->ctx);
+    ir_attribute(ir, stub, LLVMAttributeFunctionIndex, "naked");
+    ir_attribute(ir, stub, LLVMAttributeFunctionIndex, "noinline");
+    ir_attribute(ir, stub, LLVMAttributeFunctionIndex, "nounwind");
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ir->ctx);
     LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ir->ctx, stub, "entry"));
-    body = LLVMGetInlineAsm(LLVMFunctionType(ir->t_void, NULL, 0, 0), text, strlen(text), "", 0, 1, 0,
-                            LLVMInlineAsmDialectATT, 0);
+    LLVMValueRef body = LLVMGetInlineAsm(LLVMFunctionType(ir->t_void, NULL, 0, 0), text, strlen(text), "", 0, 1, 0,
+                                         LLVMInlineAsmDialectATT, 0);
     LLVMBuildCall2(b, LLVMFunctionType(ir->t_void, NULL, 0, 0), body, NULL, 0, "");
     LLVMBuildUnreachable(b);
     LLVMDisposeBuilder(b);
@@ -340,20 +395,23 @@ static LLVMValueRef ppc_dynamic_stub(SnxIr* ir, LLVMTypeRef type) {
     return ppc_stub(ir, type, "snx_ppc_tail_dynamic", text);
 }
 static void ppc_tail_calls(SnxIr* ir) {
-    LLVMValueRef function, inst, next;
-    LLVMBasicBlockRef block;
-    for (function = LLVMGetFirstFunction(ir->mod); function; function = LLVMGetNextFunction(function))
-        for (block = LLVMGetFirstBasicBlock(function); block; block = LLVMGetNextBasicBlock(block))
-            for (inst = LLVMGetFirstInstruction(block); inst; inst = next) {
-                LLVMValueRef callee, stub, args[2], site;
-                LLVMTypeRef type;
+    LLVMValueRef next;
+    for (LLVMValueRef function = LLVMGetFirstFunction(ir->mod); function; function = LLVMGetNextFunction(function))
+        for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(function); block; block = LLVMGetNextBasicBlock(block))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst; inst = next) {
+                LLVMValueRef stub, args[2];
                 char name[160], text[160];
+                unsigned nargs, i;
                 next = LLVMGetNextInstruction(inst);
                 if (!LLVMIsACallInst(inst) || LLVMGetTailCallKind(inst) != LLVMTailCallKindMustTail) continue;
-                callee = LLVMGetCalledValue(inst);
-                type = LLVMGetCalledFunctionType(inst);
+                LLVMValueRef callee = LLVMGetCalledValue(inst);
+                LLVMTypeRef type = LLVMGetCalledFunctionType(inst);
                 if (LLVMIsAFunction(callee) && !LLVMIsDeclaration(callee)) continue; /* LLVM jumps there itself */
-                if (LLVMCountParamTypes(type) != 2) continue; /* only guest calls (c, pc) are musttail */
+                /* the musttail calls: a guest call (c, pc), to a declaration or a pointer, and an AArch32 block's
+                   going on to the next (c, module_arm.c's chain_block), to a declaration. A pointer's stub is
+                   snx_lookup's, for (c, pc) alone */
+                nargs = LLVMGetNumArgOperands(inst);
+                if (nargs > 2 || (!LLVMIsAFunction(callee) && nargs != 2)) continue;
                 if (LLVMIsAFunction(callee)) {
                     size_t length;
                     const char* target = LLVMGetValueName2(callee, &length);
@@ -363,14 +421,33 @@ static void ppc_tail_calls(SnxIr* ir) {
                     stub = ppc_stub(ir, type, name, text);
                 } else
                     stub = ppc_dynamic_stub(ir, type);
-                args[0] = LLVMGetOperand(inst, 0);
-                args[1] = LLVMGetOperand(inst, 1);
+                for (i = 0; i < nargs; ++i) args[i] = LLVMGetOperand(inst, i);
                 LLVMPositionBuilderBefore(ir->b, inst);
-                site = LLVMBuildCall2(ir->b, type, stub, args, 2, "");
+                LLVMValueRef site = LLVMBuildCall2(ir->b, type, stub, args, nargs, "");
                 LLVMSetTailCallKind(site, LLVMTailCallKindMustTail);
                 LLVMInstructionEraseFromParent(inst);
             }
 }
+
+#if defined(__mips64)
+/* ---- MIPS64's guest tail calls ----
+   LLVM's MIPS backend makes a musttail call a jump (snx_ir_init's -mips-tail-calls) to a pointer, or to a function it
+   may take for the module's own: local, or hidden or protected where it is declared, dso_local where it is defined.
+   Guest functions are hidden (snx_ir_guest_function); a callee of default visibility, such as an AArch32 block's
+   successor (module_arm.c), becomes hidden too, as every function a module calls is linked into it (link_elf.c) */
+static void mips_tail_callees(LLVMModuleRef module) {
+    for (LLVMValueRef function = LLVMGetFirstFunction(module); function; function = LLVMGetNextFunction(function))
+        for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(function); block; block = LLVMGetNextBasicBlock(block))
+            for (LLVMValueRef inst = LLVMGetFirstInstruction(block); inst; inst = LLVMGetNextInstruction(inst)) {
+                if (!LLVMIsACallInst(inst) || LLVMGetTailCallKind(inst) != LLVMTailCallKindMustTail) continue;
+                LLVMValueRef callee = LLVMGetCalledValue(inst);
+                LLVMLinkage linkage = LLVMIsAFunction(callee) ? LLVMGetLinkage(callee) : LLVMInternalLinkage;
+                if (linkage != LLVMInternalLinkage && linkage != LLVMPrivateLinkage &&
+                    LLVMGetVisibility(callee) == LLVMDefaultVisibility)
+                    LLVMSetVisibility(callee, LLVMHiddenVisibility);
+            }
+}
+#endif
 
 int snx_ir_object(SnxIr* ir, char opt, unsigned char** data, size_t* size, char* error, size_t error_size) {
     *data = NULL;
@@ -399,8 +476,7 @@ static void size_attributes(LLVMModuleRef module, char opt) {
     unsigned optsize = LLVMGetEnumAttributeKindForName("optsize", 7);
     unsigned minsize = LLVMGetEnumAttributeKindForName("minsize", 7);
     unsigned optnone = LLVMGetEnumAttributeKindForName("optnone", 7);
-    LLVMValueRef fn;
-    for (fn = LLVMGetFirstFunction(module); fn; fn = LLVMGetNextFunction(fn)) {
+    for (LLVMValueRef fn = LLVMGetFirstFunction(module); fn; fn = LLVMGetNextFunction(fn)) {
         if (LLVMIsDeclaration(fn) || LLVMGetEnumAttributeAtIndex(fn, LLVMAttributeFunctionIndex, optnone)) continue;
         LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, LLVMCreateEnumAttribute(ctx, optsize, 0));
         if (opt == 'z')
@@ -408,15 +484,44 @@ static void size_attributes(LLVMModuleRef module, char opt) {
     }
 }
 
-/* a change here, or to new_ir's target machine, that changes the object of the same IR bumps SNX_IR_OBJECT_VERSION */
-int snx_ir_module_object(SnxIr* ir, LLVMModuleRef module, char opt, unsigned char** data, size_t* size, char* error,
-                         size_t error_size) {
+/* Each function as it is emitted: the unit's pipeline then starts from about half the instructions, and the unit never
+   holds them all at once. The passes LLVM Internals turn off are cut out of it (llvm_tuning.c) */
+void ir_clean_function(SnxIr* ir, LLVMValueRef fn) {
+    const char* passes = ir->tuning ? ir->tuning->clean : SNX_IR_CLEAN_PASSES;
+    if (!passes) return;
+    /* LLVMRunPassesOnFunction came in LLVM 20 (FreeBSD's llvm package is 19): before it, the unit's pipeline takes the
+       function as emitted, as it does one whose passes fail */
+#if LLVM_VERSION_MAJOR >= 20
+    LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
+    if (ir->tuning && ir->tuning->builder) ir->tuning->builder(options);
+    LLVMErrorRef failure = LLVMRunPassesOnFunction(fn, passes, ir->tm, options);
+    LLVMDisposePassBuilderOptions(options);
+    if (failure) {
+        char* message = LLVMGetErrorMessage(failure);
+        fprintf(stderr, "LLVM passes on %s as it is emitted: %s; its unit's pipeline takes it as emitted\n",
+                LLVMGetValueName(fn), message);
+        LLVMDisposeErrorMessage(message);
+    }
+#endif
+    /* the unit cache keys the bitcode, and a function's names go into it in the order of its symbol table, which the
+       names SROA made and numbered (in an order that changes from run to run) leave different: no name stays */
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        LLVMValueRef block = LLVMBasicBlockAsValue(bb);
+        size_t length = 0;
+        (void)LLVMGetValueName2(block, &length);
+        if (length) LLVMSetValueName2(block, "", 0);
+        for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst; inst = LLVMGetNextInstruction(inst)) {
+            length = 0;
+            (void)LLVMGetValueName2(inst, &length);
+            if (length) LLVMSetValueName2(inst, "", 0);
+        }
+    }
+}
+
+/* a change here or in snx_ir_module_object, or to new_ir's target machine, that changes the object of the same IR bumps
+   SNX_IR_OBJECT_VERSION */
+int snx_ir_module_optimize(SnxIr* ir, LLVMModuleRef module, char opt, char* error, size_t error_size) {
     char pipeline[16], *message = NULL;
-    LLVMPassBuilderOptionsRef options;
-    LLVMErrorRef failure;
-    LLVMMemoryBufferRef buffer;
-    *data = NULL;
-    *size = 0;
     if (LLVMVerifyModule(module, LLVMReturnStatusAction, &message)) {
         snprintf(error, error_size, "invalid IR: %.900s", message ? message : "");
         LLVMDisposeMessage(message);
@@ -425,7 +530,7 @@ int snx_ir_module_object(SnxIr* ir, LLVMModuleRef module, char opt, unsigned cha
     LLVMDisposeMessage(message);
     if (opt == 's' || opt == 'z') size_attributes(module, opt);
     sprintf(pipeline, "default<O%c>", opt == 's' || opt == 'z' ? '2' : opt);
-    options = LLVMCreatePassBuilderOptions();
+    LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
     if (ir->tuning && ir->tuning->builder) ir->tuning->builder(options);
     failure = LLVMRunPasses(module,
                             ir->tuning && ir->tuning->pipeline && ir->tuning->opt == opt ? ir->tuning->pipeline : pipeline,
@@ -437,6 +542,32 @@ int snx_ir_module_object(SnxIr* ir, LLVMModuleRef module, char opt, unsigned cha
         LLVMDisposeErrorMessage(message);
         return -1;
     }
+    /* the NZCV values and other state a function computes in a loop only for the cold paths that store it (the
+       poll's, a helper's call) are left in the loop by default<O?>, whose sinking takes an instruction only into a
+       block its own is the only predecessor of: sink takes them as far down as the block dominating their uses */
+    if (opt != '0' && !(ir->tuning && ir->tuning->pipeline)) {
+        options = LLVMCreatePassBuilderOptions();
+        failure = LLVMRunPasses(module, "function(sink,simplifycfg)", ir->tm, options);
+        LLVMDisposePassBuilderOptions(options);
+        if (failure) {
+            message = LLVMGetErrorMessage(failure);
+            snprintf(error, error_size, "LLVM passes: %s", message);
+            LLVMDisposeErrorMessage(message);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int snx_ir_module_object(SnxIr* ir, LLVMModuleRef module, char opt, unsigned char** data, size_t* size, char* error,
+                         size_t error_size) {
+    char* message;
+    LLVMMemoryBufferRef buffer;
+    LLVMPassBuilderOptionsRef options;
+    LLVMErrorRef failure;
+    *data = NULL;
+    *size = 0;
+    if (snx_ir_module_optimize(ir, module, opt, error, error_size)) return -1;
     if (ppc_target(ir)) {
         ppc_tail_calls(ir);
         /* the pointer's load the stub repeats is dead now */
@@ -450,6 +581,9 @@ int snx_ir_module_object(SnxIr* ir, LLVMModuleRef module, char opt, unsigned cha
             return -1;
         }
     }
+#if defined(__mips64)
+    mips_tail_callees(module);
+#endif
     message = NULL;
     if (LLVMTargetMachineEmitToMemoryBuffer(ir->tm, module, LLVMObjectFile, &message, &buffer)) {
         snprintf(error, error_size, "LLVM code generation: %s", message ? message : "");
@@ -477,20 +611,15 @@ static int library_object(const char* name, const unsigned char* bitcode, unsign
                           const char* triple,
                           unsigned char** data, size_t* size, char* error, size_t error_size) {
     static const char* const target_attributes[] = {"target-cpu", "target-features", "tune-cpu", "probe-stack"};
-    SnxIr* ir;
-    LLVMMemoryBufferRef buffer;
     LLVMModuleRef library;
-    LLVMValueRef fn;
-    unsigned i;
-    int rc;
     *data = NULL;
     *size = 0;
     ir = triple ? snx_ir_new_target(name, opt, triple, error, error_size) : snx_ir_new(name, opt, error, error_size);
     if (!ir) return -1;
     /* The embedded bitcode has process lifetime. Parsing it needs a view, not
        another heap allocation and copy of the complete runtime library. */
-    buffer = LLVMCreateMemoryBufferWithMemoryRange((const char*)bitcode, bitcode_size, name, 0);
-    rc = LLVMParseBitcodeInContext2(ir->ctx, buffer, &library);
+    LLVMMemoryBufferRef buffer = LLVMCreateMemoryBufferWithMemoryRange((const char*)bitcode, bitcode_size, name, 0);
+    int rc = LLVMParseBitcodeInContext2(ir->ctx, buffer, &library);
     LLVMDisposeMemoryBuffer(buffer);
     if (rc) {
         snprintf(error, error_size, "the runtime library's bitcode does not load into LLVM %s", LLVM_VERSION_STRING);
@@ -500,8 +629,8 @@ static int library_object(const char* name, const unsigned char* bitcode, unsign
     /* Clang wrote the build machine's baseline CPU into every function, which would override the target machine's:
        without them the library is compiled for this CPU, as the generated code is.
        Apple's Clang also names __chkstk_darwin as the probe, which LLVM's AArch64 backend rejects */
-    for (fn = LLVMGetFirstFunction(library); fn; fn = LLVMGetNextFunction(fn))
-        for (i = 0; i < sizeof(target_attributes) / sizeof(*target_attributes); ++i)
+    for (LLVMValueRef fn = LLVMGetFirstFunction(library); fn; fn = LLVMGetNextFunction(fn))
+        for (unsigned i = 0; i < sizeof(target_attributes) / sizeof(*target_attributes); ++i)
             LLVMRemoveStringAttributeAtIndex(fn, LLVMAttributeFunctionIndex, target_attributes[i],
                                              (unsigned)strlen(target_attributes[i]));
     LLVMSetTarget(library, LLVMGetTarget(ir->mod));

@@ -24,16 +24,31 @@ static VkSh *invalidate_fragment(GpuChannel *channel, u64 address)
 	VkSh *shader;
 
 	vk_lock();
-	shader = vk_shader_get(channel, address, 0, ST_FS, 0, 0, 0, 0,
-			       0, 0, 0, 0, NULL);
+	channel->r3d_dirty = ~0u; /* the registers were set directly */
+	mx_draw_state_sync(channel); /* the state as the draw reads it */
+	shader = vk_shader_get(&channel->ds, address, 0, ST_FS, 0, 0, 0, 0,
+			       0, 0, 0, 0, 0, NULL, NULL);
 	vk_unlock();
 	return shader;
 }
 
+/* a launch as the compute engine hands it to the renderer */
+static void invalidate_dispatch(GpuChannel *channel, const u32 *qmd, u64 code)
+{
+	DispatchState d;
+
+	mx_dispatch_state(qmd, channel->rcomp, code, &d);
+	vk_dispatch(&d);
+}
+
 static void invalidate_draw(GpuChannel *channel)
 {
+	DrawCall call = {4, 0, 0, 3, 0, 0, 1}; /* a triangle list of 3 vertices */
+
 	vk_lock();
-	vk_render_draw(channel, 0, 4, 0, 3, 0, 0, 1);
+	channel->r3d_dirty = ~0u; /* the registers were set directly */
+	mx_draw_state_sync(channel);
+	vk_render_draw(&channel->ds, &call, &channel->owner);
 	vk_unlock();
 }
 
@@ -63,6 +78,7 @@ static int check_kept_shader_invalidation(GpuChannel *channel, u64 address,
 	r[0x3fd] = 4u << 16;
 	r[0x3fe] = 4u << 16;
 	r[0x680] = 0x1111;
+	r[MAXWELL3D_RASTERIZE_ENABLE] = 1; /* as reset_3d starts a channel */
 	memcpy(r + 0x280, transform, sizeof(transform));
 	channel->r3d_dirty = ~0u;
 	vk_lock();
@@ -76,12 +92,12 @@ static int check_kept_shader_invalidation(GpuChannel *channel, u64 address,
 	invalidate_draw(channel);
 	CHECK(g_vk_drawn == drawn + 2 && g_vk_draw_kept == kept + 1);
 	kept = g_vk_draw_kept;
-	epoch = g_vk_epoch;
+	epoch = vk_ww_epoch();
 
 	fragment[11] = invalidate_mov(0, 0x3e800000);
 	CHECK(invalidate_write_code(address, fragment, 64));
 	maxwell3d_method(channel, 0x369, 1, 1);
-	CHECK(g_vk_epoch == epoch);
+	CHECK(vk_ww_epoch() == epoch);
 	invalidate_draw(channel);
 	CHECK(g_vk_drawn == drawn + 3 && g_vk_draw_kept == kept);
 	invalidate_draw(channel);
@@ -116,7 +132,7 @@ static int check_shader_invalidation(void)
 	CHECK(invalidate_write_code(address, code, 64));
 	first = invalidate_fragment(channel, address);
 	CHECK(first && !first->failed && first->mod);
-	epoch = g_vk_epoch;
+	epoch = vk_ww_epoch();
 	generation = g_vk.shader_generation;
 	finishes = g_vk_finishes;
 
@@ -127,14 +143,14 @@ static int check_shader_invalidation(void)
 	CHECK(g_vk.shader_generation == generation);
 	maxwell3d_method(channel, 0x369, 1, 1);
 	CHECK(g_vk.shader_generation == generation + 1);
-	CHECK(g_vk_epoch == epoch && g_vk_finishes == finishes);
+	CHECK(vk_ww_epoch() == epoch && g_vk_finishes == finishes);
 	second = invalidate_fragment(channel, address);
 	CHECK(second && !second->failed && second->mod);
 	CHECK(second != first && second->mod != first->mod);
 	CHECK(second->qh != first->qh);
 	maxwell3d_method(channel, 0x369, 1, 1);
 	CHECK(invalidate_fragment(channel, address) == second);
-	CHECK(g_vk_epoch == epoch && g_vk_finishes == finishes);
+	CHECK(vk_ww_epoch() == epoch && g_vk_finishes == finishes);
 	maxwell3d_method(channel, 0x87, 1, 1);
 	CHECK(g_vk.shader_generation == generation + 3);
 	CHECK(invalidate_fragment(channel, address) == second);
@@ -154,10 +170,10 @@ static int check_shader_invalidation(void)
 	qmd[19] = 1 | 1u << 16;
 	dispatches = g_vk_dispatches;
 	vk_lock();
-	vk_dispatch(channel, qmd, address + 0x20000);
+	invalidate_dispatch(channel, qmd, address + 0x20000);
 	vk_unlock();
 	CHECK(g_vk_dispatches == dispatches + 1);
-	epoch = g_vk_epoch;
+	epoch = vk_ww_epoch();
 	generation = g_vk.shader_generation;
 	finishes = g_vk_finishes;
 	code[1] = 0xe33000000007000full;
@@ -167,22 +183,40 @@ static int check_shader_invalidation(void)
 	CHECK(g_vk.shader_generation == generation);
 	compute_method(channel, 0x87, 1, 1);
 	CHECK(g_vk.shader_generation == generation + 1);
-	CHECK(g_vk_epoch == epoch && g_vk_finishes == finishes);
+	CHECK(vk_ww_epoch() == epoch && g_vk_finishes == finishes);
 	vk_lock();
-	vk_dispatch(channel, qmd, address + 0x20000);
+	invalidate_dispatch(channel, qmd, address + 0x20000);
 	vk_unlock();
 	CHECK(g_vk_dispatches == dispatches + 1);
-	CHECK(g_vk_epoch == epoch && g_vk_finishes == finishes);
+	CHECK(vk_ww_epoch() == epoch && g_vk_finishes == finishes);
 
 	code[1] = invalidate_mov(0, 42);
 	CHECK(invalidate_write_code(address + 0x20000, code, 64));
 	compute_method(channel, 0x5a6, 1, 1);
 	vk_lock();
-	vk_dispatch(channel, qmd, address + 0x20000);
+	invalidate_dispatch(channel, qmd, address + 0x20000);
 	vk_compute_land();
 	vk_unlock();
 	CHECK(g_vk_dispatches == dispatches + 2);
-	puts("shader invalidation: graphics and compute replacement and module reuse checked");
+	/* the same launch with its grid in guest memory, which the GPU reads (DispatchState.indirect): on the graphics
+	   queue, its grid copied into bank 0's dispatch size there */
+	{
+		DispatchState d;
+		u8 grid[12];
+
+		snx_st_le32(grid, 1);
+		snx_st_le32(grid + 4, 1);
+		snx_st_le32(grid + 8, 1);
+		CHECK(!gmem_write(address + 0x1f000, grid, sizeof grid));
+		mx_dispatch_state(qmd, channel->rcomp, address + 0x20000, &d);
+		d.indirect = address + 0x1f000;
+		vk_lock();
+		vk_dispatch(&d);
+		vk_finish();
+		vk_unlock();
+		CHECK(g_vk_dispatches == dispatches + 3);
+	}
+	puts("shader invalidation: graphics and compute replacement, module reuse and an indirect dispatch checked");
 	free(channel);
 	return 0;
 }
