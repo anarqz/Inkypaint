@@ -12,6 +12,7 @@
 #include <QProcess>
 #include <QTimer>
 #include <QUrl>
+#include <QVariantList>
 
 /// The launcher's state: where the game is, whether it is ready, and the game while it runs (the Mac's AppModel)
 class AppModel : public QObject {
@@ -31,6 +32,8 @@ class AppModel : public QObject {
     Q_PROPERTY(QString gameVersion READ gameVersion NOTIFY changed)
     Q_PROPERTY(int gameIndex READ gameIndex WRITE setGameIndex NOTIFY changed)
     Q_PROPERTY(bool raiders READ raiders NOTIFY changed)
+    Q_PROPERTY(QVariantList games READ games NOTIFY changed)  // every game the launcher knows: index, name, version, installed, selected
+    Q_PROPERTY(int installedCount READ installedCount NOTIFY changed) // how many are set up: one shows no game chooser
     Q_PROPERTY(QString sourceFolder READ sourceFolder NOTIFY changed)
     Q_PROPERTY(GameSettings* settings READ settings CONSTANT)
     Q_PROPERTY(Preparer* preparer READ preparer CONSTANT)
@@ -64,6 +67,8 @@ public:
     int gameIndex() const { return paths_.raiders() ? 1 : 0; }
     void setGameIndex(int index);
     bool raiders() const { return paths_.raiders(); }
+    QVariantList games() const;
+    int installedCount() const;
     QString sourceFolder() const { return displayPath(paths_.sourceFolder); }
     Q_INVOKABLE bool useDecryptedFolder(const QString& folder);
     QString gameName() const { return paths_.name(); }

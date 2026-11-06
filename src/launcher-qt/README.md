@@ -3,6 +3,9 @@
 the Qt 6 Quick launcher! same idea as the [Mac app](../launcher/README.md), just for Windows and Linux.
 it handles setup, settings, mods, and GRID0+ sign-in:
 
+- **The game card** at the top of the sidebar names the game and opens the game chooser. With two games set up the
+  chooser also opens when the launcher starts. A game that is not set up has a **Set up** button that goes to Game Files.
+  Each game has its own settings file, and Raiders' Settings leave out the graphics options that only Splatoon 3 has.
 - **Play** starts the game and stops it, and shows the resolution, frame rate, shader and online settings.
 - **Online** is online play on GRID0+: sign-in, your friend code and friends, friend requests, and GRID0+'s patches
   for the game's code, which it downloads and recompiles the game with.

@@ -40,6 +40,11 @@ ApplicationWindow {
         }
     }
 
+    GameChooser { id: chooser }
+
+    // two games set up: ask which to play before showing either; one game goes straight to its menu
+    Component.onCompleted: if (app.installedCount > 1 && !app.playing) chooser.open()
+
     Popup {
         id: quitPopup
         modal: true
@@ -94,13 +99,40 @@ ApplicationWindow {
                 anchors.margins: 12
                 anchors.topMargin: 18
                 spacing: 4
-                ComboBox {
+                Rectangle { // the game card: which game this is, and the way to the chooser
                     Layout.fillWidth: true
-                    model: ["Splatoon 3", "Splatoon Raiders"]
-                    currentIndex: app.gameIndex
-                    enabled: !app.playing && !app.preparer.running
-                    onActivated: app.gameIndex = currentIndex
-                    Accessible.name: "Game"
+                    Layout.bottomMargin: 8
+                    height: 58
+                    radius: 14
+                    readonly property color ink: app.raiders ? Theme.orange : Theme.lime
+                    color: gameHover.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.07)
+                    border.color: Qt.rgba(ink.r, ink.g, ink.b, 0.45)
+                    border.width: 1
+                    opacity: app.playing || app.preparer.running ? 0.6 : 1
+                    Accessible.role: Accessible.Button
+                    Accessible.name: "Game: " + app.gameName + ". Choose another game"
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        spacing: 10
+                        SplatMark { splat: app.raiders ? "streak" : "burst"; color: parent.parent.ink; size: 30 }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 0
+                            InkText { text: app.gameName; kind: "headline"; Layout.fillWidth: true; elide: Text.ElideRight; wrapMode: Text.NoWrap }
+                            InkText { text: app.prepared ? app.gameVersion : "Not set up"; kind: "caption"; Layout.fillWidth: true; elide: Text.ElideRight }
+                        }
+                        Text { text: "⌄"; color: Theme.secondary; font.pixelSize: 18 }
+                    }
+                    MouseArea {
+                        id: gameHover
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: !app.playing && !app.preparer.running
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: chooser.open()
+                    }
                 }
                 Repeater {
                     model: window.panes

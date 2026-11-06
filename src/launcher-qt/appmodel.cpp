@@ -16,6 +16,7 @@ AppModel::AppModel(QObject* parent) : QObject(parent) {
     paths_.sourceFolder = s.value("sourceFolder/" + paths_.titleID).toString();
     hide_ = s.value("hideWhilePlaying", true).toBool();
     discord_ = s.value("discordPresence", true).toBool();
+    settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
     settings_.setPath(paths_.settings());
     online_.setSettings(&settings_);
     if (!paths_.isPrepared()) pane_ = "files";
@@ -105,6 +106,7 @@ void AppModel::setGameIndex(int index) {
     paths_.titleID = index ? QStringLiteral("0400380020056000") : Game::titleID;
     paths_.sourceFolder = QSettings().value("sourceFolder/" + paths_.titleID).toString();
     QSettings().setValue("selectedGame", paths_.titleID);
+    settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
     settings_.setPath(paths_.settings());
     preparer_.reset();
     setSetupStep("idle");
@@ -113,6 +115,25 @@ void AppModel::setGameIndex(int index) {
     lastExit_.clear();
     setPane(prepared() ? "play" : "files");
     emit changed();
+}
+
+/// The games the launcher can run, each with whether it is set up (recompiled) in the data folder. The game chooser
+/// lists them all: a set-up game is played from there, the others are added from it
+QVariantList AppModel::games() const {
+    QVariantList out;
+    for (int i = 0; i < 2; i++) {
+        GamePaths p = paths_;
+        p.titleID = i ? QStringLiteral("0400380020056000") : Game::titleID;
+        out.append(QVariantMap{{"index", i}, {"name", p.name()}, {"version", p.version()},
+                               {"installed", p.isPrepared()}, {"selected", i == gameIndex()}});
+    }
+    return out;
+}
+
+int AppModel::installedCount() const {
+    int n = 0;
+    for (const QVariant& g : games()) n += g.toMap().value("installed").toBool();
+    return n;
 }
 
 bool AppModel::useDecryptedFolder(const QString& folder) {
@@ -138,6 +159,7 @@ void AppModel::useDataFolder(const QString& folder) {
     QUrl u(folder);
     QString path = u.isLocalFile() ? u.toLocalFile() : folder;
     paths_.data = QDir::cleanPath(path);
+    settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
     settings_.setPath(paths_.settings());
     if (paths_.data == QDir::cleanPath(GamePaths::defaultData())) QSettings().remove("dataFolder");
     else QSettings().setValue("dataFolder", paths_.data);

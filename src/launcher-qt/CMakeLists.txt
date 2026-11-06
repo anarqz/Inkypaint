@@ -27,7 +27,7 @@ qt_add_qml_module(inkypaint
     URI Inkypaint
     VERSION 1.0
     QML_FILES
-        qml/Main.qml qml/Theme.qml qml/PageScroll.qml qml/Hero.qml qml/PlayPage.qml qml/FilesPage.qml
+        qml/Main.qml qml/GameChooser.qml qml/Theme.qml qml/PageScroll.qml qml/Hero.qml qml/PlayPage.qml qml/FilesPage.qml
         qml/SettingsPage.qml qml/OnlinePage.qml qml/SplatMark.qml qml/GlassCard.qml qml/InkButton.qml
         qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/StepBadge.qml qml/Banner.qml
         qml/Avatar.qml qml/InkBackdrop.qml qml/FileRow.qml qml/PlayerRow.qml qml/SignInCard.qml qml/ModsPage.qml qml/KeyCapture.qml qml/ControllerMap.qml)

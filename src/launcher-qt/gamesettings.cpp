@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QMap>
 #include <QNetworkInterface>
+#include <QSet>
 
 namespace {
 QVariantMap option(const QString& value, const QString& label) { return {{"value", value}, {"label", label}}; }
@@ -163,7 +164,35 @@ void GameSettings::setPath(const QString& path) {
     path_ = path;
     reload();
 }
-QVariantList GameSettings::groups() const { return catalog(); }
+QVariantList GameSettings::groups() const {
+    QVariantList out;
+    for (const QVariant& g : catalog()) {
+        QVariantMap group = g.toMap();
+        QVariantList shown;
+        for (const QVariant& s : group.value("settings").toList())
+            if (appliesTo(s.toMap().value("key").toString())) shown.append(s);
+        if (shown.isEmpty()) continue;
+        group.insert("settings", shown);
+        out.append(group);
+    }
+    return out;
+}
+
+void GameSettings::setGame(const QString& game) {
+    if (game == game_) return;
+    game_ = game;
+    revision_++;
+    emit changed();
+}
+
+/// The graphics options that act through Splatoon 3's own hooks (inkypaint_graphics.c, inkypaint_framerate.c) do
+/// nothing in Raiders, so its page doesn't list them. Every other setting is the runtime's, for any game
+bool GameSettings::appliesTo(const QString& key) const {
+    static const QSet<QString> splatoonOnly = {
+        "adapt_aspect", "bloom", "depth_of_field", "vignette", "fog", "smooth_motion",
+        "dynamic_resolution", "dynamic_resolution_min", "dynamic_resolution_fps"};
+    return game_ != QLatin1String("raiders") || !splatoonOnly.contains(key);
+}
 bool GameSettings::exists() const { return QFileInfo::exists(path_); }
 
 QVariantMap GameSettings::def(const QString& key) const {
@@ -250,6 +279,7 @@ void GameSettings::resetAll() {
         for (const QVariant& s : g.toMap().value("settings").toList()) {
             QVariantMap m = s.toMap();
             if (m.value("key") == "network") continue; // online play's, which Online turns on and off
+            if (!appliesTo(m.value("key").toString())) continue; // another game's: this game's file keeps its own
             file_.set(m.value("key").toString(), m.value("default").toString(), m.value("section").toString());
         }
     save();
@@ -267,7 +297,7 @@ void GameSettings::applyGraphicsPreset(const QString& name) {
         {"presentation_filter", "1"}, {"smooth_motion", "0"}, {"fps_limit", "game"}, {"vsync", "1"}
     };
     for (auto it = values.cbegin(); it != values.cend(); ++it)
-        file_.set(it.key(), it.value(), def(it.key()).value("section").toString());
+        if (appliesTo(it.key())) file_.set(it.key(), it.value(), def(it.key()).value("section").toString());
     save();
 }
 

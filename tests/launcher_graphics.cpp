@@ -56,6 +56,31 @@ int main(int argc, char** argv) {
                 if (def.value("nextLaunch").toBool()) restartFlags++;
         }
     CHECK(restartFlags == 3);
+    // Raiders' page lists none of the options that act through Splatoon 3's hooks, and its presets leave them out
+    {
+        GameSettings raiders;
+        raiders.setGame("raiders");
+        raiders.setPath(dir.filePath("raiders.ini"));
+        auto keys = [&] {
+            QStringList out;
+            for (const auto& group : raiders.groups())
+                for (const auto& item : group.toMap().value("settings").toList()) out << item.toMap().value("key").toString();
+            return out;
+        };
+        CHECK(!keys().contains("bloom") && !keys().contains("fog") && !keys().contains("dynamic_resolution"));
+        CHECK(!keys().contains("smooth_motion") && !keys().contains("adapt_aspect"));
+        CHECK(keys().contains("resolution") && keys().contains("shadows") && keys().contains("vsync"));
+        raiders.applyGraphicsPreset("Performance");
+        CHECK(raiders.value("resolution") == "0.75" && raiders.value("shadows") == "0");
+        CHECK(raiders.raw("bloom").isEmpty() && raiders.raw("dynamic_resolution").isEmpty());
+        GameSettings splatoon;
+        splatoon.setPath(dir.filePath("splatoon.ini"));
+        bool hasBloom = false;
+        for (const auto& group : splatoon.groups())
+            for (const auto& item : group.toMap().value("settings").toList())
+                hasBloom |= item.toMap().value("key") == "bloom";
+        CHECK(hasBloom);
+    }
     settings.set("smooth_motion", "1");
     settings.set("fps_limit", "100");
     settings.set("smooth_motion", "0");
