@@ -128,10 +128,12 @@ void kobj_ref(KObj* o) { o->refs++; }
 void kobj_unref(KObj* o) {
     if (!--o->refs) free(o);
 }
+#include "kobj_ids.h" /* the kernel objects the stubs make, as ids */
 KEvent* kevent_new(const char* name) {
     KEvent* e = calloc(1, sizeof *e);
     CHECK(e != NULL);
-    e->o.name = name;
+    kobj_set_name(&e->o, name);
+    e->o.type = KO_EVENT;
     e->o.refs = 1;
     return e;
 }
@@ -140,8 +142,8 @@ void kevent_signal(KEvent* e) {
     e->signaled = 1;
     signals++;
 }
-u32 ev_handle(KEvent* e) {
-    (void)e;
+u32 ev_handle(u32 ev) {
+    (void)ev;
     return 0x1234;
 }
 int new_event(u32* event, const char* name, int signaled) {
@@ -153,10 +155,10 @@ int kobj_never_signaled(KObj* o) {
     (void)o;
     return 0;
 }
-KEvent* owned_event(const char* name) {
+u32 owned_event(const char* name) {
     KEvent* e = kevent_new(name);
     kobj_ref(&e->o);
-    return e;
+    return kobj_id(&e->o);
 }
 
 /* ============================================================ the CA and the server's certificates */

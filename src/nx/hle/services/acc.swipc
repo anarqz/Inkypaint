@@ -136,7 +136,7 @@ interface nn::account::baas::IManagerForApplication {
     # 19.0.0+, the same
     [136] GetNintendoAccountUserResourceCache(buffer<nn::account::NasUserBaseForApplication, 0x1a> base,
                                               buffer<u8, 6> extra) -> u64 id;
-    @stub [160] StoreOpenContext();
+    [160] StoreOpenContext();
     [170] LoadNetworkServiceLicenseKindAsync()
         -> object<nn::account::detail::IAsyncNetworkServiceLicenseKindContext> context;
 }

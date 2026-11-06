@@ -47,15 +47,16 @@ int new_event(u32* event, const char* name, int signaled) {
 }
 static KEvent ntc_events[2];
 static unsigned ntc_event_next;
-KEvent* owned_event(const char* name) {
+u32 owned_event(const char* name) {
     KEvent* e;
     CHECK(ntc_event_next < 2);
     e = &ntc_events[ntc_event_next++];
-    e->o.name = name;
+    kobj_set_name(&e->o, name);
+    e->o.type = KO_EVENT;
     e->o.refs = 1;
-    return e;
+    return kobj_id(&e->o);
 }
-u32 ev_handle(KEvent* e) { return e == &ntc_events[0] ? 0x102 : 0x103; }
+u32 ev_handle(u32 ev) { return kobj_at(ev) == &ntc_events[0].o ? 0x102 : 0x103; }
 void kevent_signal(KEvent* e) { e->signaled = 1; }
 void kevent_clear(KEvent* e) { e->signaled = 0; }
 void kobj_unref(KObj* o) { CHECK(o->refs > 0); o->refs--; }
