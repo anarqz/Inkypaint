@@ -138,7 +138,19 @@ static void stream_incr(u32 id) {
 /* on the GPU thread: a record's work */
 typedef struct {
     NvnReplayQueue* q;
+    u64 submit_ticks; /* the guest's tick when the game submitted the recordings (NvnJob's) */
 } Replay;
+
+/* The timestamp a counter report carries, in the guest's ticks: with gpu_timestamps (maxwell/engines.c's gpu_ticks says
+   why) the tick the game submitted its recordings at, as a GPU that kept up would stamp them, else the tick the GPU
+   thread reached the report at. Stamped when reached, the time between a frame's first and last reports is how long
+   this computer took to replay its commands, which a game that scales its resolution by its GPU time takes for an
+   overloaded GPU. Each stamp is past the one before, as the GPU's own clock never stands still */
+static u64 stamp(u64 submit_ticks) {
+    u64 t = g_settings.gpu_timestamps && submit_ticks ? submit_ticks : guest_ticks();
+    if (t <= g_nvn.replay.last_ticks) t = g_nvn.replay.last_ticks + 1;
+    return g_nvn.replay.last_ticks = t;
+}
 
 /* A sync signals, an event is written, once the work before it is done, and the game may then take back the memory
    of the recordings it covers. The walk still reads records after them (at least the END), which on the console the
@@ -188,7 +200,7 @@ static void replay(void* ctx, u32 op, u64 payload, u32 size) {
                counter to 1, clears when it differs from the word 16 bytes on, and then reports a timestamp over it */
             const NvnPReportCounter* r = NVN_OBJ(const NvnPReportCounter, payload);
             u8 v[16];
-            u64 ticks = guest_ticks();
+            u64 ticks = stamp(((Replay*)ctx)->submit_ticks);
             if (r->type == NVN_COUNTER_TYPE_SAMPLES_PASSED && nvn_draw_samples(&q->d, r->address, ticks)) break;
             snx_st_le64(v, r->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1000 : 0);
             snx_st_le64(v + 8, ticks);
@@ -218,6 +230,7 @@ static void run(void* arg) {
             Replay r;
             u32 i;
             r.q = q;
+            r.submit_ticks = j->submit_ticks;
             if (g_renderer->stream_run) g_renderer->stream_run(1);
             for (i = 0; i < j->n; i++) walk(j->handles[i], replay, &r, 0);
             effects(q);
@@ -277,6 +290,7 @@ void nvn_replay_submit(u32 queue, u32 n, u64 handles, u64* ready, u32* shown) {
     p.syncpt = nvn_replay_syncpt(queue);
     p.shown = *shown;
     p.ready = *ready;
+    j->submit_ticks = guest_ticks();
     for (i = 0; i < n; i++) j->handles[i] = gr64(handles + 8 * (u64)i);
     /* what the CPU wrote before the submission is for its work to see: the renderer's caches check guest memory
        again (gpu.c does the same before a GPFIFO job) */

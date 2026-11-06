@@ -71,6 +71,7 @@ typedef struct {
    submission's n recordings or a present */
 typedef struct {
     u32 queue, kind, n;
+    u64 submit_ticks; /* a submission's: the guest's tick when the game submitted it (gpu_timestamps) */
     NvnReplayPresent present;
     u64 handles[NVN_JOB_HANDLES];
 } NvnJob;
@@ -87,6 +88,7 @@ typedef struct {
     u64 unknown; /* the ops logged as not replayed (GPU thread) */
     u32 shown;   /* the presents' syncpoint: up by one as each reaches the display, 0 before the first queue */
     u64 submitted, walked; /* nvn_replay_submitted and nvn_replay_walked */
+    u64 last_ticks;        /* the last counter report's timestamp (GPU thread) */
 } NvnReplayState;
 
 #endif
