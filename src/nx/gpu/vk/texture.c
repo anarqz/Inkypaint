@@ -1153,6 +1153,32 @@ static int tex_check_pieces(Surf* t, u64 gva) {
     return 1;
 }
 
+/* [a, a + n) all lies in drawn render targets that were copied into t since its last load (tex_take_drawn's copy
+   record), with no guest-memory write over them since their draw: those targets give t these bytes again */
+static int tex_taken_covers(const Surf* t, u64 a, u64 n) {
+    for (u64 end = a + n; a < end;) {
+        Surf* d[8];
+        int k = vk_rt_drawn_in(a, a + 1, d, 8), found = 0;
+        for (int i = 0; i < k && i < 8 && !found; i++) {
+            Surf* s = d[i];
+            u64 se = s->gva + vk_surf_guest_size(s);
+            if (s->gva > a || se <= a || !vk_rt_drawn_fresh(s)) continue;
+            for (int j = 0; j < 2 && !found; j++) found = s->copied[j].t == t && s->copied[j].tgen == t->wgen;
+            if (found) a = se;
+        }
+        if (!found) return 0;
+    }
+    return 1;
+}
+typedef struct {
+    const Surf* t;
+    int all;
+} TexTaken;
+static void tex_taken_run(void* ctx, u64 at, u64 n) {
+    TexTaken* r = (TexTaken*)ctx;
+    if (r->all) r->all = tex_taken_covers(r->t, at, n);
+}
+
 static u32 g_bud_frame;
 static i64 g_bud;
 /* a texture that stayed the same over its last 40 frames' checks: the schedule below checks it by samples */
@@ -1193,7 +1219,17 @@ static Surf* tex_check(Surf* t, u64 gva) {
     int fresh = 0;
     if (gpu_mem_dirty_since(t->gw, gva, t->size)) {
         fresh = 1;
-        if (tex_rehash(t)) t->stable = 0;
+        /* written only where render targets drawn into it publish their pixels (a shadow map's cascade drawn through
+           a target over its layer, each frame): tex_take_drawn copies them in again, and memory, which holds their
+           owner's identity there and nothing else new, isn't hashed or loaded. Hashing and loading it took a quarter
+           of one game's GPU thread, 32 MB each frame */
+        u64 gw = gpu_mem_generation();
+        TexTaken r = {t, t->took_drawn};
+        if (r.all) gpu_mem_dirty_runs(t->gw, gva, t->size, tex_taken_run, &r);
+        if (r.all)
+            t->gw = gw;
+        else if (tex_rehash(t))
+            t->stable = 0;
     } else
         t->gw = gpu_mem_generation();
     /* the CPU's writes, once a frame and again after each submission or stream wait that can make new ones the

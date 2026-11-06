@@ -284,6 +284,11 @@ int vk_rt_drawn_fresh(Surf* s) {
     (void)s;
     return g_drawn_fresh;
 }
+/* No target covers a texture's range here, so tex_check rehashes as it did before the skip of taken textures. */
+u64 vk_surf_guest_size(const Surf* s) {
+    (void)s;
+    return 0;
+}
 int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
     (void)lo, (void)hi;
     g_drawn_searches++;
