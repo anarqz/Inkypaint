@@ -197,6 +197,19 @@ typedef struct {
     u32 off;
     u16 cb, cb_size;
 } NvnStage;
+/* An NVN2 compute stage has no header to skip: its off holds the program's bank 0 layout instead, the counts of its
+   uniform buffers, storage buffers, textures and images in bytes 0 to 3 (0: none built). Bank 0 holds them from
+   0x10 on, below the runtime's tables at 0x200 (the grid) to 0x410, and the handles come from bank 2's 32 textures
+   and 9 images */
+#define NVN2_LAYOUT_UBO(l)   ((l) & 0xffu)
+#define NVN2_LAYOUT_SSBO(l)  ((l) >> 8 & 0xffu)
+#define NVN2_LAYOUT_TEX(l)   ((l) >> 16 & 0xffu)
+#define NVN2_LAYOUT_IMG(l)   ((l) >> 24 & 0xffu)
+#define NVN2_LAYOUT_MAX_UBO  16u
+#define NVN2_LAYOUT_MAX_SSBO 16u
+#define NVN2_LAYOUT_MAX_TEX  32u
+#define NVN2_LAYOUT_MAX_IMG  9u
+#define NVN2_LAYOUT_END      0x200u
 #define NVN_PROGRAM_MAGIC NVN_MAGIC('P', 'R', 'O', 'G')
 #define NVN_PROGRAM_AMPERE_MAGIC NVN_MAGIC('P', 'R', 'G', '2')
 /* st: by NVN shader stage (NVN_SHADER_STAGE_*). off_a: a dual vertex program's VertexA (0 for none), or a compute

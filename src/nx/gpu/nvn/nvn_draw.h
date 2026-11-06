@@ -38,6 +38,7 @@ struct NvnDraw {
     NVNbufferRange vbuf[16];
     u64 code[DS_PROGRAM_SLOTS];
     u32 prog_on, ampere_on;
+    u32 cs_layout; /* the bound NVN2 compute program's bank 0 layout (NVN2_LAYOUT_*), 0 for none */
     ShXfb xfb;            /* the bound program's capture layout (zero: none) */
     NVNbufferRange tf[4]; /* the transform feedback buffers */
     u8 tf_on;             /* between Begin (or Resume) and End (or Pause) */

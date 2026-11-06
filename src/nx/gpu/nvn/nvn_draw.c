@@ -782,8 +782,11 @@ static void bind_program(NvnDraw* d, u64 payload) {
     }
     if ((u32)r.stages & NVN_SHADER_STAGE_COMPUTE_BIT) {
         const NvnStage* st = &r.st[NVN_SHADER_STAGE_COMPUTE];
-        d->dx.code = st->data ? st->data + st->off : 0;
+        d->dx.code = st->data ? st->data + (ampere ? 0 : st->off) : 0;
         d->dx.ampere = (u32)ampere;
+        /* an NVN2 program reads its texture and image handles in bank 0, where dispatch puts them */
+        d->cs_layout = ampere && st->data ? st->off : 0;
+        d->dx.tex_bank = d->cs_layout ? 0 : 2;
         d->dx.block[0] = r.block[0], d->dx.block[1] = r.block[1], d->dx.block[2] = r.block[2];
         d->dx.shared = r.off_a;
         /* bank 1: the program's constants, after its code */
@@ -893,6 +896,17 @@ static void clear_texture(NvnDraw* d, u64 payload) {
     }
 }
 
+/* An NVN2 compute program's bank 0 from 0x10, as its layout orders it: the uniform buffers' and then the storage
+   buffers' {address, size} (from the tables at 0x210 and 0x310), then the handles of its textures and images (from
+   bank 2), each in binding order. The 16-byte header before them stays zero: no program was seen reading it */
+static void nvn2_bank0(DispatchState* x, u32 layout) {
+    u32 at = 0x10, i;
+    for (i = 0; i < NVN2_LAYOUT_UBO(layout); i++, at += 16) memcpy(x->bank0 + at, x->bank0 + 0x210 + 16 * i, 16);
+    for (i = 0; i < NVN2_LAYOUT_SSBO(layout); i++, at += 16) memcpy(x->bank0 + at, x->bank0 + 0x310 + 16 * i, 16);
+    for (i = 0; i < NVN2_LAYOUT_TEX(layout); i++, at += 8) memcpy(x->bank0 + at, x->bank2 + C2_TEX + 8 * i, 8);
+    for (i = 0; i < NVN2_LAYOUT_IMG(layout); i++, at += 8) memcpy(x->bank0 + at, x->bank2 + C2_IMG + 8 * i, 8);
+}
+
 /* a compute dispatch: its grid (or the GPU's words at ind) in bank 0 at 0x200, and the compute stage's state */
 static void dispatch(NvnDraw* d, u64 payload) {
     const NvnPDispatch* r = NVN_OBJ(const NvnPDispatch, payload);
@@ -907,6 +921,7 @@ static void dispatch(NvnDraw* d, u64 payload) {
         snx_st_le32(d->dx.bank0 + 0x204, g[1]);
         snx_st_le32(d->dx.bank0 + 0x208, g[2]);
     }
+    if (d->cs_layout) nvn2_bank0(&d->dx, d->cs_layout);
     g_renderer->dispatch(&d->dx);
 }
 

@@ -49,10 +49,14 @@ static inline int shader_same_indexed_kind(const ShTex* tex, u64 int_mask, u64 s
    address in a constant buffer of its own, with nothing after it: one game's terrain vertex programs read their patch
    data through such an address in cbuf 6, as Eden tracks them when no NVN descriptor holds the base
    (global_memory_to_storage_buffer_pass.cpp's Track without the NVN bias). The renderer sizes those by the memory
-   mapped from the address on. The vertex stage's cbuf 0 at 0xb0 is a bare pointer of 16 bytes. */
+   mapped from the address on. The vertex stage's cbuf 0 at 0xb0 is a bare pointer of 16 bytes. A newer NVN's compute
+   programs keep their buffers' {address, size} from 0x10, after a 16-byte header, and the runtime fills that table
+   for them too. */
 #define SH_GBUF_BANK(d)   ((d) >> 16)
 #define SH_GBUF_OFFSET(d) ((d) & 0xFFFFu)
-static inline int shader_gbuf_sized(int stage, u32 d) { return d >= 0x110 && d < (stage == ST_CS ? 0x410u : 0x830u); }
+static inline int shader_gbuf_sized(int stage, u32 d) {
+    return d >= (stage == ST_CS ? 0x10u : 0x110u) && d < (stage == ST_CS ? 0x410u : 0x830u);
+}
 /* Transform feedback (key of the last program before rasterization): for each of the 4 buffers, the attribute word
    each 4-byte word of a vertex there holds (its ISA attribute address / 4: the position's x is 28, generic i's
    component k 32 + 4 * i + k), of count words, the vertices stride bytes apart. All counts 0: nothing is captured */

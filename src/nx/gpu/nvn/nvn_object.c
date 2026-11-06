@@ -1541,6 +1541,27 @@ void nvn_ProgramFinalize(CPU* c, u64 p) {
    0x714 the stage, for a vertex program 0x748/0x74c and 0x754/0x758 VertexA's and VertexB's offsets and sizes,
    both nonzero when it is dual, and for a compute program 0x6fc its constants' bytes, 0x748-0x750 its workgroup size
    and 0x754 its shared memory. data: the code area's GPU address. 0 when the section isn't one */
+/* An NVN2 compute program's bank 0 layout (NVN2_LAYOUT_*), from its control section: 0xb1 its uniform buffers,
+   0xb2 its storage buffers, 0xb3 its textures, 0xb6 its images, and the u16 at 0xba bank 0's bytes, which they
+   fill after a 16-byte header: the buffers' {address, size} 16 bytes each, then the handles 8 bytes each. Every
+   program seen holds that sum, from (0, 1, 0, 0) at 0x20 to (12, 8, 6, 0) at 0x180; the shaders read their
+   storage buffers, texture and image handles there. 0 when the section's numbers don't add up or don't fit the
+   runtime's banks (nvn_draw.c's dispatch builds the table from them) */
+static u32 nvn2_compute_layout(u64 control) {
+    const u8* c = GP(control);
+    u32 ubo = c[0xb1], ssbo = c[0xb2], tex = c[0xb3], img = c[0xb6], bytes = gr16(control + 0xba);
+    if (c[0xb4] || c[0xb5])
+        LOG_LIMIT(4, "nvn: NVN2 compute program with %u separate textures and %u samplers: bank 0 holds only its "
+                     "buffers, textures and images\n", c[0xb4], c[0xb5]);
+    if (bytes != 0x10 + 16 * (ubo + ssbo) + 8 * (tex + img) || ubo > NVN2_LAYOUT_MAX_UBO ||
+        ssbo > NVN2_LAYOUT_MAX_SSBO || tex > NVN2_LAYOUT_MAX_TEX || img > NVN2_LAYOUT_MAX_IMG ||
+        bytes > NVN2_LAYOUT_END) {
+        LOG_LIMIT(4, "nvn: NVN2 compute bank 0 of %#x bytes for %u uniform buffers, %u storage buffers, %u textures "
+                     "and %u images is not one the runtime builds\n", bytes, ubo, ssbo, tex, img);
+        return 0;
+    }
+    return ubo | ssbo << 8 | tex << 16 | img << 24;
+}
 static int stage_nvn2(NvnProgram* o, u64 data, u64 control) {
     u32 instructions = gr32(control + 0x38), constants = gr32(control + 0x40), size = gr32(control + 0x44);
     u32 kind = GP(control)[0x56], stage;
@@ -1578,6 +1599,7 @@ static int stage_nvn2(NvnProgram* o, u64 data, u64 control) {
         /* UNCONFIRMED: the reference NVN2 parser reads shared bytes at +0x64.
            A nonzero SDK compute control/dispatch trace would settle it. */
         o->off_a = gr32(control + 0x64);
+        st->off = nvn2_compute_layout(control);
     }
     return (int)stage + 1;
 }

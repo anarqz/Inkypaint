@@ -471,6 +471,78 @@ static void test_compressed_target_view(void) {
     }
 }
 
+/* An NVN2 compute program's bank 0, as its control section's counts lay it out from 0x10 (NVN2_LAYOUT_*): the uniform
+   and storage buffers' {address, size}, then the texture and image handles, each in binding order. One program of
+   1 uniform buffer, 1 storage buffer and 32 textures reads its texture 31 at 0x128; one of 2 uniform buffers, 3
+   textures and 2 images its second image at 0x50. A Maxwell program's bank 0 below 0x200 is left as it was */
+#define DISPATCH 0x6000u
+static DispatchState g_dispatched;
+static void capture_dispatch(const DispatchState* x) { g_dispatched = *x; }
+static void bind_compute(int ampere, u32 layout) {
+    NvnPBindProgram r = {0};
+    r.stages = (i32)(NVN_SHADER_STAGE_COMPUTE_BIT | (ampere ? NVN_BIND_PROGRAM_AMPERE : 0));
+    r.st[NVN_SHADER_STAGE_COMPUTE].data = 0x40000;
+    r.st[NVN_SHADER_STAGE_COMPUTE].off = layout;
+    r.block[0] = r.block[1] = r.block[2] = 1;
+    memcpy(g_mem + PROG, &r, sizeof r);
+    check(nvn_draw_record(&d, OP_BIND_PROGRAM, PROG, sizeof r) == 1, "OP_BIND_PROGRAM was not taken");
+}
+static void run_dispatch(void) {
+    NvnPDispatch r = {.x = 1, .y = 1, .z = 1};
+    memcpy(g_mem + DISPATCH, &r, sizeof r);
+    memset(&g_dispatched, 0, sizeof g_dispatched);
+    check(nvn_draw_record(&d, OP_DISPATCH, DISPATCH, sizeof r) == 1, "OP_DISPATCH was not taken");
+}
+static void bind_compute_buffer(u32 op, i32 index, u64 address, u64 size) {
+    NvnPBindBuf r = {.stage = NVN_SHADER_STAGE_COMPUTE, .index = index, .address = address, .size = size};
+    memcpy(g_mem + SSBO, &r, sizeof r);
+    check(nvn_draw_record(&d, op, SSBO, sizeof r) == 1, "compute buffer bind was not taken");
+}
+static u64 bank0_u64(u32 at) { return snx_ld_le64(g_dispatched.bank0 + at); }
+static void test_nvn2_compute_bank0(void) {
+    memset(&d, 0, sizeof d);
+    nvn_draw_init(&d, 0);
+    g_none.dispatch = capture_dispatch;
+    for (u32 k = 0; k < 32; k++) snx_st_le64(d.dx.bank2 + 0x20 + 8 * k, 0x1000 + k);    /* textures */
+    for (u32 k = 0; k < 9; k++) snx_st_le64(d.dx.bank2 + 0x120 + 8 * k, 0x2000 + k);    /* images */
+    bind_compute_buffer(OP_BIND_UBO, 0, 0x4f0010000ull, 0x100);
+    bind_compute_buffer(OP_BIND_UBO, 1, 0x4f0020000ull, 0x200);
+    bind_compute_buffer(OP_BIND_SSBO, 0, 0x4f0030000ull, 0x340);
+
+    bind_compute(1, 1u | 1u << 8 | 32u << 16);
+    run_dispatch();
+    check(g_dispatched.tex_bank == 0, "NVN2 compute: texture bank %u, expected 0", g_dispatched.tex_bank);
+    check(bank0_u64(0x10) == 0x4f0010000ull && snx_ld_le32(g_dispatched.bank0 + 0x18) == 0x100,
+          "NVN2 compute: uniform buffer 0 at 0x10 is %#llx", (unsigned long long)bank0_u64(0x10));
+    check(bank0_u64(0x20) == 0x4f0030000ull && snx_ld_le32(g_dispatched.bank0 + 0x28) == 0x340,
+          "NVN2 compute: storage buffer 0 at 0x20 is %#llx, %#x bytes", (unsigned long long)bank0_u64(0x20),
+          snx_ld_le32(g_dispatched.bank0 + 0x28));
+    check(bank0_u64(0x30) == 0x1000 && bank0_u64(0x128) == 0x1000 + 31,
+          "NVN2 compute: textures 0 and 31 at 0x30 and 0x128 are %#llx and %#llx",
+          (unsigned long long)bank0_u64(0x30), (unsigned long long)bank0_u64(0x128));
+
+    bind_compute(1, 2u | 3u << 16 | 2u << 24);
+    run_dispatch();
+    check(bank0_u64(0x20) == 0x4f0020000ull, "NVN2 compute: uniform buffer 1 at 0x20 is %#llx",
+          (unsigned long long)bank0_u64(0x20));
+    check(bank0_u64(0x30) == 0x1000 && bank0_u64(0x40) == 0x1002 && bank0_u64(0x48) == 0x2000 &&
+              bank0_u64(0x50) == 0x2001,
+          "NVN2 compute: handles at 0x30 to 0x50 are %#llx %#llx %#llx %#llx", (unsigned long long)bank0_u64(0x30),
+          (unsigned long long)bank0_u64(0x40), (unsigned long long)bank0_u64(0x48),
+          (unsigned long long)bank0_u64(0x50));
+    check(g_dispatched.code == 0x40000, "NVN2 compute: code at %#llx, expected 0x40000 (off is the layout)",
+          (unsigned long long)g_dispatched.code);
+
+    memset(d.dx.bank0 + 0x10, 0, 0x1f0);
+    bind_compute(0, 0x80);
+    run_dispatch();
+    static const u8 zero[0x1f0] = {0};
+    check(g_dispatched.tex_bank == 2 && g_dispatched.code == 0x40080 && !memcmp(g_dispatched.bank0 + 0x10, zero, 0x1f0),
+          "Maxwell compute: texture bank %u, code %#llx, bank 0 below 0x200 untouched", g_dispatched.tex_bank,
+          (unsigned long long)g_dispatched.code);
+    g_none.dispatch = NULL;
+}
+
 int main(void) {
     nvn_init();
     test_compressed_target_view();
@@ -482,6 +554,7 @@ int main(void) {
     test_vertex_formats();
     test_storage_tables();
     test_push_constants();
+    test_nvn2_compute_bank0();
     if (failures) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;
