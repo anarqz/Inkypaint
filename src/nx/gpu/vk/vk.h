@@ -808,7 +808,10 @@ int vk_cache_image_create_at(const char* at, const VkImageCreateInfo* ii, VkImag
 void vk_surf_bytes(Surf* s, u64 bytes);
 int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
               double sdy);
-int vk_surf_upscale(Surf* src, Surf* dst); /* src scaled into dst whole, bilinear, on the GPU: 0 when it can't be */
+
+/* upscale.c: src scaled into dst whole, bilinear, on the GPU, its colors decoded from sRGB to linear when decode
+   (a refused tensor-core upscaler's stand-in): 0 when it can't be */
+int vk_surf_upscale(Surf* src, Surf* dst, int decode);
 
 /* blocklinear.c: a block linear surface's rows moved between its layout and linear rows on the GPU
    (gpu/texture/blocklinear.comp). The surface is row_bytes wide (texels or compressed blocks times their bytes),

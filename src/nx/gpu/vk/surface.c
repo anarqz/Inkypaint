@@ -2185,32 +2185,6 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
     return 1;
 }
 
-/* src's whole first layer and level scaled into dst's, bilinear, on the GPU (vk_compute_upscale_stand_in): 0 when
-   the formats can't be blitted or filtered. dst is then written as a compute storage image is, published over its
-   guest bytes */
-int vk_surf_upscale(Surf* src, Surf* dst) {
-    if (!src || !dst || src == dst || src->f.depth || dst->f.depth || src->f.is_int || dst->f.is_int || src->msaa ||
-        dst->msaa || src->layout == VK_IMAGE_LAYOUT_UNDEFINED ||
-        !blit_ok(src->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ||
-        !blit_ok(dst->f.vk, VK_FORMAT_FEATURE_BLIT_DST_BIT))
-        return 0;
-    VkCommandBuffer cb = vk_cmd();
-    vk_surf_use(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                VK_ACCESS_2_TRANSFER_READ_BIT);
-    vk_surf_use(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    VkImageBlit b = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                     .srcOffsets = {{0, 0, 0}, {(i32)src->sw, (i32)src->sh, 1}},
-                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                     .dstOffsets = {{0, 0, 0}, {(i32)dst->sw, (i32)dst->sh, 1}}};
-    rec_CmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     1, &b, VK_FILTER_LINEAR);
-    vk_surf_wrote(dst);
-    if (!vk_surf_publish(dst)) vk_surf_flush(dst, NULL);
-    vk_surf_touch(dst);
-    return 1;
-}
-
 /* a save state's load: every texture and render target goes, as guest memory under them is the state's now */
 void vk_surf_forget_all(void) {
     u32 k;

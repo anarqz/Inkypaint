@@ -928,6 +928,34 @@ static void res_unref_all(VkOwnRes** made, int n) {
    the image handle at + 0xa0 (one game's), else the first two handles from 0x80 to 0x11c that form one
    (tic_upscale_pair): GRID0 Eglantine's KeplerCompute::UpscaleInsteadOfNativeProgram, Copyright 2026 Eden Emulator
    Project, GPL-3.0-or-later. 0 when none does or the blit can't be done: the dispatch is skipped, writing nothing */
+/* whether the native program at pa ends by decoding sRGB to linear, as one game's upscaler does: its threshold
+   (0.04045) and exponent (2.4) as half-precision pairs, the immediates of an HSETP2 (opcode 0x434) and an HMUL2
+   (0x832). A copy of its sRGB input left the frame encoded twice, washed out (GRID0 Eglantine's detection). Kept by
+   program, as the scan reads 64 KiB */
+static int cs_decodes_srgb(u64 pa) {
+    static struct {
+        u64 pa;
+        int decodes;
+    } seen[16];
+    static u32 next;
+    for (u32 i = 0; i < 16; i++)
+        if (seen[i].pa == pa) return seen[i].decodes;
+    u32* code = malloc(0x10000);
+    int threshold = 0, exponent = 0;
+    if (code) {
+        gmem_read_code(pa, code, 0x10000);
+        for (u32 w = 0; w + 1 < 0x10000 / 4; w += 4) {
+            u32 op = snx_ld_le32((const u8*)&code[w]) & 0xfff, imm = snx_ld_le32((const u8*)&code[w + 1]);
+            threshold |= op == 0x434 && imm == 0x292d292du;
+            exponent |= op == 0x832 && imm == 0x40cc40ccu;
+        }
+        free(code);
+    }
+    seen[next].pa = pa;
+    seen[next].decodes = threshold && exponent;
+    next = (next + 1) % 16;
+    return threshold && exponent;
+}
 static int cs_upscale_stand_in(const DispatchState* d) {
     u32 tic_in[8], tic_out[8], from = 0, to = 0;
     if (d->cb_inline[0] != DS_CB_BANK0 || !d->tex_pool) return 0;
@@ -954,14 +982,15 @@ static int cs_upscale_stand_in(const DispatchState* d) {
     }
     Surf* src = vk_tex_from_tic(tic_in);
     Surf* dst = src ? vk_tex_from_tic_storage(tic_out) : NULL;
-    if (!vk_surf_upscale(src, dst)) {
+    int decode = cs_decodes_srgb(d->code);
+    if (!vk_surf_upscale(src, dst, decode)) {
         LOG_LIMIT(4, "vulkan: Ampere compute %llx: the upscale stand-in's blit of formats %08x to %08x can't be done "
                      "(skipped)\n", (unsigned long long)d->code, tic_in[0], tic_out[0]);
         return 0;
     }
-    LOG_LIMIT(1, "vulkan: Ampere compute %llx: a tensor-core upscaler, stood in for by a bilinear blit of bank 0 "
-                 "+%#x (%ux%u) into +%#x (%ux%u), not the game's upscaler\n", (unsigned long long)d->code, from,
-              src->w, src->h, to, dst->w, dst->h);
+    LOG_LIMIT(1, "vulkan: Ampere compute %llx: a tensor-core upscaler, stood in for by a bilinear scale of bank 0 "
+                 "+%#x (%ux%u) into +%#x (%ux%u)%s, not the game's upscaler\n", (unsigned long long)d->code, from,
+              src->w, src->h, to, dst->w, dst->h, decode ? " decoded from sRGB as the program does" : "");
     g_vk_dispatches++;
     return 1;
 }
