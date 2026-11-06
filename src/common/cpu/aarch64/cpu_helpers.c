@@ -33,4 +33,5 @@ void snx_fp_env(void) {
 #include "helpers/fp_host.c"
 #include "helpers/integer.c"
 #include "helpers/crypto.c"
+#include "helpers/pauth.c"
 #include "helpers/vector.c"

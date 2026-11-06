@@ -522,6 +522,16 @@ static inline void snx_fp_host_lanes_c(CPU* c, void* out, const void* x, const v
     c->fpsr |= snx_fp_host_lanes(out, x, y, z, desc, c->fpcr, c->fpsr);
 }
 
+/* ---- pointer authentication (helpers/pauth.c) ----
+   ComputePAC (QARMA5, key_hi the whitening key K<127:64>), and PACGA's code with the model's APGAKey, which is zero.
+   AddPAC, Auth and Strip take the key and the regime (va_bits, TBI) for a model with enabled address keys: the
+   generated code keeps them disabled and strips inline. */
+u64 snx_pauth_qarma5_c(u64 data, u64 modifier, u64 key_hi, u64 key_lo);
+u64 snx_pacga_c(u64 data, u64 modifier);
+u64 snx_pauth_strip_c(u64 ptr, unsigned va_bits, unsigned tbi);
+u64 snx_pauth_addpac_c(u64 ptr, u64 modifier, u64 key_hi, u64 key_lo, unsigned va_bits, unsigned tbi);
+u64 snx_pauth_auth_c(u64 ptr, u64 modifier, u64 key_hi, u64 key_lo, unsigned va_bits, unsigned tbi, unsigned key_b);
+
 /* ---- AdvSIMD helpers out of line (helpers/crypto.c, helpers/vector.c) ---- */
 void v_aes(V128* d, const V128* k, int dec);         /* AESE (dec 0), AESD (1): d = round(d ^ k) */
 void v_aesmc(V128* d, const V128* s, int inv);       /* AESMC (inv 0), AESIMC (1) */

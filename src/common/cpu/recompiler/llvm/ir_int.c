@@ -602,6 +602,7 @@ int snx_ir_int_handles(SnxA64Op op) {
         case SNX_A64_OP_TBZ:
         case SNX_A64_OP_BR:
         case SNX_A64_OP_BLR:
+        case SNX_A64_OP_PACGA:
         case SNX_A64_OP_XPACI:
         case SNX_A64_OP_XPACD:
         case SNX_A64_OP_XPACLRI:
@@ -662,6 +663,14 @@ void snx_ir_int(SnxIr* ir, const SnxA64Insn* insn, SnxU32 word, SnxU64 pc) {
     const SnxA64Args* a = &insn->args;
     SnxA64Op op = insn->op;
     switch (op) {
+        case SNX_A64_OP_PACGA: { /* Rn reads XZR as 31, Rm SP */
+            LLVMTypeRef params[] = {ir->t_i64, ir->t_i64};
+            V fn = ir_extern(ir, "snx_pacga_c", ir->t_i64, params, 2);
+            ir_nocpu(ir, fn);
+            V args[] = {ir_rx(ir, (unsigned)a->rn), ir_x(ir, (unsigned)a->rm)};
+            set_reg(ir, (unsigned)a->rd, ir_call(ir, fn, args, 2));
+            break;
+        }
         case SNX_A64_OP_XPACLRI: ir_set_x(ir, 30, strip_pac(ir, ir_rx(ir, 30))); break;
         case SNX_A64_OP_XPACI:
         case SNX_A64_OP_XPACD: set_reg(ir, (unsigned)a->rd, strip_pac(ir, ir_rx(ir, (unsigned)a->rd))); break;
