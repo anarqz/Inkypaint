@@ -8,7 +8,11 @@ struct SettingsView: View {
     @Environment(AppModel.self) private var model
     var inputPage = ""
     private var shownGroups: [SettingGroup] {
-        SettingsCatalog.groups.filter { group in
+        let settings = model.settings
+        return SettingsCatalog.groups.compactMap { group in
+            let shown = group.settings.filter { settings.appliesToGame($0.key) }
+            return shown.isEmpty ? nil : SettingGroup(title: group.title, symbol: group.symbol, settings: shown)
+        }.filter { group in
             if inputPage == "keyboard" { return ["Keyboard and mouse", "Keys in menus"].contains(group.title) }
             if inputPage == "controller" { return group.title == "Controller input" }
             return !["Keyboard and mouse", "Keys in menus", "Controller input"].contains(group.title)

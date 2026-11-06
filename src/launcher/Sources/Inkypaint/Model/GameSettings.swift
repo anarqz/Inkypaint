@@ -220,12 +220,23 @@ enum SettingsCatalog {
 final class GameSettings {
     private(set) var file: IniFile
     let url: URL
+    /// Raiders has fewer graphics options than Splatoon 3: its page leaves out what only Splatoon 3's hooks act on
+    let isRaiders: Bool
     private(set) var error: String?
 
-    init(url: URL) {
+    init(url: URL, isRaiders: Bool = false) {
         self.url = url
+        self.isRaiders = isRaiders
         file = IniFile.load(url)
     }
+
+    /// The graphics options that act through Splatoon 3's own hooks (inkypaint_graphics.c, inkypaint_framerate.c) do
+    /// nothing in Raiders. Every other setting is the runtime's, for any game
+    static let splatoonOnly: Set<String> = [
+        "adapt_aspect", "bloom", "depth_of_field", "vignette", "fog", "smooth_motion",
+        "dynamic_resolution", "dynamic_resolution_min", "dynamic_resolution_fps",
+    ]
+    func appliesToGame(_ key: String) -> Bool { !isRaiders || !Self.splatoonOnly.contains(key) }
 
     var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
 
@@ -274,7 +285,7 @@ final class GameSettings {
             "anisotropy": fast ? "1" : high ? "16" : "4", "texture_lod_bias": fast ? "1" : "0",
             "presentation_filter": "1", "smooth_motion": "0", "fps_limit": "game", "vsync": "1",
         ]
-        for def in SettingsCatalog.all {
+        for def in SettingsCatalog.all where appliesToGame(def.key) {
             if let value = values[def.key] { file.set(def.key, value, section: def.section) }
         }
         do { try file.save(to: url); error = nil }
@@ -300,7 +311,7 @@ final class GameSettings {
     }
 
     func resetAll() {
-        for def in SettingsCatalog.all { set(def, def.defaultValue) }
+        for def in SettingsCatalog.all where appliesToGame(def.key) { set(def, def.defaultValue) }
     }
 
     /// The label a choice shows, for the Play screen's summary.

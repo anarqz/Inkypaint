@@ -25,6 +25,12 @@ struct GraphicsPresetTest {
         settings.applyGraphicsPreset("Quality")
         precondition(value("resolution") == "1.5" && value("dynamic_resolution") == "0")
         precondition(value("anisotropy") == "16" && value("depth_of_field") == "1")
+        // Raiders' presets leave out the options that act only through Splatoon 3's hooks
+        let raiders = GameSettings(url: folder.appendingPathComponent("raiders.ini"), isRaiders: true)
+        raiders.applyGraphicsPreset("Performance")
+        precondition(raiders.file.value("resolution") == "0.75" && raiders.file.value("shadows") == "0")
+        precondition(raiders.file.value("bloom") == nil && raiders.file.value("dynamic_resolution") == nil)
+        precondition(!raiders.appliesToGame("fog") && raiders.appliesToGame("vsync") && settings.appliesToGame("fog"))
         let before = try Data(contentsOf: url)
         settings.applyGraphicsPreset("unknown")
         let after = try Data(contentsOf: url)

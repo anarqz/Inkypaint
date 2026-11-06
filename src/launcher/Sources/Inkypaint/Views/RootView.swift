@@ -9,11 +9,7 @@ struct RootView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: Binding<Pane?>(get: { model.pane == .keyboardInput || model.pane == .controllerInput ? .settings : model.pane }, set: { if let pane = $0 { model.pane = pane } })) {
-                Picker("Game", selection: Binding(get: { model.paths.titleID }, set: { model.selectGame($0) })) {
-                    Text("Splatoon 3").tag(Game.titleID)
-                    Text("Splatoon Raiders").tag("0400380020056000")
-                }
-                .disabled(model.isPlaying || model.preparer.isRunning)
+                GameCard()
                 ForEach(Pane.allCases.filter { $0 != .keyboardInput && $0 != .controllerInput }) { pane in
                     Label(pane.title, systemImage: pane.symbol)
                         .badge(badge(pane))
@@ -32,6 +28,13 @@ struct RootView: View {
             case .mods: ModsView()
             case .files: FilesView()
             }
+        }
+        .sheet(isPresented: Binding(get: { model.showsGameChooser }, set: { model.showsGameChooser = $0 })) {
+            GameChooser()
+        }
+        .onAppear {
+            // two games set up: ask which to play before showing either. One game goes straight to its menu
+            if model.installedCount > 1 && !model.isPlaying { model.showsGameChooser = true }
         }
         .onChange(of: model.preparer.phase) { model.preparationChanged() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -60,5 +63,105 @@ private struct Wordmark: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("inkypaint")
+    }
+}
+
+/// Each game's ink and one line about it
+private func ink(for title: String) -> Color { title == Game.titleID ? Ink.lime : Color.orange }
+private func line(for title: String) -> String {
+    title == Game.titleID
+        ? "Turf wars, Salmon Run and the Splatfests, online on GRID0+."
+        : "The single-player expedition. Experimental: it needs your decrypted dump."
+}
+
+/// The sidebar's game card: which game this is, and the way to the chooser.
+private struct GameCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let busy = model.isPlaying || model.preparer.isRunning
+        Button { model.showsGameChooser = true } label: {
+            HStack(spacing: 10) {
+                SplatMark(splat: model.paths.isRaiders ? .streak : .burst, color: ink(for: model.paths.titleID), size: 30)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(model.paths.name).font(.headline).lineLimit(1)
+                    Text(model.isPrepared ? model.paths.version : "Not set up")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .opacity(busy ? 0.6 : 1)
+        .accessibilityLabel("Game: \(model.paths.name). Choose another game")
+    }
+}
+
+/// The game chooser: one card for each game. A game that is set up plays from here, one that is not goes to Game
+/// Files to be set up. Choosing the game that is already selected closes it.
+private struct GameChooser: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Choose your game").font(.inkTitle(30))
+                Text(model.installedCount > 1 ? "Both games are set up. Pick what to play." : "Pick a game to play or to set up.")
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 16) {
+                ForEach(model.games) { game in card(game) }
+            }
+        }
+        .padding(28)
+        .frame(minWidth: 620)
+        .onExitCommand { model.showsGameChooser = false }
+    }
+
+    private func card(_ game: AppModel.GameEntry) -> some View {
+        let tint = ink(for: game.titleID)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(game.installed ? "Ready to play" : "Not set up")
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background((game.installed ? Ink.lime.opacity(0.22) : Color.white.opacity(0.12)), in: Capsule())
+                .foregroundStyle(game.installed ? Ink.lime : Color.secondary)
+            Spacer(minLength: 40)
+            Text(game.name).font(.title2.bold())
+            Text(game.version).font(.caption).foregroundStyle(.secondary)
+            Text(line(for: game.titleID)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button(game.installed ? (game.selected ? "Continue" : "Play") : "Set up") { choose(game) }
+                .buttonStyle(.borderedProminent)
+                .tint(tint)
+                .padding(.top, 8)
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, minHeight: 250, alignment: .leading)
+        .background {
+            ZStack(alignment: .topTrailing) {
+                RoundedRectangle(cornerRadius: 22).fill(tint.opacity(0.14))
+                SplatMark(splat: game.titleID == Game.titleID ? .burst : .streak, color: tint.opacity(0.35), size: 150,
+                          angle: game.titleID == Game.titleID ? -14 : 24)
+                    .offset(x: 18, y: -18)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 22))
+        }
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(game.selected ? tint : tint.opacity(0.4), lineWidth: game.selected ? 2 : 1))
+        .contentShape(RoundedRectangle(cornerRadius: 22))
+        .onTapGesture { choose(game) }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func choose(_ game: AppModel.GameEntry) {
+        if !game.selected {
+            model.selectGame(game.titleID)
+        } else if !game.installed {
+            model.pane = .files
+        }
+        model.showsGameChooser = false
     }
 }

@@ -65,20 +65,41 @@ final class AppModel {
         let folder = UserDefaults.standard.string(forKey: "sourceFolder/\(title)").map { URL(fileURLWithPath: $0) }
         let p = GamePaths(data: saved ?? GamePaths.defaultData, titleID: title, sourceFolder: folder)
         paths = p
-        settings = GameSettings(url: p.settings)
+        settings = GameSettings(url: p.settings, isRaiders: p.isRaiders)
         hideWhilePlaying = UserDefaults.standard.object(forKey: "hideWhilePlaying") as? Bool ?? true
         online.settings = settings
         if !p.isPrepared { pane = .files }
     }
 
     var isPrepared: Bool { paths.isPrepared }
+
+    /// Every game the launcher runs, with whether it is set up in the data folder. The game chooser lists them all
+    struct GameEntry: Identifiable {
+        let titleID: String
+        let name: String
+        let version: String
+        let installed: Bool
+        let selected: Bool
+        var id: String { titleID }
+    }
+    var games: [GameEntry] {
+        [Game.titleID, "0400380020056000"].map { title in
+            var p = paths
+            p.titleID = title
+            return GameEntry(titleID: title, name: p.name, version: p.version, installed: p.isPrepared,
+                             selected: title == paths.titleID)
+        }
+    }
+    var installedCount: Int { games.filter(\.installed).count }
+    /// The game chooser: shown at the start when two games are set up, and from the sidebar's game card
+    var showsGameChooser = false
     var isPlaying: Bool { running != nil }
 
     /// Uses another data folder: one `inkypaint.sh prepare` filled (the repository's local/data), or a new place for
     /// this app's own preparation.
     func useDataFolder(_ url: URL) {
         paths.data = url
-        settings = GameSettings(url: paths.settings)
+        settings = GameSettings(url: paths.settings, isRaiders: paths.isRaiders)
         online.settings = settings
         if url == GamePaths.defaultData {
             UserDefaults.standard.removeObject(forKey: "dataFolder")
@@ -93,7 +114,7 @@ final class AppModel {
         let folder = UserDefaults.standard.string(forKey: "sourceFolder/\(title)").map { URL(fileURLWithPath: $0) }
         paths = GamePaths(data: paths.data, titleID: title, sourceFolder: folder)
         UserDefaults.standard.set(title, forKey: "selectedGame")
-        settings = GameSettings(url: paths.settings)
+        settings = GameSettings(url: paths.settings, isRaiders: paths.isRaiders)
         online.settings = settings
         preparer.reset()
         setupStep = .idle
@@ -122,7 +143,7 @@ final class AppModel {
         settings.reload()
         // a preparation that just finished: the game and its settings are there now
         if case .done = preparer.phase {
-            settings = GameSettings(url: paths.settings)
+            settings = GameSettings(url: paths.settings, isRaiders: paths.isRaiders)
             online.settings = settings
         }
         refreshMods()
