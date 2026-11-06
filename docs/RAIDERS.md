@@ -46,3 +46,12 @@ Development currently proceeds through static discovery and implementation only.
 Auto memory fitting now rejects a host budget below the current 9,809 MiB guest-pool model before graphics initialization. Raiders' fixed startup reservations cannot be scaled down with the existing Switch 1 fitting policy. This conservative guard is unbuilt and untested, and is not a measured host-memory requirement or a solution to the driver's allocation pressure. The explicit fitting-Off mode bypasses Auto and retains its prior behavior.
 
 The latest traces show a progressing BC texture border-fill sequence using repeated 16-byte reads from one source block and writes down another texture’s right edge. This is an initialization bottleneck, not evidence of an infinite loop. The queued-mapping experiment was reverted; the source retains readback phase counters for future diagnosis.
+
+## Recompiling quickly
+
+`tools/raiders_recompile.sh [dev|fast|full] [JOBS]` recompiles the test build. It always uses the same cache folder
+(`local/upstream-validation/cache`), because the unit cache keys each compiled code unit on its IR: a change that
+leaves a unit's IR alone takes the unit from the cache, so a recompile takes seconds to a minute and not an hour.
+Do not clean that folder. `dev` is `-O0` for testing the runtime, `fast` is `-O2` with `llvm_batch=ipo`, and `full`
+is the release `-O2`. The script keeps the old module until the new one is complete.
+
