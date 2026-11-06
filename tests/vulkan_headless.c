@@ -2190,6 +2190,21 @@ static int check_dma(void) {
     o.width = o.line_in = o.line_out = 101;
     o.lines = 10;
     CHECK(!dma_case(o));
+    /* one texel's 16 bytes at the right edge of a wide block linear surface: the copy takes its GOB column alone */
+    memset(&o, 0, sizeof o);
+    o.width = o.line_in = o.line_out = 16;
+    o.lines = 1;
+    o.src = pitch_side(0x100, 16);
+    o.dst = bl_side(0x40000, 2048, 256, 4, 2032, 5);
+    CHECK(!dma_case(o));
+    CHECK(!dma_snap_case(o));
+    /* lines over two rows of blocks and two GOB columns in the middle of the surface */
+    o.multi = 1;
+    o.width = o.line_in = o.line_out = 40;
+    o.lines = 16;
+    o.src = pitch_side(0x200, 48);
+    o.dst = bl_side(0x40000, 2048, 256, 4, 1000, 120);
+    CHECK(!dma_case(o));
     /* block linear to block linear, lines past the destination dropped */
     o.src = bl_side(0x4000, 256, 64, 3, 32, 5);
     o.dst = bl_side(0xA0000, 200, 30, 0, 9, 22);

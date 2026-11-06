@@ -58,6 +58,7 @@ typedef struct {
     int ndead, capdead;
     u64 dead_bytes; /* device memory evicted cache entries among them release (vk_defer_bytes) */
     u64 outgrown;   /* bytes of the rings this use of the frame outgrew, among its dead */
+    u64 dead_bufs;  /* bytes of the buffers among its dead (vk_defer_buffer), which its end releases */
     /* descriptor pools, reset when the frame is reused and kept */
     VkDescriptorPool pool_d[64];
     int npool, ipool; /* pool_d[ipool] is the one allocating; the ones after it are reset and waiting */
@@ -303,6 +304,7 @@ static void frame_recycle(Frame* f) {
     g_dead_bytes -= f->dead_bytes;
     f->dead_bytes = 0;
     f->outgrown = 0;
+    f->dead_bufs = 0;
     vkResetCommandPool(g_vk.dev, f->pool, 0);
     /* the pools stay, reset: a frame's draws fill several, and making them again every frame costs */
     for (int i = 0; i < f->npool; i++) vkResetDescriptorPool(g_vk.dev, f->pool_d[i], 0);
@@ -634,11 +636,14 @@ void vk_frame_next(void) {
    A frame's rings, and the ones it outgrew, come back only with its slot, so it also ends once it has written
    VK_FRAME_RING_CAPS allocations' worth to them: a game's load that drew without a present for 8 s kept every ring it
    made, GPU memory went from 270 to 1062 MiB, and a phone's system ended the app at its 4 GiB limit. What a frame
-   wrote counts, not its rings' size: a slot keeps its rings between uses, four of them, each up to an allocation */
-/* the bytes this use of the frame has written to rings: in the current ones, the spares it filled and the rings it
-   outgrew */
+   wrote counts, not its rings' size: a slot keeps its rings between uses, four of them, each up to an allocation.
+   The buffers released during the frame count too, as they go only with its slot: a game's load copied a texel at a
+   time with the copy engine and drew nothing, each copy's destination a buffer of its own replacing the last, and
+   2000 of them held 7 GiB of device memory in a frame that never ended */
+/* the bytes this use of the frame holds until its slot comes back: written to rings (the current ones, the spares it
+   filled and the rings it outgrew) and the buffers released meanwhile */
 static u64 frame_rings(const Frame* f) {
-    u64 n = f->stage.used + f->output.used + f->back.used + f->dev.used + f->outgrown;
+    u64 n = f->stage.used + f->output.used + f->back.used + f->dev.used + f->outgrown + f->dead_bufs;
     for (u32 i = 0; i < f->istage; i++) n += f->stage_spare[i].cap;
     return n;
 }
@@ -650,8 +655,8 @@ static void frame_check(void) {
     u64 rings = frame_rings(f);
     if (rings >= VK_FRAME_RING_CAPS * g_vk.alloc_cap) {
         LOG_LIMIT(4,
-                  "vulkan: frame %llu ends before a present: %llu MiB written to its rings, %d allocations of %llu "
-                  "MiB\n",
+                  "vulkan: frame %llu ends before a present: %llu MiB written to its rings or released, %d allocations "
+                  "of %llu MiB\n",
                   (unsigned long long)g_frame_id, (unsigned long long)(rings >> 20), VK_FRAME_RING_CAPS,
                   (unsigned long long)(g_vk.alloc_cap >> 20));
         vk_frame_next();
@@ -673,6 +678,11 @@ u64 vk_ring_bytes(void) {
         n += f->stage.cap + f->output.cap + f->back.cap + f->dev.cap + f->outgrown;
         for (u32 i = 0; i < f->nstage; i++) n += f->stage_spare[i].cap;
     }
+    return n;
+}
+u64 vk_dead_buffer_bytes(void) {
+    u64 n = 0;
+    for (u32 s = 0; s < VK_FRAMES; s++) n += g_fr[s].dead_bufs;
     return n;
 }
 
@@ -759,7 +769,12 @@ void vk_defer_image(VkImage img, VmaAllocation a, VkImageView v1, VkImageView v2
     dead_push(&g_fr[g_cur], (Dead){.img = img, .mem = a, .v1 = v1, .v2 = v2});
 }
 void vk_defer_buffer(VkBuffer b, VmaAllocation a) {
+    VmaAllocationInfo info;
     vk_cmd();
+    if (a) {
+        vmaGetAllocationInfo(g_vk.vma, a, &info);
+        g_fr[g_cur].dead_bufs += info.size;
+    }
     dead_push(&g_fr[g_cur], (Dead){.buf = b, .mem = a});
 }
 void vk_defer_bytes(u64 bytes) {

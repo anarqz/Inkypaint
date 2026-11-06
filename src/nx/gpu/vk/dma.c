@@ -119,11 +119,28 @@ static int stage_range(u64 gva, u64 span, VkBuffer* buf, u64* at) {
     return vk_stage_device(span, vk_stage_align(), buf, at) && vk_guest_read_seen(gva, span, *buf, *at);
 }
 
+/* The GOB columns a block linear destination's lines touch, c0 to c1 of gobs: the move takes them alone, as a surface
+   as wide as they are with the whole surface's rows of blocks apart (VkBlMove.gobs_x), and the bytes the copy
+   reads, writes and publishes run from column c0 of the first row of blocks to column c1 of the last. A game copied
+   one texel's 16 bytes at a time down the edge of an 8192 texel wide surface, and each copy took its whole row of
+   blocks, 4 MiB, staged, moved twice and kept by the GPU. 0 when they are all the columns */
+static int dst_columns(const GpuDmaOp* o, u32* c0, u32* c1, u32* gobs) {
+    *gobs = (o->dst.wb + 63) >> 6;
+    *c0 = o->dst.ox >> 6;
+    *c1 = (o->dst.ox + o->line_out - 1) >> 6;
+    return o->dst.bl && *c1 < *gobs && (*c0 || *c1 + 1 < *gobs);
+}
+
 static int dma(const GpuDmaOp* o) {
     u32 lines = o->lines, sv = o->src.bl ? side_rows(&o->src, lines) : lines;
     u32 dv = o->dst.bl ? side_rows(&o->dst, lines) : lines;
     u64 sspan = o->fill ? 0 : side_span(&o->src, lines, o->line_in), dspan = side_span(&o->dst, lines, o->line_out);
-    u32 pa = (u32)up(o->src.wb, 16), pb = (u32)up(o->dst.wb, 16), pc = (u32)up(o->line_out, 4);
+    u32 c0 = 0, c1 = 0, gobs = 0, narrow = dst_columns(o, &c0, &c1, &gobs);
+    /* the destination's row bytes the move takes, and where the lines start in them */
+    u32 dwb = narrow ? (o->dst.wb - (c0 << 6) < (c1 - c0 + 1) << 6 ? o->dst.wb - (c0 << 6) : (c1 - c0 + 1) << 6)
+                     : o->dst.wb;
+    u32 dox = o->dst.ox - (narrow ? c0 << 6 : 0);
+    u32 pa = (u32)up(o->src.wb, 16), pb = (u32)up(dwb, 16), pc = (u32)up(o->line_out, 4);
     int remap = o->remap && (o->fill || o->shuffle);
     /* the scratch rows: the source's (block linear), the destination's (block linear), the remapped lines */
     u64 at_a = 0, at_b = up(o->src.bl ? (u64)pa * lines : 0, 16), at_c = at_b + up(o->dst.bl ? (u64)pb * lines : 0, 16);
@@ -133,11 +150,16 @@ static int dma(const GpuDmaOp* o) {
     VkOwnRes* d;
     /* the destination's bytes the lines land in: a block linear side's rows of blocks they touch, as the rest of the
        surface keeps its bytes and their owner */
-    VkBlMove md = {o->dst.wb, o->dst.h, o->dst.bh, o->dst.bd, o->dst.oy, dv, o->dst.z, 1, pb};
+    VkBlMove md = {dwb, o->dst.h, o->dst.bh, o->dst.bd, o->dst.oy, dv, o->dst.z, 1, pb, narrow ? gobs : 0};
     u64 dlo = 0, dhi = dspan;
     if (o->dst.bl) {
         if (!dv) return 1; /* every line past the surface: nothing lands */
         vk_bl_range(&md, &dlo, &dhi);
+        if (narrow) { /* the move's layout byte 0 is the surface's byte at column c0 */
+            u64 block = 512ull << (o->dst.bh + o->dst.bd);
+            dlo += c0 * block;
+            dhi -= (gobs - 1 - c1) * block;
+        }
     }
     u64 dlen = dhi - dlo;
     vk_render_end();
@@ -207,7 +229,7 @@ static int dma(const GpuDmaOp* o) {
     if (o->dst.bl) {
         ok = ok && vk_bl_move(cb, &md, 0, d->buf, 0, scr, at_b);
         tb = scr;
-        tat = at_b + o->dst.ox;
+        tat = at_b + dox;
         tp = pb;
     }
     vk_all_barrier(cb);
@@ -228,7 +250,7 @@ static int dma(const GpuDmaOp* o) {
     Surf* hit[8];
     int hits = ok && tl && o->dst.bl && !o->dst.bd && !o->dst.z
                    ? vk_tex_dma_rows(o->dst.addr, o->dst.wb, o->dst.bh, o->dst.ox, o->dst.oy, o->line_out, dv, scr,
-                                     at_b + o->dst.ox, pb, hit, 8)
+                                     at_b + dox, pb, hit, 8)
                    : 0;
     if (ok) { /* those bytes are the buffer's from now on, run by run of guest memory */
         u64 off = 0;
@@ -256,6 +278,7 @@ int vk_dma_copy(const GpuDmaOp* o) {
         return 1;
     }
     vk_lock();
+    vk_frame_check(); /* copies alone, with no draw between them, end their frame too */
     r = dma(o);
     if (o->snap_id) vk_defer_call(snap_free_later, (void*)(uintptr_t)o->snap_id); /* after its frame's work */
     vk_unlock();

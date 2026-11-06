@@ -189,9 +189,17 @@ u32 vk_lock_owner(void); /* the thread (plat_tid) holding vk_lock, 0 when none *
 void vk_mem_init(int sparse_queue);
 /* an image with its memory: one VMA allocation in mem, or, past g_vk.alloc_cap, pieces (mem stays VK_NULL_HANDLE).
    0 on failure. Destroyed with vk_image_destroy (vk_defer_image does that), never vmaDestroyImage */
-int vk_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem);
-/* the same, with the result of the call that failed in res (VK_ERROR_OUT_OF_DEVICE_MEMORY: no memory for it) */
-int vk_image_create_r(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem, VkResult* res);
+/* vk_image_create_r: the same, with the result of the call that failed in res (VK_ERROR_OUT_OF_DEVICE_MEMORY: no
+   memory for it). Both are macros that pass their call site, which vk_mem_big logs with an allocation's size */
+#define VK_AT_STR_(x) #x
+#define VK_AT_STR(x)  VK_AT_STR_(x)
+#define VK_AT         __FILE_NAME__ ":" VK_AT_STR(__LINE__)
+int vk_image_create_at(const char* at, const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem, VkResult* res);
+#define vk_image_create(ii, img, mem)        vk_image_create_at(VK_AT, ii, img, mem, NULL)
+#define vk_image_create_r(ii, img, mem, res) vk_image_create_at(VK_AT, ii, img, mem, res)
+/* logs an allocation of more than 64 MiB (bytes) with where it was asked for (at), the heap of a (none for an image
+   in pieces) and what it is for: a few a run, where a wrong size shows as one too big or too many */
+void vk_mem_big(const char* at, VmaAllocation a, u64 bytes, const VkImageCreateInfo* ii, const char* what);
 void vk_image_destroy(VkImage img, VmaAllocation mem);
 /* A 3D image with memory only where it is bound, what isn't reading as zeros (g_vk.resident). vk_resident_block: the
    texels of the blocks the device binds 3D images of format f in, 0 when it can't. vk_image_create_resident: such an
@@ -326,6 +334,7 @@ extern u64 g_vk_finishes, g_vk_finish_ns; /* statistics: vk_finish calls and the
 void vk_frame_next(void);                 /* ends the frame (a present): the next records in the other slot */
 void vk_frame_check(void);                /* at the start of a draw or dispatch: ends a frame that has grown too big */
 u64 vk_ring_bytes(void);                  /* ring memory every frame slot holds, spares and outgrown ones too */
+u64 vk_dead_buffer_bytes(void);           /* buffers released in the frames not done yet (vk_defer_buffer) */
 /* a buffer for GPU -> host copies: record the copy into it, vk_finish(), vk_readback_ready(), then read */
 u8* vk_readback_buffer(u64 size, VkBuffer* buf);
 void vk_readback_ready(void);
@@ -792,7 +801,9 @@ u64 vk_mem_trimmed(void); /* statistics: the bytes vk_mem_trim freed */
 /* vk_image_create for a surface of the caches, with room made for it first (vk_mem_trim). When no memory is found, a
    forced trim makes room for later, and images as big fail at once for the rest of the present. bytes: the device
    memory it takes */
-int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem, u64* bytes);
+int vk_cache_image_create_at(const char* at, const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem,
+                             u64* bytes);
+#define vk_cache_image_create(ii, img, mem, bytes) vk_cache_image_create_at(VK_AT, ii, img, mem, bytes)
 /* the device memory a surface of the caches takes now: an image whose memory follows its mapping grows and shrinks */
 void vk_surf_bytes(Surf* s, u64 bytes);
 int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,

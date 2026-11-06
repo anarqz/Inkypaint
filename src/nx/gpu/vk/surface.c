@@ -1867,7 +1867,8 @@ void vk_surf_bytes(Surf* s, u64 bytes) {
     s->bytes = bytes;
 }
 
-int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem, u64* bytes) {
+int vk_cache_image_create_at(const char* at, const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem,
+                             u64* bytes) {
     VkDeviceImageMemoryRequirements q = {.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
                                          .pCreateInfo = ii};
     VkMemoryRequirements2 req = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
@@ -1892,7 +1893,7 @@ int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocati
        frame is done). Its draws go without it until the next present */
     if (g_oom == g_vk_present + 1 && *bytes >= g_oom_bytes) return 0;
     vk_mem_trim(*bytes, 0);
-    if (vk_image_create_r(ii, img, mem, &res)) return 1;
+    if (vk_image_create_at(at, ii, img, mem, &res)) return 1;
     if (res == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
         if (g_oom != g_vk_present + 1 || *bytes < g_oom_bytes) g_oom_bytes = *bytes;
         g_oom = g_vk_present + 1;

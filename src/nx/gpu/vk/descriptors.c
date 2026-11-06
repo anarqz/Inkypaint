@@ -46,15 +46,17 @@ static struct {
     size_t image_stride;
 } g_descriptors;
 
-VkResult vk_buffer_create(VmaAllocator allocator, const VkBufferCreateInfo* info,
-                           const VmaAllocationCreateInfo* allocation, VkBuffer* buffer,
-                           VmaAllocation* memory, VmaAllocationInfo* details) {
+VkResult vk_buffer_create_at(const char* at, VmaAllocator allocator, const VkBufferCreateInfo* info,
+                             const VmaAllocationCreateInfo* allocation, VkBuffer* buffer, VmaAllocation* memory,
+                             VmaAllocationInfo* details) {
     VkBufferCreateInfo create = *info;
     if (g_vk.has_descriptor_buffers &&
         (create.usage & (VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                          VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)))
         create.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    return vmaCreateBuffer(allocator, &create, allocation, buffer, memory, details);
+    VkResult res = vmaCreateBuffer(allocator, &create, allocation, buffer, memory, details);
+    if (VK_OK(res)) vk_mem_big(at, *memory, create.size, NULL, "buffer");
+    return res;
 }
 int vk_descriptors_memory(VkPhysicalDevice phys) {
     VkPhysicalDeviceMemoryProperties mp;

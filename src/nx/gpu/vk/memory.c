@@ -172,11 +172,28 @@ static int image_in_pieces(const VkImageCreateInfo* ii, VkImage* img, VkResult* 
     return 1;
 }
 
-int vk_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem) {
-    VkResult res;
-    return vk_image_create_r(ii, img, mem, &res);
+void vk_mem_big(const char* at, VmaAllocation a, u64 bytes, const VkImageCreateInfo* ii, const char* what) {
+    int heap = -1;
+    if (bytes <= (64ull << 20)) return;
+    if (a) {
+        VmaAllocationInfo info;
+        const VkPhysicalDeviceMemoryProperties* mp;
+        vmaGetAllocationInfo(g_vk.vma, a, &info);
+        vmaGetMemoryProperties(g_vk.vma, &mp);
+        heap = (int)mp->memoryTypes[info.memoryType].heapIndex;
+    }
+    if (ii)
+        LOG_LIMIT(256, "vulkan: %llu MiB on heap %d for a %ux%ux%u %s of %u layers, %u levels, format %d, from %s\n",
+                  (unsigned long long)(bytes >> 20), heap, ii->extent.width, ii->extent.height, ii->extent.depth, what,
+                  ii->arrayLayers, ii->mipLevels, (int)ii->format, at);
+    else
+        LOG_LIMIT(256, "vulkan: %llu MiB on heap %d for a %s, from %s\n", (unsigned long long)(bytes >> 20), heap, what,
+                  at);
 }
-int vk_image_create_r(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem, VkResult* res) {
+
+int vk_image_create_at(const char* at, const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem,
+                       VkResult* res_out) {
+    VkResult res_own, *res = res_out ? res_out : &res_own;
     *res = VK_ERROR_UNKNOWN;
     *img = VK_NULL_HANDLE;
     *mem = VK_NULL_HANDLE;
@@ -185,14 +202,21 @@ int vk_image_create_r(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* 
     VkMemoryRequirements2 req = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
     vkGetDeviceImageMemoryRequirements(g_vk.dev, &q, &req);
     if (req.memoryRequirements.size > g_vk.alloc_cap) {
-        if (g_vk.sparse) return image_in_pieces(ii, img, res);
+        if (g_vk.sparse) {
+            int ok = image_in_pieces(ii, img, res);
+            if (ok) vk_mem_big(at, VK_NULL_HANDLE, req.memoryRequirements.size, ii, "image in pieces");
+            return ok;
+        }
         /* without sparse binding the one allocation is the only way: the driver may still take it */
         LOG_LIMIT(4, "vulkan: a %llu MiB image in one allocation, past the %llu MiB cap\n",
                   (unsigned long long)(req.memoryRequirements.size >> 20), (unsigned long long)(g_vk.alloc_cap >> 20));
     }
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     *res = vmaCreateImage(g_vk.vma, ii, &aci, img, mem, NULL);
-    if (VK_OK(*res)) vk_mem_track(*mem);
+    if (VK_OK(*res)) {
+        vk_mem_track(*mem);
+        vk_mem_big(at, *mem, req.memoryRequirements.size, ii, "image");
+    }
     return VK_OK(*res);
 }
 

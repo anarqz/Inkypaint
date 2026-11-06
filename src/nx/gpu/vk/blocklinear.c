@@ -129,6 +129,10 @@ static int bl_move(VkCommandBuffer cb, const VkBlMove* m, int to_bl, VkBuffer bl
     u64 lo, hi;
     if (!m->rows || !m->slices || !m->row_bytes) return 1;
     vk_bl_range(m, &lo, &hi);
+    /* rows of blocks wider than row_bytes: the last one's bytes end with the block of its last column taken, and the
+       buffer may hold no more (a DMA copy's destination narrowed to its columns, dma.c) */
+    if (m->gobs_x > (m->row_bytes + 63) >> 6)
+        hi -= (u64)(m->gobs_x - ((m->row_bytes + 63) >> 6)) << (9 + m->bh + m->bd);
     if (linear_input) {
         lo = 0;
         hi = (u64)m->slices * m->rows * m->lin_pitch;

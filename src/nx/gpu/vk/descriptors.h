@@ -14,9 +14,12 @@ int vk_descriptors_memory(VkPhysicalDevice phys);
    next frame before the draw's setup starts, which must not submit */
 int vk_descriptors_room(u32 slot);
 void vk_descriptors_stats(void);
-VkResult vk_buffer_create(VmaAllocator allocator, const VkBufferCreateInfo* info,
-                           const VmaAllocationCreateInfo* allocation, VkBuffer* buffer,
-                           VmaAllocation* memory, VmaAllocationInfo* details);
+/* vmaCreateBuffer, with the device address usage descriptor buffers need; a macro passing its call site (vk_mem_big) */
+VkResult vk_buffer_create_at(const char* at, VmaAllocator allocator, const VkBufferCreateInfo* info,
+                             const VmaAllocationCreateInfo* allocation, VkBuffer* buffer, VmaAllocation* memory,
+                             VmaAllocationInfo* details);
+#define vk_buffer_create(allocator, info, allocation, buffer, memory, details)                                        \
+    vk_buffer_create_at(VK_AT, allocator, info, allocation, buffer, memory, details)
 void rec_CmdBindDescriptorBuffersEXT(VkCommandBuffer cb, VkDeviceAddress address);
 void rec_CmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer cb, VkPipelineLayout layout, u32 first, u32 count,
                                          const VkDeviceSize* offsets);

@@ -409,8 +409,9 @@ VkResult vmaCreateImage(VmaAllocator a, const VkImageCreateInfo* ii, const VmaAl
     (void)a, (void)ii, (void)ai, (void)img, (void)mem, (void)info;
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
-int vk_cache_image_create(const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem, u64* bytes) {
-    (void)ii, (void)img, (void)mem, (void)bytes;
+int vk_cache_image_create_at(const char* at, const VkImageCreateInfo* ii, VkImage* img, VmaAllocation* mem,
+                             u64* bytes) {
+    (void)at, (void)ii, (void)img, (void)mem, (void)bytes;
     return 0;
 }
 /* images with memory only where it is bound: none here */

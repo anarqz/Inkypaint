@@ -106,6 +106,7 @@ static int blit(const GpuBlit* b) {
 int vk_blit_mem(const GpuBlit* b) {
     int r;
     vk_lock();
+    vk_frame_check(); /* blits alone, with no draw between them, end their frame too */
     r = blit(b);
     vk_unlock();
     return r;

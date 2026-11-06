@@ -868,6 +868,10 @@ static void vk_report_stall(void) {
              (unsigned long long)(b->statistics.blockBytes >> 20),
              (unsigned long long)(b->statistics.allocationBytes >> 20));
     }
+    WARN("vulkan: the frame slots hold %llu MiB of rings and %llu MiB of released buffers, the caches' evictions %llu "
+         "MiB of them\n",
+         (unsigned long long)(vk_ring_bytes() >> 20), (unsigned long long)(vk_dead_buffer_bytes() >> 20),
+         (unsigned long long)(vk_deferred_bytes() >> 20));
 }
 static void vkr_idle(void) {
     vk_lock();
