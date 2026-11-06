@@ -545,6 +545,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
         memcpy(was, is, sizeof was);
         last_present_ns = now_ns;
         g_vk_present++;
+        vk_rtdump_present();
         stats_frame(now_ns);
         if (g_vk_present == 1 || g_vk_present % 600 == 0) guest_stats_log(now_ns, g_vk_present);
         vk_mem_present();
@@ -853,6 +854,20 @@ static void vk_report_stall(void) {
          (unsigned long long)n, (unsigned long long)gate, (unsigned long long)cgate, (unsigned long long)gdone,
          (unsigned long long)gsub, (unsigned long long)cdone, (unsigned long long)csub,
          (unsigned long long)vk_rec_behind());
+    /* Per-allocation caps do not bound the combined retained memory. Report the allocator's heap view as well as
+       submission progress so host-memory exhaustion is not mistaken for a queue deadlock. */
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &memory);
+    vmaGetHeapBudgets(g_vk.vma, budgets);
+    for (u32 i = 0; i < memory.memoryHeapCount; i++) {
+        const VmaBudget* b = &budgets[i];
+        WARN("vulkan: heap %u (%s): usage %llu MiB, budget %llu MiB, allocator blocks %llu MiB, live allocations %llu MiB\n",
+             i, memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? "device-local" : "host",
+             (unsigned long long)(b->usage >> 20), (unsigned long long)(b->budget >> 20),
+             (unsigned long long)(b->statistics.blockBytes >> 20),
+             (unsigned long long)(b->statistics.allocationBytes >> 20));
+    }
 }
 static void vkr_idle(void) {
     vk_lock();

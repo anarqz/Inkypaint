@@ -55,7 +55,7 @@ ApplicationWindow {
         background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
         contentItem: ColumnLayout {
             spacing: 14
-            InkText { text: "Close Splatoon 3?"; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
+            InkText { text: "Close " + app.gameName + "?"; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
             InkText { text: "The game will close."; kind: "secondary"; Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24 }
             RowLayout {
                 Layout.fillWidth: true
@@ -94,6 +94,14 @@ ApplicationWindow {
                 anchors.margins: 12
                 anchors.topMargin: 18
                 spacing: 4
+                ComboBox {
+                    Layout.fillWidth: true
+                    model: ["Splatoon 3", "Splatoon Raiders"]
+                    currentIndex: app.gameIndex
+                    enabled: !app.playing && !app.preparer.running
+                    onActivated: app.gameIndex = currentIndex
+                    Accessible.name: "Game"
+                }
                 Repeater {
                     model: window.panes
                     delegate: Rectangle {

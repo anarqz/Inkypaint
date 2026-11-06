@@ -137,7 +137,8 @@ typedef struct {
     u32 gs_skip[8];             /* the geometry passthrough's skip mask */
     u8 early_z;                 /* fragment tests run before the fragment program */
     u8 xfb_on;                  /* transform feedback asked for (its layout: the front end's) */
-    u8 pad[2];
+    u8 ampere;                  /* bit per program slot: 128-bit native instructions */
+    u8 pad;
 } DsPrograms;
 
 /* The vertex attributes and streams, struct of arrays. Formats are the 3D engine's codes (vk/'s attr_format) */
@@ -362,6 +363,7 @@ typedef struct {
     u32 grid[3];            /* blocks, x y z */
     u32 block[3];           /* threads of a block, x y z */
     u32 shared;             /* shared memory bytes */
+    u32 ampere;             /* native instruction source, lowered before translation */
     u32 cb_on;              /* the constant buffer slots bound (bit per slot) */
     u64 cb_addr[DX_CBUFS];  /* each slot's GPU VA */
     u32 cb_size[DX_CBUFS];  /* its bytes, 0 for 64 KiB */

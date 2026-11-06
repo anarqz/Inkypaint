@@ -10,12 +10,17 @@ int inkypaint_any_title(void) {
     return any && *any && *any != '0';
 }
 
+int inkypaint_supported_title(SnxU64 title) {
+    return title == INKYPAINT_TITLE_ID || title == INKYPAINT_RAIDERS_TITLE_ID;
+}
+
 int inkypaint_check_dump(const SnxDump* dump) {
     char title[17];
     if (inkypaint_any_title()) return 0;
+    if (dump->program.found && dump->program.title_id == INKYPAINT_RAIDERS_TITLE_ID) return 0;
     if (!dump->program.found || dump->program.title_id != INKYPAINT_TITLE_ID) {
         snx_title_text(dump->program.found ? dump->program.title_id : 0, title);
-        return snx_error("inkypaint only runs Splatoon 3 (0100C2500FC20000), and this dump is %s. Give the base "
+        return snx_error("inkypaint supports Splatoon 3 (0100C2500FC20000) and Splatoon Raiders (0400380020056000), but this dump is %s. For Splatoon 3 give the base "
                          "game's NSP or XCI, with the %s update as --update",
                          dump->program.found ? title : "not a game", INKYPAINT_UPDATE_NAME);
     }

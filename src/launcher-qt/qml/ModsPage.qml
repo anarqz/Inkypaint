@@ -88,7 +88,7 @@ PageScroll {
                 }
                 InkText {
                     text: mods.busy ? "Adding the mod…"
-                        : "Or drop a mod here. inkypaint finds its romfs and exefs folders inside, including atmosphere/contents/0100C2500FC20000. For SD bundles, add the whole folder or archive containing atmosphere and its companion folders (such as flexlion3). Mods load in name order: where two change the same file, the later one wins."
+                        : "Or drop a mod here. inkypaint finds its romfs and exefs folders inside, including atmosphere/contents/" + (app.gameIndex === 1 ? "0400380020056000" : "0100C2500FC20000") + ". For SD bundles, add the whole folder or archive containing atmosphere and its companion folders. Mods load in name order: where two change the same file, the later one wins."
                     kind: "caption"
                     Layout.fillWidth: true
                 }

@@ -354,15 +354,17 @@ void kernel_core_report(void) {
     enum { TOP = 10 };
     const KThread* top[TOP] = {0};
     u64 now = plat_ns(), run = now - g_t0_ns(), held[NCORES];
-    char line[256], name[64];
+    char line[1024], name[64];
     int i, j, k, len = 0;
     if (!run) return;
     pm_lock(&g_host.thread.core_lk);
     for (k = 0; k < NCORES; k++)
         held[k] = g_host.thread.core_held_ns[k] + (g_hle.thread.core_owner[k] ? now - g_host.thread.core_since[k] : 0);
-    for (k = 0; k < NCORES; k++)
+    for (k = 0; k < NCORES; k++) {
+        if (!((g_hle.svcmem.core_mask >> k) & 1)) continue;
         len += snprintf(line + len, sizeof line - (size_t)len, " %d: %llu%% held, %.1f s waited for;", k,
                         (unsigned long long)(held[k] * 100 / run), (double)g_host.thread.core_wait_ns[k] / 1e9);
+    }
     for (i = 0; i < KTHREAD_MAX; i++) {
         const KThread* t = &g_hle.thread.threads[i];
         if (t->o.type != KO_THREAD || !t->core_wait_ns) continue;

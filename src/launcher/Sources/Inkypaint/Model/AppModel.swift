@@ -60,7 +60,10 @@ final class AppModel {
 
     init() {
         let saved = UserDefaults.standard.string(forKey: "dataFolder").map { URL(fileURLWithPath: $0) }
-        let p = GamePaths(data: saved ?? GamePaths.defaultData)
+        let selected = UserDefaults.standard.string(forKey: "selectedGame")
+        let title = selected == "0400380020056000" ? "0400380020056000" : Game.titleID
+        let folder = UserDefaults.standard.string(forKey: "sourceFolder/\(title)").map { URL(fileURLWithPath: $0) }
+        let p = GamePaths(data: saved ?? GamePaths.defaultData, titleID: title, sourceFolder: folder)
         paths = p
         settings = GameSettings(url: p.settings)
         hideWhilePlaying = UserDefaults.standard.object(forKey: "hideWhilePlaying") as? Bool ?? true
@@ -74,7 +77,7 @@ final class AppModel {
     /// Uses another data folder: one `inkypaint.sh prepare` filled (the repository's local/data), or a new place for
     /// this app's own preparation.
     func useDataFolder(_ url: URL) {
-        paths = GamePaths(data: url)
+        paths.data = url
         settings = GameSettings(url: paths.settings)
         online.settings = settings
         if url == GamePaths.defaultData {
@@ -82,6 +85,35 @@ final class AppModel {
         } else {
             UserDefaults.standard.set(url.path, forKey: "dataFolder")
         }
+    }
+
+    func selectGame(_ title: String) {
+        guard [Game.titleID, "0400380020056000"].contains(title),
+              title != paths.titleID, !isPlaying, !preparer.isRunning else { return }
+        let folder = UserDefaults.standard.string(forKey: "sourceFolder/\(title)").map { URL(fileURLWithPath: $0) }
+        paths = GamePaths(data: paths.data, titleID: title, sourceFolder: folder)
+        UserDefaults.standard.set(title, forKey: "selectedGame")
+        settings = GameSettings(url: paths.settings)
+        online.settings = settings
+        preparer.reset()
+        setupStep = .idle
+        setupOnline = false
+        lastExit = nil
+        refreshMods()
+        pane = paths.isPrepared ? .play : .files
+    }
+
+    @discardableResult
+    func useDecryptedFolder(_ url: URL) -> Bool {
+        guard paths.isRaiders, !isPlaying, !preparer.isRunning else { return false }
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard (try? url.appendingPathComponent("exefs/main").resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
+              fm.fileExists(atPath: url.appendingPathComponent("romfs").path, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return false }
+        paths.sourceFolder = url
+        UserDefaults.standard.set(url.path, forKey: "sourceFolder/\(paths.titleID)")
+        return true
     }
 
     func refreshMods() { mods.refresh(paths, settings) }
@@ -130,7 +162,9 @@ final class AppModel {
     /// The Prepare button: signed in, the patches and then the preparation; otherwise the question first
     func requestPrepare() {
         guard setupStep == .idle, !preparer.isRunning else { return }
-        if online.isSignedIn {
+        if paths.isRaiders {
+            prepare()
+        } else if online.isSignedIn {
             Task { await prepareWithPatches() }
         } else {
             setupStep = .askingOnline

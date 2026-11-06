@@ -3,7 +3,7 @@
 import AppKit
 import Foundation
 
-/// The one game inkypaint runs, and the build of it.
+/// Supported game identities and the verified Splatoon 3 build.
 enum Game {
     static let name = "Splatoon 3"
     static let titleID = "0100C2500FC20000"
@@ -15,6 +15,12 @@ enum Game {
 /// recompiled game, its settings and its log in `recompiled/<title ID>/`.
 struct GamePaths: Equatable {
     var data: URL
+    var titleID: String = Game.titleID
+    var sourceFolder: URL? = nil
+
+    var isRaiders: Bool { titleID == "0400380020056000" }
+    var name: String { isRaiders ? "Splatoon Raiders" : Game.name }
+    var version: String { isRaiders ? "Experimental" : Game.version }
 
     static var appSupport: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -26,17 +32,18 @@ struct GamePaths: Equatable {
             .appendingPathComponent("Logs/inkypaint", isDirectory: true)
     }
 
-    var work: URL { data.appendingPathComponent("work/splatoon3", isDirectory: true) }
+    var work: URL { sourceFolder ?? data.appendingPathComponent(isRaiders ? "work/raiders" : "work/splatoon3", isDirectory: true) }
     var recompiled: URL { data.appendingPathComponent("recompiled", isDirectory: true) }
-    var gameDir: URL { recompiled.appendingPathComponent(Game.titleID, isDirectory: true) }
-    var executable: URL { gameDir.appendingPathComponent(Game.titleID) }
-    var settings: URL { gameDir.appendingPathComponent("\(Game.titleID).ini") }
-    var gameLog: URL { gameDir.appendingPathComponent("\(Game.titleID).log") }
+    var gameDir: URL { recompiled.appendingPathComponent(titleID, isDirectory: true) }
+    var executable: URL { gameDir.appendingPathComponent(titleID) }
+    var settings: URL { gameDir.appendingPathComponent("\(titleID).ini") }
+    var gameLog: URL { gameDir.appendingPathComponent("\(titleID).log") }
 
     /// The extraction is whole: the executable and the RomFS are both there.
     var isExtracted: Bool {
-        FileManager.default.fileExists(atPath: work.appendingPathComponent("exefs/main").path)
-            && FileManager.default.fileExists(atPath: work.appendingPathComponent("romfs").path)
+        let main = try? work.appendingPathComponent("exefs/main").resourceValues(forKeys: [.isRegularFileKey])
+        let romfs = try? work.appendingPathComponent("romfs").resourceValues(forKeys: [.isDirectoryKey])
+        return main?.isRegularFile == true && romfs?.isDirectory == true
     }
     /// The recompile finished: the runtime is deployed last, so its copy marks a whole recompile.
     var isPrepared: Bool { FileManager.default.isExecutableFile(atPath: executable.path) }

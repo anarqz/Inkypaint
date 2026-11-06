@@ -252,6 +252,7 @@ static u32 state(u64 a) {
 static void base_process(void) {
     CHECK(g_heap_size == 0 && g_phys_mapped == 0);
     g_settings.memory_gb = 0;
+    g_hle.kernel.title_id = 0;
     g_code_memory = 55 * MIB;
     g_main_stack_size = MIB;
     g_hle.kernel.sysres_size = 0;
@@ -264,6 +265,13 @@ static void test_heap(void) {
     CHECK(used_memory() == 56 * MIB);
     CHECK(info(6) == 3285 * MIB && info(7) == 56 * MIB);
     CHECK(info(21) == info(6) && info(22) == info(7));
+    CHECK(info(29) == 0 && info(30) == 0 && info(31) == 0 && info(32) == 0);
+    CHECK(info(33) == 0x1000);
+    for (u32 id = 29; id <= 33; id++) {
+        u64 value;
+        CHECK(svc_get_info(id, H_CUR_PROC, 1, &value) == R_BADENUM);
+        CHECK(svc_get_info(id, 0xdead, 0, &value) == R_BADHANDLE);
+    }
     CHECK(svc_set_heap_size(3200 * MIB) == 0); /* the reported startup failure */
     CHECK(g_heap_size == 3200 * MIB && used_memory() == 3256 * MIB);
     CHECK(state(HEAP_BASE) == MS_NORMAL);
@@ -295,6 +303,30 @@ static void test_heap(void) {
 }
 /* a 32-bit process's GetInfo total is its heap region's size (2 GiB without an alias region), not the application
    pool's: a title that sets its heap to nearly the total it reads otherwise asks for 3.2 GiB and gets none */
+static void test_switch2_heap(void) {
+    MemLayout saved = g_layout;
+    base_process();
+    g_hle.kernel.title_id = 0x0400380020056000ull;
+    mem_layout_switch2();
+    CHECK(HEAP_SIZE == 16ull << 30);
+    CHECK(STACK_BASE == HEAP_BASE + HEAP_SIZE);
+    CHECK(KERN_BASE >= STACK_BASE + STACK_SIZE && KERN_END <= AS_END);
+    CHECK(info(6) == 9809 * MIB && info(21) == info(6));
+    /* A real startup reserves 6480 MiB before sizing its main heap. The
+       original 3285 MiB pool underflows this subtraction. */
+    u64 free_bytes = info(6) - info(7);
+    CHECK(free_bytes > 6480 * MIB);
+    u64 initial_heap = (free_bytes & ~(2 * MIB - 1)) - 6480 * MIB;
+    CHECK(svc_set_heap_size(initial_heap) == 0);
+    CHECK(svc_set_heap_size(9ull << 30) == 0);
+    CHECK(svc_set_heap_size(9800 * MIB) == R_LIMIT);
+    CHECK(svc_set_heap_size(16ull << 30) == R_BADSIZE);
+    CHECK(svc_set_heap_size(0) == 0);
+    g_layout = saved;
+    base_process();
+    CHECK(info(6) == 3285 * MIB);
+    CHECK(svc_set_heap_size(9ull << 30) == R_BADSIZE);
+}
 static void test_heap32(void) {
     MemLayout saved = g_layout;
     mem_layout32(2);
@@ -859,6 +891,7 @@ int main(void) {
         CHECK(mem_ww_probe(NULL) == -1 && scanned == g_mem && g_mem); /* the tracking starts at g_mem */
         test_heap();
         test_heap32();
+        test_switch2_heap();
         test_fit();
         test_system_resource();
         test_rollback();

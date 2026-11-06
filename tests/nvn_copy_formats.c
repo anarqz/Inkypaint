@@ -21,6 +21,8 @@
 
 static u8 memory[1 << 20];
 u8* g_mem = memory; /* guest address a is memory + a */
+/* Copy-record tests do not exercise timed CPU readbacks. */
+u64 plat_ns(void) { return 0; }
 
 /* ---- the renderer: what it was asked, and whether its blit takes it */
 static struct {

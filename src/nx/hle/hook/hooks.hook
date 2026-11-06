@@ -35,3 +35,32 @@ hook memset(void* dst out[size], i32 value, u64 size) -> void* = hook_memset pur
 # it, then its own code, which stops the game as it would
 family diag
 hook _ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoES3_RSt9__va_list(const char* condition, const char* function, const char* file, i32 line, const u32* result, addr exception, const char* format, addr args) = diag_abort
+
+# SDK 21.4.4 nv glue for the native NVN backend (nv_graphics.c).
+family native_graphics
+@version(sdk == 21.4.4) hook _ZN2nn2vi10InitializeEv() = native_vi_initialize
+@version(sdk == 21.4.4) hook _ZN2nn2vi8FinalizeEv() = native_vi_finalize
+@version(sdk == 21.4.4) hook _ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE(void* out) -> u32 = native_vi_open_display
+@version(sdk == 21.4.4) hook _ZN2nn2vi12CloseDisplayEPNS0_7DisplayE(addr display) = native_vi_close_display
+@version(sdk == 21.4.4) hook _ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE(void* out, addr display) -> u32 = native_vi_create_layer
+@version(sdk == 21.4.4) hook _ZN2nn2vi12DestroyLayerEPNS0_5LayerE(addr layer) = native_vi_destroy_layer
+@version(sdk == 21.4.4) hook _ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE(void* out, addr layer) -> u32 = native_vi_native_window
+@version(sdk == 21.4.4) hook _ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE(void* out, addr display) -> u32 = native_vi_vsync_event
+@version(sdk == 21.4.4) hook _ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE(void* on, void* format, void* peak, addr display) -> u32 = native_vi_hdr_status
+@version(sdk == 21.4.4) hook _ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE(void* nits, addr display) -> u32 = native_vi_paper_white
+@version(sdk == 21.4.4) hook _ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE(void* on, addr display) -> u32 = native_vi_vrr_supported
+@version(sdk == 21.4.4) hook _ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb(addr display, u32 on) -> u32 = native_vi_set_vrr
+@version(sdk == 21.4.4) hook _ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii(addr layer, i32 minimum, i32 maximum) -> u32 = native_vi_swap_interval
+@version(sdk == 21.4.4) hook _ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE(addr layer) -> u32 = native_vi_clear_swap_interval
+@version(sdk == 21.4.4) hook _ZN2nn2vi52SetLayerNextHdrExtendedContentLuminanceRangeMetadataEPNS0_5LayerEtt(addr layer, u32 minimum, u32 maximum) -> u32 = native_vi_hdr_luminance
+@version(sdk == 21.4.4) hook _ZN2nn2vi52SetLayerNextHdrStandardContentLuminanceRangeMetadataEPNS0_5LayerEtt(addr layer, u32 minimum, u32 maximum) -> u32 = native_vi_hdr_luminance
+@version(sdk == 21.4.4) hook _ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_(addr alloc, addr free, addr realloc, addr user) = nv_set_allocator
+@version(sdk == 21.4.4) hook _ZN2nv28SetGraphicsDevtoolsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_(addr alloc, addr free, addr realloc, addr user) = nv_set_devtools_allocator
+@version(sdk == 21.4.4) hook _ZN2nv20GetGraphicsAllocatorEPPFPvmmS0_EPPFvS0_S0_EPPFS0_S0_mS0_EPS0_(void* alloc, void* free, void* realloc, void* user) = nv_get_allocator
+@version(sdk == 21.4.4) hook _ZN2nv28GetGraphicsDevtoolsAllocatorEPPFPvmmS0_EPPFvS0_S0_EPPFS0_S0_mS0_EPS0_(void* alloc, void* free, void* realloc, void* user) = nv_get_devtools_allocator
+@version(sdk == 21.4.4) hook _ZN2nv18InitializeGraphicsEPvm(addr memory, u64 size) = nv_initialize_graphics
+@version(sdk == 21.4.4) hook _ZN2nv16FinalizeGraphicsEv() = nv_finalize_graphics
+@version(sdk == 21.4.4) hook _ZN2nv9InitCheckEv() = nv_init_check
+@version(sdk == 21.4.4) hook _ZN2nn2gs3sdk30CheckGraphicsSystemInitializedEPKcm(addr caller, u64 length) = nv_graphics_system_check
+@version(sdk == 21.4.4) hook _ZN2nv21GetGraphicsMemoryInfoEPNS_10MemoryInfoE(void* out) = nv_graphics_memory_info
+@version(sdk == 21.4.4) hook _ZN2nv22DumpGraphicsMemoryInfoEv() = nv_dump_graphics_memory_info

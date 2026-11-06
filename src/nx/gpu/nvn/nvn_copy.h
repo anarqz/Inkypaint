@@ -14,6 +14,9 @@
 typedef struct {
     PMutex read_lock;
     u32 read_syncpt;
+    u64 read_calls, read_bytes, read_ns, read_wait_ns;
+    u64 read_map_ns, read_queue_ns, read_free_ns;
+    u64 write_calls;
     u32 blit[2 * NVN_BLIT_MAX];
 } NvnCopyState;
 

@@ -1559,8 +1559,10 @@ void nvn_CommandBufferWaitSync(CPU* c, u64 cb, u64 sync) {
 void nvn_CommandBufferBindProgram(CPU* c, u64 cb, u64 program, i32 stages) {
     NvnPBindProgram* r = REC(c, cb, OP_BIND_PROGRAM, NvnPBindProgram, 128);
     const NvnProgram* p = program ? NVN_OBJ(const NvnProgram, program) : NULL;
-    r->stages = stages;
-    if (p && p->magic == NVN_MAGIC('P', 'R', 'O', 'G')) {
+    r->stages = (i32)((u32)stages & 0x3f);
+    if (p && (p->magic == NVN_PROGRAM_MAGIC || p->magic == NVN_PROGRAM_AMPERE_MAGIC)) {
+        if (p->magic == NVN_PROGRAM_AMPERE_MAGIC)
+            r->stages = (i32)((u32)r->stages | NVN_BIND_PROGRAM_AMPERE);
         r->off_a = p->off_a;
         memcpy(r->st, p->st, sizeof r->st);
         r->serial = p->serial;

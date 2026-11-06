@@ -932,7 +932,7 @@ static void hotkey(SDL_Keycode k) {
 #if defined(SNX_TRACY)
         case SDLK_F10: snx_tracy_capture_now(); break;
 #endif
-        case SDLK_F9: inkypaint_ui_census_request(); break;
+        case SDLK_F2: inkypaint_ui_census_request(); break;
         case SDLK_F11: set_fullscreen(!g_fullscreen); break;
         case SDLK_PAUSE:
             game_pause_toggle();

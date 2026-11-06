@@ -39,7 +39,7 @@ final class Grid0Patches {
     }
 
     static func modsFolder(_ paths: GamePaths) -> URL {
-        paths.gameDir.appendingPathComponent("\(Game.titleID)_data/mods", isDirectory: true)
+        paths.gameDir.appendingPathComponent("\(paths.titleID)_data/mods", isDirectory: true)
     }
     static func file(_ paths: GamePaths, _ category: String) -> URL {
         modsFolder(paths).appendingPathComponent("\(prefix)\(category)/exefs/\(Grid0.gameBuild).ips")
@@ -51,7 +51,7 @@ final class Grid0Patches {
     }
     /// Whether the game was recompiled with mods: the runtime's stamp says so ("<abi> mods <hash>")
     static func compiledIn(_ paths: GamePaths) -> Bool {
-        let stamp = paths.gameDir.appendingPathComponent("\(Game.titleID).abi")
+        let stamp = paths.gameDir.appendingPathComponent("\(paths.titleID).abi")
         return ((try? String(contentsOf: stamp, encoding: .utf8)) ?? "").contains(" mods ")
     }
     /// The game must be recompiled before the patches count
@@ -62,6 +62,10 @@ final class Grid0Patches {
 
     /// Brings the patches up to date with the newest release
     func update(_ paths: GamePaths) async {
+        guard !paths.isRaiders else {
+            status = .failed("This patch release supports Splatoon 3 only.")
+            return
+        }
         guard status != .checking else { return }
         status = .checking
         do {

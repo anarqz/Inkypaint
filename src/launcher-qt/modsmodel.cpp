@@ -16,7 +16,7 @@ static const QString section = "Game";
 ModsModel::ModsModel(const GamePaths* paths, GameSettings* settings, QObject* parent)
     : QObject(parent), paths_(paths), settings_(settings) {}
 
-QString ModsModel::folder() const { return QDir(paths_->gameDir()).filePath(Game::titleID + "_data/mods"); }
+QString ModsModel::folder() const { return QDir(paths_->gameDir()).filePath(paths_->titleID + "_data/mods"); }
 
 void ModsModel::refresh() {
     const QString off = settings_->value("mods_off"), dir = folder();
@@ -34,7 +34,7 @@ void ModsModel::refresh() {
     }
     // the code the game was recompiled with, against the code mods played now (GRID0+'s included)
     needsRecompile_ = paths_->isPrepared() &&
-                      ModFiles::stamp(dir, off) != ModFiles::recorded(QDir(paths_->gameDir()).filePath(Game::titleID + ".abi"));
+                      ModFiles::stamp(dir, off) != ModFiles::recorded(QDir(paths_->gameDir()).filePath(paths_->titleID + ".abi"));
     emit changed();
 }
 

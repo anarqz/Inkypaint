@@ -128,6 +128,10 @@ static void branches(void) {
     UNDEF(0xd61f087fu, SW);
     DEC(0xd61f087fu, MAX, BRAZ);
     A(m, 0), A(rn, 3), FLOW(BR);
+    /* The Switch 2 SDK uses byte RCpc loads; retain the original Switch's feature gate. */
+    UNDEF(0x38bfc108u, SW);
+    DEC(0x38bfc108u, SNX_A64_TARGET_SWITCH2, LDAPR);
+    A(rn, 8), A(rt, 8);
     /* RETAB: M=1 (C6.2.271) */
     DEC(0xd65f0fffu, MAX, RETA);
     A(m, 1), FLOW(RET);

@@ -83,6 +83,7 @@ SvcObj* new_ro1(void);
 void audio_init(void); /* the renderer's event, before the audio clock runs */
 void audio_clock(void* arg);
 SvcObj* new_audren(void);
+SvcObj* new_aud_u(void);
 SvcObj* new_audout(void);
 SvcObj* new_hwopus(void);
 
@@ -483,7 +484,7 @@ typedef struct {
 typedef struct {
     u32 obj;
     int read_only;
-    KEvent* finished; /* ntc tasks own their completion event */
+    u32 finished; /* ntc tasks own their completion event */
 } TimeObj;
 typedef struct {
     u32 shm;

@@ -53,9 +53,8 @@ int nvn_program_xfb(u64 serial, ShXfb* x) {
 }
 /* the texture layout and formats: only the render target records use them */
 u32 nvn_rt_format(u32 format, int* depth) {
-    (void)format;
-    (void)depth;
-    return 0;
+    *depth = 0;
+    return format == NVN_FORMAT_RGBA16UI ? 0xC9 : 0;
 }
 void nvn_tex_layout(const NvnTexDesc* d, NvnTexLayout* o) {
     (void)d;
@@ -87,9 +86,8 @@ u32 nvn_tex_msaa(int samples) {
     return 0;
 }
 int nvn_fmt_bpb(int format, int* bw, int* bh) {
-    (void)format;
-    *bw = *bh = 1;
-    return 0;
+    *bw = *bh = format == NVN_FORMAT_RGTC1_UNORM ? 4 : 1;
+    return format == NVN_FORMAT_RGTC1_UNORM || format == NVN_FORMAT_RGBA16UI ? 8 : 0;
 }
 void logf_(int lvl, const char* fmt, ...) {
     (void)lvl;
@@ -178,6 +176,16 @@ static void test_bind_program(void) {
     check(d.bind.cb_addr[fs][1] == 0, "fragment bank 1 address (no data): expected 0, found %#llx",
           (unsigned long long)d.bind.cb_addr[fs][1]);
     check(d.bind.cb_size[fs][1] == 0, "fragment bank 1 size (no data): expected 0, found %#x", d.bind.cb_size[fs][1]);
+    NvnPBindProgram native = {0};
+    native.stages = (i32)(NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_COMPUTE_BIT | NVN_BIND_PROGRAM_AMPERE);
+    native.st[NVN_SHADER_STAGE_VERTEX] = a;
+    native.st[NVN_SHADER_STAGE_COMPUTE] = a;
+    native.block[0] = 32; native.block[1] = native.block[2] = 1;
+    memcpy(g_mem + PROG, &native, sizeof native);
+    check(nvn_draw_record(&d, OP_BIND_PROGRAM, PROG, sizeof native), "native bind accepted");
+    check((d.ampere_on & 2) && d.dx.ampere == 1, "native graphics and compute ISA reach replay state");
+    bind(&a, &b);
+    check(!(d.ampere_on & 2) && d.dx.ampere == 1, "legacy graphics bind leaves native compute unchanged");
 }
 
 /* a draw's dynamic state, built by sync on the draw: the window origin the driver writes and its sprite origin bit */
@@ -377,8 +385,37 @@ static void test_barriers(void) {
     g_none.method_barrier = NULL;
 }
 
+/* A compressed mask is rendered through an integer format view, one texel per compressed block.
+   Counting the mask's texels instead overruns its storage sixteenfold when the target is landed. */
+static void test_compressed_target_view(void) {
+    const u64 at = 0x70000;
+    NvnTexture t = {0};
+    NvnView v = {0};
+    t.magic = NVN_MAGIC('T', 'E', 'X', 0);
+    t.gpu = 0x400000000ull;
+    t.d.format = NVN_FORMAT_RGTC1_UNORM;
+    t.d.target = NVN_TEXTURE_TARGET_2D;
+    t.d.width = t.d.height = 256;
+    t.d.depth = 1;
+    t.d.levels = 9;
+    memcpy(GP(at), &t, sizeof t);
+    v.set = NVN_VIEW_FORMAT | NVN_VIEW_LEVELS;
+    v.format = NVN_FORMAT_RGBA16UI;
+    v.levels = 1;
+    for (u32 level = 0; level < 9; level++) {
+        DsSurf s;
+        int depth;
+        u32 msaa, blocks = level < 6 ? 64u >> level : 1;
+        v.base_level = level;
+        check(nvn_draw_surface(at, &v, &s, &depth, &msaa), "compressed mask's mip %u is a target", level);
+        check(s.width == (blocks < 8 ? 8 : blocks) && s.height == blocks,
+              "compressed mip %u uses block dimensions, got %ux%u", level, s.width, s.height);
+    }
+}
+
 int main(void) {
     nvn_init();
+    test_compressed_target_view();
     test_init();
     test_barriers();
     test_bind_program();

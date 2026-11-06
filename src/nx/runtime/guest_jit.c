@@ -6,6 +6,7 @@
    walk the table's pointer chains. There is no interpreter: when neither the pack nor the JIT has code, the game ends
    with the reason (rtapi.c's rt_miss) */
 #include "nx/runtime/guest_jit.h"
+#include "nx/loader/codegen_view.h"
 #include "nx/runtime/loader.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
@@ -227,6 +228,7 @@ void jit_init(void) {
     }
 #endif
     config.opt = opt;
+    config.features = snx_nx_cpu_features(g_mod->title_id);
     config.images = g_jit_images;
     config.image_count = g_mod->nmods;
     config.dispatch = g_disp;

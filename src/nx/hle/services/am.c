@@ -184,6 +184,11 @@ static int nn_am_service_IApplicationProxyService_OpenApplicationProxy(SvcObj* s
     *proxy = am_proxy();
     R_SUCCEED();
 }
+/* Switch 2 SDKs select command 10; its output is the same application proxy interface. */
+static int nn_am_service_IApplicationProxyService_OpenApplicationProxy2(SvcObj* self, u64 pid, u32 process,
+                                                                       SvcObj** proxy) {
+    return nn_am_service_IApplicationProxyService_OpenApplicationProxy(self, pid, process, proxy);
+}
 static int nn_am_service_IAllSystemAppletProxiesService_OpenSystemApplicationProxy(SvcObj* self, u64 pid,
                                                                                   u32 process, SvcObj** proxy) {
     (void)self, (void)pid, (void)process;
@@ -236,6 +241,35 @@ static int nn_am_service_IApplicationProxy_GetLibraryAppletCreator(SvcObj* self,
 static int nn_am_service_IApplicationProxy_GetApplicationFunctions(SvcObj* self, SvcObj** functions) {
     (void)self;
     *functions = nn_am_service_IApplicationFunctions_new();
+    R_SUCCEED();
+}
+static int nn_am_service_IApplicationProxy_GetSwitch2Proxy40(SvcObj* self, SvcObj** proxy) {
+    (void)self;
+    *proxy = nn_am_service_IUnconfirmedSwitch2Proxy40_new();
+    R_SUCCEED();
+}
+static int nn_am_service_IApplicationProxy_GetGraphicsScaleController(SvcObj* self, SvcObj** controller) {
+    (void)self;
+    *controller = nn_am_service_IGraphicsScaleController_new();
+    R_SUCCEED();
+}
+static int nn_am_service_IGraphicsScaleController_GetCurrentGraphicsScale(SvcObj* self, u32* scale,
+                                                                          u32* unknown1, u32* unknown2) {
+    (void)self;
+    /* SDK 21 maps 10/20/30 to its scale enum; 10 is the base mode Eglantine boots with.
+       UNCONFIRMED: meanings of the remaining two words, initialized rather than leaking IPC leftovers. */
+    *scale = 10;
+    *unknown1 = *unknown2 = 0;
+    R_SUCCEED();
+}
+static int nn_am_service_IApplicationFunctions_Unknown320(SvcObj* self, u16* value) {
+    (void)self;
+    *value = 0; /* UNCONFIRMED meaning; matches the working Eglantine boot response. */
+    R_SUCCEED();
+}
+static int nn_am_service_IApplicationFunctions_Unknown321(SvcObj* self, u8* value) {
+    (void)self;
+    *value = 0; /* UNCONFIRMED meaning; matches the working Eglantine boot response. */
     R_SUCCEED();
 }
 static int nn_am_service_IApplicationProxy_GetDebugFunctions(SvcObj* self, SvcObj** functions) {

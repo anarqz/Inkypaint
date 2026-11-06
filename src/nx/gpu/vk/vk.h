@@ -1502,4 +1502,22 @@ u64 vk_uma_bound(void); /* the submit that last read guest memory in place */
 void vk_uma_frame(void);
 void vk_uma_forget_all(void);
 
+
+void vk_rec_pass_open(void);
+void vk_rec_pass_close(void);
+int vk_rec_hoist(int on);
+void vk_rec_reset_pool(VkCommandPool pool);
+void rec_CmdBindGraphicsPipeline(VkCommandBuffer cb, VkPipeline p, int allow_async);
+int vk_rec_pass_load_clear(u32 i, const VkClearValue* v);
+int vk_bl_upload(VkCommandBuffer cb, const VkBlMove* m, VkBuffer in, u64 in_at, VkBuffer out, u64 out_at,
+                 u32 sanitize, int linear_input);
+u32 vk_hdr_mode(const VkFmt* f);
+int vk_ftz_mode(void);
+int vk_rtdump_split(void);
+int vk_rtdump_fill(const Surf* s);
+void vk_rtdump_draw(u64 vs, u64 fs);
+void vk_rtdump_tex(int stage, int slot, const Surf* found, const Surf* bound);
+void vk_rtdump_event(const char* what, const Surf* s);
+void vk_rtdump_pass_end(Surf* const* rt, u32 n, const Surf* zt);
+void vk_rtdump_present(void);
 #endif

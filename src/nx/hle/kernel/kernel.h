@@ -10,7 +10,7 @@
 
 /* the one application process's id, which IPC PID descriptors carry too */
 #define K_PROCESS_ID 0x51ull
-#define NCORES       4 /* guest CPU cores */
+#define NCORES       8 /* maximum; the platform and NPDM core mask limit each process */
 #define THREAD_MAX   96 /* the application's ThreadCountMax: creating one more answers R_LIMIT */
 #define H_MAX        1024 /* handles: the most the console's handle table holds */
 

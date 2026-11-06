@@ -18,7 +18,7 @@ static const QString releases = "https://api.github.com/repos/GRID0-net/GRID0plu
 static const QString downloads = "https://github.com/GRID0-net/GRID0plus-cfw/releases/download/";
 static const QString prefix = "grid0plus-";
 
-static QString modsFolder(const GamePaths& p) { return QDir(p.gameDir()).filePath(Game::titleID + "_data/mods"); }
+static QString modsFolder(const GamePaths& p) { return QDir(p.gameDir()).filePath(p.titleID + "_data/mods"); }
 static QString patchFile(const GamePaths& p, const QString& category) {
     return QDir(modsFolder(p)).filePath(prefix + category + "/exefs/" + Grid0::gameBuild + ".ips");
 }
@@ -34,7 +34,7 @@ bool Grid0Patches::installed(const GamePaths& paths) {
     return false;
 }
 bool Grid0Patches::compiledIn(const GamePaths& paths) {
-    QFile stamp(QDir(paths.gameDir()).filePath(Game::titleID + ".abi"));
+    QFile stamp(QDir(paths.gameDir()).filePath(paths.titleID + ".abi"));
     return stamp.open(QIODevice::ReadOnly) && stamp.readAll().contains(" mods ");
 }
 bool Grid0Patches::needsRecompile(const GamePaths& paths) const {
@@ -73,6 +73,7 @@ struct Entry {
 }
 
 void Grid0Patches::update(const GamePaths& paths) {
+    if (paths.raiders()) return fail("This patch release supports Splatoon 3 only.");
     if (status_ == "checking") return;
     status_ = "checking";
     emit changed();

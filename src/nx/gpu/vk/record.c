@@ -548,7 +548,7 @@ static void draw_indirect_now(const DrawIndirectArgs* x) {
     }
 }
 static void draw_indirect_run(const void* p) {
-    if (!rec_drop_draw()) draw_indirect_now((const DrawIndirectArgs*)p);
+    if (!rec_drop_draw(((const DrawIndirectArgs*)p)->cb)) draw_indirect_now((const DrawIndirectArgs*)p);
 }
 void rec_CmdDrawIndirect(VkCommandBuffer cb, int indexed, VkBuffer buf, VkDeviceSize off, VkBuffer count_buf,
                          VkDeviceSize count_off, u32 max, u32 stride) {

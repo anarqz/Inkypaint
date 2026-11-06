@@ -551,7 +551,7 @@ static int create_device(void) {
        interpreted, a test build's defaults that a player needn't set (amd_workarounds=0 turns them off) */
     if (g_vk.props.vendorID == 0x1002 && g_settings.amd_workarounds) {
         if (!g_shader_loop_limit || g_shader_loop_limit > AMD_LOOP_LIMIT) g_shader_loop_limit = AMD_LOOP_LIMIT;
-        g_mme_interpret = 1;
+        /* Upstream now interprets all macros, so no driver-specific toggle is needed. */
         LOG("vulkan: AMD workarounds on (amd_workarounds): shader loops end after %d iterations, macros interpreted\n",
             g_shader_loop_limit);
     }

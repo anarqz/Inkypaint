@@ -419,7 +419,6 @@ static SnxCodeLoader* new_loader(size_t reserve, const size_t* sizes, unsigned m
     snprintf(error, error_size, "runtime executable-memory loading is disabled in the signed iOS AOT build");
     return NULL;
 #endif
-    SnxCodeLoader* loader;
     size_t page = snx_vm_page_size(), size[REGIONS];
     int i;
     if (sizes) {

@@ -163,6 +163,9 @@ int gmem_read(u64 gva, void* dst, u64 size) {
     memcpy(dst, GP(gva), size);
     return 1;
 }
+u8* gmem_ptr(u64 gva, u64 size) {
+    return gva <= sizeof memory && size <= sizeof memory - gva ? GP(gva) : NULL;
+}
 int gmem_write(u64 gva, const void* src, u64 size) {
     memcpy(GP(gva), src, size);
     return 1;
@@ -695,6 +698,81 @@ static void test_queue_window(void) {
           "all three in turn from then on");
 }
 
+static void test_nvn2_control(void) {
+    CPU cpu = {0};
+    const u64 ctl = 0x8800, data = 0x9000, sd = 0x8700;
+    memset(GP(ctl), 0, 0x68);
+    memset(GP(data), 0, 0x200);
+    gw32(ctl, 0x98761234);
+    gw32(ctl + 4, 201);
+    gw32(ctl + 0x38, 0x90);
+    gw32(ctl + 0x40, 0x100);
+    gw32(ctl + 0x44, 0x200);
+    gw32(data, 0x481); /* SPH v4, vertex */
+    gw64(sd, data); gw64(sd + 8, ctl);
+    check(nvn_ProgramInitialize(&cpu, PROGRAM, DEVICE), "NVN2 program initialized");
+    check(nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "compact NVN2 vertex control accepted");
+    const NvnProgram* p = NVN_OBJ(NvnProgram, PROGRAM);
+    check(p->magic == NVN_PROGRAM_AMPERE_MAGIC &&
+          p->st[NVN_SHADER_STAGE_VERTEX].data == data && p->st[NVN_SHADER_STAGE_VERTEX].off == 0 &&
+          p->st[NVN_SHADER_STAGE_VERTEX].cb == 1 && p->st[NVN_SHADER_STAGE_VERTEX].cb_size == 1,
+          "NVN2 program begins at its SPH and retains its constants");
+    gw32(data, 0x1481); /* fragment */
+    check(nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd) && p->st[NVN_SHADER_STAGE_FRAGMENT].data == data,
+          "NVN2 fragment stage comes from its SPH");
+    GP(ctl)[0x56] = 5;
+    gw32(ctl + 0x38, 0x20);
+    gw32(ctl + 0x44, 0x100);
+    gw32(ctl + 0x58, 32); gw32(ctl + 0x5c, 1); gw32(ctl + 0x60, 1);
+    check(nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "NVN2 compute control accepted");
+    check(p->block[0] == 32 && p->block[1] == 1 && p->block[2] == 1 &&
+          p->st[NVN_SHADER_STAGE_COMPUTE].off == 0 && p->st[NVN_SHADER_STAGE_COMPUTE].cb_size == 0,
+          "NVN2 compute is headerless and carries its workgroup");
+    gw32(ctl + 0x58, 0);
+    check(!nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "zero compute workgroup refused");
+    GP(ctl)[0x56] = 6;
+    check(!nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "task shader explicitly refused");
+    GP(ctl)[0x56] = 5;
+    gw32(ctl + 0x40, 0x10);
+    check(!nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "overlapping NVN2 instructions and constants refused");
+}
+static void test_program_builder(void) {
+    CPU cpu = {0};
+    const u64 b = SCRATCH;
+    memset(GP(b), 0xa5, 0x70);
+    nvn_ProgramBuilderSetDevice(&cpu, b, DEVICE);
+    nvn_ProgramBuilderSetDefaults(&cpu, b);
+    check(nvn_ProgramBuilderGetDevice(&cpu, b) == DEVICE, "program defaults preserve the device");
+    check(gr32(b) == 0xa5a5a5a5 && gr32(b + 0x64) == 0xa5a5a5a5, "program builder stays inside measured fields");
+    check(nvn_ProgramBuilderGetShaderCount(&cpu, b) == 0 && nvn_ProgramBuilderGetShaders(&cpu, b) == 0,
+          "empty program builder");
+    check(nvn_ProgramBuilderGetMaxTraceRecursionDepth(&cpu, b) == 2 &&
+          nvn_ProgramBuilderGetMaxCallableRecursionDepth(&cpu, b) == 2, "program recursion defaults");
+    nvn_ProgramBuilderSetShaders(&cpu, b, 2, SCRATCH2);
+    check(nvn_ProgramBuilderGetShaderCount(&cpu, b) == 2 && nvn_ProgramBuilderGetShaders(&cpu, b) == SCRATCH2,
+          "program builder retains its shader array until initialization");
+    nvn_ProgramBuilderSetDebugDataHashes(&cpu, b, 2, SCRATCH2 + 0x30);
+    check(nvn_ProgramBuilderGetDebugDataHashes(&cpu, b) == SCRATCH2 + 0x30, "program debug hashes round trip");
+    nvn_ProgramBuilderSetShaders(&cpu, b, 0, 0);
+    nvn_ProgramBuilderSetSampleShading(&cpu, b, 2);
+    check(nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "initialize an empty native program from its builder");
+    check(NVN_OBJ(NvnProgram, PROGRAM)->sample_shading == 0x202, "builder sample shading applied to the program");
+    nvn_ProgramBuilderSetShaders(&cpu, b, -1, SCRATCH2);
+    check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "invalid builder shader count refused");
+    nvn_ProgramBuilderSetShaders(&cpu, b, 1, 0);
+    check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "missing builder shader array refused");
+    nvn_ProgramBuilderSetShaders(&cpu, b, 0, 0);
+    nvn_ProgramBuilderSetRayTracingModules(&cpu, b, 1, SCRATCH2);
+    check(nvn_ProgramBuilderGetRayTracingModuleCount(&cpu, b) == 1 &&
+          nvn_ProgramBuilderGetRayTracingModuleData(&cpu, b) == SCRATCH2, "ray-tracing builder metadata retained");
+    check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "ray tracing is explicitly unsupported");
+    nvn_ProgramBuilderSetRayTracingModules(&cpu, b, 0, 0);
+    nvn_ProgramBuilderSetSubroutineLinkage(&cpu, b, 1, SCRATCH2);
+    check(nvn_ProgramBuilderGetSubroutineLinkageCount(&cpu, b) == 1 &&
+          nvn_ProgramBuilderGetSubroutineLinkage(&cpu, b) == SCRATCH2, "subroutine builder metadata retained");
+    check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "builder subroutine linkage explicitly unsupported");
+}
+
 int main(void) {
     nvn_init();
     test_device();
@@ -703,6 +781,8 @@ int main(void) {
     test_texture();
     test_sampler();
     test_objects();
+    test_program_builder();
+    test_nvn2_control();
     test_state();
     test_queue_window();
     if (failures) {

@@ -375,11 +375,11 @@ setting Smooth motion
     help drawn at the numeric FPS limit above 60 (otherwise up to 120), interpolated between steps. Requires GPU headroom
 setting Memory (GB)
     key memory_gb
-    int 0 8
+    int 0 12
     default 0
     startup
     help The memory the game sees: below 6 the console's 3.2 GB, 6 = 4.8 GB, 8 = 6.8 GB. A game that runs out on
-    help the console's amount needs 6
+    help the console's amount needs 6. 10 = 8.0 GB, 12 = 9.6 GB. Raiders uses the Switch 2 pool automatically
 setting Memory fit mode
     label Memory fit
     key memory_fit_mode

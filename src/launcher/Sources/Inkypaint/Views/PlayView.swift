@@ -43,7 +43,7 @@ struct PlayView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("VERSION \(Game.version)")
+                Text("VERSION \(model.paths.version)")
                     .font(.caption.weight(.heavy).monospaced())
                 Text("·")
                 Text(statusLine)
@@ -61,10 +61,10 @@ struct PlayView: View {
                     .frame(maxWidth: 440)
                     .shadow(color: .black.opacity(0.45), radius: 22, y: 10)
                     .padding(.leading, -12) // the splat's edge, not its letters, meets the margin
-                    .accessibilityLabel(Game.name)
+                    .accessibilityLabel(model.paths.name)
                     .accessibilityAddTraits(.isHeader)
             } else {
-                Text(Game.name)
+                Text(model.paths.name)
                     .font(.inkTitle(68))
                     .foregroundStyle(.white)
                     .rotationEffect(.degrees(-3), anchor: .leading)

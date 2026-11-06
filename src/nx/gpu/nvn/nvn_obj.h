@@ -197,6 +197,8 @@ typedef struct {
     u32 off;
     u16 cb, cb_size;
 } NvnStage;
+#define NVN_PROGRAM_MAGIC NVN_MAGIC('P', 'R', 'O', 'G')
+#define NVN_PROGRAM_AMPERE_MAGIC NVN_MAGIC('P', 'R', 'G', '2')
 /* st: by NVN shader stage (NVN_SHADER_STAGE_*). off_a: a dual vertex program's VertexA (0 for none), or a compute
    program's shared memory bytes; block: a compute program's workgroup size */
 /* sample_shading: SetSampleShading's mode (NVN_SAMPLE_SHADING_*), which the program's draws take */
@@ -415,7 +417,11 @@ typedef struct {
 typedef struct {
     f32 n, f;
 } NvnPDepthRange;
-/* the stages bound (NVN_SHADER_STAGE_*_BIT) and the program's as they were when recorded */
+/* Internal record flag beside the six stage bits. Keeping the source ISA here
+   retains the 120-byte payload: growing it would spill every 128-byte driver
+   bind out of the game's command memory. This is not a guest NVN stage bit. */
+#define NVN_BIND_PROGRAM_AMPERE (1u << 31)
+/* the stages bound (NVN_SHADER_STAGE_*_BIT), source ISA, and program snapshot */
 typedef struct {
     i32 stages;
     u32 off_a;

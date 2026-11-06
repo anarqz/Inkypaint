@@ -268,6 +268,7 @@ static int target(u64 snapshot, const NvnView* v, int has_view, DsSurf* s, int* 
     *msaa = mode;
     s->width = (t.d.width >> level ? t.d.width >> level : 1) << ds_msaa_log2_x(mode);
     s->height = (t.d.height >> level ? t.d.height >> level : 1) << ds_msaa_log2_y(mode);
+    nvn_tex_view_extent(&t.d, format, &s->width, &s->height);
     s->layers = layers;
     s->layer_stride = l.layer_size;
     if (t.d.flags & NVN_TEX_LINEAR) {
@@ -341,6 +342,7 @@ static void make_programs(NvnDraw* d) {
     memset(&p, 0, sizeof p); /* every byte: keep compares the bytes */
     memcpy(p.code, d->code, sizeof p.code);
     p.on = d->prog_on;
+    p.ampere = (u8)d->ampere_on;
     p.clip_enable = 0xff; /* NVN has no clip distance enables: those the program writes clip */
     p.xfb_on = d->tf_on;
     keep(&d->ds.prog, &p, sizeof p, &d->ds.gen[DS_PROGRAMS]);
@@ -712,12 +714,14 @@ static void bind_program(NvnDraw* d, u64 payload) {
                                                     NVN_SHADER_STAGE_GEOMETRY,     NVN_SHADER_STAGE_FRAGMENT};
     u32 j;
     memcpy(&r, GP(payload), sizeof r);
+    int ampere = ((u32)r.stages & NVN_BIND_PROGRAM_AMPERE) != 0;
     for (j = 0; j < DS_PROGRAM_SLOTS; j++) {
         i32 n = nvn_stage[j];
         const NvnStage* st = &r.st[n];
         int s = gfx_stage(n);
         if (!((u32)r.stages >> n & 1)) continue; /* a later bind replaces only its stages */
         d->code[j] = 0;
+        d->ampere_on = (d->ampere_on & ~(1u << j)) | (ampere ? 1u << j : 0);
         d->prog_on &= ~(1u << j);
         if (st->data && (j || r.off_a)) {
             d->code[j] = st->data + (j ? st->off : r.off_a);
@@ -736,6 +740,7 @@ static void bind_program(NvnDraw* d, u64 payload) {
     if ((u32)r.stages & NVN_SHADER_STAGE_COMPUTE_BIT) {
         const NvnStage* st = &r.st[NVN_SHADER_STAGE_COMPUTE];
         d->dx.code = st->data ? st->data + st->off : 0;
+        d->dx.ampere = (u32)ampere;
         d->dx.block[0] = r.block[0], d->dx.block[1] = r.block[1], d->dx.block[2] = r.block[2];
         d->dx.shared = r.off_a;
         /* bank 1: the program's constants, after its code */

@@ -13,6 +13,7 @@
 #include "nx/gpu/nvn/nvn_loader.h"
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/nvn/nvn_copy.h"
+#include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_draw.h"
 #include "gpu/nvn/nvn.hook.h"
 #include "nx/gpu/nvn/nvn_driver.h"
@@ -114,6 +115,10 @@ void nvn_DeviceFinalize(CPU* c, u64 d) {
 i32 nvn_DeviceBuilderGetFlags(CPU* c, u64 b) {
     (void)c;
     return (i32)NVN_OBJ(const NvnDeviceBuilder, b)->flags;
+}
+i32 nvn_DeviceGetFlags(CPU* c, u64 d) {
+    (void)c;
+    return (i32)NVN_OBJ(const NvnDevice, d)->flags;
 }
 /* The objects the game finalized with DEFERRED_FINALIZE, freed once they are age submissions old: the game's driver
    (NVN 53) returns at once, and the runtime frees nothing at a Finalize */
@@ -1469,11 +1474,60 @@ void nvn_SamplerFinalize(CPU* c, u64 s) {
 }
 
 /* ============================================================ programs */
+/* NVN2 program builders, measured from SDK 21.4.4's setters/getters. Defaults
+   preserve the device at +8. The last field ends at 0x64: do not use an aligned
+   host struct's sizeof, which would overwrite the caller's next four bytes.
+   Builders retain guest pointers until InitializeFromBuilder consumes them. */
+void nvn_ProgramBuilderSetDefaults(CPU* c, u64 b) {
+    (void)c;
+    static const u8 words[] = {0x18, 0x1c, 0x28, 0x38, 0x48, 0x60};
+    static const u8 pointers[] = {0x20, 0x30, 0x40, 0x50};
+    for (u32 i = 0; i < sizeof words; i++) st32(b + words[i], 0);
+    for (u32 i = 0; i < sizeof pointers; i++) st64(b + pointers[i], 0);
+    st32(b + 0x58, 2);
+    st32(b + 0x5c, 2);
+}
+void nvn_ProgramBuilderSetDevice(CPU* c, u64 b, u64 d) { (void)c; st64(b + 8, d); }
+u64 nvn_ProgramBuilderGetDevice(CPU* c, u64 b) { (void)c; return gr64(b + 8); }
+#define PROGRAM_BUILDER_SCALAR(name, at) \
+    void nvn_ProgramBuilderSet##name(CPU* c, u64 b, i32 value) { (void)c; st32(b + at, (u32)value); } \
+    i32 nvn_ProgramBuilderGet##name(CPU* c, u64 b) { (void)c; return (i32)gr32(b + at); }
+PROGRAM_BUILDER_SCALAR(SampleShading, 0x18)
+PROGRAM_BUILDER_SCALAR(MaxTraceRecursionDepth, 0x58)
+PROGRAM_BUILDER_SCALAR(MaxCallableRecursionDepth, 0x5c)
+PROGRAM_BUILDER_SCALAR(ProgramRayTracingFlags, 0x60)
+#undef PROGRAM_BUILDER_SCALAR
+#define PROGRAM_BUILDER_DATA(name, getter, count_getter, count_at, pointer_at) \
+    void nvn_ProgramBuilderSet##name(CPU* c, u64 b, i32 count, u64 data) { \
+        (void)c; st32(b + count_at, (u32)count); st64(b + pointer_at, data); \
+    } \
+    u64 nvn_ProgramBuilderGet##getter(CPU* c, u64 b) { (void)c; return gr64(b + pointer_at); } \
+    i32 nvn_ProgramBuilderGet##count_getter(CPU* c, u64 b) { (void)c; return (i32)gr32(b + count_at); }
+PROGRAM_BUILDER_DATA(Shaders, Shaders, ShaderCount, 0x28, 0x30)
+PROGRAM_BUILDER_DATA(RayTracingModules, RayTracingModuleData, RayTracingModuleCount, 0x38, 0x40)
+PROGRAM_BUILDER_DATA(SubroutineLinkage, SubroutineLinkage, SubroutineLinkageCount, 0x48, 0x50)
+#undef PROGRAM_BUILDER_DATA
+void nvn_ProgramBuilderSetDebugDataHashes(CPU* c, u64 b, i32 count, u64 hashes) {
+    (void)c; st32(b + 0x1c, (u32)count); st64(b + 0x20, hashes);
+}
+u64 nvn_ProgramBuilderGetDebugDataHashes(CPU* c, u64 b) { (void)c; return gr64(b + 0x20); }
+int nvn_ProgramInitializeFromBuilder(CPU* c, u64 p, u64 b) {
+    if (gr32(b + 0x38) || gr32(b + 0x48) || gr32(b + 0x60)) {
+        LOG_LIMIT(4, "nvn: program builder requests unsupported ray-tracing modules or subroutine linkage\n");
+        return 0;
+    }
+    i32 count = (i32)gr32(b + 0x28);
+    u64 shaders = gr64(b + 0x30);
+    if (count < 0 || count > 6 || (count && !shaders)) return 0;
+    if (!nvn_ProgramInitialize(c, p, gr64(b + 8))) return 0;
+    nvn_ProgramSetSampleShading(c, p, (i32)gr32(b + 0x18));
+    return nvn_ProgramSetShaders(c, p, count, shaders);
+}
 /* a program's life at log level 2, with the game's call: which thread made or ended a program before another bound it */
 int nvn_ProgramInitialize(CPU* c, u64 p, u64 d) {
     (void)d;
     memset(GP(p), 0, sizeof(NvnProgram)); /* guest memory: every byte the game sees */
-    NVN_OBJ(NvnProgram, p)->magic = NVN_MAGIC('P', 'R', 'O', 'G');
+    NVN_OBJ(NvnProgram, p)->magic = NVN_PROGRAM_MAGIC;
     LOGV("nvn: program %llx initialized (called from %llx)\n", (unsigned long long)p, (unsigned long long)c->x[30]);
     return 1;
 }
@@ -1487,7 +1541,49 @@ void nvn_ProgramFinalize(CPU* c, u64 p) {
    0x714 the stage, for a vertex program 0x748/0x74c and 0x754/0x758 VertexA's and VertexB's offsets and sizes,
    both nonzero when it is dual, and for a compute program 0x6fc its constants' bytes, 0x748-0x750 its workgroup size
    and 0x754 its shared memory. data: the code area's GPU address. 0 when the section isn't one */
+static int stage_nvn2(NvnProgram* o, u64 data, u64 control) {
+    u32 instructions = gr32(control + 0x38), constants = gr32(control + 0x40), size = gr32(control + 0x44);
+    u32 kind = GP(control)[0x56], stage;
+    if (!data || !instructions || instructions > constants || constants > size ||
+        (instructions & 15) || ((constants | size) & 0xff) || size >= (1u << 24)) return 0;
+    if (kind >= 6) {
+        LOG_LIMIT(4, "nvn: NVN2 task/mesh or unknown shader kind %u is not implemented\n", kind);
+        return 0;
+    }
+    if (kind == 5) stage = NVN_SHADER_STAGE_COMPUTE;
+    else {
+        const u8* header = gmem_ptr(data, 0x80);
+        if (!header || instructions < 0x90) return 0;
+        u32 type = (snx_ld_le32(header) >> 10) & 15;
+        static const u8 stages[] = {NVN_SHADER_STAGE_VERTEX, NVN_SHADER_STAGE_VERTEX,
+            NVN_SHADER_STAGE_TESS_CONTROL, NVN_SHADER_STAGE_TESS_EVALUATION,
+            NVN_SHADER_STAGE_GEOMETRY, NVN_SHADER_STAGE_FRAGMENT};
+        if (type >= sizeof stages || (!type && (snx_ld_le32(header) & 31) != 1)) return 0;
+        stage = stages[type];
+    }
+    NvnStage* st = &o->st[stage];
+    st->data = data;
+    st->off = 0; /* native graphics SPH starts at data; compute has no SPH */
+    st->cb = (u16)(constants >> 8);
+    st->cb_size = (u16)((size - constants) >> 8);
+    if (stage == NVN_SHADER_STAGE_COMPUTE) {
+        u64 threads = 1;
+        for (u32 i = 0; i < 3; i++) {
+            u32 n = gr32(control + 0x58 + 4 * i);
+            if (!n || n > 1024) return 0;
+            threads *= n;
+            o->block[i] = (u16)n;
+        }
+        if (threads > 1024) return 0;
+        /* UNCONFIRMED: the reference NVN2 parser reads shared bytes at +0x64.
+           A nonzero SDK compute control/dispatch trace would settle it. */
+        o->off_a = gr32(control + 0x64);
+    }
+    return (int)stage + 1;
+}
 static int stage_of(NvnProgram* o, u64 data, u64 control) {
+    if (gr32(control) == 0x98761234u && gr32(control + 4) == 201)
+        return stage_nvn2(o, data, control);
     u32 magic = gr32(control), one = gr32(control + 4), format = gr32(control + 8), cb = gr32(control + 0x700),
         size = gr32(control + 0x704), off = gr32(control + 0x708), stage = gr32(control + 0x714);
     NvnStage* st;
@@ -1520,7 +1616,7 @@ static int stage_of(NvnProgram* o, u64 data, u64 control) {
         o->off_a = gr32(control + 0x748);
         st->off = gr32(control + 0x754);
     }
-    return 1;
+    return (int)stage + 1;
 }
 /* ---- transform feedback layouts: the programs whose last stage before rasterization captures, by serial (their
    128-byte layouts don't fit the program object). Programs that capture are few, and their entries stay */
@@ -1576,6 +1672,7 @@ static int set_shaders(u64 p, i32 n, u64 sd, u64 stride) {
     NvnProgram* o = NVN_OBJ(NvnProgram, p);
     u64 last = 0; /* the control section of the last stage before rasterization */
     i32 i, last_rank = -1;
+    int ampere = -1;
     if (n < 0 || n > 6) {
         LOG_LIMIT(8, "nvn: nvnProgramSetShaders with %d stages\n", n);
         return 0;
@@ -1588,9 +1685,14 @@ static int set_shaders(u64 p, i32 n, u64 sd, u64 stride) {
         u64 control = nvn_gptr(sd + stride * (u64)i + 8); /* a pointer: its word in a 32-bit game */
         u32 stage;
         i32 rank;
-        if (!stage_of(o, gr64(sd + stride * (u64)i), control)) return 0;
+        if (!control) return 0;
+        int native = gr32(control + 4) == 201;
+        if (ampere >= 0 && ampere != native) return 0;
+        ampere = native;
+        int parsed_stage = stage_of(o, gr64(sd + stride * (u64)i), control);
+        if (!parsed_stage) return 0;
         /* geometry, else tessellation evaluation, else control, else vertex: the driver's order */
-        stage = gr32(control + 0x714);
+        stage = (u32)(parsed_stage - 1);
         rank = stage == NVN_SHADER_STAGE_GEOMETRY          ? 3
                : stage == NVN_SHADER_STAGE_TESS_EVALUATION ? 2
                : stage == NVN_SHADER_STAGE_TESS_CONTROL    ? 1
@@ -1601,10 +1703,12 @@ static int set_shaders(u64 p, i32 n, u64 sd, u64 stride) {
             last = control;
         }
     }
+    o->magic = ampere == 1 ? NVN_PROGRAM_AMPERE_MAGIC : NVN_PROGRAM_MAGIC;
     o->serial = nvn_serial();
     /* the sample shading SetSampleShading asked for takes effect here, as the game's driver applies it in SetShaders */
     o->sample_shading = (u16)((o->sample_shading & 0xff) | (o->sample_shading & 0xff) << 8);
-    if (last) xfb_of(last, o->serial);
+    /* NVN2 controls do not contain the legacy transform-feedback table. */
+    if (last && gr32(last + 4) == 1) xfb_of(last, o->serial);
     return 1;
 }
 int nvn_ProgramSetShaders(CPU* c, u64 p, i32 n, u64 sd) {

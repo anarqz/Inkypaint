@@ -17,7 +17,7 @@
 #include "nx/hle/services/network/grid0.h"
 #include "nx/hle/services/network/network.h"
 #include "nx/hle/hle.h"
-#include "nx/runtime/driver/hactool/cJSON.h"
+#include "common/third_party/cjson/cJSON.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/users.h"
 #include <ctype.h>

@@ -18,6 +18,7 @@
 static int acc_profile_dispatch(SvcObj* o, IpcCtx* c);
 static SvcObj* acc_with(SvcObj* o, int (*dispatch)(SvcObj*, IpcCtx*));
 
+#define ACC_NOT_CONNECTED RC(110, 300) /* no network to reach the account server */
 #define ACC_INVALID_USER_ID RC(124, 20)
 #define ACC_INVALID_APPLICATION RC(124, 22)
 #define ACC_INVALID_LENGTH  RC(124, 32)
@@ -269,23 +270,6 @@ static int nn_account_baas_IManagerForApplication_EnsureIdTokenCacheAsync(SvcObj
     (*context)->u[0] = (u64)(u32)(grid0_on() && !grid0_sign_in() ? 0 : ACC_NOT_CONNECTED);
     R_SUCCEED();
 }
-/* the id token: GRID0+'s, or none */
-static int nn_account_baas_IManagerForApplication_LoadIdTokenCache(SvcObj* self, IpcBuf token, u32* size) {
-    char text[GRID0_TOKEN_MAX];
-    size_t n = grid0_on() ? grid0_id_token(text, sizeof text) : 0;
-    (void)self;
-    if (n > token.size) {
-        WARN("acc: the id token is %u bytes, the game's buffer %u\n", (unsigned)n, (unsigned)token.size);
-        n = 0;
-    }
-    if (n) memcpy(GP(token.addr), text, n);
-    *size = (u32)n;
-    if (grid0_on() && !n) WARN("acc: the game asked for its id token and got none: it reports a sign-in error\n");
-    R_SUCCEED();
-}
-static int nn_account_baas_IManagerForApplication_LoadIdTokenCacheDeprecated(SvcObj* self, IpcBuf token, u32* size) {
-    return nn_account_baas_IManagerForApplication_LoadIdTokenCache(self, token, size);
-}
 static int nn_account_baas_IManagerForApplication_LoadNetworkServiceLicenseKindAsync(SvcObj* self, SvcObj** context) {
     (void)self;
     *context = nn_account_detail_IAsyncNetworkServiceLicenseKindContext_new();
@@ -295,8 +279,17 @@ static int nn_account_baas_IManagerForApplication_LoadNetworkServiceLicenseKindA
    would run into what the buffer held before. With none, 4 answers a run of zeros of that length and 3 writes nothing
    and answers 0, as rEden keeps them apart (acc.h's IdTokenCacheBuffer: a game tells the two apart) */
 static void acc_load_token(IpcBuf buffer, int pad_when_empty, u32* size) {
-    const char* end = (const char*)memchr(g_hle.acc.token, 0, sizeof g_hle.acc.token);
-    size_t n = end ? (size_t)(end - g_hle.acc.token) : sizeof g_hle.acc.token, cap = (size_t)buffer.size;
+    char online[GRID0_TOKEN_MAX];
+    const char* source = g_hle.acc.token;
+    size_t capacity = sizeof g_hle.acc.token;
+    if (grid0_on()) {
+        size_t n = grid0_id_token(online, sizeof online);
+        if (!n) { *size = 0; return; }
+        source = online;
+        capacity = n;
+    }
+    const char* end = (const char*)memchr(source, 0, capacity);
+    size_t n = end ? (size_t)(end - source) : capacity, cap = (size_t)buffer.size;
     if (!n) {
         n = pad_when_empty ? (cap < ACC_EMPTY_TOKEN ? cap : ACC_EMPTY_TOKEN) : 0;
         memset(GP(buffer.addr), 0, n);
@@ -304,7 +297,7 @@ static void acc_load_token(IpcBuf buffer, int pad_when_empty, u32* size) {
         return;
     }
     if (n > cap) n = cap;
-    memcpy(GP(buffer.addr), g_hle.acc.token, n);
+    memcpy(GP(buffer.addr), source, n);
     memset(GP(buffer.addr + n), 0, cap - n);
     *size = (u32)n;
 }

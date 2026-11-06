@@ -11,6 +11,9 @@
 AppModel::AppModel(QObject* parent) : QObject(parent) {
     QSettings s;
     paths_.data = s.value("dataFolder", GamePaths::defaultData()).toString();
+    if (s.value("selectedGame").toString() == QStringLiteral("0400380020056000"))
+        paths_.titleID = QStringLiteral("0400380020056000");
+    paths_.sourceFolder = s.value("sourceFolder/" + paths_.titleID).toString();
     hide_ = s.value("hideWhilePlaying", true).toBool();
     discord_ = s.value("discordPresence", true).toBool();
     settings_.setPath(paths_.settings());
@@ -97,7 +100,35 @@ void AppModel::setHideWhilePlaying(bool on) {
 /// The game's own logo, when the launcher was packaged with one (scripts/package-windows.sh copies
 /// local/branding/splatoon3-logo.png beside it): nothing of the game's goes into git, so a build without it shows the
 /// title in type instead
+void AppModel::setGameIndex(int index) {
+    if ((index != 0 && index != 1) || index == gameIndex() || playing() || preparer_.running()) return;
+    paths_.titleID = index ? QStringLiteral("0400380020056000") : Game::titleID;
+    paths_.sourceFolder = QSettings().value("sourceFolder/" + paths_.titleID).toString();
+    QSettings().setValue("selectedGame", paths_.titleID);
+    settings_.setPath(paths_.settings());
+    preparer_.reset();
+    setSetupStep("idle");
+    setupOnline_ = false;
+    mods_.refresh();
+    lastExit_.clear();
+    setPane(prepared() ? "play" : "files");
+    emit changed();
+}
+
+bool AppModel::useDecryptedFolder(const QString& folder) {
+    if (!paths_.raiders() || playing() || preparer_.running()) return false;
+    const QUrl url(folder);
+    const QString path = QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : folder);
+    if (!QFileInfo(QDir(path).filePath("exefs/main")).isFile() ||
+        !QFileInfo(QDir(path).filePath("romfs")).isDir()) return false;
+    paths_.sourceFolder = path;
+    QSettings().setValue("sourceFolder/" + paths_.titleID, path);
+    emit changed();
+    return true;
+}
+
 QUrl AppModel::logo() const {
+    if (paths_.raiders()) return {};
     QString path = QDir(QCoreApplication::applicationDirPath()).filePath("splatoon3-logo.png");
     if (!QFileInfo::exists(path)) path = qEnvironmentVariable("INKYPAINT_LOGO");
     return path.isEmpty() || !QFileInfo::exists(path) ? QUrl() : QUrl::fromLocalFile(path);
@@ -146,7 +177,8 @@ void AppModel::startPrepare() {
 }
 void AppModel::requestPrepare() {
     if (setupStep_ != "idle" || preparer_.running()) return;
-    if (online_.signedIn()) prepareWithPatches();
+    if (paths_.raiders()) startPrepare();
+    else if (online_.signedIn()) prepareWithPatches();
     else setSetupStep("askingOnline");
 }
 void AppModel::prepareOffline() {

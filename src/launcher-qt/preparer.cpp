@@ -3,6 +3,7 @@
 #include "preparer.h"
 #include <QDir>
 #include <QFileInfo>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QThread>
 #include <QUrl>
@@ -99,6 +100,10 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths) {
         append("Already extracted: " + displayPath(paths.work()));
         extract_ = 1;
     } else {
+        if (paths.raiders()) {
+            fail("Choose a decrypted Raiders folder containing exefs/main and romfs. No keys are needed.");
+            return;
+        }
         if (!sources->complete()) {
             fail("Choose the game, its update and your prod.keys first.");
             return;
@@ -120,7 +125,7 @@ void Preparer::step() {
         run(extractArgs_);
     } else {
         detail_ = "Translating the game for this PC";
-        run({"--data", paths_.data, "-r", paths_.work(), "--outdir", paths_.recompiled(), "--jobs",
+        run({"--data", paths_.data, "-r", paths_.work(), "--outdir", paths_.recompiled(), "--runtime", Bundled::runtime(), "--jobs",
              QString::number(jobs()), "-O", "2"});
     }
     emit changed();
@@ -166,7 +171,9 @@ void Preparer::run(const QStringList& args) {
     process_ = new QProcess(this);
     process_->setProgram(Bundled::runtime());
     process_->setArguments(args);
-    process_->setProcessEnvironment(Bundled::environment());
+    auto environment = Bundled::environment();
+    environment.insert(QStringLiteral("INKYPAINT_EXPECT_TITLE"), paths_.titleID);
+    process_->setProcessEnvironment(environment);
     process_->setProcessChannelMode(QProcess::MergedChannels);
     append("> scarletnx " + args.join(' '));
     connect(process_, &QProcess::readyReadStandardOutput, this, [this] { consume(process_->readAllStandardOutput()); });

@@ -179,7 +179,7 @@ typedef struct SslConn {
 /* friends.c: IFriendService's data, its completion event */
 typedef struct {
     u32 obj;
-    KEvent* done;
+    u32 done;
 } FriendService;
 #define FRIEND_SERVICE_MAX 64 /* the SDK opens one for each asynchronous call, and closes it after */
 typedef struct {

@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* guest threads (each on a host thread of its own), the thread table, process exit, and the four cores the threads
+/* guest threads (each on a host thread of its own), the thread table, process exit, and the guest cores the threads
    take turns on */
 #include "common/utilities/bits.h"
 #include "nx/hle/kernel/kernel_int.h"
+#include "nx/loader/platform.h"
 #include <errno.h>
 #include <string.h>
 #include "nx/runtime/arm.h"
@@ -146,7 +147,7 @@ static void spin_hint(void) {
    CPUs a core it sleeps at once, as the time spent watching would be another thread's */
 #define CORE_SPIN_NS 20000
 static void core_await(KThread* t) {
-    if (g_hle.thread.host_ncpu >= 2 * NCORES) {
+    if (g_hle.thread.host_ncpu >= 2 * (int)snx_nx_core_count(g_hle.kernel.title_id)) {
         u64 until = plat_ns() + CORE_SPIN_NS;
         for (u32 i = 1;; i++) {
             if (__atomic_load_n(&t->on_core, __ATOMIC_ACQUIRE) != -2) return;

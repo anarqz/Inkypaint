@@ -26,9 +26,12 @@ class AppModel : public QObject {
     Q_PROPERTY(QString spaceLine READ spaceLine NOTIFY changed)
     Q_PROPERTY(bool hideWhilePlaying READ hideWhilePlaying WRITE setHideWhilePlaying NOTIFY changed)
     Q_PROPERTY(bool discordPresence READ discordPresence WRITE setDiscordPresence NOTIFY changed)
-    Q_PROPERTY(QUrl logo READ logo CONSTANT)
-    Q_PROPERTY(QString gameName READ gameName CONSTANT)
-    Q_PROPERTY(QString gameVersion READ gameVersion CONSTANT)
+    Q_PROPERTY(QUrl logo READ logo NOTIFY changed)
+    Q_PROPERTY(QString gameName READ gameName NOTIFY changed)
+    Q_PROPERTY(QString gameVersion READ gameVersion NOTIFY changed)
+    Q_PROPERTY(int gameIndex READ gameIndex WRITE setGameIndex NOTIFY changed)
+    Q_PROPERTY(bool raiders READ raiders NOTIFY changed)
+    Q_PROPERTY(QString sourceFolder READ sourceFolder NOTIFY changed)
     Q_PROPERTY(GameSettings* settings READ settings CONSTANT)
     Q_PROPERTY(Preparer* preparer READ preparer CONSTANT)
     Q_PROPERTY(GameSources* sources READ sources CONSTANT)
@@ -58,8 +61,13 @@ public:
     // made by the runtime when Escape is pressed in the game (src/nx/runtime/inkypaint_launcher.c), beside presenceFile()
     QString quitRequestFile() const;
     QUrl logo() const;
-    QString gameName() const { return Game::name; }
-    QString gameVersion() const { return Game::version; }
+    int gameIndex() const { return paths_.raiders() ? 1 : 0; }
+    void setGameIndex(int index);
+    bool raiders() const { return paths_.raiders(); }
+    QString sourceFolder() const { return displayPath(paths_.sourceFolder); }
+    Q_INVOKABLE bool useDecryptedFolder(const QString& folder);
+    QString gameName() const { return paths_.name(); }
+    QString gameVersion() const { return paths_.version(); }
     GameSettings* settings() { return &settings_; }
     Preparer* preparer() { return &preparer_; }
     GameSources* sources() { return &sources_; }

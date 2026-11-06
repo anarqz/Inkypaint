@@ -12,6 +12,7 @@
 #include "nx/runtime/options.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/shader/shader.h"
+#include "nx/gpu/shader/ampere.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
@@ -398,12 +399,35 @@ static int code_hash(u64 gva, u32 len, u64* hash) {
     return 1;
 }
 /* a program's SH_CODE bytes from gva, and its length: what the GPU holds past its end stays there */
-static void sh_read_code(u64 gva, u8* code, u32* len) {
+static int sh_read_code(u64 gva, u8* code, u32* len, int ampere, u32 texture_bank, u64* source_hash) {
+    if (ampere) {
+        u8* native = malloc(SH_CODE);
+        if (!native) return 0;
+        gmem_read_code(gva, native, SH_CODE);
+        ShAmpereInfo info;
+        int ok = shader_ampere_lower(native, SH_CODE, 128, code, SH_CODE, &info);
+        if (ok && info.texture_buffer != ~0u && info.texture_buffer != texture_bank) {
+            snprintf(info.error, sizeof info.error, "native bound texture bank %u differs from supplied bank %u",
+                     info.texture_buffer, texture_bank);
+            ok = 0;
+        }
+        if (ok) {
+            *len = info.source_bytes;
+            *source_hash = vk_hash(native, *len);
+            memset(code + info.bytes, 0, SH_CODE - info.bytes);
+        } else WARN_LIMIT(16, "vulkan: Ampere shader %llx +%x: %s\n",
+                          (unsigned long long)gva, info.error_offset, info.error);
+        free(native);
+        return ok;
+    }
     u64 cpu = gmem_read_code_cpu(gva, code, SH_CODE);
     vk_shader_hash(code, SH_CODE, len, sh_cb_read);
-    if (!gmem_code_cut(*len, cpu, SH_CODE)) return;
-    gmem_read_code(gva, code, SH_CODE);
-    vk_shader_hash(code, SH_CODE, len, sh_cb_read);
+    if (gmem_code_cut(*len, cpu, SH_CODE)) {
+        gmem_read_code(gva, code, SH_CODE);
+        vk_shader_hash(code, SH_CODE, len, sh_cb_read);
+    }
+    *source_hash = vk_hash(code, *len);
+    return 1;
 }
 static int code_same(const ShA* ca, u64 gva, u32 len, u64 qh) {
     gmem_need(gva, len); /* pending results over the code land first, as the write tracking then sees them */
@@ -430,7 +454,7 @@ static void sh_key_info(ShaderInfo* si, int stage, const u32 mask[20], const ShX
         si->tex_dc_color_mask = mask[7] | (u64)mask[8] << 32;
         si->tex_dc_color_funcs = mask[9];
         si->in_unfed_mask = mask[10];
-        si->early_fragment_tests = mask[11];
+        si->early_fragment_tests = mask[11] & 1;
         si->tex_rect_mask = mask[12] | (u64)mask[13] << 32;
         shader_query_hint_unpack(mask + 14, si->tex_query_hint);
     } else {
@@ -526,6 +550,8 @@ VkSh* vk_shader_get(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_ma
                     u32 rt_sint, u32 clip, u64 dc_color, u32 dc_funcs, u32 unfed, u64 rect, const ShXfb* xfb,
                     const u8* query_hint) {
     const DsPrograms* p = ds ? &ds->prog : NULL;
+    int slot = stage == ST_VS ? 1 : stage == ST_TCS ? 2 : stage == ST_TES ? 3 : stage == ST_GS ? 4 : 5;
+    int ampere = p && ((p->ampere >> slot) & 1);
     pf_merge();
     g_sh_ds = ds;
     g_sh_bind = stage <= ST_FS ? stage : 0;
@@ -541,6 +567,7 @@ VkSh* vk_shader_get(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_ma
                     dc_funcs,
                     unfed};
     if (stage == ST_FS && p) mask[11] = p->early_z;
+    if (ampere) mask[11] |= 1u << 31;
     if (stage == ST_GS && p) memcpy(mask + 12, p->gs_skip, 8 * sizeof(u32));
     /* the rectangle textures, and the dimensions of the textures only a TXQ names (ShaderInfo.tex_query_hint,
        3 bits a slot), in words only the geometry stage's key uses otherwise */
@@ -591,16 +618,21 @@ VkSh* vk_shader_get(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_ma
     if (!code) return NULL;
     u32 len, len_a = 0;
     u64 qh, qh_a = 0;
-    sh_read_code(gva, code, &len);
-    qh = vk_hash(code, len);
+    if (!sh_read_code(gva, code, &len, ampere, ds ? ds->bind.tex_bank : 2, &qh)) {
+        free(code);
+        return NULL;
+    }
     if (gva_a) { /* VertexA + VertexB: one merged program */
         u8* a = malloc(SH_CODE);
         if (!a) {
             free(code);
             return NULL;
         }
-        sh_read_code(gva_a, a, &len_a);
-        qh_a = vk_hash(a, len_a);
+        if (!sh_read_code(gva_a, a, &len_a, ampere, ds ? ds->bind.tex_bank : 2, &qh_a)) {
+            free(a);
+            free(code);
+            return NULL;
+        }
         u8* m = malloc(SH_CODE);
         if (!m) {
             free(a);

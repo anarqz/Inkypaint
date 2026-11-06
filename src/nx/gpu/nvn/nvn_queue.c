@@ -68,6 +68,16 @@ void nvn_QueueBuilderSetDevice(CPU* c, u64 b, u64 d) {
     (void)c;
     QB(b)->device = d;
 }
+/* NVN2 associates a secondary driver queue with a primary one. Native replay
+   queues already submit to the same ordered host GPU stream and keep their
+   own syncpoint lifetime. There is no separate driver context to associate.
+   Like nxnative's native queue backend, accept this relationship without
+   writing beyond the compact builder used by older SDKs. */
+void nvn_QueueBuilderSetPrimaryQueue(CPU* c, u64 b, u64 primary) {
+    (void)c;
+    (void)b;
+    (void)primary;
+}
 u64 nvn_QueueBuilderGetDevice(CPU* c, u64 b) {
     (void)c;
     return QB(b)->device;

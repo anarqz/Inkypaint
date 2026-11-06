@@ -1193,7 +1193,8 @@ def device_answers(m, code, table, keys):
                 if c and c[0] == 0:
                     value = c[1]
                     break
-                if (x & 0xFC000000) == 0x14000000 or (x & 0xFFFFFC1F) == 0xD65F0000:
+                if ((x & 0xFC000000) == 0x14000000 or (x & 0xFFFFFC1F) == 0xD65F0000
+                        or x in (0xD65F0BFF, 0xD65F0FFF)):
                     value = default
                     break
                 if redefines(x, 0):

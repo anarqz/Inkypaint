@@ -203,6 +203,13 @@ VkBuffer vk_bl_scratch(u64 size, u64* cap) {
     return size <= *cap ? SCRATCH_BUF : VK_NULL_HANDLE;
 }
 /* the GOBs across a move's rows of blocks: its own, or its row's */
+/* These upload cases use non-HDR formats; sanitization must leave their copies unchanged. */
+u32 vk_hdr_mode(const VkFmt* f) { (void)f; return 0; }
+int vk_bl_upload(VkCommandBuffer cb, const VkBlMove* m, VkBuffer in, u64 in_at, VkBuffer out, u64 out_at,
+                 u32 sanitize, int linear_input) {
+    CHECK(!sanitize && !linear_input);
+    return vk_bl_move(cb, m, 0, in, in_at, out, out_at);
+}
 static u32 move_gobs(const VkBlMove* m) { return m->gobs_x ? m->gobs_x : (m->row_bytes + 63) >> 6; }
 static u64 bl_offset_g(u32 x, u32 y, u32 z, u32 gob_w, u32 h, u32 bh_log2, u32 bd_log2);
 void vk_bl_range(const VkBlMove* m, u64* lo, u64* hi) {

@@ -145,6 +145,10 @@ final class Preparer {
                 append("Already extracted: \(paths.work.abbreviatedPath)")
                 extractFraction = 1
             } else {
+                guard !paths.isRaiders else {
+                    phase = .failed("Choose a decrypted Raiders folder containing exefs/main and romfs first.")
+                    return
+                }
                 guard let base = sources.base, let update = sources.update, let keys = sources.prodKeys else {
                     phase = .failed("Choose the game, its update and your prod.keys first.")
                     return
@@ -159,7 +163,8 @@ final class Preparer {
             phase = .recompiling
             detail = "Translating the game for Apple silicon"
             try await execute(runtime, ["--data", data, "-r", paths.work.path, "--outdir", paths.recompiled.path,
-                                        "--jobs", String(Self.jobs), "-O", "2"])
+                                        "--runtime", runtime.path, "--jobs", String(Self.jobs), "-O", "2"],
+                              expectedTitle: paths.titleID)
             compileFraction = 1
             phase = paths.isPrepared ? .done : .failed("The recompile ended without making the game. See the details.")
         } catch {
@@ -177,11 +182,11 @@ final class Preparer {
     }
 
     /// Runs the runtime with args, reading its output as it comes; throws when it fails.
-    private func execute(_ runtime: URL, _ args: [String]) async throws {
+    private func execute(_ runtime: URL, _ args: [String], expectedTitle: String? = nil) async throws {
         let p = Process()
         p.executableURL = runtime
         p.arguments = args
-        p.environment = Bundled.environment()
+        p.environment = Bundled.environment(extra: expectedTitle.map { ["INKYPAINT_EXPECT_TITLE": $0] } ?? [:])
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe

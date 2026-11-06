@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the inkypaint contributors
+#include "appmodel.h"
+#include <QCoreApplication>
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QDir>
+#include <QFile>
+#include <QDebug>
+#include <QEventLoop>
+#include <QTimer>
+#include <QJsonDocument>
+#include <QJsonArray>
+#define CHECK(x) do { if (!(x)) { qCritical() << __LINE__ << #x; return 1; } } while (0)
+int main(int argc, char** argv) {
+    QCoreApplication app(argc, argv);
+    // A synthetic compiler subprocess: record the launcher's real arguments and make its completion marker.
+    if (app.arguments().contains("-r")) {
+        const QStringList args = app.arguments();
+        QFile log(qEnvironmentVariable("INKY_TEST_COMPILER_LOG"));
+        CHECK(log.open(QIODevice::WriteOnly));
+        log.write(QJsonDocument(QJsonArray::fromStringList(args)).toJson());
+        log.close();
+        int dataIndex = args.indexOf("--data");
+        CHECK(dataIndex >= 0 && dataIndex + 1 < args.size());
+        GamePaths fixture{args[dataIndex + 1]}; fixture.titleID = "0400380020056000";
+        CHECK(QDir().mkpath(fixture.gameDir()));
+        CHECK(QFile::copy(QCoreApplication::applicationFilePath(), fixture.executable()));
+        return 0;
+    }
+    QCoreApplication::setOrganizationName("InkypaintTests");
+    QCoreApplication::setApplicationName("RaidersSelection");
+    QTemporaryDir temp;
+    CHECK(temp.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, temp.path());
+    const QString data = temp.filePath("data"), input = temp.filePath("decrypted");
+    QSettings().setValue("dataFolder", data);
+    AppModel model;
+    CHECK(model.gameIndex() == 0);
+    model.settings()->setRaw("fullscreen", "1", "Display");
+    model.setGameIndex(1);
+    CHECK(model.gameName() == "Splatoon Raiders");
+    CHECK(!model.useDecryptedFolder(temp.path()));
+    CHECK(QDir().mkpath(input + "/exefs") && QDir().mkpath(input + "/romfs"));
+    QFile main(input + "/exefs/main");
+    CHECK(main.open(QIODevice::WriteOnly)); main.write("fixture"); main.close();
+    CHECK(model.useDecryptedFolder(QUrl::fromLocalFile(input).toString()));
+    CHECK(model.extracted());
+    model.settings()->setRaw("fullscreen", "0", "Display");
+    GamePaths raiders{data}; raiders.titleID = "0400380020056000";
+    QFile raidersIni(raiders.settings()); CHECK(raidersIni.open(QIODevice::ReadOnly));
+    CHECK(raidersIni.readAll().contains("fullscreen=0"));
+    model.setGameIndex(0);
+    CHECK(model.gameName() == "Splatoon 3");
+    GamePaths splatoon{data};
+    QFile splatoonIni(splatoon.settings()); CHECK(splatoonIni.open(QIODevice::ReadOnly));
+    CHECK(splatoonIni.readAll().contains("fullscreen=1"));
+    CHECK(!model.useDecryptedFolder(input));
+    model.setGameIndex(1);
+    CHECK(model.extracted());
+    AppModel relaunched;
+    CHECK(relaunched.gameIndex() == 1 && relaunched.extracted());
+    CHECK(relaunched.gameName() == "Splatoon Raiders");
+    const QString compilerLog = temp.filePath("compiler-args.json");
+    qputenv("INKYPAINT_RUNTIME", QCoreApplication::applicationFilePath().toUtf8());
+    qputenv("INKY_TEST_COMPILER_LOG", compilerLog.toUtf8());
+    QEventLoop loop;
+    QTimer deadline; deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(model.preparer(), &Preparer::finished, &loop, &QEventLoop::quit);
+    model.requestPrepare();
+    CHECK(model.setupStep() == "idle"); // decrypted Raiders must not ask for S3 keys or patches
+    if (model.preparer()->running()) { deadline.start(10000); loop.exec(); }
+    CHECK(model.preparer()->phase() == "done");
+    QFile logged(compilerLog); CHECK(logged.open(QIODevice::ReadOnly));
+    const QJsonArray args = QJsonDocument::fromJson(logged.readAll()).array();
+    CHECK(args.contains("-r") && args.contains(input));
+    CHECK(args.contains("--runtime") && args.contains(QCoreApplication::applicationFilePath()));
+    CHECK(args.contains("--outdir") && args.contains(raiders.recompiled()));
+    CHECK(!args.contains("--keys") && !args.contains("--update") && !args.contains("-x"));
+    CHECK(model.prepared());
+    return 0;
+}

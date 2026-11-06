@@ -17,6 +17,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/shader/shader.h"
+#include "nx/gpu/shader/ampere.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
@@ -804,7 +805,24 @@ static int cs_code_unchanged(u64 pa, u32 len, u64 gw, u32 wseen) {
 }
 /* Both the initial translation and format specialization use the same bounded program. Returns the bytes of guest
    memory it read from pa */
-static u32 cs_read_code(u64 pa, u8* dst) {
+static u32 cs_read_code(u64 pa, u8* dst, int ampere, u32 texture_bank) {
+    if (ampere) {
+        u8* native = malloc(0x10000);
+        if (!native) return 0;
+        gmem_read_code(pa, native, 0x10000);
+        ShAmpereInfo info;
+        int ok = shader_ampere_lower(native, 0x10000, 0, dst, 0x10000 + 80, &info);
+        if (ok && info.texture_buffer != ~0u && info.texture_buffer != texture_bank) {
+            snprintf(info.error, sizeof info.error, "native bound texture bank %u differs from supplied bank %u",
+                     info.texture_buffer, texture_bank);
+            ok = 0;
+        }
+        if (ok) memset(dst + info.bytes, 0, 0x10000 + 80 - info.bytes);
+        else WARN_LIMIT(16, "vulkan: Ampere compute %llx +%x: %s\n",
+                        (unsigned long long)pa, info.error_offset, info.error);
+        free(native);
+        return ok ? info.source_bytes : 0;
+    }
     u32 code_size = 0x10000;
     /* NVN puts a header with its program size 0x100 bytes before compute code. Bounded by it, a BRX whose
        targets aren't resolved can't scan into the unrelated programs that follow in the same window. Other
@@ -947,7 +965,7 @@ void vk_dispatch(const DispatchState* d) {
         u64 shader_generation;
         u64 code_hash; /* of the code window cs_pipe translated */
         u64 gw;        /* gpu_mem_generation() when the window was read */
-        u32 epoch, lx, ly, lz, shm;
+        u32 epoch, lx, ly, lz, shm, ampere;
         u32 wseen, code_len; /* vk_ww_now() then, and the bytes of the window */
         CsPipe* p;
     };
@@ -957,6 +975,7 @@ void vk_dispatch(const DispatchState* d) {
     struct cs_fast* fe = &fc[((pa >> 8) ^ (pa >> 16)) & 63];
     CsPipe* p = fe->p;
     int same = p && fe->addr == pa && fe->lx == lx && fe->ly == ly && fe->lz == lz && fe->shm == shm &&
+               fe->ampere == d->ampere &&
                vk_cb_reads_hold(&p->cbr, cs_cb_read);
     if (same && (fe->shader_generation != g_vk.shader_generation || fe->epoch != epoch)) {
         if (cs_code_unchanged(pa, fe->code_len, fe->gw, fe->wseen)) {
@@ -971,10 +990,11 @@ void vk_dispatch(const DispatchState* d) {
         CsKey unkeyed = {0};
         u32 wseen = vk_ww_now();
         u64 gw = gpu_mem_generation(); /* both before the bytes are read */
-        u32 code_len = cs_read_code(pa, code_buf), reach;
+        u32 code_len = cs_read_code(pa, code_buf, d->ampere, d->tex_bank), reach;
+        if (!code_len) { g_cs_skips[CS_SKIP_UNTRANSLATED]++; return; }
         /* the program's own bytes, which its translation reaches: what follows it in the window can change freely */
         vk_shader_hash(code_buf, sizeof code_buf, &reach, cs_cb_read);
-        if (reach > 80 && reach - 80 < code_len) code_len = reach - 80;
+        if (!d->ampere && reach > 80 && reach - 80 < code_len) code_len = reach - 80;
         /* same window and cbuf reads: same program, so skip vk_shader_hash's walk (5% of one game's GPU thread) */
         u64 h = vk_hash(code_buf, sizeof code_buf);
         if (!same || h != fe->code_hash) {
@@ -982,6 +1002,7 @@ void vk_dispatch(const DispatchState* d) {
             fe->code_hash = h;
         }
         fe->addr = pa;
+        fe->ampere = d->ampere;
         fe->shader_generation = g_vk.shader_generation;
         fe->epoch = epoch;
         fe->wseen = wseen;
@@ -1039,7 +1060,7 @@ void vk_dispatch(const DispatchState* d) {
             p->keyed->si.tex_rect_mask != ck.tex_rect ||
             memcmp(p->keyed->si.tex_query_hint, ck.query, sizeof ck.query) != 0) {
             static u8 keyed_code[0x10000 + 80];
-            cs_read_code(pa, keyed_code);
+            if (!cs_read_code(pa, keyed_code, d->ampere, d->tex_bank)) return;
             p->keyed = cs_pipe(keyed_code, lx, ly, lz, shm, ck);
         }
         p = p->keyed;

@@ -4,6 +4,7 @@
 #define SNX_NX_CODEGEN_VIEW_H
 #include "nx/loader/loader.h"
 #include "common/cpu/recompiler/codegen.h"
+SnxU64 snx_nx_cpu_features(SnxU64 title_id);
 int snx_nx_codegen_analyze(SnxCodegen* codegen, const SnxProgram* program, const SnxU64* hints, size_t hint_count,
                            int quiet);
 #endif

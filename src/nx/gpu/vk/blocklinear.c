@@ -9,13 +9,17 @@
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/texture/blocklinear_spv.h" /* compiled from blocklinear.comp by the build (cmake/glsl.cmake) */
 #include "nx/runtime/platform/log.h"
+#include <stddef.h>
 
 /* blocklinear.comp's push constants, member for member */
 typedef struct {
     u32 runs, rows, lin_runs, y0, gob_y0, z0, bh, hmask, bd, dmask, bsh, block_row, slab, bl_bias, lin_bias, to_bl;
     u32 sanitize, linear_input;
+    u32 padding[2]; /* std430 aligns the shader's uvec4 tail mask to 16 bytes */
     u32 tail_mask[4];
 } BlParams;
+_Static_assert(offsetof(BlParams, tail_mask) == 80, "blocklinear.comp tail_mask offset");
+_Static_assert(sizeof(BlParams) == 96, "blocklinear.comp push constant size");
 
 static VkDescriptorSetLayout g_bl_ds;
 static VkPipelineLayout g_bl_layout;

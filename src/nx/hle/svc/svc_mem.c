@@ -11,6 +11,7 @@
 #include "nx/hle/kernel/kernel_int.h"
 #include "nx/hle/hle.h"
 #include "nx/runtime/clock.h"
+#include "nx/loader/platform.h"
 
 #define R_BADPERM    0xD801 /* InvalidNewMemoryPermission */
 #define R_BADPOINTER 0xE601 /* InvalidPointer: a user copy that faults */
@@ -88,6 +89,11 @@ static int user_writable(u64 a, u64 size) {
 /* The application pool for each memory_gb (Mesosphere's KSystemControl application pool sizes for the 4, 6 and 8 GiB
    boards), see docs/MEMORY_ACCOUNTING.md */
 static u64 pool(void) {
+    /* UNCONFIRMED hardware value: Eglantine's working 12 GiB model reports
+       9809 MiB. A real Switch 2 GetInfo capture would settle the pool size. */
+    if (snx_nx_is_switch2(g_hle.kernel.title_id)) return 9809 * MIB;
+    if (g_settings.memory_gb >= 12) return 9809 * MIB;
+    if (g_settings.memory_gb >= 10) return 8178 * MIB;
     if (g_settings.memory_gb >= 8) return 6964 * MIB;
     if (g_settings.memory_gb >= 6) return 4916 * MIB;
     return 3285 * MIB;
@@ -122,6 +128,14 @@ void mem_fit(int measured, u64 available, u64 footprint) {
         return;
     }
     g_hle.svcmem.fit = mem_fit_budget(available, footprint);
+    /* Raiders subtracts fixed startup reservations from the advertised pool. Reducing that pool as for Switch 1
+       can underflow its allocator instead of reducing its working set. Until those reservations are modeled,
+       Auto must reject an unfittable model before graphics initialization rather than advertise an invalid pool. */
+    if (snx_nx_is_switch2(g_hle.kernel.title_id) && g_hle.svcmem.fit < pool())
+        fatal("Raiders' current memory model needs a %llu MiB guest pool, but Auto fitting permits only %llu MiB. "
+              "Its fixed startup reservations cannot safely be reduced. Close memory-heavy applications before retrying; "
+              "the runtime has stopped before graphics initialization.",
+              (unsigned long long)(pool() >> 20), (unsigned long long)(g_hle.svcmem.fit >> 20));
     LOG("memory: memory_fit_mode=0 (Auto): the game is told %llu MiB, the console's being %llu (the system can still give %llu MiB, "
         "the process holds %llu)\n",
         (unsigned long long)(process_memory_total() >> 20),
@@ -151,13 +165,14 @@ void mem_report(char* out, int n) {
 }
 
 /* ============================================================ the heap and physical memory */
-/* svcSetHeapSize: 2 MiB steps below 8 GiB (InvalidSize), within what the heap region leaves beside the process's own
+/* svcSetHeapSize: 2 MiB steps below 8 GiB (16 on Switch 2), within what the heap region leaves beside the process's own
    memory and within heap_max_mb (OutOfMemory), then the resource limit (LimitReached). Each request is logged: a
    refused one is often why a game stops at boot */
 u32 svc_set_heap_size(u64 size) {
     u64 proc = g_code_memory + g_main_stack_size;
     u32 r;
-    if ((size & 0x1FFFFF) || size >= (8ull << 30))
+    u64 max_size = (snx_nx_is_switch2(g_hle.kernel.title_id) ? 16ull : 8ull) << 30;
+    if ((size & 0x1FFFFF) || size >= max_size)
         r = R_BADSIZE;
     else if (proc > HEAP_SIZE || size > HEAP_SIZE - proc || (g_heap_max && size > g_heap_max))
         r = R_OUTOFMEM;
@@ -843,6 +858,13 @@ static u32 process_info(u32 id, u64* out) {
             R_SUCCEED();
         }
         case 28: *out = 0; R_SUCCEED(); /* AliasRegionExtraSize: no extra alias region */
+        /* Switch 2 remote memory belongs to the graphics service. Our native NVN backend
+           owns host resources directly, so this process has no remote region or allocations. */
+        case 29: /* RemoteRegionAddress */
+        case 30: /* RemoteRegionSize */
+        case 31: /* RemoteMemoryUsage */
+        case 32: *out = 0; R_SUCCEED(); /* RemoteMemoryUsagePeak */
+        case 33: *out = 0x1000; R_SUCCEED(); /* ProcessPageSize: guest pages, independent of host pages */
         default: R_THROW(R_BADENUM);
     }
 }
@@ -850,7 +872,8 @@ static u32 process_info(u32 id, u64* out) {
 u32 svc_get_info(u32 id0, u32 h, u64 id1, u64* out) {
     switch (id0) {
         case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 12: case 13: case 14: case 15: case 16:
-        case 17: case 18: case 20: case 21: case 22: case 23: case 24: case 28: {
+        case 17: case 18: case 20: case 21: case 22: case 23: case 24: case 28:
+        case 29: case 30: case 31: case 32: case 33: {
             KObj* p;
             R_UNLESS(!id1, R_BADENUM);
             if (h != H_CUR_PROC) {

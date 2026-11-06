@@ -4,7 +4,7 @@
 #include <QProcessEnvironment>
 #include <QString>
 
-/// The one game inkypaint runs, and the build of it.
+/// The verified Splatoon 3 identity; GamePaths selects the active supported game.
 namespace Game {
 inline const QString name = QStringLiteral("Splatoon 3");
 inline const QString titleID = QStringLiteral("0100C2500FC20000");
@@ -16,6 +16,11 @@ inline const QString version = QStringLiteral("11.3.0");
 /// game, its settings and its log in recompiled/<title ID>/. As the Mac launcher's GamePaths (src/launcher)
 struct GamePaths {
     QString data;
+    QString titleID = Game::titleID;
+    QString sourceFolder;
+    bool raiders() const { return titleID == QStringLiteral("0400380020056000"); }
+    QString name() const { return raiders() ? QStringLiteral("Splatoon Raiders") : Game::name; }
+    QString version() const { return raiders() ? QStringLiteral("Experimental") : Game::version; }
 
     static QString appData();     // %LOCALAPPDATA%\inkypaint, ~/.local/share/inkypaint
     static QString defaultData(); // appData()/data

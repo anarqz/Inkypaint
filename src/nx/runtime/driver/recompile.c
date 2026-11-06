@@ -506,8 +506,20 @@ static int make_program(const MakeArgs* a, int index) {
         snx_free_program(&program);
         return 1;
     }
-    if (program.npdm.title_id != INKYPAINT_TITLE_ID && !inkypaint_any_title()) {
-        snx_error("inkypaint only recompiles Splatoon 3 (0100C2500FC20000)");
+    const char* expected_title = getenv("INKYPAINT_EXPECT_TITLE");
+    if (expected_title && *expected_title && !index && !addon) {
+        SnxU64 expected;
+        if (!snx_title_parse(expected_title, &expected) || expected != program.npdm.title_id) {
+            char actual[17];
+            snx_title_text(program.npdm.title_id, actual);
+            snx_error("the launcher selected title %s, but this folder contains %s; select the matching game or dump folder",
+                      expected_title, actual[0] ? actual : "an unknown title");
+            snx_free_program(&program);
+            return 1;
+        }
+    }
+    if (!inkypaint_supported_title(program.npdm.title_id) && !inkypaint_any_title()) {
+        snx_error("inkypaint recompiles Splatoon 3 (0100C2500FC20000) and Splatoon Raiders (0400380020056000)");
         snx_free_program(&program);
         return 1;
     }

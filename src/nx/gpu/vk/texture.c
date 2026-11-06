@@ -277,7 +277,8 @@ static int up_move(Upload* u, const UpLevel* lv, const VkBlMove* m, VkBuffer sta
     if (!up_reserve(u, lin + (lv->conv ? vk_tc_out_size(&lv->tc, m->rows, m->slices) : 0))) return 0;
     u64 at = up_space(u, lin, bl_lin_align(u->t->f.bpp));
     up_open(u);
-    if (!vk_bl_move(u->cb, m, 0, staged, staged_at, u->scratch, at)) return 0;
+    u32 sanitize = __atomic_load_n(&g_settings.hdr_upload_sanitizer, __ATOMIC_RELAXED) ? vk_hdr_mode(&u->t->f) : 0;
+    if (!vk_bl_upload(u->cb, m, staged, staged_at, u->scratch, at, sanitize, 0)) return 0;
     u->moves++;
     return up_rows(u, lv, u->scratch, at, m->lin_pitch, z, m->slices, y, m->rows);
 }
@@ -342,9 +343,11 @@ static int level_upload_bl(Upload* u, const UpLevel* lv, u64 gva, u64 lsz, u32 l
 static int level_upload_pitch(Upload* u, const UpLevel* lv, u64 gva, u64 lsz, u64 band) {
     const Surf* t = u->t;
     u32 th = lv->th, ld = lv->ld, gp = t->pitch;
-    int as_is = gp % (lv->conv ? lv->tc.in_align : 4) == 0 && gp % t->f.bpp == 0;
+    u32 sanitize = __atomic_load_n(&g_settings.hdr_upload_sanitizer, __ATOMIC_RELAXED) ? vk_hdr_mode(&t->f) : 0;
+    int as_is = gp % (lv->conv ? lv->tc.in_align : 4) == 0 && gp % t->f.bpp == 0 && (!sanitize || gp % 16 == 0);
     u32 pitch = as_is ? gp : lv->pitch;
     u64 out_row = lv->conv ? vk_tc_out_size(&lv->tc, 1, 1) : 0, per_row = pitch > out_row ? pitch : out_row;
+    if (sanitize) per_row = pitch + out_row;
     u32 n = per_row * th * ld <= band ? th : (u32)(band / per_row ? band / per_row : 1);
     u32 nz = n == th ? ld : 1;
     if (n > th) n = th;
@@ -367,9 +370,18 @@ static int level_upload_pitch(Upload* u, const UpLevel* lv, u64 gva, u64 lsz, u6
                         memset(p + to, 0, pitch);
                         vk_guest_read(gva + o, lv->rowb, p + to, staged, at + to);
                     }
-            if (!up_reserve(u, lv->conv ? vk_tc_out_size(&lv->tc, rows, slices) : 0) ||
-                !up_rows(u, lv, staged, at, pitch, z, slices, y, rows))
-                return 0;
+            u64 converted = lv->conv ? vk_tc_out_size(&lv->tc, rows, slices) : 0;
+            if (!up_reserve(u, converted + (sanitize ? size : 0))) return 0;
+            if (sanitize) {
+                u64 clean = up_space(u, size, bl_lin_align(t->f.bpp));
+                VkBlMove m = {pitch, rows, 0, 0, 0, rows, 0, slices, pitch};
+                up_open(u);
+                if (!vk_bl_upload(u->cb, &m, staged, at, u->scratch, clean, sanitize, 1)) return 0;
+                u->moves++;
+                staged = u->scratch;
+                at = clean;
+            }
+            if (!up_rows(u, lv, staged, at, pitch, z, slices, y, rows)) return 0;
         }
     return 1;
 }

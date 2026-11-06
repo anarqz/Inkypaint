@@ -104,3 +104,17 @@ if(BUILD_TESTING)
     target_link_libraries(inkypaint-test-runtime PRIVATE Qt6::Gui)
     add_test(NAME launcher_runtime_discovery COMMAND inkypaint-test-runtime)
 endif()
+
+if(BUILD_TESTING)
+    add_executable(inkypaint-test-games EXCLUDE_FROM_ALL ../../tests/launcher_games.cpp
+        appmodel.cpp appmodel.h game.cpp gamesettings.cpp gamesettings.h inifile.cpp keynames.cpp
+        preparer.cpp preparer.h grid0.cpp grid0.h grid0patches.cpp grid0patches.h
+        onlinemodel.cpp onlinemodel.h modsmodel.cpp modsmodel.h modfiles.cpp)
+    target_include_directories(inkypaint-test-games PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(inkypaint-test-games PRIVATE Qt6::Gui Qt6::Network)
+    if(WIN32)
+        target_link_libraries(inkypaint-test-games PRIVATE crypt32)
+    endif()
+    add_test(NAME launcher_games COMMAND inkypaint-test-games)
+    set_tests_properties(launcher_games PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()

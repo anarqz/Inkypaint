@@ -135,6 +135,14 @@ typedef struct {
     u64 verify_base;
     u32 verify_taken;
     u64 agreed[HOOK_SITES], differed[HOOK_SITES], skipped[HOOK_SITES];
+    /* Native graphics glue: guest pool/callback addresses, never host pointers. */
+    u64 nv_memory, nv_size;
+    u64 nv_allocator[4], nv_devtools_allocator[4];
+    u32 nv_initialized;
+    /* Native display tokens are addresses of opaque objects in a kernel page. */
+    u64 vi_objects;
+    u32 vi_refs, vi_display_refs, vi_layer_live;
+    i32 vi_swap_min, vi_swap_max;
 } HleHook;
 
 /* hooks the functions the game exports that hooks.hook names (unless hooks=0), once the game's executables are

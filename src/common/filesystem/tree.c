@@ -717,16 +717,6 @@ int fs_tree_map(FsTree* tree, FsNode* node, FsShare* share) {
 }
 int fs_tree_mapped(const FsNode* node) { return __atomic_load_n(&node->fd, __ATOMIC_ACQUIRE) >= 0; }
 
-FsTreeResult fs_tree_seal(FsTree* tree, FsNode* node) {
-    if (!belongs_to(tree, node)) return FS_TREE_NOTFOUND;
-    node->readonly = 1;
-    for (FsNode* child = node->is_dir ? node->children : NULL; child; child = child->next) {
-        FsTreeResult rc = fs_tree_seal(tree, child);
-        if (rc) return rc;
-    }
-    return FS_TREE_OK;
-}
-
 /* whether name is one of names (NULL-terminated, or NULL for none) */
 static int named(const char* const* names, const char* name) {
     for (size_t i = 0; names && names[i]; i++)

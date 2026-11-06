@@ -28,6 +28,20 @@ int main(int argc, char** argv) {
 #else
     const QString suffix, primary = "linux";
 #endif
+    GamePaths splatoon{temp.path()};
+    GamePaths raiders{temp.path()};
+    raiders.titleID = "0400380020056000";
+    CHECK(splatoon.settings() != raiders.settings());
+    CHECK(splatoon.executable() != raiders.executable());
+    CHECK(raiders.gameDir().endsWith("/0400380020056000"));
+    CHECK(raiders.work().endsWith("/work/raiders"));
+    raiders.sourceFolder = temp.filePath("decrypted-input");
+    CHECK(raiders.work() == raiders.sourceFolder);
+    CHECK(!raiders.isExtracted());
+    CHECK(file(raiders.work() + "/exefs/main", false));
+    CHECK(QDir().mkpath(raiders.work() + "/romfs"));
+    CHECK(raiders.isExtracted());
+    CHECK(splatoon.work().endsWith("/work/splatoon3"));
     const QString root = temp.path(), directory = root + "/build/launcher/bin";
     CHECK(QDir().mkpath(directory));
     const QString packaged = directory + "/runtime/scarletnx" + suffix;

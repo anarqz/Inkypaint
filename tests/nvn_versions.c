@@ -125,6 +125,17 @@ int main(void) {
     assert(!strcmp(text, "55.8"));
     driver(53, 209);
     assert(api(0x100) == (53u << 16 | 209));
+    /* NVN2 can keep the pre-switch default in w0 and return through RETAA/RETAB.
+       Stop there: a constant in the adjacent function is not this case's answer. */
+    for (u32 key = 0; key < 2; key++) {
+        driver(231, 39);
+        put(0x04, 0x52800000 | 231u << 5); /* default before the table dispatch */
+        put(0x08, 0x10000248); /* adr x8, 0x50 */
+        put(0x20, key ? 0xd65f0fff : 0xd65f0bff);
+        put(0x24, 0x52800080); /* another function: mov w0, #4 */
+        for (u32 i = 0; i <= 0x68; i++) image[0x50 + i] = i == 0 ? 0 : i == 1 ? 2 : 4;
+        assert(api(0) == (231u << 16 | 39));
+    }
     /* a 32-bit driver's: its default, its constant, not the state it reads or past its bound */
     driver32(52, 32);
     assert(nvn_driver_info32(image, 0, sizeof image, 0, 0, &v) && v == 52);

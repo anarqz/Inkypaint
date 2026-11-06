@@ -620,7 +620,7 @@ static int64_t send_datagram(SnxSocket* s, const void* data, size_t n, int flags
     int nlan = 0;
     if (to && to->family == SNX_AF_INET && snx_socket_type(s) == SNX_SOCK_DGRAM && g_settings.lan_adapter[0] &&
         !network_interface(NULL)) {
-        pm_lock(&g_hle.bsd.iface_lk);
+        pm_lock(&g_host.bsd.iface_lk);
         int broadcast = !memcmp(to->addr, limited, 4);
         if (!broadcast && g_hle.bsd.iface_have) {
             broadcast = 1;
@@ -631,7 +631,7 @@ static int64_t send_datagram(SnxSocket* s, const void* data, size_t n, int flags
             nlan = g_hle.bsd.nlan;
             memcpy(lan, g_hle.bsd.lan, (size_t)nlan * sizeof *lan);
         }
-        pm_unlock(&g_hle.bsd.iface_lk);
+        pm_unlock(&g_host.bsd.iface_lk);
     }
     if (!nlan) return snx_socket_send(s, data, n, flags, to);
     int64_t first = 0;

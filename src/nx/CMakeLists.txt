@@ -33,6 +33,8 @@ function(snx_component name)
     target_link_libraries(snx_${name} PUBLIC snx_nx_flags)
 endfunction()
 
+add_library(snx_cjson STATIC "${PROJECT_SOURCE_DIR}/src/common/third_party/cjson/cJSON.c")
+snx_quiet(snx_cjson)
 snx_component(core runtime/main.c runtime/maintenance.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/hints.c runtime/clock.c runtime/pause.c runtime/state.c runtime/state_fns.c runtime/state_file.c runtime/crash.c runtime/options.c runtime/deprecated_env.c
               runtime/startup.c runtime/gdbstub.c runtime/present.c runtime/guest_jit.c runtime/guest_stats.c
               runtime/cheats.c runtime/nce/nce.c runtime/nce/nce_host.c runtime/nce/nce_net.c runtime/inkypaint_display.c runtime/inkypaint_mouselook.c runtime/inkypaint_presence.c runtime/inkypaint_launcher.c runtime/inkypaint_graphics.c runtime/inkypaint_heapscale.c runtime/inkypaint_framerate.c runtime/inkypaint_calltrace.c runtime/inkypaint_ui.c)
@@ -51,7 +53,7 @@ snx_svcgen(snx_kernel)
 snx_component(hle hle/services/services.c hle/services/audren.c hle/services/audren_dsp.c hle/services/pl.c hle/services/pl_font.c hle/services/sm.c hle/services/am.c hle/services/set.c hle/services/time.c hle/services/acc.c hle/services/users.c hle/services/audio.c
               hle/services/misc.c hle/services/ldr.c hle/services/network/bsd.c hle/services/network/dns.c
               hle/services/network/grid0.c hle/services/network/friends.c hle/services/network/nifm.c hle/services/network/ssl.c hle/services/network/ldn.c hle/services/network/room.c hle/filesystem/fs.c hle/services/hid.c hle/services/hid_motion.c hle/services/hid_touch.c hle/services/vi.c hle/services/nvdrv.c
-              hle/hook/hook.c hle/hook/libc.c hle/hook/diag.c hle/hook/verify.c hle/hook/version.c)
+              hle/hook/hook.c hle/hook/libc.c hle/hook/nv_graphics.c hle/hook/native_display.c hle/hook/diag.c hle/hook/verify.c hle/hook/version.c)
 # the shared fonts' stand-ins (cmake/shared_fonts.cmake), which hle/services/pl.c hands out
 target_sources(snx_hle PRIVATE "${PROJECT_BINARY_DIR}/generated/shared_fonts.c")
 # the hooks' adapters and table, generated from hle/hook/hooks.hook
@@ -106,7 +108,7 @@ if(SNX_TRACY)
 endif()
 snx_component(platform ${platform})
 
-snx_component(shader gpu/shader/shader.c gpu/shader/decode.c gpu/shader/corpus.c gpu/shader/shipped.c
+snx_component(shader gpu/shader/shader.c gpu/shader/ampere.cpp gpu/shader/decode.c gpu/shader/corpus.c gpu/shader/shipped.c
                      gpu/shader/spirv_translate.c gpu/shader/spirv_compute.c gpu/shader/structure.c
                      gpu/shader/shared_reach.c gpu/shader/registers.c gpu/shader/forms.c gpu/shader/dataflow.c
                      gpu/shader/emit_int.c gpu/shader/emit_float.c gpu/shader/emit_memory.c gpu/shader/emit_texture.c
@@ -115,6 +117,7 @@ snx_component(shader gpu/shader/shader.c gpu/shader/decode.c gpu/shader/corpus.c
 # unrelated launcher/runtime edits. Track contents as configure dependencies so an edit regenerates the key.
 file(GLOB_RECURSE snx_shader_cache_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/gpu/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/gpu/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gpu/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/gpu/*.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/gpu/*.comp" "${CMAKE_CURRENT_SOURCE_DIR}/gpu/*.glsl"
     "${CMAKE_CURRENT_SOURCE_DIR}/gpu/*.def"
     "${PROJECT_SOURCE_DIR}/src/common/utilities/spirv*.c"
@@ -376,3 +379,5 @@ endif()
 if(BUILD_TESTING)
     snx_sanitizer_path() # tests/CMakeLists.txt: this folder's tests
 endif()
+
+target_link_libraries(snx_hle PRIVATE snx_cjson)

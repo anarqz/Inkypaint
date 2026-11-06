@@ -532,7 +532,7 @@ int snx_ir_module_optimize(SnxIr* ir, LLVMModuleRef module, char opt, char* erro
     sprintf(pipeline, "default<O%c>", opt == 's' || opt == 'z' ? '2' : opt);
     LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
     if (ir->tuning && ir->tuning->builder) ir->tuning->builder(options);
-    failure = LLVMRunPasses(module,
+    LLVMErrorRef failure = LLVMRunPasses(module,
                             ir->tuning && ir->tuning->pipeline && ir->tuning->opt == opt ? ir->tuning->pipeline : pipeline,
                             ir->tm, options);
     LLVMDisposePassBuilderOptions(options);
@@ -547,7 +547,7 @@ int snx_ir_module_optimize(SnxIr* ir, LLVMModuleRef module, char opt, char* erro
        block its own is the only predecessor of: sink takes them as far down as the block dominating their uses */
     if (opt != '0' && !(ir->tuning && ir->tuning->pipeline)) {
         options = LLVMCreatePassBuilderOptions();
-        failure = LLVMRunPasses(module, "function(sink,simplifycfg)", ir->tm, options);
+        LLVMErrorRef failure = LLVMRunPasses(module, "function(sink,simplifycfg)", ir->tm, options);
         LLVMDisposePassBuilderOptions(options);
         if (failure) {
             message = LLVMGetErrorMessage(failure);
@@ -614,7 +614,7 @@ static int library_object(const char* name, const unsigned char* bitcode, unsign
     LLVMModuleRef library;
     *data = NULL;
     *size = 0;
-    ir = triple ? snx_ir_new_target(name, opt, triple, error, error_size) : snx_ir_new(name, opt, error, error_size);
+    SnxIr* ir = triple ? snx_ir_new_target(name, opt, triple, error, error_size) : snx_ir_new(name, opt, error, error_size);
     if (!ir) return -1;
     /* The embedded bitcode has process lifetime. Parsing it needs a view, not
        another heap allocation and copy of the complete runtime library. */

@@ -611,8 +611,9 @@ static int surf_load_bl(Surf* s) {
     vk_guest_read(s->gva, sz, p, staged, off); /* what the GPU holds of it copied on the GPU */
     VkCommandBuffer cb = vk_cmd();
     vk_bl_barrier(cb, 1);
+    u32 sanitize = __atomic_load_n(&g_settings.hdr_upload_sanitizer, __ATOMIC_RELAXED) ? vk_hdr_mode(&s->f) : 0;
     for (u32 i = 0; i < moves; i++)
-        if (!vk_bl_move(cb, &m, 0, staged, off + (u64)i * s->layer_size, scratch, (u64)i * pitch * h)) return 0;
+        if (!vk_bl_upload(cb, &m, staged, off + (u64)i * s->layer_size, scratch, (u64)i * pitch * h, sanitize, 0)) return 0;
     vk_bl_barrier(cb, 0);
     return rt_load_copy(cb, s, scratch, 0, pitch, (u64)pitch * h);
 }
@@ -620,6 +621,32 @@ static int surf_load_bl(Surf* s) {
    row at a time into tight rows); what the GPU holds of them copied on the GPU */
 static int surf_load_pitch(Surf* s) {
     u32 gh = guest_h(s);
+    u32 sanitize = __atomic_load_n(&g_settings.hdr_upload_sanitizer, __ATOMIC_RELAXED) ? vk_hdr_mode(&s->f) : 0;
+    if (sanitize) {
+        u32 row = guest_w(s) * s->f.bpp, pitch = (row + 15) & ~15u;
+        u64 bytes = (u64)pitch * gh * s->layers, at, cap;
+        VkBuffer staged;
+        vk_render_end();
+        u8* p = vk_stage(bytes, vk_stage_align(), &staged, &at);
+        VkBuffer scratch = vk_bl_scratch(bytes, &cap);
+        if (!p || !scratch) return 0;
+        if (pitch == s->pitch && s->layer_size == (u64)pitch * gh)
+            vk_guest_read(s->gva, bytes, p, staged, at);
+        else
+            for (u32 layer = 0; layer < s->layers; layer++)
+                for (u32 y = 0; y < gh; y++) {
+                    u64 to = ((u64)layer * gh + y) * pitch;
+                    vk_guest_read(s->gva + (u64)layer * s->layer_size + (u64)y * s->pitch, row, p + to,
+                                  staged, at + to);
+                    memset(p + to + row, 0, pitch - row);
+                }
+        VkBlMove m = {pitch, gh, 0, 0, 0, gh, 0, s->layers, pitch};
+        VkCommandBuffer cb = vk_cmd();
+        vk_bl_barrier(cb, 1);
+        if (!vk_bl_upload(cb, &m, staged, at, scratch, 0, sanitize, 1)) return 0;
+        vk_bl_barrier(cb, 0);
+        return rt_load_copy(cb, s, scratch, 0, pitch, (u64)pitch * gh);
+    }
     u64 sz = rt_bytes(s), row = (u64)guest_w(s) * s->f.bpp;
     int as_is = s->pitch % s->f.bpp == 0;
     VkBuffer buf;

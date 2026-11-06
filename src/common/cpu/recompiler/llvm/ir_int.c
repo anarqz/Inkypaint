@@ -2,7 +2,9 @@
    Copyright 2026 the ScarletNX contributors
    Ported from QEMU (target/arm/tcg/translate-a64.c: the trans_* functions of these instructions, and its
    logic_imm_decode_wmask), LGPL-2.1-or-later:
-   Copyright (c) 2013 Alexander Graf <agraf@suse.de> */
+   Copyright (c) 2013 Alexander Graf <agraf@suse.de>
+   Pointer stripping follows QEMU target/arm/tcg/pauth_helper.c (LGPL-2.1-or-later),
+   Copyright (c) 2019 Linaro, Ltd. */
 /* The integer data-processing, branch-operand, hint, barrier and system instructions as LLVM IR, keyed on the
    generated decoder's ops and arguments. The system registers and operations EL0 reaches follow the Arm ARM's EL0
    access rules under Horizon's EL1 controls (SCTLR_EL1.UCT, DZE and UCI set, UMA clear; CNTKCTL_EL1 lets EL0 read the
@@ -600,6 +602,34 @@ int snx_ir_int_handles(SnxA64Op op) {
         case SNX_A64_OP_TBZ:
         case SNX_A64_OP_BR:
         case SNX_A64_OP_BLR:
+        case SNX_A64_OP_XPACI:
+        case SNX_A64_OP_XPACD:
+        case SNX_A64_OP_XPACLRI:
+        case SNX_A64_OP_RETA:
+        case SNX_A64_OP_BRA:
+        case SNX_A64_OP_BRAZ:
+        case SNX_A64_OP_BLRA:
+        case SNX_A64_OP_BLRAZ:
+        case SNX_A64_OP_PACIA1716:
+        case SNX_A64_OP_PACIB1716:
+        case SNX_A64_OP_AUTIA1716:
+        case SNX_A64_OP_AUTIB1716:
+        case SNX_A64_OP_PACIAZ:
+        case SNX_A64_OP_PACIASP:
+        case SNX_A64_OP_PACIBZ:
+        case SNX_A64_OP_PACIBSP:
+        case SNX_A64_OP_AUTIAZ:
+        case SNX_A64_OP_AUTIASP:
+        case SNX_A64_OP_AUTIBZ:
+        case SNX_A64_OP_AUTIBSP:
+        case SNX_A64_OP_PACIA:
+        case SNX_A64_OP_PACIB:
+        case SNX_A64_OP_PACDA:
+        case SNX_A64_OP_PACDB:
+        case SNX_A64_OP_AUTIA:
+        case SNX_A64_OP_AUTIB:
+        case SNX_A64_OP_AUTDA:
+        case SNX_A64_OP_AUTDB:
         case SNX_A64_OP_RET:
         case SNX_A64_OP_SVC:
         case SNX_A64_OP_BRK:
@@ -617,10 +647,24 @@ int snx_ir_int_handles(SnxA64Op op) {
     }
 }
 
+/* EL1's VA regime: Switch 2 has 39-bit addresses without top-byte-ignore; the generic
+   library target uses a 48-bit regime. Bit 55 chooses the canonical upper address bits,
+   even when pointer authentication itself is disabled (QEMU's pauth_original_ptr). */
+static V strip_pac(SnxIr* ir, V pointer) {
+    unsigned bits = ir->guest_features == SNX_A64_TARGET_SWITCH2 ? 39 : 48;
+    u64 mask = (1ull << bits) - 1;
+    V high = LLVMBuildAShr(B, LLVMBuildShl(B, pointer, ir_i64(ir, 8), ""), ir_i64(ir, 63), "");
+    return LLVMBuildOr(B, LLVMBuildAnd(B, pointer, ir_i64(ir, mask), ""),
+                       LLVMBuildAnd(B, high, ir_i64(ir, ~mask), ""), "");
+}
+
 void snx_ir_int(SnxIr* ir, const SnxA64Insn* insn, SnxU32 word, SnxU64 pc) {
     const SnxA64Args* a = &insn->args;
     SnxA64Op op = insn->op;
     switch (op) {
+        case SNX_A64_OP_XPACLRI: ir_set_x(ir, 30, strip_pac(ir, ir_rx(ir, 30))); break;
+        case SNX_A64_OP_XPACI:
+        case SNX_A64_OP_XPACD: set_reg(ir, (unsigned)a->rd, strip_pac(ir, ir_rx(ir, (unsigned)a->rd))); break;
         case SNX_A64_OP_ADR: set_reg(ir, (unsigned)a->rd, ir_i64(ir, pc + (SnxU64)(int64_t)a->imm)); break;
         case SNX_A64_OP_ADRP:
             set_reg(ir, (unsigned)a->rd, ir_i64(ir, (pc & ~0xFFFull) + ((SnxU64)(int64_t)a->imm << 12)));
@@ -718,7 +762,14 @@ LLVMValueRef snx_ir_int_operand(SnxIr* ir, const SnxA64Insn* insn) {
         }
         case SNX_A64_OP_BR:
         case SNX_A64_OP_BLR:
-        case SNX_A64_OP_RET: return ir_rx(ir, (unsigned)a->rn);
+        case SNX_A64_OP_RET:
+        case SNX_A64_OP_BRA:
+        case SNX_A64_OP_BRAZ:
+        case SNX_A64_OP_BLRA:
+        case SNX_A64_OP_BLRAZ: return ir_rx(ir, (unsigned)a->rn);
+        /* SCTLR_EL1.EnIA/EnIB are disabled in our user-space CPU model. The PAC/AUT
+           hints have no effect, and RETAA/RETAB therefore return the unchanged LR. */
+        case SNX_A64_OP_RETA: return ir_rx(ir, 30);
         case SNX_A64_OP_SVC:
         case SNX_A64_OP_BRK: return ir_i32(ir, (SnxU32)a->imm & 0xFFFFu);
         default: return NULL;

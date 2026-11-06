@@ -302,7 +302,7 @@ static SnxA64Flow decode(SnxU32 word, SnxU64 features, SnxA64Insn* insn) {
     }
     if (snx_ir_ldst_handles(insn->op) || snx_ir_fpu_handles(insn->op) || snx_ir_vec_handles(insn->op))
         return insn->flow;
-    if (snx_ir_int_handles(insn->op) && !(insn->feature & ~(SnxU64)SNX_A64_TARGET_SWITCH)) return insn->flow;
+    if (snx_ir_int_handles(insn->op) && !(insn->feature & ~snx_a64_features(features))) return insn->flow;
     return SNX_A64_FLOW_UNDEF;
 }
 

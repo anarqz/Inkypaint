@@ -101,6 +101,7 @@ int stub_ok(SvcObj* o, IpcCtx* c) {
     return -1;
 }
 int quiet_ok(SvcObj* o, IpcCtx* c) { return stub_ok(o, c); }
+int ipc_unknown(SvcObj* o, IpcCtx* c) { (void)o; (void)c; return 1; }
 void svc_register(const char* name, SvcCtor ctor) {
     (void)name;
     (void)ctor;
@@ -893,6 +894,21 @@ static void test_am_command_replies(void) {
     CHECK(nn_am_service_IApplicationFunctions_CreateCacheStorage(NULL, 0, 0, 0, &media, &required) == 0);
     CHECK(media == 1 && required == 0);
     CHECK(nn_am_service_IApplicationFunctions_NotifyRunning(NULL, &running) == 0 && running == 1);
+    u16 value320 = 0xffff;
+    u8 value321 = 0xff;
+    CHECK(nn_am_service_IApplicationFunctions_Unknown320(NULL, &value320) == 0 && value320 == 0);
+    CHECK(nn_am_service_IApplicationFunctions_Unknown321(NULL, &value321) == 0 && value321 == 0);
+    SvcObj* controller = NULL;
+    CHECK(nn_am_service_IApplicationProxy_GetGraphicsScaleController(NULL, &controller) == 0 && controller);
+    IpcCtx ctx = {0}; ctx.cmd = 10;
+    CHECK(controller->dispatch(controller, &ctx) == 0);
+    CHECK(ctx.out_size == 12 && snx_ld_le32(ctx.out) == 10);
+    CHECK(snx_ld_le32(ctx.out + 4) == 0 && snx_ld_le32(ctx.out + 8) == 0);
+    svcobj_unref(controller);
+    SvcObj* opaque = NULL;
+    CHECK(nn_am_service_IApplicationProxy_GetSwitch2Proxy40(NULL, &opaque) == 0 && opaque);
+    CHECK(opaque->dispatch(opaque, &ctx) != 0);
+    svcobj_unref(opaque);
 }
 
 int main(void) {
@@ -915,6 +931,24 @@ int main(void) {
     test_lock_event();
     test_cpu_boost();
     test_am_command_replies();
+    /* Both generations must return a real proxy object through generated IPC dispatch. */
+    for (u32 command = 0; command <= 10; command += 10) {
+        SvcObj* service = new_appletoe();
+        IpcCtx ctx = {0};
+        u8 reserved[8] = {0};
+        ctx.raw = reserved;
+        ctx.raw_size = sizeof reserved;
+        ctx.cmd = command;
+        ctx.has_pid = 1;
+        ctx.pid = 1;
+        ctx.ncopy = 1;
+        ctx.copy_h[0] = H_CUR_PROC;
+        CHECK(service->dispatch(service, &ctx) == 0);
+        CHECK(ctx.nout_objs == 1 && ctx.out_objs[0] != NULL);
+        CHECK(!strcmp(ctx.out_objs[0]->name, "nn::am::service::IApplicationProxy"));
+        svcobj_unref(ctx.out_objs[0]);
+        svcobj_unref(service);
+    }
     test_applets();
     CHECK(test_objects == 0 && test_kobjs == 0);
     test_messages();

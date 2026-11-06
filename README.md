@@ -6,7 +6,7 @@ as a base, and online multiplayer via either LAN! (GRID0 ZeroTier) or a proper N
 Windows, Linux, and Apple silicon Macs! the launcher handles extracting your game, recompiling it, settings,
 mods, and signing into GRID0+.
 
-this is specifically for **Splatoon 3 11.3.0**. other games and other updates aren't supported.
+Splatoon 3 support targets **11.3.0**. **Splatoon Raiders support is experimental**: both launchers accept an already decrypted ExeFS/RomFS folder, without decryption keys. Compilation is working; gameplay is still being brought up. See [Raiders development](docs/RAIDERS.md) for the current limits.
 
 dlc is optional! once the game is prepared, go to **Game Files → DLC (optional)** and install your own
 Expansion Pass packages, one at a time. no extra recompile needed. dlc gameplay hasn't been tested yet.

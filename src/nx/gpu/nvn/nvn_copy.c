@@ -43,6 +43,7 @@ static int tex_plane(const NvnTexture* t, const NvnView* v, TexPlane* p) {
     nvn_tex_layout(&t->d, &l);
     u32 w = t->d.width >> level ? t->d.width >> level : 1;
     u32 h = t->d.height >> level ? t->d.height >> level : 1;
+    nvn_tex_view_extent(&t->d, v && (v->set & NVN_VIEW_FORMAT) ? v->format : t->d.format, &w, &h);
     p->bpb = (u32)bpb;
     p->wb = (w + (u32)p->bw - 1) / (u32)p->bw * (u32)bpb;
     p->rows = (h + (u32)p->bhp - 1) / (u32)p->bhp;
@@ -278,6 +279,7 @@ static void copy_texture_texture(const NvnPCopyT2T* r, const NvnTexture* s, cons
         launch(&o);
     }
 }
+
 /* n bytes between buffers, as lines of up to 64 KiB */
 static void copy_buffer_buffer(u64 src, u64 dst, u64 n) {
     const u32 line = 1u << 16;
@@ -383,6 +385,7 @@ typedef struct {
    runtime can't lay it out */
 static int texel_copy(u64 t, u64 v, u64 region, i64 row, i64 image, TexelCopy* x, u64* span) {
     *x = (TexelCopy){0};
+    if (row < 0 || image < 0) return 0; /* negative pitches have no supported GPU-copy representation */
     memcpy(&x->t, GP(t), sizeof x->t);
     memcpy(&x->r.r, GP(region), sizeof x->r.r);
     if (v) {
@@ -394,9 +397,15 @@ static int texel_copy(u64 t, u64 v, u64 region, i64 row, i64 image, TexelCopy* x
     u64 width = ((u64)x->r.r.width + (u64)p.bw - 1) / (u64)p.bw * p.bpb;
     u64 lines = ((u64)x->r.r.height + (u64)p.bhp - 1) / (u64)p.bhp;
     u64 depth = x->r.r.depth > 0 ? (u64)x->r.r.depth : 1;
-    x->stride[0] = row ? row : (i64)width;
-    x->stride[1] = image ? image : x->stride[0] * (i64)lines;
-    *span = (u64)x->stride[1] * (depth - 1) + (u64)x->stride[0] * (lines - 1) + width;
+    u64 pitch = row ? (u64)row : width;
+    if (pitch > INT64_MAX || (!image && lines > (u64)INT64_MAX / pitch)) return 0;
+    u64 slice = image ? (u64)image : pitch * lines;
+    if (lines - 1 > (UINT64_MAX - width) / pitch) return 0;
+    u64 last_slice = pitch * (lines - 1) + width;
+    if (depth - 1 > (UINT64_MAX - last_slice) / slice) return 0;
+    x->stride[0] = (i64)pitch;
+    x->stride[1] = (i64)slice;
+    *span = slice * (depth - 1) + last_slice;
     return 1;
 }
 /* A texel write in flight to the GPU thread: one block, the copy and the source's bytes as they were when the game
@@ -423,6 +432,11 @@ void nvn_write_texels(u64 t, u64 v, u64 region, u64 src, i64 row, i64 image) {
     if (!w) fatal("nvn: out of memory for a texel write's %llu bytes", (unsigned long long)span);
     w->c = x;
     memcpy(w->bytes, GP(src), span); /* the source's whole span, read as the game writes it */
+    u64 calls = __atomic_add_fetch(&g_nvn.copy.write_calls, 1, __ATOMIC_RELAXED);
+    if (calls == 1 || !(calls % 1024))
+        LOG("nvn: texel writes %llu, texture %llx region (%d,%d,%d) %dx%d, %llu bytes\n",
+            (unsigned long long)calls, (unsigned long long)t, x.r.r.xoffset, x.r.r.yoffset,
+            x.r.r.zoffset, x.r.r.width, x.r.r.height, (unsigned long long)span);
     gpu_call(texel_write, w, NULL, 0);
 }
 
@@ -445,6 +459,7 @@ static void texel_read(void* arg) {
     if (g_renderer->stream_end) g_renderer->stream_end();
 }
 void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
+    u64 started = plat_ns();
     TexelRead r;
     u64 span;
     if (!texel_copy(t, v, region, row, image, &r.c, &span)) {
@@ -455,18 +470,46 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
     /* the destination, mapped in the GPU's page table while the copy runs: the GPU writes it, and the CPU's read of
        it lands what the GPU wrote (a readback of host-cached memory the GPU copied into, gpu/vk/owned.c) */
     u64 first = dst & ~0xfffull;
+    if (span > UINT64_MAX - dst || dst + span - first > UINT64_MAX - 0xfff)
+        fatal("nvn: a texel readback's destination span overflows the guest address space");
     u64 size = (dst + span - first + 0xfff) & ~0xfffull;
     u64 va = gmmu_space_alloc(size, 0x1000);
     if (!va) fatal("nvn: no GPU address space left for a texel read of %llu bytes", (unsigned long long)span);
     gmmu_space_map(va, first, size);
     r.c.r.buffer = va + (dst - first);
+    u64 mapped = plat_ns();
     pm_lock(&g_nvn.copy.read_lock);
     if (!g_nvn.copy.read_syncpt) g_nvn.copy.read_syncpt = syncpt_alloc();
     r.syncpt = g_nvn.copy.read_syncpt;
     u32 value = syncpt_promise(r.syncpt, 1);
     gpu_call(texel_read, &r, NULL, 0);
     pm_unlock(&g_nvn.copy.read_lock);
+    u64 wait_started = plat_ns();
     syncpt_wait(g_nvn.copy.read_syncpt, value, -1);
-    gmmu_space_unmap(va, size);
+    u64 waited = plat_ns() - wait_started;
+    /* Free also unmaps: a separate unmap repeats the page-table invalidation for every tiny readback. */
     gmmu_space_free(va, size);
+    u64 finished = plat_ns();
+    __atomic_add_fetch(&g_nvn.copy.read_map_ns, mapped - started, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_nvn.copy.read_queue_ns, wait_started - mapped, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_nvn.copy.read_free_ns, finished - wait_started - waited, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_nvn.copy.read_bytes, span, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_nvn.copy.read_ns, plat_ns() - started, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_nvn.copy.read_wait_ns, waited, __ATOMIC_RELAXED);
+    u64 calls = __atomic_add_fetch(&g_nvn.copy.read_calls, 1, __ATOMIC_RELAXED);
+    if (calls == 1 || !(calls % 1024)) {
+        LOG("nvn: texel readbacks %llu calls, %llu bytes, %.3f s in calls, %.3f s waiting for GPU; last %dx%d format %#x\n",
+            (unsigned long long)calls,
+            (unsigned long long)__atomic_load_n(&g_nvn.copy.read_bytes, __ATOMIC_RELAXED),
+            (double)__atomic_load_n(&g_nvn.copy.read_ns, __ATOMIC_RELAXED) / 1e9,
+            (double)__atomic_load_n(&g_nvn.copy.read_wait_ns, __ATOMIC_RELAXED) / 1e9,
+            r.c.r.r.width, r.c.r.r.height, r.c.t.d.format);
+        LOG("nvn: readback phases mapping %.3f s, queueing %.3f s, cleanup %.3f s\n",
+            (double)__atomic_load_n(&g_nvn.copy.read_map_ns, __ATOMIC_RELAXED) / 1e9,
+            (double)__atomic_load_n(&g_nvn.copy.read_queue_ns, __ATOMIC_RELAXED) / 1e9,
+            (double)__atomic_load_n(&g_nvn.copy.read_free_ns, __ATOMIC_RELAXED) / 1e9);
+        LOG("nvn: last readback texture %llx region (%d,%d,%d), destination %llx\n",
+            (unsigned long long)t, r.c.r.r.xoffset, r.c.r.r.yoffset, r.c.r.r.zoffset,
+            (unsigned long long)dst);
+    }
 }

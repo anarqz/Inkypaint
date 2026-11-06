@@ -23,14 +23,17 @@ QString GamePaths::appData() {
 }
 QString GamePaths::defaultData() { return QDir(appData()).filePath(QStringLiteral("data")); }
 QString GamePaths::logs() { return QDir(appData()).filePath(QStringLiteral("logs")); }
-QString GamePaths::work() const { return QDir(data).filePath(QStringLiteral("work/splatoon3")); }
+QString GamePaths::work() const {
+    if (!sourceFolder.isEmpty()) return sourceFolder;
+    return QDir(data).filePath(raiders() ? QStringLiteral("work/raiders") : QStringLiteral("work/splatoon3"));
+}
 QString GamePaths::recompiled() const { return QDir(data).filePath(QStringLiteral("recompiled")); }
-QString GamePaths::gameDir() const { return QDir(recompiled()).filePath(Game::titleID); }
-QString GamePaths::executable() const { return QDir(gameDir()).filePath(Game::titleID + exe); }
-QString GamePaths::settings() const { return QDir(gameDir()).filePath(Game::titleID + QStringLiteral(".ini")); }
-QString GamePaths::gameLog() const { return QDir(gameDir()).filePath(Game::titleID + QStringLiteral(".log")); }
+QString GamePaths::gameDir() const { return QDir(recompiled()).filePath(titleID); }
+QString GamePaths::executable() const { return QDir(gameDir()).filePath(titleID + exe); }
+QString GamePaths::settings() const { return QDir(gameDir()).filePath(titleID + QStringLiteral(".ini")); }
+QString GamePaths::gameLog() const { return QDir(gameDir()).filePath(titleID + QStringLiteral(".log")); }
 bool GamePaths::isExtracted() const {
-    return QFileInfo::exists(QDir(work()).filePath(QStringLiteral("exefs/main"))) &&
+    return QFileInfo(QDir(work()).filePath(QStringLiteral("exefs/main"))).isFile() &&
            QFileInfo(QDir(work()).filePath(QStringLiteral("romfs"))).isDir();
 }
 bool GamePaths::isPrepared() const {

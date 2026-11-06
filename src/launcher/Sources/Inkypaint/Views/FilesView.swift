@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -7,6 +8,7 @@ import UniformTypeIdentifiers
 /// is ready, where it is and what can be done with it.
 struct FilesView: View {
     @Environment(AppModel.self) private var model
+    @State private var folderError: String?
 
     var body: some View {
         ScrollView {
@@ -16,10 +18,12 @@ struct FilesView: View {
                     PrepareProgress()
                 } else if model.isPrepared {
                     ReadyCard()
+                } else if model.paths.isRaiders {
+                    raidersSetup
                 } else {
                     SetupSteps()
                 }
-                if model.isPrepared && model.preparer.phase == .idle {
+                if model.isPrepared && !model.paths.isRaiders && model.preparer.phase == .idle {
                     OptionalDlcCard()
                 }
             }
@@ -34,15 +38,37 @@ struct FilesView: View {
         }
     }
 
+    private var raidersSetup: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Decrypted Raiders folder").font(.headline)
+                Text(model.paths.work.abbreviatedPath).textSelection(.enabled)
+                Button("Choose folder…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.allowsMultipleSelection = false
+                    if panel.runModal() == .OK, let url = panel.url {
+                        folderError = model.useDecryptedFolder(url) ? nil : "Choose the folder containing exefs/main and the romfs directory."
+                    }
+                }
+                if let folderError { Text(folderError).foregroundStyle(.red) }
+                Button("Prepare Splatoon Raiders") { model.requestPrepare() }
+                    .disabled(!model.paths.isExtracted)
+            }
+        }
+    }
+
     private var hero: some View {
         HStack(alignment: .center, spacing: 16) {
             SplatMark(splat: .burst, color: Ink.purple, size: 74, angle: -12)
                 .overlay { Image(systemName: "externaldrive.fill").font(.title2).foregroundStyle(.white) }
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.isPrepared ? "Splatoon 3 is ready" : "Set up Splatoon 3")
+                Text(model.isPrepared ? "\(model.paths.name) is ready" : "Set up \(model.paths.name)")
                     .font(.inkTitle(30))
                 Text(model.isPrepared
                      ? "Recompiled for Apple silicon, from your own copy of the game."
+                     : model.paths.isRaiders ? "Choose an already decrypted folder containing exefs and romfs. No decryption keys are needed."
                      : "inkypaint turns your copy of the game into an app for this Mac. You need the game, its 11.3.0 update and your console's keys.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -392,7 +418,7 @@ private struct ReadyCard: View {
         VStack(alignment: .leading, spacing: 14) {
             GlassCard(tint: Ink.lime) {
                 VStack(alignment: .leading, spacing: 12) {
-                    LabeledContent("Game", value: "\(Game.name) \(Game.version)")
+                    LabeledContent("Game", value: "\(model.paths.name) \(model.paths.version)")
                     LabeledContent("Data folder") {
                         Text(model.paths.data.abbreviatedPath).font(.callout.monospaced()).lineLimit(1)
                             .truncationMode(.middle)
@@ -407,7 +433,7 @@ private struct ReadyCard: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Recompile").font(.headline)
-                    Text("After an update of inkypaint that changes how games are translated, the game is recompiled from its extraction. About 25 minutes.")
+                    Text("After an update of inkypaint that changes how games are translated, recompile the game from its extraction. Compilation time depends on the game and your computer.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Button("Recompile…") { confirmRecompile = true }.buttonStyle(.glass)
@@ -424,7 +450,7 @@ private struct ReadyCard: View {
         .fileImporter(isPresented: $choosingData, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result { model.useDataFolder(url) }
         }
-        .confirmationDialog("Recompile Splatoon 3?", isPresented: $confirmRecompile) {
+        .confirmationDialog("Recompile \(model.paths.name)?", isPresented: $confirmRecompile) {
             Button("Recompile") { model.requestPrepare() }
         } message: {
             Text("The game can't be played until it finishes.")

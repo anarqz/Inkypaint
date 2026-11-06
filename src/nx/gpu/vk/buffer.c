@@ -2237,12 +2237,11 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
     vk_mem_track(m);
     if (copy_stats_on()) g_copy_owned += len;
     /* copies happen outside rendering passes: this one into a buffer no draw has seen, in front of an open pass */
-    int out = vk_render_out(NULL, NULL);
+    vk_render_end();
     VkBufferCopy r = {so, 0, len};
     rec_CmdCopyBuffer(vk_cmd(), sb, b, 1, &r);
     copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                  VK_ACCESS_2_MEMORY_READ_BIT);
-    if (out) vk_render_unhoist();
     drop_own(i);
     e->own = 1;
     e->buf = b;
@@ -2540,11 +2539,6 @@ int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off) {
    that way, each a copy of its range into staging and a GPU copy of the result over it */
 int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     return buf_get(gva, len, buf, off, 0, align, IN_TRY);
-}
-u64 vk_buf_content(u64 gva, u64 len) {
-    if (!g_vbi || !len || len > 0xFFFFFFFFull) return 0;
-    u32 i = g_vbi[vb_slot(gva, (u32)len)].idx;
-    return i && g_vb[i].epoch == g_vk_epoch ? g_vb[i].cid : 0;
 }
 
 /* Windows: guest ranges that storage buffers with no size of their own (a bare address in a program's constant buffer,

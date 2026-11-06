@@ -23,7 +23,7 @@
 #define FRIEND_IMAGE_WAIT_MS    1500
 
 /* ============================================================ IServiceCreator */
-static void service_destroy(SvcObj* o) { kobj_unref(&((FriendService*)o->data)->done->o); }
+static void service_destroy(SvcObj* o) { kobj_unref(kobj_at(((FriendService*)o->data)->done)); }
 static int nn_friends_detail_ipc_IServiceCreator_CreateFriendService(SvcObj* self, SvcObj** service) {
     SvcObj* o = nn_friends_detail_ipc_IFriendService_new_data(g_hle.friends.services, g_hle.friends.service_next,
                                                               "friend services");
@@ -31,7 +31,7 @@ static int nn_friends_detail_ipc_IServiceCreator_CreateFriendService(SvcObj* sel
     (void)self;
     /* signaled from the start too: an asynchronous call's session asks for it first, then makes its one call */
     f->done = owned_event("friend completion");
-    f->done->signaled = 1;
+    kevent_signal(kev(f->done));
     o->destroy = service_destroy;
     *service = o;
     R_SUCCEED();
@@ -52,7 +52,7 @@ static int nn_friends_detail_ipc_IServiceCreator_CreateDaemonSuspendSessionServi
 /* every command's end: the SDK's asynchronous calls wait for the event before they read a result, and never
    signalling it left Splatoon 3 waiting forever, never asking for the list (Citrosis, after citron-nextendo) */
 static int done(SvcObj* self, int rc) {
-    kevent_signal(((FriendService*)self->data)->done);
+    kevent_signal(kev(((FriendService*)self->data)->done));
     return rc;
 }
 static int nn_friends_detail_ipc_IFriendService_GetCompletionEvent(SvcObj* self, u32* event) {

@@ -599,10 +599,10 @@ SvcObj* new_time_user(void) {
 /* The network clock already uses host time. Complete immediately, as Citrosis does, but keep the same event
    across GetFinishNotificationEvent, StartTask and Cancel so a waiter observes each operation. */
 static void ntc_destroy(SvcObj* self) {
-    kobj_unref(&((TimeObj*)self->data)->finished->o);
+    kobj_unref(kobj_at(((TimeObj*)self->data)->finished));
 }
 static int nn_ntc_detail_service_IEnsureNetworkClockAvailabilityService_StartTask(SvcObj* self) {
-    kevent_signal(((TimeObj*)self->data)->finished);
+    kevent_signal(kev(((TimeObj*)self->data)->finished));
     R_SUCCEED();
 }
 static int nn_ntc_detail_service_IEnsureNetworkClockAvailabilityService_GetFinishNotificationEvent(
@@ -611,7 +611,7 @@ static int nn_ntc_detail_service_IEnsureNetworkClockAvailabilityService_GetFinis
     R_SUCCEED();
 }
 static int nn_ntc_detail_service_IEnsureNetworkClockAvailabilityService_Cancel(SvcObj* self) {
-    kevent_clear(((TimeObj*)self->data)->finished);
+    kevent_clear(kev(((TimeObj*)self->data)->finished));
     R_SUCCEED();
 }
 static int nn_ntc_detail_service_IEnsureNetworkClockAvailabilityService_GetServerTime(SvcObj* self, i64* time) {

@@ -14,6 +14,7 @@ type nn::pdm::ApplicationPlayStatistics = bytes<0x18, 8>;
 
 interface nn::am::service::IApplicationProxyService is appletOE {
     [0] OpenApplicationProxy(pid, handle<copy, process> process) -> object<nn::am::service::IApplicationProxy> proxy;
+    [10] OpenApplicationProxy2(pid, handle<copy, process> process) -> object<nn::am::service::IApplicationProxy> proxy;
 }
 # 350 opens a system application's proxy, an IApplicationProxy as appletOE's is. The other proxies are the system
 # applets'
@@ -31,6 +32,9 @@ interface nn::am::service::IApplicationProxy {
     [10] GetProcessWindingController() -> object<nn::am::service::IProcessWindingController> controller;
     [11] GetLibraryAppletCreator() -> object<nn::am::service::ILibraryAppletCreator> creator;
     [20] GetApplicationFunctions() -> object<nn::am::service::IApplicationFunctions> functions;
+    # UNCONFIRMED: command 40's interface name and operations; Raiders retains the returned object at boot.
+    [40] GetSwitch2Proxy40() -> object<nn::am::service::IUnconfirmedSwitch2Proxy40> proxy;
+    [60] GetGraphicsScaleController() -> object<nn::am::service::IGraphicsScaleController> controller;
     [1000] GetDebugFunctions() -> object<nn::am::service::IDebugFunctions> functions;
 }
 
@@ -83,6 +87,13 @@ interface nn::am::service::ILockAccessor {
     [2] Unlock();
     [3] GetEvent() -> handle<copy, event> event;
     [4] IsLocked() -> b8 is_locked;
+}
+
+# UNCONFIRMED: placeholder name, not a claimed Nintendo interface. Unknown operations fail explicitly.
+@fallback(ipc_unknown) interface nn::am::service::IUnconfirmedSwitch2Proxy40 {}
+# The name follows Eglantine's reconstruction; the SDK consumes a 12-byte command-10 reply.
+interface nn::am::service::IGraphicsScaleController {
+    [10] GetCurrentGraphicsScale() -> (u32 scale, u32 unknown1, u32 unknown2);
 }
 
 interface nn::am::service::ISelfController {
@@ -155,6 +166,9 @@ interface nn::am::service::IApplicationFunctions {
     # 14.0.0+, its signature read from its name
     [37] GetLimitedApplicationLicenseUpgradableEvent() -> handle<copy, event> event;
     [40] NotifyRunning() -> b8 became_running;
+    # UNCONFIRMED: meanings unknown. Widths are consumed by SDK 21 and match Eglantine's boot implementation.
+    [320] Unknown320() -> u16 value;
+    [321] Unknown321() -> u8 value;
     [50] GetPseudoDeviceId() -> nn::util::Uuid id;
     @stub [60] SetMediaPlaybackStateForApplication(b8 playing);
     @stub [66] InitializeGamePlayRecording(u64 size, handle<copy, transfer_memory> transfer_memory);

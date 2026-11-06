@@ -231,7 +231,7 @@ final class ModsModel {
         }
         // the code the game was recompiled with, against the code mods played now (GRID0+'s included)
         needsRecompile = paths.isPrepared
-            && ModFiles.stamp(dir, off: off) != ModFiles.recorded(paths.gameDir.appendingPathComponent("\(Game.titleID).abi"))
+            && ModFiles.stamp(dir, off: off) != ModFiles.recorded(paths.gameDir.appendingPathComponent("\(paths.titleID).abi"))
     }
 
     func setOn(_ name: String, _ on: Bool, _ paths: GamePaths, _ settings: GameSettings) {

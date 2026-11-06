@@ -150,7 +150,8 @@ static int case_value(const Image* m, const Switch* s, u32 item, i32* out) {
             *out = (i32)v;
             return 1;
         }
-        if ((x & 0xfc000000) == 0x14000000 || (x & 0xfffffc1f) == 0xd65f0000) { /* b, ret: the default */
+        if ((x & 0xfc000000) == 0x14000000 || (x & 0xfffffc1f) == 0xd65f0000 ||
+            x == 0xd65f0bff || x == 0xd65f0fff) { /* b, ret, retaa, retab: the default */
             if (!s->has_default) return 0;
             *out = (i32)s->fallback;
             return 1;

@@ -7,6 +7,7 @@
 
    A draw reads the 3D engine's registers for its state. Signed viewport scales and coordinate swizzles map the
    guest's position. Window-origin bit 4 controls triangle facing independently of that mapping. */
+#include "nx/runtime/inkypaint_display.h"
 #include "common/utilities/bits.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,6 +124,7 @@ void vk_render_end_at(const char* file, int line) {
     vk_query_pass_end(cb); /* a query begun in the pass ends in it */
     rec_CmdEndRendering(cb);
     vk_gpuprof_pass_end(cb);
+    vk_rtdump_pass_end(g_rp.rt, g_rp.n, g_rp.zt);
 }
 /* the load op of an attachment s: its contents don't matter when they are undefined (never drawn, or new memory
    over it: surface.c vk_rt_reload) or discarded with nothing written since. undefined: s's layout before the pass */
@@ -1929,6 +1931,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 LOG_LIMIT(1, "vulkan: a draw samples a target it renders to (read as empty)\n");
         } else
             view = vk_tex_bind_view(t, want, x->tic, x->tsc, num);
+        vk_rtdump_tex(stage, i, x->t, view ? t : NULL);
         const Surf* sampled = view ? t : NULL; /* the texture whose own view is bound, for the sampler */
         if (scaled && sampled && (sampled->sw != sampled->w || sampled->sh != sampled->h))
             *scaled |= 1ull << i;
@@ -3473,8 +3476,20 @@ retry:
     u32 sub = g_vk.props.limits.viewportSubPixelBits < g_vk.props.limits.subPixelPrecisionBits
                   ? g_vk.props.limits.viewportSubPixelBits
                   : g_vk.props.limits.subPixelPrecisionBits; /* the points' nudge below */
+    float ui_x = 1, ui_y = 1;
+    int ui = g_rp.rt[0] && g_rp.rt[0]->f.vk == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+             g_rp.rt[0]->w >= 1280 && g_rp.rt[0]->w * 9 == g_rp.rt[0]->h * 16 &&
+             inkypaint_display_ui_scale(vs ? vs->hash : 0, &ui_x, &ui_y);
     for (u32 i = 0; i < viewports; i++) {
         viewport[i] = vk_viewport_from(&ds->dyn, &ds->vp, i);
+        if (ui) {
+            float cx = viewport[i].x + viewport[i].width * .5f;
+            float cy = viewport[i].y + viewport[i].height * .5f;
+            viewport[i].width *= ui_x;
+            viewport[i].height *= ui_y;
+            viewport[i].x = cx - viewport[i].width * .5f;
+            viewport[i].y = cy - viewport[i].height * .5f;
+        }
         /* A point a pixel wide covers the pixel its window position falls in on the console (OpenGL's aliased point
            rule), so one exactly on a pixel border goes to the pixel after it. Vulkan covers the pixels whose center is
            in the point's square, and leaves a center on its edge to the device: RADV takes the pixel before. One game
@@ -3641,6 +3656,7 @@ retry:
         rec_CmdBindTransformFeedbackBuffersEXT(cb, 0, xcount, xbuf, xoff, xsize);
         rec_CmdBeginTransformFeedbackEXT(cb, 0, xcount, from, counter_offs);
     }
+    vk_rtdump_draw(vs ? vs->hash : 0, fs ? fs->hash : 0);
     pred_begin(cb, o->pred);
     if (dc->indirect) {
         if (indexed) rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);

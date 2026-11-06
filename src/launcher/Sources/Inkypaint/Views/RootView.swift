@@ -9,6 +9,11 @@ struct RootView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: Binding<Pane?>(get: { model.pane == .keyboardInput || model.pane == .controllerInput ? .settings : model.pane }, set: { if let pane = $0 { model.pane = pane } })) {
+                Picker("Game", selection: Binding(get: { model.paths.titleID }, set: { model.selectGame($0) })) {
+                    Text("Splatoon 3").tag(Game.titleID)
+                    Text("Splatoon Raiders").tag("0400380020056000")
+                }
+                .disabled(model.isPlaying || model.preparer.isRunning)
                 ForEach(Pane.allCases.filter { $0 != .keyboardInput && $0 != .controllerInput }) { pane in
                     Label(pane.title, systemImage: pane.symbol)
                         .badge(badge(pane))

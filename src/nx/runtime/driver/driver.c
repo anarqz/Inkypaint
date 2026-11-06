@@ -941,7 +941,7 @@ static int play_dump_at(const char* input, const SnxPaths* paths, unsigned flags
     if (flags & INSTALL_DLC) {
         SnxU64 title, game;
         if (out || nupdates || !dump || !snx_is_file(dump) ||
-            snx_extract_title(dump, paths, &title, &game, NULL)) {
+            snx_extract_title(dump, paths, &title, &game, NULL, NULL)) {
             snx_error("--install-dlc requires a DLC container, without --out or --update");
             goto done;
         }
@@ -1173,7 +1173,7 @@ addon:
                 snx_title_text(addon, text);
                 made = snx_format("system/archives/%s.romfs", text);
                 marker = snx_format("%s.extracting", base);
-                rc = extract_game(command, source, NULL, data, made, marker, paths);
+                rc = extract_game(command, source, NULL, data, made, marker, paths, 0);
                 free(made);
                 free(marker);
             } else if (!rc && extract)

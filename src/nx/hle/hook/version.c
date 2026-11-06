@@ -36,6 +36,8 @@ static u32 label(const u8* p, const u8* end, const char* lib) {
     q += n + 1;
     if ((size_t)(end - q) < libn + 1 || memcmp(q, lib, libn) || q[libn] != '-') return 0;
     q += libn + 1;
+    /* SDK 21's nnSdk label carries the build platform before its numeric version. */
+    if (!strcmp(lib, "nnSdk") && (size_t)(end - q) >= 8 && !memcmp(q, "Generic_", 8)) q += 8;
     for (i = 0; i < 3; i++) {
         size_t digits = part(q, end, &v[i]);
         if (!digits) return 0;

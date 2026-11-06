@@ -69,7 +69,7 @@ Item {
                 prominent: true
                 large: true
                 tint: Theme.purple
-                text: "Set Up Splatoon 3"
+                text: "Set Up " + app.gameName
                 iconText: "⬇"
                 onClicked: app.pane = "files"
             }

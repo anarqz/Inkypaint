@@ -14,8 +14,9 @@ PageScroll {
     readonly property bool showProgress: prep.running || prep.phase !== "idle" || downloading
 
     Hero {
-        title: app.prepared ? "Splatoon 3 is ready" : "Set up Splatoon 3"
+        title: app.prepared ? app.gameName + " is ready" : "Set up " + app.gameName
         subtitle: app.prepared ? "Recompiled for this PC, from your own copy of the game."
+                               : app.raiders ? "Choose your decrypted folder containing exefs and romfs. No encryption keys are needed."
                                : "inkypaint turns your copy of the game into an app for this PC. You need the game, its 11.3.0 update and your console's keys."
         glyph: "▤"
     }
@@ -26,7 +27,18 @@ PageScroll {
         Layout.fillWidth: true
         spacing: 14
 
+        GlassCard {
+            visible: app.raiders
+            Layout.fillWidth: true
+            ColumnLayout {
+                width: parent.width
+                InkText { text: "Decrypted game folder"; kind: "title" }
+                InkText { text: app.sourceFolder || "Select the folder containing exefs/main and romfs."; kind: "secondary"; Layout.fillWidth: true }
+                InkButton { text: "Choose Raiders Folder…"; onClicked: decryptedDialog.open() }
+            }
+        }
         DropArea { // files or folders dropped anywhere on the steps
+            visible: !app.raiders
             Layout.fillWidth: true
             implicitHeight: steps.implicitHeight
             onDropped: (drop) => { for (const u of drop.urls) app.sources.take(u.toString()) }
@@ -81,14 +93,14 @@ PageScroll {
             InkButton {
                 prominent: true
                 large: true
-                text: "Prepare Splatoon 3"
+                text: "Prepare " + app.gameName
                 iconText: "✦"
-                enabled: (app.sources.complete || app.extracted) && app.setupStep === "idle"
+                enabled: ((!app.raiders && app.sources.complete) || app.extracted) && app.setupStep === "idle"
                 onClicked: app.requestPrepare()
             }
-            InkButton { text: "Find in a Folder…"; anchors.verticalCenter: parent.verticalCenter; onClicked: scanDialog.open() }
+            InkButton { visible: !app.raiders; text: "Find in a Folder…"; anchors.verticalCenter: parent.verticalCenter; onClicked: scanDialog.open() }
         }
-        InkText { text: "Most of an hour on a typical PC, and 13 GB of disk. The PC stays usable meanwhile. Drop the files here, or a folder that holds them."; kind: "caption"; Layout.fillWidth: true }
+        InkText { text: app.raiders ? "The first compile can take a long time. Progress and compiler details appear here once it starts." : "Most of an hour on a typical PC, and 13 GB of disk. The PC stays usable meanwhile. Drop the files here, or a folder that holds them."; kind: "caption"; Layout.fillWidth: true }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder; Layout.topMargin: 6; Layout.bottomMargin: 6 }
         InkText { text: "Prepared the game already?"; kind: "headline" }
         InkText { text: "Choose its data folder to play it from here."; kind: "secondary"; Layout.fillWidth: true }
@@ -155,7 +167,7 @@ PageScroll {
                         visible: prep.phase === "done"
                         prominent: true
                         tint: Theme.lime
-                        text: "Play Splatoon 3"
+                        text: "Play " + app.gameName
                         iconText: "▶"
                         onClicked: { prep.reset(); app.refresh(); app.pane = "play" }
                     }
@@ -270,6 +282,11 @@ PageScroll {
         onAccepted: app.sources.setSlot(page.slot, selectedFile.toString())
     }
     FolderDialog {
+        id: decryptedDialog
+        title: "Choose the decrypted Raiders folder"
+        onAccepted: page.dataMessage = app.useDecryptedFolder(selectedFolder.toString()) ? "" : "That folder must contain exefs/main and romfs."
+    }
+    FolderDialog {
         id: scanDialog
         title: "Choose the folder that holds the game and the keys"
         onAccepted: app.sources.scan(selectedFolder.toString())
@@ -286,7 +303,7 @@ PageScroll {
         id: confirmRecompile
         anchors.centerIn: Overlay.overlay
         modal: true
-        title: "Recompile Splatoon 3?"
+        title: "Recompile " + app.gameName + "?"
         standardButtons: Dialog.Ok | Dialog.Cancel
         InkText { text: "The game can't be played until it finishes."; color: "#222" }
         onAccepted: app.requestPrepare()

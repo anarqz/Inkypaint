@@ -293,6 +293,22 @@ int main(void) {
     pthread_t h, h2;
     kernel_init();
 
+    /* Raiders' NPDM allows application cores 0..5. A worker pinned to core 5
+       must hold that core, and a second worker must actually wait behind it. */
+    reset();
+    g_hle.svcmem.core_mask = 0x3f;
+    KThread* fifth = thread(0, 44, 5, 0x20);
+    KThread* fifth_waiter = thread(1, 45, 5, 0x20);
+    core_enter(fifth);
+    CHECK(on_core(fifth) == 5, "worker on core 5 instead held %d", on_core(fifth));
+    pthread_create(&h, NULL, enter_body, fifth_waiter);
+    CHECK(settle(fifth_waiter, -2) == -2, "second core-5 worker did not wait");
+    core_leave(fifth);
+    pthread_join(h, NULL);
+    CHECK(on_core(fifth_waiter) == 5, "core-5 waiter was given %d", on_core(fifth_waiter));
+    core_leave(fifth_waiter);
+    g_hle.svcmem.core_mask = 7;
+
     /* a ready thread behind a holder it wouldn't preempt runs on an idle core of its mask, at once. Whatever is
        expected to return at once runs on a host thread too, so a scheduler that blocks it fails here instead of
        hanging the test: the cleanup lets it through */

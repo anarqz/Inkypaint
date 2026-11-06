@@ -731,6 +731,13 @@ int main(void) {
                   gr64(w.at[0] + 8 + offsetof(NvnPBindProgram, st) + NVN_SHADER_STAGE_VERTEX * sizeof(NvnStage)) ==
                       0x41e0c0000ull,
               "with g_mem 0 a bind records the program's stages");
+        pr.magic = NVN_PROGRAM_AMPERE_MAGIC;
+        memcpy(host + 0x200, &pr, sizeof pr);
+        nvn_CommandBufferBeginRecording(&cpu, cbn);
+        nvn_CommandBufferBindProgram(&cpu, cbn, prog, 0x1f);
+        walk(nvn_CommandBufferEndRecording(&cpu, cbn), &w);
+        check(w.n == 1 && (gr32(w.at[0] + 8) & NVN_BIND_PROGRAM_AMPERE),
+              "native program ISA is retained in the deferred bind record");
         g_mem = base;
         g_pool_memory = 0x10000;
     }

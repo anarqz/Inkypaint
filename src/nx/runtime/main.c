@@ -4,6 +4,7 @@
    order they depend on each other, the shaders made before the game draws (prepare_wait), the game's main thread;
    then the frontend's loop at the display's rate until the run ends, saving what outlives it */
 #include "nx/runtime/main.h"
+#include "nx/loader/platform.h"
 #include "nx/runtime/maintenance.h"
 #include "nx/runtime/inkypaint_display.h"
 #include "nx/runtime/inkypaint_graphics.h"
@@ -565,7 +566,7 @@ static void read_npdm(void) {
             highest = cap >> 10 & 63;
             min_core = cap >> 16 & 255;
             max_core = cap >> 24 & 255;
-            if (highest > lowest || min_core > max_core || max_core >= NCORES) {
+            if (highest > lowest || min_core > max_core || max_core >= snx_nx_core_count(g_hle.kernel.title_id)) {
                 WARN("npdm: its thread capability %08x is not one the kernel takes, the defaults apply\n", cap);
                 break;
             }
@@ -642,6 +643,7 @@ static void frontend_loop(void) {
     int frames = 0, stalls = 0, rate_frames = 0;
     while (!g_quit) {
         int shown, paused;
+        u64 phase = plat_ns();
         SNX_ZONE(z_frontend, "frontend tick");
         video_poll();
         options_tv_mode_update();
@@ -1165,6 +1167,7 @@ int snx_main(int argc, char** argv) {
 
     fs_init(keys, title_keys); /* the npdm is read through it, and mem_init's layout comes before */
     npdm_layout(); /* the address space type's layout, before mem_init sizes its blocks in it */
+    if (snx_nx_is_switch2(g_hle.kernel.title_id)) mem_layout_switch2();
     free(keys);
     free(title_keys);
     keys = title_keys = NULL;
@@ -1175,7 +1178,10 @@ int snx_main(int argc, char** argv) {
     mem_init();
     if (!g_settings.memory_fit_mode) { /* Auto, before the game allocates: what the process holds is the runtime's */
         SnxU64 available = 0, footprint = snx_footprint();
-        mem_fit(snx_memory_available(&available) && footprint, available, footprint);
+        /* An unavailable footprint is zero, which mem_fit_budget already handles with its minimum overhead.
+           Do not discard a valid host-availability measurement and bypass fitting in that case. */
+        int measured = snx_memory_available(&available);
+        mem_fit(measured, available, footprint);
     }
     kernel_init();
     dispatch_init();

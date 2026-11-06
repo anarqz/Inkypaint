@@ -128,6 +128,20 @@ static void layout_fixed(const char* which) {
               which, (unsigned long long)g_layout.base);
 }
 
+void mem_layout_switch2(void) {
+    /* The reference emulator uses a 16 GiB heap for the 12 GiB platform.
+       Preserve this reservation's alias/code regions and move the stack/TLS
+       together; accepting a small host tier here would overlap regions. */
+    u64 heap_end = g_layout.heap + 16 * GIB;
+    u64 kernel_size = g_layout.kern_end - g_layout.kern;
+    if (heap_end < g_layout.heap || heap_end + g_layout.stack_size + kernel_size > g_layout.end)
+        fatal("Switch 2 needs an address-space reservation large enough for its 16 GiB heap");
+    g_layout.heap_size = 16 * GIB;
+    g_layout.stack = heap_end;
+    g_layout.kern = heap_end + g_layout.stack_size;
+    g_layout.kern_end = g_layout.kern + kernel_size;
+}
+
 /* The 36-bit layout of a 64-bit application built before 2.0, the NPDM's address space type 1 (Eden's
    "AddressSpace64BitDeprecated", Ryujinx's of the same name, the bit_width 36 entries of their
    k_address_space_info): the console's 64 GiB, the code region at a fixed 128 MiB (no ASLR moves it), the stack
@@ -1132,7 +1146,7 @@ void mem_query(u64 addr, MemBlock* out) {
 u64 mem_mapped_run(u64 addr, u64 size) {
     u64 end, lo, lim = addr, run, gen;
     u32 i;
-    int mine = !t_mem.held; /* a crash report's queries come from the thread that holds the lock */
+    int mine;
     if (!size) return 0;
     i = MEM_RUN_SLOT(addr);
     if (__atomic_load_n(&g_unmap_gen, __ATOMIC_ACQUIRE) == t_mem.runs.gen && addr >= t_mem.runs.lo[i] &&
@@ -1140,7 +1154,7 @@ u64 mem_mapped_run(u64 addr, u64 size) {
         return size;
     /* after the kept runs: each thread-local is a call on macOS (_tlv_get_addr), on a path taken millions of times a
        second. A crash report's queries come from the thread that holds the lock */
-    mine = !t_mem_held;
+    mine = !t_mem.held;
     if (mine) mem_lock();
     gen = __atomic_load_n(&g_unmap_gen, __ATOMIC_RELAXED);
     if (!g_nblk)

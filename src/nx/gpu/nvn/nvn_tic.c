@@ -124,6 +124,7 @@ int nvn_tic_encode(const NvnTexture* t, const NvnView* v, int image, u32 api, u3
     const TicFormat f = nvn_format(format);
     if (!f.word) return 0;
     nvn_tex_layout(&t->d, &l);
+    nvn_tex_view_extent(&t->d, format, &w, &h);
     /* the channels: the view's, else the texture's, else R G B A */
     if (v && (v->set & NVN_VIEW_SWIZZLE))
         for (i = 0; i < 4; i++) sw[i] = v->swizzle[i];

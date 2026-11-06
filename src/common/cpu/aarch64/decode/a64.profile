@@ -38,6 +38,9 @@ feature EL1
 
 # The Switch's Cortex-A57: Armv8.0 with the CRC32 and Cryptographic Extensions
 target switch v8.0 FEAT_CRC32 FEAT_AES FEAT_PMULL FEAT_SHA1 FEAT_SHA256
+# Switch 2 Cortex-A78C extensions represented by this decoder (Arm TRM 101430). Pointer authentication
+# uses the EL1-disabled model: PAC/AUT preserve pointers and authenticated branches retain their control flow.
+target switch2 v8.0 FEAT_CRC32 FEAT_AES FEAT_PMULL FEAT_SHA1 FEAT_SHA256 FEAT_LSE FEAT_RDM FEAT_FP16 FEAT_DotProd FEAT_PAuth FEAT_LRCPC FEAT_FlagM FEAT_LOR FEAT_PAN FEAT_UAO FEAT_RAS FEAT_SSBS
 # every feature the decoder knows
 target max *
 
