@@ -369,7 +369,41 @@ static void check_samplers(void) {
     check(s.wrap_u == 3 && s.wrap_v == 4 && s.wrap_p == 5, "border, clamp, mirror once to edge", 0);
 }
 
+/* a frame and its upscale, as a tensor-core upscaler's stand-in pairs them (tic_upscale_pair): 2D block linear images
+   of one format at two addresses, the second wider; not two of different formats, a pitch one, a narrower one,
+   one with layers, a multisampled one or one with no address */
+static void tic_2d(u32* tic, u32 format, u64 address, u32 w, u32 h) {
+    memset(tic, 0, 32);
+    tic[0] = format;
+    tic[1] = (u32)address;
+    tic[2] = (u32)(address >> 32) | 3u << 21;
+    tic[4] = (w - 1) | 1u << 23;
+    tic[5] = h - 1;
+}
+static void check_upscale_pairs(void) {
+    u32 in[8], out[8];
+    tic_2d(in, 0x24, 0x500000000ull, 1280, 720);
+    tic_2d(out, 0x24, 0x510000000ull, 1920, 1080);
+    check(tic_upscale_pair(in, out), "a 720p frame and its 1080p upscale", 0);
+    check(!tic_upscale_pair(out, in), "the larger image as the input", 0);
+    out[0] = 0x1d;
+    check(!tic_upscale_pair(in, out), "two formats", 0);
+    out[0] = 0x24;
+    out[2] = (out[2] & ~(7u << 21)) | 2u << 21;
+    check(!tic_upscale_pair(in, out), "a pitch linear output", 0);
+    tic_2d(out, 0x24, 0x510000000ull, 1920, 1080);
+    out[4] = (out[4] & ~(0xFu << 23)) | 5u << 23;
+    out[5] |= 1u << 16;
+    check(!tic_upscale_pair(in, out), "an output of two layers", 0);
+    tic_2d(out, 0x24, 0x510000000ull, 1920, 1080);
+    out[7] = 1u << 8;
+    check(!tic_upscale_pair(in, out), "a multisampled output", 0);
+    tic_2d(out, 0x24, 0, 1920, 1080);
+    check(!tic_upscale_pair(in, out), "an output with no address", 0);
+}
+
 int main(void) {
+    check_upscale_pairs();
     check_formats();
     check_rt_formats();
     check_targets();

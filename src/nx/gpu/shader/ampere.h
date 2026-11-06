@@ -9,6 +9,7 @@ extern "C" {
 typedef struct {
     uint32_t bytes, source_bytes, texture_buffer, high_uniform_registers;
     uint32_t error_offset;
+    uint32_t tensor; /* refused for its tensor core matrix multiplies (HMMA), which the lowering doesn't emulate */
     char error[256];
 } ShAmpereInfo;
 /* Lower a bounded native instruction window to an 80-byte Maxwell header and

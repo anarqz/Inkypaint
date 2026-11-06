@@ -898,11 +898,18 @@ static void clear_texture(NvnDraw* d, u64 payload) {
 
 /* An NVN2 compute program's bank 0 from 0x10, as its layout orders it: the uniform buffers' and then the storage
    buffers' {address, size} (from the tables at 0x210 and 0x310), then the handles of its textures and images (from
-   bank 2), each in binding order. The 16-byte header before them stays zero: no program was seen reading it */
+   bank 2), each in binding order. The 16-byte header before them stays zero: no program was seen reading it. A
+   layout whose buffers' places aren't known gets only its handles, and the renderer runs none of it
+   (DispatchState.bank0_partial) */
 static void nvn2_bank0(DispatchState* x, u32 layout) {
     u32 at = 0x10, i;
-    for (i = 0; i < NVN2_LAYOUT_UBO(layout); i++, at += 16) memcpy(x->bank0 + at, x->bank0 + 0x210 + 16 * i, 16);
-    for (i = 0; i < NVN2_LAYOUT_SSBO(layout); i++, at += 16) memcpy(x->bank0 + at, x->bank0 + 0x310 + 16 * i, 16);
+    x->bank0_partial = !NVN2_LAYOUT_BUFFERS(layout);
+    if (!x->bank0_partial) {
+        for (i = 0; i < NVN2_LAYOUT_UBO(layout); i++, at += 16) memcpy(x->bank0 + at, x->bank0 + 0x210 + 16 * i, 16);
+        for (i = 0; i < NVN2_LAYOUT_SSBO(layout); i++, at += 16)
+            memcpy(x->bank0 + at, x->bank0 + 0x310 + 16 * i, 16);
+    }
+    at = NVN2_LAYOUT_HANDLES(layout);
     for (i = 0; i < NVN2_LAYOUT_TEX(layout); i++, at += 8) memcpy(x->bank0 + at, x->bank2 + C2_TEX + 8 * i, 8);
     for (i = 0; i < NVN2_LAYOUT_IMG(layout); i++, at += 8) memcpy(x->bank0 + at, x->bank2 + C2_IMG + 8 * i, 8);
 }
@@ -921,6 +928,7 @@ static void dispatch(NvnDraw* d, u64 payload) {
         snx_st_le32(d->dx.bank0 + 0x204, g[1]);
         snx_st_le32(d->dx.bank0 + 0x208, g[2]);
     }
+    d->dx.bank0_partial = 0;
     if (d->cs_layout) nvn2_bank0(&d->dx, d->cs_layout);
     g_renderer->dispatch(&d->dx);
 }

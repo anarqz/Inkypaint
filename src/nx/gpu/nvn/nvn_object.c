@@ -1545,22 +1545,27 @@ void nvn_ProgramFinalize(CPU* c, u64 p) {
    0xb2 its storage buffers, 0xb3 its textures, 0xb6 its images, and the u16 at 0xba bank 0's bytes, which they
    fill after a 16-byte header: the buffers' {address, size} 16 bytes each, then the handles 8 bytes each. Every
    program seen holds that sum, from (0, 1, 0, 0) at 0x20 to (12, 8, 6, 0) at 0x180; the shaders read their
-   storage buffers, texture and image handles there. 0 when the section's numbers don't add up or don't fit the
-   runtime's banks (nvn_draw.c's dispatch builds the table from them) */
+   storage buffers, texture and image handles there. A program whose bank 0 is larger (one game's tensor upscaler:
+   3 storage buffers, 1 texture and 2 images in 0xa8 bytes, its handles at 0x90 to 0xa8) still ends with its
+   handles, but where its buffers go isn't known: its layout says so, and the renderer runs no such program. 0 when
+   the numbers don't fit the runtime's banks (nvn_draw.c's dispatch builds the table from them) */
 static u32 nvn2_compute_layout(u64 control) {
     const u8* c = GP(control);
     u32 ubo = c[0xb1], ssbo = c[0xb2], tex = c[0xb3], img = c[0xb6], bytes = gr16(control + 0xba);
+    u32 handles = bytes - 8 * (tex + img), packed = 0x10 + 16 * (ubo + ssbo);
     if (c[0xb4] || c[0xb5])
         LOG_LIMIT(4, "nvn: NVN2 compute program with %u separate textures and %u samplers: bank 0 holds only its "
                      "buffers, textures and images\n", c[0xb4], c[0xb5]);
-    if (bytes != 0x10 + 16 * (ubo + ssbo) + 8 * (tex + img) || ubo > NVN2_LAYOUT_MAX_UBO ||
-        ssbo > NVN2_LAYOUT_MAX_SSBO || tex > NVN2_LAYOUT_MAX_TEX || img > NVN2_LAYOUT_MAX_IMG ||
-        bytes > NVN2_LAYOUT_END) {
+    if (bytes < packed + 8 * (tex + img) || ubo > NVN2_LAYOUT_MAX_UBO || ssbo > NVN2_LAYOUT_MAX_SSBO ||
+        tex > NVN2_LAYOUT_MAX_TEX || img > NVN2_LAYOUT_MAX_IMG || bytes > NVN2_LAYOUT_END) {
         LOG_LIMIT(4, "nvn: NVN2 compute bank 0 of %#x bytes for %u uniform buffers, %u storage buffers, %u textures "
                      "and %u images is not one the runtime builds\n", bytes, ubo, ssbo, tex, img);
         return 0;
     }
-    return ubo | ssbo << 8 | tex << 16 | img << 24;
+    if (handles != packed)
+        LOG_LIMIT(4, "nvn: NVN2 compute bank 0 of %#x bytes for %u uniform buffers, %u storage buffers, %u textures "
+                     "and %u images: its buffers' places are not known\n", bytes, ubo, ssbo, tex, img);
+    return NVN2_LAYOUT(ubo, ssbo, tex, img, handles, handles == packed);
 }
 static int stage_nvn2(NvnProgram* o, u64 data, u64 control) {
     u32 instructions = gr32(control + 0x38), constants = gr32(control + 0x40), size = gr32(control + 0x44);

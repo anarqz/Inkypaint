@@ -197,14 +197,20 @@ typedef struct {
     u32 off;
     u16 cb, cb_size;
 } NvnStage;
-/* An NVN2 compute stage has no header to skip: its off holds the program's bank 0 layout instead, the counts of its
-   uniform buffers, storage buffers, textures and images in bytes 0 to 3 (0: none built). Bank 0 holds them from
-   0x10 on, below the runtime's tables at 0x200 (the grid) to 0x410, and the handles come from bank 2's 32 textures
-   and 9 images */
-#define NVN2_LAYOUT_UBO(l)   ((l) & 0xffu)
-#define NVN2_LAYOUT_SSBO(l)  ((l) >> 8 & 0xffu)
-#define NVN2_LAYOUT_TEX(l)   ((l) >> 16 & 0xffu)
-#define NVN2_LAYOUT_IMG(l)   ((l) >> 24 & 0xffu)
+/* An NVN2 compute stage has no header to skip: its off holds the program's bank 0 layout instead (0: none built):
+   the counts of its uniform buffers, storage buffers, textures and images, the bank 0 offset its handles start at,
+   and whether its buffers' places are known (they are, from 0x10, when the handles follow them directly). Bank 0
+   holds them from 0x10 on, below the runtime's tables at 0x200 (the grid) to 0x410, and the handles come from bank
+   2's 32 textures and 9 images */
+#define NVN2_LAYOUT_UBO(l)     ((l) & 0x1fu)
+#define NVN2_LAYOUT_SSBO(l)    ((l) >> 5 & 0x1fu)
+#define NVN2_LAYOUT_TEX(l)     ((l) >> 10 & 0x3fu)
+#define NVN2_LAYOUT_IMG(l)     ((l) >> 16 & 0xfu)
+#define NVN2_LAYOUT_HANDLES(l) (((l) >> 20 & 0x7fu) * 8)
+#define NVN2_LAYOUT_BUFFERS(l) ((l) >> 27 & 1u)
+#define NVN2_LAYOUT(ubo, ssbo, tex, img, handles, buffers)                                                           \
+    ((u32)(ubo) | (u32)(ssbo) << 5 | (u32)(tex) << 10 | (u32)(img) << 16 | (u32)(handles) / 8 << 20 |             \
+     (u32)(buffers) << 27)
 #define NVN2_LAYOUT_MAX_UBO  16u
 #define NVN2_LAYOUT_MAX_SSBO 16u
 #define NVN2_LAYOUT_MAX_TEX  32u

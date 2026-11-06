@@ -509,7 +509,7 @@ static void test_nvn2_compute_bank0(void) {
     bind_compute_buffer(OP_BIND_UBO, 1, 0x4f0020000ull, 0x200);
     bind_compute_buffer(OP_BIND_SSBO, 0, 0x4f0030000ull, 0x340);
 
-    bind_compute(1, 1u | 1u << 8 | 32u << 16);
+    bind_compute(1, NVN2_LAYOUT(1, 1, 32, 0, 0x30, 1));
     run_dispatch();
     check(g_dispatched.tex_bank == 0, "NVN2 compute: texture bank %u, expected 0", g_dispatched.tex_bank);
     check(bank0_u64(0x10) == 0x4f0010000ull && snx_ld_le32(g_dispatched.bank0 + 0x18) == 0x100,
@@ -521,7 +521,7 @@ static void test_nvn2_compute_bank0(void) {
           "NVN2 compute: textures 0 and 31 at 0x30 and 0x128 are %#llx and %#llx",
           (unsigned long long)bank0_u64(0x30), (unsigned long long)bank0_u64(0x128));
 
-    bind_compute(1, 2u | 3u << 16 | 2u << 24);
+    bind_compute(1, NVN2_LAYOUT(2, 0, 3, 2, 0x30, 1));
     run_dispatch();
     check(bank0_u64(0x20) == 0x4f0020000ull, "NVN2 compute: uniform buffer 1 at 0x20 is %#llx",
           (unsigned long long)bank0_u64(0x20));
@@ -530,14 +530,25 @@ static void test_nvn2_compute_bank0(void) {
           "NVN2 compute: handles at 0x30 to 0x50 are %#llx %#llx %#llx %#llx", (unsigned long long)bank0_u64(0x30),
           (unsigned long long)bank0_u64(0x40), (unsigned long long)bank0_u64(0x48),
           (unsigned long long)bank0_u64(0x50));
-    check(g_dispatched.code == 0x40000, "NVN2 compute: code at %#llx, expected 0x40000 (off is the layout)",
-          (unsigned long long)g_dispatched.code);
+    check(g_dispatched.code == 0x40000 && !g_dispatched.bank0_partial,
+          "NVN2 compute: code at %#llx, expected 0x40000 (off is the layout)", (unsigned long long)g_dispatched.code);
+
+    /* a tensor upscaler's 0xa8 bytes for 3 storage buffers, 1 texture and 2 images: its handles at 0x90 to 0xa8,
+       its buffers placed nowhere, and the dispatch marked so the renderer runs no translation of it */
+    memset(d.dx.bank0 + 0x10, 0, 0x1f0);
+    bind_compute(1, NVN2_LAYOUT(0, 3, 1, 2, 0x90, 0));
+    run_dispatch();
+    check(g_dispatched.bank0_partial && bank0_u64(0x90) == 0x1000 && bank0_u64(0x98) == 0x2000 &&
+              bank0_u64(0xa0) == 0x2001 && bank0_u64(0x10) == 0,
+          "NVN2 compute, buffers unplaced: partial %u, handles at 0x90 to 0xa0 %#llx %#llx %#llx, 0x10 %#llx",
+          g_dispatched.bank0_partial, (unsigned long long)bank0_u64(0x90), (unsigned long long)bank0_u64(0x98),
+          (unsigned long long)bank0_u64(0xa0), (unsigned long long)bank0_u64(0x10));
 
     memset(d.dx.bank0 + 0x10, 0, 0x1f0);
     bind_compute(0, 0x80);
     run_dispatch();
     static const u8 zero[0x1f0] = {0};
-    check(g_dispatched.tex_bank == 2 && g_dispatched.code == 0x40080 && !memcmp(g_dispatched.bank0 + 0x10, zero, 0x1f0),
+    check(g_dispatched.tex_bank == 2 && !g_dispatched.bank0_partial && g_dispatched.code == 0x40080 && !memcmp(g_dispatched.bank0 + 0x10, zero, 0x1f0),
           "Maxwell compute: texture bank %u, code %#llx, bank 0 below 0x200 untouched", g_dispatched.tex_bank,
           (unsigned long long)g_dispatched.code);
     g_none.dispatch = NULL;

@@ -378,6 +378,7 @@ typedef struct {
     u32 tex_max, smp_max;   /* the highest index of each pool */
     u32 smp_mode;           /* the sampler index mode (0: the handle's sampler index) */
     u32 tex_bank;           /* the constant buffer bound textures' and images' handles are read from */
+    u32 bank0_partial;      /* bank 0 has the program's handles but not its buffers: run no translation of it */
     u8 bank0[DS_INLINE_BANK0], bank2[DS_INLINE_BANK2]; /* the inline blocks, as DsInline's for a stage */
     /* an indirect dispatch: the GPU reads the grid, three 32-bit counts, at this GPU address (grid is ignored), and
        puts them in the inline bank 0 at 0x200 too, where NVN's programs read the dispatch size. 0: grid */

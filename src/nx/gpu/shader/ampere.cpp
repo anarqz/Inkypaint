@@ -46,6 +46,7 @@ int shader_ampere_lower(const uint8_t* source, uint32_t source_size, uint32_t so
         if (!lowered) {
             std::snprintf(info->error, sizeof info->error, "%.*s", int(lowered.error.size()), lowered.error.data());
             info->error_offset = lowered.error_offset;
+            info->tensor = lowered.error.rfind("native matrix multiply (", 0) == 0;
             return 0;
         }
         /* Task/mesh shared-memory pseudo-ops require a frontend extension.

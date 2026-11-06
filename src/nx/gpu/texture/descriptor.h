@@ -43,6 +43,21 @@ static inline void tic_decode(const u32* tic, TicFields* f) {
     f->max_level = (tic[7] >> 4) & 0xF;
 }
 
+/* Whether the textures of the headers from and to are a frame and its upscale, which a tensor-core upscaler's
+   stand-in blits one into the other (vk_compute_upscale_stand_in): both one-layer 2D block linear images in memory,
+   of the same format, the second wider. The rule follows GRID0 Eglantine's KeplerCompute::UpscaleInsteadOfNativeProgram
+   (src/video_core/engines/kepler_compute.cpp), Copyright 2026 Eden Emulator Project, GPL-3.0-or-later */
+static inline int tic_upscale_pair(const u32* from, const u32* to) {
+    TicFields a, b;
+    tic_decode(from, &a);
+    tic_decode(to, &b);
+    int a2d = a.type == 1 || a.type == 7 || (a.type == 5 && a.depth == 1);
+    int b2d = b.type == 1 || b.type == 7 || (b.type == 5 && b.depth == 1);
+    return a2d && b2d && (a.format & 0x7f) == (b.format & 0x7f) && a.address && b.address && a.address != b.address &&
+           (a.header == 3 || a.header == 4) && (b.header == 3 || b.header == 4) && b.width > a.width && !a.msaa &&
+           !b.msaa;
+}
+
 typedef struct {
     u32 wrap_u, wrap_v, wrap_p; /* 0 repeat, 1 mirrored repeat, 2 clamp to edge, 3 border, 4 clamp, 5-7 mirror once */
     u32 compare, compare_op;    /* compare_op: a VkCompareOp */

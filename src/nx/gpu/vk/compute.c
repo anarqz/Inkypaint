@@ -18,6 +18,7 @@
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/shader/shader.h"
 #include "nx/gpu/shader/ampere.h"
+#include "nx/gpu/texture/descriptor.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
@@ -805,13 +806,15 @@ static int cs_code_unchanged(u64 pa, u32 len, u64 gw, u32 wseen) {
 }
 /* Both the initial translation and format specialization use the same bounded program. Returns the bytes of guest
    memory it read from pa */
-static u32 cs_read_code(u64 pa, u8* dst, int ampere, u32 texture_bank) {
+static u32 cs_read_code(u64 pa, u8* dst, int ampere, u32 texture_bank, int* tensor) {
+    if (tensor) *tensor = 0;
     if (ampere) {
         u8* native = malloc(0x10000);
         if (!native) return 0;
         gmem_read_code(pa, native, 0x10000);
         ShAmpereInfo info;
         int ok = shader_ampere_lower(native, 0x10000, 0, dst, 0x10000 + 80, &info);
+        if (!ok && tensor) *tensor = (int)info.tensor;
         if (ok && info.texture_buffer != ~0u && info.texture_buffer != texture_bank) {
             snprintf(info.error, sizeof info.error, "native bound texture bank %u differs from supplied bank %u",
                      info.texture_buffer, texture_bank);
@@ -919,6 +922,50 @@ static void res_unref_all(VkOwnRes** made, int n) {
         }
 }
 
+/* A stand-in for a tensor-core upscaler the lowering refuses (its HMMA matrix multiplies): the frame it reads
+   blitted into the image it writes, bilinear, on the GPU. It is not the game's upscaler, only a plain scale of its
+   input, so the output has no reconstruction or sharpening. The pair is the texture handle at bank 0 + 0x90 and
+   the image handle at + 0xa0 (one game's), else the first two handles from 0x80 to 0x11c that form one
+   (tic_upscale_pair): GRID0 Eglantine's KeplerCompute::UpscaleInsteadOfNativeProgram, Copyright 2026 Eden Emulator
+   Project, GPL-3.0-or-later. 0 when none does or the blit can't be done: the dispatch is skipped, writing nothing */
+static int cs_upscale_stand_in(const DispatchState* d) {
+    u32 tic_in[8], tic_out[8], from = 0, to = 0;
+    if (d->cb_inline[0] != DS_CB_BANK0 || !d->tex_pool) return 0;
+    const u8* b0 = d->bank0;
+    /* the TIC entry a handle at off names, when it is in the pool */
+    #define CS_HANDLE_TIC(off, tic)                                                                                  \
+        (snx_ld_le32(b0 + (off)) && (snx_ld_le32(b0 + (off)) & 0xFFFFF) <= d->tex_max &&                             \
+         (vk_gmem_words(d->tex_pool + (snx_ld_le32(b0 + (off)) & 0xFFFFF) * 32ull, (tic), 8), 1))
+    if (CS_HANDLE_TIC(0x90, tic_in) && CS_HANDLE_TIC(0xa0, tic_out) && tic_upscale_pair(tic_in, tic_out))
+        from = 0x90, to = 0xa0;
+    for (u32 a = 0x80; a < 0x120 && !from; a += 4) {
+        if (!CS_HANDLE_TIC(a, tic_in)) continue;
+        for (u32 b = a + 4; b < 0x120; b += 4)
+            if (CS_HANDLE_TIC(b, tic_out) && tic_upscale_pair(tic_in, tic_out)) {
+                from = a, to = b;
+                break;
+            }
+    }
+    #undef CS_HANDLE_TIC
+    if (!from) {
+        LOG_LIMIT(4, "vulkan: Ampere compute %llx: a tensor-core program with no frame and upscale in its handles "
+                     "(skipped)\n", (unsigned long long)d->code);
+        return 0;
+    }
+    Surf* src = vk_tex_from_tic(tic_in);
+    Surf* dst = src ? vk_tex_from_tic_storage(tic_out) : NULL;
+    if (!vk_surf_upscale(src, dst)) {
+        LOG_LIMIT(4, "vulkan: Ampere compute %llx: the upscale stand-in's blit of formats %08x to %08x can't be done "
+                     "(skipped)\n", (unsigned long long)d->code, tic_in[0], tic_out[0]);
+        return 0;
+    }
+    LOG_LIMIT(1, "vulkan: Ampere compute %llx: a tensor-core upscaler, stood in for by a bilinear blit of bank 0 "
+                 "+%#x (%ux%u) into +%#x (%ux%u), not the game's upscaler\n", (unsigned long long)d->code, from,
+              src->w, src->h, to, dst->w, dst->h);
+    g_vk_dispatches++;
+    return 1;
+}
+
 void vk_dispatch(const DispatchState* d) {
     u32 gx = d->grid[0], gy = d->grid[1], gz = d->grid[2], lx = d->block[0], ly = d->block[1], lz = d->block[2],
         shm = d->shared;
@@ -990,8 +1037,18 @@ void vk_dispatch(const DispatchState* d) {
         CsKey unkeyed = {0};
         u32 wseen = vk_ww_now();
         u64 gw = gpu_mem_generation(); /* both before the bytes are read */
-        u32 code_len = cs_read_code(pa, code_buf, d->ampere, d->tex_bank), reach;
-        if (!code_len) { g_cs_skips[CS_SKIP_UNTRANSLATED]++; return; }
+        int tensor;
+        u32 code_len = cs_read_code(pa, code_buf, d->ampere, d->tex_bank, &tensor), reach;
+        if (!code_len) {
+            if (!tensor || !cs_upscale_stand_in(d)) g_cs_skips[CS_SKIP_UNTRANSLATED]++;
+            return;
+        }
+        if (d->bank0_partial) { /* its buffers aren't where its program reads them */
+            LOG_LIMIT(4, "vulkan: Ampere compute %llx: its storage buffers' places in bank 0 are not known (skipped)\n",
+                      (unsigned long long)pa);
+            g_cs_skips[CS_SKIP_UNTRANSLATED]++;
+            return;
+        }
         /* the program's own bytes, which its translation reaches: what follows it in the window can change freely */
         vk_shader_hash(code_buf, sizeof code_buf, &reach, cs_cb_read);
         if (!d->ampere && reach > 80 && reach - 80 < code_len) code_len = reach - 80;
@@ -1060,7 +1117,7 @@ void vk_dispatch(const DispatchState* d) {
             p->keyed->si.tex_rect_mask != ck.tex_rect ||
             memcmp(p->keyed->si.tex_query_hint, ck.query, sizeof ck.query) != 0) {
             static u8 keyed_code[0x10000 + 80];
-            if (!cs_read_code(pa, keyed_code, d->ampere, d->tex_bank)) return;
+            if (!cs_read_code(pa, keyed_code, d->ampere, d->tex_bank, NULL)) return;
             p->keyed = cs_pipe(keyed_code, lx, ly, lz, shm, ck);
         }
         p = p->keyed;
