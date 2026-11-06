@@ -632,35 +632,30 @@ static void put64(NvnDraw* d, u8* block, u32 size, u32 off, u64 v) {
     snx_st_le64(block + off, v);
     inl_wrote(d, block + off, 8);
 }
-/* Bank 24, the root table a stage's push constants load, is read as bank 17 (the Ampere lowering: Maxwell has 18
-   banks), which is also uniform buffer 14. A buffer bound there wins, as in GRID0 Eglantine's buffer_cache.h (Copyright
-   2026 Eden Emulator Project, GPL-3.0-or-later); the root table comes back when it is unbound */
+/* Bank 24 is root table 0, which every graphics stage's shaders read: Raiders pushes only the vertex stage's table
+   and its fragment shaders read bank 24 too. It is read as bank 17 (the Ampere lowering: Maxwell has 18 banks), which
+   is also uniform buffer 14. A buffer bound there wins, as in GRID0 Eglantine's buffer_cache.h (Copyright 2026 Eden
+   Emulator Project, GPL-3.0-or-later); the root table comes back when it is unbound */
 #define ROOT_SLOT 17
 static void root_slot(NvnDraw* d, int s) {
-    u8 kind = d->bind.cb_addr[s][ROOT_SLOT] || !(d->root_on >> s & 1) ? DS_CB_MEMORY : DS_CB_ROOT;
-    if (d->bind.cb_addr[s][ROOT_SLOT] && d->root_on >> s & 1)
-        LOG_LIMIT(1, "nvn: uniform buffer 14 of a stage with push constants: its shaders read the buffer as bank 24\n");
+    u8 kind = d->bind.cb_addr[s][ROOT_SLOT] || !d->root_on ? DS_CB_MEMORY : DS_CB_ROOT;
+    if (d->bind.cb_addr[s][ROOT_SLOT] && d->root_on)
+        LOG_LIMIT(1, "nvn: uniform buffer 14 bound with push constants: its shaders read the buffer as bank 24\n");
     if (d->bind.cb_inline[s][ROOT_SLOT] != kind) d->bind.cb_inline[s][ROOT_SLOT] = kind, d->dirty |= D_BIND;
 }
-/* Push constants into the root table the stage names (stage & 7). The 3D engine's method 0x504 takes the table in bits
-   0-2 and a byte offset in bits 8-15, and each word written to 0x508 goes to the next 4 bytes; a word past the 256
-   bytes or at an offset not a multiple of 4 is dropped (Eglantine's Maxwell3D::RootTables). A deferred one's bytes
-   are read where they are now, as the GPU reads them when it runs the command. The table's layout and the method's
-   fields are ported from Eglantine's maxwell_3d.cpp (Copyright 2026 Eden Emulator Project, GPL-3.0-or-later) */
+/* Push constants into the root table stage & 7 names. The 3D engine's method 0x504 takes the table in bits 0-2 and a
+   byte offset in bits 8-15, and each word written to 0x508 goes to the next 4 bytes; a word past the 256 bytes or at an
+   offset not a multiple of 4 is dropped. Tables 1 to 7 are banks 25 to 31, which no lowered shader reads. A deferred
+   push's bytes are read where they are now, as the GPU reads them when it runs the command. The tables' layout and
+   the method's fields are ported from Eglantine's maxwell_3d.cpp (Copyright 2026 Eden Emulator Project,
+   GPL-3.0-or-later) */
 static void push_const(NvnDraw* d, u64 payload, u32 size) {
     const NvnPPushConst* r = NVN_OBJ(const NvnPPushConst, payload);
-    u8 words[DS_INLINE_ROOT];
     u32 n = r->defer ? (r->size < DS_INLINE_ROOT ? r->size : DS_INLINE_ROOT) & ~3u : r->size;
-    int s = gfx_stage(r->stage & 7);
-    if (r->defer)
-        gmem_read(r->src, words, n);
-    else if (size < sizeof *r || n > DS_INLINE_ROOT || n > size - sizeof *r)
-        return;
-    else
-        memcpy(words, GP(payload + sizeof *r), n);
-    if (s < 0) {
-        LOG_LIMIT(1, "nvn: push constants for stage %d (root table %d): not given to its shaders\n", r->stage,
-                  r->stage & 7);
+    if (!r->defer && (size < sizeof *r || n > DS_INLINE_ROOT || n > size - sizeof *r)) return;
+    if (r->compute || (r->stage & 7)) {
+        LOG_LIMIT(1, "nvn: %s push constants for root table %d: not given to shaders\n",
+                  r->compute ? "compute" : "graphics", r->stage & 7);
         return;
     }
     if (r->offset & 3) {
@@ -669,10 +664,15 @@ static void push_const(NvnDraw* d, u64 payload, u32 size) {
     }
     if (r->offset >= DS_INLINE_ROOT || !n) return;
     if (n > DS_INLINE_ROOT - r->offset) n = DS_INLINE_ROOT - r->offset;
-    memcpy(d->inl.root[s] + r->offset, words, n);
-    inl_wrote(d, d->inl.root[s] + r->offset, n);
-    d->root_on |= (u8)(1u << s);
-    root_slot(d, s);
+    if (r->defer)
+        gmem_read(r->src, d->inl.root + r->offset, n);
+    else
+        memcpy(d->inl.root + r->offset, GP(payload + sizeof *r), n);
+    inl_wrote(d, d->inl.root + r->offset, n);
+    if (!d->root_on) {
+        d->root_on = 1;
+        for (int s = 0; s < DS_GFX_STAGES; s++) root_slot(d, s);
+    }
 }
 static void bind_buffer(NvnDraw* d, u32 op, const NvnPBindBuf* r) {
     int s = gfx_stage(r->stage);

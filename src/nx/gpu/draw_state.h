@@ -23,8 +23,8 @@
    0x120, separate textures from 0x168 and separate samplers from 0x568 + 8 r, up to 0x968 */
 #define DS_INLINE_BANK0  0x650
 #define DS_INLINE_BANK2  0xA00
-/* a root table: 256 bytes the 3D engine's methods 0x504 and 0x508 load inline, which shaders read as constant bank 24
-   (NVN2's push constants; the Ampere lowering reads bank 24 as bank 17) */
+/* a root table: 256 bytes the 3D engine's methods 0x504 and 0x508 load inline. Table 0 is what every graphics stage's
+   shaders read as constant bank 24 (NVN2's push constants; the Ampere lowering reads bank 24 as bank 17) */
 #define DS_INLINE_ROOT 0x100
 
 /* VkPolygonMode, VkCullModeFlags, VkCompareOp, VkStencilOp, VkBlendOp, VkBlendFactor */
@@ -309,11 +309,11 @@ typedef struct {
     } xfb[4];
 } DsBindings;
 
-/* Constant buffer blocks a front end gives inline (DsBindings.cb_inline): each graphics stage's driver banks and its
-   root table */
+/* Constant buffer blocks a front end gives inline (DsBindings.cb_inline): each graphics stage's driver banks, and the
+   root table every stage shares */
 typedef struct {
     u8 bank0[DS_GFX_STAGES][DS_INLINE_BANK0], bank2[DS_GFX_STAGES][DS_INLINE_BANK2];
-    u8 root[DS_GFX_STAGES][DS_INLINE_ROOT];
+    u8 root[DS_INLINE_ROOT];
 } DsInline;
 
 /* Everything a draw reads but its arguments, written by its owner's front end (a GPU channel's 3D engine registers,
@@ -356,7 +356,7 @@ static inline DsCbBlock ds_cb_block(u32 kind, const u8* bank0, const u8* bank2, 
 /* stage's constant buffer bank as an inline block of ds */
 static inline DsCbBlock ds_cb_inline(const DsState* ds, int stage, u32 bank) {
     u32 k = bank < DS_CBUFS ? ds->bind.cb_inline[stage][bank] : DS_CB_MEMORY;
-    return ds_cb_block(k, ds->inl.bank0[stage], ds->inl.bank2[stage], ds->inl.root[stage]);
+    return ds_cb_block(k, ds->inl.bank0[stage], ds->inl.bank2[stage], ds->inl.root);
 }
 
 /* A compute dispatch, for any front end: everything the renderer reads of it (Renderer.dispatch). Its constant

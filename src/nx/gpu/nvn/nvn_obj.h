@@ -539,12 +539,13 @@ typedef struct {
     i32 op, stage, first, count;
     u64 src;
 } NvnPBindBufs;
-/* PushGraphicsConstants and PushComputeConstants (OP_PUSH_CONST): size bytes at byte offset of the root table that
-   stage names (stage & 7, as the driver writes it), the bytes after the payload. The Deferred calls carry none: the
-   GPU reads size bytes at src as it runs the command (defer 1) */
+/* PushGraphicsConstants and PushComputeConstants (OP_PUSH_CONST, compute 1): size bytes at byte offset of the root
+   table that stage names (stage & 7, as the driver writes it), the bytes after the payload. The Deferred calls carry
+   none: the GPU reads size bytes at src as it runs the command (defer 1) */
 typedef struct {
     i32 stage;
-    u32 offset, size, defer;
+    u32 offset, size;
+    u8 defer, compute, pad[2];
     u64 src;
 } NvnPPushConst;
 /* SetSampleMask: the samples a multisampled draw writes, bit i sample i */

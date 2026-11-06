@@ -360,13 +360,13 @@ static void test_storage_tables(void) {
               "tessellation stage %d: bank 0's tables from 0x110 to 0x610 were written", s);
 }
 
-/* OP_PUSH_CONST: push constants land in the root table of the stage they name (NVN's stage & 7), which that stage's
-   shaders read as bank 24, lowered to bank 17: slot 17 names the inline root block while uniform buffer 14 is unbound.
-   A deferred push reads its words from memory as it is replayed */
+/* OP_PUSH_CONST: push constants for root table 0 (NVN's stage & 7), which every graphics stage's shaders read as bank
+   24, lowered to bank 17: each stage's slot 17 names the inline root block while its uniform buffer 14 is unbound. A
+   deferred push reads its words from memory as it is replayed. Other tables and compute pushes reach no stage */
 #define PUSH 0x5000u
 #define PUSH_DATA 0x5800u
 static DsCbBlock root_block(int s) {
-    return ds_cb_block(d.bind.cb_inline[s][17], d.inl.bank0[s], d.inl.bank2[s], d.inl.root[s]);
+    return ds_cb_block(d.bind.cb_inline[s][17], d.inl.bank0[s], d.inl.bank2[s], d.inl.root);
 }
 static void test_push_constants(void) {
     u8 rec[sizeof(NvnPPushConst) + 16];
@@ -378,31 +378,44 @@ static void test_push_constants(void) {
     for (u32 i = 0; i < 4; i++) snx_st_le32(rec + sizeof r + 4 * i, 0xc0de0000u + i);
     memcpy(g_mem + PUSH, rec, sizeof rec);
     check(nvn_draw_record(&d, OP_PUSH_CONST, PUSH, sizeof rec) == 1, "OP_PUSH_CONST was not taken");
-    DsCbBlock b = root_block(4);
-    check(b.bytes == d.inl.root[4] && b.size == 256, "the fragment stage's slot 17 is its root table");
-    check(ds_inline_word(b, 8) == 0xc0de0000u && ds_inline_word(b, 20) == 0xc0de0003u && ds_inline_word(b, 4) == 0,
-          "the pushed words at byte 8 of the fragment stage's root table: found %#x %#x", ds_inline_word(b, 8),
-          ds_inline_word(b, 20));
-    check(root_block(0).bytes == NULL, "the vertex stage's slot 17 untouched by a fragment push");
-    /* deferred: 8 bytes at PUSH_DATA, read at replay, to the vertex stage at byte 0xf8 */
+    check(root_block(4).bytes == NULL, "a push to root table 1 reaches no stage");
+    r.stage = NVN_SHADER_STAGE_VERTEX;
+    r.compute = 1;
+    memcpy(rec, &r, sizeof r);
+    memcpy(g_mem + PUSH, rec, sizeof rec);
+    nvn_draw_record(&d, OP_PUSH_CONST, PUSH, sizeof rec);
+    check(root_block(0).bytes == NULL, "a compute push reaches no graphics stage");
+    r.compute = 0;
+    memcpy(rec, &r, sizeof r);
+    memcpy(g_mem + PUSH, rec, sizeof rec);
+    nvn_draw_record(&d, OP_PUSH_CONST, PUSH, sizeof rec);
+    for (int s = 0; s < DS_GFX_STAGES; s++) {
+        DsCbBlock b = root_block(s);
+        check(b.bytes == d.inl.root && b.size == 256, "stage %d's slot 17 is root table 0", s);
+        check(ds_inline_word(b, 8) == 0xc0de0000u && ds_inline_word(b, 20) == 0xc0de0003u && ds_inline_word(b, 4) == 0,
+              "stage %d reads the pushed words at byte 8: found %#x %#x", s, ds_inline_word(b, 8),
+              ds_inline_word(b, 20));
+    }
+    /* deferred: the words at PUSH_DATA, read at replay, at byte 0xf8: the third, past 256 bytes, dropped */
     NvnPPushConst q = {.stage = NVN_SHADER_STAGE_VERTEX, .offset = 0xf8, .size = 12, .defer = 1, .src = PUSH_DATA};
     snx_st_le32(g_mem + PUSH_DATA, 0x11u);
     snx_st_le32(g_mem + PUSH_DATA + 4, 0x22u);
     snx_st_le32(g_mem + PUSH_DATA + 8, 0x33u);
     memcpy(g_mem + PUSH, &q, sizeof q);
     check(nvn_draw_record(&d, OP_PUSH_CONST, PUSH, sizeof q) == 1, "deferred OP_PUSH_CONST was not taken");
-    b = root_block(0);
-    check(b.bytes && ds_inline_word(b, 0xf8) == 0x11u && ds_inline_word(b, 0xfc) == 0x22u,
-          "the deferred push's words read from memory at replay, the one past 256 bytes dropped");
+    DsCbBlock b = root_block(4);
+    check(ds_inline_word(b, 0xf8) == 0x11u && ds_inline_word(b, 0xfc) == 0x22u,
+          "the deferred push's words read from memory at replay");
     /* uniform buffer 14 is slot 17: bound, it wins; unbound, the root table comes back */
     NvnPBindBuf u = {.stage = NVN_SHADER_STAGE_FRAGMENT, .index = 14, .address = 0x4f0003000ull, .size = 0x100};
     memcpy(g_mem + PUSH, &u, sizeof u);
     nvn_draw_record(&d, OP_BIND_UBO, PUSH, sizeof u);
     check(root_block(4).bytes == NULL && d.bind.cb_addr[4][17] == u.address, "a bound uniform buffer 14 wins");
+    check(root_block(0).bytes == d.inl.root, "the other stages keep the root table");
     u.size = 0;
     memcpy(g_mem + PUSH, &u, sizeof u);
     nvn_draw_record(&d, OP_BIND_UBO, PUSH, sizeof u);
-    check(root_block(4).bytes == d.inl.root[4], "the root table comes back as uniform buffer 14 is unbound");
+    check(root_block(4).bytes == d.inl.root, "the root table comes back as uniform buffer 14 is unbound");
 }
 
 static int barrier_kinds[3], barrier_count;

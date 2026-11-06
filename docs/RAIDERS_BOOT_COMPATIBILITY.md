@@ -69,13 +69,18 @@ a cached block without invalidation is not equivalent to NVN readback semantics.
   initialization sets it from bit 18 of word +8 of the device. If it is 1, the driver writes the compute method
   0xea6 (header `0xa0012ea6 + (n << 16)`), then the word `stage * 64 + offset / 4 + 0x4c | n << 16`, then the data. If
   it is 0, the driver writes a control entry of `(min(size, 256) & 0x1f8) + 8` bytes (opcode 0x24: stage,
-  offset / 4 and n as bytes, then the data). The runtime counts the control entry. Which path Raiders takes is
-  UNCONFIRMED.
+  offset / 4 and n as bytes, then the data). Word +8 of the device holds its flags (`nvnDeviceGetFlags` is
+  `ldr w0, [x0, #8]`). Raiders sets flags 0, so it takes the control entry, which the runtime counts. Raiders pushes
+  72 bytes for stage 0 here.
 - `...ComputeConstantsDeferred` (d4cfb00): the same as the graphics deferred call, with opcode 0x1f.
-- Shader side: each graphics stage keeps a 256-byte root table, `inl.root`, bound as slot 17 while uniform buffer 14
-  is unbound. The table is the one the pushed stage names, so table = NVN stage. That per-stage mapping is
-  UNCONFIRMED: Eglantine binds table 0 to every stage, and the two agree for vertex pushes. Compute pushes are
-  recorded but do not reach compute shaders, because a dispatch has 8 constant buffer slots. That is UNCONFIRMED
-  and logged.
-- Run: with these calls in place, Raiders ran headless for 90 s with no NVN stop. It went from about 57 frames a second
-  to a 3D scene (2048x1152 targets) at about 2.4 frames a second. The cause of the slow frames was not investigated.
+- Shader side: one 256-byte root table, `inl.root`, which is table 0. Every graphics stage binds it as slot 17 while
+  that stage's uniform buffer 14 is unbound. A probe run showed the evidence: Raiders pushes only stage 0, and both
+  its vertex and fragment shaders read slot 17. Eglantine binds table 0 to every stage too. Tables 1 to 7 would be
+  banks 25 to 31, which the lowering rejects, so pushes to them are logged and dropped. Compute pushes are recorded
+  and logged, and they reach no shader. In 90 s no compute shader read a bank above 7, and a dispatch has 8 slots.
+  How the compute engine exposes its tables to shaders is UNCONFIRMED.
+- Runs: four headless 90 s runs, with no NVN stop. After about 38 s the game leaves a scene at about 57 frames a
+  second for a 3D scene (2048x1152 targets) at about 2.4 frames a second, with frames of 1.7 to 2.8 s. One run, made
+  while each stage still had its own table, ended at 44.7 s with VK_ERROR_DEVICE_LOST in `owned.c`. The cause of the
+  slow frames and of the device loss was not investigated. No screenshot was taken, so the rendered image is not
+  verified.

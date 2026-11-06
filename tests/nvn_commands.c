@@ -811,16 +811,17 @@ int main(void) {
         if (w.n == 6) {
             const NvnPPushConst* r = (const NvnPPushConst*)(const void*)GP(w.at[0] + 8);
             check(w.op[0] == OP_PUSH_CONST && r->stage == 1 && r->offset == 8 && r->size == 4 && !r->defer &&
+                      !r->compute &&
                       snx_ld_le32(GP(w.at[0] + 8 + sizeof *r)) == 0x1000,
                   "the push's table (stage & 7), byte offset (8 bits), size in words and data");
             r = (const NvnPPushConst*)(const void*)GP(w.at[1] + 8);
             check(r->size == 256 && snx_ld_le32(GP(w.at[1] + 8 + sizeof *r + 252)) == 0x1000 + 63,
                   "a push past 256 bytes keeps 256");
             r = (const NvnPPushConst*)(const void*)GP(w.at[2] + 8);
-            check(r->defer && r->stage == 1 && r->offset == 16 && r->size == 32 && r->src == data,
+            check(r->defer && !r->compute && r->stage == 1 && r->offset == 16 && r->size == 32 && r->src == data,
                   "a deferred push keeps the data's address");
             r = (const NvnPPushConst*)(const void*)GP(w.at[4] + 8);
-            check(!r->defer && r->stage == 5 && r->offset == 0x40 && r->size == 20,
+            check(!r->defer && r->compute && r->stage == 5 && r->offset == 0x40 && r->size == 20,
                   "a compute push keeps its stage and offset");
         }
     }
