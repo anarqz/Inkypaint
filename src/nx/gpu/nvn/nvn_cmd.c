@@ -1288,6 +1288,40 @@ void nvn_CommandBufferSetLineWidth(CPU* c, u64 cb, f32 width) {
 void nvn_CommandBufferSetProvokingVertexMode(CPU* c, u64 cb, i32 mode) {
     REC(c, cb, OP_PROVOKING, NvnPProvoking, COST_RECORD)->mode = mode;
 }
+/* The SDK 21.4.4 driver's body is `str w1, [cb, #0x18]; ret`: the mode is a word the driver keeps in the command buffer.
+   The records here do not depend on it, and the object has no spare bytes (NVN_FITS), so the call is only noted */
+void nvn_CommandBufferSetRecordingMode(CPU* c, u64 cb, i32 mode) {
+    (void)c;
+    LOG_LIMIT(4, "nvn: command buffer %llx: recording mode %d\n", (unsigned long long)cb, mode);
+}
+/* SDK 21.4.4 records an 8-byte command (opcode 0x27, the mode at +4) that tells the GPU's queue whether compute may overlap
+   graphics. The host runs them in order, so the hint changes nothing here */
+void nvn_CommandBufferSetComputeOverlapMode(CPU* c, u64 cb, i32 mode) {
+    (void)c;
+    (void)cb;
+    (void)mode;
+}
+/* Variable-rate shading (SDK 21.4.4): a palette of shading rates, the image that picks one per tile and the palette mode.
+   Shading every pixel at the full rate is what a rate of 1x1 gives, so the images come out the same, only slower where
+   the game would have shaded coarser. Ignored */
+void nvn_CommandBufferShadingRateImagePalette(CPU* c, u64 cb, i32 index, i32 n, u64 rates) {
+    (void)c;
+    (void)cb;
+    (void)index;
+    (void)n;
+    (void)rates;
+}
+void nvn_CommandBufferBindShadingRateImage(CPU* c, u64 cb, u64 image, u64 extra) {
+    (void)c;
+    (void)cb;
+    (void)image;
+    (void)extra;
+}
+void nvn_CommandBufferSetShadingRatePaletteMode(CPU* c, u64 cb, i32 mode) {
+    (void)c;
+    (void)cb;
+    (void)mode;
+}
 void nvn_CommandBufferSetSampleMask(CPU* c, u64 cb, i32 mask) {
     REC(c, cb, OP_SAMPLE_MASK, NvnPSampleMask, COST_RECORD)->mask = mask;
 }

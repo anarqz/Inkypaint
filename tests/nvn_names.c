@@ -327,6 +327,11 @@ static void test_command_buffer(void) {
        (rounded up to 2 quarters), every sample shaded */
     nvn_CommandBufferSetLineWidth(NULL, CMDBUF, 3.0f);
     nvn_CommandBufferSetProvokingVertexMode(NULL, CMDBUF, 0);
+    nvn_CommandBufferSetRecordingMode(NULL, CMDBUF, 0);
+    nvn_CommandBufferSetComputeOverlapMode(NULL, CMDBUF, 0);
+    nvn_CommandBufferShadingRateImagePalette(NULL, CMDBUF, 0, 0, 0);
+    nvn_CommandBufferBindShadingRateImage(NULL, CMDBUF, 0, 0);
+    nvn_CommandBufferSetShadingRatePaletteMode(NULL, CMDBUF, 0);
     nvn_CommandBufferSetConservativeRasterEnable(NULL, CMDBUF, 1);
     nvn_CommandBufferSetConservativeRasterDilate(NULL, CMDBUF, 0.3f);
     check(nvn_ProgramInitialize(NULL, PROGRAM, DEVICE), "a program");
