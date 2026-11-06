@@ -121,7 +121,12 @@ Eden's shader stores floats into a storage image. Here the conversion to 8 bits 
 
 - LDR channels and the void-extent color are UNORM16 values rounded to nearest, `(c * 255 + 32767) / 65535`.
   This is what storing `c / 65535` into an RGBA8 image gives.
-- Invalid blocks are the LDR profile's error color, opaque magenta, where Eden's is transparent black.
+- Invalid blocks are transparent black, as Eden makes them. The decoder first used the LDR profile's error color,
+  opaque magenta, and that choice was checked against reference decoders (astcenc and edenprobe's `astcref.c`),
+  not against the console. One game's button icons have rows of all-zero blocks, whose block mode is reserved.
+  Magenta drew them as dotted lines under the icons, where Eden and the game's own screens show nothing. The
+  error color is now transparent black in `astc_decode.glsl` and in the CPU decoder, and HDR partitions take it
+  too. `tests/astc_decode.c` checks an all-zero block.
 - SRGB images use the specification's sRGB decode mode (Khronos Data Format Specification, ASTC chapter,
   "Weight Application"), which Eden does not implement. For R, G and B, LDR endpoints expand to 16 bits as
   `(e << 8) | 0x80` instead of by bit replication (`e * 257`), and the decoded byte is the top 8 bits of the

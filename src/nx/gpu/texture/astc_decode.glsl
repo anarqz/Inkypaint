@@ -34,9 +34,10 @@
 #define QUINT 1u
 #define TRIT 2u
 
-/* the LDR profile's error color, opaque magenta (R in the low byte): illegal blocks, HDR void extents and the
-   texels of HDR partitions. Eden's is transparent black */
-#define ERROR_COLOR 0xFFFF00FFu
+/* the error color, transparent black as Eden's: illegal blocks, HDR void extents and the texels of HDR partitions.
+   The LDR profile's opaque magenta drew one game's all-zero blocks (a reserved block mode) as dotted lines under
+   its button icons, which the console does not show (docs/ASTC.md) */
+#define ERROR_COLOR 0x00000000u
 
 /* the block, and the bit stream being decoded from it, consumed from the low end of x */
 uvec4 blk;

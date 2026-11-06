@@ -10,8 +10,9 @@
    differs from it where Eden's shader and CPU decoder disagree, so that both give the same bytes: a block whose
    mode and weights leave no room for its color data is an error (as in the shader), and texels are converted to
    8 bits the way astc.comp does it (as a UNORM16 value rounded to nearest), in integers. Where Eden decodes HDR
-   endpoints and makes errors transparent black, this follows the LDR profile, as the hardware's decode is taken
-   to: errors and HDR partitions are opaque magenta. */
+   endpoints, this follows the LDR profile, whose blocks it rejects as errors. Errors and HDR partitions are
+   transparent black, as Eden makes errors (the LDR profile's opaque magenta showed where the console shows
+   nothing). */
 #include "astc.h"
 #include <string.h>
 
@@ -616,7 +617,7 @@ static void compute_endpoints(int e0[4], int e1[4], const u32** vals, u32 cem) {
         clamp_byte(e1);
         break;
     default:
-        /* HDR modes 2, 3, 7, 11, 14 and 15: the error color on the partition's texels, as in the LDR profile */
+        /* HDR modes 2, 3, 7, 11, 14 and 15: the error color on the partition's texels, as the LDR profile rejects them */
         break;
     }
 }
@@ -626,9 +627,9 @@ static u32 unorm16_to_8(u32 c) { return (c * 255 + 32767) / 65535; }
 
 static u32 pack(u32 a, u32 r, u32 g, u32 b) { return r | g << 8 | b << 16 | a << 24; }
 
-/* the LDR profile's error color, opaque magenta: illegal blocks, HDR void extents and the texels of HDR
-   partitions */
-#define ERROR_COLOR 0xFFFF00FFu
+/* the error color, transparent black as astc_decode.glsl's and Eden's: illegal blocks, HDR void extents and the
+   texels of HDR partitions */
+#define ERROR_COLOR 0x00000000u
 
 static void fill(u32 out[144], u32 n, u32 rgba) {
     u32 i;
