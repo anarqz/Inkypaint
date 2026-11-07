@@ -575,6 +575,7 @@ void plat_crash_details(void) {
     logf_(0, "\n");
 #endif
 }
+static LONG g_filter_said; /* the foreign crash filter is reported once */
 static u8* g_code_lo;
 static u8* g_code_hi;
 
