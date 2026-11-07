@@ -525,7 +525,9 @@ static int nn_socket_sf_IClient_Poll(SvcObj* self, i32 nfds, i32 timeout, IpcBuf
             }
         }
     }
+    LOGV("bsd: Poll(%d descriptors, first %d, timeout %d)\n", nfds, (i32)snx_ld_le32(in), timeout);
     int64_t r = snx_net_poll(e, (size_t)extra, bad ? 0 : timeout);
+    LOGV("bsd: Poll -> %lld\n", (long long)r);
     u8* out = oa ? GP(oa) : NULL;
     if (r >= 0) r += bad;
     for (i32 k = nfds; k < extra; k++) { /* a companion's hit is its descriptor's, counted once */

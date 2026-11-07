@@ -36,6 +36,10 @@ hook memset(void* dst out[size], i32 value, u64 size) -> void* = hook_memset pur
 family diag
 hook _ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoES3_RSt9__va_list(const char* condition, const char* function, const char* file, i32 line, const u32* result, addr exception, const char* format, addr args) = diag_abort
 
+# nn::socket (socket.c): the number of bsd sessions the library asks for
+family socket
+@version(sdk == 21.4.4) hook _ZN2nn6socket6detail25CreateClientServiceByHipcEiPKc(i32 count, const char* name) = socket_session_count
+
 # SDK 21.4.4 nv glue for the native NVN backend (nv_graphics.c).
 family native_graphics
 @version(sdk == 21.4.4) hook _ZN2nn2vi10InitializeEv() = native_vi_initialize
