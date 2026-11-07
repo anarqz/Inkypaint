@@ -71,7 +71,8 @@ typedef struct {
        driver drop a quad's remaining helpers from execution while they still hold the loop open: AMD's Windows
        compiler then repeats the loop with no lane left to end it, until the GPU is reset. */
     u32 discarded;
-    u32 loop_budget; /* remaining loop iterations, zero for unbounded execution */
+    u32 loop_budget; /* the dispatch loop's remaining iterations (16 times the limit: each block is one), 0 for none */
+    u32* loop_left;  /* each structured loop's remaining iterations, by scope: a counter for each loop; 0 for none */
     u32 branch_cond;   /* with structured flow, the condition of the branch that ends the block, 0 for always */
     u32 branch_target; /* and the word a BRX that ends it goes to */
 } DirectCtx;

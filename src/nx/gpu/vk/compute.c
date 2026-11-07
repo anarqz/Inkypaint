@@ -727,8 +727,13 @@ static CsPipe* cs_pipe(const u8* code, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k)
         p->failed = 1;
         return p;
     }
+    /* the console's warp of 32 lanes, where the GPU would run more in a subgroup (device.c) */
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo warp = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
+    int warp32 = g_vk.cs_warp32_max && (u64)lx * ly * lz <= g_vk.cs_warp32_max;
     VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                .pNext = warp32 ? &warp : NULL,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                                                 .module = m,
                                                 .pName = "main"},
@@ -1015,6 +1020,15 @@ void vk_dispatch(const DispatchState* d) {
                   gz, lx, ly, lz);
         g_cs_skips[CS_SKIP_LIMITS]++;
         return;
+    }
+    if ((u64)gx * gy * gz * lx * ly * lz >= VK_WORK_LOG) {
+        int skip = g_vk_amd_workarounds && (u64)gx * gy * gz * lx * ly * lz > VK_WORK_MAX;
+        LOG_LIMIT(16, "vulkan: a dispatch of %ux%ux%u blocks of %ux%ux%u, program at %llx%s\n", gx, gy, gz, lx, ly, lz,
+                  (unsigned long long)d->code, skip ? " (skipped: amd_workarounds)" : "");
+        if (skip) {
+            g_cs_skips[CS_SKIP_LIMITS]++;
+            return;
+        }
     }
     cs_init();
     /* the constant buffers bound (reading them lands results they overlap), or the dispatch's inline blocks */

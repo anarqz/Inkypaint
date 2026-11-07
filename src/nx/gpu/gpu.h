@@ -431,9 +431,6 @@ void r3d_clear(GpuChannel* ch, u32 v);
    CLEAR_RECT, is another bound (nouveau names the bits; Eden reads the scissor from bit 8 too) */
 static inline int r3d_clear_scissored(const u32* r) { return (r[0x43E] & 0x100) && (r[0x380] & 1); }
 void r3d_draw_texture(GpuChannel* ch); /* DRAW_TEXTURE (3D 0x420-0x42B) */
-/* every macro through the interpreter whatever mme_hle says: the renderer's AMD workaround (amd_workarounds), set
-   before the first macro runs */
-extern int g_mme_interpret;
 /* a draw: indexed 0 none, 1 the index buffer, 3 the channel's inline indices */
 void r3d_draw(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count, u32 base_vertex, u32 base_instance,
               u32 instances);

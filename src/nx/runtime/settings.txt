@@ -518,7 +518,7 @@ setting Shader loop limit
     int 0 1073741824
     default 262144
     startup
-    help The iterations each pixel or vertex of the game's shaders may run in their loops before it is dropped. The
+    help The iterations each pixel or vertex of the game's shaders may run in each loop before it is dropped. The
     help game's own loops end long before; a loop that wouldn't (a bad translation, or the wrong inputs) otherwise holds
     help the GPU until the driver resets it and the game stops with "the GPU device was lost". 0 = no limit. Changing
     help it translates the shaders again
@@ -528,10 +528,10 @@ setting AMD workarounds
     default 1
     startup
     words Off|On
-    help 1 = on an AMD GPU, the game's shader loops end after 256 iterations (shader_loop_limit, a lower one kept)
-    help and every GPU macro is interpreted (as mme_hle=0): AMD's drivers lost the device in the loading screen and
-    help the plaza without them. 0 = shader_loop_limit and mme_hle apply as set. Changing it translates the shaders
-    help again
+    help 1 = on an AMD GPU, each of the game's shader loops ends after 8192 iterations (Eden's count; a lower
+    help shader_loop_limit kept), compute programs' included, and a draw or dispatch of more than 67 million vertices
+    help or invocations is skipped: AMD's drivers lost the device in the loading screen and the plaza without them.
+    help 0 = shader_loop_limit applies as set and nothing is skipped. Changing it translates the shaders again
 setting Pass hoist
     key pass_hoist
     int 0 1

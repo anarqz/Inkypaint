@@ -101,6 +101,7 @@ typedef struct {
     /* VK_EXT_vertex_input_dynamic_state in effect (vertex_input.h's choice): each draw sets its vertex layout, which
        pipelines leave out of their keys */
     int vertex_input_dynamic;
+    u32 cs_warp32_max; /* the game's compute programs run in subgroups of 32, up to this many invocations a block; 0 not */
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     int is_moltenvk;
     /* exact zero/default components for out-of-range mesh fetches, and zeros past a uniform buffer's range */
@@ -1246,6 +1247,12 @@ VkPipelineLayout vk_playout(u32 arrays); /* arrays: a bit per set (shader_vk_set
 extern int g_vk_preserve_infnan;
 extern int g_vk_preserve_infnan64;
 extern int g_vk_flush_denorm;
+/* amd_workarounds on an AMD GPU (device.c): draws and dispatches past VK_WORK_MAX invocations are skipped. The
+   console's GPU would take seconds over one; on AMD's drivers such work held the GPU for 5 s a frame until it was
+   lost, where Intel's run on */
+extern int g_vk_amd_workarounds;
+#define VK_WORK_LOG (1ull << 22) /* work this big is said in the log, a few times */
+#define VK_WORK_MAX (1ull << 26)
 /* SH_FTZ_*: how translations get the console's FP32 flush to zero, from g_vk_flush_denorm and vk_ftz_native */
 extern int g_vk_ftz;
 /* ftz_probe.c: 1 when the device flushes FP32 subnormals in FADD, FMUL and FFMA as the console's FTZ does, in a module

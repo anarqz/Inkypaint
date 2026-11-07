@@ -5,9 +5,9 @@
    writes each instruction through the emit_ file of its family (translate.h's Tr carries what they read) */
 #include "nx/gpu/shader/translate.h"
 
-static u32 loop_spent(DirectCtx* c) {
-    u32 left = spv_emit_load(&c->emit, c->u32_type, c->loop_budget);
-    spv_emit_store(&c->emit, c->loop_budget,
+static u32 loop_spent(DirectCtx* c, u32 var) {
+    u32 left = spv_emit_load(&c->emit, c->u32_type, var);
+    spv_emit_store(&c->emit, var,
                    spv_emit_isub_u32(&c->emit, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
     return spv_emit_i_equal(&c->emit, c->bool_type, left, c->zero);
 }
@@ -2047,12 +2047,21 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         pc = spv_emit_function_variable_init(&c->emit, reg_ptr, spv_emit_constant_u32(&c->emit, c->u32_type, 11));
     if (structure && structure->uses_flag) se.flag = spv_emit_function_variable_init(&c->emit, reg_ptr, c->zero);
     c->discarded = has_flow && stage == ST_FS ? spv_emit_function_variable_init(&c->emit, pred_ptr, c->false_value) : 0;
-    /* not where lanes wait for each other at a barrier (compute, control programs), which one that ended would hold */
-    c->loop_budget = has_flow && g_shader_loop_limit > 0 && !has_barrier && stage != ST_CS && stage != ST_TCS
-                         ? spv_emit_function_variable_init(&c->emit, reg_ptr,
-                                                           spv_emit_constant_u32(&c->emit, c->u32_type,
-                                                                                 (u32)g_shader_loop_limit))
-                         : 0;
+    /* not where lanes wait for each other at a barrier (BAR, control programs), which one that ended would hold. A
+       compute program without one has it too: a ROG Ally's frames took 5 s each once a game's two compute programs
+       ran, with the other stages' loops already limited */
+    if (has_flow && g_shader_loop_limit > 0 && !has_barrier && stage != ST_TCS) {
+        if (!structure) {
+            u64 b = (u64)g_shader_loop_limit * 16;
+            c->loop_budget = spv_emit_function_variable_init(
+                &c->emit, reg_ptr, spv_emit_constant_u32(&c->emit, c->u32_type, b > UINT32_MAX ? UINT32_MAX : (u32)b));
+        } else if ((c->loop_left = calloc(structure->nscopes ? structure->nscopes : 1, sizeof *c->loop_left))) {
+            u32 limit = spv_emit_constant_u32(&c->emit, c->u32_type, (u32)g_shader_loop_limit);
+            for (u32 k = 0; k < structure->ntokens; k++)
+                if (structure->token[k].kind == SHS_OPEN_LOOP && !c->loop_left[structure->token[k].a])
+                    c->loop_left[structure->token[k].a] = spv_emit_function_variable_init(&c->emit, reg_ptr, limit);
+        }
+    }
     if (has_flow) __atomic_fetch_add(structure ? &g_shader_flow_structured : &g_shader_flow_loops, 1, __ATOMIC_RELAXED);
     for (clip = 0; clip < clip_count; clip++) {
         u32 index = spv_emit_constant_u32(&c->emit, c->u32_type, clip);
@@ -2329,7 +2338,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         u32 finished =
             spv_emit_i_equal(&c->emit, c->bool_type, next_pc, spv_emit_constant_u32(&c->emit, c->u32_type, UINT32_MAX));
         if (c->loop_budget) { /* a lane out of iterations ends the loop as EXIT does, and a pixel is discarded */
-            u32 spent = loop_spent(c);
+            u32 spent = loop_spent(c, c->loop_budget);
             if (c->discarded)
                 spv_emit_store(&c->emit, c->discarded,
                                cc_or(c, spv_emit_load(&c->emit, c->bool_type, c->discarded), spent));
@@ -2362,6 +2371,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     free(c->ftz);
     free(c->ftz_of);
     free(c->ftz_of_block);
+    free(c->loop_left);
     free(c);
     free(case_labels); /* the literals and block starts too */
     free(structure);

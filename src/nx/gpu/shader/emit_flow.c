@@ -5,9 +5,9 @@
 #include "nx/gpu/shader/translate.h"
 #include "nx/gpu/shader/ampere.h"
 
-static u32 loop_spent(DirectCtx* c) {
-    u32 left = spv_emit_load(&c->emit, c->u32_type, c->loop_budget);
-    spv_emit_store(&c->emit, c->loop_budget,
+static u32 loop_spent(DirectCtx* c, u32 var) {
+    u32 left = spv_emit_load(&c->emit, c->u32_type, var);
+    spv_emit_store(&c->emit, var,
                    spv_emit_isub_u32(&c->emit, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
     return spv_emit_i_equal(&c->emit, c->bool_type, left, c->zero);
 }
@@ -122,13 +122,13 @@ int shader_structure_step(DirectCtx* c, StructEmit* se) {
                 if (se->open) spv_emit_branch(&c->emit, l[0]);
                 spv_emit_label(&c->emit, l[0]);
                 spv_emit_loop_merge(&c->emit, l[3], l[2]);
-                if (t->kind == SHS_OPEN_LOOP && c->loop_budget) {
+                if (t->kind == SHS_OPEN_LOOP && c->loop_left && c->loop_left[t->a]) {
                     /* a lane out of iterations ends at the top of the loop's body: a pixel is discarded
                        (c->discarded is a fragment program's), any other lane returns */
                     u32 count = spv_emit_id(&c->emit), bail = spv_emit_id(&c->emit);
                     spv_emit_branch(&c->emit, count);
                     spv_emit_label(&c->emit, count);
-                    u32 spent = loop_spent(c);
+                    u32 spent = loop_spent(c, c->loop_left[t->a]);
                     spv_emit_selection_merge(&c->emit, l[1]);
                     spv_emit_branch_conditional(&c->emit, spent, bail, l[1]);
                     spv_emit_label(&c->emit, bail);

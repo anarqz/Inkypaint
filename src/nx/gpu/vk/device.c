@@ -15,11 +15,12 @@
 #include "common/gpu/vk/swapchain.h"
 #include "common/gpu/vk/vk_common.h"
 
-#define AMD_LOOP_LIMIT 256 /* amd_workarounds' shader_loop_limit */
+#define AMD_LOOP_LIMIT 8192 /* amd_workarounds' shader_loop_limit: Eden's loop safety count, which plays the game on AMD */
 
 int g_vk_preserve_infnan;
 int g_vk_preserve_infnan64;
 int g_vk_flush_denorm;
+int g_vk_amd_workarounds;
 VkShaderStageFlags g_vk_subgroup_stages;
 
 VkState g_vk;
@@ -209,10 +210,18 @@ static int create_device(void) {
     u32 gfx_queues = 0;
     device_score(g_vk.phys, &g_vk.props, &g_vk.gfx_family, &g_vk.compute_family, &gfx_queues);
     VkPhysicalDeviceSubgroupProperties subgroup = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    subgroup.pNext = &p13;
     VkPhysicalDeviceVulkan12Properties p12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
                                               .pNext = &subgroup};
     VkPhysicalDeviceProperties2 pp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12};
     vkGetPhysicalDeviceProperties2(g_vk.phys, &pp2);
+    /* the guest's warp: compute programs run in subgroups of 32 where the default is wider (AMD's 64) and the size can
+       be asked for, as Eden runs them (requiredSubgroupSize, GuestWarpSize) */
+    g_vk.cs_warp32_max = subgroup.subgroupSize > 32 && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
+                                 (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)
+                             ? p13.maxComputeWorkgroupSubgroups * 32
+                             : 0;
     g_vk_subgroup_stages =
         subgroup.subgroupSize >= 32 &&
                 (subgroup.supportedOperations & (VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
@@ -435,6 +444,7 @@ static int create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
     VkPhysicalDeviceRobustness2FeaturesEXT qrobust = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceVulkan13Features q13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features q12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan11Features q11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -471,6 +481,7 @@ static int create_device(void) {
                            has_descriptor_buffer ? &qdesc : NULL,
                            &q11,
                            &q12,
+                           &q13,
                            g_vk.has_divisor ? &fdiv : NULL,
                            g_vk.has_border_color ? &fbc : NULL,
                            g_vk.has_xfb ? &fxfb : NULL,
@@ -546,14 +557,16 @@ static int create_device(void) {
     g_shader_no_contraction = g_settings.precise_float == 1 || (g_settings.precise_float == 2 && !g_vk.is_moltenvk);
     g_shader_fast_math_default = g_vk.is_moltenvk && !g_shader_no_contraction;
     g_shader_loop_limit = g_settings.shader_loop_limit;
-    /* AMD's GPUs were lost right after a game's first indexed draw macro, on RADV (RX 6700 XT) and AMD's Windows driver
-       (RX 590), where Intel's run on: until the cause is known, their drivers get short shader loops and the macros
-       interpreted, a test build's defaults that a player needn't set (amd_workarounds=0 turns them off) */
+    /* AMD's GPUs were lost on RADV (RX 6700 XT, ROG Ally) and AMD's Windows driver (RX 590), where Intel's run on:
+       until the cause is known, their drivers get short shader loops (compute's too) and no oversized draws or
+       dispatches, a test build's defaults that a player needn't set (amd_workarounds=0 turns them off). Interpreted
+       macros were tried and changed nothing */
     if (g_vk.props.vendorID == 0x1002 && g_settings.amd_workarounds) {
         if (!g_shader_loop_limit || g_shader_loop_limit > AMD_LOOP_LIMIT) g_shader_loop_limit = AMD_LOOP_LIMIT;
-        /* Upstream now interprets all macros, so no driver-specific toggle is needed. */
-        LOG("vulkan: AMD workarounds on (amd_workarounds): shader loops end after %d iterations, macros interpreted\n",
-            g_shader_loop_limit);
+        g_vk_amd_workarounds = 1;
+        LOG("vulkan: AMD workarounds on (amd_workarounds): each shader loop ends after %d iterations, draws and "
+            "dispatches past %llu invocations are skipped\n",
+            g_shader_loop_limit, (unsigned long long)VK_WORK_MAX);
     }
     if (!g_shader_no_contraction) LOG("vulkan: float adds and multiplies may be fused by the driver (precise_float)\n");
     g_shader_clock_scopes =
@@ -621,7 +634,9 @@ static int create_device(void) {
                                             .synchronization2 = VK_TRUE,
                                             .dynamicRendering = VK_TRUE,
                                             /* KIL demotes the lane; S2R queries its helper status */
-                                            .shaderDemoteToHelperInvocation = VK_TRUE};
+                                            .shaderDemoteToHelperInvocation = VK_TRUE,
+                                            .subgroupSizeControl = g_vk.cs_warp32_max && q13.subgroupSizeControl};
+    if (!q13.subgroupSizeControl) g_vk.cs_warp32_max = 0;
     void* chain = &f13;
     VkPhysicalDeviceDescriptorBufferFeaturesEXT fdesc = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,

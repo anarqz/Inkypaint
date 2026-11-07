@@ -2939,6 +2939,16 @@ static void render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     VkSh *vs, *tcs, *tes, *gs, *between[3];
     VkDescriptorSet bset[3];
     if (!count || !instances) return;
+    if ((u64)count * instances >= VK_WORK_LOG) {
+        int skip = g_vk_amd_workarounds && (u64)count * instances > VK_WORK_MAX;
+        LOG_LIMIT(16, "vulkan: a draw of %u %s from %u, %u instances from %u, base vertex %d, topology %u%s\n", count,
+                  indexed ? "indices" : "vertices", first, instances, base_instance, (int)base_vertex, topology,
+                  skip ? " (skipped: amd_workarounds)" : "");
+        if (skip) {
+            g_vk_skipped++;
+            return;
+        }
+    }
     vk_frame_check();
     if (g_draw.check < 0) {
         g_draw.check = g_settings.draw_state_check != 0;
