@@ -26,6 +26,7 @@
 #include "nx/runtime/nce/nce.h"
 
 VkState g_vk;
+GpuState g_gpu; /* Maxwell's GOB order (gob_switch2 0) */
 VkSemaphore g_vk_csem;
 u64 g_vk_cs_wait_value;
 static unsigned errors;
@@ -570,7 +571,7 @@ static void bl_case(u32 row_bytes, u32 h, u32 d, u32 bh, u32 bd, u32 band, int b
     /* landed over guest memory: the surface's bytes and nothing else */
     u8* landed = malloc(hi);
     memcpy(landed, guest, hi);
-    bl_land(landed, out, row_bytes, h, d, bh, bd);
+    bl_land(landed, out, row_bytes, h, d, bh, bd, 0);
     memset(moved, 0, hi);
     for (u32 z = 0; z < d; z++)
         for (u32 y = 0; y < h; y++)

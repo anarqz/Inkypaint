@@ -177,6 +177,7 @@ enum {
 typedef struct {
     GpuChannel* chan[GPU_CHANNELS]; /* by syncpoint id */
     int nchan;
+    int gob_switch2; /* block linear surfaces in Switch 2's GOB order (texture/blocklinear.h), set at startup */
 } GpuState;
 extern GpuState g_gpu;
 

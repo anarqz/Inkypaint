@@ -14,8 +14,8 @@
 /* blocklinear.comp's push constants, member for member */
 typedef struct {
     u32 runs, rows, lin_runs, y0, gob_y0, z0, bh, hmask, bd, dmask, bsh, block_row, slab, bl_bias, lin_bias, to_bl;
-    u32 sanitize, linear_input;
-    u32 padding[2]; /* std430 aligns the shader's uvec4 tail mask to 16 bytes */
+    u32 sanitize, linear_input, gob_switch2;
+    u32 padding; /* std430 aligns the shader's uvec4 tail mask to 16 bytes */
     u32 tail_mask[4];
 } BlParams;
 _Static_assert(offsetof(BlParams, tail_mask) == 80, "blocklinear.comp tail_mask offset");
@@ -179,7 +179,8 @@ static int bl_move(VkCommandBuffer cb, const VkBlMove* m, int to_bl, VkBuffer bl
                   .lin_bias = (u32)((lin_at - lin_off) >> 4),
                   .to_bl = (u32)to_bl,
                   .sanitize = sanitize,
-                  .linear_input = (u32)linear_input};
+                  .linear_input = (u32)linear_input,
+                  .gob_switch2 = g_gpu.gob_switch2 ? 1u : 0u};
     for (u32 i = 0; i < 4; i++) {
         u32 tail = m->row_bytes & 15;
         u32 bytes = !tail ? 4 : tail > 4 * i ? tail - 4 * i : 0;

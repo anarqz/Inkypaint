@@ -1167,7 +1167,10 @@ int snx_main(int argc, char** argv) {
 
     fs_init(keys, title_keys); /* the npdm is read through it, and mem_init's layout comes before */
     npdm_layout(); /* the address space type's layout, before mem_init sizes its blocks in it */
-    if (snx_nx_is_switch2(g_hle.kernel.title_id)) mem_layout_switch2();
+    if (snx_nx_is_switch2(g_hle.kernel.title_id)) {
+        mem_layout_switch2();
+        g_gpu.gob_switch2 = 1; /* its GPU's GOB order, before the GPU starts */
+    }
     free(keys);
     free(title_keys);
     keys = title_keys = NULL;

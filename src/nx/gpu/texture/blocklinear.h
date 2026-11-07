@@ -29,9 +29,17 @@
 /* the largest block the hardware has: 2^5 = 32 GOBs high or deep (Eden's GOBsPerBlock up to THIRTYTWO_GOBS) */
 #define GOB_BLOCK_LOG2_MAX 5u
 
-/* where byte x of a GOB's row and row y of it go in the GOB: the two add up to the byte's offset in the GOB */
-static inline u32 gob_x_offset(u32 x) { return ((x & 32) << 3) | ((x & 16) << 1) | (x & 15); }
-static inline u32 gob_y_offset(u32 y) { return (((y & 7) >> 1) << 6) | ((y & 1) << 4); }
+/* where byte x of a GOB's row and row y of it go in the GOB: the two add up to the byte's offset in the GOB.
+   switch2: Switch 2's GPU swaps bits 5 and 6 of that offset, so x bit 4 goes to bit 6 and y bit 1 to bit 5 (Eglantine's
+   NativeGobOffset). The textures a Switch 2 game loads from its files are laid out in that order */
+static inline u32 gob_x_offset_in(u32 x, int switch2) {
+    return ((x & 32) << 3) | ((x & 16) << (switch2 ? 2 : 1)) | (x & 15);
+}
+static inline u32 gob_y_offset_in(u32 y, int switch2) {
+    return ((y & 4) << 5) | ((y & 2) << (switch2 ? 4 : 5)) | ((y & 1) << 4);
+}
+static inline u32 gob_x_offset(u32 x) { return gob_x_offset_in(x, 0); }
+static inline u32 gob_y_offset(u32 y) { return gob_y_offset_in(y, 0); }
 /* GOBs across a row width_bytes wide, and rows of blocks 2^bh GOBs high in a slice height rows high (both rounded
    up: a surface is whole blocks) */
 static inline u64 bl_gobs_x(u32 width_bytes) { return ((u64)width_bytes + GOB_SIZE_X - 1) >> GOB_SIZE_X_SHIFT; }
@@ -44,7 +52,7 @@ static inline u64 bl_block_size(u32 bh, u32 bd) { return (u64)GOB_SIZE << (bh + 
 /* the bytes of a surface row_bytes wide, h rows high and d slices deep, in blocks of 2^bh GOBs high and 2^bd deep
    (gpu.c's bl_offset), from src to dst, both in that layout. The padding (bytes past a row, rows past h, slices past
    d) is left as dst had it: whole GOBs inside the surface go in runs as long as memory has them, those on its edges
-   16 bytes or less at a time */
-void bl_land(u8* dst, const u8* src, u32 row_bytes, u32 h, u32 d, u32 bh, u32 bd);
+   16 bytes or less at a time. switch2: the GOBs are in Switch 2's order */
+void bl_land(u8* dst, const u8* src, u32 row_bytes, u32 h, u32 d, u32 bh, u32 bd, int switch2);
 
 #endif

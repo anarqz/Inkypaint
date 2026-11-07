@@ -27,11 +27,14 @@
 
 void main() {
     uint k = gl_LocalInvocationID.x;
-    uint run = ((gl_WorkGroupID.x * 2u + gl_LocalInvocationID.y) << 2) | ((k >> 1) & 1u) | ((k >> 3) & 2u);
+    /* gob_switch2: Switch 2's GOBs swap offset bits 5 and 6, which are bits 1 and 2 of k (texture/blocklinear.h) */
+    uint swap = ((k >> 1) ^ (k >> 2)) & gob_switch2;
+    uint kp = k ^ ((swap << 1) | (swap << 2));
+    uint run = ((gl_WorkGroupID.x * 2u + gl_LocalInvocationID.y) << 2) | ((kp >> 1) & 1u) | ((kp >> 3) & 2u);
     uint gy = gob_y0 + gl_WorkGroupID.y;
     /* the row relative to the first one moved: wraps past rows for the rows of the first GOB above y0, so one
        unsigned compare drops those and the ones past the last */
-    uint y = ((gy << 3) | ((k >> 1) & 6u) | (k & 1u)) - y0;
+    uint y = ((gy << 3) | ((kp >> 1) & 6u) | (kp & 1u)) - y0;
     if (run >= runs || y >= rows) return;
     uint z = z0 + gl_WorkGroupID.z;
     uint gob = ((z & dmask) << bh) | (gy & hmask);

@@ -44,7 +44,11 @@ two GOBs side by side, 64 invocations, and lane `k` of a GOB is its run `k` in m
 | 4 | run >> 1 | `(x & 32) << 3` |
 
 so 32 lanes read or write a GOB's 512 bytes in order, and four neighboring lanes write a row's 64 bytes on the
-linear side. Everything else in the offset (the block's column, row of blocks, slab of `2^bd` slices, and the GOB's
+linear side. Switch 2's GPU swaps bits 5 and 6 of the offset in a GOB, which are bits 1 and 2 of `k`: with the push
+constant `gob_switch2` the shader swaps them before it finds the run's row and column. The CPU side has the same
+order through `gob_x_offset_in` and `gob_y_offset_in` (`texture/blocklinear.h`), set by `g_gpu.gob_switch2` at
+startup. Textures that a Switch 2 game loads from its files are in this order, so with Maxwell's order their 4x4
+blocks were moved inside each GOB. Everything else in the offset (the block's column, row of blocks, slab of `2^bd` slices, and the GOB's
 place in the block) is the same for the GOB's lanes. The host passes the shifts and strides, and a bias that places
 the layout's first byte anywhere in the bound range (it wraps modulo 2^32, as the shader adds it). A move's rows may
 start inside a GOB: the row relative to the first moved wraps past `rows` for the rows above it, so one unsigned
