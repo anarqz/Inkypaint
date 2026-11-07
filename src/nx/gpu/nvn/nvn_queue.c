@@ -420,8 +420,11 @@ void nvn_WindowSetCrop(CPU* c, u64 w, i32 x, i32 y, i32 width, i32 height) {
 }
 /* A frame's time on the display: the window's interval in refreshes (0: no wait), or what fps_limit says. With the
    game's own pace, where the renderer learns when frames are displayed (renderer.h display_wait: a display clock,
-   FIFO, frame_pacing on), the period goes onto the display's refresh as vi's does (present_display_period), and
-   *paced says the window's textures also wait for the display to show the present after them */
+   FIFO, frame_pacing on) and the display keeps the period (present_display_keeps), the period goes onto the
+   display's refresh as vi's does (present_display_period), and *paced says the window's textures also wait for the
+   display to show the present after them. A display that doesn't keep it (72 Hz under a 60 fps window) is not the
+   console's vsync: its compositor showed each present 9 to 30 ms after it was made, and the textures waiting for it
+   held the game to 55 fps. There the pacer's slots alone are the vsync, as on the console */
 static u64 present_period(const NvnWindow* o, int* paced) {
     int fps = __atomic_load_n(&g_opt_fps, __ATOMIC_RELAXED);
     u64 period, refresh = 0;
@@ -432,6 +435,7 @@ static u64 present_period(const NvnWindow* o, int* paced) {
     period = (u64)o->interval * 1000000000ull / VI_REFRESH_HZ;
     /* asked without waiting: whether the renderer can tell, and the refresh */
     if (!g_renderer->display_wait || g_renderer->display_wait(0, &refresh) < 0) return period;
+    if (!present_display_keeps(period, refresh)) return period;
     *paced = 1;
     return present_display_period(period, refresh);
 }

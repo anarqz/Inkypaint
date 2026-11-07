@@ -52,14 +52,24 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
    (all but one where the display doesn't hold them until their refresh), so none queues for the display behind
    another, and the timer's period is the display's refresh times the refreshes nearest the swap interval's, so it
    doesn't drift from the display (a 59.94 Hz one). A display that stops taking frames (a window covered) leaves the
-   timer alone until it takes them again */
+   timer alone until it takes them again.
 
-u64 present_display_period(u64 period, u64 refresh) {
+   The console's display runs at the game's rate (60 Hz), and vi lets a buffer go at its own vsync. A host display
+   whose refresh is no whole fraction of the game's period (72 Hz or 144 Hz under a 60 fps game) shows the frames
+   on another clock, a refresh or two late through its compositor: a pace that waited for it held a 60 fps game
+   to 55 fps on a 72 Hz one. There the timer alone is the console's vsync, as an emulator's own vsync timer is, and
+   the display is not waited for */
+
+int present_display_keeps(u64 period, u64 refresh) {
     u64 n, d;
-    if (!refresh) return period;
+    if (!refresh || !period) return 0;
     n = (period + refresh / 2) / refresh;
     d = n * refresh;
-    return n && (d > period ? d - period : period - d) <= period / 32 ? d : period;
+    return n && (d > period ? d - period : period - d) <= period / 32;
+}
+
+u64 present_display_period(u64 period, u64 refresh) {
+    return present_display_keeps(period, refresh) ? (period + refresh / 2) / refresh * refresh : period;
 }
 
 static void released(int slot, u64 period) {
@@ -78,9 +88,12 @@ void present_pace(u32 interval, int slot) {
     }
     refresh = 1000000000u / (fps == SNX_FPS_GAME ? (u64)VI_REFRESH_HZ : (u64)fps);
     period = fps == SNX_FPS_GAME ? refresh * interval : refresh;
-    if (fps == SNX_FPS_GAME && g_renderer->display_wait) {
+    /* asked without waiting first: the display's refresh, which says whether it keeps the game's period */
+    u64 shown = 0;
+    if (fps == SNX_FPS_GAME && g_renderer->display_wait && g_renderer->display_wait(0, &shown) >= 0 &&
+        present_display_keeps(period, shown)) {
         int stuck = __atomic_load_n(&g_pace.display_stuck, __ATOMIC_RELAXED);
-        u64 shown = 0, start = plat_ns();
+        u64 start = plat_ns();
         /* two periods at most, or none while the display is stuck: only whether it took the frames since */
         int r = g_renderer->display_wait(stuck ? start : start + 2 * period, &shown);
         if (r >= 0) __atomic_store_n(&g_pace.display_stuck, !r, __ATOMIC_RELAXED);

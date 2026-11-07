@@ -66,5 +66,8 @@ void present_pace(u32 interval, int slot);
 /* A frame period (ns) on the display's clock: the nearest whole number of the display's refreshes (refresh, 0 unknown)
    where that is within 1/32 of it, so a pace kept to it doesn't drift from the display (a 59.94 Hz one), else period */
 u64 present_display_period(u64 period, u64 refresh);
+/* Whether the display (refresh ns, 0 unknown) keeps a frame period: a whole number of its refreshes is within 1/32 of
+   it. Only then does the display's clock stand in for the console's vsync in the game's pace */
+int present_display_keeps(u64 period, u64 refresh);
 
 #endif

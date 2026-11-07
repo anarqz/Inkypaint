@@ -304,7 +304,9 @@ setting Frame pacing
     help waits until the frame before is on the display (VK_KHR_present_wait or VK_GOOGLE_display_timing), so frames
     help don't queue for it; 2 = and a game that asks for two refreshes or more a frame has each frame held until its
     help refresh where the display can say when (VK_EXT_present_timing or VK_GOOGLE_display_timing), so its frames
-    help are shown evenly. Where the display can't do one, the one before it
+    help are shown evenly. Where the display can't do one, the one before it. A display whose refresh is no whole
+    help fraction of the game's frame (72 Hz or 144 Hz under a 60 fps game) is never waited for: the timer
+    help paces those frames alone
 setting Anisotropic filtering
     key anisotropy
     int 0 16
