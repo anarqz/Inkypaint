@@ -842,6 +842,10 @@ static void worker(void* arg) {
     (void)arg;
     grid0_sign_in(); /* the first: the game's own then finds a token */
     pm_lock(&g->lk);
+    if (!g->presence[0] && g_hle.kernel.title_id) { /* the game's own presence comes later, or never: say it plays */
+        snprintf(g->presence, sizeof g->presence, "{\"state\":\"PLAYING\",\"appId\":\"%016llx\",\"appField\":\"\"}",
+                 (unsigned long long)g_hle.kernel.title_id);
+    }
     for (;;) {
         u64 now = plat_ns(), image = 0;
         int friends = g->want_friends && (!g->fetched_ns || now - g->fetched_ns > GRID0_REFRESH_NS);
@@ -865,6 +869,7 @@ static void worker(void* arg) {
         if (presence) {
             Response r;
             api("POST", "/emulator/v1/presence", body, &r);
+            LOG("GRID0+: presence %.60s answered %d\n", body, r.status);
             free(r.body);
             pm_lock(&g->lk);
             g->presence_ns = plat_ns();
@@ -945,7 +950,8 @@ u32 grid0_friend_image(u64 nsa_id, void* out, u32 size, int wait_ms) {
 void grid0_presence(u32 status, u64 title_id, const u8* field, size_t field_size) {
     HleGrid0* g = &g_hle.grid0;
     char encoded[4 * ((GRID0_FIELD_MAX + 2) / 3) + 1], app[17] = "";
-    const char* state = status == 2 ? "PLAYING" : status == 1 ? "ONLINE" : "OFFLINE";
+    /* a running game is what the console's presence calls playing: the status it sets can still read online */
+    const char* state = status == 2 || (status == 1 && title_id) ? "PLAYING" : status == 1 ? "ONLINE" : "OFFLINE";
     if (!g->on) return;
     if (field_size > GRID0_FIELD_MAX) field_size = GRID0_FIELD_MAX;
     while (field_size && !field[field_size - 1]) field_size--; /* the storage's unused end, not data */
