@@ -104,22 +104,29 @@ SceneText describeScene(const QString& scene, int content, int rule, int mode, i
     return {"Playing Splatoon 3", {}, {}, {}};
 }
 
+QString gameName(bool raiders) { return raiders ? QStringLiteral("Splatoon Raiders") : QStringLiteral("Splatoon 3"); }
+
+QString appLabel(const QString& version) {
+    return version.isEmpty() ? QStringLiteral("Inkypaint") : QStringLiteral("Inkypaint v") + version;
+}
+
 DiscordIpc::Activity describe(const LauncherState& s) {
     DiscordIpc::Activity a;
+    const QString game = gameName(s.raiders);
     if (s.playing) {
         a.start = s.gameStart;
-        a.largeText = QStringLiteral("Inkypaint");
-        if (s.game.known) {
+        a.largeText = appLabel(s.version);
+        if (s.game.known && !s.raiders) { // the runtime writes a status for Splatoon 3 only
             SceneText t = describeScene(s.game.scene, s.game.content, s.game.rule, s.game.mode, s.game.stageId);
             a.details = t.details;
             a.state = t.state;
             a.smallImage = t.smallImage;
             a.smallText = t.smallText;
         } else if (s.now - s.gameStart < 120) {
-            a.details = QStringLiteral("Starting Splatoon 3");
+            a.details = QStringLiteral("Starting ") + game;
             a.state = QStringLiteral("Loading the game");
-        } else { // no status from the runtime (its discord_presence_status off, or an older runtime)
-            a.details = QStringLiteral("Playing Splatoon 3");
+        } else { // no status from the runtime (Raiders has none, or its discord_presence_status is off, or an older runtime)
+            a.details = QStringLiteral("Playing ") + game;
         }
         if (s.online) { // the second line has room: its own words when empty, else added to the scene's
             a.state = a.state.isEmpty() ? QStringLiteral("Online with GRID0+")
@@ -128,9 +135,9 @@ DiscordIpc::Activity describe(const LauncherState& s) {
         return a;
     }
     a.start = s.launcherStart;
-    a.largeText = QStringLiteral("Inkypaint");
+    a.largeText = appLabel(s.version);
     if (s.phase == "extracting" || s.phase == "recompiling" || s.phase == "installingDlc") {
-        a.details = QStringLiteral("Setting up the game");
+        a.details = QStringLiteral("Setting up ") + game;
         if (s.phase == "extracting") a.state = QStringLiteral("Extracting the game");
         else if (s.phase == "installingDlc") a.state = QStringLiteral("Installing the DLC");
         else a.state = QStringLiteral("Recompiling the game (%1%)").arg(qRound(qBound(0.0, s.fraction, 1.0) * 100));

@@ -122,13 +122,19 @@ Side Order. The runtime writes what the game shows to `<title ID>.presence.json`
 second, and the launcher reads that file every 2 seconds. The runtime's `discord_presence_status` setting turns the
 file off. The switch in Settings turns the whole feature off.
 
-It uses inkypaint's Discord application, whose ID is the default of the CMake cache variable
-`INKYPAINT_DISCORD_APP_ID` (a fork can use its own with `cmake -DINKYPAINT_DISCORD_APP_ID=123456789012345678 ...`).
-The environment variable of the same name overrides it when the launcher starts. With an empty ID the launcher never
-looks for Discord. When Discord is not running it tries
+Hovering the large image shows the version, for example Inkypaint v0.2.0. It comes from the CMake cache variable
+`INKYPAINT_VERSION`, which the launcher also shows next to its name. Splatoon Raiders has no status file, so its
+presence says Starting Splatoon Raiders while it loads, then Playing Splatoon Raiders, with the GRID0+ line when it runs
+online.
+
+Each game has its own Discord application, because Discord shows the application's name as the game. The first one,
+whose ID is the default of the CMake cache variable `INKYPAINT_DISCORD_APP_ID`, is for Splatoon 3. The one for Splatoon
+Raiders is `INKYPAINT_DISCORD_APP_ID_RAIDERS`. When it is empty, Raiders uses the first one. A fork can use its own with
+`cmake -DINKYPAINT_DISCORD_APP_ID=123456789012345678 ...`. The environment variables of the same names override them
+when the launcher starts. With an empty ID the launcher never looks for Discord. When Discord is not running it tries
 again every 15 seconds, so starting Discord later is enough.
 
 To make the application, open the Developer Portal at discord.com/developers/applications, create an application
-named the way the presence should read (Discord shows its name as the game, for example "Splatoon 3"), and copy its
+named the way the presence should read (Discord shows its name as the game, for example "Splatoon 3 with Inkypaint"), and copy its
 Application ID. Under Rich Presence, Art Assets, upload a large image named `inkypaint` and the small images `plaza`,
 `battle`, `salmon`, `hero` and `sideorder`. An image that is missing is left blank.

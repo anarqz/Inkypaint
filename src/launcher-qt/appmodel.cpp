@@ -64,6 +64,12 @@ void AppModel::setDiscordPresence(bool on) {
     emit changed();
 }
 
+#ifndef INKYPAINT_VERSION
+#define INKYPAINT_VERSION "0.0.0"
+#endif
+
+QString AppModel::version() { return QStringLiteral(INKYPAINT_VERSION); }
+
 QString AppModel::presenceFile() const {
     QString log = paths_.gameLog();
     return log.left(log.size() - int(qstrlen(".log"))) + QStringLiteral(".presence.json");

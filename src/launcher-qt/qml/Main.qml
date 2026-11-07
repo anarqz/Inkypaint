@@ -171,6 +171,7 @@ ApplicationWindow {
                     Layout.margins: 6
                     SplatMark { splat: "drip"; color: Theme.purple; size: 30; angle: -18 }
                     InkText { text: "inkypaint"; kind: "ink"; inkSize: 20; anchors.verticalCenter: parent.verticalCenter }
+                    InkText { text: "v" + app.version; kind: "caption"; anchors.verticalCenter: parent.verticalCenter; Accessible.name: "Inkypaint version " + app.version }
                     Rectangle { width: 7; height: 7; radius: 3.5; color: Theme.lime; anchors.verticalCenter: parent.verticalCenter }
                 }
             }

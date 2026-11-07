@@ -18,6 +18,9 @@ public:
     explicit DiscordPresence(const QString& clientId, QObject* parent = nullptr);
     ~DiscordPresence() override;
     void setEnabled(bool on);
+    /// Changes the application whose activity is shown (the other game's): the old one is cleared and the new one
+    /// connects at once, with an empty ID the feature stops
+    void setClientId(const QString& clientId);
     /// What to show, or nothing to clear it
     void setActivity(const std::optional<DiscordIpc::Activity>& activity);
     /// Clears the activity and closes, waiting a moment for the bytes to go: for the launcher's exit only

@@ -131,6 +131,19 @@ void DiscordPresence::setActivity(const std::optional<DiscordIpc::Activity>& act
     flush();
 }
 
+void DiscordPresence::setClientId(const QString& clientId) {
+    if (clientId == clientId_) return;
+    if (ready_) {
+        send(DiscordIpc::Frame, DiscordIpc::setActivity(QCoreApplication::applicationPid(), nullptr, "switch"));
+        socket_.flush();
+    }
+    clientId_ = clientId;
+    retry_.stop();
+    lost(); // closes the old application's connection
+    retry_.stop();
+    if (enabled_ && !clientId_.isEmpty()) QTimer::singleShot(0, this, &DiscordPresence::connectNext);
+}
+
 void DiscordPresence::setEnabled(bool on) {
     if (enabled_ == on) return;
     if (!on) {

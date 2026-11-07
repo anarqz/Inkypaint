@@ -35,11 +35,17 @@ struct LauncherState {
     double fraction = 0;       // the preparation's, 0 to 1
     bool playing = false;      // the game's process is running
     bool online = false;       // it runs with the GRID0+ sign-in
+    bool raiders = false;      // the game is Splatoon Raiders, else Splatoon 3
+    QString version;           // inkypaint's (0.2.0), on the large image's hover text; empty for none
     GameStatus game;
     qint64 launcherStart = 0;  // seconds since 1970
     qint64 gameStart = 0;
     qint64 now = 0;
 };
+/// "Splatoon Raiders" or "Splatoon 3"
+QString gameName(bool raiders);
+/// The large image's hover text: Inkypaint v0.2.0, plain Inkypaint without a version
+QString appLabel(const QString& version);
 /// The activity to show
 DiscordIpc::Activity describe(const LauncherState& s);
 }

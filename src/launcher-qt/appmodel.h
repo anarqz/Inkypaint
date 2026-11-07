@@ -28,6 +28,7 @@ class AppModel : public QObject {
     Q_PROPERTY(bool hideWhilePlaying READ hideWhilePlaying WRITE setHideWhilePlaying NOTIFY changed)
     Q_PROPERTY(bool discordPresence READ discordPresence WRITE setDiscordPresence NOTIFY changed)
     Q_PROPERTY(QUrl logo READ logo NOTIFY changed)
+    Q_PROPERTY(QString version READ version CONSTANT) // inkypaint's, as v0.2.0 is shown
     Q_PROPERTY(QString gameName READ gameName NOTIFY changed)
     Q_PROPERTY(QString gameVersion READ gameVersion NOTIFY changed)
     Q_PROPERTY(int gameIndex READ gameIndex WRITE setGameIndex NOTIFY changed)
@@ -71,6 +72,7 @@ public:
     int installedCount() const;
     QString sourceFolder() const { return displayPath(paths_.sourceFolder); }
     Q_INVOKABLE bool useDecryptedFolder(const QString& folder);
+    static QString version();
     QString gameName() const { return paths_.name(); }
     QString gameVersion() const { return paths_.version(); }
     GameSettings* settings() { return &settings_; }

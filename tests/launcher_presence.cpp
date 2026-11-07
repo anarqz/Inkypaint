@@ -98,6 +98,25 @@ int main(int argc, char** argv) {
     s.game = plaza;
     l = Presence::describe(s);
     CHECK(l.details == "In Splatsville" && l.state.contains("GRID0+"));
+    // the version is on the large image's hover text, and Splatoon Raiders has its own words and no scene
+    s.version = "0.2.0";
+    l = Presence::describe(s);
+    CHECK(l.largeText == "Inkypaint v0.2.0");
+    s.raiders = true;
+    s.game = {};
+    s.now = s.gameStart + 30;
+    l = Presence::describe(s);
+    CHECK(l.details == "Starting Splatoon Raiders" && l.state.contains("GRID0+") && l.largeText == "Inkypaint v0.2.0");
+    s.now = s.gameStart + 600;
+    s.online = false;
+    l = Presence::describe(s);
+    CHECK(l.details == "Playing Splatoon Raiders" && l.state.isEmpty() && l.smallImage.isEmpty());
+    s.game = plaza; // a Splatoon 3 status file of another run is not Raiders'
+    CHECK(Presence::describe(s).details == "Playing Splatoon Raiders");
+    s.playing = false;
+    s.phase = "recompiling";
+    CHECK(Presence::describe(s).details == "Setting up Splatoon Raiders");
+    CHECK(Presence::appLabel({}) == "Inkypaint" && Presence::gameName(false) == "Splatoon 3");
     s.online = false;
     CHECK(!Presence::describe(s).state.contains("GRID0+"));
     qInfo("PASS launcher presence: frames, activity JSON, scenes, status freshness and launcher states");

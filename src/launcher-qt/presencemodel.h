@@ -14,7 +14,9 @@ class PresenceModel : public QObject {
     Q_OBJECT
 public:
     explicit PresenceModel(AppModel* app, QObject* parent = nullptr);
-    static QString applicationId();
+    /// The application for a game: its own ID (Raiders: INKYPAINT_DISCORD_APP_ID_RAIDERS from the environment, else the
+    /// build's), else the first one's, so each game's name is the one Discord shows
+    static QString applicationId(bool raiders = false);
     void shutdown(); // clears what Discord shows, at the launcher's exit
 
 private:
