@@ -66,9 +66,17 @@ list(APPEND snx_curl_args
      -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON
      -DCURL_USE_OPENSSL=ON
      -DOPENSSL_USE_STATIC_LIBS=ON
+     -DOPENSSL_ROOT_DIR=${snx_openssl_prefix}
      -DOPENSSL_INCLUDE_DIR=${snx_openssl_prefix}/include
      -DOPENSSL_CRYPTO_LIBRARY=${snx_openssl_prefix}/lib/libcrypto.a
      -DOPENSSL_SSL_LIBRARY=${snx_openssl_prefix}/lib/libssl.a)
+# FindOpenSSL's MinGW branch (a Windows target, native or cross) overwrites the two library variables with what its own
+# search finds under OPENSSL_ROOT_DIR, and fails when that finds nothing: the cache entries it searches with are set
+if(WIN32)
+    list(APPEND snx_curl_args
+         -DLIB_EAY=${snx_openssl_prefix}/lib/libcrypto.a
+         -DSSL_EAY=${snx_openssl_prefix}/lib/libssl.a)
+endif()
 list(APPEND snx_curl_args
      -DBUILD_SHARED_LIBS=OFF
      -DBUILD_STATIC_LIBS=ON
