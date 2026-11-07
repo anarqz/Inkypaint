@@ -142,6 +142,7 @@ static void rtd_take_sub(Surf* s, u32 slot, u32 layer, u32 level);
 static void tex_dump(const Surf* bound) {
     static u64 want[8], done[8];
     static int nwant = -1, cubes;
+    static u32 want_fmt, nfmt;
     static const Surf* cube_done[16];
     static u32 ncube;
     if (nwant < 0) {
@@ -149,6 +150,11 @@ static void tex_dump(const Surf* bound) {
         const char* e = getenv("SNX_RT_DUMP_TEX");
         cubes = e && strstr(e, "cube") != NULL;
         if (cubes) {
+            e = strchr(e, ',');
+            if (e) e++;
+        }
+        if (e && *e == 'f') { /* f<VkFormat>: the first 8 textures of that format at least 256 wide */
+            want_fmt = (u32)strtoul(e + 1, NULL, 10);
             e = strchr(e, ',');
             if (e) e++;
         }
@@ -169,6 +175,12 @@ static void tex_dump(const Surf* bound) {
     }
     for (int i = 0; i < nwant && !pick; i++)
         if (!done[i] && want[i] == bound->gva) done[i] = pick = 1;
+    static const Surf* fmt_done[8];
+    if (!pick && want_fmt && (u32)bound->f.vk == want_fmt && bound->w >= 256 && nfmt < 8) {
+        pick = 1;
+        for (u32 i = 0; i < nfmt; i++) pick &= fmt_done[i] != bound;
+        if (pick) fmt_done[nfmt++] = bound;
+    }
     if (pick) {
         if (g_rtd.index)
             fprintf(g_rtd.index, "  texture %llx: %ux%u, %u layers, %u levels, view type %d, format %u, took drawn %d\n",
