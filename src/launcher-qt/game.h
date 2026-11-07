@@ -31,6 +31,7 @@ struct GamePaths {
     QString gameDir() const;
     QString executable() const; // the game's copy of the runtime, named after it (.exe on Windows)
     QString settings() const;
+    QString kindDir(const QString& xdgVariable, const QString& fallback) const;
     QString gameLog() const;
 
     bool isExtracted() const; // exefs/main and romfs/ are both there

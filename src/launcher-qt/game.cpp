@@ -30,8 +30,30 @@ QString GamePaths::work() const {
 QString GamePaths::recompiled() const { return QDir(data).filePath(QStringLiteral("recompiled")); }
 QString GamePaths::gameDir() const { return QDir(recompiled()).filePath(titleID); }
 QString GamePaths::executable() const { return QDir(gameDir()).filePath(titleID + exe); }
-QString GamePaths::settings() const { return QDir(gameDir()).filePath(titleID + QStringLiteral(".ini")); }
-QString GamePaths::gameLog() const { return QDir(gameDir()).filePath(titleID + QStringLiteral(".log")); }
+// The runtime keeps a game's settings, logs and state beside it, except when the data folder is the user's own
+// (<XDG data>/scarletnx): then they go to the XDG config and state folders (snx_app_kind_default in common.c)
+QString GamePaths::kindDir(const QString& xdgVariable, const QString& fallback) const {
+#if defined(Q_OS_LINUX)
+    auto userBase = [](const QString& variable, const QString& home) {
+        const QString value = qEnvironmentVariable(variable.toUtf8().constData());
+        return QDir::cleanPath(value.startsWith('/') ? value : QDir::home().filePath(home));
+    };
+    const QString own = QFileInfo(QDir(userBase("XDG_DATA_HOME", ".local/share")).filePath("scarletnx")).canonicalFilePath();
+    // the game's folder can be a link into it (the launcher's recompiled/<id> -> the runtime's): the runtime resolves it
+    const QString mine = QFileInfo(gameDir()).canonicalFilePath();
+    if (!own.isEmpty() && mine == QDir(own).filePath("recompiled/" + titleID))
+        return QDir(QDir(userBase(xdgVariable, fallback)).filePath("scarletnx/recompiled")).filePath(titleID);
+#else
+    Q_UNUSED(xdgVariable) Q_UNUSED(fallback)
+#endif
+    return gameDir();
+}
+QString GamePaths::settings() const {
+    return QDir(kindDir("XDG_CONFIG_HOME", ".config")).filePath(titleID + QStringLiteral(".ini"));
+}
+QString GamePaths::gameLog() const {
+    return QDir(kindDir("XDG_STATE_HOME", ".local/state")).filePath(titleID + QStringLiteral(".log"));
+}
 bool GamePaths::isExtracted() const {
     return QFileInfo(QDir(work()).filePath(QStringLiteral("exefs/main"))).isFile() &&
            QFileInfo(QDir(work()).filePath(QStringLiteral("romfs"))).isDir();
