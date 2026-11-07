@@ -368,10 +368,8 @@ static int nn_socket_sf_IClient_RegisterClientShared(SvcObj* self, const nn_sock
                                                      u64 pid, u64 work_buffer_size, u32* bsd_errno) {
     return bsd_register(self, pid);
 }
-static int nn_socket_sf_IClient_RegisterClientSwitch2(SvcObj* self, u64 config_low, u64 config_high, u64 pid,
-                                                      u32* bsd_errno) {
-    (void)config_low;
-    (void)config_high;
+static int nn_socket_sf_IClient_RegisterClientSwitch2(SvcObj* self, u64 config, u64 pid, u32* bsd_errno) {
+    (void)config;
     return bsd_register(self, pid);
 }
 static int bsd_socket(Bsd* b, i32 gdom_in, i32 gtype_in, i32 proto_in, int exempt, i32* ret, u32* bsd_errno) {
