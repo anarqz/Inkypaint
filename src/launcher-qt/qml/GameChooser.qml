@@ -98,7 +98,7 @@ Popup {
                             Layout.topMargin: 8
                             prominent: true
                             tint: card.look.tint
-                            text: card.modelData.installed ? (card.modelData.selected ? "Continue" : "Play") : "Set up"
+                            text: card.modelData.installed ? "Play" : "Set up"
                             onClicked: chooser.choose(card.modelData)
                         }
                     }
