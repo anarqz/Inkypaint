@@ -69,8 +69,13 @@ static int rtd_on(void) {
         g_rtd.at = at && *at ? (u32)strtoul(at, NULL, 10) : 1500;
         g_rtd.on = g_rtd.dir && *g_rtd.dir;
         const char* target = getenv("SNX_RT_DUMP_TARGET");
-        if (target && sscanf(target, "%ux%u:%u", &g_rtd.trigger_w, &g_rtd.trigger_h, &g_rtd.trigger_fmt) < 2)
+        /* an address with 0x before it is an address too: "%ux%u" reads "0x68e5..." as a size of 0 by 68 */
+        int hex = target && target[0] == '0' && (target[1] == 'x' || target[1] == 'X');
+        if (target &&
+            (hex || sscanf(target, "%ux%u:%u", &g_rtd.trigger_w, &g_rtd.trigger_h, &g_rtd.trigger_fmt) < 2)) {
+            g_rtd.trigger_w = g_rtd.trigger_h = g_rtd.trigger_fmt = 0;
             g_rtd.trigger = strtoull(target, NULL, 16);
+        }
         const char* shader = getenv("SNX_RT_DUMP_SHADER");
         g_rtd.trigger_shader = shader ? strtoull(shader, NULL, 16) : 0;
         if (g_rtd.trigger || g_rtd.trigger_w || g_rtd.trigger_shader) {
