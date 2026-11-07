@@ -101,6 +101,7 @@ typedef struct {
         u32 ref, cmask, wmask;
     } face[2];        /* front and back: the back is the front when the guest's stencil is one-sided */
     float line_width; /* of the line kind drawn (smooth or aliased) */
+    float point_size; /* of a point whose vertex program writes none: 0 for 1 */
     float bias_units, bias_slope, bias_clamp;
     float blend_const[4];
     float alpha_ref;

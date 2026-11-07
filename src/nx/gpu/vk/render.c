@@ -3616,7 +3616,7 @@ retry:
        bottom: it flips when the sprite's origin (1 the top) is the other side. Then the fragment stage's scaled
        textures (stage_set), and whether the window is lower left and its surface clip's height, which the fragment's
        y counts up from there (shader/emit_io.c's shader_frag_y_origin) */
-    float pc[12] = {0, ds->dyn.depth_mode ? 0.0f : 1.0f, 0, 0};
+    float pc[16] = {0, ds->dyn.depth_mode ? 0.0f : 1.0f, 0, 0};
     /* with the viewport transform off, the viewport's width and height (window_size), which the last stage before
        rasterization takes the position's pixels to clip space by (SNX_SH_WINDOW_XY) */
     u32 window_w = 0, window_h = 0;
@@ -3642,6 +3642,8 @@ retry:
     memcpy(&pc[8], scaled_words, sizeof scaled_words);
     u32 origin_words[2] = {(ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) != 0, ds->dyn.clip_height};
     memcpy(&pc[10], origin_words, sizeof origin_words);
+    /* the size of a point whose vertex program writes none (NVN SetPointSize, the 3D engine's POINT_SIZE) */
+    pc[12] = ds->dyn.point_size > 0.0f ? ds->dyn.point_size : 1.0f;
     rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
 
     /* counted by the channel's samples-passed counter when it runs: the targets' samples, which the guest's are */

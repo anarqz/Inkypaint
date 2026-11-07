@@ -12,6 +12,12 @@ static u32 loop_spent(DirectCtx* c) {
     return spv_emit_i_equal(&c->emit, c->bool_type, left, c->zero);
 }
 
+/* the point size the state sets (pc[12], the vertex block's second member), for a vertex program that writes none */
+static u32 vs_point_size(DirectCtx* c, u32 push, u32 push_pointer) {
+    return spv_emit_push_component_f32(&c->emit, push_pointer, push, spv_emit_constant_u32(&c->emit, c->u32_type, 1),
+                                       c->zero, c->f32_type);
+}
+
 int g_shader_texture_arrays;
 int g_shader_stage_point_size;
 int g_shader_output_layer = 1;
@@ -1859,11 +1865,15 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         interfaces[count++] = shared_array;
     }
     u32 push = 0, push_pointer = 0;
+    /* a vertex program that writes no point size gives its points the size the state sets (pc[12]) */
+    const int state_point_size = stage == ST_VS && point_size;
     if ((stage == ST_FS && ((target & 15) || needs_point_coord || needs_texel_scale || needs_frag_y)) || position_fix ||
-        needs_instance || base_vertex) {
+        needs_instance || base_vertex || state_point_size) {
         /* the fragment stage's uvec4: its scaled textures (shader_scaled_coords) and the window's origin (shader_frag_y_origin) */
-        push = spv_emit_push_vec4(&c->emit, vec4, c->f32_type, stage == ST_FS ? 16 : 0,
-                                  stage == ST_FS && (needs_texel_scale || needs_frag_y) ? vec4_u32 : 0, &push_pointer);
+        push = state_point_size ? spv_emit_push_vec4_pair(&c->emit, vec4, c->f32_type, 0, 48, &push_pointer)
+                                : spv_emit_push_vec4(&c->emit, vec4, c->f32_type, stage == ST_FS ? 16 : 0,
+                                                     stage == ST_FS && (needs_texel_scale || needs_frag_y) ? vec4_u32 : 0,
+                                                     &push_pointer);
         interfaces[count++] = push;
     }
     if (base_vertex) {
@@ -2068,7 +2078,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
         }
         if (stage == ST_VS || stage == ST_TES || stage == ST_GS) {
             u32 one_f = spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f);
-            if (point_size) spv_emit_store(&c->emit, point_size, one_f);
+            if (point_size) spv_emit_store(&c->emit, point_size, state_point_size ? vs_point_size(c, push, push_pointer) : one_f);
             u32 components[4] = {zero_f, zero_f, zero_f, one_f};
             u32 empty = spv_emit_constant_vec4(&c->emit, vec4, components);
             if (position) spv_emit_store(&c->emit, position, empty);
@@ -2099,7 +2109,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     }
     if ((stage == ST_VS || stage == ST_TES || stage == ST_GS) && (!has_flow || structure)) {
         u32 one_f = spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f);
-        if (point_size) spv_emit_store(&c->emit, point_size, one_f);
+        if (point_size) spv_emit_store(&c->emit, point_size, state_point_size ? vs_point_size(c, push, push_pointer) : one_f);
         u32 components[4] = {zero_f, zero_f, zero_f, one_f};
         u32 empty = spv_emit_constant_vec4(&c->emit, vec4, components);
         if (position) spv_emit_store(&c->emit, position, empty);

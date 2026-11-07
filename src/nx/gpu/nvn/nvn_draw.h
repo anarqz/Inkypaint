@@ -26,7 +26,7 @@ struct NvnDraw {
     u8 provoking_last, conservative, dilate; /* SetProvokingVertexMode's last vertex, conservative rasterization */
     u8 sample_shading;                       /* the bound fragment program's SetSampleShading mode */
     u8 flip;                                 /* the window origin's flip, taken as the queue was initialized */
-    float line_width;
+    float line_width, point_size; /* point_size: of a point the vertex program gives no size */
     u8 samples; /* the samples-passed counter was reset: the renderer counts it */
     u32 restart_index;
     float vp[16][4], depth[2]; /* x, y, w, h; depth range 0 */

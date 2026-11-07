@@ -239,8 +239,8 @@ VkPipelineLayout vk_playout(u32 arrays) {
         VkDescriptorSetLayout sets[5];
         for (u32 s = 0; s < g_vk_stage_sets; s++) sets[s] = g_vk_dslayout[(arrays >> s) & 1][s];
         /* push constants: viewport/depth pc[0..3], fragment alpha test pc[4..6], sprite T flip pc[7], scaled textures
-           pc[8..9] */
-        VkPushConstantRange pc = {VK_PUSH_STAGES, 0, 48};
+           pc[8..9], the vertex stage's default point size pc[12] */
+        VkPushConstantRange pc = {VK_PUSH_STAGES, 0, 64};
         VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                                          .setLayoutCount = g_vk_stage_sets,
                                          .pSetLayouts = sets,
@@ -333,7 +333,7 @@ void vk_pipeline_init(void) {
     g_vk_playout = vk_playout(0);
     g_vk.cs_playout = g_vk_playout;
     if (g_vk.has_descriptor_buffers) {
-        VkPushConstantRange pc = {VK_PUSH_STAGES, 0, 48};
+        VkPushConstantRange pc = {VK_PUSH_STAGES, 0, 64};
         VkPipelineLayoutCreateInfo compute = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = 1, .pSetLayouts = &g_vk.cs_dslayout,
             .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};

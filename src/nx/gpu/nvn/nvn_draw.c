@@ -118,6 +118,7 @@ void nvn_draw_init(NvnDraw* d, u32 owner) {
     d->svalue[0] = d->svalue[1] = d->smask[0] = d->smask[1] = 0xff;
     d->provoking_last = 1; /* NVN's default, as GL's */
     d->line_width = 1.0f;
+    d->point_size = 1.0f;
     d->depth[1] = 1.0f;
     d->scissor[2] = d->scissor[3] = 0x10000;
     d->bind.tex_bank = 2;
@@ -459,6 +460,7 @@ static void make_dynamic(NvnDraw* d, u32 base_instance) {
         y.face[f].wmask = d->smask[f];
     }
     y.line_width = d->line_width;
+    y.point_size = d->point_size;
     y.bias_slope = d->bias[0];
     /* the 3D engine's units register holds twice NVN's units: the game's driver writes -11.32 for a game's -5.66 */
     y.bias_units = d->bias[1] * 2.0f;
@@ -1066,6 +1068,7 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
         }
         case OP_PUSH_CONST: push_const(d, payload, size); return 1;
         case OP_LINE_WIDTH: memcpy(&d->line_width, GP(payload), 4), d->dirty |= D_DYNAMIC; return 1;
+        case OP_POINT_SIZE: memcpy(&d->point_size, GP(payload), 4), d->dirty |= D_DYNAMIC; return 1;
         case OP_PROVOKING:
             d->provoking_last = NVN_OBJ(const NvnPProvoking, payload)->mode == 1, d->dirty |= D_RASTER;
             return 1;

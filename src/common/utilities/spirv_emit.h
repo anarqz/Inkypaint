@@ -435,6 +435,9 @@ uint32_t spv_emit_uniform_component(SpvEmitter* e, uint32_t pointer_type, uint32
 /* a push constant block: a vec4 at offset, then a 16-byte member of second_type unless it is 0 */
 uint32_t spv_emit_push_vec4(SpvEmitter* e, uint32_t vec4_type, uint32_t f32_type, uint32_t offset,
                             uint32_t second_type, uint32_t* component_pointer_type);
+/* a push constant block of two vec4 members, at offset and at second_offset */
+uint32_t spv_emit_push_vec4_pair(SpvEmitter* e, uint32_t vec4_type, uint32_t f32_type, uint32_t offset,
+                                 uint32_t second_offset, uint32_t* component_pointer_type);
 uint32_t spv_emit_push_component_f32(SpvEmitter* e, uint32_t pointer_type, uint32_t block, uint32_t member,
                                      uint32_t component, uint32_t f32_type);
 uint32_t spv_emit_output_vec4(SpvEmitter* e, uint32_t vec4_type, uint32_t location);

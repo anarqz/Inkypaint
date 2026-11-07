@@ -1398,10 +1398,10 @@ void nvn_CommandBufferSetDepthBounds(CPU* c, u64 cb, int on, f32 min, f32 max) {
     (void)min;
     (void)max;
 }
+/* the size of a point whose vertex program writes none: the vertex stage's default size, which the game's irradiance
+   pass sets to 4 so that its one point covers the texel the CPU reads back */
 void nvn_CommandBufferSetPointSize(CPU* c, u64 cb, f32 size) {
-    (void)c;
-    (void)cb;
-    (void)size;
+    memcpy(GP(rec(c, cb, OP_POINT_SIZE, 4, 12)), &size, 4);
 }
 /* the driver writes 12, 16 or 32 bytes by the bits: the fewest */
 void nvn_CommandBufferBarrier(CPU* c, u64 cb, i32 bits) { *(i32*)(void*)GP(rec(c, cb, OP_BARRIER, 4, 12)) = bits; }

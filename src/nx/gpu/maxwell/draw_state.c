@@ -138,6 +138,7 @@ void mx_draw_dynamic(const u32* r, DsDynamic* d) {
     d->face[1].cmask = r[two ? 0x3D7 : 0x4E6];
     d->face[1].wmask = r[two ? 0x3D6 : 0x4E7];
     memcpy(&d->line_width, &r[r[0x55C] ? 0x4EC : 0x4ED], 4); /* smooth lines (0x55C) have a width of their own */
+    memcpy(&d->point_size, &r[0x546], 4);                      /* POINT_SIZE: a float, 0 until the guest sets it */
     memcpy(&d->bias_units, &r[0x56F], 4);
     memcpy(&d->bias_slope, &r[0x55B], 4);
     memcpy(&d->bias_clamp, &r[0x61F], 4);

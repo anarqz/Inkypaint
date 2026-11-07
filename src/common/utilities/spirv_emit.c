@@ -589,6 +589,34 @@ uint32_t spv_emit_push_vec4(SpvEmitter* e, uint32_t vec4_type, uint32_t f32_type
     return variable;
 }
 
+uint32_t spv_emit_push_vec4_pair(SpvEmitter* e, uint32_t vec4_type, uint32_t f32_type, uint32_t offset,
+                                 uint32_t second_offset, uint32_t* component_pointer_type) {
+    assert(component_pointer_type && !(offset & 15) && !(second_offset & 15));
+    uint32_t structure = spv_emit_id(e);
+    instruction(&e->decorations, SPV_OP_DECORATE, 3);
+    put(&e->decorations, structure);
+    put(&e->decorations, 2); /* Block */
+    for (uint32_t m = 0; m < 2; m++) {
+        instruction(&e->decorations, SPV_OP_MEMBER_DECORATE, 5);
+        put(&e->decorations, structure);
+        put(&e->decorations, m);
+        put(&e->decorations, 35); /* Offset */
+        put(&e->decorations, m ? second_offset : offset);
+    }
+    instruction(&e->types, SPV_OP_TYPE_STRUCT, 4);
+    put(&e->types, structure);
+    put(&e->types, vec4_type);
+    put(&e->types, vec4_type);
+    uint32_t pointer = spv_emit_type_pointer(e, 9, structure); /* PushConstant */
+    uint32_t variable = spv_emit_id(e);
+    instruction(&e->types, SPV_OP_VARIABLE, 4);
+    put(&e->types, pointer);
+    put(&e->types, variable);
+    put(&e->types, 9);
+    *component_pointer_type = spv_emit_type_pointer(e, 9, f32_type);
+    return variable;
+}
+
 uint32_t spv_emit_push_component_f32(SpvEmitter* e, uint32_t pointer_type, uint32_t block, uint32_t member,
                                      uint32_t component, uint32_t f32_type) {
     uint32_t pointer = spv_emit_id(e);
