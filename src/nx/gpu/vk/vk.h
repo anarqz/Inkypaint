@@ -1531,6 +1531,7 @@ u32 vk_hdr_mode(const VkFmt* f);
 int vk_ftz_mode(void);
 int vk_rtdump_split(void);
 int vk_rtdump_fill(const Surf* s);
+void vk_rtdump_bind(const Surf* s); /* SNX_RT_DUMP_TARGET: a color target bound to a pass */
 void vk_rtdump_draw(u64 vs, u64 fs);
 void vk_rtdump_tex(int stage, int slot, const Surf* found, const Surf* bound);
 void vk_rtdump_event(const char* what, const Surf* s);

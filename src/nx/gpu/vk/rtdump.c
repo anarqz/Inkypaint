@@ -94,7 +94,7 @@ static int rtd_on(void) {
 
 static void tex_add(RtdTex* list, u32* n, const RtdTex* t);
 int vk_rtdump_split(void) { return g_rtd.split && rtd_on(); }
-int vk_rtdump_fill(const Surf* s) {
+void vk_rtdump_bind(const Surf* s) {
     rtd_on();
     if (g_rtd.on && g_vk_present >= g_rtd.trigger_after && s && ((g_rtd.trigger && s->gva == g_rtd.trigger) ||
         (g_rtd.trigger_w && s->w == g_rtd.trigger_w && s->h == g_rtd.trigger_h &&
@@ -103,6 +103,9 @@ int vk_rtdump_fill(const Surf* s) {
         g_rtd.trigger = 0;
         g_rtd.trigger_w = 0;
     }
+}
+int vk_rtdump_fill(const Surf* s) {
+    vk_rtdump_bind(s);
     if (!rtd_on() || !g_rtd.fill || !s || s->w < 1280 || s->f.depth || s->f.is_int) return 0;
     for (u32 i = 0; i < g_rtd.nfilled; i++)
         if (g_rtd.filled[i] == s) return 0;
@@ -118,7 +121,10 @@ void vk_rtdump_draw(u64 vs, u64 fs) {
         g_rtd.at = g_vk_present;
         g_rtd.trigger_shader = 0;
     }
-    if (!rtd_on()) return;
+    if (!rtd_on()) {
+        g_rtd.nnext = 0; /* the textures of a draw before the dumped frame */
+        return;
+    }
     g_rtd.draws++;
     for (u32 i = 0; i < g_rtd.nnext; i++) tex_add(g_rtd.tex, &g_rtd.ntex, &g_rtd.next[i]);
     g_rtd.nnext = 0;
@@ -201,8 +207,10 @@ static void tex_dump(const Surf* bound) {
     }
 }
 void vk_rtdump_tex(int stage, int slot, const Surf* found, const Surf* bound) {
-    if (!rtd_on()) return;
-    if (bound) tex_dump(bound);
+    /* kept while the dump waits too: a target trigger starts the frame in the pass this draw begins */
+    int on = rtd_on();
+    if (g_rtd.on <= 0 || g_rtd.done) return;
+    if (on && bound) tex_dump(bound);
     RtdTex t = {found, bound, stage, slot, bound ? bound->crop_gen : 0, found ? found->wgen : 0,
                 bound ? bound->took_drawn : 0};
     tex_add(g_rtd.next, &g_rtd.nnext, &t);

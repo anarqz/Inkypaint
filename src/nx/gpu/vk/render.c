@@ -307,6 +307,7 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
     g_rp.fb = loops;
     g_rp.fb_written = g_rp.fb_read = 0;
     g_rp.open = 1;
+    for (u32 i = 0; i < n; i++) vk_rtdump_bind(rt[i]);
     return 1;
 }
 static void target_written(Surf* s) {
