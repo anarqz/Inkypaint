@@ -1121,8 +1121,8 @@ void vk_dispatch(const DispatchState* d) {
                query answers its depth, which a 2D slot can't) */
             if (p->si.tex_query_mask >> i & 1) ck.query[i] = vk_tic_query_hint(tic);
             if (st->shadow) continue;
-            /* by the header alone: textures are resolved only when bound, a color texture's surface has its header's
-               number type, and depth isn't sampled here */
+            /* by the header alone: textures are resolved only when bound, and a color texture's surface has its
+               header's number type. A depth surface's header is a float one */
             num = vk_tex_num(tic, NULL);
             if (num) ck.tex_int |= 1ull << i;
             if (num == 2) ck.tex_sint |= 1ull << i;
