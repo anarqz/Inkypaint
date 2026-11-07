@@ -103,7 +103,8 @@ typedef struct {
     int vertex_input_dynamic;
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     int is_moltenvk;
-    int has_vertex_robustness2; /* exact zero/default components for out-of-range mesh fetches */
+    /* exact zero/default components for out-of-range mesh fetches, and zeros past a uniform buffer's range */
+    int has_vertex_robustness2;
     int has_calibrated_host;    /* VK_EXT_calibrated_timestamps with CLOCK_MONOTONIC_RAW: the GPU's clock goes next to
                                 the client's, one driver call (gpuprof.c's calibration) */
     int has_xfb;                /* VK_EXT_transform_feedback: draws capture their outputs into guest memory */

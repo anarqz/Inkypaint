@@ -1390,6 +1390,14 @@ static u32 cb_range(const DsState* ds, int stage, const VkSh* s, int i) {
     u32 sz = ds->bind.cb_size[stage][i];
     if (sz > 65536 || !sz) sz = 65536;
     if (s->si.cbuf_max[i] && sz > s->si.cbuf_max[i]) sz = s->si.cbuf_max[i]; /* only the bytes the shader reads */
+    /* An inline block reads as zeros past its bytes. A shader that indexes it (LDC) reads up to 64 KiB, and each draw
+       staged all of it, about 62 KiB of zeros, 20 MB a frame in one game. With robust uniform buffers (pipeline.c) the
+       device gives those zeros: only the block is bound, to a multiple of 256, robustUniformBufferAccessSizeAlignment's
+       largest value, and cb_get writes zeros up to it */
+    if (g_vk.has_vertex_robustness2) {
+        u32 in = ds_cb_inline(ds, stage, (u32)i).size;
+        if (in && sz > ((in + 255) & ~255u)) sz = (in + 255) & ~255u;
+    }
     sz = (sz + 15) & ~15u;
     if (sz > g_vk.props.limits.maxUniformBufferRange) sz = g_vk.props.limits.maxUniformBufferRange;
     return sz;

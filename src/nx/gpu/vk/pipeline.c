@@ -989,11 +989,15 @@ static VkPipeline pipe_create(const Pipe* e) {
                                                .pipelineStageCreationFeedbackCount = nst,
                                                .pPipelineStageCreationFeedbacks = stage_made};
     /* Select strict vertex bounds without enabling robustness2 globally for
-       storage/uniform buffers or compute pipelines. Per-pipeline selection
-       requires the feature to be supported, not enabled device-wide. */
+       storage buffers or compute pipelines. Per-pipeline selection
+       requires the feature to be supported, not enabled device-wide.
+       Uniform buffers read zeros past their range, as a Maxwell constant
+       buffer reads past its size: a draw binds only the bytes of an inline
+       block (render.c's cb_range) */
     VkPipelineRobustnessCreateInfoEXT robustness = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT,
         .pNext = &fi,
+        .uniformBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
         .vertexInputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT};
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
                                         .pNext = g_vk.has_vertex_robustness2 ? (void*)&robustness : (void*)&fi,
