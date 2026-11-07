@@ -40,6 +40,7 @@ u32 nvn_replay_queue(void) {
     if (!g_nvn.replay.shown) g_nvn.replay.shown = syncpt_alloc();
     nvn_draw_init(&g_nvn.replay.q[i].d, 0x80000000u | i); /* renderer.h: the NVN replay's queues from 0x80000000 */
     g_nvn.replay.q[i].syncpt = syncpt_alloc();
+    g_nvn.replay.q[i].issued = syncpt_read(g_nvn.replay.q[i].syncpt);
     pm_unlock(&g_nvn.replay.lock);
     return i + 1;
 }
@@ -99,6 +100,23 @@ void nvn_sync_hold(u64* ready, u32* shown, const NvnSync* s) {
     if (!*shown || (s->shown && (i32)(s->shown - *shown) > 0)) *shown = s->shown;
 }
 
+/* The slot of the event at GPU address gva among those the GPU signals, made under g_nvn.replay.lock when make is set:
+   NULL when it has none (or no room is left, which is said once) */
+static NvnGpuEvent* gpu_event(u64 gva, int make) {
+    u32 i, h = (u32)((gva >> 2) * 0x9E3779B97F4A7C15ull >> 56) % NVN_GPU_EVENTS;
+    for (i = 0; i < NVN_GPU_EVENTS; i++) {
+        NvnGpuEvent* e = &g_nvn.replay.gpu_events[(h + i) % NVN_GPU_EVENTS];
+        u64 at = __atomic_load_n(&e->gva, __ATOMIC_ACQUIRE);
+        if (at == gva) return e;
+        if (at) continue;
+        if (!make) return NULL;
+        __atomic_store_n(&e->gva, gva, __ATOMIC_RELEASE);
+        return e;
+    }
+    if (make) LOG_LIMIT(1, "nvn: the GPU signals more than %d events, which nvn counts\n", NVN_GPU_EVENTS);
+    return NULL;
+}
+
 /* at submission, in record order: each fence the recordings hold gets the syncpoint value its point reaches, and the
    work after a wait is held behind its sync (the GPU thread has nothing to wait for: what a sync fenced before the
    submission waits for is replayed before it, in order) */
@@ -118,6 +136,11 @@ static void promise(void* ctx, u32 op, u64 payload, u32 size) {
         nvn_sync_hold(&pr->ready, &pr->shown, s);
         return;
     }
+    if (op == OP_SIGNAL_EVENT) { /* counted until the GPU thread reaches it (event_wait) */
+        NvnGpuEvent* e = gpu_event(NVN_OBJ(const NvnPSignalEvent, payload)->value, 1);
+        if (e) __atomic_add_fetch(&e->pending, 1, __ATOMIC_RELEASE);
+        return;
+    }
     if (op != OP_FENCE_SYNC) return;
     s = NVN_OBJ(NvnSync, gr64(payload));
     s->syncpt = pr->syncpt;
@@ -133,6 +156,12 @@ static void stream_incr(u32 id) {
         g_renderer->stream_incr(id);
     else
         syncpt_incr(id);
+}
+
+/* the queue's syncpoint up by one once the work replayed before it is done (GPU thread) */
+static void queue_incr(NvnReplayQueue* q) {
+    __atomic_add_fetch(&q->issued, 1, __ATOMIC_RELEASE);
+    stream_incr(q->syncpt);
 }
 
 /* on the GPU thread: a record's work */
@@ -172,7 +201,7 @@ static void effects(NvnReplayQueue* q) {
     for (i = 0; i < st->nfx; i++) {
         NvnEffect* e = &st->fx[i];
         if (e->kind == FX_FENCE) {
-            stream_incr(q->syncpt);
+            queue_incr(q);
             continue;
         }
         if (e->kind == FX_ADD) { /* what is there as the stream sees it, past the releases queued before (gmem_read): an
@@ -183,14 +212,83 @@ static void effects(NvnReplayQueue* q) {
             memcpy(e->data, &v, 4);
         }
         gpu_release_write(e->gva, e->data, e->len);
+        { /* an event's signal, reached (event_wait) */
+            NvnGpuEvent* g = gpu_event(e->gva, 0);
+            if (g) __atomic_sub_fetch(&g->pending, 1, __ATOMIC_RELEASE);
+        }
     }
     st->nfx = 0;
+}
+/* An event the work after it waits for, as the console's GPU waits for it (nvnCommandBufferWaitEvent): until its
+   value equals v, or for GEQUAL_WRAP is v or past it. One game records such a wait in its render queue's frame, which
+   its main thread then lets go from the CPU (nvnEventSignal) once it has written the frame's camera: replayed at once,
+   the frame was drawn with the camera of the frame before now and then, a black flash where the camera moved. What
+   the stream wrote is read past its releases queued before (gmem_r32).
+
+   The GPU thread replays every queue's work in turn, where the console's GPU runs another queue's while one waits. So
+   the wait is only for what can come while the GPU thread stands here: the CPU's write, with no GPU signal of the
+   event submitted and not yet reached (that game's queues signal each other's events too), and no guest thread waiting
+   for work the GPU thread hasn't reached (nvn_replay_block: that game's main thread waits for the frame before's fence,
+   which the render thread at times submits after this). Its main thread lets the frame go only after a load at times,
+   over 100 ms later: EVENT_WAIT_NS only keeps a dependency nvn doesn't see from holding the GPU thread for good */
+#define EVENT_WAIT_NS 2000000000ll
+void nvn_replay_event_signaled(void) {
+    __atomic_add_fetch(&g_nvn.replay.events, 1, __ATOMIC_RELEASE);
+    plat_wake_word(&g_nvn.replay.events);
+}
+u32 nvn_replay_block(u32 id, u32 value) {
+    u64 w = (u64)id << 32 | value, none = 0;
+    u32 i;
+    for (i = 0; i < NVN_BLOCKED; i++)
+        if (__atomic_compare_exchange_n(&g_nvn.replay.blocked[i], &none, w, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            nvn_replay_event_signaled(); /* the GPU thread looks again */
+            return i;
+        } else
+            none = 0;
+    return NVN_BLOCKED;
+}
+void nvn_replay_unblock(u32 slot) {
+    if (slot < NVN_BLOCKED) __atomic_store_n(&g_nvn.replay.blocked[slot], 0, __ATOMIC_RELEASE);
+}
+/* whether a guest thread waits for work of a queue's that the GPU thread hasn't replayed yet */
+static int blocked_behind(void) {
+    u32 i, k;
+    for (i = 0; i < NVN_BLOCKED; i++) {
+        u64 w = __atomic_load_n(&g_nvn.replay.blocked[i], __ATOMIC_ACQUIRE);
+        if (!w) continue;
+        for (k = 0; k < NVN_QUEUES; k++)
+            if (g_nvn.replay.q[k].syncpt == (u32)(w >> 32) &&
+                (i32)((u32)w - __atomic_load_n(&g_nvn.replay.q[k].issued, __ATOMIC_ACQUIRE)) > 0)
+                return 1;
+    }
+    return 0;
+}
+static int event_met(const NvnPSignalEvent* e) {
+    u32 v = gmem_r32(e->value);
+    return e->mode == NVN_EVENT_WAIT_MODE_GEQUAL_WRAP ? (i32)(v - e->v) >= 0 : v == e->v;
+}
+static void event_wait(const NvnPSignalEvent* e) {
+    u64 start = plat_ns(), now;
+    for (;;) {
+        u32 seen = __atomic_load_n(&g_nvn.replay.events, __ATOMIC_ACQUIRE);
+        const NvnGpuEvent* g = gpu_event(e->value, 0);
+        if (event_met(e) || (g && __atomic_load_n(&g->pending, __ATOMIC_ACQUIRE)) || blocked_behind()) return;
+        now = plat_ns();
+        if (now - start >= (u64)EVENT_WAIT_NS) {
+            LOG_LIMIT(8, "nvn: the GPU waited %lld ms for event %llx to reach %u (mode %u), which it holds at %u: "
+                         "the work after it goes on\n",
+                      EVENT_WAIT_NS / 1000000, (unsigned long long)e->value, e->v, e->mode, gmem_r32(e->value));
+            return;
+        }
+        plat_wait_word(&g_nvn.replay.events, seen, EVENT_WAIT_NS - (i64)(now - start));
+    }
 }
 static void replay(void* ctx, u32 op, u64 payload, u32 size) {
     NvnReplayQueue* q = ((Replay*)ctx)->q;
     switch (op) {
         case OP_FENCE_SYNC: effect(FX_FENCE, 0, NULL, 0); break;
         case OP_WAIT_SYNC: break; /* held at submission (promise) */
+        case OP_WAIT_EVENT: event_wait(NVN_OBJ(const NvnPSignalEvent, payload)); break;
         case OP_REPORT_COUNTER: {
             /* {counter, timestamp}, written in order with the stream, as the 3D engine's reports are (a render enable
                later in the same submission reads it, maxwell/engines.c): samples passed as the renderer counts the
@@ -238,10 +336,10 @@ static void run(void* arg) {
             __atomic_add_fetch(&g_nvn.replay.walked, 1, __ATOMIC_RELEASE); /* its records are read */
             break;
         }
-        case JOB_FENCE: stream_incr(q->syncpt); break;
+        case JOB_FENCE: queue_incr(q); break;
         case JOB_DESTROY:
             nvn_draw_free(&q->d);
-            stream_incr(q->syncpt);
+            queue_incr(q);
             break;
         case JOB_PRESENT: {
             const NvnReplayPresent* p = &j->present;
@@ -254,7 +352,7 @@ static void run(void* arg) {
                                            g_nvn.replay.shown);
             else /* no display to reach */
                 syncpt_incr(g_nvn.replay.shown);
-            stream_incr(q->syncpt); /* shown: the window's texture comes free (nvn_WindowAcquireTexture) */
+            queue_incr(q); /* shown: the window's texture comes free (nvn_WindowAcquireTexture) */
             break;
         }
     }
@@ -300,6 +398,7 @@ void nvn_replay_submit(u32 queue, u32 n, u64 handles, u64* ready, u32* shown) {
     __atomic_add_fetch(&g_nvn.replay.submitted, 1, __ATOMIC_RELEASE);
     gpu_call(run, j, NULL, 0);
     pm_unlock(&g_nvn.replay.lock);
+    nvn_replay_event_signaled(); /* a wait for an event may now find a GPU signal of it submitted (event_wait) */
     *ready = p.ready;
     *shown = p.shown;
 }
@@ -317,24 +416,28 @@ void nvn_replay_fence(u32 queue, u64 sync, u64 ready, u32 shown) {
     pm_unlock(&g_nvn.replay.lock);
 }
 void nvn_replay_queue_free(u32 queue) {
-    u32 id = nvn_replay_syncpt(queue), value;
+    u32 id = nvn_replay_syncpt(queue), value, slot;
     pm_lock(&g_nvn.replay.lock);
     value = syncpt_promise(id, 1);
     gpu_call(run, job(queue, JOB_DESTROY, 0), NULL, 0);
     pm_unlock(&g_nvn.replay.lock);
+    slot = nvn_replay_block(id, value);
     syncpt_wait(id, value, -1);
+    nvn_replay_unblock(slot);
     pm_lock(&g_nvn.replay.lock);
     syncpt_free(id);
     g_nvn.replay.q[queue - 1] = (NvnReplayQueue){0};
     pm_unlock(&g_nvn.replay.lock);
 }
 void nvn_replay_finish(u32 queue) {
-    u32 id = nvn_replay_syncpt(queue), value;
+    u32 id = nvn_replay_syncpt(queue), value, slot;
     pm_lock(&g_nvn.replay.lock);
     value = syncpt_promise(id, 1);
     gpu_call(run, job(queue, JOB_FENCE, 0), NULL, 0);
     pm_unlock(&g_nvn.replay.lock);
+    slot = nvn_replay_block(id, value);
     syncpt_wait(id, value, -1);
+    nvn_replay_unblock(slot);
 }
 u32 nvn_replay_present(u32 queue, const NvnReplayPresent* p, u32* shown) {
     u32 value;

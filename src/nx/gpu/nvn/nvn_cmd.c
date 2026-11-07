@@ -1435,12 +1435,12 @@ void nvn_CommandBufferSetTiledCacheTileSize(CPU* c, u64 cb, i32 w, i32 h) {
     (void)w;
     (void)h;
 }
+/* the work recorded after it waits on the GPU until the event's value meets the condition (gpu/nvn/nvn_replay.c) */
 void nvn_CommandBufferWaitEvent(CPU* c, u64 cb, u64 e, i32 mode, u32 value) {
-    (void)c;
-    (void)cb;
-    (void)e;
-    (void)mode;
-    (void)value;
+    NvnPSignalEvent* r = REC(c, cb, OP_WAIT_EVENT, NvnPSignalEvent, COST_RECORD);
+    r->value = NVN_OBJ(NvnEvent, e)->gpu;
+    r->mode = (u32)mode;
+    r->v = value;
 }
 /* hints the replay has no use for, as nxnative: an alpha reference without an alpha test, discards (the contents are
    undefined after, so keeping them is right), ZCull */

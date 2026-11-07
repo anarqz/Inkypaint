@@ -1912,6 +1912,7 @@ void nvn_EventSignal(CPU* c, u64 e, i32 mode, u32 value) {
     u64 a = NVN_OBJ(NvnEvent, e)->value;
     (void)c;
     gw32(a, mode == NVN_EVENT_SIGNAL_MODE_ADD ? gr32(a) + value : value);
+    nvn_replay_event_signaled(); /* the GPU thread may wait for it (nvnCommandBufferWaitEvent) */
 }
 u64 nvn_EventBuilderGetMemoryPool(CPU* c, u64 b) {
     (void)c;

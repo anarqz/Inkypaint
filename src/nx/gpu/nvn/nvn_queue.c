@@ -271,7 +271,13 @@ static i32 sync_wait(CPU* c, u64 sync, u64 timeout) {
         return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     }
     if (s->syncpt && !syncpt_wait(s->syncpt, s->value, 0)) {
-        if (!left || !syncpt_wait(s->syncpt, s->value, left)) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+        u32 slot;
+        int reached;
+        if (!left) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+        slot = nvn_replay_block(s->syncpt, s->value); /* the GPU thread doesn't hold this work back for the CPU */
+        reached = syncpt_wait(s->syncpt, s->value, left);
+        nvn_replay_unblock(slot);
+        if (!reached) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
         waited = 1;
     }
     if (s->shown) {

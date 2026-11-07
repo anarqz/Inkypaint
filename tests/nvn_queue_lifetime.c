@@ -59,6 +59,14 @@ u32 syncpt_promise(u32 id, u32 n) {
     return fixture.promised[id] += n;
 }
 void syncpt_incr(u32 id) { assert(fixture.used[id]); fixture.current[id]++; }
+u32 syncpt_read(u32 id) { return fixture.current[id]; }
+u64 plat_ns(void) { return 0; }
+void plat_wake_word(u32* w) { (void)w; }
+void plat_wait_word(u32* w, u32 v, i64 timeout_ns) {
+    (void)w;
+    (void)v;
+    (void)timeout_ns;
+}
 void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 n) {
     (void)chans; (void)n;
     assert(fixture.count < 64);

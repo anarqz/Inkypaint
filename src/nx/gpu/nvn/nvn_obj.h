@@ -396,7 +396,7 @@ enum {
     OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_CLEAR_BUF, OP_DEPTH_CLAMP, OP_RENDER_COND, OP_FENCE_SYNC,
     OP_TF_BIND, OP_TF_STATE, OP_RAST_DISCARD, OP_VP_SWIZZLE, OP_BIND_TEX1, OP_PRIM_RESTART, OP_WAIT_SYNC,
     OP_SAMPLE_MASK, OP_LINE_WIDTH, OP_CONSERVATIVE, OP_PROVOKING, OP_DRAW_TEXTURE, OP_BIND_BUFS,
-    OP_PUSH_CONST, OP_COUNT_
+    OP_PUSH_CONST, OP_WAIT_EVENT, OP_COUNT_
 };
 /* the payloads, right after the header. Where nxnative held a host pointer, these hold a guest address */
 /* OP_JUMP and OP_CALL: u64 target. OP_FENCE_SYNC and OP_WAIT_SYNC: u64 sync. OP_RESET_COUNTER: u64 type.
@@ -407,7 +407,7 @@ typedef struct {
 typedef struct {
     u64 value; /* the u32's GPU address */
     u32 mode, v;
-} NvnPSignalEvent;
+} NvnPSignalEvent; /* OP_WAIT_EVENT's too: the event's GPU address, the wait mode and the value */
 /* color[i] and depth: the texture snapshots after the payload (the game may finalize or reuse an object before it
    submits), or the game's object when it wasn't a live texture as recorded */
 typedef struct {

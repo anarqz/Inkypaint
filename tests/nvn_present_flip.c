@@ -55,6 +55,13 @@ void nvn_wait_end(void) {}
 u32 nvn_replay_queue(void) { return 0; }
 void nvn_replay_queue_free(u32 queue) { (void)queue; }
 u32 nvn_replay_shown_syncpt(void) { return 0; }
+void nvn_replay_event_signaled(void) {}
+u32 nvn_replay_block(u32 id, u32 value) {
+    (void)id;
+    (void)value;
+    return NVN_BLOCKED;
+}
+void nvn_replay_unblock(u32 slot) { (void)slot; }
 void nvn_replay_submit(u32 queue, u32 n, u64 handles, u64* ready, u32* shown) {
     (void)queue;
     (void)n;

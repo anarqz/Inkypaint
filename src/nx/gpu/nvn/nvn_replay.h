@@ -23,6 +23,13 @@ void nvn_replay_submit(u32 queue, u32 n, u64 handles, u64* ready, u32* shown);
 /* work that waits for sync s (if it is fenced) is done no earlier than s signals: *ready and *shown (as above) held
    behind s's */
 void nvn_sync_hold(u64* ready, u32* shown, const NvnSync* s);
+/* the CPU wrote an event's value (nvnEventSignal): wakes the GPU thread where it waits for one */
+void nvn_replay_event_signaled(void);
+/* A guest thread waits until syncpoint id reaches value: while it is work the GPU thread hasn't reached, the GPU
+   thread's waits for the CPU (nvnCommandBufferWaitEvent) don't hold that work back. nvn_replay_block's slot goes to
+   nvn_replay_unblock once the wait is over (NVN_BLOCKED: none free, nothing to undo) */
+u32 nvn_replay_block(u32 id, u32 value);
+void nvn_replay_unblock(u32 slot);
 /* the submissions made so far, and the ones whose records the GPU thread has read: a piece of the runtime's memory
    that came back is written again only once the second reaches the first as it was then (nvn_cmd.c) */
 u64 nvn_replay_submitted(void);
@@ -54,12 +61,17 @@ u32 nvn_replay_present(u32 queue, const NvnReplayPresent* p, u32* shown);
 #define NVN_EFFECTS     1024
 #define NVN_JOBS        512
 #define NVN_JOB_HANDLES 512
+/* the events whose GPU signals the replay counts (NvnGpuEvent): one game signals 4 from the GPU */
+#define NVN_GPU_EVENTS 256
+/* the guest threads nvn_replay_block keeps track of at once */
+#define NVN_BLOCKED 32
 /* a queue's replay state: its rendering and copy state (gpu/nvn/nvn_draw.c, nvn_copy.c), and the syncpoint its
    fences count */
 typedef struct {
     NvnDraw d;
     i64 stride[2]; /* the copies' row and image strides (gpu/nvn/nvn_copy.c) */
     u32 syncpt;
+    u32 issued; /* the value syncpt reaches once the work the GPU thread replayed so far is done (atomic) */
 } NvnReplayQueue;
 /* a submission's effect on what the CPU sees (nvn_replay.c's FX_*), at gva */
 typedef struct {
@@ -67,6 +79,12 @@ typedef struct {
     u64 gva;
     u8 data[16];
 } NvnEffect;
+/* an event the GPU signals: its GPU address (set once, under g_nvn.replay.lock) and the signals submitted for it that
+   the GPU thread hasn't reached yet (atomic) */
+typedef struct {
+    u64 gva;
+    u32 pending;
+} NvnGpuEvent;
 /* work for the GPU thread (nvn_replay.c's JOB_*): its queue (1 up, so a slot in use is never all zero), and a
    submission's n recordings or a present */
 typedef struct {
@@ -89,6 +107,9 @@ typedef struct {
     u32 shown;   /* the presents' syncpoint: up by one as each reaches the display, 0 before the first queue */
     u64 submitted, walked; /* nvn_replay_submitted and nvn_replay_walked */
     u64 last_ticks;        /* the last counter report's timestamp (GPU thread) */
+    u32 events;            /* the CPU's event writes, a word the GPU thread waits on (atomic) */
+    NvnGpuEvent gpu_events[NVN_GPU_EVENTS];
+    u64 blocked[NVN_BLOCKED]; /* nvn_replay_block's waits: syncpoint id << 32 | value, 0 free (atomic) */
 } NvnReplayState;
 
 #endif

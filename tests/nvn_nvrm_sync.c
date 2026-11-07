@@ -52,6 +52,13 @@ u64 nvn_loader_run_driver(CPU* c, GuestFn fn, u64 at, u64 a0, u64 a1, u64 a2) {
     return drv.ret;
 }
 u32 nvn_replay_shown_syncpt(void) { return 9; }
+void nvn_replay_event_signaled(void) {}
+u32 nvn_replay_block(u32 id, u32 value) {
+    (void)id;
+    (void)value;
+    return NVN_BLOCKED;
+}
+void nvn_replay_unblock(u32 slot) { (void)slot; }
 
 /* ---- what the file needs of the runtime besides: stubs, none reached by the cases below */
 void logf_(int lvl, const char* fmt, ...) {
