@@ -14,8 +14,8 @@
 #include <QSettings>
 #include <memory>
 
-static const QString releases = "https://api.github.com/repos/GRID0-net/GRID0plus-cfw/releases?per_page=30";
-static const QString downloads = "https://github.com/GRID0-net/GRID0plus-cfw/releases/download/";
+static const QString releases = "https://git.doughston.dev/api/v1/repos/GRID0-net/GRID0plus-cfw/releases?limit=30";
+static const QString downloads = "https://git.doughston.dev/GRID0-net/GRID0plus-cfw/releases/download/";
 static const QString prefix = "grid0plus-";
 
 static QString modsFolder(const GamePaths& p) { return QDir(p.gameDir()).filePath(p.titleID + "_data/mods"); }
