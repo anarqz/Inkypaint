@@ -109,6 +109,14 @@ with a temporary settings store and a synthetic prepared-game folder. it doesn't
 arguments. with `QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software`, it checks that fallback file and folder
 pickers open using only the packaged QML modules. missing `Qt.labs.folderlistmodel` must fail that test.
 
+## Updates
+
+A moment after it starts, the launcher asks the project's Forgejo (`git.doughston.dev/GRID0-net/Inkypaint`) for the latest release. If its tag is newer than the launcher's version, a banner offers it. The check is silent when the network fails, and the Settings page can turn it off (`checkForUpdates`). Setting `INKYPAINT_NO_UPDATE_CHECK` skips it, and `INKYPAINT_UPDATE_URL` points it at another release API (for a test server).
+
+"Update and restart" appears where the install can be swapped: a portable Windows or Linux folder that the account can rename. It downloads the release's package (`inkypaint-<version>-windows-x86_64.zip` or `inkypaint-<version>-linux-x86_64.tar.gz`), checks it against the release's `SHA256SUMS` asset, unpacks it beside the install with `tar`, and starts a small script. The script waits for the launcher to end, moves the old folder to `<folder>.old`, moves the new one in, starts it and removes the old one. If the move fails, the old folder goes back. Your games, mods and settings live in the data folder and the settings file, outside the install, so an update does not touch them. Anywhere else (the macOS app, an AppImage, a build tree, a read-only folder) the banner opens the release page.
+
+A release needs these assets for the update to apply: the two package names above and a `SHA256SUMS` file with a line for each. `.github/workflows/release.yml` builds them for GitHub. A Forgejo release has to attach the same files.
+
 ## Closing the game with Escape
 
 Started from the launcher, the game does not close when Escape is pressed in its window. The launcher comes to the front instead and asks whether to close the game, and the game keeps running until the player answers Close the game.

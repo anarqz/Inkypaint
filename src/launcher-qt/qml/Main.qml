@@ -177,17 +177,53 @@ ApplicationWindow {
             }
         }
 
-        StackLayout {
+        ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: ["play", "online", "settings", "mods", "files", "keyboardInput", "controllerInput"].indexOf(app.pane)
-            PlayPage {}
-            OnlinePage {}
-            SettingsPage {}
-            ModsPage {}
-            FilesPage {}
-            SettingsPage { inputPage: "keyboard" }
-            SettingsPage { inputPage: "controller" }
+            spacing: 0
+            Rectangle { // a newer release on Forgejo, or the update's progress
+                visible: updater.state !== "idle"
+                Layout.fillWidth: true
+                Layout.margins: visible ? 12 : 0
+                Layout.bottomMargin: 0
+                implicitHeight: visible ? updateRow.implicitHeight + 20 : 0
+                radius: 16
+                color: Qt.rgba(Theme.purple.r, Theme.purple.g, Theme.purple.b, 0.2)
+                border.color: Qt.rgba(Theme.purple.r, Theme.purple.g, Theme.purple.b, 0.5)
+                RowLayout {
+                    id: updateRow
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 14 }
+                    spacing: 10
+                    InkText {
+                        Layout.fillWidth: true
+                        wrapMode: Text.Wrap
+                        text: updater.state === "downloading" ? "Downloading inkypaint " + updater.version + " (" + Math.round(updater.progress * 100) + "%)"
+                            : updater.state === "failed" ? "The update failed. " + updater.error
+                            : "inkypaint " + updater.version + " is out."
+                    }
+                    InkButton {
+                        visible: updater.state === "available"
+                        prominent: true
+                        text: updater.canApply ? "Update and restart" : "See what's new"
+                        enabled: !app.playing
+                        onClicked: updater.install()
+                    }
+                    InkButton { visible: updater.state === "failed"; text: "Open the page"; onClicked: updater.openPage() }
+                    InkButton { visible: updater.state !== "downloading"; text: "Later"; onClicked: updater.dismiss() }
+                }
+            }
+            StackLayout {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                currentIndex: ["play", "online", "settings", "mods", "files", "keyboardInput", "controllerInput"].indexOf(app.pane)
+                PlayPage {}
+                OnlinePage {}
+                SettingsPage {}
+                ModsPage {}
+                FilesPage {}
+                SettingsPage { inputPage: "keyboard" }
+                SettingsPage { inputPage: "controller" }
+            }
         }
     }
 }

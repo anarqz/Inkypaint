@@ -17,7 +17,7 @@ qt_add_executable(inkypaint WIN32
     main.cpp launchersettings.cpp launchersettings.h game.cpp game.h inifile.cpp inifile.h gamesettings.cpp gamesettings.h preparer.cpp preparer.h
     grid0.cpp grid0.h grid0patches.cpp grid0patches.h onlinemodel.cpp onlinemodel.h keynames.cpp keynames.h modfiles.cpp modfiles.h modsmodel.cpp modsmodel.h
     appmodel.cpp appmodel.h discordipc.h discordpresence.cpp discordpresence.h presencescene.cpp presencescene.h
-    presencemodel.cpp presencemodel.h)
+    presencemodel.cpp presencemodel.h updater.cpp updater.h)
 # Discord's rich presence: the application's ID from discord.com/developers (empty, the feature does nothing). The
 # environment's INKYPAINT_DISCORD_APP_ID overrides it at run time
 set(INKYPAINT_DISCORD_APP_ID "1566012059571982356" CACHE STRING "Discord application ID for the launcher's rich presence (empty: off)")
@@ -123,4 +123,12 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME launcher_games COMMAND inkypaint-test-games)
     set_tests_properties(launcher_games PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
+if(BUILD_TESTING)
+    add_executable(inkypaint-test-updater EXCLUDE_FROM_ALL ../../tests/launcher_updater.cpp updater.cpp updater.h)
+    target_include_directories(inkypaint-test-updater PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(inkypaint-test-updater PRIVATE Qt6::Gui Qt6::Network)
+    add_test(NAME launcher_updater COMMAND inkypaint-test-updater)
+    set_tests_properties(launcher_updater PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

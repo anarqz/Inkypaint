@@ -6,6 +6,7 @@
 #include "appmodel.h"
 #include "launchersettings.h"
 #include "presencemodel.h"
+#include "updater.h"
 #include <QGuiApplication>
 #include <QIcon>
 #include <QQmlApplicationEngine>
@@ -25,8 +26,11 @@ int main(int argc, char** argv) {
     AppModel model;
     PresenceModel presence(&model); // Discord's rich presence: inert without an application ID
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &presence, [&presence] { presence.shutdown(); });
+    Updater updater(AppModel::version()); // the Forgejo release check, a moment after the start
+    QTimer::singleShot(1500, &updater, [&updater] { updater.check(); });
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("app", &model);
+    engine.rootContext()->setContextProperty("updater", &updater);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(1); },
                      Qt::QueuedConnection);
     engine.loadFromModule("Inkypaint", "Main");

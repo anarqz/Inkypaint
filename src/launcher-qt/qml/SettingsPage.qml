@@ -138,6 +138,22 @@ PageScroll {
                     onToggled: app.discordPresence = checked
                 }
             }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 16
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    spacing: 2
+                    InkText { text: "Check for updates"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                    InkText { text: "Asks the project's server for a newer inkypaint when the launcher starts, and offers it in a banner. Nothing is installed without your click."; kind: "caption"; Layout.fillWidth: true }
+                }
+                InkSwitch {
+                    Accessible.name: "Check for updates"
+                    checked: updater.enabled
+                    onToggled: updater.enabled = checked
+                }
+            }
         }
     }
     RowLayout {
