@@ -44,8 +44,8 @@ bounded PC-relative ADD jump window, with blocks of at most 32 instructions.
 It emits 128 entries per LLVM chunk and links all PIC objects with a separate
 ABI-1 full-geometry index object; unproven targets remain NULL. There is no
 runtime discovery or compilation. SuperTux draws its title screen and plays its
-music through this path, without input yet. See [3DS port](3DS.md) for coverage limits, absent HLE/devices
-and remaining cache/ISA work.
+music through this path, without input yet. ScarletNX's `docs/3DS.md` (not in this fork, which has no 3DS driver) lists
+its coverage limits, absent HLE/devices and remaining cache/ISA work.
 
 The common target has no runtime-specific imports. NX and GNU ABI each link
 common and have no dependency on each other. The GNU ABI driver is the library
@@ -73,7 +73,7 @@ build without it, the one driver there is). The 3DS and Vita
 drivers read what a module was compiled for from its file before loading it, and compile first
 when it is stale, so a module is loaded once.
 The original game-name entry points and CLI remain available. GNU ABI has an
-independent CPU-only entry point; see [GNUABI.md](GNUABI.md) for implemented
+independent CPU-only entry point; see GNUABI.md (ScarletNX's `docs/GNUABI.md`) for implemented
 syscalls, ELF execution, filesystem scope, and differential testing.
 
 ## Recompiler + module ABI

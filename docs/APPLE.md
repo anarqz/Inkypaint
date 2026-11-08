@@ -5,6 +5,7 @@
 For the inkypaint iPhone prototype and its default **signed, JIT-free AOT** path,
 see [inkypaint on iOS](IOS-INKYPAINT.md). The object-pack/JIT workflow below is the
 upstream optional on-device preparation path, not the new prototype's default.
+
 ## Index
 
 * [The frontend](#the-frontend)

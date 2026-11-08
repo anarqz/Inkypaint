@@ -1,5 +1,12 @@
 # Independent render rate research
 
+## Index
+
+* [Per-task scheduler follow-up](#per-task-scheduler-follow-up)
+* [Mechanisms established](#mechanisms-established)
+* [Experiments and limits](#experiments-and-limits)
+* [Work still required](#work-still-required)
+
 Status: **experimental scheduling and camera interpolation implemented, skeletal interpolation and a reported
 horizontal seam remain unresolved** (2026-10-26). The current stopping point, failed fixes, latest code paths and
 user feedback are documented at the top of `handoff.md`; that continuation supersedes the older probe notes below.

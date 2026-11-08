@@ -52,21 +52,36 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | --- | --- | --- |
 | `docked` | `1` | `1` is TV mode, `0` handheld mode (1280x720), `2` Auto: TV mode while the host is on its charger, handheld mode on its battery. Auto switches while the game runs |
 | `fullscreen` | `0` | `1` starts fullscreen, except in timed test runs (`--seconds`, `--frames`). `-f` or `--fullscreen=0` sets it for one run. F11 or Alt+Enter switches without changing it |
+| `window_width` | `1280` | Initial window width in desktop coordinates; the window can be resized while playing |
+| `window_height` | `720` | Initial window height in desktop coordinates; fullscreen uses the display's size |
 | `language` | `1` | The game's language, English (US). The `.ini` lists the others, `0` to `17`. One the runtime doesn't know is English (US) |
 | `showcase` | `0` | `1` draws player 1's buttons and sticks, as the game gets them, and the frames a second in a corner of the window, for a video. F6 turns it on and off |
 | `showcase_corner` | `br` | The corner `showcase` draws in: `tl` top left, `tr` top right, `bl` bottom left, `br` bottom right |
 | `stats` | `0` | `1` draws the frames a second, the last frame's time, the processor and memory the game takes (`?` where the system does not tell) and a graph of its last 120 frames' times (guides at 60 and 30 FPS, a frame slower than 30 FPS in red) in a corner over the game. F12 or the game's menu turns it on and off |
 | `stats_corner` | `tl` | The corner `stats` draws in, as `showcase_corner`'s; in showcase's own corner it goes beside showcase's box, toward the middle |
+| `adapt_aspect` | `1` | Expand the world to the window's aspect ratio, with the UI centered in a 16:9 area |
+| `aspect_ratio` | `0` | 0 = follow the window; a positive width/height ratio overrides it (2.333333 for 21:9) |
+| `hdr_upload_sanitize` | `1` | Clear NaN and infinity components from guest float texture uploads before HDR processing |
+| `vk_batch_image_readbacks` | `1` | Queue pending storage-image downloads together before waiting, instead of draining the queue per image |
 
 ## Graphics
 
 | Key | Default | Effect |
 | --- | --- | --- |
 | `resolution` | `1` | Internal 3D scale, `0.25` to `16`: `1` native, `2` double, `0.75` and `0.5` faster. The launcher's Settings takes only the digits, three in all with two decimals at most, and refuses a value past the range, its dialog saying so. It warns below `0.5` and above `4`, where a game may use too much GPU memory or fall apart |
+| `dynamic_resolution` | `0` | Adjust the engine's scene resolution using completed GPU work, keeping the UI at its normal resolution |
+| `dynamic_resolution_min` | `0.5` | The lowest scene scale dynamic resolution may choose, capped by Resolution scale |
+| `dynamic_resolution_fps` | `60` | The GPU frame budget for dynamic resolution. Does not change the simulation or frame-rate limit |
+| `bloom` | `1` | Keep the game's bloom, or disable it in the engine's environment settings |
+| `depth_of_field` | `1` | Keep the game's focus blur, or disable it in the engine's environment settings |
+| `vignette` | `1` | Keep the engine's vignette, or disable its vignette pass |
+| `fog` | `1` | Keep the engine's depth and height fog, or disable both |
 | `shadows` | `1` | `0` skips shadow maps |
 | `vsync` | `1` | Images are shown only on the display's refresh, so nothing tears. `0` doesn't wait for it: the newest image is shown on the next refresh where the display can do that, else at once (which may tear). A display that can do neither waits for the refresh as `1` does |
 | `frame_pacing` | `1` | With VSync and `fps_limit=game`: `0` paces the game's frames by a timer; `1` also has the next frame wait until the one before is on the display (`VK_KHR_present_wait` or `VK_GOOGLE_display_timing`), so frames don't queue for it; `2` also holds each frame of a game that asks for two refreshes or more a frame until its refresh, where the display can say when (`VK_EXT_present_timing` or `VK_GOOGLE_display_timing`). Where the display can't do one, the one before it |
 | `anisotropy` | `0` | Texture filtering as the game asks. `2` to `16` sharpens surfaces seen at an angle |
+| `texture_lod_bias` | `0` | Extra mip bias for filtered 3D surfaces: 0 keeps the game, 1 to 3 samples coarser textures. Does not reduce texture allocations |
+| `presentation_filter` | `1` | How the final image is resized to the window. The engine handles upscaling its lower-resolution scene separately |
 | `vulkan_video` | `0` | `1` decodes H.264 movies on the GPU with Vulkan Video (FFmpeg's Vulkan decoder), where the GPU and its driver have an H.264 decode queue. Experimental and untested. `0` decodes them on the CPU, as VP9 movies always are |
 | `vertex_input_dynamic_state` | `auto` | How a draw gives the GPU its vertex layout. `auto` sets it as dynamic state (`VK_EXT_vertex_input_dynamic_state`) where the GPU's driver has the extension and its `vertexInputDynamicState` feature, but not on the drivers known to draw it wrong: NVIDIA's before 580.119.02 and Intel's Windows driver before 27.20.100.0 (of whose four numbers the driver gives the last two: below 100.0), and not on Android, whatever the driver, as Eden: Qualcomm's 512.800.48 draws it wrong. `on` sets it as dynamic state wherever the driver has it, those too. `off` puts it in the pipeline: each layout a program is drawn with takes a pipeline of its own, where dynamic state has one serve them all. The log says which, with the device, its driver and version. `on` on a device without the extension says so and puts the layout in the pipeline; any value but `auto`, `on` and `off` stops the game, saying so. Pipelines kept for the next run (`.vkshaders`) are made again when the choice changes |
 | `astc_bc` | `0` | `1`, on a GPU that samples BCn but not ASTC (most desktop ones), decodes ASTC textures and encodes them again as BC7, in a quarter of RGBA8's memory, close to what the blocks decode to but not always the same. `0` decodes them to RGBA8 exactly. Where the GPU samples ASTC it does nothing |
@@ -76,6 +91,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | Key | Default | Effect |
 | --- | --- | --- |
 | `fps_limit` | `game` | The pace the game asks for, as on the console: 60 FPS, or 30 for a game made for 30. `0` is unlimited, and `10` to `1000` is that many FPS |
+| `smooth_motion` | `0` | Experimental (inkypaint, Splatoon 3 11.3.0): the game's logic stays at 60 steps a second while frames are drawn at the numeric FPS limit above 60 (otherwise up to 120), interpolated between steps. Requires GPU headroom |
 | `memory_gb` | `0` | Memory the game sees. Below `6` it is the console's 3.2 GB, `6` gives 4.8 GB and `8` gives 6.8 GB. Games that run out of memory on 3.2 GB need `6` |
 | `memory_fit_mode` | `0` | `0` (Auto) tells the game no more of `memory_gb`'s memory than the device can still give it, measured as the game starts, less what the rest of ScarletNX takes, so a device with less than the console has is not run out of memory, and one that can give it all tells it all of it. The log says what it measured. `1` (Off) tells it all of it. It takes the place of `memory_fit`, whose `0` was Off ([DEPRECATIONS](DEPRECATIONS.md)) |
 | `heap_max_mb` | `0` | The most heap the game can allocate, in MB. `0` is as much as the memory allows |
@@ -83,12 +99,17 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `map_limit_files` | `0` (iOS `2048`) | The most of those files mapped. `0` is no limit. Each mapped file holds a descriptor, of which a device may give the whole app a few thousand |
 | `thread_stack_mb` | `32` (iOS `8`) | The host stack of each of the game's threads, in MB, which a game's deep calls take. Less leaves address space for more threads where a device has little, and a game that calls very deep may then stop |
 | `pipeline_threads` | `0` | Threads that make the GPU's new pipelines while the game goes on, and those of earlier runs before it starts with `prepare_shaders=2`. `0` uses all the computer's threads but two, two to twelve. `1` to `32` is that many. More make a first run's new pipelines sooner, with less CPU left for the game |
-| `async_pipelines` | `0` | `1` skips what a new shader draws while its pipeline is made, where the game would otherwise pause until it is ready. The game no longer stops where a new shader first appears, and the things that shader draws show up a few frames later. `0` waits for every pipeline |
+| `async_pipelines` | `1` | `1` skips what a new shader draws while its pipeline is made, where the game would otherwise pause until it is ready. The game no longer stops where a new shader first appears, and the things that shader draws show up a few frames later. It is on by default because Metal compiles some of Splatoon 3's larger programs in up to 0.6 s. `0` waits for every pipeline |
 | `prepare_shaders` | `2` | Prepares the shaders the game ships in its files and executables ahead of time, so the game's draws needn't make them and it stutters less. They are prepared again after ScarletNX, the GPU or its driver is updated. `0` (Off) makes each shader only when the game first draws with it. `1` (While playing) prepares them in the background, and the game uses them once all are ready. `2` (Before starting) prepares them behind a loading screen in the launcher theme's look, which also waits for the shader cache of earlier sessions, so an opening movie doesn't stutter. A key that types, an arrow or the keypad, a gamepad button other than Home, or a tap starts the game at once, and the rest is prepared while it runs. Esc quits (on Android, back opens the menu, whose Exit quits). F2 or a gamepad's Home opens the menu, and F11 or Alt+Enter switches fullscreen, without starting the game. The screen shows only when the wait passes a quarter second, its words are in English, and a timed run (`--seconds`) starts its clock after it |
 | `compress_shader_cache` | `1` | `1` packs the shaders and pipelines saved from earlier sessions (`shader_cache/<id>.vkshaders`) with zstd, about 70 shaders at a time: about a quarter of the space, a few milliseconds more to read when the game starts, and up to 7 ms on the thread that made the last of each 70 new shaders. `0` saves them as they are made. What is packed already is read either way |
 | `compress_prepared_shaders` | `1` | `1` packs each shader `prepare_shaders` makes (`shader_cache/<id>.vkshipped`) with zstd on its own: about a quarter of the space, about 50 microseconds more for each as it is prepared, and 15 the first time a draw uses it. `0` saves them as they are made. What is packed already is read either way |
 | `nce` | `1` | On an AArch64 Linux host or Android 10 and later on arm64, `1` runs the game's 64-bit code natively on the host's CPU (native code execution), with the words that cannot run as they are patched: SVCs, the TLS registers, the counter registers, and the exclusives made ordered, as Eden patches them. The recompile then makes no code ahead of time. `0` recompiles the code. Other hosts, 32-bit games and, on Android, games of the 36-bit address space always recompile. The next recompile takes it ([NCE](NCE.md)) |
 | `jit_threads` | `0` | Threads compiling the game code the recompiler missed, which a thread waits for when it reaches it. `0` uses every CPU the game may run on but two, at most 4. They run below the game's threads |
+| `gpu_timestamps` | `1` | The time the game's GPU timestamps carry. 0 = when the GPU thread reaches them, so a frame's GPU time is how long this computer took to decode its commands. 1 = when the game submitted their commands, as a GPU that kept up would stamp them. A game that scales its resolution by its GPU time (one does, every frame) keeps its full resolution with 1 instead of shrinking it for time the renderer spends on the CPU |
+| `precise_float` | `2` | Whether the GPU keeps each float add and multiply of the game's shaders rounded on its own, as the Switch does. On is exact. Off lets the driver fuse them into multiply-adds, which on macOS lets Metal's compiler optimize the shaders at all (MoltenVK makes each kept-apart operation a call it can't optimize across). Auto: off on MoltenVK, on elsewhere. Changing it translates the shaders again |
+| `shader_loop_limit` | `262144` | The iterations each pixel or vertex of the game's shaders may run in each loop before it is dropped. The game's own loops end long before; a loop that wouldn't (a bad translation, or the wrong inputs) otherwise holds the GPU until the driver resets it and the game stops with "the GPU device was lost". 0 = no limit. Changing it translates the shaders again |
+| `amd_workarounds` | `1` | 1 = on an AMD GPU, each of the game's shader loops ends after 8192 iterations (Eden's count; a lower shader_loop_limit kept), compute programs' included, and a draw or dispatch of more than 67 million vertices or invocations is skipped: AMD's drivers lost the device in the loading screen and the plaza without them. 0 = shader_loop_limit applies as set and nothing is skipped. Changing it translates the shaders again |
+| `pass_hoist` | `1` | Copies and layout changes that touch nothing an open rendering pass draws to or has read go in front of the pass instead of ending it. On a tiling GPU (Apple's) every pass end stores all its targets to memory and the next begin loads them again. 0 ends the pass for each, as before |
 | `jit_region_instructions` | `0` | The most instructions one branch graph of missed code may hold when the JIT compiles it, so a huge function cannot stall the game for seconds; branches out of it resume through the dispatch table. `0` is up to 4096, a larger graph cut into regions of 64 |
 | `jit_live_budget` | `0` | The instructions beyond the missed code itself (its callees) that a miss the game waits on discovers. The background queue keeps its larger budget. `0` is 64 |
 | `jit_opt` | `2` | LLVM's optimization of the code the JIT compiles: `0` none, `3` the most, `s` or `z` the smallest, as `opt` takes them; another value, or none, is said in the log and compiles at `2`. An [AOT pack](AOT_PACKS.md) built from the JIT cache needs it to match the recompile's. The next run compiles its JIT code again with it |
@@ -100,7 +121,18 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `touch` | `2` | The game's touch screen: `2` fingers and the mouse's left button, `1` fingers, `0` off |
 | `controls_<ID>` (ID one of `l`, `r`, `zl`, `zr`, `minus`, `plus`, `capture`, `home`, `l3`, `r3`, `dpad`, `stick_l`, `stick_r`, `a`, `b`, `x`, `y`) | empty | A control's place, written once it is moved or reset: `x y size`, its middle across the screen from 0 to 1 and its size in percent (50 to 200), as `controls_a=0.930 0.470 100` |
 | `controls_<ID>_shown` | `1` | `1` draws the control, `0` hides it; written once it is shown or hidden |
-| `controls` | `0` (Android `1`) | The [on-screen controls](USAGE.md#on-screen-controls) shown |
+| `keyboard_mouse_enabled` | `1` | Keyboard play, mouse aim and menu clicks. Physical controller activity takes priority while enabled. |
+| `device_motion` | `0` (iOS `1`) | Use the phone's accelerometer and gyroscope for player 1 when no physical controller is connected. The game's own motion controls must also be enabled. |
+| `mouse_aim` | `1` | 1 = the mouse aims as the controller's motion sensor does (the game's motion controls on) once a click in the window takes it; Free the mouse's key, the menu or another window lets it go |
+| `native_mouse_camera` | `0` | 1 = the mouse turns the player's camera directly, like a PC game, instead of acting as the controller's motion sensor. Chosen before launch. 0 = the game's own camera code runs unchanged |
+| `mouse_sensitivity` | `100` | How far the mouse turns the aim, in percent: 100 = 0.06 degrees of the controller's turn per count |
+| `mouse_sensitivity_y` | `100` | The vertical aim's sensitivity, in percent of the horizontal one |
+| `mouse_invert_y` | `0` | 1 = moving the mouse up aims down |
+| `mouse_in_menus` | `1` | 1 = in the game's menus the mouse is let go and points: the menu's cursor follows it onto a button, a left click picks the button, the other mouse buttons press what they are bound to |
+| `key_<ID>` | empty | The keys and mouse buttons that press a control, as SDL names them, a comma between two: W, Left Shift, Space, Mouse Left, Mouse Right, Mouse Middle, Mouse X1, Mouse X2, Wheel Up, Wheel Down. Empty = the default, None = no key |
+| `menu_key_<ID>` | empty | The keys and mouse buttons that press a control while one of the game's menus is up (the left mouse button clicks there), named as for key_<ID>. Empty = the default, None = no key |
+| `gamepad_menu_layout` | `0` | In detected game menus, swap A/B and X/Y. A visible A-button interaction guide swaps only A/B. Bottom confirms or interacts; outside these contexts gameplay keeps its map. |
+| `controls` | `0` (Android `1`, iOS `1`) | The [on-screen controls](USAGE.md#on-screen-controls) shown |
 | `controls_snap`, `controls_scale`, `controls_opacity`, `controls_rel_center`, `controls_dpad_slide`, `controls_haptics` | `0`, `50`, `100`, `1`, `1`, `1` | As [On-screen controls](USAGE.md#on-screen-controls) describes them. `controls_scale` runs from `0` to `100` for 50% to 150% |
 
 ## Controllers
@@ -123,9 +155,14 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | Key | Default | Effect |
 | --- | --- | --- |
 | `network` | `0` | `0` reports offline and lets the game reach only loopback, which is not a network sandbox. `1` uses the computer's connection, and the resolver blocks known console service domains. Local wireless works either way (`ldn`) |
+| `lan_adapter` | empty | The network adapter the game's LAN play and local wireless use, with network on: empty or auto = the one the internet goes through; virtual = a ZeroTier, Hamachi or Radmin VPN adapter when one is up (else auto); an adapter's name (en0, feth1234, "ZeroTier One", a part of it) or its IPv4 address; all = auto's address, with the game's broadcasts sent on every adapter (experimental). The game's broadcasts go out on the adapter it uses, which the computer's own routing wouldn't do for one it doesn't route the internet through |
 | `airplane_mode` | `0` | `1` is the console in airplane mode: offline whatever `network` says, no local wireless, as the game hears it, and in no Eden room |
 | `ldn` | `lan` | Local wireless. `lan` is over the LAN with ldn_mitm's protocol, with another ScarletNX, a Ryujinx or a console running ldn_mitm: with `network=1` the console is the computer's address, with `0` it is `127.0.0.N`, one per ScarletNX on the machine, so two of them play together through loopback. `room` is through the Eden room `room` names, with the Edens and ScarletNXs in it. `off` is local wireless disabled, as the game hears it. Another word stops the game |
 | `room` | empty | The Eden room `ldn=room` joins at start: `host` or `host:port` (`24872` without one); empty with `ldn=room`, or with a space in it, stops the game. The console is there as the user playing, by its nickname ([Users](USAGE.md#users)), at the address the room gives it (`192.168.x.y`), which nifm gives the game too, and the game's datagrams go through the room. A room with a password takes it from `users/online.ini` ([Folders](USAGE.md#folders)), a file only you may read (`chmod 600`, not checked on Windows) that holds `room_password=...` alone: another key or a section stops the game. A room that refuses stops the game and says why |
+| `grid0` | `0` | 1 = online play on GRID0+ (inkypaint): the console's server names resolve to grid0_server, the game's TLS trusts its CA, and the account and friend services sign in as grid0_user. Needs network=1, and the password: the launcher's, or grid0_password in users/online.ini |
+| `grid0_server` | `"89.168.58.206"` | The GRID0+ server: host or host:port (443 without one) |
+| `grid0_nat` | empty | The second address Pia's NAT check reaches (nncs2). Empty: GRID0+'s second address (145.241.167.178) with the default server, the server's own with another |
+| `grid0_user` | empty | The GRID0+ account's user name, the one the GRID0+ Discord bot's /register gave |
 
 ## User
 
@@ -141,6 +178,10 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `log_max` | `16` | The game log's size in MiB, `1` to `1024`. Past it the log keeps the run's start and its last lines, saying so in the log and once over the game. The 5 last runs' logs are kept, the ones before this run's in `logs/` beside it |
 | `emulated_cores` | `1` | `1` runs a guest thread only while it holds one of the console's cores, one thread per core at a time, in priority order. `0` runs every guest thread as soon as the host schedules it (`svcGetCurrentProcessorNumber` still answers the thread's core) |
 | `auto_stub_ipc` | `1` | A service command the runtime doesn't know answers success, logged as `[undeclared]`, and a service it doesn't have answers every command that way. `0` answers them with the console's UnknownCommandId instead, which shows the gap where the game makes the call |
+| `native_kbm` | `0` | 1 = an experiment: the console's own mouse and keyboard devices report the PC's (where the pointer is over the game's picture, its buttons, wheel and movement; the keys held), for a game that reads them itself |
+| `discord_presence_status` | `1` | 1 = once a second, writes what the game shows (its scene, battle rule and stage) to <game>.presence.json beside the log, which the launcher reads for Discord's rich presence |
+| `ui_census` | `0` | 1 = F9 writes every menu the game draws in that frame (its panes' names, places and text) to uicensus.txt in the game's folder, for mapping the game's menus |
+| `hid_trace` | `0` | 1 = logs the game's calls to the controllers' service as they change (the motion sensors' settings, at rest or not), and player 1's motion samples around each change of its buttons or sticks |
 | `diag` | `0` | `1` saves the data of each new compute shader to `captures/compute`, and each new shader's snx-shaderc corpus entry to `captures/shaders`, for debugging |
 | `vk_validation` | `0` | `1` turns on the Vulkan validation layer (`VK_LAYER_KHRONOS_validation`, from the Vulkan SDK or the distribution's validation layers package), which logs each misuse of Vulkan it finds. It slows the game down a lot. Without the layer installed the run only warns |
 | `native_astc` | `1` | `1` samples ASTC textures as the game's blocks where the GPU samples ASTC (most phone and tablet GPUs), in a quarter to a 36th of the memory. `0` decodes them to RGBA8 on the GPU, as on GPUs without ASTC (most desktop ones), to compare the two. On such a GPU `1` is a warning at start ([ASTC](ASTC.md)) |
@@ -201,14 +242,14 @@ The unattended runs' settings ([Run / diagnose](DEVELOPMENT.md#run--diagnose)): 
 
 ## 3DS driver
 
-`scarletnx-3ds --key=value` ([3DS](3DS.md)), in no section of the game's `.ini`.
+`scarletnx-3ds --key=value` (3DS (ScarletNX's `docs/3DS.md`)), in no section of the game's `.ini`.
 
 | Key | Default | Effect |
 | --- | --- | --- |
 | `ctr_ipc_trace` | `0` | `1` logs each service request the 3DS game sends, its service and header, in the order sent |
 | `ctr_svc_trace` | `0` | `1` logs each SVC the game makes that answers a failure (`r0` with its top bit set), `2` every SVC, with the thread, its pc and `r0` to `r3` before and after |
 | `ctr_gpu_trace` | `0` | `1` logs each GX command the game queues, and each framebuffer swap the display takes or drops, and why |
-| `ctr_uds_trace` | `0` | `1` logs each local wireless packet of the game that goes through an Eden room ([local wireless](3DS.md#experimental-local-wireless-over-rooms)): its direction (sent, received, delivered), the time, its size and its first 96 bytes in hex |
+| `ctr_uds_trace` | `0` | `1` logs each local wireless packet of the game that goes through an Eden room (local wireless (ScarletNX's `docs/3DS.md`)): its direction (sent, received, delivered), the time, its size and its first 96 bytes in hex |
 | `ctr_jit_trace` | `0` | `1` logs each block the runtime compiles while the game runs (the static module lacked it), Thumb ones with the pc's low bit set as the hints file writes them |
 | `ctr_auto_stub_ipc` | `1` | `1` answers success to a command of a 3DS service the runtime doesn't know, and has a stand-in answer each command of a service it doesn't have, each logged the first time, as `auto_stub_ipc` does for a Switch game. `0` stops the run at the first, saying which, but for the services `--ipc-stubs` names |
 | `ctr_script` | empty | The game's scripted input (`--script=` too): `when:buttons`, a comma between two, when in ms from the start and buttons in hex as `hid:USER`'s pad has them (1 A, 2 B, 4 Select, 8 Start, 10 Right, 20 Left, 40 Up, 80 Down, 100 R, 200 L, 400 X, 800 Y), each held for `press_len` ms |
@@ -218,7 +259,7 @@ The unattended runs' settings ([Run / diagnose](DEVELOPMENT.md#run--diagnose)): 
 
 ## Vita driver
 
-`scarletnx-vita --key=value` ([PS Vita](VITA.md)), in no section of the game's `.ini`.
+`scarletnx-vita --key=value` (PS Vita (ScarletNX's `docs/VITA.md`)), in no section of the game's `.ini`.
 
 | Key | Default | Effect |
 | --- | --- | --- |
@@ -229,7 +270,7 @@ The unattended runs' settings ([Run / diagnose](DEVELOPMENT.md#run--diagnose)): 
 | `vita_script` | empty | The game's scripted input (`--script=` too): `when:buttons`, a comma between two, when in ms from the start and buttons in hex as SceCtrl has them (1 Select, 8 Start, 10 Up, 20 Right, 40 Down, 80 Left, 100 L, 200 R, 1000 Triangle, 2000 Circle, 4000 Cross, 8000 Square, and the left stick pushed all the way: 1000000 right, 2000000 left, 4000000 up, 8000000 down), each held for `vita_press_len` ms |
 | `vita_press_len` | `300` | How long each press of the script is held, in ms (`--press_len=` too) |
 | `vita_shot_every` | `0` | With `--shot=PATH`, also a screenshot every this many vblanks (60 a second), `PATH_0000.ppm` on; `0`, only the last frame's |
-| `vita_lockstep` | `-1` | From this import call on (`0` is the first), every instruction group of the game also runs in Unicorn, and the first difference in registers, flags or written memory stops the run with both states ([Checking the CPU backend](VITA.md#checking-the-cpu-backend)). Only in a build configured with `-DSNX_VITA_LOCKSTEP=ON`: another build says so at start. `-1` is off |
+| `vita_lockstep` | `-1` | From this import call on (`0` is the first), every instruction group of the game also runs in Unicorn, and the first difference in registers, flags or written memory stops the run with both states (Checking the CPU backend (ScarletNX's `docs/VITA.md`)). Only in a build configured with `-DSNX_VITA_LOCKSTEP=ON`: another build says so at start. `-1` is off |
 | `vita_lockstep_steps` | `0` | With `vita_lockstep`, how many instruction groups are compared before the game runs on without Unicorn. `0` has no limit |
 
 ## Launch
@@ -247,6 +288,8 @@ The launcher's own settings, and the recompiler's, which the launcher and the dr
 | `llvm_batch` | `full` | What LLVM runs over each code unit once its functions are cleaned, when the game is recompiled: `full`, the passes of the optimization level; `ipo`, only inlining and a cleanup after it, which recompiles in about two thirds of the time for slightly bigger code, up to a third faster or slower than `full`'s. Not at `-O0` |
 | `aot_threads` | `0` | The threads compiling the game's code when it is recompiled (`--jobs`): `0` is one for each of the computer's cores |
 | `unit_instructions` | `90000` (Android `20000`, iOS `20000`) | The instructions a code unit takes, whole functions at a time, when the game is recompiled (`--chunk`). Each is compiled on its own, and a smaller one takes less memory at once, which a phone needs |
+| `fast_pipeline` | `1` | At -O2, the recompiler's own short list of LLVM passes in place of LLVM's -O2 pipeline: half the compile time, and code that ran as fast or faster in its tests. Off, LLVM's -O2 as it is. A game made already keeps its code until it is recompiled |
+| `big_function` | `4000` | Functions of more instructions than this are optimized at O1 when the rest is optimized more, each in a unit of its own: LLVM's O2 passes (value numbering, the SLP vectorizer) take time that grows faster than a function's size, and a handful of giant functions took a quarter of one game's compile. 0 = every function at the optimization level |
 | `unit_cache_gb` | `0` | The most the cache of compiled code units may hold, in GB (`units/` of the cache folder): past it the units reused longest ago are removed. `0` is no limit. The cache always leaves a tenth of its disk free, at most 10 GB |
 
 ### LLVM Internals

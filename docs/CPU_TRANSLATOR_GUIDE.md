@@ -110,7 +110,7 @@ The commands you will use most, from the table in `CLAUDE.md`:
 5. [Build](BUILD.md) and [Development](DEVELOPMENT.md): build variants, tests and profiling.
 6. [Usage](USAGE.md): extract, recompile and run, the folders, and the settings.
 7. When an item needs them:
-   * [GNU ABI](GNUABI.md) for T1, R1 and S1.
+   * GNU ABI (ScarletNX's `docs/GNUABI.md`) for T1, R1 and S1.
    * [AOT packs](AOT_PACKS.md), [ldr:ro](LDR_RO.md) and [NRO files](NRO.md) for the J items and L4.
    * [Cortex-A57 divergences](DIVERGENCES.md) for the FP items.
    * [The recompiler as a library](LIBRARY.md).

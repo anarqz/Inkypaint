@@ -2,6 +2,14 @@
 <!-- Copyright 2026 the inkypaint contributors -->
 # inkypaint on iOS: prototype
 
+## Index
+
+* [Two ways to prepare the game](#two-ways-to-prepare-the-game)
+* [Mac IPA Builder](#mac-ipa-builder)
+* [Combined local build](#combined-local-build)
+* [Game storage and first launch](#game-storage-and-first-launch)
+* [Input](#input)
+
 The first target is iPhone 17. This is port work, not a tested mobile release.
 The offline iOS linker and input math have CPU tests; Splatoon has not been run
 on an iPhone through this path yet.

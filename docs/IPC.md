@@ -10,7 +10,7 @@
 * [Results](#results)
 
 This page describes **NX HIPC/CMIF**. The independent `swipc --ctr` profile and
-3DS transport are documented in [CTR IPC](CTR-IPC.md); they do not use the NX
+3DS transport are documented in CTR IPC (ScarletNX's `docs/CTR-IPC.md`); they do not use the NX
 wire layout or the successful stand-in described below.
 
 The services the runtime emulates answer the game through IPC (`hle/kernel/ipc.c`). Each service interface is

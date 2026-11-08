@@ -24,6 +24,8 @@ games beyond Splatoon 3 11.3.0.
 * [Folders](#folders)
 * [Users](#users)
 * [Setup](#setup)
+* [Graphics presets](#graphics-presets)
+* [Settings / input](#settings--input)
 * [Playing](#playing)
   * [On-screen controls](#on-screen-controls)
 
@@ -726,7 +728,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `room` | empty | The Eden room `ldn=room` joins at start: `host` or `host:port` (`24872` without one); empty with `ldn=room`, or with a space in it, stops the game. The console is there as the user playing, by its nickname ([Users](#users)), at the address the room gives it (`192.168.x.y`), which nifm gives the game too, and the game's datagrams go through the room. A room with a password takes it from `users/online.ini` ([Folders](#folders)), a file only you may read (`chmod 600`, not checked on Windows) that holds `room_password=...` alone: another key or a section stops the game. A room that refuses stops the game and says why |
 | `user` | `1` | The console's user the game plays as, `1` to `8`, as [Users](#users) lists them. A number with no user stops the game |
 | `touch` | `2` | The game's touch screen: `2` fingers and the mouse's left button, `1` fingers, `0` off |
-| `controls` | `1` on Android, else `0` | The [on-screen controls](#on-screen-controls) shown |
+| `controls` | `1` on Android and iOS, else `0` | The [on-screen controls](#on-screen-controls) shown |
 | `controls_snap`, `controls_scale`, `controls_opacity`, `controls_rel_center`, `controls_dpad_slide`, `controls_haptics` | `0`, `50`, `100`, `1`, `1`, `1` | As [On-screen controls](#on-screen-controls) describes them. `controls_scale` runs from `0` to `100` for 50% to 150% |
 | `keyboard_mouse_enabled` | `1` | Keyboard play, mouse aim, menu clicks and mouse touch input. Physical controller activity takes priority until it has been idle for 1.5 seconds |
 | `mouse_aim` | `1` | The mouse aims as the controller's motion sensor does, once a click in the window takes it. Free the mouse's key, the menu or another window lets it go |

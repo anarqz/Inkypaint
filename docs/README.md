@@ -36,3 +36,16 @@ platforms rather than what inkypaint ships. this fork still only supports Splato
 - [NVN investigation](NVN_HLE.md) and [shader fixes](shader-audit/fixes-001.md)
 - [framerate research](FRAMERATE-RESEARCH.md)
 - [Apple platform notes](APPLE.md)
+
+## Other pages
+
+- [settings](SETTINGS.md), [install](INSTALL.md), [GUI launcher](GUI.md), [hooks](HOOKS.md)
+- [inkypaint todo list](TODO-INKYPAINT.md) and [upstream's roadmap](ROADMAP.md)
+- [Splatoon Raiders development](RAIDERS.md) and [Raiders boot compatibility audit](RAIDERS_BOOT_COMPATIBILITY.md)
+- [Android](ANDROID.md) and [inkypaint on iOS](IOS-INKYPAINT.md)
+- [AOT packs from the runtime JIT cache](AOT_PACKS.md), [NCE (native code execution)](NCE.md)
+- [the shared fonts' Noto stand-ins](SHARED_FONTS.md), [glslc](GLSLC.md), [edenprobe](EDENPROBE.md)
+- the CPU plan: [the plan](CPU_TRANSLATOR_PLAN.md), [how to work on it](CPU_TRANSLATOR_GUIDE.md),
+  [its progress](CPU_TRANSLATOR_PROGRESS.md) and [the first SIMD milestone](CPU_SIMD_MILESTONE.md)
+- other hosts upstream supports: [MIPS64](MIPS64.md), [NetBSD](NETBSD.md), [PowerPC64](PPC64.md),
+  [RISC-V and LoongArch](RISCV-LOONGARCH.md), [s390x](S390X.md)

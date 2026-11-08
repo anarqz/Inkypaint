@@ -96,14 +96,14 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   SuperTux shows its title screen and plays its music, but takes no input yet.
   Full HLE/devices remain incomplete. Like the Switch driver, it uses an
   extraction (or the CIA itself) and a compiled module already there, and recompiles only when needed.
-  See [3DS port](3DS.md) for limits.
+  See 3DS port (ScarletNX's `docs/3DS.md`) for limits.
 - **Load Vita VPK** uses `scarletnx-vita`, with the menu's data folder as its `--data`. The driver extracts the VPK
   into its game's folder of `recompiled/` (named after its title ID), compiles its code ahead of time and plays it,
   compiling at run time what it missed. A VPK extracted and compiled before plays at once. See
-  [Vita driver](VITA.md) for limits.
+  Vita driver (ScarletNX's `docs/VITA.md`) for limits.
 - **Load GBA ROM** uses `scarletnx-agb`, the AGB board runtime, with the menu's data folder as its `--data`: it makes
   the game's folder of `recompiled/` (named after the ROM's file), its module and its copy of the runtime, and plays
-  it in a window. See [AGB board](AGB.md).
+  it in a window. See AGB board (ScarletNX's `docs/AGB.md`).
 - **Install Keys**, immediately after the five load entries, blinks red (the theme's `failure` colour, at its
   `blink_ms`) while no keys are in use, the Switch's or the 3DS's. It prompts you to
   pick a keys file (a click on the blinking **[ Pick or drop a keys file ]** in the middle of
@@ -393,7 +393,7 @@ PATH, for `scarletnx-gnuabi` or `scarletnx-3ds`. Files are passed directly
 as argv entries, never through a shell. Spaces, Unicode paths and shell punctuation
 are not evaluated. Local `file://` text drops are decoded, but lists and remote URI
 authorities are rejected. The working directory is not changed and is shown in the
-Status box. See [GNUABI](GNUABI.md) for supported Linux ELF applications.
+Status box. See GNUABI (ScarletNX's `docs/GNUABI.md`) for supported Linux ELF applications.
 
 ## Setup
 
