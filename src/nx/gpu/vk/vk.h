@@ -1422,6 +1422,8 @@ u64 vk_cs_skipped(char* why, size_t size);
    stats every 600 presents name (vk_pass_ends_log): what splits a frame into many passes */
 void vk_render_end_at(const char* file, int line);
 #define vk_render_end() vk_render_end_at(__FILE__, __LINE__)
+int vk_render_hoist(void);           /* or vk_render_end: what follows goes in front of the open pass */
+void vk_render_unhoist(int hoisted); /* vk_render_hoist's result: commands go into the pass again */
 void vk_pass_ends_log(void);
 /* the on-screen controls and the game's menu over a swapchain image in TRANSFER_DST_OPTIMAL, which it stays in;
    safe is the picture's part clear of the system's bars (gpu/vk/ui.c) */

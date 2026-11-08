@@ -56,6 +56,7 @@ u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads;
 static void rp_record(void) {
     if (!g_rp.open || g_rp.begun) return;
     VkCommandBuffer cb = vk_cmd();
+    vk_rec_pass_open(); /* its commands are held back, so vk_render_hoist can put a command in front of it */
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
                           .renderArea = {{0, 0}, g_rp.ext},
                           .layerCount = g_rp.layers,
@@ -124,7 +125,20 @@ void vk_render_end_at(const char* file, int line) {
     vk_query_pass_end(cb); /* a query begun in the pass ends in it */
     rec_CmdEndRendering(cb);
     vk_gpuprof_pass_end(cb);
+    vk_rec_pass_close();
     vk_rtdump_pass_end(g_rp.rt, g_rp.n, g_rp.zt);
+}
+/* Commands that touch nothing of the open pass, recorded between this and vk_render_unhoist, go in front of it and it
+   stays open. Only for what no command of the pass can use: a new buffer's first copy (buffer.c). 0: there is no
+   held pass to go in front of (the recording thread is off, pass_hoist is 0, or the pass grew past what is held), and
+   the pass is ended as for any copy */
+int vk_render_hoist(void) {
+    if (g_rp.open && g_rp.begun && vk_rec_hoist(1)) return 1;
+    vk_render_end();
+    return 0;
+}
+void vk_render_unhoist(int hoisted) {
+    if (hoisted) vk_rec_hoist(0);
 }
 /* the load op of an attachment s: its contents don't matter when they are undefined (never drawn, or new memory
    over it: surface.c vk_rt_reload) or discarded with nothing written since. undefined: s's layout before the pass */
@@ -334,6 +348,7 @@ static int render_begin_empty(void) {
     vk_render_end();
     VkExtent2D ext = {g_vk.props.limits.maxFramebufferWidth, g_vk.props.limits.maxFramebufferHeight};
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, ext}, .layerCount = 1};
+    vk_rec_pass_open();
     vk_gpuprof_pass_begin(vk_cmd(), NULL, NULL);
     rec_CmdBeginRendering(vk_cmd(), &ri);
     g_rp.begun = 1;
