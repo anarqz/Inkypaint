@@ -408,11 +408,13 @@ int main(void) {
             IpcBuf pres = {0x3000, 0xE0, 0};
             CHECK(nn_friends_detail_ipc_IFriendService_UpdateUserPresence(fs, &uid, 0, pres) == 0);
         }
-        for (int i = 0; i < 100 && !presences; i++) {
+        /* the worker's own presence for a running title can come first (appField empty), and the server gets the
+           next one GRID0_PRESENCE_MIN_NS (3 s) after it: wait for the game's */
+        for (int i = 0; i < 200 && !strstr(presence, "qw=="); i++) {
             struct timespec t = {0, 50000000};
             nanosleep(&t, NULL);
         }
-        CHECK(!strcmp(presence, "{\"state\":\"PLAYING\",\"appId\":\"0100c2500fc20000\",\"appField\":\"qw==\"}"));
+        CHECK(presences >= 1 && !strcmp(presence, "{\"state\":\"PLAYING\",\"appId\":\"0100c2500fc20000\",\"appField\":\"qw==\"}"));
         /* a friend's picture, from its URL's host on the server */
         {
             IpcBuf image = {0x4000, 0x100, 0};
