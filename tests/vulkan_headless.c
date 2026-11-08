@@ -1840,7 +1840,7 @@ static int sparse_tiles(const StCase* c) {
    GOBs across, blocks 8 high). Level 1, 160x32, starts after level 0's 3 tiles and is half a tile high, so its rows
    are its own 20 GOBs, though the block shrunk to it (4 GOBs) is as high as it; level 2, 80x16, follows those rows.
    Every texel of both levels of the view is memory's */
-static int check_sparse_view(void) {
+static int sparse_view(void) {
     static const struct {
         u32 w, h, at, bh; /* a level's texels, its offset in the mapped page, its block height (log2 GOBs) */
     } lv[2] = {{160, 32, 0, 2}, {80, 16, 20u << 11, 1}}; /* level 2 after 20 GOBs of 4-GOB blocks */
@@ -1904,6 +1904,15 @@ static int check_sparse_view(void) {
     }
     puts("sparse view: a view of a sparse texture's levels smaller than a tile reads rows of their own GOBs");
     return 0;
+}
+/* its texels are bytes, many of them NaNs as RGBA16F: hdr_upload_sanitize, which clears those in a sampled texture,
+   is off for the check of where they land */
+static int check_sparse_view(void) {
+    int saved = g_settings.hdr_upload_sanitizer, failed;
+    g_settings.hdr_upload_sanitizer = 0;
+    failed = sparse_view();
+    g_settings.hdr_upload_sanitizer = saved;
+    return failed;
 }
 static int check_sparse_tiles(void) {
     const StCase cases[] = {
@@ -2600,7 +2609,8 @@ static int check_rt_overlap(void) {
     memset(GP(DMA_A), 0x11, 0x28000);
     readbacks = g_vk_rt_readbacks;
     CHECK(g_renderer->dma_copy(&o));
-    CHECK(g_vk_rt_readbacks == readbacks + 1);
+    /* the 160 by 256 target reaches past the copy's source: published on the GPU, not written back (2c5b8d6c) */
+    CHECK(g_vk_rt_readbacks == readbacks);
     guest_done(DMA_A + 0x40000, 160 * 128 * 4);
     CHECK(all_bytes(GP(DMA_A + 0x40000), 160 * 128 * 4, 0x11));
     /* A render target and a newer buffer can use different GPU aliases of the
@@ -2894,6 +2904,9 @@ int main(int argc, char** argv) {
     char *root, *shot, *ppm;
     setvbuf(stdout, NULL, _IOLBF, 0); /* a CHECK's stderr line lands between whole lines in a log both go to */
     CHECK(!snx_startup_options(argc, argv));
+    /* the checks read what each draw stores, and count the draws skipped: a pipeline made while its draw waits
+       (async_pipelines, on by default since 230d9e92, is a setting of the game's, which --async_pipelines=1 gives) */
+    g_settings.async_pipelines = 0;
     int nvn_benchmark = -1;
     u32 benchmark_sets = 0, benchmark_count = 16, benchmark_images = 0, benchmark_sparse = 0;
     /* the runtime's startup flags (-H), its settings as it takes them (--vk_memory=2, --memory_traps=2,
