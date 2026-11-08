@@ -444,8 +444,8 @@ static void test_id_token(void) {
     puts("PASS the id token: none, as 3 and 4 answer it apart, and one as far as the buffer takes");
 }
 
-/* EnsureIdTokenCacheAsync (2): its context is done at once, its event signaled, and it succeeded, with no token to
-   load after it; Cancel then changes nothing */
+/* EnsureIdTokenCacheAsync (2) with GRID0+ off: its context is done at once and its event signaled, and it failed as a
+   console with no network does, so there is no token to load after it; Cancel then changes nothing */
 static void test_ensure_id_token(void) {
     static u8 memory[0x400];
     char why[512];
@@ -465,11 +465,11 @@ static void test_ensure_id_token(void) {
     call(context, &r);
     CHECK(r.c.out_size >= 1 && r.c.out[0] == 1);
     request(&r, 3);
-    CHECK(context->dispatch(context, &r.c) == 0);
+    CHECK(context->dispatch(context, &r.c) != 0);
     request(&r, 1);
     call(context, &r);
     request(&r, 3);
-    CHECK(context->dispatch(context, &r.c) == 0);
+    CHECK(context->dispatch(context, &r.c) != 0);
     memset(memory, 0xAA, sizeof memory);
     token_request(&r, 3, 0x40);
     call(manager, &r);
@@ -477,7 +477,7 @@ static void test_ensure_id_token(void) {
     svcobj_unref(context);
     svcobj_unref(manager);
     svcobj_unref(acc);
-    puts("PASS EnsureIdTokenCacheAsync done at once and succeeded, with no token");
+    puts("PASS EnsureIdTokenCacheAsync done at once and failed as with no network, with no token");
 }
 
 /* InitializeApplicationInfoV2, which Tears of the Kingdom and Super Mario Bros. Wonder call at boot (13.0.0+): a
