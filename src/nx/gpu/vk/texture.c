@@ -272,12 +272,17 @@ static int up_rows(Upload* u, const UpLevel* lv, VkBuffer in, u64 in_at, u32 in_
 /* a block linear strip: move m of bytes staged at staged_at deswizzled into the scratch buffer, then up_rows. Its
    rows land at row y, slice z of the level (the move's own rows and slices are a gathered layout's for a strip of
    GOB rows) */
+/* hdr_upload_sanitize's mode for an upload of t: none for a storage image. A program's stores go back to guest memory
+   with the texels around them, and a NaN it never wrote there must stay a NaN, as it does on the console */
+static u32 hdr_sanitize(const Surf* t) {
+    return __atomic_load_n(&g_settings.hdr_upload_sanitizer, __ATOMIC_RELAXED) && !t->stored ? vk_hdr_mode(&t->f) : 0;
+}
 static int up_move(Upload* u, const UpLevel* lv, const VkBlMove* m, VkBuffer staged, u64 staged_at, u32 z, u32 y) {
     u64 lin = (u64)m->slices * m->rows * m->lin_pitch;
     if (!up_reserve(u, lin + (lv->conv ? vk_tc_out_size(&lv->tc, m->rows, m->slices) : 0))) return 0;
     u64 at = up_space(u, lin, bl_lin_align(u->t->f.bpp));
     up_open(u);
-    u32 sanitize = __atomic_load_n(&g_settings.hdr_upload_sanitizer, __ATOMIC_RELAXED) ? vk_hdr_mode(&u->t->f) : 0;
+    u32 sanitize = hdr_sanitize(u->t);
     if (!vk_bl_upload(u->cb, m, staged, staged_at, u->scratch, at, sanitize, 0)) return 0;
     u->moves++;
     return up_rows(u, lv, u->scratch, at, m->lin_pitch, z, m->slices, y, m->rows);
@@ -343,7 +348,7 @@ static int level_upload_bl(Upload* u, const UpLevel* lv, u64 gva, u64 lsz, u32 l
 static int level_upload_pitch(Upload* u, const UpLevel* lv, u64 gva, u64 lsz, u64 band) {
     const Surf* t = u->t;
     u32 th = lv->th, ld = lv->ld, gp = t->pitch;
-    u32 sanitize = __atomic_load_n(&g_settings.hdr_upload_sanitizer, __ATOMIC_RELAXED) ? vk_hdr_mode(&t->f) : 0;
+    u32 sanitize = hdr_sanitize(t);
     int as_is = gp % (lv->conv ? lv->tc.in_align : 4) == 0 && gp % t->f.bpp == 0 && (!sanitize || gp % 16 == 0);
     u32 pitch = as_is ? gp : lv->pitch;
     u64 out_row = lv->conv ? vk_tc_out_size(&lv->tc, 1, 1) : 0, per_row = pitch > out_row ? pitch : out_row;
@@ -1448,6 +1453,7 @@ texture_from_memory:
             t->fkey != fkey || t->levels != levels || t->type != vt || t->bl != (u32)bl || t->bh != bh || t->bd != bd ||
             t->tile_w != tile_w || t->pitch != pitch || t->layer_size != stride || t->msaa != msaa)
             continue;
+        if (storage) t->stored = 1;
         return tex_check(t, gva);
     }
     if (!format_samples(f.vk)) return NULL;
@@ -1463,6 +1469,7 @@ texture_from_memory:
     }
     Surf* t = tex_create(gva, w, h, layers, d3, levels, vt, f, fkey, bl, bh, bd, tile_w, pitch, stride, msaa, holes);
     if (!t) return NULL;
+    t->stored = storage;
     t->size = sz;
     t->piecewise = holes && tex_can_piece(t);
     t->ww_epoch = vk_ww_epoch(); /* checked in this epoch: read before the hash, or the piecewise one's load */
