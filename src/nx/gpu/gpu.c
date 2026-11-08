@@ -715,6 +715,7 @@ typedef struct GpuItem GpuItem;
 struct GpuItem {
     GpuItem* next;
     void (*fn)(void*); /* set for a call */
+    int early;         /* a call made by gpu_call_early: queued ahead of the jobs and calls that aren't */
     void* arg;
     u32 chans[4], nchans;
     u64 id; /* a job's */
@@ -1126,6 +1127,35 @@ void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) {
     pm_lock(&g_qlk);
     queue_init();
     queue_append(it);
+    pm_unlock(&g_qlk);
+}
+
+/* The same as gpu_call, queued ahead of every job and call that isn't early (early calls keep their order). A
+   CPU's texel read or write of a texture takes effect when the CPU makes it: the console's GPU runs a submission when
+   it gets to it, and sees a texel written before that. Behind a frame's submissions, each read waited for all of
+   them to replay (3.7 ms for a 4x4 block that Raiders reads 30000 times on a map load). The game that needs a
+   submission's result waits on its fence, and the call it makes after that is queued after the submission ran */
+void gpu_call_early(void (*fn)(void*), void* arg) {
+    GpuItem* it = (GpuItem*)calloc(1, sizeof *it);
+    GpuItem *at, *prev = NULL;
+    if (!it) fatal("gpu: out of memory queueing a call\n");
+    it->fn = fn;
+    it->arg = arg;
+    it->early = 1;
+    pm_lock(&g_qlk);
+    queue_init();
+    for (at = g_qhead; at && at->early; at = at->next) prev = at;
+    if (!at) {
+        queue_append(it);
+    } else {
+        it->next = at;
+        if (prev)
+            prev->next = it;
+        else
+            g_qhead = it;
+        g_qgen++;
+        pc_broadcast(&g_qcv);
+    }
     pm_unlock(&g_qlk);
 }
 

@@ -368,6 +368,7 @@ void gpu_submit(const void* entries, u32 n, u32 channel, u32 incs, u32 wait_id, 
 /* calls fn(arg) on the GPU thread in order with the other calls, once the jobs queued before it on channels
    chans[0..nchans) (n at most 4) are done. Other channels' jobs, queued before or after it, don't hold it back */
 void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans);
+void gpu_call_early(void (*fn)(void*), void* arg); /* gpu_call ahead of the queued jobs and calls (gpu.c) */
 /* a verify channel with its id (from GPU_VERIFY_ID), reset as a new channel is, and freed; and a word of its stream,
    decoded at once: its 3D engine's methods only, the puller's binds, and the 3D engine's held constants and draw
    flushed before any other engine's method, as method_call does. On the GPU thread */

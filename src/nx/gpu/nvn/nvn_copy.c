@@ -437,7 +437,7 @@ void nvn_write_texels(u64 t, u64 v, u64 region, u64 src, i64 row, i64 image) {
         LOG("nvn: texel writes %llu, texture %llx region (%d,%d,%d) %dx%d, %llu bytes\n",
             (unsigned long long)calls, (unsigned long long)t, x.r.r.xoffset, x.r.r.yoffset,
             x.r.r.zoffset, x.r.r.width, x.r.r.height, (unsigned long long)span);
-    gpu_call(texel_write, w, NULL, 0);
+    gpu_call_early(texel_write, w);
 }
 
 /* A texel read: the copy, on the stack of the game's thread, which waits for the GPU thread's increment of syncpt
@@ -458,6 +458,27 @@ static void texel_read(void* arg) {
        often the one to submit: the game stopped with the releases queued and the GPU idle */
     if (g_renderer->stream_end) g_renderer->stream_end();
 }
+/* The destinations of texel reads stay mapped in the GPU's page table between reads, a few of them (a game that reads
+   one texel 30000 times reads into the same few bytes): each map and unmap made the index of the GPU's mappings
+   (nvdrv.c gmmu_aliases) build again, and the build was a third of two threads' time. One read at a time holds the
+   lock from the lookup to the copy's end, so no read frees the mapping another one uses */
+#define READ_MAPS 4
+static struct {
+    PMutex lock;
+    u64 first[READ_MAPS], size[READ_MAPS], va[READ_MAPS];
+    u32 next;
+} g_read_maps = {.lock = PMUTEX_INIT};
+/* whether the guest has all of [a, a + size) mapped and writable, as when the mapping was made */
+static int dst_writable(u64 a, u64 size) {
+    u64 end = a + size;
+    while (a < end) {
+        MemBlock b;
+        mem_query(a, &b);
+        if (b.state == MS_FREE || !(b.perm & PERM_W)) return 0;
+        a = b.addr + b.size;
+    }
+    return 1;
+}
 void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
     u64 started = plat_ns();
     TexelRead r;
@@ -473,22 +494,38 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
     if (span > UINT64_MAX - dst || dst + span - first > UINT64_MAX - 0xfff)
         fatal("nvn: a texel readback's destination span overflows the guest address space");
     u64 size = (dst + span - first + 0xfff) & ~0xfffull;
-    u64 va = gmmu_space_alloc(size, 0x1000);
-    if (!va) fatal("nvn: no GPU address space left for a texel read of %llu bytes", (unsigned long long)span);
-    gmmu_space_map(va, first, size);
+    pm_lock(&g_read_maps.lock);
+    u32 slot = 0;
+    while (slot < READ_MAPS && !(g_read_maps.va[slot] && g_read_maps.first[slot] == first && g_read_maps.size[slot] == size))
+        slot++;
+    if (slot < READ_MAPS && !dst_writable(first, size)) { /* the game has unmapped it since: map it afresh when it is back */
+        gmmu_space_free(g_read_maps.va[slot], g_read_maps.size[slot]);
+        g_read_maps.va[slot] = 0;
+        slot = READ_MAPS;
+    }
+    if (slot == READ_MAPS) {
+        slot = g_read_maps.next++ % READ_MAPS;
+        if (g_read_maps.va[slot]) gmmu_space_free(g_read_maps.va[slot], g_read_maps.size[slot]);
+        g_read_maps.va[slot] = gmmu_space_alloc(size, 0x1000);
+        if (!g_read_maps.va[slot])
+            fatal("nvn: no GPU address space left for a texel read of %llu bytes", (unsigned long long)span);
+        gmmu_space_map(g_read_maps.va[slot], first, size);
+        g_read_maps.first[slot] = first;
+        g_read_maps.size[slot] = size;
+    }
+    u64 va = g_read_maps.va[slot];
     r.c.r.buffer = va + (dst - first);
     u64 mapped = plat_ns();
     pm_lock(&g_nvn.copy.read_lock);
     if (!g_nvn.copy.read_syncpt) g_nvn.copy.read_syncpt = syncpt_alloc();
     r.syncpt = g_nvn.copy.read_syncpt;
     u32 value = syncpt_promise(r.syncpt, 1);
-    gpu_call(texel_read, &r, NULL, 0);
+    gpu_call_early(texel_read, &r);
     pm_unlock(&g_nvn.copy.read_lock);
     u64 wait_started = plat_ns();
     syncpt_wait(g_nvn.copy.read_syncpt, value, -1);
     u64 waited = plat_ns() - wait_started;
-    /* Free also unmaps: a separate unmap repeats the page-table invalidation for every tiny readback. */
-    gmmu_space_free(va, size);
+    pm_unlock(&g_read_maps.lock);
     u64 finished = plat_ns();
     __atomic_add_fetch(&g_nvn.copy.read_map_ns, mapped - started, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_nvn.copy.read_queue_ns, wait_started - mapped, __ATOMIC_RELAXED);
