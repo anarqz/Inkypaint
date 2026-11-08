@@ -19,6 +19,7 @@
 #include "nx/gpu/draw_state.h"
 #include "nx/gpu/renderer.h"
 #include "nx/hle/services/nvdrv.h"
+#include "nx/memory/own.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/log.h"
 #include <stdlib.h>
@@ -440,15 +441,49 @@ void nvn_write_texels(u64 t, u64 v, u64 region, u64 src, i64 row, i64 image) {
     gpu_call_early(texel_write, w);
 }
 
+void nvn_copy_early(void) {
+    g_nvn.copy.in_stream = 1;
+    gpu_run_early();
+    g_nvn.copy.in_stream = 0;
+}
+
 /* A texel read: the copy, on the stack of the game's thread, which waits for the GPU thread's increment of syncpt
    after it */
 typedef struct {
-    TexelCopy c; /* the destination at c.r.buffer */
+    TexelCopy c; /* the destination at c.r.buffer, guest memory [dst, dst + span) */
+    u64 dst, span;
     u32 syncpt;
 } TexelRead;
+/* whether all of guest memory [a, a + size) is GPU-owned, trapped until the CPU touches it */
+static int dst_owned(u64 a, u64 size) {
+    OwnRange o[8];
+    u32 n = own_lookup(a, size, o, sizeof o / sizeof *o), i;
+    u64 at = a;
+    if (!n || n > sizeof o / sizeof *o) return 0;
+    for (i = 0; i < n; i++) {
+        if (o[i].addr != at) return 0;
+        at += o[i].size;
+    }
+    return at == a + size;
+}
 static void texel_read(void* arg) {
     const TexelRead* r = (const TexelRead*)arg;
     copy_buffer_texture(&r->c.r, &r->c.t, 0, r->c.stride, NULL);
+    if (g_nvn.copy.in_stream) {
+        /* Inside a submission, whose stream holds its releases until it stops (release.c): a release of its own
+           would wait for the stream's end, and stream_end here would let the stream's releases go before the
+           commands after them read guest memory. The destination the copy made GPU-owned needs no release: the game's
+           read of it faults and lands what the GPU wrote (memory/own.c). Else the increment waits for the stream's end */
+        if (dst_owned(r->dst, r->span)) {
+            syncpt_incr(r->syncpt);
+            return;
+        }
+        if (g_renderer->stream_incr)
+            g_renderer->stream_incr(r->syncpt);
+        else
+            syncpt_incr(r->syncpt);
+        return;
+    }
     if (g_renderer->stream_incr) /* once the copy is done */
         g_renderer->stream_incr(r->syncpt);
     else
@@ -519,6 +554,8 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
     pm_lock(&g_nvn.copy.read_lock);
     if (!g_nvn.copy.read_syncpt) g_nvn.copy.read_syncpt = syncpt_alloc();
     r.syncpt = g_nvn.copy.read_syncpt;
+    r.dst = dst;
+    r.span = span;
     u32 value = syncpt_promise(r.syncpt, 1);
     gpu_call_early(texel_read, &r);
     pm_unlock(&g_nvn.copy.read_lock);

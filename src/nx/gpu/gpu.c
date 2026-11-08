@@ -736,6 +736,7 @@ static GpuItem *g_qhead, *g_qtail;
 static u64 g_qgen;           /* bumped by each new item and kick: a pass that saw an older one looks again */
 static u32 g_qjobs[GPU_CHANNELS];     /* each channel's queued jobs */
 static u32 g_qtotal;
+static u32 g_qearly; /* the early calls queued, at its head: read without the lock (gpu_run_early) */
 static u8 g_qparked[GPU_CHANNELS];    /* the channel's oldest job waits (gpu_park) */
 static u8 g_scan_stale[GPU_CHANNELS]; /* the channel closed: its submission scan starts again from reset */
 static u64 g_job_ids;
@@ -951,6 +952,7 @@ static int run_pass(i64* wake) {
             else
                 g_qhead = it->next;
             if (g_qtail == it) g_qtail = prev;
+            if (it->early) __atomic_sub_fetch(&g_qearly, 1, __ATOMIC_RELAXED);
             pm_unlock(&g_qlk);
             SNX_ZONE(z_call, "gpu call");
             it->fn(it->arg);
@@ -1144,6 +1146,7 @@ void gpu_call_early(void (*fn)(void*), void* arg) {
     it->early = 1;
     pm_lock(&g_qlk);
     queue_init();
+    __atomic_add_fetch(&g_qearly, 1, __ATOMIC_RELEASE);
     for (at = g_qhead; at && at->early; at = at->next) prev = at;
     if (!at) {
         queue_append(it);
@@ -1155,6 +1158,24 @@ void gpu_call_early(void (*fn)(void*), void* arg) {
             g_qhead = it;
         g_qgen++;
         pc_broadcast(&g_qcv);
+    }
+    pm_unlock(&g_qlk);
+}
+
+/* On the GPU thread, in a call that runs a long stream (nvn_replay.c's submissions): the early calls queued now, in
+   their order, between two of its commands. The queue holds them at its head */
+void gpu_run_early(void) {
+    if (!__atomic_load_n(&g_qearly, __ATOMIC_ACQUIRE)) return;
+    pm_lock(&g_qlk);
+    while (g_qhead && g_qhead->early) {
+        GpuItem* it = g_qhead;
+        g_qhead = it->next;
+        if (g_qtail == it) g_qtail = NULL;
+        __atomic_sub_fetch(&g_qearly, 1, __ATOMIC_RELAXED);
+        pm_unlock(&g_qlk);
+        it->fn(it->arg);
+        item_free(it);
+        pm_lock(&g_qlk);
     }
     pm_unlock(&g_qlk);
 }
@@ -1452,6 +1473,7 @@ static void gpu_state_drop(void) {
     }
     g_qtail = NULL;
     g_qtotal = 0;
+    __atomic_store_n(&g_qearly, 0, __ATOMIC_RELAXED);
     memset(g_qjobs, 0, sizeof g_qjobs);
     memset(g_qparked, 0, sizeof g_qparked);
     pm_unlock(&g_qlk);

@@ -285,6 +285,9 @@ static void event_wait(const NvnPSignalEvent* e) {
 }
 static void replay(void* ctx, u32 op, u64 payload, u32 size) {
     NvnReplayQueue* q = ((Replay*)ctx)->q;
+    /* the CPU's texel reads and writes take effect when the CPU makes them, not after the submission: a read waited
+       for the whole replay (3 ms a submission, 1.7 ms a read) */
+    nvn_copy_early();
     switch (op) {
         case OP_FENCE_SYNC: effect(FX_FENCE, 0, NULL, 0); break;
         case OP_WAIT_SYNC: break; /* held at submission (promise) */

@@ -17,6 +17,7 @@ typedef struct {
     u64 read_calls, read_bytes, read_ns, read_wait_ns;
     u64 read_map_ns, read_queue_ns, read_free_ns;
     u64 write_calls;
+    int in_stream; /* the GPU thread runs the texel calls inside a submission's replay (nvn_copy_early) */
     u32 blit[2 * NVN_BLIT_MAX];
 } NvnCopyState;
 
@@ -31,5 +32,7 @@ void nvn_write_texels(u64 t, u64 v, u64 region, u64 src, i64 row, i64 image);
 /* nvnTextureReadTexelsStrided on the game's thread: the region's texels copied out of the texture by the GPU into the
    guest memory at dst (rows row bytes apart, slices image bytes apart, 0 for tightly packed), waited for */
 void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image);
+/* On the GPU thread, between two commands of a submission it replays: the texel writes and reads queued since, now */
+void nvn_copy_early(void);
 
 #endif
