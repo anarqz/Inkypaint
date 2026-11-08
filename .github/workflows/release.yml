@@ -213,6 +213,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the notes list the commits since the last release
       - uses: actions/download-artifact@v8
         with:
           path: release
@@ -230,6 +232,18 @@ jobs:
           prerelease=
           case "$TAG" in *-*) prerelease=--prerelease ;; esac
           sed "s/@VERSION@/$VERSION/g" .github/release-notes.md > /tmp/notes.md
+          # What changed: each commit since the last release, its subject and its message. The launcher shows this to
+          # a player before the update and again when it has installed
+          previous=$(git tag --list 'v*' --sort=-version:refname | grep -vxF "$TAG" | grep -v '[-]' | head -n 1 || true)
+          if [ -n "$previous" ]; then range="$previous..$GITHUB_SHA"; else range="-n 40 $GITHUB_SHA"; fi
+          {
+            echo
+            echo "## What changed"
+            echo
+            if [ -n "$previous" ]; then echo "Every commit since $previous:"; echo; fi
+            git log --reverse --no-merges --format='- **%s** (%h)%n%n%w(0,2,2)%b%n' $range |
+              grep -viE '^ *(Co-Authored-By|Claude-Session):'
+          } >> /tmp/notes.md
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release upload "$TAG" release/* --clobber
           else

@@ -42,6 +42,9 @@ class Updater : public QObject {
     Q_PROPERTY(double progress READ progress NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(bool canApply READ canApply NOTIFY changed)
+    Q_PROPERTY(bool justUpdated READ justUpdated NOTIFY changed)       // the first start after an update the launcher made
+    Q_PROPERTY(QString updatedVersion READ updatedVersion NOTIFY changed)
+    Q_PROPERTY(QString updatedNotes READ updatedNotes NOTIFY changed) // that release's notes: its commits and their messages
 public:
     explicit Updater(const QString& currentVersion, QObject* parent = nullptr);
     bool enabled() const { return enabled_; }
@@ -50,6 +53,9 @@ public:
     QString version() const { return release_.tag; }
     QString notes() const { return release_.notes; }
     double progress() const { return progress_; }
+    bool justUpdated() const { return !updatedVersion_.isEmpty(); }
+    QString updatedVersion() const { return updatedVersion_; }
+    QString updatedNotes() const { return updatedNotes_; }
     QString error() const { return error_; }
     /// the install can be replaced here: a folder that this account can rename, and a package for this system
     bool canApply() const;
@@ -59,6 +65,7 @@ public:
     Q_INVOKABLE void install();
     Q_INVOKABLE void openPage() const;
     Q_INVOKABLE void dismiss();
+    Q_INVOKABLE void closeUpdated(); // the notes of the update were read: they do not show again
 signals:
     void changed();
 private:
@@ -68,7 +75,7 @@ private:
     void swapAndQuit(const QString& stagedDir);
     QString workDir() const;
     QNetworkAccessManager net_;
-    QString current_, state_ = "idle", error_;
+    QString current_, state_ = "idle", error_, updatedVersion_, updatedNotes_;
     UpdateLogic::Release release_;
     UpdateLogic::Asset sums_;
     double progress_ = 0;

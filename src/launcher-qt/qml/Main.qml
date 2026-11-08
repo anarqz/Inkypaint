@@ -43,7 +43,66 @@ ApplicationWindow {
     GameChooser { id: chooser }
 
     // two games set up: ask which to play before showing either; one game goes straight to its menu
-    Component.onCompleted: if (app.installedCount > 1 && !app.playing) chooser.open()
+    Component.onCompleted: {
+        if (app.installedCount > 1 && !app.playing) chooser.open()
+        if (updater.justUpdated) updater.changed()
+    }
+
+    // the notes of a release: its commits and their messages. Shown before an update (the banner) and after one
+    Popup {
+        id: notesPopup
+        property string heading
+        property string body
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(640, window.width - 60)
+        height: Math.min(560, window.height - 60)
+        padding: 0
+        closePolicy: Popup.CloseOnEscape
+        onClosed: if (updater.justUpdated) updater.closeUpdated()
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
+        background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
+        contentItem: ColumnLayout {
+            spacing: 10
+            InkText { text: notesPopup.heading; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.leftMargin: 24
+                Layout.rightMargin: 24
+                clip: true
+                TextArea {
+                    readOnly: true
+                    wrapMode: TextEdit.Wrap
+                    textFormat: TextEdit.MarkdownText
+                    text: notesPopup.body.length ? notesPopup.body : "This release has no notes."
+                    color: Theme.text
+                    font.family: Theme.family
+                    background: null
+                    onLinkActivated: link => Qt.openUrlExternally(link)
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.margins: 24
+                Layout.topMargin: 6
+                Item { Layout.fillWidth: true }
+                InkButton { text: "Close"; prominent: true; onClicked: notesPopup.close() }
+            }
+        }
+    }
+    // the first start after an update: what the update brought
+    Connections {
+        target: updater
+        function onChanged() {
+            if (updater.justUpdated && !notesPopup.opened) {
+                notesPopup.heading = "inkypaint " + updater.updatedVersion + " is installed"
+                notesPopup.body = updater.updatedNotes
+                notesPopup.open()
+            }
+        }
+    }
 
     Popup {
         id: quitPopup
@@ -207,6 +266,11 @@ ApplicationWindow {
                         text: updater.canApply ? "Update and restart" : "See what's new"
                         enabled: !app.playing
                         onClicked: updater.install()
+                    }
+                    InkButton {
+                        visible: updater.state === "available" && updater.canApply
+                        text: "What's new"
+                        onClicked: { notesPopup.heading = "inkypaint " + updater.version; notesPopup.body = updater.notes; notesPopup.open() }
                     }
                     InkButton { visible: updater.state === "failed"; text: "Open the page"; onClicked: updater.openPage() }
                     InkButton { visible: updater.state !== "downloading"; text: "Later"; onClicked: updater.dismiss() }

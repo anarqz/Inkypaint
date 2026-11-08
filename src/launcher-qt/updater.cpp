@@ -131,6 +131,20 @@ Updater::Updater(const QString& currentVersion, QObject* parent) : QObject(paren
     enabled_ = QSettings().value("checkForUpdates", true).toBool();
     net_.setRedirectPolicy(QNetworkRequest::NoLessSafeRedirectPolicy);
     net_.setTransferTimeout(20000);
+    // The notes the last update stored when it began: shown now if this is the version it fetched (or a later one)
+    QSettings settings;
+    QString tag = settings.value("pendingNotes/version").toString();
+    if (!tag.isEmpty() && !UpdateLogic::newer(tag, current_)) {
+        updatedVersion_ = tag;
+        updatedNotes_ = settings.value("pendingNotes/text").toString();
+        settings.remove("pendingNotes");
+    }
+}
+
+void Updater::closeUpdated() {
+    updatedVersion_.clear();
+    updatedNotes_.clear();
+    emit changed();
 }
 
 void Updater::setEnabled(bool on) {
@@ -155,6 +169,7 @@ QString Updater::workDir() const {
 }
 
 void Updater::fail(const QString& why) {
+    QSettings().remove("pendingNotes"); // no update came, so no notes to show
     state_ = "failed";
     error_ = why;
     emit changed();
@@ -198,6 +213,9 @@ void Updater::install() {
     state_ = "downloading";
     progress_ = 0;
     error_.clear();
+    QSettings settings; // the update restarts the launcher: the new one shows these notes first
+    settings.setValue("pendingNotes/version", release_.tag);
+    settings.setValue("pendingNotes/text", release_.notes);
     emit changed();
     if (!sums_.url.isEmpty()) {
         QNetworkRequest request{QUrl(sums_.url)};
