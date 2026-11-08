@@ -345,6 +345,12 @@ snx_test_target(snx-test-arm-checked-link 11)
 target_link_libraries(snx-test-arm-checked-link PRIVATE snx_llvm)
 add_test(NAME arm_checked_link COMMAND snx-test-arm-checked-link)
 set_tests_properties(arm_checked_link PROPERTIES SKIP_RETURN_CODE 77)
+# a big frame of generated code for Windows probes its stack, as Windows grows a stack one guard page at a time
+add_executable(snx-test-llvm-windows-stack-probe llvm_windows_stack_probe.c)
+snx_test_target(snx-test-llvm-windows-stack-probe 11)
+target_link_libraries(snx-test-llvm-windows-stack-probe PRIVATE snx_llvm)
+add_test(NAME llvm_windows_stack_probe COMMAND snx-test-llvm-windows-stack-probe)
+set_tests_properties(llvm_windows_stack_probe PROPERTIES SKIP_RETURN_CODE 77)
 
 # Small architectural witnesses need neither game assets nor an emulator.
 add_executable(snx-test-a64-fp a64_fp_test.c "${PROJECT_SOURCE_DIR}/src/common/cpu/aarch64/cpu_helpers.c")

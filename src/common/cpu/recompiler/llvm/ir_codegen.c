@@ -18,14 +18,13 @@ static void attribute(SnxIr* ir, LLVMValueRef function, LLVMAttributeIndex index
 }
 
 /* What Clang gives a function of the generated C: no unwinding through it, asynchronous unwind tables (as Clang
-   emits by default on x86-64), CPU* RESTRICT, and no __chkstk on Windows, which the module doesn't link */
+   emits by default on x86-64), CPU* RESTRICT. On Windows a frame of more than a page calls ___chkstk_ms (or __chkstk)
+   in its prologue, which rtlib.c defines: the stack grows only as each guard page is touched in turn, and a frame that
+   jumps past the guard page faults with an access violation, which the runtime can't even report (no stack is left) */
 static void function_attributes(SnxIr* ir, LLVMValueRef function) {
     attribute(ir, function, LLVMAttributeFunctionIndex, "nounwind", 0);
     attribute(ir, function, LLVMAttributeFunctionIndex, "uwtable", 2);
     attribute(ir, function, 1, "noalias", 0);
-    if (ir->windows)
-        LLVMAddAttributeAtIndex(function, LLVMAttributeFunctionIndex,
-                                LLVMCreateStringAttribute(ir->ctx, "no-stack-arg-probe", 18, "", 0));
 }
 
 LLVMValueRef snx_ir_guest_function(SnxIr* ir, SnxU64 address) {
