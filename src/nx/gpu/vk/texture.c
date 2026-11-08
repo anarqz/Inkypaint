@@ -741,8 +741,8 @@ static Surf* rt_crop(Surf* rt, u32 w, u32 h, const VkFmt* as) {
     VkFmt f = as ? *as : rt->f;
     for (Surf** pp = &rt->crop; *pp;) {
         Surf* x = *pp;
-        if (x->w == w && x->h == h && x->f.vk == f.vk)
-            c = x;
+        if (x->w == w && x->h == h && x->f.vk == f.vk && x->sw == (vk_sc(w) < rt->sw ? vk_sc(w) : rt->sw))
+            c = x; /* not a target's copy at the guest's size (vk_rt_unscaled) */
         else if ((i32)(g_vk_present - (u32)x->last_used) > 60) {
             *pp = x->next;
             for (int i = 0; i < x->nsv; i++) vk_defer_image(VK_NULL_HANDLE, VK_NULL_HANDLE, x->sv[i].v, VK_NULL_HANDLE);
@@ -1794,6 +1794,74 @@ static int can_blit(VkFormat f) {
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
     return (p.optimalTilingFeatures & need) == need;
+}
+/* A compute program addresses a texture in the guest's texels: TLD, TLDS and TXQ take and give the guest's
+   coordinates and size. The draw path scales them for a scaled target (shader_scaled_coords), the compute translator
+   does not. So a compute program that reads a scaled target reads it through a copy at the guest's size, blitted from
+   the target when the target was drawn since. 0 when the format or the samples can't be blitted (said once) */
+Surf* vk_rt_unscaled(Surf* rt) {
+    if (!rt || !rt->is_rt || (rt->sw == rt->w && rt->sh == rt->h)) return rt;
+    if (rt->msaa || rt->layout == VK_IMAGE_LAYOUT_UNDEFINED || !can_blit(rt->f.vk)) {
+        if (rt->layout != VK_IMAGE_LAYOUT_UNDEFINED)
+            LOG_LIMIT(1, "vulkan: a compute program reads a scaled %ux%u target of format %d that can't be blitted to "
+                         "the guest's size: it reads the scaled image\n", rt->w, rt->h, (int)rt->f.vk);
+        return rt;
+    }
+    Surf* c = NULL;
+    for (Surf* x = rt->crop; x; x = x->next)
+        if (x->w == rt->w && x->h == rt->h && x->sw == rt->w && x->sh == rt->h && x->f.vk == rt->f.vk) c = x;
+    if (!c) {
+        c = calloc(1, sizeof *c);
+        if (!c) return rt;
+        c->gva = rt->gva;
+        c->w = c->sw = rt->w;
+        c->h = c->sh = rt->h;
+        c->layers = rt->layers;
+        c->levels = c->depth3d = 1;
+        c->f = rt->f;
+        c->fkey = rt->fkey;
+        c->type = rt->type;
+        c->layout = VK_IMAGE_LAYOUT_UNDEFINED; /* not a target: no draw scales its coordinates */
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                .imageType = VK_IMAGE_TYPE_2D,
+                                .format = c->f.vk,
+                                .extent = {c->sw, c->sh, 1},
+                                .mipLevels = 1,
+                                .arrayLayers = rt->layers,
+                                .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        VkViewFormats vf;
+        vk_view_formats(&ii, &vf, VK_FORMAT_UNDEFINED);
+        if (!vk_cache_image_create(&ii, &c->img, &c->mem, &c->bytes)) {
+            free(c);
+            return rt;
+        }
+        c->crop_gen = ~0u;
+        c->next = rt->crop;
+        rt->crop = c;
+    }
+    c->last_used = g_vk_present;
+    if (c->crop_gen != rt->wgen) {
+        VkCommandBuffer cb = vk_cmd();
+        vk_surf_use(cb, rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        vk_surf_use(cb, c, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkImageAspectFlags a = rt->f.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        if (rt->f.stencil) a |= VK_IMAGE_ASPECT_STENCIL_BIT; /* a blit takes depth and stencil together */
+        VkImageBlit r = {.srcSubresource = {a, 0, 0, rt->layers},
+                         .srcOffsets = {{0, 0, 0}, {(i32)rt->sw, (i32)rt->sh, 1}},
+                         .dstSubresource = {a, 0, 0, rt->layers},
+                         .dstOffsets = {{0, 0, 0}, {(i32)c->sw, (i32)c->sh, 1}}};
+        /* depth, stencil and integer texels take no filter */
+        VkFilter filter = rt->f.depth || rt->f.is_int ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+        rec_CmdBlitImage(cb, rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &r, filter);
+        c->crop_gen = rt->wgen;
+    }
+    return c;
 }
 /* the command buffer with s ready to be read from and t written to, by copies or blits */
 static VkCommandBuffer copy_begin(Surf* s, Surf* t) {

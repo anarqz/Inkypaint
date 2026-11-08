@@ -1437,6 +1437,7 @@ rebind:
                image of other samples reads zeros, as a missing texture does */
             int ms = (st->flags & 2) != 0;
             if (t && ms != (t->msaa != 0)) t = NULL;
+            t = vk_rt_unscaled(t); /* the program's texel coordinates are the guest's */
             if ((st->flags & 1) && !t) {
                 LOG_LIMIT(4, "vulkan: raw surface load requires a 32-bit color format (skipped)\n");
                 g_cs_skips[CS_SKIP_TEXTURE]++;
