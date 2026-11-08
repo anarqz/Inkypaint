@@ -7869,6 +7869,7 @@ static unsigned group_icon(const char* name) {
                  {"Graphics", GUI_ICON_IMAGE},  {"3DS", GUI_ICON_MONITOR},
                  {"Performance", GUI_ICON_GAUGE},
                  {"Overlay", GUI_ICON_POINTER}, {"Controllers", GUI_ICON_GAMEPAD_2},
+                 {"Keyboard and mouse", GUI_ICON_POINTER},
                  {"Network", GUI_ICON_WIFI},    {"User", GUI_ICON_USER},
                  {"Debug", GUI_ICON_BUG}};
     for (size_t i = 0; i < SDL_arraysize(icons); ++i)
