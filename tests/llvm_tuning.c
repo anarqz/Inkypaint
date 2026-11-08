@@ -126,8 +126,10 @@ static void batch(void) {
     const IniOpt* instcombine = ini_find(g_llvm_ini, "llvm_pass_instcombine");
     const SnxIrTuning* t;
     char error[256], *full = NULL, clean[256];
+    int fast = g_settings.fast_pipeline;
     CHECK(option != NULL && !strcmp(g_settings.llvm_batch, "full"));
     if (!option) return;
+    g_settings.fast_pipeline = 0; /* the level's own pipeline: main checks -O2's own list, fast_pipeline */
     t = snx_llvm_tuning('2', error, sizeof error);
     CHECK(t && !t->pipeline && t->clean && !strcmp(t->clean, SNX_IR_CLEAN_PASSES));
     if (t && t->text) full = snx_strdup(t->text);
@@ -155,6 +157,7 @@ static void batch(void) {
     t = snx_llvm_tuning('2', error, sizeof error);
     CHECK(t && !t->pipeline && t->text && full && !strcmp(t->text, full));
     free(full);
+    g_settings.fast_pipeline = fast;
 }
 
 int main(void) {
