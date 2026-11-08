@@ -2954,6 +2954,9 @@ int main(int argc, char** argv) {
     root = snx_temp_dir(NULL);
     CHECK(root);
     snprintf(g_exedir, 1024, "%s/", root);
+    /* the shader caches in this run's own folder: with none, they were shader_cache/ of the working directory, which
+       every variant ctest runs at once shares, and one's cut of the mapped .vkshaders was a SIGBUS in another */
+    snprintf(g_cachedir, sizeof g_cachedir, "%s/", root);
     shot = snx_path_join(root, "frame");
     ppm = snx_format("%s.ppm", shot);
     mem_init(); /* the real reservation and alias pool: the renderer traps what the GPU owns where the host can */
