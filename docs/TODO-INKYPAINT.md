@@ -44,8 +44,12 @@ a machine, a log or a decision. Dated 2026-11-08, after v0.2.2.
   with the texel change, and compare the validation messages.
 - **[you]** Run the new pass hoist and texel readback changes on the Mac, where the gain should be largest and the
   in-place publish takes the old path.
-- **[me]** The whole tree build `cmake --build build` fails to link some tests. Build only `scarletnx` for now. Find
-  the failing tests and fix or list them.
+- **[me]** 17 ctest tests fail on main, none from the v0.2.2 changes: `gnu_extensions` (`__thread` in
+  `inkypaint_framerate.c`), `claude_ste100` (`CLAUDE.md` wording), `grid0_service`, `docs_check` (indexes, a missing
+  `3DS.md`), `llvm_tuning`, `draw_state_groups` (register 0x546 misses a group), `hle_flat`, `runtime_architecture`
+  (undeclared `getenv` options in the Ampere and render dump code), `gui_settings`, `gui_sdl_events`, the two
+  `shader_direct` tests and five `vulkan_headless` tests. Most come from the Raiders reconstruction (36855c18). Fix
+  them one by one, and the release CI then runs on a green tree.
 
 ## Project and release
 

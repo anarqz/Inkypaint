@@ -19,6 +19,7 @@
 #include "nx/runtime/loader.h"
 #include "gpu/nvn/nvn.hook.h"
 #include <stdarg.h>
+#include "nx/runtime/main.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -785,6 +786,10 @@ static void test_program_builder(void) {
     check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "builder subroutine linkage explicitly unsupported");
 }
 
+int present_display_keeps(u64 period, u64 refresh) {
+    (void)period, (void)refresh;
+    return 0;
+}
 int main(void) {
     nvn_init();
     test_device();

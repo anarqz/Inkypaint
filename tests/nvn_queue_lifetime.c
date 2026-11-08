@@ -41,6 +41,7 @@ void fatal(const char* fmt, ...) {
     va_end(args);
     exit(1);
 }
+void nvn_copy_early(void) {}
 u32 syncpt_alloc(void) {
     for (u32 i = 1; i < 32; i++)
         if (!fixture.used[i]) {

@@ -12,6 +12,8 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/renderer.h"
 #include "nx/hle/services/nvdrv.h"
+#include "nx/memory/mem.h"
+#include "nx/memory/own.h"
 #include "nx/runtime/platform/log.h"
 #include "common/filesystem/host.h"
 #include <stdarg.h>
@@ -104,6 +106,16 @@ u64 gmmu_space_alloc(u64 size, u64 align) {
 void gmmu_space_map(u64 gva, u64 cpu, u64 size) { (void)gva, (void)cpu, (void)size; }
 void gmmu_space_unmap(u64 gva, u64 size) { (void)gva, (void)size; }
 void gmmu_space_free(u64 gva, u64 size) { (void)gva, (void)size; }
+void gpu_call_early(void (*fn)(void*), void* arg) { (void)fn, (void)arg; }
+void gpu_run_early(void) {}
+void mem_query(u64 addr, MemBlock* out) {
+    (void)addr;
+    memset(out, 0, sizeof *out);
+}
+u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
+    (void)addr, (void)size, (void)out, (void)max;
+    return 0;
+}
 void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) {
     (void)fn, (void)arg, (void)chans, (void)nchans;
 }
