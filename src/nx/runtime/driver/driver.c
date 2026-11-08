@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 #include "nx/runtime/driver/container.h"
 #include "nx/runtime/driver/driver.h"
+#include "common/utilities/codegen_rev.h"
 #include "common/utilities/common.h"
 #include "common/utilities/demangle.h"
 #include "common/utilities/logscan.h"
@@ -206,6 +207,17 @@ static int refresh_runtime(const SnxPaths* paths, const char* game) {
     free(run);
     return rc;
 }
+#ifdef _WIN32
+const char* snx_driver_recompile_reason(const char* directory, const char* name) {
+    char* path = snx_format("%s%s.abi", directory, name);
+    size_t size;
+    char* stamp = (char*)snx_read_file(path, &size);
+    const char* reason = snx_codegen_recompile_reason(stamp ? snx_codegen_revision(stamp) : 0, 1);
+    free(stamp);
+    free(path);
+    return reason;
+}
+#endif
 #ifndef SNX_IOS /* the pack of an app has no stamp: the loader checks its ABI */
 /* whether this build made the game at base (<folder>/<name>, a game's or its update's), with the mods its game plays
    now (mods.h's snx_game_stamp_is) */

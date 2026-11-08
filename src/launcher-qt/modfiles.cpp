@@ -170,6 +170,8 @@ QString ModFiles::recorded(const QString& abiFile) {
     QFile f(abiFile);
     if (!f.open(QIODevice::ReadOnly)) return {};
     QByteArray text = f.readAll();
+    const auto made = text.lastIndexOf("\nmade ");
+    if (made >= 0) text.truncate(made);
     int at = text.indexOf(" mods ");
     return at < 0 ? QString() : QString::fromUtf8(text.mid(at + 6));
 }

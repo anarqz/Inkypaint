@@ -44,7 +44,7 @@ int main(void) {
     /* with it: compared without it, read back whole, and out of the save states' copy */
     line = snx_game_made_line(&full);
     {
-        char* text = snx_format("14 mods 0123456789abcdef%s", line);
+        char* text = snx_format("14 mods 0123456789abcdef%scodegen 1\n", line);
         stamp(text);
         free(text);
     }

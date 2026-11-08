@@ -75,7 +75,7 @@ int Preparer::jobs() {
     return int(qBound<qint64>(2, (gb - 4) / 2, qint64(qMax(2, QThread::idealThreadCount()))));
 }
 
-void Preparer::start(const GameSources* sources, const GamePaths& paths) {
+void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly) {
     if (running()) return;
     if (!Bundled::isComplete()) {
         const QString path = Bundled::runtime();
@@ -100,6 +100,10 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths) {
         append("Already extracted: " + displayPath(paths.work()));
         extract_ = 1;
     } else {
+        if (recompileOnly) {
+            fail("The extracted game is missing. Set up the game again from the Files page.");
+            return;
+        }
         if (paths.raiders()) {
             fail("Choose a decrypted Raiders folder containing exefs/main and romfs. No keys are needed.");
             return;

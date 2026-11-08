@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #define _POSIX_C_SOURCE 200809L
+#include "common/utilities/codegen_rev.h"
 #include "nx/runtime/driver/recompile.h"
 #include "nx/runtime/driver/inkypaint.h"
 #include "nx/runtime/driver/container.h"
@@ -783,7 +784,7 @@ static int make_program(const MakeArgs* a, int index) {
         for (m = 0; program.npdm.is64 && m < program.module_count; ++m) made.code += program.modules[m].text_size / 4;
         if (made.found > made.code) made.found = made.code;
         line = snx_game_made_line(&made);
-        text = snx_format("%s%s", version, line);
+        text = snx_format("%s%s" SNX_CODEGEN_FIELD "%u\n", version, line, (unsigned)CODEGEN_REV);
         i = snx_write_file(stamp, text, strlen(text));
         free(text);
         free(line);

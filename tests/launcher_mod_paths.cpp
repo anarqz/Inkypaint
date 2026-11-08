@@ -52,5 +52,10 @@ int main(int argc, char** argv) {
     const QString overlap = temp.filePath("overlap");
     CHECK(QDir().mkpath(overlap + "/romfs"));
     CHECK(!ModFiles::install(overlap, overlap + "/romfs/inside", &error));
+    QFile stamp(temp.filePath("game.abi"));
+    CHECK(stamp.open(QIODevice::WriteOnly));
+    stamp.write("42 mods abc\nmade opt=2 aot=1 found=1 code=1\ncodegen 1\n");
+    stamp.close();
+    CHECK(ModFiles::recorded(stamp.fileName()) == "abc");
     qInfo() << "PASS mod paths: nested/cased payload repair, preserved wrapper, direct romfs selection, install validation, ambiguous roots";
 }

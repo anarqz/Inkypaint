@@ -3,6 +3,7 @@
 /* The runtime's startup: which game to run, its recompiled code, its folders and settings, the console's parts in the
    order they depend on each other, the shaders made before the game draws (prepare_wait), the game's main thread;
    then the frontend's loop at the display's rate until the run ends, saving what outlives it */
+#include "nx/runtime/driver/driver.h"
 #include "nx/runtime/main.h"
 #include "nx/loader/platform.h"
 #include "nx/runtime/maintenance.h"
@@ -1140,6 +1141,12 @@ int snx_main(int argc, char** argv) {
         if (options_debug(INI_CHANGED_DEFAULT, list, sizeof list))
             LOG("debug: %s; shown at the top of the picture while the game runs\n", list);
     }
+#ifdef _WIN32
+    if (!snx_module_static) {
+        const char* reason = snx_driver_recompile_reason(g_exedir, g_exename);
+        if (reason) WARN("game: recompile recommended. %s\n", reason);
+    }
+#endif
     /* after the header, so the client's own lines do not come before it and a capture that cannot start still leaves
        a log: it is asked for by a setting, and a run without it is better than no run */
     LOG("startup: initializing tracing\n");

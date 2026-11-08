@@ -340,3 +340,18 @@ Exit skips renderer teardown and guest-thread joins.
 
 Each NVDEC/VIC fd owns a `host1x_open` channel, registers and syncpoints; NVDEC also owns a decoder.
 NVDEC writes guest surfaces; VIC composites output.
+
+### Recompiling Windows modules for stack probes
+
+A recompile rediscovers functions and groups whole functions into LLVM units.
+The object cache hashes each unit's bitcode and target configuration. Removing
+the Windows no-probe attribute changes the bitcode even for functions whose
+final stack frame is small, so those Windows units miss the old cache. The final
+link also needs the new runtime-library object that provides the probe.
+
+The frame size is known after LLVM lowers and allocates registers for the
+function. The installed module has no manifest that maps those final frame
+sizes back to independently reusable objects. Replacing only large-frame
+functions would require preserving and validating that mapping and relinking
+the affected units with their relocations and entry tables. Reuse the existing
+unit cache and relink the game from its existing extraction.

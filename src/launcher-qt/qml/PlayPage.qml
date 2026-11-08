@@ -132,6 +132,22 @@ Item {
             }
         }
 
+        ColumnLayout {
+            visible: app.recompileReason.length > 0
+            Layout.fillWidth: true
+
+            InkText {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: app.recompileReason
+            }
+            InkButton {
+                text: "Recompile game"
+                enabled: !app.playing && !app.preparer.running
+                onClicked: app.recompile()
+            }
+        }
+
         Flow { // the settings that matter most, at a glance
             visible: app.prepared
             Layout.fillWidth: true

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "appmodel.h"
+#include "../common/utilities/codegen_rev.h"
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QLocale>
 #include <QSettings>
@@ -188,10 +190,23 @@ void AppModel::installDlcs(const QStringList& files) {
     if (playing() || setupStep_ != "idle") return;
     preparer_.installDlcs(files, &sources_, paths_);
 }
+QString AppModel::recompileReason() const {
+#ifdef Q_OS_WIN
+    if (prepared()) {
+        QFile stamp(QDir(paths_.gameDir()).filePath(paths_.titleID + ".abi"));
+        const QByteArray contents = stamp.open(QIODevice::ReadOnly) ? stamp.readAll() : QByteArray();
+        if (const char* reason = snx_codegen_recompile_reason(snx_codegen_revision(contents.constData()), 1))
+            return QString::fromUtf8(reason);
+    }
+#endif
+    return {};
+}
+
 void AppModel::recompile() {
+    if (playing() || preparer_.running() || setupStep_ != "idle") return;
     setPane("files");
     preparer_.reset();
-    prepare();
+    preparer_.start(&sources_, paths_, true);
 }
 
 void AppModel::setSetupStep(const QString& step) {

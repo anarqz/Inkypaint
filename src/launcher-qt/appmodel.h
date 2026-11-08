@@ -18,6 +18,7 @@
 class AppModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString pane READ pane WRITE setPane NOTIFY paneChanged) // play, online, settings, files
+    Q_PROPERTY(QString recompileReason READ recompileReason NOTIFY changed)
     Q_PROPERTY(bool prepared READ prepared NOTIFY changed)
     Q_PROPERTY(bool extracted READ extracted NOTIFY changed)
     Q_PROPERTY(bool playing READ playing NOTIFY changed)
@@ -46,6 +47,7 @@ public:
     explicit AppModel(QObject* parent = nullptr);
     QString pane() const { return pane_; }
     void setPane(const QString& pane);
+    QString recompileReason() const;
     bool prepared() const { return paths_.isPrepared(); }
     bool extracted() const { return paths_.isExtracted(); }
     bool playing() const { return game_ != nullptr; }

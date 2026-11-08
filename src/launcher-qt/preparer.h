@@ -54,7 +54,7 @@ public:
     /// Parallel compiles: two with 8 GB or less, which otherwise swaps; more with more memory
     static int jobs();
 
-    void start(const GameSources* sources, const GamePaths& paths);
+    void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false);
     void installDlc(const QString& file, const GameSources* sources, const GamePaths& paths);
     /// Several packages in turn: one install each, the next started when the one before has finished
     void installDlcs(const QStringList& files, const GameSources* sources, const GamePaths& paths);

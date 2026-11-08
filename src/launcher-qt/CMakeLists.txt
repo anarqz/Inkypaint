@@ -132,3 +132,8 @@ if(BUILD_TESTING)
     add_test(NAME launcher_updater COMMAND inkypaint-test-updater)
     set_tests_properties(launcher_updater PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
+
+if(BUILD_TESTING)
+    add_executable(inkypaint-test-codegen-revision EXCLUDE_FROM_ALL ../../tests/launcher_codegen_revision.cpp)
+    add_test(NAME launcher_codegen_revision COMMAND inkypaint-test-codegen-revision)
+endif()

@@ -31,6 +31,10 @@ int main(int argc, char** argv) {
     fixture.setData("import QtQml\nQtObject { property var settings: contextSettings; property bool prepared: true; property bool discordPresence: true; property string pane: 'settings' }", QUrl());
     QScopedPointer<QObject> context(fixture.create()); CHECK(context);
     engine.rootContext()->setContextProperty("app", context.data());
+    QQmlComponent updaterFixture(&engine);
+    updaterFixture.setData("import QtQml\nQtObject { property bool enabled: true }", QUrl());
+    QScopedPointer<QObject> updater(updaterFixture.create()); CHECK(updater);
+    engine.rootContext()->setContextProperty("updater", updater.data());
     QStringList problems;
     QObject::connect(&engine, &QQmlEngine::warnings, [&](const QList<QQmlError>& errors) {
         for (const auto& error : errors) {
