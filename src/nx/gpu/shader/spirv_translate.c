@@ -141,7 +141,9 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
     u8 inputs_used[32] = {0};
     u8 outputs_used[32] = {0};
     int indexed_store = 0;
-    int position_used = 0, layer_output_used = 0, layer_input_used = 0, point_size_used = 0;
+    /* A vertex program can leave the position unwritten (instanced points that sum irradiance, for example). Maxwell
+       gives it (0,0,0,1), and Vulkan still needs an initialized Position output for those points to rasterize */
+    int position_used = stage == ST_VS, layer_output_used = 0, layer_input_used = 0, point_size_used = 0;
     int viewport_used = 0, viewport_mask_one = 0; /* and a viewport mask of viewport 0 written */
     /* the stages between the vertex and fragment ones: their input arrays' length (32 for tessellation, the input
        primitive's vertices for geometry), the control program's output vertices, and what they read and write */
@@ -1800,13 +1802,13 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
                 same++;
             if (same == i) { /* the first slot of its kind declares the kind's arrays */
                 c->tex_array[i] =
-                    spv_emit_sampler_image_array(&c->emit, scalar, c->u32_type, shader_vk_set(stage), SNX_VKB_TEXARRAY,
+                    spv_emit_sampler_image_array(&c->emit, scalar, c->u32_type, shader_vk_texture_set(stage), SNX_VKB_TEXARRAY,
                                                  textures[i].type == 0 ? 1 : textures[i].type, textures[i].array, 0,
                                                  SNX_TEX_ARRAY, &c->sampled_type[i]);
                 interfaces[count++] = c->tex_array[i];
                 if (textures[i].shadow) {
                     c->tex_depth[i] =
-                        spv_emit_sampler_image_array(&c->emit, c->f32_type, c->u32_type, shader_vk_set(stage),
+                        spv_emit_sampler_image_array(&c->emit, c->f32_type, c->u32_type, shader_vk_texture_set(stage),
                                                      SNX_VKB_TEXDEPTH, textures[i].type == 0 ? 1 : textures[i].type,
                                                      textures[i].array, 1, SNX_TEX_ARRAY, &c->tex_depth_type[i]);
                     interfaces[count++] = c->tex_depth[i];
@@ -1820,7 +1822,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage, 
             c->sampler[i] = c->tex_array[i];
             continue;
         }
-        c->sampler[i] = spv_emit_sampler_image(&c->emit, scalar, shader_vk_set(stage), SNX_VKB_TEX + (u32)i,
+        c->sampler[i] = spv_emit_sampler_image(&c->emit, scalar, shader_vk_texture_set(stage), SNX_VKB_TEX + (u32)i,
                                                textures[i].type == 0 ? 1 : textures[i].type, textures[i].array,
                                                textures[i].shadow && shader_dc_color_func(si, i) < 0,
                                                !!(textures[i].flags & 2), &c->sampled_type[i]);

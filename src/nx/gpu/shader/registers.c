@@ -25,8 +25,11 @@ static int reg_flushed_at(const DirectCtx* c, const u64* insn, const u8* block_s
     if (!block_start || !block_start[i])
         for (u32 j = i; j-- > 11;) {
             if (!IDX_OK(j)) continue;
+            /* shader_may_write takes in the neighboring destinations and the texture destination field: that can
+               end what is known, but only an actual scalar destination proves this register flushed */
             if (shader_may_write(insn[j], r))
-                return shader_ftz_writer(insn[j]) && B(insn[j], 16, 3) == 7 && !B(insn[j], 19, 1);
+                return shader_ftz_writer(insn[j]) && B(insn[j], 0, 8) == r && B(insn[j], 16, 3) == 7 &&
+                       !B(insn[j], 19, 1);
             if (block_start && block_start[j]) break;
         }
     return !c->tainted[r];

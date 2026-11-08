@@ -2210,7 +2210,8 @@ static void viewport_capabilities(void) {
         if (code) {
             check(info.writes_viewport, "viewport writes request indexed dynamic state");
             check(has_builtin(code, words, 10), "viewport index has its own scalar output");
-            check(!has_builtin(code, words, 0), "viewport index is not a position component");
+            check(has_builtin(code, words, 0) == (stages[i] == ST_VS),
+                  "viewport writes keep only the vertex stage default position");
             check(count_opcode(code, words, 17, i == 2 ? 57 : 70) == 1,
                   "viewport output declares the stage capability");
         }

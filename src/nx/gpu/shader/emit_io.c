@@ -102,10 +102,10 @@ void shader_vertex_position_fix(DirectCtx* c, u32 position, u32 push, u32 push_p
     u32 z = spv_emit_vec4_extract(&c->emit, c->f32_type, value, 2);
     u32 w = spv_emit_vec4_extract(&c->emit, c->f32_type, value, 3);
     u32 sum = spv_emit_fadd(&c->emit, c->f32_type, z, w);
-    spv_emit_no_contraction(&c->emit, sum);
+    if (g_shader_no_contraction) spv_emit_no_contraction(&c->emit, sum);
     u32 half = spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f);
     u32 depth = spv_emit_fmul(&c->emit, c->f32_type, sum, half);
-    spv_emit_no_contraction(&c->emit, depth);
+    if (g_shader_no_contraction) spv_emit_no_contraction(&c->emit, depth);
     value = spv_emit_vec4_insert(&c->emit, vec4_type, value, depth, 2);
     spv_emit_store(&c->emit, position, value);
     spv_emit_branch(&c->emit, merge);
@@ -496,7 +496,7 @@ void emit_io(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                 u32 scale = spv_emit_uniform_component(&c->emit, c->scale_pointer, c->scale_buffer, zero_index,
                                                        zero_index, zero_index, c->f32_type);
                 value = spv_emit_fmul(&c->emit, c->f32_type, value, scale);
-                spv_emit_no_contraction(&c->emit, value);
+                if (g_shader_no_contraction) spv_emit_no_contraction(&c->emit, value);
             }
             if (addr == 0x74) value = shader_frag_y_origin(c, push, value);
         } else if (interpolation == 2) {
@@ -506,12 +506,12 @@ void emit_io(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
             u32 coord = spv_emit_load(&c->emit, vec4, fragcoord);
             u32 wcoord = spv_emit_vec4_extract(&c->emit, c->f32_type, coord, 3);
             value = spv_emit_fmul(&c->emit, c->f32_type, value, wcoord);
-            spv_emit_no_contraction(&c->emit, value);
+            if (g_shader_no_contraction) spv_emit_no_contraction(&c->emit, value);
         }
         if (B(w, 54, 2) == 1) {
             u32 rhs = reg_read_as(c, b, c->f32_type);
             value = spv_emit_fmul(&c->emit, c->f32_type, value, rhs);
-            spv_emit_no_contraction(&c->emit, value);
+            if (g_shader_no_contraction) spv_emit_no_contraction(&c->emit, value);
         }
         value = shader_float_saturate(c, value, B(w, 51, 1));
         reg_write_as(c, d, value, c->f32_type);
