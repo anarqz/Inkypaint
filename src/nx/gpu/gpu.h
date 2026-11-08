@@ -94,7 +94,7 @@ enum {
                                 target 0x3F8-0x3FC and 0x48A-0x48C, its enable 0x54E, sRGB writes 0x56E, the MSAA
                                 mode 0x574 */
     R3D_DYNAMIC = 1u << 8,   /* what mx_draw_dynamic reads: cull and facing, rasterizer discard, depth bias, line
-                                widths, depth and stencil, alpha test, blend constants, the window origin, the surface
+                                widths, the point size, depth and stencil, alpha test, blend constants, the window origin, the surface
                                 clip, the point sprite origin, the depth mode */
     R3D_VIEWPORTS = 1u << 9, /* viewports 0x280-0x2FF and 0x300-0x33F, scissors 0x380-0x3BF, transforms on 0x64B */
     R3D_VBUF = 1u << 10,     /* the vertex streams' addresses (0x701 + 4 * i, 2 words) and limits 0x7C0-0x7FF */

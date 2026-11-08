@@ -85,7 +85,7 @@ typedef struct {
     float previous[12], current[12], previous_scale[3], current_scale[3];
     int history;
 } FrameModel;
-static __thread struct {
+static _Thread_local struct {
     InkypaintFrameSample sample;
     u64 owner, frame;
 } t_frame;
