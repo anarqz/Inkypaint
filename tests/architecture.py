@@ -78,6 +78,13 @@ ENV_SYSTEM = {
     'SSL_CERT_FILE',
     'SSL_CERT_DIR',
     'SDL_GAMECONTROLLERCONFIG_FILE',
+    # inkypaint's own processes tell the runtime and the driver about each other: the Qt launcher sets the first three
+    # for the game it starts (src/launcher-qt), and the test suite the last one for its programs (tests/CMakeLists.txt).
+    # A player sets none of them, so none is an option
+    'INKYPAINT_LAUNCHER',
+    'INKYPAINT_GRID0_STDIN',
+    'INKYPAINT_EXPECT_TITLE',
+    'INKYPAINT_ANY_TITLE',
 }
 ENV_SYSTEM_PREFIXES = ('XDG_',)
 # The variables an older version read for what are settings or options now, still read for one version
