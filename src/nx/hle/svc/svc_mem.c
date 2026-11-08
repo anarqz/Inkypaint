@@ -133,8 +133,9 @@ void mem_fit(int measured, u64 available, u64 footprint) {
        Auto must reject an unfittable model before graphics initialization rather than advertise an invalid pool. */
     if (snx_nx_is_switch2(g_hle.kernel.title_id) && g_hle.svcmem.fit < pool())
         fatal("Raiders' current memory model needs a %llu MiB guest pool, but Auto fitting permits only %llu MiB. "
-              "Its fixed startup reservations cannot safely be reduced. Close memory-heavy applications before retrying; "
-              "the runtime has stopped before graphics initialization.",
+              "Its fixed startup reservations cannot safely be reduced. Close memory-heavy applications before retrying, "
+              "or set memory_fit_mode=1 (Memory fit: Off, \"Low memory start\" in the launcher) to start anyway. "
+              "The runtime has stopped before graphics initialization.",
               (unsigned long long)(pool() >> 20), (unsigned long long)(g_hle.svcmem.fit >> 20));
     LOG("memory: memory_fit_mode=0 (Auto): the game is told %llu MiB, the console's being %llu (the system can still give %llu MiB, "
         "the process holds %llu)\n",

@@ -61,6 +61,11 @@ const QVariantList& catalog() {
                            "Experimental interpolation with 60 Hz game logic. Uses the frame rate chosen above when it exceeds "
                            "60 FPS; otherwise targets 120. Requires GPU headroom.",
                            "toggle", "0", true),
+                   setting("memory_fit_mode", "Performance", "Low memory start",
+                           "Auto stops Raiders when the PC has less than about 10 GB of free memory to give it. "
+                           "Off starts it anyway. The game then uses swap if it needs more than the PC has, which can be slow.",
+                           "choice", "0", true,
+                           {option("0", "Auto (stop if memory is short)"), option("1", "Off (start anyway)")}),
                    setting("vsync", "Graphics", "VSync", "Waits for the display: no tearing.", "toggle", "1", false),
                    setting("anisotropy", "Graphics", "Texture filtering", "Sharper textures at a glancing angle.", "choice",
                            "0", true, {option("0", "As the game asks"), option("1", "Off"), option("2", "2×"), option("4", "4×"), option("8", "8×"), option("16", "16×")}),
