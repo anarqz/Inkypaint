@@ -1,5 +1,7 @@
 # inkypaint
 
+<a href="https://playported.com/ports/1199-splatoon-3/"><img src="https://playported.com/badge.svg" alt="Listed on PlayPorted" width="168" height="24"></a>
+
 a splatoon 3 pc port!! a proper one (or as proper as it can be) with [ScarletNX](https://github.com/scarletnx/ScarletNX)
 as a base, and online multiplayer via either LAN! (GRID0 ZeroTier) or a proper NSO replacement! (GRID0+)
 
