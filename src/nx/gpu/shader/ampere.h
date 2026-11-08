@@ -25,6 +25,9 @@ typedef struct {
 #define SH_AMPERE_MARK_MASK      UINT64_C(0xfffffff0000fffff)
 #define SH_AMPERE_IS_MARK(w)     (((w) & SH_AMPERE_MARK_MASK) == SH_AMPERE_MARK)
 #define SH_AMPERE_MARK_INDEX(w)  ((uint32_t)((w) >> 20) & 0xffffu)
+/* the nx2_tensor setting: how a program's tensor core multiplies (HMMA) are lowered. NULL refuses the program,
+   "stub" makes each D = C, any other value emulates them */
+const char* shader_ampere_tensor_mode(void);
 int shader_ampere_lower(const uint8_t* source, uint32_t source_size, uint32_t source_header,
                         uint8_t* destination, uint32_t capacity, ShAmpereInfo* info);
 #ifdef __cplusplus

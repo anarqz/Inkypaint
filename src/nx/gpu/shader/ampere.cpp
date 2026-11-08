@@ -2,9 +2,16 @@
    Copyright 2026 the inkypaint contributors */
 #include "nx/gpu/shader/ampere.h"
 #include "nx/gpu/shader/ampere/program_capture.hpp"
+extern "C" {
+#include "snx_settings.h"
+}
 #include <cstdio>
 #include <cstring>
 #include <exception>
+
+const char* shader_ampere_tensor_mode(void) {
+    return g_settings.tensor_multiplies[0] ? g_settings.tensor_multiplies : nullptr;
+}
 
 static uint32_t read32(const uint8_t* p) {
     return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;

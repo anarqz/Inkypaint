@@ -13,6 +13,7 @@
 #include <string.h>
 #include "nx/gpu/vk/vk.h"
 #include "nx/runtime/platform/log.h"
+#include "snx_settings.h"
 
 #define RTD_MAX   768 /* pictures a frame */
 #define RTD_PROGS 8   /* programs listed for a pass */
@@ -64,11 +65,11 @@ static struct {
 
 static int rtd_on(void) {
     if (g_rtd.on < 0) {
-        g_rtd.dir = getenv("SNX_RT_DUMP");
-        const char* at = getenv("SNX_RT_DUMP_AT");
+        g_rtd.dir = g_settings.pass_dump;
+        const char* at = g_settings.pass_dump_frame;
         g_rtd.at = at && *at ? (u32)strtoul(at, NULL, 10) : 1500;
         g_rtd.on = g_rtd.dir && *g_rtd.dir;
-        const char* target = getenv("SNX_RT_DUMP_TARGET");
+        const char* target = g_settings.pass_dump_target[0] ? g_settings.pass_dump_target : NULL;
         /* an address with 0x before it is an address too: "%ux%u" reads "0x68e5..." as a size of 0 by 68 */
         int hex = target && target[0] == '0' && (target[1] == 'x' || target[1] == 'X');
         if (target &&
@@ -76,17 +77,15 @@ static int rtd_on(void) {
             g_rtd.trigger_w = g_rtd.trigger_h = g_rtd.trigger_fmt = 0;
             g_rtd.trigger = strtoull(target, NULL, 16);
         }
-        const char* shader = getenv("SNX_RT_DUMP_SHADER");
+        const char* shader = g_settings.pass_dump_shader[0] ? g_settings.pass_dump_shader : NULL;
         g_rtd.trigger_shader = shader ? strtoull(shader, NULL, 16) : 0;
         if (g_rtd.trigger || g_rtd.trigger_w || g_rtd.trigger_shader) {
             g_rtd.trigger_after = at && *at ? g_rtd.at : 0;
             g_rtd.at = ~0u;
         }
-        const char* split = getenv("SNX_RT_DUMP_SPLIT");
-        g_rtd.split = split && *split && *split != '0';
-        const char* fill = getenv("SNX_RT_DUMP_FILL");
-        g_rtd.fill = fill && *fill && *fill != '0';
-        if (g_rtd.on) LOG("vulkan: the passes of frame %u go to %s as pictures (SNX_RT_DUMP)\n", g_rtd.at, g_rtd.dir);
+        g_rtd.split = g_settings.pass_dump_split;
+        g_rtd.fill = g_settings.pass_dump_fill;
+        if (g_rtd.on) LOG("vulkan: the passes of frame %u go to %s as pictures (rt_dump)\n", g_rtd.at, g_rtd.dir);
     }
     int on = g_rtd.on && !g_rtd.done && g_vk_present == g_rtd.at;
     if (on && !g_rtd.index) {
@@ -158,7 +157,7 @@ static void tex_dump(const Surf* bound) {
     static u32 ncube;
     if (nwant < 0) {
         nwant = 0;
-        const char* e = getenv("SNX_RT_DUMP_TEX");
+        const char* e = g_settings.pass_dump_textures[0] ? g_settings.pass_dump_textures : NULL;
         cubes = e && strstr(e, "cube") != NULL;
         if (cubes) {
             e = strchr(e, ',');

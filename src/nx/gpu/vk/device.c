@@ -547,9 +547,9 @@ static int create_device(void) {
     g_shader_maximal_reconvergence = has_reconvergence && qreconv.shaderMaximalReconvergence;
     /* MoltenVK: structured programs reconverge at their merges on Apple's GPUs. The dispatch loop it took instead
        for every fragment program with branches and derivatives made one game's fragment work scale with its pixels
-       at a fraction of the GPU's speed. SNX_NO_STRUCTURED_RECONVERGENCE keeps the loop, to compare */
+       at a fraction of the GPU's speed. structured_reconvergence=0 keeps the loop, to compare */
     g_shader_structured_reconverges = !g_shader_maximal_reconvergence && g_vk.is_moltenvk &&
-                                      !getenv("SNX_NO_STRUCTURED_RECONVERGENCE");
+                                      g_settings.structured_reconvergence;
     if (g_shader_structured_reconverges)
         LOG("vulkan: programs whose lanes reconverge are written structured (MoltenVK reconverges at merges)\n");
     /* precise_float: 1 keeps every float add and multiply rounded on its own, 0 lets the driver fuse them, 2 (auto)

@@ -106,15 +106,15 @@ static struct {
     int target, trace, simulating, camera_enabled, plaza60;
     /* bisection switches for the plaza's horizontal line (environment, see inkypaint_framerate_init) */
     int keep_alternation, no_gate, no_gfx_hold;
-    char allow[1024]; /* INKYPAINT_GATE_ALLOW: ",name,name," of gated jobs that run on every frame anyway ("*": all) */
-    char extra[1024]; /* INKYPAINT_GATE_EXTRA: ",name,name," of jobs gated though their graph's aren't */
-    unsigned max_steps; /* INKYPAINT_MAX_STEPS: a frame's simulation steps at most, 0 for the clock's (up to 6) */
-    unsigned logic_hz;  /* INKYPAINT_LOGIC_HZ: the game's clock slowed to this many steps a second (test only) */
+    char allow[1024]; /* frame_gate_allow: ",name,name," of gated jobs that run on every frame anyway ("*": all) */
+    char extra[1024]; /* frame_gate_extra: ",name,name," of jobs gated though their graph's aren't */
+    unsigned max_steps; /* frame_max_steps: a frame's simulation steps at most, 0 for the clock's (up to 6) */
+    unsigned logic_hz;  /* frame_logic_hz: the game's clock slowed to this many steps a second (test only) */
     /* Native actor-manager frame setup and completion run per render; stateful
        SplActor callbacks and the special actor delegate stay on fixed ticks. */
     int actor_render;
     u64 actor_phase_frames, actor_split_frames, actor_calls[3], actor_skips[3];
-    int model_enabled; /* models' transforms interpolated between steps (INKYPAINT_MODEL_INTERP=0: off) */
+    int model_enabled; /* models' transforms interpolated between steps (frame_model_interp=0: off) */
     u64 model_prepares;
     u64 model_calls, model_blends, model_jumps;
     /* each animated model's game time at its last advance (tick and part of one): what it advances by next */
@@ -777,13 +777,10 @@ static GuestFn hook(u64 a, GuestFn wrapper) {
     return original;
 }
 void inkypaint_framerate_init(void) {
-    const char* trace = getenv("INKYPAINT_FRAME_TRACE");
-    const char* target = getenv("INKYPAINT_RENDER_HZ");
-    int tracing = trace && *trace && *trace != '0';
-    /* Smooth motion follows a numeric high-refresh cap; the environment can override it for diagnostics. */
-    char* target_end = NULL;
-    long render_hz = target ? strtol(target, &target_end, 10) : 0;
-    int explicit_target = target && target_end != target && !*target_end && render_hz >= 60 && render_hz <= 240;
+    int tracing = g_settings.frame_trace;
+    /* Smooth motion follows a numeric high-refresh cap; render_hz can override it for diagnostics. */
+    long render_hz = g_settings.render_rate;
+    int explicit_target = render_hz >= 60 && render_hz <= 240;
     int requested = explicit_target || g_settings.smooth_motion;
     if ((!tracing && !requested) || inkypaint_any_title() ||
         g_hle.kernel.title_id != INKYPAINT_TITLE_ID) return;
@@ -807,40 +804,37 @@ void inkypaint_framerate_init(void) {
     g_framerate.target = requested ? explicit_target ? (int)render_hz :
         inkypaint_frame_render_cap(configured_hz) : 0;
     __atomic_store_n(&g_framerate.simulating, 1, __ATOMIC_RELAXED);
-    const char* comparison = getenv("INKYPAINT_CAMERA_COMPARE");
-    g_framerate.camera_enabled = !comparison || strcmp(comparison, "off");
+    g_framerate.camera_enabled = g_settings.camera_interpolation;
     /* Bisection of the plaza's horizontal line, one part of the experiment left native each:
-       INKYPAINT_KEEP_ALTERNATION=1 keeps the framework's half-rate render alternation (+0x222) and vblank wait,
-       INKYPAINT_NO_GATE=1 runs the simulation on every frame (the game runs fast: for looking only),
-       INKYPAINT_NO_GFX_HOLD=1 lets GameGfx's visual-time counter advance on every frame */
-    g_framerate.keep_alternation = getenv("INKYPAINT_KEEP_ALTERNATION") && !strcmp(getenv("INKYPAINT_KEEP_ALTERNATION"), "1");
-    g_framerate.no_gate = getenv("INKYPAINT_NO_GATE") && !strcmp(getenv("INKYPAINT_NO_GATE"), "1");
-    g_framerate.plaza60 = !(getenv("INKYPAINT_PLAZA60") && !strcmp(getenv("INKYPAINT_PLAZA60"), "0"));
-    g_framerate.no_gfx_hold = getenv("INKYPAINT_NO_GFX_HOLD") && !strcmp(getenv("INKYPAINT_NO_GFX_HOLD"), "1");
+       frame_keep_alternation=1 keeps the framework's half-rate render alternation (+0x222) and vblank wait,
+       frame_no_gate=1 runs the simulation on every frame (the game runs fast: for looking only),
+       frame_no_gfx_hold=1 lets GameGfx's visual-time counter advance on every frame */
+    g_framerate.keep_alternation = g_settings.frame_alternation_kept;
+    g_framerate.no_gate = g_settings.frame_gate_off;
+    g_framerate.plaza60 = g_settings.plaza_at_60;
+    g_framerate.no_gfx_hold = g_settings.frame_graphics_hold_off;
     {
-        const char* allow = getenv("INKYPAINT_GATE_ALLOW");
+        const char* allow = g_settings.frame_gate_allowed;
         if (allow && *allow && strlen(allow) + 3 < sizeof g_framerate.allow) {
             snprintf(g_framerate.allow, sizeof g_framerate.allow, ",%s,", allow);
             WARN("framerate: bisection: these gated jobs run on every frame: %s\n", allow);
         }
     }
     {
-        const char* extra = getenv("INKYPAINT_GATE_EXTRA");
-        const char* steps = getenv("INKYPAINT_MAX_STEPS");
+        const char* extra = g_settings.frame_gate_extra;
         if (extra && *extra && strlen(extra) + 3 < sizeof g_framerate.extra) {
             snprintf(g_framerate.extra, sizeof g_framerate.extra, ",%s,", extra);
             WARN("framerate: bisection: these jobs are gated too: %s\n", extra);
         }
-        const char* logic = getenv("INKYPAINT_LOGIC_HZ");
-        if (logic && *logic) {
-            unsigned hz = (unsigned)strtoul(logic, NULL, 10);
+        {
+            unsigned hz = (unsigned)g_settings.logic_rate;
             if (hz >= 1 && hz < 60) {
                 g_framerate.logic_hz = hz;
                 WARN("framerate: test: the game's clock runs at %u steps a second (slow motion)\n", hz);
             }
         }
-        if (steps && *steps) {
-            g_framerate.max_steps = (unsigned)strtoul(steps, NULL, 10);
+        if (g_settings.frame_step_limit > 0) {
+            g_framerate.max_steps = (unsigned)g_settings.frame_step_limit;
             WARN("framerate: bisection: at most %u simulation steps a frame\n", g_framerate.max_steps);
         }
     }
@@ -876,8 +870,7 @@ void inkypaint_framerate_init(void) {
         if (!g_framerate.gfx_visual_calc) fatal("Could not install graphics visual-time hook");
         /* Native setup runs per render, but its mixed actor phase is split at
            the stateful leaves rather than repeating gameplay on extra frames. */
-        const char* actor = getenv("INKYPAINT_ACTOR_RENDER");
-        g_framerate.actor_render = !actor || strcmp(actor, "0");
+        g_framerate.actor_render = g_settings.actor_render;
         if (g_framerate.actor_render) {
             if (gr32(ACTOR_SCHEDULE) != 0xd10583ff || gr32(0xccdc630ull) != 0xd10203ff ||
                 gr32(ACTOR_CALC2) != 0xd10183ff || gr32(ACTOR_AFTER_CALC2) != 0xd10143ff ||
@@ -893,12 +886,12 @@ void inkypaint_framerate_init(void) {
             LOG("framerate: native actor frame setup, with stateful actor callbacks fixed at 60 Hz\n");
         }
         /* Off by default: with the models' world transform interpolated the player's hair trailed the head while moving
-           (the hair is simulated from the step's pose, not the interpolated one), and INKYPAINT_MODEL_INTERP=0 fixed it
-           every time it was tried. INKYPAINT_MODEL_INTERP=1 turns it on, characters then move smoothly at 120 */
-        g_framerate.model_enabled = getenv("INKYPAINT_MODEL_INTERP") && !strcmp(getenv("INKYPAINT_MODEL_INTERP"), "1");
+           (the hair is simulated from the step's pose, not the interpolated one), and frame_model_interp=0 fixed it
+           every time it was tried. frame_model_interp=1 turns it on, characters then move smoothly at 120 */
+        g_framerate.model_enabled = g_settings.model_interpolation;
         if (g_framerate.model_enabled) {
             if (gr32(MODEL_SET_MTX) != 0xd10183ff || gr32(MODEL_SET_MTX + 0x128) != 0x9711060f)
-                fatal("INKYPAINT_MODEL_INTERP: the model hook does not match this executable");
+                fatal("frame_model_interp: the model hook does not match this executable");
             if (gr32(MODEL_CALC) != 0xd10103ff || gr32(MODEL_CALC + 0x104) != 0x97ffaef5)
                 fatal("Smooth motion: the model preparation hook does not match this executable");
             if (tracing) {
@@ -913,10 +906,10 @@ void inkypaint_framerate_init(void) {
             g_framerate.model_ready = hook(MODEL_READY, model_ready);
             if (!g_framerate.model_ready) fatal("Could not install the model readiness hook");
         } else WARN("framerate: the model readiness hook does not match this executable\n");
-        g_framerate.anim_enabled = !getenv("INKYPAINT_ANIM_ADVANCE") || strcmp(getenv("INKYPAINT_ANIM_ADVANCE"), "0");
+        g_framerate.anim_enabled = g_settings.animation_advance;
         if (g_framerate.anim_enabled) {
             if (gr32(ANIM_ADVANCE) != 0x39411008 || gr32(ANIM_ADVANCE + 0x34) != 0x1e200828)
-                fatal("INKYPAINT_ANIM_ADVANCE: the animation hook does not match this executable");
+                fatal("frame_anim_advance: the animation hook does not match this executable");
             g_framerate.anim_advance = hook(ANIM_ADVANCE, anim_advance);
             if (!g_framerate.anim_advance) fatal("Could not install the animation advance hook");
             LOG("framerate: animations advance by the game time each frame shows\n");

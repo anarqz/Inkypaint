@@ -33,7 +33,7 @@
 #define YAW_RATE_PER_DEG_S (0.0572957795f / 360.0f)
 #define YAW_SIGN           (-1.0f)
 #define PITCH_SIGN         (1.0f)
-#define PITCH_LIMIT        80.0f /* INKYPAINT_MOUSELOOK_UP and INKYPAINT_MOUSELOOK_DOWN set the two ends, in degrees */
+#define PITCH_LIMIT        80.0f /* mouselook_up and mouselook_down set the two ends, in degrees */
 #define SENTINEL_PITCH     -90.0f /* what the camera holds as its pitch while it ignores the attitude (a screen being entered) */
 /* Measured on a real run: the camera turns about this many times the yaw sent as a gyro rate (the game's gain from its
    motion sensitivity option, which differs a little by movement size: its gyro ramp). Fixed, to be replaced by turning
@@ -46,7 +46,7 @@ static float pitch_deg;
 static u64 last_ns;
 static int ignored; /* the camera held its sentinel pitch at its last update, so it was not reading our attitude */
 /* The camera stops looking up before 80: with that as the end, the mouse went past where the view stopped and had to come
-   back the difference before it looked down again. 60 removed it in play (INKYPAINT_MOUSELOOK_UP sets it) */
+   back the difference before it looked down again. 60 removed it in play (mouselook_up sets it) */
 static float limit_up = 60.0f, limit_down = -PITCH_LIMIT;
 
 static float read_float(u64 a) {
@@ -93,12 +93,12 @@ static void camera_update(CPU* c, u64 entry) {
     last_ns = now;
     camera_original(c, entry);
     ignored = camera && fabsf(read_float(camera + 0x162c) - SENTINEL_PITCH) < 0.01f && fabsf(pitch_deg - SENTINEL_PITCH) > 1.0f;
-    /* INKYPAINT_MOUSELOOK_TRACE=1: the pitch we set and what the camera holds after its update, to find the angle the
+    /* mouselook_trace=1: the pitch we set and what the camera holds after its update, to find the angle the
        view really has and the limits it stops at (about every third of a second) */
     {
         static int trace = -1;
         static unsigned n;
-        if (trace < 0) trace = getenv("INKYPAINT_MOUSELOOK_TRACE") && !strcmp(getenv("INKYPAINT_MOUSELOOK_TRACE"), "1");
+        if (trace < 0) trace = g_settings.mouselook_trace;
         if (trace && camera && ++n % 20 == 0)
             LOG("mouselook: ours %.1f | 162c %.1f 152c %.1f | head %.3f %.3f %.3f | 1b0 %.3f 1b4 %.3f 1b8 %.3f | 1774 %.1f 1788 %.1f\n",
                 pitch_deg, read_float(camera + 0x162c), read_float(camera + 0x152c), read_float(camera + 0x18c),
@@ -125,7 +125,8 @@ void inkypaint_mouselook_init(void) {
         return;
     }
     g_disp[(CAMERA_UPDATE - g_code_lo) / 4] = camera_update;
-    if (getenv("INKYPAINT_MOUSELOOK_UP")) limit_up = fminf(fmaxf((float)atof(getenv("INKYPAINT_MOUSELOOK_UP")), 1.0f), PITCH_LIMIT);
-    if (getenv("INKYPAINT_MOUSELOOK_DOWN")) limit_down = fminf(fmaxf((float)atof(getenv("INKYPAINT_MOUSELOOK_DOWN")), -PITCH_LIMIT), -1.0f);
+    if (g_settings.mouselook_limit_up != 0) limit_up = fminf(fmaxf(g_settings.mouselook_limit_up, 1.0f), PITCH_LIMIT);
+    if (g_settings.mouselook_limit_down != 0)
+        limit_down = fminf(fmaxf(g_settings.mouselook_limit_down, -PITCH_LIMIT), -1.0f);
     LOG("mouselook: camera hook ready, used while native_mouse_camera is on\n");
 }

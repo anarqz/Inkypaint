@@ -972,6 +972,224 @@ setting HID trace
     words Off|On
     help 1 = logs the game's calls to the controllers' service as they change (the motion sensors' settings, at rest
     help or not), and player 1's motion samples around each change of its buttons or sticks
+setting KBM trace
+    key kbm_trace
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = logs each change of the buttons that the keyboard and mouse press, and whether a menu of the game is up
+setting Mouselook trace
+    key mouselook_trace
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = logs the camera's pitch and the game's camera fields every 20 updates while native_mouse_camera turns
+    help the camera
+setting Mouselook limit up
+    key mouselook_up
+    float 0 90
+    default 0
+    startup
+    help The highest pitch native_mouse_camera turns the camera to, in degrees, from 1. 0 = the hook's own limit
+setting Mouselook limit down
+    key mouselook_down
+    float -90 0
+    default 0
+    startup
+    help The lowest pitch native_mouse_camera turns the camera to, in degrees, to -1. 0 = the hook's own limit
+setting Frame trace
+    key frame_trace
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = installs the frame graph's hooks (inkypaint, Splatoon 3 11.3.0) and logs each frame's jobs and steps,
+    help with Smooth motion on or off
+setting Render rate
+    key render_hz
+    int 0 240
+    default 0
+    startup
+    words FPS limit|# Hz
+    help Smooth motion's frames a second, from 60 to 240, in place of the one the FPS limit gives. 0 = the FPS limit's.
+    help A rate of 60 to 240 turns Smooth motion on
+setting Camera interpolation
+    key camera_interpolation
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 0 = Smooth motion draws the camera of the last step, to compare with the interpolated camera
+setting Frame alternation kept
+    key frame_keep_alternation
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help For a bisection: 1 = Smooth motion keeps the framework's half-rate render alternation and its vblank wait
+setting Frame gate off
+    key frame_no_gate
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help For a bisection: 1 = the simulation runs on each frame Smooth motion draws, so the game runs fast. For
+    help looking only
+setting Plaza at 60
+    key frame_plaza60
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 0 = Smooth motion leaves the plaza's own frame rate
+setting Frame graphics hold off
+    key frame_no_gfx_hold
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help For a bisection: 1 = GameGfx's visual-time counter advances on each frame Smooth motion draws
+setting Frame gate allowed
+    key frame_gate_allow
+    text 256
+    default ""
+    startup
+    help For a bisection: the gated jobs, a comma between two, that run on each frame Smooth motion draws. Empty:
+    help none
+setting Frame gate extra
+    key frame_gate_extra
+    text 256
+    default ""
+    startup
+    help For a bisection: more jobs, a comma between two, that Smooth motion gates to the game's steps. Empty: none
+setting Frame step limit
+    key frame_max_steps
+    int 0 INT_MAX
+    default 0
+    startup
+    words No limit|#
+    help For a bisection: the most simulation steps Smooth motion runs in a frame. 0 = no limit
+setting Logic rate
+    key frame_logic_hz
+    int 0 59
+    default 0
+    startup
+    words 60|# Hz
+    help For a test: the game's clock runs at this many steps a second under Smooth motion (slow motion), from 1 to
+    help 59. 0 = 60
+setting Actor render
+    key frame_actor_render
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = Smooth motion runs the actors' frame setup on each frame it draws, with the actors' stateful callbacks
+    help at 60 Hz
+setting Model interpolation
+    key frame_model_interp
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = Smooth motion interpolates the models' world transforms between steps, so characters move smoothly.
+    help Off by default: the player's hair then trailed the head while it moved, as the hair is simulated from the
+    help step's pose
+setting Animation advance
+    key frame_anim_advance
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = under Smooth motion, animations advance by the game time each frame shows
+setting Call trace
+    key call_trace
+    text 32
+    default ""
+    startup
+    help The seconds after which the call trace (inkypaint, Splatoon 3 11.3.0) starts to count the game's calls
+    help between functions. Empty: no trace
+setting Call trace direct
+    key call_trace_direct
+    text 1024
+    default ""
+    startup
+    help With the call trace: the code ranges (hex lo-hi, a comma between two) that are compiled again so that their
+    help direct calls are counted too. Empty: none
+setting Call trace range
+    key call_trace_range
+    text 1024
+    default ""
+    startup
+    help With the call trace: the code ranges (hex lo-hi, a comma between two) whose functions it counts. Empty: all
+setting Call trace objects
+    key call_trace_objects
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help With the call trace: 1 = counts the calls for each object they are made on
+setting Pass dump
+    key rt_dump
+    text 1024
+    default ""
+    startup
+    help A folder that receives the passes of one frame as pictures, with an index.txt (vk/rtdump.c). Empty: none
+setting Pass dump frame
+    key rt_dump_at
+    text 32
+    default ""
+    startup
+    help The frame whose passes Pass dump writes. Empty: frame 1500. With a trigger, the frames to wait after it
+setting Pass dump target
+    key rt_dump_target
+    text 64
+    default ""
+    startup
+    help A trigger for Pass dump: the frame that first draws to this render target, as WxH[:format], or its GPU
+    help address in hex. Empty: none
+setting Pass dump shader
+    key rt_dump_shader
+    text 32
+    default ""
+    startup
+    help A trigger for Pass dump: the frame that first draws with this shader's hash, in hex. Empty: none
+setting Pass dump split
+    key rt_dump_split
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = Pass dump writes a picture after each draw of a pass, not only at the pass's end
+setting Pass dump fill
+    key rt_dump_fill
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = Pass dump fills each target with one color before the frame, so what a pass leaves unwritten shows
+setting Pass dump textures
+    key rt_dump_tex
+    text 256
+    default ""
+    startup
+    help The textures Pass dump writes too, a comma between two: cube for the cube maps, then f and a VkFormat for the
+    help first 8 of that format at least 256 wide, then up to 8 texture addresses in hex. Empty: none
+setting Structured reconvergence
+    key structured_reconvergence
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = on MoltenVK, programs whose lanes must reconverge are written structured, as MoltenVK reconverges at
+    help merges. 0 keeps their loops, to compare
+setting Tensor multiplies
+    key nx2_tensor
+    text 16
+    default ""
+    startup
+    help How the Ampere shader bridge takes a program's tensor core matrix multiplies (HMMA): empty refuses the
+    help program, which can take minutes to compile emulated. emulate emulates them, stub keeps the rest of the
+    help program and makes each D = C
 setting Shader captures
     key diag
     int 0 1

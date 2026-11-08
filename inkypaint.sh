@@ -299,7 +299,7 @@ do_rtdump() {
     local out="$LOCAL/rtdump-$(stamp)"; mkdir -p "$out"
     local secs=$(( at / 60 + 20 ))
     say "frame $at's $([ $split = 1 ] && echo draws || echo passes) into local/$(basename "$out"), a $secs s run"
-    SNX_RT_DUMP="$out" SNX_RT_DUMP_AT="$at" SNX_RT_DUMP_SPLIT=$split SNX_RT_DUMP_FILL=$fill SNX_RT_DUMP_TEX="$tex" do_run "$secs" || return 1
+    do_run "$secs" --rt_dump="$out" --rt_dump_at="$at" --rt_dump_split=$split --rt_dump_fill=$fill --rt_dump_tex="$tex" || return 1
     local n=0
     for f in "$out"/*.ppm; do
         [ -f "$f" ] || continue
@@ -335,7 +335,7 @@ do_capture() {
     METAL_CAPTURE_ENABLED=1 do_run 0 "$@"
 }
 
-# Which change brings the plaza's horizontal line: four runs, the frame-rate experiment (INKYPAINT_RENDER_HZ=120) off
+# Which change brings the plaza's horizontal line: four runs, the frame-rate experiment (render_hz=120) off
 # and on, each with the display adaptation off and on. Play each into the plaza, look, close the window, and answer
 # whether the line was there. The answers and the game logs go to logs/seamtest-<time>/
 do_sample() {
@@ -364,8 +364,8 @@ do_seamtest() {
             n=$((n + 1))
             local name="run$n-interp-$hz-adapt$adapt"
             say "seamtest $n/4: frame-rate experiment $hz, adapt_aspect=$adapt. Go to the plaza, look for the line, then close the window"
-            ( cd "$GAME_DIR" && if [ "$hz" = off ]; then unset INKYPAINT_RENDER_HZ; else export INKYPAINT_RENDER_HZ=$hz; fi
-              SDL_VULKAN_LIBRARY="$mvk" MVK_CONFIG_LOG_LEVEL=2 "./$GAME_ID" --adapt_aspect=$adapt --shot="$out/$name" "$@" ) \
+            local rate=0; [ "$hz" = off ] || rate=$hz
+            ( cd "$GAME_DIR" && SDL_VULKAN_LIBRARY="$mvk" MVK_CONFIG_LOG_LEVEL=2 "./$GAME_ID" --render_hz=$rate --adapt_aspect=$adapt --shot="$out/$name" "$@" ) \
                 > "$out/$name.txt" 2>&1
             [ -f "$GAME_DIR/$GAME_ID.log" ] && cp "$GAME_DIR/$GAME_ID.log" "$out/$name.log"
             local answer=""
@@ -378,19 +378,19 @@ do_seamtest() {
 }
 
 # The frame-rate experiment's parts, one left native per run, to find which brings the line. Each run has the
-# experiment on (INKYPAINT_RENDER_HZ=120) with one switch: answers and logs in logs/seamparts-<time>/
+# experiment on (render_hz=120) with one switch: answers and logs in logs/seamparts-<time>/
 do_seamparts() {
     local out="$LOGS/seamparts-$(stamp)"; mkdir -p "$out"
     local mvk; mvk=$(mvk_dylib)
     [ -x "$GAME_DIR/$GAME_ID" ] || die "not prepared yet: ./inkypaint.sh prepare"
     local n=0 part
-    for part in INKYPAINT_KEEP_ALTERNATION=1 INKYPAINT_CAMERA_COMPARE=off INKYPAINT_NO_GFX_HOLD=1 INKYPAINT_NO_GATE=1; do
+    for part in frame_keep_alternation=1 camera_interpolation=0 frame_no_gfx_hold=1 frame_no_gate=1; do
         n=$((n + 1))
         local name="run$n-${part%%=*}"
         say "seamparts $n/4: experiment on with $part. Go to the plaza, look for the line, then close the window"
-        [ "$part" = INKYPAINT_NO_GATE=1 ] && say "(this one runs the game faster than normal: that's expected, only look at the line)"
-        ( cd "$GAME_DIR" && env INKYPAINT_RENDER_HZ=120 "$part" SDL_VULKAN_LIBRARY="$mvk" MVK_CONFIG_LOG_LEVEL=2 \
-              "./$GAME_ID" --shot="$out/$name" "$@" ) > "$out/$name.txt" 2>&1
+        [ "$part" = frame_no_gate=1 ] && say "(this one runs the game faster than normal: that's expected, only look at the line)"
+        ( cd "$GAME_DIR" && SDL_VULKAN_LIBRARY="$mvk" MVK_CONFIG_LOG_LEVEL=2 \
+              "./$GAME_ID" --render_hz=120 "--$part" --shot="$out/$name" "$@" ) > "$out/$name.txt" 2>&1
         [ -f "$GAME_DIR/$GAME_ID.log" ] && cp "$GAME_DIR/$GAME_ID.log" "$out/$name.log"
         local answer=""
         read -r -p "Did you see the horizontal line in run $n ($part)? [y/n/unsure] " answer
@@ -401,7 +401,7 @@ do_seamparts() {
 }
 
 # Which of the jobs the experiment holds back on an extra frame brings the flash: four runs, each letting one group
-# of them run on every frame anyway (INKYPAINT_GATE_ALLOW). Answers and logs in logs/seamjobs-<time>/
+# of them run on every frame anyway (frame_gate_allow). Answers and logs in logs/seamjobs-<time>/
 do_seamjobs() {
     local out="$LOGS/seamjobs-$(stamp)"; mkdir -p "$out"
     local mvk; mvk=$(mvk_dylib)
@@ -417,8 +417,8 @@ do_seamjobs() {
         n=$((n + 1))
         local label=${g%%:*} jobs=${g#*:}
         say "seamjobs $n/4: the $label jobs run on every frame ($jobs). Go to the plaza, watch for the flash, then close the window"
-        ( cd "$GAME_DIR" && env INKYPAINT_RENDER_HZ=120 INKYPAINT_GATE_ALLOW="$jobs" SDL_VULKAN_LIBRARY="$mvk" \
-              MVK_CONFIG_LOG_LEVEL=2 "./$GAME_ID" --shot="$out/run$n-$label" "$@" ) > "$out/run$n-$label.txt" 2>&1
+        ( cd "$GAME_DIR" && SDL_VULKAN_LIBRARY="$mvk" \
+              MVK_CONFIG_LOG_LEVEL=2 "./$GAME_ID" --render_hz=120 --frame_gate_allow="$jobs" --shot="$out/run$n-$label" "$@" ) > "$out/run$n-$label.txt" 2>&1
         [ -f "$GAME_DIR/$GAME_ID.log" ] && cp "$GAME_DIR/$GAME_ID.log" "$out/run$n-$label.log"
         local answer=""
         read -r -p "Did the flash happen in run $n ($label)? [y/n/unsure] " answer
@@ -436,18 +436,18 @@ do_seamsteps() {
     local mvk; mvk=$(mvk_dylib)
     [ -x "$GAME_DIR/$GAME_ID" ] || die "not prepared yet: ./inkypaint.sh prepare"
     local runs=(
-        "nothing-held|INKYPAINT_GATE_ALLOW=*"
-        "one-step|INKYPAINT_MAX_STEPS=1"
-        "actor-render-held|INKYPAINT_GATE_EXTRA=RunBaseProc,StartBaseProc,ActorAIGroupMgr::Job,ActorAIGroupMgr::SetupJob,EntryJobsBgGraphics"
-        "core-sim-runs|INKYPAINT_GATE_ALLOW=Actor,Physics,GamePhysics,GameFrame,GameNet,GameNet:Send,Controller,ControllerCheck,Sound,SplSound,Rail,GraphRailMgr,NavMeshSystem,SplGroupAI,Blackboard,LuaModule,Tool,DenguModule,Rumble,GameRumble"
+        "nothing-held|frame_gate_allow=*"
+        "one-step|frame_max_steps=1"
+        "actor-render-held|frame_gate_extra=RunBaseProc,StartBaseProc,ActorAIGroupMgr::Job,ActorAIGroupMgr::SetupJob,EntryJobsBgGraphics"
+        "core-sim-runs|frame_gate_allow=Actor,Physics,GamePhysics,GameFrame,GameNet,GameNet:Send,Controller,ControllerCheck,Sound,SplSound,Rail,GraphRailMgr,NavMeshSystem,SplGroupAI,Blackboard,LuaModule,Tool,DenguModule,Rumble,GameRumble"
     )
     local n=0 r
     for r in "${runs[@]}"; do
         n=$((n + 1))
         local label=${r%%|*} setting=${r#*|}
         say "seamsteps $n/4 ($label): experiment on with $setting. Go to the plaza, watch for the flash, then close the window"
-        ( cd "$GAME_DIR" && env INKYPAINT_RENDER_HZ=120 "$setting" SDL_VULKAN_LIBRARY="$mvk" MVK_CONFIG_LOG_LEVEL=2 \
-              "./$GAME_ID" --shot="$out/run$n-$label" "$@" ) > "$out/run$n-$label.txt" 2>&1
+        ( cd "$GAME_DIR" && SDL_VULKAN_LIBRARY="$mvk" MVK_CONFIG_LOG_LEVEL=2 \
+              "./$GAME_ID" --render_hz=120 "--$setting" --shot="$out/run$n-$label" "$@" ) > "$out/run$n-$label.txt" 2>&1
         [ -f "$GAME_DIR/$GAME_ID.log" ] && cp "$GAME_DIR/$GAME_ID.log" "$out/run$n-$label.log"
         local answer=""
         read -r -p "Did the flash happen in run $n ($label)? [y/n/unsure] " answer
@@ -457,7 +457,7 @@ do_seamsteps() {
     cat "$out/results.txt"
 }
 
-# One run per "label|ENV=VALUE" argument, the experiment on (INKYPAINT_RENDER_HZ=120) plus that setting: watch the
+# One run per "label|key=value" argument, the experiment on (render_hz=120) plus that setting: watch the
 # plaza for the flash and answer. With no arguments, the core simulation jobs that stop the flash, split in four.
 # Answers and logs in logs/seamallow-<time>/
 do_seamallow() {
@@ -466,18 +466,18 @@ do_seamallow() {
     [ -x "$GAME_DIR/$GAME_ID" ] || die "not prepared yet: ./inkypaint.sh prepare"
     local runs=("$@")
     [ ${#runs[@]} -gt 0 ] || runs=(
-        "actor|INKYPAINT_GATE_ALLOW=Actor"
-        "physics|INKYPAINT_GATE_ALLOW=Physics,GamePhysics"
-        "frame-net-input|INKYPAINT_GATE_ALLOW=GameFrame,GameNet,GameNet:Send,Controller,ControllerCheck"
-        "the-rest|INKYPAINT_GATE_ALLOW=Sound,SplSound,Rail,GraphRailMgr,NavMeshSystem,SplGroupAI,Blackboard,LuaModule,Tool,DenguModule,Rumble,GameRumble"
+        "actor|frame_gate_allow=Actor"
+        "physics|frame_gate_allow=Physics,GamePhysics"
+        "frame-net-input|frame_gate_allow=GameFrame,GameNet,GameNet:Send,Controller,ControllerCheck"
+        "the-rest|frame_gate_allow=Sound,SplSound,Rail,GraphRailMgr,NavMeshSystem,SplGroupAI,Blackboard,LuaModule,Tool,DenguModule,Rumble,GameRumble"
     )
     local n=0 r
     for r in "${runs[@]}"; do
         n=$((n + 1))
         local label=${r%%|*} setting=${r#*|}
         say "seamallow $n/${#runs[@]} ($label): experiment on with $setting. Go to the plaza, watch for the flash, then close the window"
-        ( cd "$GAME_DIR" && env INKYPAINT_RENDER_HZ=120 "$setting" SDL_VULKAN_LIBRARY="$mvk" MVK_CONFIG_LOG_LEVEL=2 \
-              "./$GAME_ID" --shot="$out/run$n-$label" ) > "$out/run$n-$label.txt" 2>&1
+        ( cd "$GAME_DIR" && SDL_VULKAN_LIBRARY="$mvk" MVK_CONFIG_LOG_LEVEL=2 \
+              "./$GAME_ID" --render_hz=120 "--$setting" --shot="$out/run$n-$label" ) > "$out/run$n-$label.txt" 2>&1
         [ -f "$GAME_DIR/$GAME_ID.log" ] && cp "$GAME_DIR/$GAME_ID.log" "$out/run$n-$label.log"
         local answer=""
         read -r -p "Did the flash happen in run $n ($label)? [y/n/unsure] " answer

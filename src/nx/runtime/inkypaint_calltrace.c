@@ -14,6 +14,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/hle/hle.h"
 #include "nx/memory/mem.h"
+#include "snx_settings.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,12 +164,12 @@ static u64 recompile_range(u64 lo, u64 hi) {
     return n;
 }
 void inkypaint_calltrace_init(void) {
-    const char* at = getenv("INKYPAINT_CALL_TRACE");
-    const char* direct = getenv("INKYPAINT_CALL_TRACE_DIRECT");
-    const char* ranges = getenv("INKYPAINT_CALL_TRACE_RANGE");
+    const char* at = g_settings.call_trace;
+    const char* direct = g_settings.call_trace_direct;
+    const char* ranges = g_settings.call_trace_range;
     u64 slots = (g_code_hi - g_code_lo) / 4, wrapped = 0, recompiled = 0;
-    if (!at || !*at || inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_TITLE_ID) return;
-    g_trace.by_object = getenv("INKYPAINT_CALL_TRACE_OBJECTS") != NULL;
+    if (!*at || inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_TITLE_ID) return;
+    g_trace.by_object = g_settings.call_trace_objects;
     g_trace.edges = calloc(EDGE_SLOTS, sizeof *g_trace.edges);
     if (!g_trace.edges) fatal("calltrace: out of memory");
     g_trace.start_ns = strtoull(at, NULL, 10) * 1000000000ull;
