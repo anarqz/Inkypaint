@@ -152,6 +152,9 @@ int plat_alias_unmap(u8* p, u64 size);
    tracking registers it, as userfaultfd refuses a driver's mapping: the caller keeps it from the scans. Linux and
    Android; -1 elsewhere */
 int plat_vm_map_fd(u8* p, u64 size, int fd, u64 off);
+/* whether the CPU can map [off, off + size) of the file fd (a GPU memory object's dma-buf): a driver can export a
+   dma-buf whose mmap it refuses (EINVAL), or takes only from its start. Linux and Android; 0 elsewhere */
+int plat_vm_fd_mappable(int fd, u64 off, u64 size);
 void plat_vm_fd_close(int fd);
 /* copies between host memory and the pool: 0, or -1 */
 int plat_alias_write(u64 off, const void* src, u64 size);

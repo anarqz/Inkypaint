@@ -177,6 +177,7 @@ typedef struct {
     View* view; /* sorted by dst */
     u32 nview, capview;
     int can_view;   /* and exports a chunk as a dma-buf, which a view maps */
+    int view_probed; /* the first chunk's dma-buf mapped by the CPU once, can_view cleared if it can't be */
     int can_place;  /* the device maps memory where it is told, and gives the address back reserved */
     int placed;     /* on: the windows committed whole are chunks (vk_uma_placed) */
     u32 place_type; /* the memory type of the chunks: host-visible and coherent, cached where it can be */
@@ -536,6 +537,7 @@ static void chunk_reap(void) {
             pm_unlock(&g_uma.lk);
         }
 }
+static int chunk_fd(Chunk* c);
 /* GPU memory for the window at cpu, mapped there over the reservation: 0 when the driver refuses */
 static int chunk_make(Chunk* c, u64 cpu) {
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -584,6 +586,17 @@ static int chunk_make(Chunk* c, u64 cpu) {
         plat_alias_unmap(GP(cpu), MEM_PLACED); /* the reservation again, whatever a failed map left there */
         chunk_destroy(c);
         return 0;
+    }
+    /* A driver that exports the dma-buf can still refuse the CPU's mmap of it past its start, which a view of a
+       piece of a chunk needs (NVIDIA's 615 gives EINVAL there and maps offset 0): then each view is a copy, and
+       vk_uma_can_view says so before one is tried */
+    if (g_uma.can_view && !g_uma.view_probed) {
+        int fd = chunk_fd(c);
+        g_uma.view_probed = 1;
+        if (fd < 0 || !plat_vm_fd_mappable(fd, 0x10000, 0x1000)) {
+            g_uma.can_view = 0;
+            LOG("vulkan: the driver's dma-bufs of GPU memory cannot be mapped by the CPU: views of it are copies\n");
+        }
     }
     return 1;
 }

@@ -1388,6 +1388,12 @@ int plat_vm_map_fd(u8* p, u64 size, int fd, u64 off) {
     wp_let(p, size, WP_MAPPED, !r);
     return r ? -1 : 0;
 }
+int plat_vm_fd_mappable(int fd, u64 off, u64 size) {
+    void* p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)off);
+    if (p == MAP_FAILED) return 0;
+    munmap(p, (size_t)size);
+    return 1;
+}
 void plat_vm_fd_close(int fd) {
     if (fd >= 0) close(fd);
 }
