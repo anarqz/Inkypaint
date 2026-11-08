@@ -50,6 +50,9 @@
     X(BsdFd, (h).bsd.bsds[0].fd[0])                                                                                    \
     X(Mm, (h).misc.mms[0])                                                                                             \
     X(NfcUser, (h).misc.nfc_users[0])                                                                                  \
+    X(BcatFile, (h).misc.bcat_files[0])                                                                                \
+    X(SnxNetInterface, (h).bsd.lan[0])                                                                                 \
+    X(ssl_builtin_slot, (h).ssl.builtin[0])                                                                            \
     X(NvMapH, (h).nvdrv.nvh[0])                                                                                        \
     X(NvEventTable, (h).nvdrv.ctrl_evt[0])                                                                             \
     X(NvFile, (h).nvdrv.nvf[0])                                                                                        \
