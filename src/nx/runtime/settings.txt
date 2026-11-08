@@ -578,7 +578,8 @@ setting Show controls
     key controls
     int 0 1
     default 0
-    default-if SNX_TOUCH_DEVICE 1
+    default-if __ANDROID__ 1
+    default-if SNX_IOS 1
     set vpad_on_set
     words Off|On
     help The on-screen controls: 1 = shown, 0 = hidden. The game's menu (Back, Home or F2) sets them
@@ -665,7 +666,7 @@ setting Device motion
     key device_motion
     int 0 1
     default 0
-    default-if __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ 1
+    default-if SNX_IOS 1
     words Off|On
     help Use the phone's accelerometer and gyroscope for player 1 when no physical controller is connected.
     help The game's own motion controls must also be enabled.
