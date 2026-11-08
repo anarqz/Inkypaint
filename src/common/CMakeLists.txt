@@ -32,6 +32,9 @@ endif()
 
 # snx_demangle (utilities/demangle.h): C++ names through the C++ runtime's demangler, for the log summary. C, but what
 # links it links the C++ runtime (LINKER_LANGUAGE CXX)
+# cJSON, which GRID0+ (hle) and its test parse the server's answers with
+add_library(snx_cjson STATIC third_party/cjson/cJSON.c)
+snx_quiet(snx_cjson)
 add_library(snx_demangle STATIC utilities/demangle.c)
 set_target_properties(snx_demangle PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_compile_options(snx_demangle PRIVATE -pedantic-errors -Wall -Wextra -Werror -Werror=missing-prototypes)
