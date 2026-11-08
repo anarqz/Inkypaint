@@ -1,18 +1,21 @@
 # inkypaint (a ScarletNX fork)
 
 inkypaint is a static recompilation port of Splatoon 3, one build of it: the base game `0100C2500FC20000` with the
-11.3.0 update (`v2752512`). It is a fork of ScarletNX, a Linux-first static recompiler for Switch games: ARM64 code is
-translated to LLVM IR and compiled into a game module (`recompiled/<id>/<id>_code.so`, by title ID), and the runtime
-in `src/nx/` emulates the OS (kernel, IPC, services) and the GPU (Maxwell command buffers and shaders, drawn with
-Vulkan). The first target is macOS on Apple silicon (MoltenVK), then Windows and Linux. `README.md` has setup,
-`ROADMAP-INKYPAINT.md` inkypaint's plan, `docs/ROADMAP.md` upstream's, `docs/ARCHITECTURE.md` how the parts fit.
-This file holds the rules sessions get wrong and points to the skills that carry the procedures.
+11.3.0 update (`v2752512`). It is a fork of ScarletNX, a Linux-first static recompiler for Switch games. The
+recompiler translates ARM64 code to LLVM IR and compiles it into a game module (`recompiled/<id>/<id>_code.so`, by
+title ID). The runtime in `src/nx/` emulates the OS (kernel, IPC, services) and the GPU. The GPU part takes Maxwell
+command buffers and shaders, and draws them with Vulkan.
+
+The first target is macOS on Apple silicon (MoltenVK), then
+Windows and Linux. `README.md` has setup, `ROADMAP-INKYPAINT.md` inkypaint's plan, `docs/ROADMAP.md` upstream's plan,
+and `docs/ARCHITECTURE.md` how the parts fit. This file holds the rules that sessions get wrong, and it points to the
+skills that hold the procedures.
 
 ## inkypaint specifics
 
-- The 3DS, Vita, GBA and Linux ABI drivers are gone. `upstream` is ScarletNX (`git fetch upstream && git merge
-  upstream/main`): keep changes to shared runtime files small and local so merges stay easy, and put inkypaint's own
-  code in files of its own (`src/nx/runtime/driver/inkypaint.c`).
+- This fork has no 3DS, Vita, GBA or Linux ABI driver. `upstream` is ScarletNX (`git fetch upstream && git merge
+  upstream/main`). Keep changes to shared runtime files small and local, so that merges stay easy. Put the own code
+  of inkypaint in files of its own (`src/nx/runtime/driver/inkypaint.c`).
 - The Splatoon-only gate lives in the driver (`inkypaint.c`). Runtime fixes still follow "find the mechanism":
   a fix explains what the game expects, even though only one game runs. Tests set `INKYPAINT_ANY_TITLE=1`.
 - The user's Mac has 8 GB of memory. Recompiles run with few jobs (`inkypaint.sh`, `INKY_JOBS`).
@@ -30,26 +33,28 @@ This file holds the rules sessions get wrong and points to the skills that carry
   `recompiled/` (code, data, saves, logs) and shader or texture dumps stay local. Commit messages and docs can quote
   addresses, symbol names and short disassembly, but never extracted files. `.claude/hooks/guard.py` blocks the
   obvious ways.
-- **A build is not a test.** A runtime change is verified by running the game (`snx-run` skill) through the scene
-  it affects, and the commit says what was run. A change meant to fix a crash is run enough times to show the crash
-  is gone. A single passing run is insufficient for an intermittent crash.
+- **A build is not a test.** To verify a runtime change, run the game (`snx-run` skill) through the scene that the
+  change affects. The commit says what you ran. Run a fix for a crash enough times to show that the crash stopped.
+  One run that passes is not sufficient for an intermittent crash.
 - **Find the mechanism.** A fix explains why the game does what it does: what the game or SDK code expects
-  (`tools/disasm.py`), and what the runtime gave it instead. No timing tweaks or retries. Syncpoints above 127 "worked" for a whole session while overwriting the game's heap.
-- **Licensing.** ScarletNX is GPL-3.0-or-later (`LICENSE`). A new file starts with
-  `SPDX-License-Identifier: GPL-3.0-or-later` and the project's copyright line. Code under GPL-3.0,
-  GPL-2.0-or-later (yuzu, suyu, sudachi, Citron, Eden), LGPL, MIT, BSD, ISC, zlib or Apache 2.0 can be ported,
-  keeping its copyright lines and naming where it came from (Ryujinx is MIT), and is listed in `docs/CREDITS.md`.
-  GPL-2.0-only code can't be. Switchbrew and the SDK's own behavior, read from the disassembly, are the primary
-  references, with Atmosphère (Mesosphère's kernel, Stratosphère's services) as the reference for how Horizon
-  behaves. It is GPL-2.0-only, so it is read, never ported.
-- **GPU work stays on the GPU.** Swizzling, deswizzling, format conversion and decoding of surfaces run as compute
-  shaders (`docs/BLOCKLINEAR.md`), with no CPU fallback. The CPU copies guest memory to and from staging in whole
-  ranges and nothing more. Never read GPU or PCIe-mapped memory from the CPU: a readback is the last resort, for
-  bytes the guest's CPU must see, and it reads host-cached memory the GPU copied into.
-- **Test-only code lives in `tests/`.** `src/` holds what ScarletNX's programs build and ship. A CPU reference the
-  GPU's output is checked against, a decoder or a helper that only tests compile goes in `tests/support/` (the CPU
-  decoders of ASTC, ETC2 and BCn, the `*_ref.c` engine references, the NVN decoders), with its declarations in a
-  header beside it, never in a runtime header. Tests include it as `"support/name.h"`.
+  (`tools/disasm.py`), and what the runtime gave it instead. Do not use changes of time or retries. Syncpoints above
+  127 "worked" for a whole session, and all that time they wrote over the heap of the game.
+- **Licenses.** ScarletNX is GPL-3.0-or-later (`LICENSE`). A new file starts with
+  `SPDX-License-Identifier: GPL-3.0-or-later` and the copyright line of the project. You can port code under
+  GPL-3.0, GPL-2.0-or-later (yuzu, suyu, sudachi, Citron, Eden), LGPL, MIT, BSD, ISC, zlib or Apache 2.0. Keep its
+  copyright lines, name where it came from (Ryujinx is MIT), and list it in `docs/CREDITS.md`. You cannot port
+  GPL-2.0-only code.
+- **References.** The primary references are Switchbrew and the behavior of the SDK, from its disassembly. For
+  how Horizon behaves, the reference is Atmosphère (the kernel of Mesosphère, the services of Stratosphère). It is
+  GPL-2.0-only, so read it and never port it.
+- **GPU work stays on the GPU.** Compute shaders do the swizzles, deswizzles, format conversions and decodes of
+  surfaces (`docs/BLOCKLINEAR.md`), with no CPU fallback. The CPU copies guest memory to and from staging in whole
+  ranges and nothing more. Never read GPU or PCIe-mapped memory from the CPU. A readback is the last resort, for
+  bytes that the CPU of the guest must see. It reads host-cached memory that the GPU copied into.
+- **Test-only code lives in `tests/`.** `src/` holds what the programs of ScarletNX build and ship. Some code only
+  tests compile: a CPU reference for the output of the GPU, a decoder or a helper. Put it in `tests/support/`, with
+  its declarations in a header beside it, never in a runtime header. Examples are the CPU decoders of ASTC, ETC2 and
+  BCn, the `*_ref.c` engine references and the NVN decoders. Tests include it as `"support/name.h"`.
 - Ask only real decisions. When the next step is obvious, take it.
 
 ## Environment
@@ -113,21 +118,148 @@ each game.
 
 ## Where things are
 
-| Area | Files |
-| --- | --- |
-| C99 host driver (`src/nx/runtime/driver/`) | `driver.c` (dispatch), `extract.c` (XCI/NSP), `recompile.c` (AOT workflow/data), `toolchain.c` (runtime deploy build); `src/nx/loader/loader.c` (NSO/NRO, metadata), `src/common/cpu/recompiler/codegen.c` (functions) + `src/common/cpu/aarch64/a64_decoder.c` (the generated decoder, from `decode/`), `src/common/utilities/common.c` (host APIs); the LLVM backend: `src/common/cpu/recompiler/llvm/` (IR emitters ported from QEMU, ELF/COFF/Mach-O linkers, `rtlib.c`, `code_loader.c` loading objects into an in-process code arena, `gdb_jit.c` handing them to GDB under the `gdb_jit` setting, `jit_service.c` compiling missed guest code at run time) + `src/nx/loader/module_llvm.c` |
-| Generated-code ABI | `src/common/cpu/aarch64/`: `cpu.h` (with `SNX_ABI`), `cpu_helpers.c` (compiled into each game module, with the topic files it includes from `helpers/`: `fp.c`, `fp_arithmetic.c`, `integer.c`, `crypto.c`, `vector.c`) |
-| The recompiler as a library (`docs/LIBRARY.md`, #171) | `src/common/cpu/recompiler/snx_recompiler.h` (the interface), `library.c` (code in memory through the LLVM backend and `llvm/link.c`, a small descriptor instead of the NX `SnxModule`, loaded from memory), `CMakeLists.txt` (`scarletnx-recompiler`, one archive of the backend's objects, installed with a CMake package), `tests/recompiler_library.c` |
-| 32-bit games (A32/Thumb) | `src/common/cpu/arm/` (the block compiler, `README.md`; `rt_helpers.c`, what blocks leave to the backend), `src/nx/loader/module_arm.c` (block discovery, the `SnxArmModule`), `src/nx/runtime/arm.c` (thread loop, block tables, run-time compiles and hints, the NX `SnxArmRt`), `snx_svc32` in `hle/svc/svc.c` (the 32-bit SVC registers, generated from `hos.svc`), `mem_layout32` in `memory/mem.c`; `tests/nx_arm32_smoke.py` runs a synthetic one |
-| Startup | `src/nx/runtime/`: `main.c` (startup, loading the game module, the shader loading screen before the game's first thread: `prepare_wait`), `options.c` (the .ini), `settings.txt` (every setting, the game's, the launcher's and the recompiler's: `tools/settingsgen` generates `snx_settings.h`, `struct Settings` and `g_settings`, member names from the settings' names, and their tables, with LLVM's passes and options filled in from the LLVM built against; `cmake/settings.cmake`), `ini.c` (reading and writing a table's settings), `clock.c` (guest time), `rtapi.c` (what the game module calls), `crash.c`, `present.c` (vi's present and the frame pacing), `loader.c` (with `loader_segments`, the executables' segments for the shader pass), `entry.c`, `startup.c` (switches parsed before loading), `gdbstub.c`, `guest_jit.c` (the runtime JIT's NX side) |
-| Kernel and memory | `src/nx/hle/kernel/`: `kernel.c` (handles, waits, events), `thread.c` (threads, the per-core lock), `sync.c` (mutexes, condition variables, address arbitration, WaitSynchronization), `debug.c` (backtraces, dumps), `ipc.c` (HIPC/CMIF parsing and replies, sessions, domains, the service registry); `src/nx/hle/svc/`: `svc.c` (the SVC handlers, `svc_<Name>`), `hos.svc` (Eden's SVC declarations: `tools/svcgen` generates each SVC's registers in both ABIs and the tables by number, which the NX modules call through `RtAPI.svcs`), `svc_mem.c` (memory SVCs, GetInfo); `src/nx/memory/mem.c`, `own.c` (guest memory the GPU owns, trapped until the CPU touches it: `docs/GPU_OWNERSHIP.md`) |
-| IPC interfaces | Every service interface is declared in a `.swipc` file beside its C file (SwIPC's language, `docs/IPC.md`). `tools/swipc/swipc.c` (C99) generates the dispatchers into the build folder (`snx_swipc` in `cmake/swipc.cmake`, the list in `src/nx/CMakeLists.txt`). A service's C file includes its generated `.swipc.inc` and defines one static handler per command that isn't a `@stub`, `nn_ns_IFoo_Command(SvcObj* self, args..., outs...)`. A new command goes in the `.swipc` file first |
-| Services | `src/nx/hle/services/`: one file per service family (`sm.c`, `am.c`, `set.c`, `time.c`, `acc.c`, `audio.c` (hwopus decodes with FFmpeg), `misc.c` for the small ones, `services.c` registers them), `audren.c` (the audio renderer's update), `pl.c` (shared fonts), `hid.c`, `vi.c`, `ldr.c`, `network/` (bsd, nifm, dns), `nvdrv.c` (nvhost devices, syncpoints); `src/nx/hle/filesystem/` (`fs.c`, `fs_tree.c`) |
-| GPU | `src/nx/gpu/`: `gpu.c` (GPFIFO, the GPU thread), `maxwell/` (`engines.c` 3D engine methods, `mme.c` macros, `compute.c`, `fermi2d.c`, `dma.c` (both hand their copies to the renderer; their CPU references, which the tests hold the GPU to, are `tests/support/fermi2d_ref.c` and `dma_ref.c`), `maxwell3d.c`, `write_pages.c`: the last GPU-side write to each page), `renderer.h` (the `Renderer` table for Vulkan, `g_renderer`), `renderer.c` (shared renderer state), `shader/` (Maxwell to SPIR-V: `shader.c` handles program hashing and flow, `decode.c` the decoder, its matcher generated from `maxwell_opcodes.def` by `tools/shaderdec`, `spirv_translate.c` and `spirv_compute.c` emit stages through `src/common/utilities/spirv_emit.c`, `corpus.c` records shaders, `shipped.c` finds the programs a game ships in its files and executables), `shipped_pass.c` (the walk over those files and executables that hands each program to the renderer), `texture/` (`depth.c`: packed depth/stencil texels; `blocklinear.comp` deswizzles and swizzles on the GPU, `texconv.comp` converts formats the host can't take, `docs/BLOCKLINEAR.md`), `nvn_trace.c` (`nvn_trace`: the NVN functions a game resolves and calls); `tests/support/nvn_control.c` and `nvn_command_gap.c` decode NVN's macro calls and Maxwell methods' write effects, built into their tests (`docs/NVN_HLE.md`) |
-| Vulkan renderer | `src/nx/gpu/vk/`: `vk.h` (lists the parts), `device.c` (instance, device, queues, swapchain, VMA), `cmd.c` (frames in flight, staging), `surface.c` and `format.c` (render targets, formats), `texture.c` (textures, samplers), `astc.c` (ASTC compute uploads), `blocklinear.c` and `texconv.c` (the GPU's deswizzles, swizzles and format conversions), `buffer.c` (guest memory as buffers), `pipeline.c` (shader modules, pipelines, the shaders kept across runs and those the game ships), `pipeline_file.c` (the files they are kept in, `.vkshaders` and `.vkshipped`), `render.c` (rendering passes, clears, draws), `compute.c` (compute on the compute queue, results landing in guest memory), `owned.c` (results kept on the GPU, published over guest memory, landed when the CPU touches it), `dma.c`, `blit.c`, `nvdec.c` and `vic.c` (the DMA engine, the 2D engine's blits from memory, NVDEC pictures, with Vulkan Video under the experimental `vulkan_video` setting, and VIC, all on the GPU), `renderer.c` (its side of the renderer interface, presenting), `vma.cpp` (VMA's implementation); Vulkan-Headers, volk and VMA are CPM packages (`cmake/dependencies.cmake`) |
-| Shader corpus | `--shader_corpus=dir` (the `[Debug]` setting `shader_corpus`) records each translated shader; `build/snx-shaderc dir --validate` translates it directly to SPIR-V and validates it with `spirv-val`, which must be on PATH (`--out DIR` from two builds, diffed, shows a translator change kept the output) |
-| Video | `src/nx/gpu/video/`: `host1x.c` (IOVA, ioctls, a channel per nvdrv NVDEC or VIC fd, each NVDEC one with its own decoder), `nvdec.c` (H.264 and VP9 with FFmpeg's libavcodec, the picture laid out in the surface its job names on the GPU), `vic.c` (the jobs VIC composes on the GPU, `vic_compose.glsl`); their CPU references for the tests are `tests/support/nvdec_ref.c` and `vic_ref.c` |
-| Platform | `src/nx/runtime/platform/`: `plat.c` (logging, fatal), `plat_posix.c` and `plat_win32.c` (threads, locks, time, memory, files per OS), `profiler_win32.c`, `unattended.c` (scripted input, timed exit, screenshots, shared by both backends), `overlay.c` (the in-game menu, drawn with the renderer's UI quads), `prepare_screen.c` (the shader loading screen before the game, drawn the same way), `backend/sdl3.c` (Linux and Windows, windowed or headless), `backend/gamepad.c` (SDL gamepads, each player's mapping and settings); `src/common/platform/runtime.rc` and `runtime.manifest`, every Windows program's resources (the UTF-8 code page, the icon) |
+### C99 host driver (`src/nx/runtime/driver/`)
+
+- `driver.c` (dispatch), `extract.c` (XCI/NSP), `recompile.c` (AOT workflow and data), `toolchain.c` (the runtime
+  deploy build).
+- `src/nx/loader/loader.c` (NSO/NRO, metadata).
+- `src/common/cpu/recompiler/codegen.c` (functions) and `src/common/cpu/aarch64/a64_decoder.c` (the generated
+  decoder, from `decode/`).
+- `src/common/utilities/common.c` (host APIs).
+- The LLVM backend: `src/common/cpu/recompiler/llvm/` and `src/nx/loader/module_llvm.c`. The backend has the IR
+  emitters from QEMU, the ELF, COFF and Mach-O linkers, and `rtlib.c`.
+- In the backend, `code_loader.c` loads objects into a code arena in the process. `gdb_jit.c` gives them to GDB
+  under the `gdb_jit` setting. `jit_service.c` compiles guest code that the recompile did not find, at run time.
+
+### Generated-code ABI
+
+- `src/common/cpu/aarch64/`: `cpu.h` (with `SNX_ABI`) and `cpu_helpers.c`.
+- Each game module compiles `cpu_helpers.c`. It includes the topic files from `helpers/`: `fp.c`, `fp_arithmetic.c`,
+  `integer.c`, `crypto.c` and `vector.c`.
+
+### The recompiler as a library (`docs/LIBRARY.md`, #171)
+
+- `src/common/cpu/recompiler/snx_recompiler.h`: the interface.
+- `library.c`: code in memory through the LLVM backend and `llvm/link.c`. It loads from memory, and it uses a small
+  descriptor in place of the NX `SnxModule`.
+- `CMakeLists.txt`: `scarletnx-recompiler`, one archive of the objects of the backend, with a CMake package for the
+  install.
+- `tests/recompiler_library.c`.
+
+### 32-bit games (A32/Thumb)
+
+- `src/common/cpu/arm/`: the block compiler (`README.md`). `rt_helpers.c` holds what blocks leave to the backend.
+- `src/nx/loader/module_arm.c`: block discovery, the `SnxArmModule`.
+- `src/nx/runtime/arm.c`: the thread loop, block tables, compiles and hints at run time, the NX `SnxArmRt`.
+- `snx_svc32` in `hle/svc/svc.c`: the 32-bit SVC registers, which `hos.svc` generates.
+- `mem_layout32` in `memory/mem.c`. `tests/nx_arm32_smoke.py` runs a synthetic game.
+
+### Startup (`src/nx/runtime/`)
+
+- `main.c`: the startup, the load of the game module, and the shader screen before the first thread of the game
+  (`prepare_wait`).
+- `options.c` (the .ini) and `ini.c` (it reads and writes the settings of a table).
+- `settings.txt`: every setting, of the game, the launcher and the recompiler. From it, `tools/settingsgen` generates
+  `snx_settings.h`, `struct Settings`, `g_settings` and the tables (`cmake/settings.cmake`).
+- The member names come from the names of the settings. The LLVM that the build uses gives the passes and options of
+  LLVM.
+- `clock.c` (guest time), `rtapi.c` (what the game module calls), `crash.c`, `present.c` (the present of vi and the
+  frame pace).
+- `loader.c`: with `loader_segments`, the segments of the executables for the shader pass.
+- `entry.c`, `startup.c` (the switches that the runtime parses before the load), `gdbstub.c`, and `guest_jit.c` (the
+  NX side of the runtime JIT).
+
+### Kernel and memory
+
+- `src/nx/hle/kernel/`: `kernel.c` (handles, waits, events), `thread.c` (threads, the per-core lock), `sync.c`
+  (mutexes, condition variables, address arbitration, WaitSynchronization) and `debug.c` (backtraces, dumps).
+- `src/nx/hle/kernel/ipc.c`: the parse of HIPC and CMIF, the replies, sessions, domains and the service registry.
+- `src/nx/hle/svc/svc.c`: the SVC handlers, `svc_<Name>`. `svc_mem.c` has the memory SVCs and GetInfo.
+- `src/nx/hle/svc/hos.svc`: the SVC declarations of Eden. From it, `tools/svcgen` generates the registers of each
+  SVC in the two ABIs, and the tables by number. The NX modules call them through `RtAPI.svcs`.
+- `src/nx/memory/mem.c`, and `own.c`: guest memory that the GPU owns, with a trap until the CPU touches it
+  (`docs/GPU_OWNERSHIP.md`).
+
+### IPC interfaces
+
+- A `.swipc` file beside its C file declares each service interface (the language of SwIPC, `docs/IPC.md`).
+- `tools/swipc/swipc.c` (C99) generates the dispatchers into the build folder. See `snx_swipc` in
+  `cmake/swipc.cmake`, and the list in `src/nx/CMakeLists.txt`.
+- The C file of a service includes its generated `.swipc.inc`. It defines one static handler for each command that
+  is not a `@stub`: `nn_ns_IFoo_Command(SvcObj* self, args..., outs...)`.
+- Put a new command in the `.swipc` file first.
+
+### Services
+
+- `src/nx/hle/services/`: one file for each family of services. Examples are `sm.c`, `am.c`, `set.c`, `time.c`,
+  `acc.c` and `audio.c` (hwopus decodes with FFmpeg). `misc.c` holds the small ones, and `services.c` registers them.
+- `audren.c` (the update of the audio renderer), `pl.c` (shared fonts), `hid.c`, `vi.c`, `ldr.c`, `network/` (bsd,
+  nifm, dns), `nvdrv.c` (nvhost devices, syncpoints).
+- `src/nx/hle/filesystem/`: `fs.c` and `fs_tree.c`.
+
+### GPU (`src/nx/gpu/`)
+
+- `gpu.c`: GPFIFO, the GPU thread.
+- `maxwell/`: `engines.c` (the methods of the 3D engine), `mme.c` (macros), `compute.c`, `maxwell3d.c`, and
+  `write_pages.c` (the last write of the GPU to each page).
+- `maxwell/fermi2d.c` and `maxwell/dma.c` give their copies to the renderer. The tests compare the GPU with their CPU
+  references, `tests/support/fermi2d_ref.c` and `dma_ref.c`.
+- `renderer.h` (the `Renderer` table for Vulkan, `g_renderer`) and `renderer.c` (the shared state of the renderer).
+- `shader/`: Maxwell to SPIR-V. `shader.c` does the program hashes and the flow. `decode.c` is the decoder, with its
+  matcher from `maxwell_opcodes.def` (`tools/shaderdec`).
+- In `shader/`, `spirv_translate.c` and `spirv_compute.c` emit stages through `src/common/utilities/spirv_emit.c`.
+  `corpus.c` records shaders. `shipped.c` finds the programs that a game ships in its files and executables.
+- `shipped_pass.c`: the walk over those files and executables, which gives each program to the renderer.
+- `texture/`: `depth.c` (packed depth and stencil texels). `blocklinear.comp` deswizzles and swizzles on the GPU.
+  `texconv.comp` converts the formats that the host cannot take (`docs/BLOCKLINEAR.md`).
+- `nvn_trace.c` (`nvn_trace`): the NVN functions that a game resolves and calls.
+- `tests/support/nvn_control.c` and `nvn_command_gap.c` decode the macro calls of NVN and the write effects of the
+  Maxwell methods. Their tests compile them in (`docs/NVN_HLE.md`).
+
+### Vulkan renderer (`src/nx/gpu/vk/`)
+
+- `vk.h` (it lists the parts), `device.c` (instance, device, queues, swapchain, VMA), `cmd.c` (frames in flight,
+  staging).
+- `surface.c` and `format.c` (render targets, formats), `texture.c` (textures, samplers), `astc.c` (ASTC uploads in
+  compute).
+- `blocklinear.c` and `texconv.c`: the deswizzles, swizzles and format conversions of the GPU.
+- `buffer.c` (guest memory as buffers), `render.c` (render passes, clears, draws).
+- `pipeline.c`: shader modules, pipelines, the shaders that the runtime keeps across runs and the shaders that the
+  game ships. `pipeline_file.c` writes the files that keep them, `.vkshaders` and `.vkshipped`.
+- `compute.c`: compute on the compute queue, with results that land in guest memory.
+- `owned.c`: results that stay on the GPU. The runtime publishes them over guest memory, and they land when the CPU
+  touches them.
+- `dma.c` (the DMA engine), `blit.c` (the blits of the 2D engine from memory), and `vic.c` (VIC), all on the GPU.
+- `nvdec.c`: NVDEC pictures on the GPU, with Vulkan Video under the experimental `vulkan_video` setting.
+- `renderer.c` (its side of the renderer interface, and the present) and `vma.cpp` (the implementation of VMA).
+- Vulkan-Headers, volk and VMA are CPM packages (`cmake/dependencies.cmake`).
+
+### Shader corpus
+
+- `--shader_corpus=dir` (the `[Debug]` setting `shader_corpus`) records each translated shader.
+- `build/snx-shaderc dir --validate` translates the corpus directly to SPIR-V and validates it with `spirv-val`. The
+  `spirv-val` tool must be on PATH.
+- Run it with `--out DIR` from two builds and compare the output. Equal output shows that a translator change kept
+  the output.
+
+### Video (`src/nx/gpu/video/`)
+
+- `host1x.c`: IOVA, ioctls, and a channel for each NVDEC or VIC fd of nvdrv. Each NVDEC channel has its own decoder.
+- `nvdec.c`: H.264 and VP9 with libavcodec of FFmpeg. The GPU puts the picture in the surface that its job names.
+- `vic.c`: the jobs that VIC composes on the GPU (`vic_compose.glsl`).
+- The CPU references for the tests are `tests/support/nvdec_ref.c` and `vic_ref.c`.
+
+### Platform (`src/nx/runtime/platform/`)
+
+- `plat.c` (the log, fatal), and `plat_posix.c` and `plat_win32.c` (threads, locks, time, memory and files for each
+  OS). Also `profiler_win32.c`.
+- `unattended.c`: scripted input, the timed exit and screenshots, for the two backends.
+- `overlay.c`: the menu in the game, which the UI quads of the renderer draw.
+- `prepare_screen.c`: the shader screen before the game, which the runtime draws the same way.
+- `backend/sdl3.c` (Linux and Windows, in a window or headless) and `backend/gamepad.c` (SDL gamepads, the map and
+  the settings of each player).
+- `src/common/platform/runtime.rc` and `runtime.manifest`: the resources of each Windows program (the UTF-8 code
+  page, the icon).
 
 The components of the NX runtime are CMake object libraries in `src/nx/CMakeLists.txt`: `core`, `kernel`, `hle`,
 `video`, `gpu`, `platform`, `shader` and `vk`. Game modules compile the ABI helpers separately. Write includes from
@@ -182,16 +314,15 @@ the agent can build and run. Only one agent at a time can build and run.
   live under `https://git.doughston.dev/GRID0-net/`, and each one pushes there. `github` is the old GitHub copy
   (`git@github.com:GRID0-net/Inkypaint.git`), `personal` is `git@github.com:doughston/Inkypaint.git`, and `upstream` is
   `https://github.com/scarletnx/ScarletNX` (public). Push only when asked. Never force-push a pushed branch.
-- Releases: a pushed `v*` tag runs `.github/workflows/release.yml`, which builds Linux (`scripts/package-linux.sh`, in
-  Ubuntu 22.04), Windows (`scripts/package-windows.sh`, cross-built on Linux) and macOS (`./inkypaint.sh launcher`)
-  and publishes them as the tag's release. `checks.yml` runs `tests/tracked_material.py` on every push.
+- Releases: a pushed `v*` tag runs `.github/workflows/release.yml`. It builds Linux (`scripts/package-linux.sh`, in
+  Ubuntu 22.04), Windows (`scripts/package-windows.sh`, a cross-build on Linux) and macOS (`./inkypaint.sh launcher`).
+  Then it publishes them as the release of the tag. `checks.yml` runs `tests/tracked_material.py` on every push.
 - Commit subjects use a bracketed area prefix (for example, `[gpu]` or `[build]`) followed by an imperative sentence.
-  The body says why, and how it was verified. Check
-  every claim in the message against the staged diff.
-- In files shared with upstream, comments and docs say what a game did, not which game it was, so they merge
-  cleanly. inkypaint's own files and commit messages may name Splatoon 3.
-- Stage files by name, and check `git diff --cached --stat` right before committing: a commit takes everything
-  staged, including a `git mv` or `git rm` from earlier in the session. Commits end with the `Co-Authored-By` line
+  The body says why, and how you verified the change. Check every claim in the message against the staged diff.
+- In files that upstream shares, comments and docs say what a game did, not which game it was. Then they merge
+  cleanly. The own files of inkypaint and commit messages may name Splatoon 3.
+- Stage files by name. Check `git diff --cached --stat` immediately before the commit. A commit takes all of the index,
+  also a `git mv` or `git rm` from earlier in the session. Commits end with the `Co-Authored-By` line
   the session's instructions give.
 
 ## Text for users
