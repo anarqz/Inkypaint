@@ -17,9 +17,6 @@ a machine, a log or a decision. Dated 2026-11-08, after v0.2.2.
   replay needs a design of its own.
 - **[Opus]** `snx_fp_env` costs about 3.7% of the game thread. Fixing it changes the generated code, so it needs an
   ABI bump (`SNX_ABI`) and a recompile of both games.
-- **[me]** A scripted benchmark that times a map load from the Play press and prints one number, so changes show up
-  above the run to run noise. Five runs for each build.
-- **[me]** Check whether `rt_cpu_read` in the renderer table is dead code, and remove it if so.
 
 ## Raiders bugs
 
@@ -52,10 +49,17 @@ a machine, a log or a decision. Dated 2026-11-08, after v0.2.2.
 
 ## Project and release
 
-- **[me]** Upload the release files and notes to Forgejo from the release workflow, since the launcher reads Forgejo's
-  release API and the files are published on GitHub.
-- **[me]** A script that sets up push mirrors (Forgejo to GitHub) or pull mirrors for every repository of the
-  GRID0-net organization through the API.
 - **[Opus]** Merge ScarletNX upstream (`git fetch upstream && git merge upstream/main`). It needs care with shared
   runtime files.
 - **[me]** Test a real update from an older install, so the new release notes popup runs end to end.
+
+## Done since
+
+- A map load benchmark, `scripts/bench-raiders-load.py`. It prints the load time for each run and the median. Use five
+  runs or more, as one binary gave 29.4 s and then a run that did not start the level.
+- `rt_cpu_read` in the renderer table: no renderer sets it, so the hook in `inkypaint_graphics.c` does nothing. It is
+  harmless, so it stays.
+- The release workflow publishes the release to Forgejo too (it needs the `FORGEJO_TOKEN` secret, which **[you]** must
+  add to the repository). v0.2.2 was tagged before this step, so its Forgejo release needs a manual upload.
+- `scripts/forgejo-mirror-org.sh` sets up push or pull mirrors for a whole organization. It needs `FORGEJO_TOKEN` and
+  `GITHUB_TOKEN`, and has a `--dry-run`.
