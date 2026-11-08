@@ -116,14 +116,19 @@ int main(int argc, char** argv) {
            !strcmp(s.values[opt + 3].key, "unit_instructions") && !strcmp(s.values[opt + 3].def, "90000"));
     assert(gui_settings_set(&s, "unit_instructions", "20000") && gui_settings_recompile(&s, options) == 3 &&
            !strcmp(options[2], "--unit_instructions=20000") && gui_settings_set(&s, "unit_instructions", ""));
-    assert(!strcmp(s.keys[opt + 4].section, "Launch") && !strcmp(s.keys[opt + 4].key, "Unit cache limit") &&
-           !strcmp(s.values[opt + 4].key, "unit_cache_gb") && strstr(s.keys[opt + 4].about, "0 = no limit"));
-    assert(!strcmp(s.values[opt + 4].def, "0") &&
-           strstr(s.keys[opt + 4].about, "a tenth of its disk free, at most 10 GB")); /* no limit */
+    /* the -O2 pass list and the size past which a function is optimized at O1 */
+    assert(!strcmp(s.keys[opt + 4].key, "Fast pipeline") && !strcmp(s.values[opt + 4].key, "fast_pipeline") &&
+           !strcmp(s.values[opt + 4].def, "1"));
+    assert(!strcmp(s.keys[opt + 5].key, "Big function size") && !strcmp(s.values[opt + 5].key, "big_function") &&
+           !strcmp(s.values[opt + 5].def, "4000"));
+    assert(!strcmp(s.keys[opt + 6].section, "Launch") && !strcmp(s.keys[opt + 6].key, "Unit cache limit") &&
+           !strcmp(s.values[opt + 6].key, "unit_cache_gb") && strstr(s.keys[opt + 6].about, "0 = no limit"));
+    assert(!strcmp(s.values[opt + 6].def, "0") &&
+           strstr(s.keys[opt + 6].about, "a tenth of its disk free, at most 10 GB")); /* no limit */
     assert(gui_settings_set(&s, "unit_cache_gb", "50") && gui_settings_recompile(&s, options) == 3 &&
            !strcmp(options[2], "--unit_cache_gb=50") && gui_settings_set(&s, "unit_cache_gb", ""));
-    assert(!strcmp(s.keys[opt + 5].section, "Launch") && s.values[opt + 5].kind == GUI_SETTING_PAGE &&
-           !strcmp(s.keys[opt + 5].key, "LLVM Internals"));
+    assert(!strcmp(s.keys[opt + 7].section, "Launch") && s.values[opt + 7].kind == GUI_SETTING_PAGE &&
+           !strcmp(s.keys[opt + 7].key, "LLVM Internals"));
     assert(gui_settings_set(&s, "opt", "2") && gui_settings_set(&s, "aot_threads", "") &&
            !gui_settings_recompile(&s, options));
     /* a game's setting alone, as R's recompile takes Debug's SLP vectorizer: once picked, and never a launcher's own */
