@@ -140,6 +140,9 @@ const QVariantList& catalog() {
                    menuKey("l3", "L stick click", "Left Shift"), menuKey("r3", "R stick click", "Left Ctrl"),
                    menuKey("rs_up", "Right stick up", "I"), menuKey("rs_down", "Right stick down", "K"),
                    menuKey("rs_left", "Right stick left", "J"), menuKey("rs_right", "Right stick right", "L")}),
+            group("Profile", "controls",
+                  {setting("offline_player_name", "User", "Offline player name",
+                           "Up to 32 UTF-8 bytes. Leave blank to use the profile name.", "text", "", true)}),
             group("LAN play", "network",
                   {setting("network", "Network", "Network", "Lets the game use your connection. LAN play and online play need it.",
                            "toggle", "0", false),
@@ -221,6 +224,11 @@ void GameSettings::save() {
 }
 
 void GameSettings::set(const QString& key, const QString& value) {
+    if (key == "offline_player_name" && value.toUtf8().size() > 32) {
+        error_ = "The offline player name must fit in 32 UTF-8 bytes.";
+        emit changed();
+        return;
+    }
     if (this->value(key) == value) return;
     file_.set(key, value, def(key).value("section").toString());
     if (key == "smooth_motion" && value == "0")

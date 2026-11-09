@@ -100,11 +100,19 @@ PageScroll {
                             fallback: row.modelData.fallback || ""
                             onPicked: (value) => app.settings.set(row.modelData.key, value)
                         }
+                        TextField {
+                            visible: row.modelData.kind === "text"
+                            Accessible.name: row.modelData.title
+                            placeholderText: "Use profile name"
+                            text: row.current
+                            maximumLength: 32
+                            onEditingFinished: app.settings.set(row.modelData.key, text.trim())
+                        }
                         InkChoice {
                             objectName: row.modelData.key + "Choice"
                             enabled: row.modelData.key !== "fps_limit" || (app.settings.revision >= 0 && app.settings.value("smooth_motion") !== "0")
                             opacity: enabled ? 1 : 0.45
-                            visible: row.modelData.kind !== "toggle" && row.modelData.kind !== "key" && row.modelData.kind !== "controller_map"
+                            visible: row.modelData.kind !== "toggle" && row.modelData.kind !== "key" && row.modelData.kind !== "controller_map" && row.modelData.kind !== "text"
                             options: row.modelData.kind === "adapter" ? (app.settings.revision >= 0 ? app.settings.adapters() : []) : row.modelData.options
                             current: row.current
                             onPicked: (value) => app.settings.set(row.modelData.key, value)

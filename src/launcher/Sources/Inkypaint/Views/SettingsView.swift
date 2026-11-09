@@ -117,6 +117,18 @@ struct SettingsView: View {
                     ForEach(SettingsCatalog.controllerButtons, id: \.self) { Text($0).tag($0) }
                 }
             }
+        case .text:
+            LabeledContent {
+                TextField("Use profile name", text: Binding(
+                    get: { settings.value(def) },
+                    set: { value in
+                        guard value.utf8.count <= 32, !value.contains(where: { $0.isNewline }) else { return }
+                        settings.set(def, value)
+                    }))
+                    .frame(maxWidth: 220)
+            } label: {
+                title(def)
+            }
         case .toggle:
             Toggle(isOn: Binding(get: { settings.toggle(def) }, set: { settings.set(def, $0 ? "1" : "0") })) {
                 title(def)

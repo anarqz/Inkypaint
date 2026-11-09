@@ -907,6 +907,12 @@ setting GRID0+ user
     help The GRID0+ account's user name, the one the GRID0+ Discord bot's /register gave
 
 table g_user_ini
+setting Offline player name
+    key offline_player_name
+    text 128
+    default ""
+    startup
+    help Overrides the selected local profile nickname when GRID0+ is off. Empty uses the profile nickname
 setting User uid
     key user_uid
     text 33

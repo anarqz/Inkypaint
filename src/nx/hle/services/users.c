@@ -15,6 +15,13 @@ void snx_users_init(void) {
     if (snx_users_choose(dir, g_settings.user_uid, g_settings.user_uid[0] ? NULL : ini_deprecated_value("user"), &old,
                          why, sizeof why))
         fatal("The console's users: %s", why);
+    const char* nickname = g_settings.offline_player_name;
+    if (!g_settings.grid0 && nickname[0]) {
+        if (snx_users_nickname_valid(nickname))
+            memcpy(g_users[snx_users_selected_number() - 1].nickname, nickname, strlen(nickname) + 1);
+        else
+            WARN("settings: offline_player_name must be a valid profile nickname of at most 32 UTF-8 bytes.\n");
+    }
     if (old) { /* the uid, not the nickname: it names no one */
         snx_users_uid_text(snx_users_selected()->uid, uid);
         WARN("settings: user=%d is deprecated: user_uid=%s, [user%d]'s, replaces it (the launcher's Current user "

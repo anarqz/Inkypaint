@@ -8,6 +8,7 @@ import Observation
 struct SettingDef: Identifiable {
     enum Kind {
         case controllerMap
+        case text
         case toggle
         case choice([(value: String, label: String)])
         case networkAdapter // a choice of the Mac's adapters, listed when the settings show
@@ -164,6 +165,11 @@ enum SettingsCatalog {
             SettingDef(key: "menu_key_\(id)", section: "Keyboard and mouse", title: title, detail: "",
                        kind: .key(fallback), defaultValue: "")
         }),
+        SettingGroup(title: "Profile", symbol: "person.crop.circle", settings: [
+            SettingDef(key: "offline_player_name", section: "User", title: "Offline player name",
+                       detail: "Up to 32 UTF-8 bytes. Leave blank to use the profile name.",
+                       kind: .text, defaultValue: "", nextLaunch: true),
+        ]),
         SettingGroup(title: "LAN play", symbol: "network", settings: [
             SettingDef(key: "network", section: "Network", title: "Network",
                        detail: "Lets the game use your connection. LAN play and online play need it.",
@@ -320,6 +326,7 @@ final class GameSettings {
         let v = value(def)
         switch def.kind {
         case .controllerMap: return "Custom buttons"
+        case .text: return v
         case .toggle: return v == "0" ? "Off" : "On"
         case .choice(let options): return options.first { $0.value == v }?.label ?? v
         case .networkAdapter: return NetworkAdapter.choices().first { $0.value == v }?.label ?? v
