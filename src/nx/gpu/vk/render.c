@@ -273,6 +273,9 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
         if (!ca[i].imageView) return 0;
         ca[i].imageLayout = layout;
         ca[i].loadOp = load_op(rt[i], undefined);
+        /* A first draw may blend with the destination or cover only part of it.
+           A fresh color image has no previous contents, so start it at zero. */
+        if (undefined) ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         if (loop) loops |= 1u << i;
         if (rt[i]->sw < ext.width) ext.width = rt[i]->sw;
         if (rt[i]->sh < ext.height) ext.height = rt[i]->sh;

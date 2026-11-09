@@ -176,7 +176,7 @@ enum SettingsCatalog {
         SettingGroup(title: "Shaders", symbol: "sparkles", settings: [
             SettingDef(key: "async_pipelines", section: "Performance", title: "Compile shaders in the background",
                        detail: "No pause when something new appears: it shows up a few frames late instead.",
-                       kind: .toggle, defaultValue: "1"),
+                       kind: .toggle, defaultValue: "0"),
             SettingDef(key: "prepare_shaders", section: "Performance", title: "Shaders of earlier runs",
                        detail: "Made before the game starts for no stutter, or while it plays to start sooner.",
                        kind: .choice([("2", "Before starting"), ("1", "While playing"), ("0", "Off")]),

@@ -149,7 +149,7 @@ const QVariantList& catalog() {
                            "adapter", "", false)}),
             group("Shaders", "shaders",
                   {setting("async_pipelines", "Performance", "Compile shaders in the background",
-                           "No pause when something new appears: it shows up a few frames late instead.", "toggle", "1", false),
+                           "No pause when something new appears: it shows up a few frames late instead.", "toggle", "0", false),
                    setting("prepare_shaders", "Performance", "Shaders of earlier runs",
                            "Made before the game starts for no stutter, or while it plays to start sooner.", "choice", "2", true,
                            {option("2", "Before starting"), option("1", "While playing"), option("0", "Off")}),
