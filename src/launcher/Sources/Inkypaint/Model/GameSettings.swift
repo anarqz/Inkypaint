@@ -59,6 +59,11 @@ enum SettingsCatalog {
     ]
 
     static let groups: [SettingGroup] = [
+        SettingGroup(title: "Profile", symbol: "person.crop.circle", settings: [
+            SettingDef(key: "offline_player_name", section: "User", title: "Offline player name",
+                       detail: "Up to 32 UTF-8 bytes. Leave blank to use the profile name.",
+                       kind: .text, defaultValue: "", nextLaunch: true),
+        ]),
         SettingGroup(title: "Display", symbol: "display", settings: [
             SettingDef(key: "fullscreen", section: "Display", title: "Start in full screen",
                        detail: "F11 or Option-Return switches while you play.", kind: .toggle, defaultValue: "0",
@@ -165,11 +170,6 @@ enum SettingsCatalog {
             SettingDef(key: "menu_key_\(id)", section: "Keyboard and mouse", title: title, detail: "",
                        kind: .key(fallback), defaultValue: "")
         }),
-        SettingGroup(title: "Profile", symbol: "person.crop.circle", settings: [
-            SettingDef(key: "offline_player_name", section: "User", title: "Offline player name",
-                       detail: "Up to 32 UTF-8 bytes. Leave blank to use the profile name.",
-                       kind: .text, defaultValue: "", nextLaunch: true),
-        ]),
         SettingGroup(title: "LAN play", symbol: "network", settings: [
             SettingDef(key: "network", section: "Network", title: "Network",
                        detail: "Lets the game use your connection. LAN play and online play need it.",

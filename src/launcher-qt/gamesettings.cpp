@@ -40,6 +40,9 @@ const QVariantList& catalog() {
         for (int i = 0; i < int(sizeof names / sizeof *names); i++)
             languages.append(option(QString::number(i), QString::fromLatin1(names[i])));
         return QVariantList{
+            group("Profile", "controls",
+                  {setting("offline_player_name", "User", "Offline player name",
+                           "Up to 32 UTF-8 bytes. Leave blank to use the profile name.", "text", "", true)}),
             group("Display", "display",
                   {setting("fullscreen", "Display", "Start in full screen", "F11 or Alt+Enter switches while you play.",
                            "toggle", "0", true),
@@ -140,9 +143,6 @@ const QVariantList& catalog() {
                    menuKey("l3", "L stick click", "Left Shift"), menuKey("r3", "R stick click", "Left Ctrl"),
                    menuKey("rs_up", "Right stick up", "I"), menuKey("rs_down", "Right stick down", "K"),
                    menuKey("rs_left", "Right stick left", "J"), menuKey("rs_right", "Right stick right", "L")}),
-            group("Profile", "controls",
-                  {setting("offline_player_name", "User", "Offline player name",
-                           "Up to 32 UTF-8 bytes. Leave blank to use the profile name.", "text", "", true)}),
             group("LAN play", "network",
                   {setting("network", "Network", "Network", "Lets the game use your connection. LAN play and online play need it.",
                            "toggle", "0", false),

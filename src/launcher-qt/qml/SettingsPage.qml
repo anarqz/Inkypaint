@@ -100,7 +100,7 @@ PageScroll {
                             fallback: row.modelData.fallback || ""
                             onPicked: (value) => app.settings.set(row.modelData.key, value)
                         }
-                        TextField {
+                        InkField {
                             visible: row.modelData.kind === "text"
                             Accessible.name: row.modelData.title
                             placeholderText: "Use profile name"
