@@ -52,7 +52,35 @@ ApplicationWindow {
     Popup {
         id: notesPopup
         property string heading
-        property string body
+        property string releaseTag: ""
+        property bool history: false
+        property string selectedTag: ""
+        readonly property var releases: updater.releaseHistory
+        readonly property var selectedRelease: releases.find(item => item.value === selectedTag) || releases[0]
+        readonly property string detailTag: history ? (selectedRelease ? selectedRelease.value : "") : releaseTag
+        function refreshDetails() {
+            if (opened && detailTag && updater.historyStatus !== "Loading release notes…")
+                updater.loadReleaseDetails(detailTag)
+        }
+        onDetailTagChanged: Qt.callLater(refreshDetails)
+        onOpened: Qt.callLater(refreshDetails)
+        Connections {
+            target: updater
+            function onHistoryChanged() { Qt.callLater(notesPopup.refreshDetails) }
+        }
+        function openHistory() {
+            history = true
+            selectedTag = ""
+            updater.loadHistory()
+            open()
+        }
+        function openRelease(tag, title) {
+            history = false
+            releaseTag = tag
+            heading = title
+            updater.loadHistory()
+            open()
+        }
         modal: true
         focus: true
         anchors.centerIn: Overlay.overlay
@@ -60,27 +88,83 @@ ApplicationWindow {
         height: Math.min(560, window.height - 60)
         padding: 0
         closePolicy: Popup.CloseOnEscape
-        onClosed: if (updater.justUpdated) updater.closeUpdated()
+        onClosed: {
+            if (!history && updater.justUpdated) updater.closeUpdated()
+            history = false
+        }
         Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
         background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
         contentItem: ColumnLayout {
             spacing: 10
-            InkText { text: notesPopup.heading; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
+            InkText { text: notesPopup.history ? "Release notes" : notesPopup.heading; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
+            InkChoice {
+                visible: notesPopup.history && notesPopup.releases.length > 0
+                Layout.leftMargin: 24
+                Accessible.name: "Release version"
+                options: notesPopup.releases
+                current: notesPopup.selectedRelease ? notesPopup.selectedRelease.value : ""
+                onPicked: value => notesPopup.selectedTag = value
+            }
             ScrollView {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.leftMargin: 24
                 Layout.rightMargin: 24
                 clip: true
-                TextArea {
-                    readOnly: true
-                    wrapMode: TextEdit.Wrap
-                    textFormat: TextEdit.MarkdownText
-                    text: notesPopup.body.length ? notesPopup.body : "This release has no notes."
-                    color: Theme.text
-                    font.family: Theme.family
-                    background: null
-                    onLinkActivated: link => Qt.openUrlExternally(link)
+                contentWidth: availableWidth
+                ColumnLayout {
+                    width: parent.width
+                    spacing: 8
+                    InkText { text: "Commits"; kind: "title"; Layout.fillWidth: true }
+                    InkText {
+                        visible: text.length > 0
+                        text: updater.historyStatus === "Loading release notes…" || !notesPopup.detailTag
+                              ? updater.historyStatus : updater.commitStatus
+                        kind: "secondary"
+                        Layout.fillWidth: true
+                    }
+                    Repeater {
+                        model: updater.historyStatus === "Loading release notes…" ? [] : updater.releaseCommits
+                        delegate: ColumnLayout {
+                            required property var modelData
+                            property bool expanded: false
+                            Layout.fillWidth: true
+                            RowLayout {
+                                Layout.fillWidth: true
+                                InkText {
+                                    text: "<b>" + modelData.id + "</b> · " + modelData.title
+                                          .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+                                    textFormat: Text.StyledText
+                                    Layout.fillWidth: true
+                                }
+                                InkButton {
+                                    text: expanded ? "▴" : "▾"
+                                    Accessible.name: expanded ? "Hide commit message" : "Show commit message"
+                                    onClicked: expanded = !expanded
+                                }
+                            }
+                            InkText {
+                                visible: expanded
+                                text: modelData.message
+                                textFormat: Text.PlainText
+                                kind: "secondary"
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
+                    InkText { text: "Release Note"; kind: "title"; Layout.fillWidth: true; Layout.topMargin: 12 }
+                    TextArea {
+                        Layout.fillWidth: true
+                        readOnly: true
+                        wrapMode: TextEdit.Wrap
+                        textFormat: TextEdit.MarkdownText
+                        text: updater.historyStatus === "Loading release notes…" || !notesPopup.detailTag
+                              ? updater.historyStatus : updater.releaseNote || "This release has no notes."
+                        color: Theme.text
+                        font.family: Theme.family
+                        background: null
+                        onLinkActivated: link => Qt.openUrlExternally(link)
+                    }
                 }
             }
             RowLayout {
@@ -97,9 +181,7 @@ ApplicationWindow {
         target: updater
         function onChanged() {
             if (updater.justUpdated && !notesPopup.opened) {
-                notesPopup.heading = "inkypaint " + updater.updatedVersion + " is installed"
-                notesPopup.body = updater.updatedNotes
-                notesPopup.open()
+                notesPopup.openRelease(updater.updatedVersion, "inkypaint " + updater.updatedVersion + " is installed")
             }
         }
     }
@@ -231,7 +313,11 @@ ApplicationWindow {
                     SplatMark { splat: "drip"; color: Theme.purple; size: 30; angle: -18 }
                     InkText { text: "inkypaint"; kind: "ink"; inkSize: 20; anchors.verticalCenter: parent.verticalCenter }
                     InkText { text: "v" + app.version; kind: "caption"; anchors.verticalCenter: parent.verticalCenter; Accessible.name: "Inkypaint version " + app.version }
-                    Rectangle { width: 7; height: 7; radius: 3.5; color: Theme.lime; anchors.verticalCenter: parent.verticalCenter }
+                }
+                InkButton {
+                    text: "Release notes"
+                    Layout.leftMargin: 6
+                    onClicked: notesPopup.openHistory()
                 }
             }
         }
@@ -270,7 +356,7 @@ ApplicationWindow {
                     InkButton {
                         visible: updater.state === "available" && updater.canApply
                         text: "What's new"
-                        onClicked: { notesPopup.heading = "inkypaint " + updater.version; notesPopup.body = updater.notes; notesPopup.open() }
+                        onClicked: notesPopup.openRelease(updater.version, "inkypaint " + updater.version)
                     }
                     InkButton { visible: updater.state === "failed"; text: "Open the page"; onClicked: updater.openPage() }
                     InkButton { visible: updater.state !== "downloading"; text: "Later"; onClicked: updater.dismiss() }

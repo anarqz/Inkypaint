@@ -53,6 +53,7 @@ struct RootView: View {
 
 /// The app's name in the sidebar, inked.
 private struct Wordmark: View {
+    @State private var showsReleaseNotes = false
     var body: some View {
         HStack(spacing: 8) {
             SplatMark(splat: .drip, color: Ink.purple, size: 30, angle: -18)
@@ -60,9 +61,68 @@ private struct Wordmark: View {
                 .font(.inkTitle(20))
             Circle().fill(Ink.lime).frame(width: 7, height: 7).offset(x: -6, y: 5)
             Spacer()
+            Button("Release notes") { showsReleaseNotes = true }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("inkypaint")
+        .sheet(isPresented: $showsReleaseNotes) { ReleaseNotesView() }
+    }
+}
+
+private struct ReleaseNotesView: View {
+    private struct Release: Decodable {
+        let tag_name: String
+        let body: String?
+        let draft: Bool
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var releases: [Release] = []
+    @State private var selection = ""
+    @State private var status = "Loading release notes…"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Release notes").font(.title2.bold())
+            if !releases.isEmpty {
+                Picker("Version", selection: $selection) {
+                    ForEach(releases, id: \.tag_name) { release in
+                        Text(release.tag_name).tag(release.tag_name)
+                    }
+                }
+            }
+            ScrollView {
+                let notes = releases.first { $0.tag_name == selection }?.body ?? ""
+                Text(notes.isEmpty ? (releases.isEmpty ? status : "This release has no notes.") : notes)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Spacer()
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 600, height: 480)
+        .task { await load() }
+    }
+
+    private func load() async {
+        do {
+            let pageSize = 50
+            var page = 1
+            while !Task.isCancelled {
+                let url = URL(string: "https://git.doughston.dev/api/v1/repos/GRID0-net/Inkypaint/releases?limit=\(pageSize)&page=\(page)")!
+                let (data, response) = try await URLSession.shared.data(from: url)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                let batch = try JSONDecoder().decode([Release].self, from: data)
+                releases.append(contentsOf: batch.filter { !$0.draft && !$0.tag_name.isEmpty })
+                if selection.isEmpty { selection = releases.first?.tag_name ?? "" }
+                if batch.count < pageSize { break }
+                page += 1
+            }
+            status = "No releases found."
+        } catch {
+            status = "Couldn’t load release notes. Close and reopen to retry."
+        }
     }
 }
 

@@ -180,6 +180,120 @@ void Updater::dismiss() {
     emit changed();
 }
 
+void Updater::loadHistory() {
+    if (historyLoading_) return;
+    history_.clear();
+    historyLoading_ = true;
+    historyStatus_ = "Loading release notes…";
+    emit historyChanged();
+    loadHistoryPage(1);
+}
+
+void Updater::loadHistoryPage(int page) {
+    constexpr int pageSize = 50;
+    QString url = QString(releaseApi).chopped(QStringLiteral("/latest").size())
+                  + QStringLiteral("?limit=%1&page=%2").arg(pageSize).arg(page);
+    QNetworkRequest request{QUrl(url)};
+    request.setHeader(QNetworkRequest::UserAgentHeader, "inkypaint");
+    request.setTransferTimeout(15000);
+    auto* reply = net_.get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, page] {
+        reply->deleteLater();
+        const auto doc = QJsonDocument::fromJson(reply->readAll());
+        if (reply->error() != QNetworkReply::NoError || !doc.isArray()) {
+            historyLoading_ = false;
+            historyStatus_ = "Couldn’t load release notes. Close and reopen to retry.";
+            emit historyChanged();
+            return;
+        }
+        const auto releases = doc.array();
+        for (const auto& entry : releases) {
+            const auto release = entry.toObject();
+            const auto tag = release.value("tag_name").toString();
+            if (!tag.isEmpty() && !release.value("draft").toBool())
+                history_.append(QVariantMap{{"value", tag}, {"label", tag},
+                                            {"notes", release.value("body").toString()}});
+        }
+        if (releases.size() >= pageSize) {
+            loadHistoryPage(page + 1);
+        } else {
+            historyLoading_ = false;
+            historyStatus_ = history_.isEmpty() ? "No releases found." : QString();
+        }
+        emit historyChanged();
+    });
+}
+
+void Updater::loadReleaseDetails(const QString& tag) {
+    const int requestId = ++detailsRequest_;
+    releaseCommits_.clear();
+    releaseNote_ = "Loading release note…";
+    commitStatus_ = "Loading commits…";
+    emit detailsChanged();
+    const auto encoded = QString::fromLatin1(QUrl::toPercentEncoding(tag));
+    QNetworkRequest request{QUrl(QString(releaseApi).chopped(QStringLiteral("latest").size()) + "tags/" + encoded)};
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::AlwaysNetwork);
+    request.setTransferTimeout(15000);
+    auto* reply = net_.get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, requestId] {
+        reply->deleteLater();
+        if (requestId != detailsRequest_) return;
+        const auto release = QJsonDocument::fromJson(reply->readAll()).object();
+        releaseNote_ = reply->error() == QNetworkReply::NoError && !release.isEmpty()
+            ? release.value("body").toString() : QStringLiteral("Couldn’t load the release note.");
+        emit detailsChanged();
+    });
+
+    if (!historyStatus_.isEmpty() && history_.isEmpty()) {
+        commitStatus_ = "Couldn’t determine the previous release.";
+        emit detailsChanged();
+        return;
+    }
+    QString previous;
+    if (!history_.isEmpty()) previous = history_.first().toMap().value("value").toString();
+    for (int i = 0; i < history_.size(); ++i) {
+        if (history_[i].toMap().value("value").toString() != tag) continue;
+        previous = i + 1 < history_.size() ? history_[i + 1].toMap().value("value").toString() : QString();
+        break;
+    }
+    loadCommits(tag, previous, 1, requestId);
+}
+
+void Updater::loadCommits(const QString& tag, const QString& previous, int page, int requestId) {
+    const auto encode = [](const QString& ref) { return QString::fromLatin1(QUrl::toPercentEncoding(ref)); };
+    const QString path = previous.isEmpty()
+        ? QStringLiteral("commits?sha=%1&limit=50&page=%2").arg(encode(tag)).arg(page)
+        : QStringLiteral("compare/") + encode(previous) + "..." + encode(tag);
+    const QString repo = QString(releaseApi).chopped(QStringLiteral("releases/latest").size());
+    QNetworkRequest request{QUrl(repo + path)};
+    request.setTransferTimeout(15000);
+    auto* reply = net_.get(request);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, tag, previous, page, requestId] {
+        reply->deleteLater();
+        if (requestId != detailsRequest_) return;
+        const auto doc = QJsonDocument::fromJson(reply->readAll());
+        const auto comparison = doc.object().value("commits");
+        if (reply->error() != QNetworkReply::NoError ||
+            (previous.isEmpty() ? !doc.isArray() : !comparison.isArray())) {
+            commitStatus_ = "Couldn’t load the commit list.";
+            emit detailsChanged();
+            return;
+        }
+        const auto commits = previous.isEmpty() ? doc.array() : comparison.toArray();
+        for (const auto& value : commits) {
+            const auto commit = value.toObject();
+            const auto id = commit.value("sha").toString();
+            const auto message = commit.value("commit").toObject().value("message").toString().trimmed();
+            if (!id.isEmpty())
+                releaseCommits_.append(QVariantMap{{"id", id.left(8)}, {"title", message.section('\n', 0, 0)},
+                                                   {"message", message}});
+        }
+        if (previous.isEmpty() && commits.size() == 50) loadCommits(tag, previous, page + 1, requestId);
+        else commitStatus_ = releaseCommits_.isEmpty() ? "No new commits." : QString();
+        emit detailsChanged();
+    });
+}
+
 void Updater::openPage() const {
     QString page = release_.page.isEmpty() ? QString(releasePage) : release_.page;
     QDesktopServices::openUrl(QUrl(page));

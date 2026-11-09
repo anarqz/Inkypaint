@@ -8,6 +8,7 @@
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QString>
+#include <QVariantList>
 
 namespace UpdateLogic {
 struct Asset {
@@ -35,6 +36,11 @@ QString swapScript(bool windows, qint64 pid, const QString& installDir, const QS
 
 class Updater : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QVariantList releaseHistory READ releaseHistory NOTIFY historyChanged)
+    Q_PROPERTY(QString historyStatus READ historyStatus NOTIFY historyChanged)
+    Q_PROPERTY(QVariantList releaseCommits MEMBER releaseCommits_ NOTIFY detailsChanged)
+    Q_PROPERTY(QString releaseNote MEMBER releaseNote_ NOTIFY detailsChanged)
+    Q_PROPERTY(QString commitStatus MEMBER commitStatus_ NOTIFY detailsChanged)
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY changed)
     Q_PROPERTY(QString state READ state NOTIFY changed) // idle, available, downloading, ready, failed
     Q_PROPERTY(QString version READ version NOTIFY changed)
@@ -47,6 +53,10 @@ class Updater : public QObject {
     Q_PROPERTY(QString updatedNotes READ updatedNotes NOTIFY changed) // that release's notes: its commits and their messages
 public:
     explicit Updater(const QString& currentVersion, QObject* parent = nullptr);
+    QVariantList releaseHistory() const { return history_; }
+    QString historyStatus() const { return historyStatus_; }
+    Q_INVOKABLE void loadHistory();
+    Q_INVOKABLE void loadReleaseDetails(const QString& tag);
     bool enabled() const { return enabled_; }
     void setEnabled(bool on);
     QString state() const { return state_; }
@@ -68,7 +78,16 @@ public:
     Q_INVOKABLE void closeUpdated(); // the notes of the update were read: they do not show again
 signals:
     void changed();
+    void historyChanged();
+    void detailsChanged();
 private:
+    void loadHistoryPage(int page);
+    QVariantList history_, releaseCommits_;
+    QString releaseNote_, commitStatus_;
+    int detailsRequest_ = 0;
+    void loadCommits(const QString& tag, const QString& previous, int page, int requestId);
+    QString historyStatus_;
+    bool historyLoading_ = false;
     void fail(const QString& why);
     void download(const UpdateLogic::Asset& asset, const QString& expected);
     void unpack(const QString& archive);
