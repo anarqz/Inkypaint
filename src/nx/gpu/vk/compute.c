@@ -330,7 +330,10 @@ static void cs_submit(void) {
     vk_queue_lock(g_vk.compute);
     VkResult r = vkQueueSubmit2(g_vk.compute, 1, &si, VK_NULL_HANDLE);
     vk_queue_unlock(g_vk.compute);
-    if (r == VK_ERROR_DEVICE_LOST) fatal("vulkan: the GPU device was lost (driver reset or crash)");
+    if (r == VK_ERROR_DEVICE_LOST) {
+        vk_ok_(r, "vkQueueSubmit2 (compute)", __FILE__, __LINE__);
+        fatal("vulkan: the GPU device was lost (driver reset or crash)");
+    }
     g_recording = 0;
     g_inflight = 1;
     if (!VK_OK(r)) { /* never signaled by the GPU: the host signals it, so waits for it end */

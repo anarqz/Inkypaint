@@ -3,7 +3,7 @@
 #ifndef SNX_DRIVER_H
 #define SNX_DRIVER_H
 #ifdef _WIN32
-const char* snx_driver_recompile_reason(const char* directory, const char* name);
+const char* snx_driver_recompile_reason(const char* directory, const char* name, unsigned* revision);
 #endif
 /* -1 leaves the arguments to the runtime; other results are exit codes. */
 int snx_driver(int argc, char** argv);

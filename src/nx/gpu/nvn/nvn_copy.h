@@ -35,4 +35,6 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image);
 /* On the GPU thread, between two commands of a submission it replays: the texel writes and reads queued since, now */
 void nvn_copy_early(void);
 
+void nvn_readback_report(void);
+
 #endif

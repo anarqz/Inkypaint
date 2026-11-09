@@ -162,6 +162,7 @@ int unattended_done(void) {
 }
 
 void unattended_exit(u64 hash, int w, int h) {
+    LOG("exit request: unattended time or frame limit (%d frames shown)\n", frames_now());
     if (w > 0 && h > 0)
         fprintf(stderr, "\nframes=%d hash=%016llx %dx%d\n", frames_now(), (unsigned long long)hash, w, h);
     else

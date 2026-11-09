@@ -78,6 +78,7 @@ static u32 g_cb_begun = 1; /* command buffers begun, so a command buffer's state
 static u64 g_frame_id;
 static VkSemaphore g_gsem; /* graphics timeline: submission n signals n */
 static u64 g_gval;         /* the last submission */
+static u64 g_last_landed; /* published for device loss reports from other threads */
 static u64 g_landed;       /* submissions whose storage results vk_buf_frame_done has landed */
 static u64 g_sub_ns;       /* when the last submission was made */
 static VkSemaphoreSubmitInfo g_after[2]; /* vk_submit_after's wait and signal, for the next submission (semaphore 0: none) */
@@ -286,6 +287,7 @@ static void land_through(u64 value) {
     while (g_landed < value) {
         vk_buf_frame_done(++g_landed);
         vk_gfx_image_frame_done(g_landed);
+        __atomic_store_n(&g_last_landed, g_landed, __ATOMIC_RELAXED);
     }
 }
 
@@ -688,6 +690,7 @@ u64 vk_dead_buffer_bytes(void) {
 
 u64 vk_submit_number(void) { return g_gval + 1; }
 u32 vk_cb_begun(void) { return g_cb_begun; }
+u64 vk_last_landed(void) { return __atomic_load_n(&g_last_landed, __ATOMIC_RELAXED); }
 u64 vk_last_submit(void) { return g_gval; }
 VkSemaphore vk_gfx_timeline(void) { return g_gsem; }
 void vk_submit_progress(u64* submitted, u64* done) {

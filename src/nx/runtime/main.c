@@ -21,6 +21,8 @@
 #include "common/utilities/ini_lines.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_loader.h"
+#include "nx/gpu/nvn/nvn_copy.h"
+#include <time.h>
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/renderer.h"
 #include "nx/hle/filesystem/fs.h"
@@ -594,6 +596,7 @@ void snx_save_before_exit(void) {
         svc_core_exit();
         jit_report();
         kernel_core_report();
+        nvn_readback_report();
         saved = 1;
     }
     pm_unlock(&lock);
@@ -642,6 +645,7 @@ static void frontend_loop(void) {
     const u64 period = 1000000000u / VI_REFRESH_HZ;
     u64 tick = 0, next = plat_ns(), now, changed = next, rate_at = next;
     int frames = 0, stalls = 0, rate_frames = 0;
+    double recent_fps = -1;
     while (!g_quit) {
         int shown, paused;
         u64 phase = plat_ns();
@@ -694,8 +698,9 @@ static void frontend_loop(void) {
         shown = __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
         /* the pace the game is shown at, in the log every five seconds: a phone has no overlay to read it from */
         if (now - rate_at >= 5000000000u) {
+            recent_fps = (double)(shown - rate_frames) * 1e9 / (double)(now - rate_at);
             LOG("perf: %.1f frames a second over %.1f s (%d shown in all)\n",
-                (double)(shown - rate_frames) * 1e9 / (double)(now - rate_at), (double)(now - rate_at) / 1e9, shown);
+                recent_fps, (double)(now - rate_at) / 1e9, shown);
             rate_at = now;
             rate_frames = shown;
 #ifdef MODULE_PACK
@@ -730,6 +735,9 @@ static void frontend_loop(void) {
     inkypaint_presence_exit(); /* on the thread that writes it */
     snx_save_before_exit();
     handover_write();
+    if (recent_fps >= 0)
+        LOG("shutdown: %.1f FPS in the last complete sample, %d frames shown\n", recent_fps,
+            __atomic_load_n(&g_frames, __ATOMIC_RELAXED));
     LOG("Exit.\n");
     snx_tracy_shutdown();
     plat_exit_now(0);
@@ -997,7 +1005,10 @@ static int program_named(int index, char* out, size_t size) {
         return 1;
     return !snx_program_name(g_gamename, NULL, index, out, size);
 }
-void snx_program_end(void) { g_quit = 1; }
+void snx_program_end(void) {
+    LOG("exit request: guest program handover\n");
+    g_quit = 1;
+}
 /* The program ExecuteProgram asked for (am.c), once this one has saved what it saves at exit: its hand-over into
    <game>.next in the game's folder, for the launcher that started this program to start it */
 static void handover_write(void) {
@@ -1143,12 +1154,15 @@ int snx_main(int argc, char** argv) {
     }
 #ifdef _WIN32
     if (!snx_module_static) {
-        const char* reason = snx_driver_recompile_reason(g_exedir, g_exename);
+        unsigned revision;
+        const char* reason = snx_driver_recompile_reason(g_exedir, g_exename, &revision);
+        LOG("game: codegen revision %u (zero for legacy or missing metadata)\n", revision);
         if (reason) WARN("game: recompile recommended. %s\n", reason);
     }
 #endif
     /* after the header, so the client's own lines do not come before it and a capture that cannot start still leaves
        a log: it is asked for by a setting, and a run without it is better than no run */
+    LOG("startup: Unix timestamp %lld\n", (long long)time(NULL));
     LOG("startup: initializing tracing\n");
     if (snx_tracy_init(title)) WARN("tracy: no capture this run; it goes on without one\n");
     LOG("startup: checking game layout\n");

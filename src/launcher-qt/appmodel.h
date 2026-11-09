@@ -131,6 +131,7 @@ private:
     QProcess* game_ = nullptr;
     QFile* gameOutput_ = nullptr;
     QDateTime started_;
+    QString launchLog_;
     QString lastExit_;
     bool hide_ = true;
     bool discord_ = true;

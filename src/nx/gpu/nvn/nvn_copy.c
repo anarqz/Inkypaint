@@ -587,3 +587,13 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
             (unsigned long long)dst);
     }
 }
+
+void nvn_readback_report(void) {
+    u64 calls = __atomic_load_n(&g_nvn.copy.read_calls, __ATOMIC_RELAXED);
+    if (!calls) return;
+    LOG("shutdown: NVN texture readbacks %llu, %.3f s waiting for GPU, %.3f s mapping, %.3f s queueing\n",
+        (unsigned long long)calls,
+        (double)__atomic_load_n(&g_nvn.copy.read_wait_ns, __ATOMIC_RELAXED) / 1e9,
+        (double)__atomic_load_n(&g_nvn.copy.read_map_ns, __ATOMIC_RELAXED) / 1e9,
+        (double)__atomic_load_n(&g_nvn.copy.read_queue_ns, __ATOMIC_RELAXED) / 1e9);
+}

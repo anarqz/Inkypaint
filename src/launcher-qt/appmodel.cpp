@@ -287,17 +287,28 @@ bool AppModel::deployRuntime(QString* error) {
     return true;
 }
 
+static void launchRecord(const QString& log, const QString& message) {
+    QFile file(log + ".exit.log");
+    if (file.open(QIODevice::WriteOnly | QIODevice::Append))
+        file.write((QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs) + " " + message + "\n").toUtf8());
+}
+
 void AppModel::play() {
     if (game_ || !prepared() || preparer_.running()) return;
     lastExit_.clear();
+    QDir().mkpath(GamePaths::logs());
+    const QString log = QDir(GamePaths::logs()).filePath(
+        "game-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz") + ".log");
+    launchLog_ = log;
+    started_ = {};
+    launchRecord(log, "Starting game " + paths_.titleID);
     QString why;
     if (!deployRuntime(&why)) {
+        launchRecord(log, "Runtime deployment failed: " + why);
         lastExit_ = "The game couldn't start: " + why;
         emit changed();
         return;
     }
-    QDir().mkpath(GamePaths::logs());
-    QString log = QDir(GamePaths::logs()).filePath("game-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss") + ".log");
     // online, the game signs in to GRID0+ itself: the password goes on its stdin, never on its command line or in the
     // game's settings
     QString password = online_.passwordForGame();
@@ -313,16 +324,20 @@ void AppModel::play() {
     connect(game_, &QProcess::finished, this, &AppModel::ended);
     connect(game_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
         if (e != QProcess::FailedToStart) return;
+        launchRecord(launchLog_, "Process start failed: " + game_->errorString());
         lastExit_ = "The game couldn't start: " + game_->errorString();
         game_->deleteLater();
         game_ = nullptr;
         emit changed();
     });
+    connect(game_, &QProcess::started, this, [this] {
+        started_ = QDateTime::currentDateTimeUtc();
+        launchRecord(launchLog_, QString("Started PID %1").arg(game_->processId()));
+    });
     game_->start();
     if (!game_ || !game_->waitForStarted(10000)) return;
     if (!password.isNull()) game_->write((password + "\n").toUtf8());
     game_->closeWriteChannel();
-    started_ = QDateTime::currentDateTime();
     QSettings().setValue("lastPlayed", started_);
     if (!quitPoll_) {
         quitPoll_ = new QTimer(this);
@@ -339,16 +354,30 @@ void AppModel::play() {
 
 void AppModel::stop() {
     stopping_ = game_ != nullptr;
+    if (game_) launchRecord(launchLog_, "Launcher requested termination");
     if (game_) game_->terminate(); // Windows: WM_CLOSE to its window, which the runtime takes as quitting
     QProcess* p = game_;
     QTimer::singleShot(5000, this, [this, p] {
-        if (game_ == p && game_) game_->kill();
+        if (game_ == p && game_) {
+            launchRecord(launchLog_, "Launcher forced termination after timeout");
+            game_->kill();
+        }
     });
 }
 
 void AppModel::ended(int status, QProcess::ExitStatus how) {
     gameOnline_ = false;
     qint64 ran = started_.isValid() ? started_.secsTo(QDateTime::currentDateTime()) : 0;
+    QString result = how == QProcess::CrashExit ? "Abnormal process exit" : "Normal process exit";
+#ifdef Q_OS_WIN
+    result += QString(", status 0x%1").arg(quint32(status), 8, 16, QLatin1Char('0'));
+    if (quint32(status) == 0xc0000005u) result += " (access violation)";
+#else
+    if (how == QProcess::NormalExit) result += QString(", status %1").arg(status);
+    else result += " (signal number unavailable through Qt)";
+#endif
+    launchRecord(launchLog_, result + QString(", elapsed %1 s, launcher stop requested: %2")
+        .arg(ran).arg(stopping_ ? "yes" : "no"));
     game_->deleteLater();
     game_ = nullptr;
     if (quitPoll_) quitPoll_->stop();
@@ -360,6 +389,6 @@ void AppModel::ended(int status, QProcess::ExitStatus how) {
     bool asked = stopping_;
     stopping_ = false;
     if (!asked && (how == QProcess::CrashExit || (status != 0 && ran < 20)))
-        lastExit_ = QString("The game stopped unexpectedly (status %1). Its log is in %2.").arg(status).arg(displayPath(paths_.gameLog()));
+        lastExit_ = QString("The game stopped unexpectedly (status %1). Its log is in %2.").arg(status).arg(displayPath(launchLog_));
     emit changed();
 }

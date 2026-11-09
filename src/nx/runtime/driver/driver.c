@@ -208,11 +208,12 @@ static int refresh_runtime(const SnxPaths* paths, const char* game) {
     return rc;
 }
 #ifdef _WIN32
-const char* snx_driver_recompile_reason(const char* directory, const char* name) {
+const char* snx_driver_recompile_reason(const char* directory, const char* name, unsigned* revision) {
     char* path = snx_format("%s%s.abi", directory, name);
     size_t size;
     char* stamp = (char*)snx_read_file(path, &size);
-    const char* reason = snx_codegen_recompile_reason(stamp ? snx_codegen_revision(stamp) : 0, 1);
+    *revision = stamp ? snx_codegen_revision(stamp) : 0;
+    const char* reason = snx_codegen_recompile_reason(*revision, 1);
     free(stamp);
     free(path);
     return reason;

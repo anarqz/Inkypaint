@@ -56,8 +56,13 @@ int vk_trylock(void) {
 }
 u32 vk_lock_owner(void) { return __atomic_load_n(&g_vk_owner, __ATOMIC_RELAXED); }
 
+static unsigned g_device_loss_logged;
+
 int vk_ok_(VkResult r, const char* what, const char* file, int line) {
     if (r >= 0) return 1;
+    if (r == VK_ERROR_DEVICE_LOST && !__atomic_exchange_n(&g_device_loss_logged, 1, __ATOMIC_RELAXED))
+        WARN("vulkan: first device loss observed in %s at %s:%d; last graphics submission with results landed: %llu\n",
+             what, file, line, (unsigned long long)vk_last_landed());
     WARN("vulkan: %s failed: %s (%d) at %s:%d\n", what, snx_vk_result_str(r), (int)r, file, line);
     return 0;
 }

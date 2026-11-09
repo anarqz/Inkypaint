@@ -214,13 +214,32 @@ final class AppModel {
 
     // MARK: playing
 
+    private var launchLog: URL?
+    private var stopRequested = false
+
+    private func launchRecord(_ log: URL, _ message: String) {
+        let sidecar = log.appendingPathExtension("exit.log")
+        if !FileManager.default.fileExists(atPath: sidecar.path) {
+            FileManager.default.createFile(atPath: sidecar.path, contents: nil)
+        }
+        guard let out = try? FileHandle(forWritingTo: sidecar) else { return }
+        defer { try? out.close() }
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        _ = try? out.seekToEnd()
+        try? out.write(contentsOf: Data("\(timestamp) \(message)\n".utf8))
+    }
+
     func play() {
         guard running == nil, isPrepared, !preparer.isRunning else { return }
         lastExit = nil
+        launchLog = nil
+        stopRequested = false
         do {
-            try deployRuntime()
             try FileManager.default.createDirectory(at: GamePaths.logs, withIntermediateDirectories: true)
-            let log = GamePaths.logs.appendingPathComponent("game-\(Self.stamp()).log")
+            let log = GamePaths.logs.appendingPathComponent("game-\(Self.stamp())-\(UUID().uuidString.prefix(8)).log")
+            launchLog = log
+            launchRecord(log, "Starting game")
+            try deployRuntime()
             FileManager.default.createFile(atPath: log.path, contents: nil)
             let out = try FileHandle(forWritingTo: log)
 
@@ -241,6 +260,7 @@ final class AppModel {
                 Task { @MainActor in self?.ended(status: status, reason: reason, log: log) }
             }
             try p.run()
+            launchRecord(log, "Started PID \(p.processIdentifier)")
             if let password { input.fileHandleForWriting.write(Data((password + "\n").utf8)) }
             try? input.fileHandleForWriting.close()
             running = p
@@ -252,22 +272,30 @@ final class AppModel {
                 }
             }
         } catch {
+            if let launchLog { launchRecord(launchLog, "Launch failed: \(error.localizedDescription)") }
             lastExit = "The game couldn't start: \(error.localizedDescription)"
         }
     }
 
-    func stop() { running?.terminate() }
+    func stop() {
+        guard let running else { return }
+        stopRequested = true
+        if let launchLog { launchRecord(launchLog, "Launcher requested termination") }
+        running.terminate()
+    }
 
     private func ended(status: Int32, reason: Process.TerminationReason, log: URL) {
         let ran = playStarted.map { Date().timeIntervalSince($0) } ?? 0
+        let result = reason == .uncaughtSignal ? "Terminating signal \(status)" : "Process exit status \(status)"
+        launchRecord(log, "\(result), elapsed \(Int(ran)) s, launcher stop requested: \(stopRequested)")
         running = nil
         playStarted = nil
         settings.reload()
         NSApp.unhide(nil)
         NSApp.activate()
         // a game that stops by itself within seconds didn't start: say so, with where to look
-        if reason == .uncaughtSignal || (status != 0 && ran < 20) {
-            lastExit = "The game stopped unexpectedly (status \(status)). Its log is in \(paths.gameLog.abbreviatedPath)."
+        if !stopRequested && (reason == .uncaughtSignal || (status != 0 && ran < 20)) {
+            lastExit = "The game stopped unexpectedly (status \(status)). Its log is in \(log.abbreviatedPath)."
         }
     }
 

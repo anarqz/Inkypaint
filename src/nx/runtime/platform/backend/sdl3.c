@@ -957,7 +957,10 @@ static void menu_open(int open) {
     overlay_pointers_reset();
 }
 static void overlay_do(int action) {
-    if (action == OVERLAY_EXIT) g_quit = 1;
+    if (action == OVERLAY_EXIT) {
+        LOG("exit request: in-game overlay\n");
+        g_quit = 1;
+    }
     if (action == OVERLAY_TYPE) g_typing.again = 1; /* a tap on the box's line: the system's keyboard again */
     if (action == OVERLAY_CLOSE) menu_open(0);
     /* the frontend's loop does them (state_poll), the menu closed first for a load: the game it goes back to shows */
@@ -1510,7 +1513,10 @@ void video_poll(void) {
         if (overlay_event(&e)) continue;
         switch (e.type) {
             case SDL_EVENT_WILL_ENTER_BACKGROUND: mobile_motion_suspend(); break;
-            case SDL_EVENT_QUIT: g_quit = 1; break;
+            case SDL_EVENT_QUIT:
+                LOG("exit request: window or system close event\n");
+                g_quit = 1;
+                break;
             case SDL_EVENT_WINDOW_MINIMIZED:
             case SDL_EVENT_WINDOW_OCCLUDED: __atomic_store_n(&g_minimized, 1, __ATOMIC_RELEASE); break;
             case SDL_EVENT_WINDOW_RESTORED:
@@ -1545,7 +1551,10 @@ void video_poll(void) {
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.key == SDLK_ESCAPE) { /* a fresh press: the repeats of the Esc that closed the menu don't */
                     /* started by the launcher, the launcher asks first (inkypaint_launcher.c) */
-                    if (!e.key.repeat && !inkypaint_launcher_quit_request()) g_quit = 1;
+                    if (!e.key.repeat && !inkypaint_launcher_quit_request()) {
+                        LOG("exit request: Escape key\n");
+                        g_quit = 1;
+                    }
                     break;
                 }
                 if (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)) {
