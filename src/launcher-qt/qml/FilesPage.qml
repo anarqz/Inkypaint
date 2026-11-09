@@ -156,10 +156,21 @@ PageScroll {
                         }
                     }
                     BusyIndicator { visible: page.downloading; running: visible; implicitWidth: 28; implicitHeight: 28 }
-                    InkText { visible: prep.running; text: Math.round(prep.fraction * 100) + "%"; kind: "ink"; inkSize: 26 }
+                    BusyIndicator {
+                        visible: prep.running && (prep.fraction <= 0 || prep.fraction >= 1)
+                        running: visible
+                        implicitWidth: 28
+                        implicitHeight: 28
+                    }
+                    InkText {
+                        visible: prep.running && prep.fraction > 0 && prep.fraction < 1
+                        text: (Math.floor(prep.fraction * 10000) / 100).toFixed(2) + "%"
+                        kind: "ink"
+                        inkSize: 26
+                    }
                 }
                 ProgressBar {
-                    visible: prep.running
+                    visible: prep.running && prep.fraction > 0 && prep.fraction < 1
                     Layout.fillWidth: true
                     value: prep.fraction
                     background: Rectangle { implicitHeight: 8; radius: 4; color: Qt.rgba(1, 1, 1, 0.12) }

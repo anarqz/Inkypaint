@@ -45,7 +45,11 @@ public:
     explicit Preparer(QObject* parent = nullptr);
     QString phase() const { return phase_; }
     QString failure() const { return failure_; }
-    double fraction() const { return 0.25 * extract_ + 0.75 * compile_; } // the recompile is most of it
+    double fraction() const {
+        if (phase_ == "extracting") return extract_;
+        if (phase_ == "recompiling") return compile_;
+        return phase_ == "done" ? 1.0 : 0.0;
+    }
     QString detail() const { return detail_; }
     QStringList log() const { return log_; }
     bool running() const { return phase_ == "extracting" || phase_ == "recompiling" || phase_ == "installingDlc"; }
@@ -77,6 +81,7 @@ private:
 
     QString phase_ = "idle", failure_, detail_;
     double extract_ = 0, compile_ = 0;
+    bool functionProgress_ = false;
     QStringList log_;
     QDateTime started_;
     QProcess* process_ = nullptr;

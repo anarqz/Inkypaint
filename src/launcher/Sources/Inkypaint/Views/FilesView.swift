@@ -278,15 +278,18 @@ private struct PrepareProgress: View {
                             Text(p.detail).font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if p.isRunning {
-                            Text(p.fraction, format: .percent.precision(.fractionLength(0)))
+                        if let percent = p.percent {
+                            Text(percent)
                                 .font(.inkTitle(26))
                                 .monospacedDigit()
                         }
                     }
                     if p.isRunning {
-                        ProgressView(value: p.fraction)
-                            .tint(Ink.lime)
+                        if p.percent != nil {
+                            ProgressView(value: p.fraction).tint(Ink.lime)
+                        } else {
+                            ProgressView().controlSize(.small).tint(Ink.lime)
+                        }
                         if let started = p.started {
                             Text("Started \(started.formatted(date: .omitted, time: .shortened)). You can leave this running.")
                                 .font(.caption).foregroundStyle(.secondary)

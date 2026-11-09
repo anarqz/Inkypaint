@@ -93,6 +93,7 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
     emit logChanged();
     started_ = QDateTime::currentDateTime();
     extract_ = compile_ = 0;
+    functionProgress_ = false;
     paths_ = paths;
     QDir().mkpath(paths.data);
     extractArgs_.clear();
@@ -175,6 +176,7 @@ void Preparer::retryDlc() {
     emit logChanged();
     started_ = QDateTime::currentDateTime();
     extract_ = compile_ = 0;
+    functionProgress_ = false;
     phase_ = "installingDlc";
     detail_ = "Installing optional DLC; the base game is kept";
     emit changed();
@@ -290,12 +292,19 @@ void Preparer::parse(const QString& row) {
             emit logChanged();
             return;
         }
-    } else if (t.startsWith("compiled block ") && n.size() >= 2 && n[1] > 0) { // "compiled block 37/246: code_36"
+    } else if (t.startsWith("completed functions ") && n.size() >= 2 && n[1] > 0) {
+        functionProgress_ = true;
         compile_ = qMin(1.0, double(n[0]) / double(n[1]));
-        detail_ = QString("Compiled %1 of %2 blocks").arg(n[0]).arg(n[1]);
+        detail_ = QString("Completed %1 of %2 functions").arg(n[0]).arg(n[1]);
+        if (compile_ == 1.0) detail_ += ". Finishing the recompile.";
+        emit changed();
+    } else if (!functionProgress_ && t.startsWith("compiled block ") && n.size() >= 2 && n[1] > 0) { // "compiled block 37/246: code_36"
+        compile_ = qMin(1.0, double(n[0]) / double(n[1]));
+        detail_ = compile_ == 1.0 ? QStringLiteral("Finishing the recompile")
+                                  : QString("Compiled %1 of %2 blocks").arg(n[0]).arg(n[1]);
         emit changed();
     } else if (t.startsWith("Built ")) {
-        detail_ = "Done";
+        detail_ = "Verifying the output";
         emit changed();
     }
     append(row);

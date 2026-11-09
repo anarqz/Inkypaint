@@ -53,6 +53,7 @@ final class Preparer {
     private(set) var phase: Phase = .idle
     private(set) var extractFraction = 0.0
     private(set) var compileFraction = 0.0
+    private var functionProgress = false
     private(set) var detail = ""
     private(set) var log: [String] = []
     private(set) var started: Date?
@@ -64,7 +65,18 @@ final class Preparer {
 
     var isRunning: Bool { phase == .extracting || phase == .recompiling || phase == .installingDlc }
     /// The whole job: extraction is the first quarter, the recompile the rest (on an M2 it takes about 30 minutes).
-    var fraction: Double { 0.25 * extractFraction + 0.75 * compileFraction }
+    var fraction: Double {
+        switch phase {
+        case .extracting: return extractFraction
+        case .recompiling: return compileFraction
+        case .done: return 1
+        default: return 0
+        }
+    }
+    var percent: String? {
+        guard isRunning, fraction > 0, fraction < 1 else { return nil }
+        return (floor(fraction * 10000) / 10000).formatted(.percent.precision(.fractionLength(2)))
+    }
 
     /// Parallel compiles: two on an 8 GB Mac, which otherwise swaps; with more memory, one for each 2 GB past 4 GB,
     /// up to one for each core (giant functions are compiled at O1, which used to take the most memory).
@@ -86,6 +98,7 @@ final class Preparer {
         started = Date()
         extractFraction = 0
         compileFraction = 0
+        functionProgress = false
         Task { await run(runtime: runtime, sources: sources, paths: paths, recompileOnly: recompileOnly) }
     }
 
@@ -120,6 +133,7 @@ final class Preparer {
         started = Date()
         extractFraction = 0
         compileFraction = 0
+        functionProgress = false
         phase = .installingDlc
         detail = "Installing optional DLC; the base game is kept"
         let args = dlcArgs
@@ -178,6 +192,7 @@ final class Preparer {
                               expectedTitle: paths.titleID)
             compileFraction = 1
             phase = paths.isPrepared ? .done : .failed("The recompile ended without making the game. See the details.")
+            if phase == .done { detail = "Done" }
         } catch {
             phase = .failed(cancelled ? "Stopped. Preparing again picks up where it stopped." : error.localizedDescription)
         }
@@ -242,14 +257,19 @@ final class Preparer {
             extractFraction = min(1, Double(n[0]) / Double(n[1]))
             detail = "Extracted \(n[0]) of \(n[1]) MB"
             if log.last?.hasPrefix("  extracted ") == true { log[log.count - 1] = row; return }
-        // "compiled block 37/246: code_36, ..."
-        } else if t.hasPrefix("compiled block "), let n = numbers(t), n.count >= 2, n[1] > 0 {
+        } else if t.hasPrefix("completed functions "), let n = numbers(t), n.count >= 2, n[1] > 0 {
+            functionProgress = true
             compileFraction = min(1, Double(n[0]) / Double(n[1]))
-            detail = "Compiled \(n[0]) of \(n[1]) blocks"
+            detail = "Completed \(n[0]) of \(n[1]) functions"
+            if compileFraction == 1 { detail += ". Finishing the recompile." }
+        // Older runtimes report only completed blocks.
+        } else if !functionProgress, t.hasPrefix("compiled block "), let n = numbers(t), n.count >= 2, n[1] > 0 {
+            compileFraction = min(1, Double(n[0]) / Double(n[1]))
+            detail = compileFraction == 1 ? "Finishing the recompile" : "Compiled \(n[0]) of \(n[1]) blocks"
         } else if t.hasPrefix("Recompiling ") {
             detail = "Translating the game for Apple silicon"
         } else if t.hasPrefix("Built ") {
-            detail = "Done"
+            detail = "Verifying the output"
         }
         append(row)
     }

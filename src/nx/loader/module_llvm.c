@@ -45,7 +45,7 @@ typedef struct {
     Unit* units;
     size_t* order; /* the units by their estimated compile time, the longest first (unit_plan) */
     size_t* rank; /* per function: its place in the --layout order, or NO_RANK. NULL without one */
-    size_t count, next, done;
+    size_t count, next, done, functions_done;
     int failed;
     char error[1024];
 #ifdef _WIN32
@@ -243,6 +243,7 @@ static void worker(Queue* q) {
         }
         lock(q);
         ++q->done;
+        if (!rc) q->functions_done += q->units[i].last - q->units[i].first;
         if (rc && !q->failed) {
             q->failed = 1;
             snprintf(q->error, sizeof(q->error), "%s", error);
@@ -250,6 +251,7 @@ static void worker(Queue* q) {
         if (label) {
             /* every unit: a line every few seconds or minutes, whichever the machine manages */
             sprintf(name, "code_%03lu", (unsigned long)i);
+            printf("  completed functions %zu/%zu\n", q->functions_done, q->codegen->function_count);
             snx_report_unit(q->done, q->count + 1, name, label, q->units[i].reused, seconds); /* + the descriptor */
             const SnxIrStats* s = &q->units[i].stats;
             if (s->enabled)

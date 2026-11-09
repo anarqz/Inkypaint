@@ -293,7 +293,7 @@ ApplicationWindow {
                             InkText { text: modelData.title; kind: "headline"; Layout.fillWidth: true; wrapMode: Text.NoWrap }
                             Rectangle { // the badge: the preparation's percent, or incoming requests
                                 readonly property string label: modelData.id === "files" && app.preparer.running
-                                        ? Math.round(app.preparer.fraction * 100) + "%"
+                                        ? (app.preparer.fraction > 0 && app.preparer.fraction < 1 ? Math.floor(app.preparer.fraction * 100) + "%" : "…")
                                         : modelData.id === "online" && app.online.incoming.length > 0 ? String(app.online.incoming.length) : ""
                                 visible: label !== ""
                                 radius: 9

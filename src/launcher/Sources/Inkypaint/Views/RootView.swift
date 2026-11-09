@@ -44,7 +44,7 @@ struct RootView: View {
 
     private func badge(_ pane: Pane) -> Text? {
         if pane == .files, model.preparer.isRunning {
-            return Text(model.preparer.fraction, format: .percent.precision(.fractionLength(0)))
+            return Text(model.preparer.percent ?? "…")
         }
         if pane == .online, !model.online.incoming.isEmpty { return Text("\(model.online.incoming.count)") }
         return nil
