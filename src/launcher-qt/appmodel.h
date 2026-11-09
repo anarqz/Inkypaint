@@ -101,6 +101,7 @@ public:
     Q_INVOKABLE void useDataFolder(const QString& folder); // a path or a file: URL
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void revealGameFolder() { revealInFileManager(paths_.gameDir()); }
+    Q_INVOKABLE void uploadSupportLogs();
     Q_INVOKABLE void revealGameLog() { revealInFileManager(paths_.gameLog()); }
     Q_INVOKABLE void updatePatches() { online_.patches()->update(paths_); }
     Q_INVOKABLE bool patchesNeedRecompile() { return online_.patches()->needsRecompile(paths_); }

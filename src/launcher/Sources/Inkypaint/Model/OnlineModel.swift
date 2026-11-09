@@ -164,6 +164,18 @@ final class OnlineModel {
         _ = await act(f.id, done: "\(f.nickname) was removed from your friends.") { try await $0.remove(friend: f.id) }
     }
 
+    func uploadSupportLogs(game: String, logs: [String: String]) async -> String {
+        guard let session else { return "Sign in to GRID0+ to send logs." }
+        guard !logs.isEmpty else { return "No game logs were found." }
+        do {
+            let response = try await session.call("POST", "/emulator/v1/support-logs", json: ["game": game, "logs": logs])
+            guard response.ok else { return response.message }
+            return "Logs sent to GRID0+ support. " + (response.json?["report"] as? String ?? "")
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     func dismissNotice() { notice = nil }
 
     private func act(_ key: String, done: String?, _ body: (Grid0Session) async throws -> Void) async -> Bool {

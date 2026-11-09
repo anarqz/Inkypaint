@@ -293,12 +293,57 @@ static void launchRecord(const QString& log, const QString& message) {
         file.write((QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs) + " " + message + "\n").toUtf8());
 }
 
+void AppModel::uploadSupportLogs() {
+    if (playing() || !online_.signedIn()) return;
+    const QDir dir(GamePaths::logs());
+    const QStringList records = dir.entryList({"game-" + paths_.titleID + "-*.log.exit.log"},
+        QDir::Files | QDir::NoSymLinks, QDir::Time);
+    QString launcher;
+    QDateTime start, end;
+    if (!records.isEmpty()) {
+        const QString record = dir.filePath(records.first());
+        launcher = record.chopped(QString(".exit.log").size());
+        QFile file(record);
+        if (file.open(QIODevice::ReadOnly))
+            start = QDateTime::fromString(QString::fromUtf8(file.readLine(128)).section(' ', 0, 0), Qt::ISODateWithMs);
+        end = QFileInfo(record).lastModified();
+    }
+    const QString runtime = paths_.gameLog();
+    const QString threads = QFileInfo(runtime).dir().filePath("threads.txt");
+    QJsonObject logs;
+    const auto add = [&logs](const QString& kind, const QString& path) {
+        const QFileInfo info(path);
+        if (!info.isFile() || info.isSymLink()) return;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) return;
+        constexpr qint64 limit = 128 * 1024, header = 16 * 1024;
+        QByteArray data = file.read(file.size() > limit ? header : limit);
+        if (file.size() > limit) {
+            const QByteArray marker = "\n[Middle of log omitted]\n";
+            const auto tail = limit - data.size() - marker.size();
+            if (file.seek(file.size() - tail)) data += marker + file.read(tail);
+        }
+        if (!data.isEmpty()) logs.insert(kind, QString::fromLatin1(data.toBase64()));
+    };
+    const auto sameRun = [&](const QString& path) {
+        const auto modified = QFileInfo(path).lastModified();
+        return start.isValid() && modified >= start.addSecs(-1) && modified <= end.addSecs(1);
+    };
+    if (!launcher.isEmpty()) {
+        add("launcher", launcher);
+        add("exit", launcher + ".exit.log");
+    }
+    if (launcher.isEmpty() || sameRun(runtime)) add("runtime", runtime);
+    if (sameRun(threads)) add("threads", threads);
+    online_.uploadSupportLogs(paths_.titleID, logs);
+}
+
 void AppModel::play() {
     if (game_ || !prepared() || preparer_.running()) return;
     lastExit_.clear();
     QDir().mkpath(GamePaths::logs());
     const QString log = QDir(GamePaths::logs()).filePath(
-        "game-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz") + ".log");
+        "game-" + paths_.titleID + "-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz") + ".log");
     launchLog_ = log;
     started_ = {};
     launchRecord(log, "Starting game " + paths_.titleID);

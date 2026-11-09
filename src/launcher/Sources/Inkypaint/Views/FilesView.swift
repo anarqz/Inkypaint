@@ -413,6 +413,9 @@ private struct ReadyCard: View {
     @Environment(AppModel.self) private var model
     @State private var choosingData = false
     @State private var confirmRecompile = false
+    @State private var confirmSupportLogs = false
+    @State private var sendingSupportLogs = false
+    @State private var supportLogResult = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -428,6 +431,21 @@ private struct ReadyCard: View {
                         Button("Show Game Log") { model.paths.gameLog.revealInFinder() }.buttonStyle(.glass)
                         Spacer()
                     }
+                    Button("Send Logs to GRID0+ Support…") { confirmSupportLogs = true }
+                        .disabled(!model.online.isSignedIn || model.isPlaying || sendingSupportLogs)
+                        .confirmationDialog("Send logs to GRID0+ support?", isPresented: $confirmSupportLogs) {
+                            Button("Send Logs") {
+                                sendingSupportLogs = true
+                                Task {
+                                    supportLogResult = await model.uploadSupportLogs()
+                                    sendingSupportLogs = false
+                                }
+                            }
+                        } message: {
+                            Text("Send the selected game's latest diagnostic logs with your GRID0+ username. Logs may include local paths and system information.")
+                        }
+                    if !model.online.isSignedIn { Text("Sign in to GRID0+ to send logs.").font(.caption) }
+                    if !supportLogResult.isEmpty { Text(supportLogResult).font(.caption) }
                 }
             }
             GlassCard {

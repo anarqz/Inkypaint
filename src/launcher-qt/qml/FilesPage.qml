@@ -9,6 +9,19 @@ import QtQuick.Layouts
 // is ready, where it is and what can be done with it
 PageScroll {
     id: page
+    Dialog {
+        id: confirmSupportLogs
+        anchors.centerIn: parent
+        title: "Send logs to GRID0+ support?"
+        modal: true
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: app.uploadSupportLogs()
+        contentItem: InkText {
+            width: 360
+            wrapMode: Text.WordWrap
+            text: "Send the selected game's latest diagnostic logs with your GRID0+ username. Logs may include local paths and system information."
+        }
+    }
     readonly property var prep: app.preparer
     readonly property bool downloading: app.setupStep === "downloadingPatches"
     readonly property bool showProgress: prep.running || prep.phase !== "idle" || downloading
@@ -227,6 +240,22 @@ PageScroll {
                     spacing: 10
                     InkButton { text: Qt.platform.os === "windows" ? "Show in Explorer" : "Show in Files"; onClicked: app.revealGameFolder() }
                     InkButton { text: "Show Game Log"; onClicked: app.revealGameLog() }
+                }
+                InkButton {
+                    text: "Send Logs to GRID0+ Support…"
+                    enabled: app.online.signedIn && !app.playing && !app.online.busy.includes("supportLogs")
+                    onClicked: confirmSupportLogs.open()
+                }
+                InkText {
+                    visible: !app.online.signedIn
+                    text: "Sign in to GRID0+ to send logs."
+                    kind: "caption"
+                }
+                InkText {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    visible: text.length > 0
+                    text: app.online.supportLogResult
                 }
             }
         }

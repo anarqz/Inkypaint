@@ -229,6 +229,60 @@ final class AppModel {
         try? out.write(contentsOf: Data("\(timestamp) \(message)\n".utf8))
     }
 
+    func uploadSupportLogs() async -> String {
+        guard !isPlaying, online.isSignedIn else { return "Close the game and sign in to GRID0+ first." }
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        let prefix = "game-\(paths.titleID)-"
+        let records = (try? fm.contentsOfDirectory(at: GamePaths.logs, includingPropertiesForKeys: Array(keys))) ?? []
+        func modified(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: keys).contentModificationDate) ?? .distantPast
+        }
+        func regular(_ url: URL) -> Bool {
+            guard let values = try? url.resourceValues(forKeys: keys) else { return false }
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }
+        let record = records.filter {
+            $0.lastPathComponent.hasPrefix(prefix) && $0.lastPathComponent.hasSuffix(".log.exit.log") && regular($0)
+        }.max { modified($0) < modified($1) }
+        var logs: [String: String] = [:]
+        func add(_ kind: String, _ url: URL) {
+            guard regular(url), let file = try? FileHandle(forReadingFrom: url) else { return }
+            defer { try? file.close() }
+            do {
+                let limit = 128 * 1024
+                let size = try file.seekToEnd()
+                try file.seek(toOffset: 0)
+                var data = try file.read(upToCount: size > limit ? 16 * 1024 : limit) ?? Data()
+                if size > limit {
+                    data.append(Data("\n[Middle of log omitted]\n".utf8))
+                    let tail = limit - data.count
+                    try file.seek(toOffset: size - UInt64(tail))
+                    data.append(try file.read(upToCount: tail) ?? Data())
+                }
+                if !data.isEmpty { logs[kind] = data.base64EncodedString() }
+            } catch { return }
+        }
+        if let record {
+            let launcher = record.deletingPathExtension().deletingPathExtension()
+            add("launcher", launcher)
+            add("exit", record)
+            if let encoded = logs["exit"], let data = Data(base64Encoded: encoded),
+               let timestamp = String(decoding: data, as: UTF8.self).split(separator: " ").first,
+               let start = ISO8601DateFormatter().date(from: String(timestamp)) {
+                let end = modified(record)
+                for (kind, url) in [("runtime", paths.gameLog),
+                                    ("threads", paths.gameLog.deletingLastPathComponent().appendingPathComponent("threads.txt"))] {
+                    let date = modified(url)
+                    if date >= start.addingTimeInterval(-1) && date <= end.addingTimeInterval(1) { add(kind, url) }
+                }
+            }
+        } else {
+            add("runtime", paths.gameLog)
+        }
+        return await online.uploadSupportLogs(game: paths.titleID, logs: logs)
+    }
+
     func play() {
         guard running == nil, isPrepared, !preparer.isRunning else { return }
         lastExit = nil
@@ -236,7 +290,7 @@ final class AppModel {
         stopRequested = false
         do {
             try FileManager.default.createDirectory(at: GamePaths.logs, withIntermediateDirectories: true)
-            let log = GamePaths.logs.appendingPathComponent("game-\(Self.stamp())-\(UUID().uuidString.prefix(8)).log")
+            let log = GamePaths.logs.appendingPathComponent("game-\(paths.titleID)-\(Self.stamp())-\(UUID().uuidString.prefix(8)).log")
             launchLog = log
             launchRecord(log, "Starting game")
             try deployRuntime()

@@ -23,6 +23,7 @@ class OnlineModel : public QObject {
     Q_PROPERTY(QVariantList incoming READ incoming NOTIFY changed)
     Q_PROPERTY(QVariantList outgoing READ outgoing NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
+    Q_PROPERTY(QString supportLogResult READ supportLogResult NOTIFY changed)
     Q_PROPERTY(QString notice READ notice NOTIFY changed)
     Q_PROPERTY(QString refreshed READ refreshed NOTIFY changed)
     Q_PROPERTY(QString username READ username NOTIFY changed)
@@ -42,6 +43,7 @@ public:
     QVariantList incoming() const { return incoming_; }
     QVariantList outgoing() const { return outgoing_; }
     QString error() const { return error_; }
+    QString supportLogResult() const { return supportLogResult_; }
     QString notice() const { return notice_; }
     QString refreshed() const { return refreshed_.isValid() ? refreshed_.toString("HH:mm") : QString(); }
     QString username() const { return username_; }
@@ -54,6 +56,7 @@ public:
     Q_INVOKABLE void setPlaysOnline(bool on);
     QString passwordForGame() const; // when the game plays online
 
+    void uploadSupportLogs(const QString& game, const QJsonObject& logs);
     Q_INVOKABLE void signIn(const QString& username, const QString& password, const QString& server);
     Q_INVOKABLE void signOut();
     Q_INVOKABLE void refresh();
@@ -75,6 +78,7 @@ private:
     QString account_ = "signedOut";
     QVariantMap me_;
     QVariantList friends_, incoming_, outgoing_;
+    QString supportLogResult_;
     QString error_, notice_, username_, server_;
     QDateTime refreshed_;
     QSet<QString> busy_;

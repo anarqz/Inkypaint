@@ -80,6 +80,8 @@ void OnlineModel::signIn(const QString& user, const QString& password, const QSt
                         s.setValue("grid0Server", server);
                         if (session_) session_->deleteLater();
                         session_ = candidate;
+                        busy_.remove("supportLogs");
+                        supportLogResult_.clear();
                         refreshing_ = 0; // the old session's answers never come
                         me_ = grid0Player(r.json());
                         account_ = "signedIn";
@@ -93,6 +95,8 @@ void OnlineModel::signOut() {
     Grid0Credentials::remove(username_);
     if (session_) session_->deleteLater();
     session_ = nullptr;
+    busy_.remove("supportLogs");
+    supportLogResult_.clear();
     refreshing_ = 0;
     me_.clear();
     friends_.clear();
@@ -156,6 +160,29 @@ void OnlineModel::refresh() {
             outgoing_ = read("outgoing");
         }
         landed(!why.isEmpty() ? why : r.ok() ? QString() : r.message());
+    });
+}
+
+void OnlineModel::uploadSupportLogs(const QString& game, const QJsonObject& logs) {
+    if (!session_ || busy_.contains("supportLogs")) return;
+    supportLogResult_.clear();
+    if (logs.isEmpty()) {
+        supportLogResult_ = "No game logs were found.";
+        emit changed();
+        return;
+    }
+    busy_.insert("supportLogs");
+    emit changed();
+    const QJsonObject body{{"game", game}, {"logs", logs}};
+    auto* session = session_.data();
+    session->call("POST", "/emulator/v1/support-logs", &body, [this, session](const Grid0Response& r, const QString& why) {
+        if (session_ != session) return;
+        busy_.remove("supportLogs");
+        if (why.isEmpty() && r.ok())
+            supportLogResult_ = "Logs sent to GRID0+ support. " + r.json().value("report").toString();
+        else
+            supportLogResult_ = why.isEmpty() ? r.message() : why;
+        emit changed();
     });
 }
 
