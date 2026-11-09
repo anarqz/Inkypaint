@@ -163,7 +163,7 @@ final class AppModel {
     func recompile() {
         pane = .files
         preparer.reset()
-        prepare()
+        preparer.start(sources: sources, paths: paths, recompileOnly: true)
     }
 
     func prepare() { preparer.start(sources: sources, paths: paths) }

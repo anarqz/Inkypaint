@@ -18,6 +18,8 @@
 #include "common/cpu/recompiler/llvm/ir.h"
 #include "common/utilities/build_info.h"
 #include "common/utilities/common.h"
+#include "common/utilities/coxx_patch.h"
+#include "nx/runtime/driver/inkypaint.h"
 #include "common/utilities/ini_lines.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_loader.h"
@@ -1213,14 +1215,32 @@ int snx_main(int argc, char** argv) {
     LOG("startup: loading runtime hints\n");
     load_hints();
     LOG("startup: loading game executables\n");
-    if (loader_load()) fatal("Could not load the game executables. See the .log for details.");
+    int launch_patches = 0;
+    if (g_mod->title_id == INKYPAINT_TITLE_ID && !snx_module_static) {
+        char* selection = snx_path_join(g_datadir, SNX_COXX_SELECTION);
+        if (snx_is_file(selection)) {
+            char* stamp_path = snx_format("%s%s.abi", g_exedir, g_exename);
+            size_t stamp_size;
+            char* stamp = (char*)snx_read_file(stamp_path, &stamp_size);
+            launch_patches = stamp && strstr(stamp, SNX_COXX_READY);
+            free(stamp);
+            free(stamp_path);
+            if (!launch_patches)
+                fatal("Recompile the game once before using Coxxs’ launch patches.");
+        }
+        if (loader_load_patched(launch_patches ? selection : NULL, jit_code_changed))
+            fatal("Could not load the game executables or apply Coxxs’ patches. See the log for details.");
+        free(selection);
+    } else if (loader_load()) {
+        fatal("Could not load the game executables. See the .log for details.");
+    }
     nce_init(); /* the patches of native code, before the hooks take their functions */
     kernel_load_symbols();
     hook_install(); /* before NVN, which takes what a slot holds, and the JIT, which reads the slots */
     nvn_loader_init();
     /* after NVN, which says whether calls must go through the slots it takes. The JIT compiles A64: a 32-bit
        game's blocks are arm.c's, and its hints are A32 block keys the JIT must not warm-compile */
-    if (!g_arm_mod && !nce_on()) jit_init();
+    if (!g_arm_mod && !nce_on()) jit_init(launch_patches);
     inkypaint_display_init();
     inkypaint_graphics_init();
     inkypaint_framerate_init();

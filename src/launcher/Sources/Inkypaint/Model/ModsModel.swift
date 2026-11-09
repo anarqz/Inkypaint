@@ -98,7 +98,8 @@ enum ModFiles {
     /// The stamp the game was last recompiled with ("" for none)
     static func recorded(_ abi: URL) -> String {
         guard let text = try? String(contentsOf: abi, encoding: .utf8), let at = text.range(of: " mods ") else { return "" }
-        return String(text[at.upperBound...])
+        let end = text.range(of: "\nmade ", options: .backwards)?.lowerBound ?? text.endIndex
+        return at.upperBound <= end ? String(text[at.upperBound..<end]) : ""
     }
 
     /// Where a download keeps its mods: every folder under base that holds a romfs/ or an exefs/ (the folder itself,
@@ -212,6 +213,14 @@ final class ModsModel {
         var id: String { name }
     }
 
+    struct CoxxPatch: Identifiable {
+        let id: Int
+        let name: String
+        let on: Bool
+    }
+
+    private(set) var coxxNeedsPreparation = false
+    private(set) var coxxPatches: [CoxxPatch] = []
     private(set) var mods: [Mod] = []
     private(set) var needsRecompile = false
     private(set) var busy = false
@@ -219,12 +228,98 @@ final class ModsModel {
     var notice: String?
 
     private static let section = "Game"
+    private static let coxxFolder = "inkypaint-coxxs"
+
+    private func coxxFiles(_ paths: GamePaths) -> (catalog: URL, active: URL) {
+        let dir = folder(paths).appendingPathComponent(Self.coxxFolder)
+        return (dir.appendingPathComponent("catalog.txt"), folder(paths).deletingLastPathComponent().appendingPathComponent("coxxs-launch.pchtxt"))
+    }
+
+    private func coxxLines(_ url: URL) -> [String] {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 256 * 1024 + 1), data.count <= 256 * 1024,
+              let text = String(data: data, encoding: .utf8) else { return [] }
+        return text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+    }
+
+    private func coxxSections(_ lines: [String]) -> [CoxxPatch] {
+        var sections: [CoxxPatch] = []
+        var comment = ""
+        for (index, raw) in lines.enumerated() {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line == "@stop" { break }
+            if line.hasPrefix("//") {
+                comment = line.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            } else if line == "@enabled" || line == "@disabled" {
+                sections.append(CoxxPatch(id: index, name: comment, on: line == "@enabled"))
+                comment = ""
+            }
+        }
+        return sections
+    }
+
+    private func saveCoxxLines(_ lines: [String], to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    func importCoxxPatches(_ url: URL, _ paths: GamePaths, _ settings: GameSettings) {
+        guard !paths.isRaiders else { return }
+        let files = coxxFiles(paths)
+        guard !FileManager.default.fileExists(atPath: files.active.path) else {
+            error = "Turn off the selected patches before replacing the catalog."
+            return
+        }
+        var lines = coxxLines(url)
+        let sections = coxxSections(lines)
+        guard lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) ==
+            "@nsobid-28C4287AEE36F7499DA60F3E68B54C70DA382D75", !sections.isEmpty else {
+            error = "Choose Coxxs’ Splatoon 3 11.3.0 patch file."
+            return
+        }
+        for patch in sections { lines[patch.id] = "@disabled" }
+        error = nil
+        do { try saveCoxxLines(lines, to: files.catalog) }
+        catch { self.error = "Couldn’t save the patch catalog." }
+        refresh(paths, settings)
+    }
+
+    func setCoxxPatch(_ id: Int, _ on: Bool, _ paths: GamePaths, _ settings: GameSettings) {
+        guard !paths.isRaiders else { return }
+        let files = coxxFiles(paths)
+        let exists = FileManager.default.fileExists(atPath: files.active.path)
+        var lines = coxxLines(exists ? files.active : files.catalog)
+        guard coxxSections(lines).contains(where: { $0.id == id }) else { return }
+        lines[id] = on ? "@enabled" : "@disabled"
+        error = nil
+        do {
+            if coxxSections(lines).contains(where: { $0.on }) {
+                try saveCoxxLines(lines, to: files.active)
+            } else if exists {
+                try FileManager.default.removeItem(at: files.active)
+            }
+        } catch { self.error = "Couldn’t save the patch selection." }
+        refresh(paths, settings)
+    }
 
     func folder(_ paths: GamePaths) -> URL { Grid0Patches.modsFolder(paths) }
 
     func refresh(_ paths: GamePaths, _ settings: GameSettings) {
         let off = settings.file.value("mods_off") ?? "", dir = folder(paths)
-        mods = ModFiles.list(dir).filter { !$0.hasPrefix("grid0plus-") }.map { name in
+        let files = coxxFiles(paths)
+        let fm = FileManager.default
+        let legacy = folder(paths).appendingPathComponent(Self.coxxFolder).appendingPathComponent("exefs/coxxs.pchtxt")
+        if !paths.isRaiders && fm.fileExists(atPath: legacy.path) && !fm.fileExists(atPath: files.active.path) {
+            do { try fm.moveItem(at: legacy, to: files.active) }
+            catch { self.error = "Couldn’t move the existing Coxxs patch selection." }
+        }
+        let active = fm.fileExists(atPath: files.active.path)
+        let stamp = try? String(contentsOf: paths.gameDir.appendingPathComponent("\(paths.titleID).abi"), encoding: .utf8)
+        coxxNeedsPreparation = !paths.isRaiders && paths.isPrepared && fm.fileExists(atPath: files.catalog.path)
+            && !(stamp?.contains("\ncoxxs-launch 1\n") ?? false)
+        coxxPatches = paths.isRaiders ? [] : coxxSections(coxxLines(active ? files.active : files.catalog))
+        mods = ModFiles.list(dir).filter { !$0.hasPrefix("grid0plus-") && $0 != Self.coxxFolder }.map { name in
             let mod = dir.appendingPathComponent(name)
             let issue = ModFiles.normalizeInstalled(mod)
             return Mod(name: name, on: !ModFiles.isOff(off, name), romfs: ModFiles.hasRomfs(mod), code: ModFiles.hasCode(mod), sdmc: ModFiles.hasSdmc(mod), issue: issue)

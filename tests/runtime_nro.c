@@ -32,6 +32,13 @@ char g_datadir[1024];
         }                                                                                                              \
     } while (0)
 
+static unsigned changed_calls;
+static void patched_code(u64 addr, u64 size) {
+    CHECK(addr == info.base + 4 && size == 4);
+    CHECK(guest[addr + 1] == 0xab);
+    ++changed_calls;
+}
+
 void logf_(int level, const char* fmt, ...) {
     (void)level;
     (void)fmt;
@@ -224,6 +231,27 @@ int main(void) {
         patch_count = 0;
         snx_remove_tree(dir);
         free(patch_paths[0]);
+        free(dir);
+    }
+    {
+        static const char text[] =
+            "@nsobid-4242424242424242424242424242424242424242424242424242424242424242\n"
+            "@flag offset_shift 0x100\n@enabled\n00000005 ABCD\n00001000 EE\n";
+        char* dir = snx_temp_dir(NULL);
+        CHECK(dir != NULL);
+        char* path = snx_path_join(dir, "launch.pchtxt");
+        CHECK(!snx_write_file(path, text, sizeof text - 1));
+        nso_fixture();
+        CHECK(!loader_load_patched(path, patched_code));
+        CHECK(changed_calls == 1 && guest[info.base + 5] == 0xab && guest[info.base + 0x1000] == 0xee);
+        nso_fixture();
+        CHECK(!loader_load());
+        CHECK(changed_calls == 1 && guest[info.base + 5] == (u8)(5 * 7) && guest[info.base + 0x1000] == 0x71);
+        nso_fixture();
+        info.build_id[0] = file[0x40] = 0x43;
+        CHECK(loader_load_patched(path, patched_code) == -1 && changed_calls == 1);
+        snx_remove_tree(dir);
+        free(path);
         free(dir);
     }
     printf("Runtime NRO and NSO: %u checks passed\n", checks);

@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 struct ModsView: View {
     @Environment(AppModel.self) private var model
     @State private var choosing = false
+    @State private var choosingCoxx = false
     @State private var removing: String?
     @State private var dropping = false
 
@@ -25,6 +26,7 @@ struct ModsView: View {
                 if mods.needsRecompile { recompileCard }
                 addCard
                 listCard
+                if !model.paths.isRaiders { coxxCard }
             }
             .padding(28)
             .frame(maxWidth: 760)
@@ -78,7 +80,7 @@ struct ModsView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Recompile for the code mods").font(.headline)
                     Text(model.preparer.isRunning ? "Recompiling…"
-                         : "The mods that change the game's code aren't compiled in yet. Until then the game runs without them (their files still apply).")
+                         : "Recompile to apply your code mod changes. Until then, the game uses the previously compiled code.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -127,6 +129,37 @@ struct ModsView: View {
                 }
             }
             return true
+        }
+    }
+
+    private var coxxCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Coxxs’ Patches").font(.headline)
+                Text("For Splatoon 3 11.3.0. Patches may cause issues online. Recompile once to prepare the game. After that, restart the game to apply any changes. If selected patches write to the same location, the later patch takes priority.")
+                    .foregroundStyle(.secondary)
+                HStack {
+                    if let url = URL(string: "https://github.com/Coxxs/public-pchtxt/blob/main/SPL3_PUBLIC_11.3.0.pchtxt") {
+                        Link("Get Patch File…", destination: url)
+                    }
+                    Button("Import Patch File…") { choosingCoxx = true }
+                        .disabled(model.isPlaying || model.preparer.isRunning)
+                        .fileImporter(isPresented: $choosingCoxx, allowedContentTypes: [UTType(filenameExtension: "pchtxt") ?? .plainText]) { result in
+                            guard case .success(let url) = result, !model.isPlaying, !model.preparer.isRunning else { return }
+                            let scoped = url.startAccessingSecurityScopedResource()
+                            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                            model.mods.importCoxxPatches(url, model.paths, model.settings)
+                        }
+                    Button("Prepare Patch Support") { model.recompile() }
+                        .disabled(!model.mods.coxxNeedsPreparation || model.isPlaying || model.preparer.isRunning || model.setupStep != .idle)
+                }
+                ForEach(model.mods.coxxPatches) { patch in
+                    Toggle(patch.name, isOn: Binding(get: { patch.on }, set: {
+                        model.mods.setCoxxPatch(patch.id, $0, model.paths, model.settings)
+                    }))
+                    .disabled(model.isPlaying || model.preparer.isRunning)
+                }
+            }
         }
     }
 

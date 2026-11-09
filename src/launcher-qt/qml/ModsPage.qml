@@ -50,7 +50,7 @@ PageScroll {
                 InkText { text: "Recompile for the code mods"; kind: "headline" }
                 InkText {
                     text: app.preparer.running ? "Recompiling…"
-                        : "The mods that change the game's code aren't compiled in yet. Until then the game runs without them (their files still apply)."
+                        : "Recompile to apply your code mod changes. Until then, the game uses the previously compiled code."
                     kind: "secondary"
                     Layout.fillWidth: true
                 }
@@ -137,6 +137,57 @@ PageScroll {
                 }
             }
         }
+    }
+
+    GlassCard {
+        visible: !app.raiders
+        Layout.fillWidth: true
+        ColumnLayout {
+            width: parent.width
+            spacing: 10
+            InkText { text: "Coxxs’ Patches"; kind: "headline" }
+            InkText {
+                text: "For Splatoon 3 11.3.0. Patches may cause issues online. Recompile once to prepare the game. After that, restart the game to apply any changes. If selected patches write to the same location, the later patch takes priority."
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                InkButton {
+                    text: "Get Patch File…"
+                    onClicked: Qt.openUrlExternally("https://github.com/Coxxs/public-pchtxt/blob/main/SPL3_PUBLIC_11.3.0.pchtxt")
+                }
+                InkButton {
+                    text: "Import Patch File…"
+                    enabled: !app.playing && !app.preparer.running
+                    onClicked: coxxDialog.open()
+                }
+                InkButton {
+                    text: "Prepare Patch Support"
+                    enabled: mods.coxxNeedsPreparation && !app.playing && !app.preparer.running && app.setupStep === "idle"
+                    onClicked: app.recompile()
+                }
+            }
+            Repeater {
+                model: mods.coxxPatches
+                delegate: RowLayout {
+                    required property int index
+                    required property var modelData
+                    Layout.fillWidth: true
+                    InkText { text: modelData.name; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    InkSwitch {
+                        checked: modelData.on
+                        enabled: !app.playing && !app.preparer.running
+                        onToggled: mods.setCoxxPatch(index, checked)
+                    }
+                }
+            }
+        }
+    }
+    FileDialog {
+        id: coxxDialog
+        title: "Choose Coxxs’ Splatoon 3 11.3.0 patch file"
+        nameFilters: ["IPSwitch patches (*.pchtxt)"]
+        onAccepted: if (!app.playing && !app.preparer.running) mods.importCoxxPatches(selectedFile)
     }
 
     FolderDialog {

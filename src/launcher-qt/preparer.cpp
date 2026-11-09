@@ -96,8 +96,11 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
     paths_ = paths;
     QDir().mkpath(paths.data);
     extractArgs_.clear();
-    if (paths.isExtracted()) {
-        append("Already extracted: " + displayPath(paths.work()));
+    if (recompileOnly && !paths_.isExtracted() && paths.isPrepared()) {
+        paths_.sourceFolder = QDir(paths.gameDir()).filePath(paths.titleID + "_data");
+    }
+    if (paths_.isExtracted()) {
+        append("Already extracted: " + displayPath(paths_.work()));
         extract_ = 1;
     } else {
         if (recompileOnly) {
@@ -129,7 +132,14 @@ void Preparer::step() {
         run(extractArgs_);
     } else {
         detail_ = "Translating the game for this PC";
-        run({"--data", paths_.data, "-r", paths_.work(), "--outdir", paths_.recompiled(), "--runtime", Bundled::runtime(), "--jobs",
+        QString outdir = paths_.recompiled();
+        const QFileInfo installed(paths_.gameDir());
+        if (installed.isSymLink() && paths_.isPrepared()) {
+            const QFileInfo target(installed.canonicalFilePath());
+            if (target.isDir() && target.fileName() == paths_.titleID)
+                outdir = target.absolutePath();
+        }
+        run({"--data", paths_.data, "-r", paths_.work(), "--outdir", outdir, "--runtime", Bundled::runtime(), "--jobs",
              QString::number(jobs()), "-O", "2"});
     }
     emit changed();

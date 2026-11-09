@@ -5,6 +5,7 @@
    would. Written from Switchbrew's NSO and NRO pages and what the recompiler (nx/loader/loader.c) records */
 #include "nx/runtime/loader.h"
 #include "nx/runtime/main.h"
+#include "nx/runtime/driver/inkypaint.h"
 #include "nx/hle/filesystem/fs.h"
 #include "common/utilities/patches.h"
 #include "nx/memory/mem.h"
@@ -150,7 +151,43 @@ static int protect(const SnxModInfo* mi) {
     return 0;
 }
 
-static int load_module(const SnxModInfo* mi) {
+/* Apply the selected patch to the freshly loaded image and invalidate only changed instructions. */
+static int patch_at_launch(const SnxModInfo* mi, const char* path, void (*changed)(u64, u64)) {
+    char error[1024];
+    u8* image = GP(mi->base);
+    u8* text = image + mi->text_off;
+    u32 end = mi->text_off + mi->text_size;
+    if (mi->ro_off + mi->ro_size > end) end = mi->ro_off + mi->ro_size;
+    if (mi->data_off + mi->data_size > end) end = mi->data_off + mi->data_size;
+    int matches = snx_patch_for(path, mi->build_id, error, sizeof error);
+    if (matches != 1) {
+        WARN("launch patch: %s\n", matches < 0 ? error : "The patch build ID does not match the main executable.");
+        return -1;
+    }
+    u8* before = malloc(mi->text_size);
+    if (!before) return -1;
+    memcpy(before, text, mi->text_size);
+    int rc = snx_patch_apply(path, image, end, error, sizeof error);
+    if (rc) WARN("launch patch: %s\n", error);
+    else {
+        u64 at = 0;
+        while (at + 4 <= mi->text_size) {
+            if (!memcmp(before + at, text + at, 4)) {
+                at += 4;
+                continue;
+            }
+            u64 start = at;
+            do at += 4;
+            while (at + 4 <= mi->text_size && memcmp(before + at, text + at, 4));
+            changed(mi->base + mi->text_off + start, at - start);
+        }
+        LOG("launch patch: applied %s\n", path);
+    }
+    free(before);
+    return rc;
+}
+
+static int load_module(const SnxModInfo* mi, const char* patch, void (*changed)(u64, u64)) {
     PFileMap map;
     int rc;
     memset(&map, 0, sizeof map);
@@ -169,6 +206,7 @@ static int load_module(const SnxModInfo* mi) {
             memcpy(GP(mi->base), map.data, rd32(map.data + 0x18));
         else if (!(rc = copy_nso(mi, &map)))
             rc = patch_nso(mi);
+        if (!rc && patch) rc = patch_at_launch(mi, patch, changed);
     }
     plat_file_unmap(&map);
     if (rc) return rc;
@@ -182,11 +220,45 @@ static int load_module(const SnxModInfo* mi) {
     return 0;
 }
 
-int loader_load(void) {
-    for (u32 i = 0; i < g_mod->nmods; i++)
-        if (load_module(&g_mod->mods[i])) return -1;
-    return 0;
+/* Flexlion redirects Shoal's rule pointer into its replacement SDK at startup.
+   Carry the selected rule into that table before the SDK installs the pointer. */
+static void patch_flexlion_tricolor(const SnxModInfo* main, const SnxModInfo* sdk) {
+    static const u8 main_id[32] = {0x28,0xc4,0x28,0x7a,0xee,0x36,0xf7,0x49,0x9d,0xa6,
+                                  0x0f,0x3e,0x68,0xb5,0x4c,0x70,0xda,0x38,0x2d,0x75};
+    static const u8 sdk_id[32] = {0x06,0x15,0x7c,0x61,0x37,0x9b,0x7a,0x27,0x84,0x0b,
+                                 0x1f,0xa3,0x9c,0x98,0x55,0x74,0x15,0xa1,0x50,0x98};
+    const u32 main_rule = 0x6003510, sdk_table = 0x427430;
+    if (g_mod->title_id != INKYPAINT_TITLE_ID || !main || !sdk ||
+        memcmp(main->build_id, main_id, sizeof main_id) || memcmp(sdk->build_id, sdk_id, sizeof sdk_id) ||
+        main_rule < main->data_off || !inside(main_rule - main->data_off, 4, main->data_size) ||
+        sdk_table < sdk->data_off || !inside(sdk_table - sdk->data_off, 24, sdk->data_size) ||
+        rd32(GP(main->base + main_rule)) != 5)
+        return;
+    u8* rules = GP(sdk->base + sdk_table);
+    for (u32 i = 0; i < 6; ++i)
+        if (rd32(rules + 4 * i) != i) return;
+    rules[16] = 5;
+    LOG("launch patch: applied Tricolor to the Flexlion Shoal rule table\n");
 }
+
+int loader_load_patched(const char* path, void (*changed)(u64, u64)) {
+    int applied = 0;
+    const SnxModInfo *main = NULL, *sdk = NULL;
+    for (u32 i = 0; i < g_mod->nmods; i++) {
+        const SnxModInfo* mi = &g_mod->mods[i];
+        const char* patch = path && !mi->is_nro && !strcmp(mi->name, "main") ? path : NULL;
+        if (load_module(mi, patch, changed)) return -1;
+        if (patch) {
+            applied = 1;
+            main = mi;
+        }
+        if (!mi->is_nro && !strcmp(mi->name, "sdk")) sdk = mi;
+    }
+    if (applied) patch_flexlion_tricolor(main, sdk);
+    return path && !applied ? -1 : 0;
+}
+
+int loader_load(void) { return loader_load_patched(NULL, NULL); }
 /* "module.segment" in out (size bytes): its length, as snprintf truncated it */
 static size_t seg_name(char* out, size_t size, const char* module, const char* segment) {
     int n = snprintf(out, size, "%s.%s", module, segment);

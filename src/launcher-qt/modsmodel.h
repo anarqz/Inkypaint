@@ -12,6 +12,8 @@
 class ModsModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList mods READ mods NOTIFY changed) // {name, on, romfs, code}
+    Q_PROPERTY(bool coxxNeedsPreparation READ coxxNeedsPreparation NOTIFY changed)
+    Q_PROPERTY(QVariantList coxxPatches READ coxxPatches NOTIFY changed)
     Q_PROPERTY(bool needsRecompile READ needsRecompile NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
@@ -19,6 +21,10 @@ class ModsModel : public QObject {
 public:
     ModsModel(const GamePaths* paths, GameSettings* settings, QObject* parent = nullptr);
     QVariantList mods() const { return mods_; }
+    bool coxxNeedsPreparation() const { return coxxNeedsPreparation_; }
+    QVariantList coxxPatches() const { return coxxPatches_; }
+    Q_INVOKABLE void importCoxxPatches(const QUrl& url);
+    Q_INVOKABLE void setCoxxPatch(int index, bool enabled);
     bool needsRecompile() const { return needsRecompile_; }
     bool busy() const { return busy_; }
     QString error() const { return error_; }
@@ -39,7 +45,8 @@ private:
     void finished(const QStringList& added, const QString& error);
     const GamePaths* paths_;
     GameSettings* settings_;
-    QVariantList mods_;
+    QVariantList mods_, coxxPatches_;
+    bool coxxNeedsPreparation_ = false;
     bool needsRecompile_ = false, busy_ = false;
     QString error_, notice_;
 };

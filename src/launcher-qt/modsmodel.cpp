@@ -2,16 +2,50 @@
 // Copyright 2026 the inkypaint contributors
 #include "modsmodel.h"
 #include "modfiles.h"
+#include "../common/utilities/coxx_patch.h"
 #include <QDir>
 #include <QFileInfo>
 #include <QProcess>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QUrl>
+#include <algorithm>
 
 static const QString grid0Prefix = "grid0plus-"; // the Online page's
 static const QString section = "Game";
+
+static const QString coxxFolder = "inkypaint-coxxs";
+static const QString coxxCatalog = "catalog.txt";
+
+
+static QByteArray readCatalog(const QString& path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly) || file.size() > 256 * 1024) return {};
+    return file.readAll();
+}
+
+static QVariantList coxxSections(const QList<QByteArray>& lines) {
+    QVariantList result;
+    QByteArray comment;
+    for (qsizetype i = 0; i < lines.size(); ++i) {
+        const auto line = lines[i].trimmed();
+        if (line == "@stop") break;
+        if (line.startsWith("//")) comment = line.mid(2).trimmed();
+        else if (line == "@enabled" || line == "@disabled") {
+            result.append(QVariantMap{{"name", QString::fromUtf8(comment)}, {"line", i}, {"on", line == "@enabled"}});
+            comment.clear();
+        }
+    }
+    return result;
+}
+
+static bool saveCatalog(const QString& path, const QList<QByteArray>& lines) {
+    QSaveFile file(path);
+    const auto data = lines.join('\n');
+    return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
+}
 
 ModsModel::ModsModel(const GamePaths* paths, GameSettings* settings, QObject* parent)
     : QObject(parent), paths_(paths), settings_(settings) {}
@@ -21,8 +55,21 @@ QString ModsModel::folder() const { return QDir(paths_->gameDir()).filePath(path
 void ModsModel::refresh() {
     const QString off = settings_->value("mods_off"), dir = folder();
     mods_.clear();
+    coxxPatches_.clear();
+    coxxNeedsPreparation_ = false;
+    if (!paths_->raiders()) {
+        const QDir catalog(QDir(dir).filePath(coxxFolder));
+        const QString active = QDir(dir).filePath("../" SNX_COXX_SELECTION);
+        const QString legacy = catalog.filePath("exefs/coxxs.pchtxt");
+        if (QFileInfo::exists(legacy) && !QFileInfo::exists(active) && !QFile::rename(legacy, active))
+            error_ = "Couldn’t move the existing Coxxs patch selection.";
+        const auto stamp = readCatalog(QDir(paths_->gameDir()).filePath(paths_->titleID + ".abi"));
+        coxxNeedsPreparation_ = paths_->isPrepared() && QFileInfo::exists(catalog.filePath(coxxCatalog))
+                                 && !stamp.contains(SNX_COXX_READY);
+        coxxPatches_ = coxxSections(readCatalog(QFileInfo::exists(active) ? active : catalog.filePath(coxxCatalog)).split('\n'));
+    }
     for (const QString& name : ModFiles::list(dir)) {
-        if (name.startsWith(grid0Prefix)) continue;
+        if (name.startsWith(grid0Prefix) || name == coxxFolder) continue;
         QString mod = QDir(dir).filePath(name);
         const QString issue = ModFiles::normalizeInstalled(mod);
         mods_.append(QVariantMap{{"name", name},
@@ -36,6 +83,47 @@ void ModsModel::refresh() {
     needsRecompile_ = paths_->isPrepared() &&
                       ModFiles::stamp(dir, off) != ModFiles::recorded(QDir(paths_->gameDir()).filePath(paths_->titleID + ".abi"));
     emit changed();
+}
+
+void ModsModel::importCoxxPatches(const QUrl& url) {
+    if (paths_->raiders() || !url.isLocalFile()) return;
+    const QDir catalog(QDir(folder()).filePath(coxxFolder));
+    if (QFileInfo::exists(QDir(folder()).filePath("../" SNX_COXX_SELECTION))) {
+        error_ = "Turn off the selected patches before replacing the catalog.";
+        emit changed();
+        return;
+    }
+    auto lines = readCatalog(url.toLocalFile()).split('\n');
+    const auto sections = coxxSections(lines);
+    if (lines.first().trimmed() != "@nsobid-28C4287AEE36F7499DA60F3E68B54C70DA382D75" || sections.isEmpty()) {
+        error_ = "Choose Coxxs' Splatoon 3 11.3.0 patch file.";
+        emit changed();
+        return;
+    }
+    for (const auto& section : sections) lines[section.toMap().value("line").toLongLong()] = "@disabled";
+    error_.clear();
+    if (!QDir().mkpath(catalog.path()) || !saveCatalog(catalog.filePath(coxxCatalog), lines))
+        error_ = "Couldn't save the patch catalog.";
+    refresh();
+}
+
+void ModsModel::setCoxxPatch(int index, bool enabled) {
+    if (paths_->raiders()) return;
+    const QDir catalog(QDir(folder()).filePath(coxxFolder));
+    const QString active = QDir(folder()).filePath("../" SNX_COXX_SELECTION);
+    const bool exists = QFileInfo::exists(active);
+    auto lines = readCatalog(exists ? active : catalog.filePath(coxxCatalog)).split('\n');
+    const auto sections = coxxSections(lines);
+    if (index < 0 || index >= sections.size()) return;
+    lines[sections[index].toMap().value("line").toLongLong()] = enabled ? "@enabled" : "@disabled";
+    const auto updated = coxxSections(lines);
+    const bool any = std::any_of(updated.begin(), updated.end(), [](const QVariant& entry) {
+        return entry.toMap().value("on").toBool();
+    });
+    error_.clear();
+    if (any ? !saveCatalog(active, lines) : exists && !QFile::remove(active))
+        error_ = "Couldn't save the patch selection.";
+    refresh();
 }
 
 void ModsModel::setOn(const QString& name, bool on) {

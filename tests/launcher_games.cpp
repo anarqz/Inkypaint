@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
         CHECK(dataIndex >= 0 && dataIndex + 1 < args.size());
         GamePaths fixture{args[dataIndex + 1]}; fixture.titleID = "0400380020056000";
         CHECK(QDir().mkpath(fixture.gameDir()));
-        CHECK(QFile::copy(QCoreApplication::applicationFilePath(), fixture.executable()));
+        CHECK(QFile::exists(fixture.executable()) || QFile::copy(QCoreApplication::applicationFilePath(), fixture.executable()));
         return 0;
     }
     QCoreApplication::setOrganizationName("InkypaintTests");
@@ -70,6 +70,36 @@ int main(int argc, char** argv) {
     GamePaths splatoon{data};
     QFile splatoonIni(splatoon.settings()); CHECK(splatoonIni.open(QIODevice::ReadOnly));
     CHECK(splatoonIni.readAll().contains("fullscreen=1"));
+    // Import a catalog without inheriting its upstream defaults, then exercise the ExeFS stamp path.
+    QFile catalog(temp.filePath("fixture.pchtxt"));
+    CHECK(catalog.open(QIODevice::WriteOnly));
+    catalog.write("@nsobid-28C4287AEE36F7499DA60F3E68B54C70DA382D75\n"
+                  "@flag offset_shift 0x100\n// First\n@enabled\n100 AABB\n"
+                  "// Second\n@disabled\n200 \"text\"\n");
+    catalog.close();
+    CHECK(QDir().mkpath(splatoon.gameDir()));
+    QFile splatoonExe(splatoon.executable());
+    CHECK(splatoonExe.open(QIODevice::WriteOnly));
+    splatoonExe.close();
+    CHECK(splatoonExe.setPermissions(splatoonExe.permissions() | QFileDevice::ExeOwner));
+    model.mods()->importCoxxPatches(QUrl::fromLocalFile(catalog.fileName()));
+    CHECK(model.mods()->coxxPatches().size() == 2 && model.mods()->coxxNeedsPreparation() && !model.mods()->needsRecompile());
+    CHECK(!model.mods()->coxxPatches().first().toMap().value("on").toBool());
+    model.mods()->setCoxxPatch(1, true);
+    CHECK(!model.mods()->needsRecompile() && model.mods()->mods().isEmpty());
+    QFile active(QDir(model.mods()->folder()).filePath("../coxxs-launch.pchtxt"));
+    CHECK(active.open(QIODevice::ReadOnly));
+    const auto selected = active.readAll();
+    active.close();
+    CHECK(selected.contains("// First\n@disabled") && selected.contains("// Second\n@enabled\n200 \"text\""));
+    QFile stamp(QDir(splatoon.gameDir()).filePath(splatoon.titleID + ".abi"));
+    CHECK(stamp.open(QIODevice::WriteOnly));
+    stamp.write("1\nmade opt=2 aot=1 found=0 code=0\ncoxxs-launch 1\n");
+    stamp.close();
+    model.mods()->refresh();
+    CHECK(!model.mods()->needsRecompile());
+    model.mods()->setCoxxPatch(1, false);
+    CHECK(!active.exists() && !model.mods()->needsRecompile() && !model.mods()->coxxNeedsPreparation());
     CHECK(!model.useDecryptedFolder(input));
     model.setGameIndex(1);
     CHECK(model.extracted());
@@ -94,5 +124,19 @@ int main(int argc, char** argv) {
     CHECK(args.contains("--outdir") && args.contains(raiders.recompiled()));
     CHECK(!args.contains("--keys") && !args.contains("--update") && !args.contains("-x"));
     CHECK(model.prepared());
+    logged.close();
+    const QString installed = QDir(raiders.gameDir()).filePath(raiders.titleID + "_data");
+    CHECK(QDir().mkpath(installed + "/exefs") && QDir().mkpath(installed + "/romfs"));
+    QFile cachedMain(installed + "/exefs/main");
+    CHECK(cachedMain.open(QIODevice::WriteOnly));
+    cachedMain.close();
+    CHECK(!raiders.isExtracted());
+    model.preparer()->reset();
+    model.preparer()->start(nullptr, raiders, true);
+    if (model.preparer()->running()) { deadline.start(10000); loop.exec(); }
+    CHECK(model.preparer()->phase() == "done");
+    CHECK(logged.open(QIODevice::ReadOnly));
+    const auto reused = QJsonDocument::fromJson(logged.readAll()).array();
+    CHECK(reused.contains("-r") && reused.contains(installed) && !reused.contains("-x"));
     return 0;
 }

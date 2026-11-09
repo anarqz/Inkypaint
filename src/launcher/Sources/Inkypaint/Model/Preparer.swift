@@ -74,7 +74,7 @@ final class Preparer {
         return max(2, min(ProcessInfo.processInfo.activeProcessorCount, (gb - 4) / 2))
     }
 
-    func start(sources: GameSources, paths: GamePaths) {
+    func start(sources: GameSources, paths: GamePaths, recompileOnly: Bool = false) {
         guard !isRunning else { return }
         guard let runtime = Bundled.runtime else {
             phase = .failed("This copy of inkypaint doesn't contain the runtime. Build the app with ./inkypaint.sh launcher.")
@@ -86,7 +86,7 @@ final class Preparer {
         started = Date()
         extractFraction = 0
         compileFraction = 0
-        Task { await run(runtime: runtime, sources: sources, paths: paths) }
+        Task { await run(runtime: runtime, sources: sources, paths: paths, recompileOnly: recompileOnly) }
     }
 
     func cancel() {
@@ -137,7 +137,11 @@ final class Preparer {
         }
     }
 
-    private func run(runtime: URL, sources: GameSources, paths: GamePaths) async {
+    private func run(runtime: URL, sources: GameSources, paths original: GamePaths, recompileOnly: Bool) async {
+        var paths = original
+        if recompileOnly && !paths.isExtracted && paths.isPrepared {
+            paths.sourceFolder = paths.gameDir.appendingPathComponent("\(paths.titleID)_data", isDirectory: true)
+        }
         let data = paths.data.path
         do {
             try FileManager.default.createDirectory(at: paths.data, withIntermediateDirectories: true)
@@ -145,6 +149,10 @@ final class Preparer {
                 append("Already extracted: \(paths.work.abbreviatedPath)")
                 extractFraction = 1
             } else {
+                if recompileOnly {
+                    phase = .failed("The extracted game is missing. Set up the game again from the Files page.")
+                    return
+                }
                 guard !paths.isRaiders else {
                     phase = .failed("Choose a decrypted Raiders folder containing exefs/main and romfs first.")
                     return
@@ -162,7 +170,10 @@ final class Preparer {
             }
             phase = .recompiling
             detail = "Translating the game for Apple silicon"
-            try await execute(runtime, ["--data", data, "-r", paths.work.path, "--outdir", paths.recompiled.path,
+            let target = paths.gameDir.resolvingSymlinksInPath()
+            let outdir = paths.isPrepared && target.lastPathComponent == paths.titleID
+                ? target.deletingLastPathComponent() : paths.recompiled
+            try await execute(runtime, ["--data", data, "-r", paths.work.path, "--outdir", outdir.path,
                                         "--runtime", runtime.path, "--jobs", String(Self.jobs), "-O", "2"],
                               expectedTitle: paths.titleID)
             compileFraction = 1

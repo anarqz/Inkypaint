@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 #define _POSIX_C_SOURCE 200809L
 #include "common/utilities/codegen_rev.h"
+#include "common/utilities/coxx_patch.h"
 #include "nx/runtime/driver/recompile.h"
 #include "nx/runtime/driver/inkypaint.h"
 #include "nx/runtime/driver/container.h"
@@ -491,7 +492,7 @@ static int make_program(const MakeArgs* a, int index) {
     char **mod_names = NULL, **mod_files = NULL, *own_mods = NULL;
     size_t mod_count = 0, found = 0;
     char error[1024], why[256], reason[256];
-    int i, rc = 1;
+    int i, rc = 1, coxx_ready = 0;
     memset(&program, 0, sizeof(program));
     memset(&llvm, 0, sizeof(llvm));
     if (dump ? load_dump(input, addon ? input : NULL, index, &key_paths, compile.quiet, NULL, NULL, 0, &program, error,
@@ -611,6 +612,12 @@ static int make_program(const MakeArgs* a, int index) {
         snx_error("%s is a link, and the game's data must be a folder", data);
         goto done;
     }
+    if (!ios && !a->native_library && program.npdm.title_id == INKYPAINT_TITLE_ID) {
+        char* catalog = snx_path_join(data, SNX_COXX_CATALOG);
+        coxx_ready = snx_is_file(catalog);
+        free(catalog);
+        if (coxx_ready) gen.hook_direct_calls = 1;
+    }
     gen.title = title;
     gen.jit_cache = jit_cache;
     gen.hints = read_hints(base, program.npdm.is64, &gen.hint_count);
@@ -678,7 +685,7 @@ static int make_program(const MakeArgs* a, int index) {
         char* stale = snx_format("%s.nce", base);
         int nce = 0;
 #if SNX_NCE_HOST /* where the runtime runs it: else its JIT would compile all of the code */
-        nce = !ios && program.npdm.is64 && g_settings.nce;
+        nce = !coxx_ready && !ios && program.npdm.is64 && g_settings.nce;
         if (nce) {
             char why[240];
 #if defined(__ANDROID__)
@@ -784,7 +791,8 @@ static int make_program(const MakeArgs* a, int index) {
         for (m = 0; program.npdm.is64 && m < program.module_count; ++m) made.code += program.modules[m].text_size / 4;
         if (made.found > made.code) made.found = made.code;
         line = snx_game_made_line(&made);
-        text = snx_format("%s%s" SNX_CODEGEN_FIELD "%u\n", version, line, (unsigned)CODEGEN_REV);
+        text = snx_format("%s%s" SNX_CODEGEN_FIELD "%u%s\n", version, line, (unsigned)CODEGEN_REV,
+                          coxx_ready ? "\ncoxxs-launch 1" : "");
         i = snx_write_file(stamp, text, strlen(text));
         free(text);
         free(line);

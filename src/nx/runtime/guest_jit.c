@@ -175,7 +175,7 @@ static void jit_log(const SnxJitReport* r) {
              (unsigned long)r->instructions, (unsigned long)(r->bytes >> 10), r->seconds * 1000.0);
 }
 
-void jit_init(void) {
+void jit_init(int launch_patches) {
     SnxJitConfig config;
     SnxJitStats stats;
     char error[512];
@@ -238,7 +238,7 @@ void jit_init(void) {
     config.aot_functions = g_mod->entry_fn;
     config.aot_count = g_mod->nentries;
     /* with NVN taken, its handlers sit in dispatch slots, which only calls through the table see */
-    config.hook_direct_calls = nvn_loader_active();
+    config.hook_direct_calls = launch_patches || nvn_loader_active();
     config.direct_svc = 1; /* g_rtapi's svcs, as the AOT module calls them */
     config.threads = (unsigned)g_settings.jit_threads;
     config.region_instructions = (size_t)g_settings.jit_region_size;
