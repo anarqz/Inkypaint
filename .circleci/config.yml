@@ -16,9 +16,11 @@ commands:
       - run:
           name: Install checkout and validation tools
           command: |
-            apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-              git openssh-client ca-certificates curl python3 file
+            if [[ "$(uname -s)" == Linux ]]; then
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                git openssh-client ca-certificates curl python3 file
+            fi
       - checkout
       - run:
           name: Resolve the release tag and check tracked material
@@ -140,6 +142,52 @@ jobs:
           root: staging
           paths: [windows]
 
+
+  macos:
+    macos:
+      xcode: "26.6"
+    resource_class: m4pro.medium
+    environment:
+      RELEASE_TAG: << pipeline.parameters.release_tag >>
+      INKY_BUILD_JOBS: "3"
+    steps:
+      - release-checkout
+      - run:
+          name: Install the build tools and MoltenVK
+          command: |
+            test "$(uname -m)" = arm64
+            ./inkypaint.sh setup
+      - restore_cache:
+          keys:
+            - inkypaint-macos-arm64-xcode26.6-v1-{{ checksum "cmake/dependencies.cmake" }}
+      - run:
+          name: Build and verify the Apple Silicon app
+          command: |
+            version=$INKY_VERSION
+            case "$version" in v*) export INKY_VERSION="${version#v}" ;; *) export INKY_VERSION=0.0.0 ;; esac
+            ./inkypaint.sh launcher
+            app=build/launcher/inkypaint.app
+            executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+            lipo -verify_arch arm64 "$app/Contents/MacOS/$executable"
+            xattr -cr "$app"
+            mkdir -p staging/macos
+            archive="staging/macos/inkypaint-$version-macos-arm64.zip"
+            ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+            unzip -tq "$archive"
+      - run:
+          name: Show macOS build logs on failure
+          when: on_fail
+          command: |
+            for log in logs/*-latest.log; do
+              if [ -f "$log" ]; then tail -n 100 "$log"; fi
+            done
+      - save_cache:
+          key: inkypaint-macos-arm64-xcode26.6-v1-{{ checksum "cmake/dependencies.cmake" }}
+          paths: [.cache/cpm]
+      - persist_to_workspace:
+          root: staging
+          paths: [macos]
+
   publish:
     docker:
       - image: ubuntu:24.04
@@ -166,9 +214,11 @@ workflows:
               only: /^v.*/
       - windows:
           filters: *version-tags
+      - macos:
+          filters: *version-tags
       - publish:
           filters: *version-tags
-          requires: [linux, windows]
+          requires: [linux, windows, macos]
           serial-group: << pipeline.project.slug >>/inkypaint-release
 
   manual-release:
@@ -176,6 +226,7 @@ workflows:
     jobs:
       - linux
       - windows
+      - macos
       - publish:
-          requires: [linux, windows]
+          requires: [linux, windows, macos]
           serial-group: << pipeline.project.slug >>/inkypaint-release

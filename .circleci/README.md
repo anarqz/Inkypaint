@@ -1,8 +1,9 @@
 # Inkypaint releases on CircleCI
 
 Forgejo is the source of truth. CircleCI checks out the private GitHub mirror,
-runs the existing package scripts on Ubuntu, and sends the verified Linux and
-Windows packages to Forgejo. macOS is outside this pipeline.
+runs the existing Ubuntu package scripts and the macOS launcher build, and sends
+all verified packages to Forgejo. The Apple Silicon job uses Xcode 26.6 on
+CircleCI’s macOS 26 image and packages the app with `ditto` as GitHub Actions does.
 
 ## Connect the mirror
 
@@ -32,8 +33,8 @@ For a manual run, select the mirrored branch in **Trigger Pipeline** and set
 its tag and select the ref at that commit. Explicit `v*` tags must already
 exist on Forgejo so a manual run cannot create another automatic trigger.
 
-The publish job waits for both build jobs. It uploads the Linux tarball,
-Windows ZIP and installer, and `SHA256SUMS` to a draft, checks the attachment
+The publish job waits for all three build jobs. It uploads the Linux tarball,
+Windows ZIP and installer, macOS app ZIP, and `SHA256SUMS` to a draft, checks the attachment
 list, then publishes it. Rerun the failed publish job to resume an interrupted
 draft. A published release with identical files is a no-op. Use a new tag to
 publish differing files. Existing macOS assets are preserved.

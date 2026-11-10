@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the inkypaint contributors
 
-"""Publish the verified Linux and Windows workspace to Forgejo."""
+"""Publish the verified release workspace to Forgejo."""
 
 import hashlib
 import json
@@ -106,11 +106,29 @@ def assets_by_name(release):
     return result
 
 
+def release_notes(tag, commit):
+    notes = Path(".github/release-notes.md").read_text().replace("@VERSION@", tag)
+    tags = subprocess.check_output(
+        ["git", "tag", "--list", "v*", "--sort=-version:refname"], text=True,
+    ).splitlines()
+    previous = next((name for name in tags if name != tag and "-" not in name), None)
+    revision = [f"{previous}..{commit}"] if previous else ["-n", "40", commit]
+    log = subprocess.check_output(
+        ["git", "log", "--reverse", "--no-merges",
+         "--format=- **%s** (%h)%n%n%w(0,2,2)%b%n", *revision], text=True,
+    )
+    changes = "\n".join(line for line in log.splitlines()
+                        if not re.match(r"^ *(Co-Authored-By|Claude-Session):", line, re.I))
+    heading = f"Every commit since {previous}:\n\n" if previous else ""
+    return f"{notes.rstrip()}\n\n## What changed\n\n{heading}{changes}\n"
+
+
 def publish(forge, tag, commit, workspace, must_exist=False):
     files = [
         workspace / "linux" / f"inkypaint-{tag}-linux-x86_64.tar.gz",
         workspace / "windows" / f"inkypaint-{tag}-windows-x86_64.zip",
         workspace / "windows" / f"inkypaint-{tag}-windows-x86_64-setup.exe",
+        workspace / "macos" / f"inkypaint-{tag}-macos-arm64.zip",
     ]
     hashes = {}
     for file in files:
@@ -123,7 +141,7 @@ def publish(forge, tag, commit, workspace, must_exist=False):
     path = "/releases/tags/" + urllib.parse.quote(tag, safe="")
     release = forge.api(path, missing=True)
     if release is None:
-        notes = Path(".github/release-notes.md").read_text().replace("@VERSION@", tag)
+        notes = release_notes(tag, commit)
         release = forge.api("/releases", "POST", {
             "tag_name": tag, "target_commitish": commit, "name": f"inkypaint {tag}",
             "body": notes, "draft": True, "prerelease": "-" in tag,
