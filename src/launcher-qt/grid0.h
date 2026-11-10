@@ -12,11 +12,11 @@
 /// in there and manages the account's friends; the game does the same through the runtime
 /// (src/nx/hle/services/network/grid0.c), with the password the launcher hands it when it starts.
 ///
-/// The server is dialled at its address and named by the console's host it stands in for: SwitchNet's edge routes on
-/// the TLS server name and the Host header. The server is trusted only when its certificate chains to the SwitchNet
-/// Local CA (no other root counts) and names that host.
+/// Launcher requests for the default server use the public account endpoint.
+/// Custom servers use the console hostname and the SwitchNet Local CA.
 namespace Grid0 {
 inline const QString defaultServer = QStringLiteral("89.168.58.206");
+inline const QString publicAccountHost = QStringLiteral("login.doughston.dev");
 inline const QString accountHost = QStringLiteral("e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com");
 inline const QString gameBuild = QStringLiteral("28C4287AEE36F7499DA60F3E68B54C70DA382D75"); // 11.3.0's build ID
 /// "host" or "host:port" (443 without one); false for anything else

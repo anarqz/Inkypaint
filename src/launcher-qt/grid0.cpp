@@ -2,6 +2,7 @@
 // Copyright 2026 the inkypaint contributors
 #include "grid0.h"
 #include "game.h"
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -82,6 +83,79 @@ static bool parseResponse(const QByteArray& raw, Grid0Response* out) {
     return true;
 }
 
+using Grid0Attempt = std::function<void(const Grid0Response&, const QString&, bool)>;
+
+static void grid0Connect(const QString& address, quint16 port, const QString& tlsHost, bool publicAccount,
+                         const QString& method, const QString& path, const QMap<QByteArray, QByteArray>& headers,
+                         const QByteArray& body, Grid0Attempt done) {
+    // OpenSSL's backend where Qt has it (the package ships it): the same checks on every system
+    static const bool backend = [] {
+        if (QSslSocket::availableBackends().contains("openssl")) QSslSocket::setActiveBackend("openssl");
+        return true;
+    }();
+    (void)backend;
+    auto* socket = new QSslSocket;
+    QSslConfiguration config = QSslConfiguration::defaultConfiguration();
+    if (!publicAccount)
+        config.setCaCertificates(QSslCertificate::fromData(QByteArray(switchnetCA), QSsl::Pem));
+    config.setPeerVerifyMode(QSslSocket::VerifyPeer);
+    config.setProtocol(QSsl::TlsV1_2OrLater);
+    config.setAllowedNextProtocols({"http/1.1"});
+    socket->setSslConfiguration(config);
+    socket->setPeerVerifyName(tlsHost);
+
+    QByteArray request = method.toUtf8() + ' ' + path.toUtf8() + " HTTP/1.1\r\nHost: " + tlsHost.toUtf8() +
+                         "\r\nUser-Agent: inkypaint\r\nAccept: application/json\r\nConnection: close\r\n"
+                         "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
+    for (auto it = headers.cbegin(); it != headers.cend(); ++it) request += it.key() + ": " + it.value() + "\r\n";
+    request += "\r\n" + body;
+
+    auto received = std::make_shared<QByteArray>();
+    auto finished = std::make_shared<bool>(false);
+    auto sent = std::make_shared<bool>(false);
+    auto finish = [socket, received, finished, sent, done](const QString& error) {
+        if (*finished) return;
+        *finished = true;
+        Grid0Response r;
+        if (error.isEmpty() && !parseResponse(*received, &r)) {
+            done({}, "GRID0+ sent an answer inkypaint doesn't understand.", *sent);
+        } else if (!error.isEmpty() && received->isEmpty()) {
+            done({}, "Couldn't reach GRID0+: " + error, *sent);
+        } else {
+            done(r, QString(), *sent);
+        }
+        socket->disconnect();
+        socket->abort();
+        socket->deleteLater();
+    };
+    QObject::connect(socket, &QSslSocket::encrypted, socket, [socket, request, sent] {
+        *sent = true;
+        socket->write(request);
+    });
+    QObject::connect(socket, &QSslSocket::readyRead, socket, [socket, received] { *received += socket->readAll(); });
+    QObject::connect(socket, &QSslSocket::disconnected, socket, [socket, received, sent, finish] {
+        *received += socket->readAll();
+        finish(*sent ? QString() : QString("the connection closed before TLS was ready"));
+    });
+    QObject::connect(socket, &QSslSocket::sslErrors, socket, [socket, finish](const QList<QSslError>& errors) {
+        QString message = errors.isEmpty() ? QString("its certificate isn't GRID0+'s") : errors.first().errorString();
+        message += QString(" (TLS backend: %1)").arg(QSslSocket::activeBackend());
+        const auto certificate = socket->peerCertificate();
+        if (!certificate.isNull()) {
+            message += QString("\nServer certificate issuer: %1\nSHA-256: %2")
+                           .arg(certificate.issuerInfo(QSslCertificate::CommonName).join(", "),
+                                QString::fromLatin1(certificate.digest(QCryptographicHash::Sha256).toHex()));
+        }
+        finish(message);
+    });
+    QObject::connect(socket, &QSslSocket::errorOccurred, socket, [socket, finish](QAbstractSocket::SocketError e) {
+        if (e == QAbstractSocket::RemoteHostClosedError) return; // the end of the answer: disconnected() follows
+        finish(socket->errorString());
+    });
+    QTimer::singleShot(15000, socket, [finish] { finish("the server didn't answer in time"); });
+    socket->connectToHostEncrypted(address, port, tlsHost);
+}
+
 void grid0Request(const QString& server, const QString& host, const QString& method, const QString& path,
                   const QMap<QByteArray, QByteArray>& headers, const QByteArray& body,
                   std::function<void(const Grid0Response&, const QString&)> done) {
@@ -91,59 +165,27 @@ void grid0Request(const QString& server, const QString& host, const QString& met
         done({}, QString("\"%1\" isn't a server address. Use host or host:port.").arg(server));
         return;
     }
-    // OpenSSL's backend where Qt has it (the package ships it): the same checks on every system
-    static const bool backend = [] {
-        if (QSslSocket::availableBackends().contains("openssl")) QSslSocket::setActiveBackend("openssl");
-        return true;
-    }();
-    (void)backend;
-    auto* socket = new QSslSocket;
-    QSslConfiguration config = QSslConfiguration::defaultConfiguration();
-    config.setCaCertificates(QSslCertificate::fromData(QByteArray(switchnetCA), QSsl::Pem));
-    config.setPeerVerifyMode(QSslSocket::VerifyPeer);
-    config.setProtocol(QSsl::TlsV1_2OrLater);
-    config.setAllowedNextProtocols({"http/1.1"});
-    socket->setSslConfiguration(config);
-    socket->setPeerVerifyName(host); // the name checked against the certificate, and the SNI sent
-
-    QByteArray request = method.toUtf8() + ' ' + path.toUtf8() + " HTTP/1.1\r\nHost: " + host.toUtf8() +
-                         "\r\nUser-Agent: inkypaint\r\nAccept: application/json\r\nConnection: close\r\n"
-                         "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
-    for (auto it = headers.cbegin(); it != headers.cend(); ++it) request += it.key() + ": " + it.value() + "\r\n";
-    request += "\r\n" + body;
-
-    auto received = std::make_shared<QByteArray>();
-    auto finished = std::make_shared<bool>(false);
-    auto finish = [socket, received, finished, done](const QString& error) {
-        if (*finished) return;
-        *finished = true;
-        Grid0Response r;
-        if (error.isEmpty() && !parseResponse(*received, &r)) {
-            done({}, "GRID0+ sent an answer inkypaint doesn't understand.");
-        } else if (!error.isEmpty() && received->isEmpty()) {
-            done({}, "Couldn't reach GRID0+: " + error);
-        } else {
-            done(r, QString());
-        }
-        socket->disconnect();
-        socket->abort();
-        socket->deleteLater();
+    const bool publicAccount = address == Grid0::defaultServer && port == 443 && host == Grid0::accountHost;
+    auto complete = [done](const Grid0Response& response, const QString& error, bool) {
+        done(response, error);
     };
-    QObject::connect(socket, &QSslSocket::encrypted, socket, [socket, request] { socket->write(request); });
-    QObject::connect(socket, &QSslSocket::readyRead, socket, [socket, received] { *received += socket->readAll(); });
-    QObject::connect(socket, &QSslSocket::disconnected, socket, [socket, received, finish] {
-        *received += socket->readAll();
-        finish(QString());
+    if (!publicAccount) {
+        grid0Connect(address, port, host, false, method, path, headers, body, complete);
+        return;
+    }
+
+    grid0Connect(Grid0::publicAccountHost, port, Grid0::publicAccountHost, true, method, path, headers, body,
+                 [=](const Grid0Response& response, const QString& error, bool sent) {
+        if (sent || error.isEmpty()) {
+            done(response, error);
+            return;
+        }
+        grid0Connect(address, port, host, false, method, path, headers, body,
+                     [done, error](const Grid0Response& fallback, const QString& fallbackError, bool) {
+            done(fallback, fallbackError.isEmpty() ? QString() :
+                 error + "\nRaw IP fallback failed. " + fallbackError);
+        });
     });
-    QObject::connect(socket, &QSslSocket::sslErrors, socket, [finish](const QList<QSslError>& errors) {
-        finish(errors.isEmpty() ? QString("its certificate isn't GRID0+'s") : errors.first().errorString());
-    });
-    QObject::connect(socket, &QSslSocket::errorOccurred, socket, [socket, finish](QAbstractSocket::SocketError e) {
-        if (e == QAbstractSocket::RemoteHostClosedError) return; // the end of the answer: disconnected() follows
-        finish(socket->errorString());
-    });
-    QTimer::singleShot(15000, socket, [finish] { finish("the server didn't answer in time"); });
-    socket->connectToHostEncrypted(address, port, host);
 }
 
 QVariantMap grid0Player(const QJsonObject& j) {
