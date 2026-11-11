@@ -7,13 +7,18 @@
 #   build/launcher/inkypaint.app/Contents/
 #     MacOS/Inkypaint        the launcher
 #     MacOS/scarletnx        the runtime: extracts, recompiles and, copied next to the game, runs it
-#     Frameworks/            MoltenVK, and Homebrew's LLVM with what it links, all found through @rpath
+#     Frameworks/            MoltenVK, KosmicKrisp with its Vulkan loader and ICD JSON (when a LunarG Vulkan SDK is
+#                            installed), and Homebrew's LLVM with what it links, all found through @rpath
 #     Resources/             the icon and the ink splats
 #
 # The runtime must be built first (./inkypaint.sh build, which `./inkypaint.sh launcher` runs). Nothing of the game
 # goes in the app. Needs Xcode 26 (Liquid Glass is in the macOS 26 SDK). The app is signed ad hoc, for this Mac.
 #
-# Tunables: INKY_RUNTIME (default build/macos/scarletnx), INKY_APP_OUT (default build/launcher), INKY_VERSION.
+# Tunables: INKY_RUNTIME (default build/macos/scarletnx), INKY_APP_OUT (default build/launcher), INKY_VERSION,
+# INKY_KOSMICKRISP (a LunarG Vulkan SDK's macOS folder whose KosmicKrisp the app carries; default local/kosmickrisp,
+# else the newest one under ~/VulkanSDK that has it; none to leave it out). local/kosmickrisp holds only what the app
+# takes from an SDK: lib/libvulkan_kosmickrisp.dylib, lib/libvulkan.1.dylib, share/vulkan/icd.d/'s KosmicKrisp JSON and
+# the licenses (src/launcher/README.md), so the SDK can be uninstalled once they are copied.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -71,6 +76,50 @@ cp -L "$MVK" "$C/Frameworks/libMoltenVK.dylib"
 chmod u+w "$C/Frameworks/libMoltenVK.dylib"
 
 FW="$C/Frameworks"
+
+# KosmicKrisp, as cmake/apple_package.cmake carries it (docs/hosts/apple.md): the driver, the Vulkan loader and an ICD
+# JSON whose library path is relative, side by side in Frameworks, where the runtime looks (snx_vulkan_kosmickrisp_icd)
+# and from where it deploys the three beside a game's runtime copy. LunarG's SDK build is self-contained. Homebrew's
+# mesa links the prefix's libraries and can need a newer macOS, so it is not carried
+kk_sdk() { # local/kosmickrisp (the SDK's few files kept, the SDK itself gone), else the newest ~/VulkanSDK/<version>/macOS
+    local d
+    for d in "$ROOT/local/kosmickrisp" $(ls -d "$HOME"/VulkanSDK/*/macOS 2> /dev/null | sort -rV); do
+        [ -f "$d/lib/libvulkan_kosmickrisp.dylib" ] && { echo "$d"; return 0; }
+    done
+    return 1
+}
+KK="${INKY_KOSMICKRISP-}"
+[ -n "$KK" ] || KK="$(kk_sdk || true)"
+if [ "$KK" = none ] || [ -z "$KK" ]; then
+    say "no KosmicKrisp (a LunarG Vulkan SDK in ~/VulkanSDK, or INKY_KOSMICKRISP): Vulkan runs on MoltenVK alone"
+else
+    kk_driver="$KK/lib/libvulkan_kosmickrisp.dylib"
+    kk_loader="$KK/lib/libvulkan.1.dylib"
+    [ -f "$kk_loader" ] || kk_loader="$(ls "$KK"/lib/libvulkan.1.*.dylib 2> /dev/null | head -1 || true)"
+    [ -f "$kk_driver" ] || die "INKY_KOSMICKRISP=$KK has no lib/libvulkan_kosmickrisp.dylib"
+    [ -n "$kk_loader" ] && [ -f "$kk_loader" ] || die "INKY_KOSMICKRISP=$KK has no Vulkan loader (lib/libvulkan.1.dylib)"
+    # the API version the SDK's own ICD JSON gives the driver
+    kk_api="$(cat "$KK"/share/vulkan/icd.d/*[Kk]osmic[Kk]risp*.json 2> /dev/null |
+              sed -n 's/.*"api_version"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -1 || true)"
+    [ -n "$kk_api" ] || kk_api=1.3.0
+    cp -L "$kk_driver" "$FW/libvulkan_kosmickrisp.dylib"
+    cp -L "$kk_loader" "$FW/libvulkan.1.dylib"
+    chmod u+w "$FW/libvulkan_kosmickrisp.dylib" "$FW/libvulkan.1.dylib"
+    install_name_tool -id "@rpath/libvulkan_kosmickrisp.dylib" "$FW/libvulkan_kosmickrisp.dylib" 2> /dev/null || true
+    install_name_tool -id "@rpath/libvulkan.1.dylib" "$FW/libvulkan.1.dylib" 2> /dev/null || true
+    printf '{\n    "file_format_version": "1.0.0",\n    "ICD": {\n        "library_path": "libvulkan_kosmickrisp.dylib",\n        "api_version": "%s"\n    }\n}\n' \
+        "$kk_api" > "$FW/libkosmickrisp_icd.json"
+    # their licenses (Mesa's MIT, the loader's Apache 2.0), with the SDK's own collection when it has one
+    mkdir -p "$C/Resources/licenses/KosmicKrisp"
+    for l in "$KK/Licenses" "$KK/../Licenses"; do
+        if [ -d "$l" ]; then cp -R "$l/." "$C/Resources/licenses/KosmicKrisp/"; fi
+    done
+    for f in "$KK"/LICENSE* "$KK"/../LICENSE*; do
+        if [ -f "$f" ]; then cp "$f" "$C/Resources/licenses/KosmicKrisp/"; fi
+    done
+    say "KosmicKrisp from $KK (API $kk_api)"
+fi
+
 is_system() { case "$1" in /usr/lib/*|/System/*) return 0 ;; *) return 1 ;; esac; }
 rpaths_of() { otool -l "$1" | awk '/cmd LC_RPATH/{r=1} r && /path /{print $2; r=0}'; }
 
@@ -112,6 +161,10 @@ bundle_deps() { # file, original file
 }
 
 bundle_deps "$C/MacOS/scarletnx" "$RUNTIME"
+# the KosmicKrisp driver and loader link the system alone: this stops the build if a copy needs anything else
+for kk in libvulkan_kosmickrisp.dylib libvulkan.1.dylib; do
+    if [ -f "$FW/$kk" ]; then bundle_deps "$FW/$kk" "$FW/$kk"; fi
+done
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$C/MacOS/scarletnx"
 for lib in "$FW"/*.dylib; do
     install_name_tool -add_rpath "@loader_path" "$lib" 2> /dev/null || true

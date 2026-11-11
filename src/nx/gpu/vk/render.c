@@ -3699,6 +3699,43 @@ static int index_convert(const DrawCall* dc, int inline_indices, u64 ia, u32 isz
     return 1;
 }
 
+/* Split a restart draw on the GPU. The index buffer can hold an earlier GPU result, so it is never scanned on the
+   CPU. A command slot per index per instance preserves run and instance order, with empty slots drawing nothing. */
+static int restart_commands(VkBuffer in, u64 at, VkIndexType type, u32 restart, u32 count, u32 instances, i32 vertex,
+                            u32 first_instance, VkBuffer* out, u64* off) {
+    u32 isz = type == VK_INDEX_TYPE_UINT8_KHR ? 1 : type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
+    u64 bytes = (u64)count * isz, align = vk_stage_align();
+    if (!count || !instances || instances > g_vk.props.limits.maxStorageBufferRange / 20 / count ||
+        instances - 1 > UINT32_MAX - first_instance || (first_instance && !g_vk.feat.drawIndirectFirstInstance) ||
+        (instances > 1 && !g_vk.feat.drawIndirectFirstInstance)) {
+        LOG_LIMIT(1, "vulkan: restart-free draw exceeds indirect buffer or instance limits (left out)\n");
+        return 0;
+    }
+    vk_render_end();
+    VkCommandBuffer cb = vk_cmd();
+    index_barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    if ((at | bytes) & 3) {
+        VkBuffer copy;
+        u64 copy_at;
+        if (!vk_stage_output((bytes + 3) & ~3ull, align, &copy, &copy_at, NULL)) return 0;
+        VkBufferCopy c = {at, copy_at, bytes};
+        rec_CmdCopyBuffer(cb, in, copy, 1, &c);
+        index_barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        in = copy;
+        at = copy_at;
+    }
+    u64 size = (u64)count * instances * 20;
+    if (!vk_stage_output(size, align, out, off, NULL) ||
+        !vk_tc_restart(cb, isz, restart, count, instances, vertex, first_instance, in, at, *out, *off))
+        return 0;
+    index_barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    return 1;
+}
+
 /* An indirect mesh draw's record (DrawMeshTasksIndirect), its two words {count, first} as NV_mesh_shader's
    DrawMeshTasksIndirectCommandNV has them, which the driver hands the GPU as they are: guest memory the GPU reads
    (vk_buf_get), often a compute program's result. Vulkan's record is {x, y, z} and has no first group, so the words are
@@ -4525,9 +4562,12 @@ retry:
     i32 voffset = (i32)base_vertex; /* the draw's vertexOffset */
     if (dc->indirect) {
         /* what the CPU makes into other indices needs the count, which only the GPU has */
-        if (topology == 7 || (indexed && !indirect_indices(&ds->index, restart, &ibuf, &ioff, &itype))) {
+        if (topology == 7 || (indexed && restart && g_vk.split_restart) ||
+            (indexed && !indirect_indices(&ds->index, restart, &ibuf, &ioff, &itype))) {
             LOG_LIMIT(1, "vulkan: an indirect draw of %s isn't drawn\n",
-                      topology == 7 ? "quads" : "8-bit indices or another restart index than Vulkan's");
+                      topology == 7                   ? "quads"
+                      : g_vk.split_restart && restart ? "primitive restart on a broken driver"
+                                                      : "8-bit indices or another restart index than Vulkan's");
             draw_images_discard(&images);
             if (late_depth) vk_depth_shadow_cancel();
             g_vk_skipped++;
@@ -4593,6 +4633,37 @@ retry:
             if (late_depth) vk_depth_shadow_cancel();
             return;
         }
+    }
+
+    int split_restart = 0;
+    if (g_vk.split_restart && restart && indexed && topology != 7 && !dc->indirect) {
+        /* A new draw resets PrimitiveId, and shader-based transform feedback has offsets for the unsplit draw. */
+        if (tcs || tes || gs || (fs && fs->si.uses_primitive_id) || xfb_on) {
+            LOG_LIMIT(1, "vulkan: restart-free draw needs primitive IDs or transform feedback (left out)\n");
+            draw_images_discard(&images);
+            if (late_depth) vk_depth_shadow_cancel();
+            g_vk_skipped++;
+            return;
+        }
+        u32 ri = ds->index.restart_index;
+        if (itype == VK_INDEX_TYPE_UINT8_KHR)
+            ri &= 0xFFu;
+        else if (itype == VK_INDEX_TYPE_UINT16)
+            ri &= 0xFFFFu;
+        /* The conversion above has already rewritten a custom restart index to all ones. */
+        if (isz == 1 && itype == VK_INDEX_TYPE_UINT16)
+            ri = 0xFFFFu;
+        else if ((indexed == 3 || isz != 1) && (ds->index.restart_index & vulkan_ri) != vulkan_ri &&
+                 count <= (1u << 24))
+            ri = itype == VK_INDEX_TYPE_UINT16 ? 0xFFFFu : ~0u;
+        if (!restart_commands(ibuf, ioff, itype, ri, icount, instances, voffset, base_instance, &abuf, &aoff)) {
+            draw_images_discard(&images);
+            if (late_depth) vk_depth_shadow_cancel();
+            g_vk_skipped++;
+            return;
+        }
+        split_restart = 1;
+        restart = 0;
     }
 
     /* the transform feedback buffers (their enable, address, size and start offset), from the start offset on as
@@ -5065,6 +5136,22 @@ retry:
     else if (dc->indirect) {
         if (indexed) rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
         draw_indirect(cb, indexed, abuf, aoff, cntbuf, cntoff, dc->draw_count, dc->stride);
+    } else if (split_restart) {
+        rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
+        u32 limit = g_vk.props.limits.maxDrawIndirectCount;
+        if (!g_vk.feat.multiDrawIndirect) limit = 1;
+        for (u32 instance = 0; instance < instances; instance++) {
+            /* BaseInstance changes with each single-instance command. Keep the guest's instance ID continuous. */
+            if (g_vk.has_shader_draw_parameters) {
+                u32 instance_pc = base_instance + instance - ds->dyn.depth_word;
+                rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof instance_pc, &instance_pc);
+            }
+            for (u32 at = 0; at < icount;) {
+                u32 n = icount - at < limit ? icount - at : limit;
+                rec_CmdDrawIndirect(cb, 1, abuf, aoff + ((u64)instance * icount + at) * 20, VK_NULL_HANDLE, 0, n, 20);
+                at += n;
+            }
+        }
     } else if (indexed) {
         rec_CmdBindIndexBuffer(cb, ibuf, ioff, itype);
         rec_CmdDrawIndexed(cb, icount, instances, 0, voffset, base_instance);

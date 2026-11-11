@@ -558,6 +558,39 @@ static void test_game_forms(const char* dir) {
     if (!spv) fprintf(stderr, "call: %s\n", si.first_unsupported);
     if (spv) CHECK(keep_module(dir, "fs_call", spv, count));
     free(spv);
+    /* Predicated CALLs to the following loop continuations, and a real function after the main EXIT. A scan to
+       the final self-branch finds that function's RET and repeatedly copies each continuation's whole suffix,
+       including all later CALLs, until the copy limit rejects the program. */
+    memset(fs, 0, 0x400);
+    for (u32 i = 0; i < 16; i += 2) {
+        x = fix(0x944);
+        set(&x, 12, 3, 0);  /* @P0 */
+        set(&x, 34, 48, 4); /* the instruction after the loop's back-edge */
+        set(&x, 86, 4, 0xf);
+        put(fs, i, x);
+        put(fs, i + 1, bra(i + 1, i, 7, 0));
+    }
+    x = fix(0x944);
+    set(&x, 34, 48, (20 - 16 - 1) * 4);
+    set(&x, 86, 4, 0xf);
+    put(fs, 16, x);
+    put(fs, 17, exit_insn());
+    put(fs, 18, fix(0x918)); /* padding, not a function boundary */
+    put(fs, 19, fix(0x918));
+    x = alu(0x002, 4, 0, 255);
+    set(&x, 32, 32, 0x3f800000u);
+    put(fs, 20, x);
+    x = fix(0x950);
+    set(&x, 24, 8, 2);
+    set(&x, 86, 4, 0xf);
+    put(fs, 21, x);
+    put(fs, 22, bra(22, 22, 7, 0));
+    si = (ShaderInfo){0};
+    spv = sm86_to_spirv(fs, 23 * 16, ST_FS, fsph, &si, &count);
+    CHECK(spv != NULL);
+    if (!spv) fprintf(stderr, "call continuation: %s\n", si.first_unsupported);
+    if (spv) CHECK(keep_module(dir, "fs_call_continuation", spv, count));
+    free(spv);
     free(fs);
 }
 

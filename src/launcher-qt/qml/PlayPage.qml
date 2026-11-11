@@ -2,9 +2,54 @@
 // Copyright 2026 the inkypaint contributors
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls.Basic
+import QtQuick.Dialogs
 
 Item {
     id: page
+    FolderDialog {
+        id: steamFolder
+        title: "Choose Steam/userdata/<account number>"
+        onAccepted: steamAccount.current = selectedFolder.toString()
+    }
+    FileDialog {
+        id: artFile
+        title: "Choose game artwork"
+        nameFilters: ["Images (*.png *.jpg *.jpeg *.webp)"]
+        onAccepted: shortcuts.chooseArtwork(selectedFile)
+    }
+    Popup {
+        id: shortcutPopup
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(520, page.width - 24)
+        modal: true
+        focus: true
+        padding: 24
+        background: Rectangle { radius: 20; color: Theme.dusk; border.color: Theme.glassBorder }
+        onOpened: { shortcuts.refreshAccounts(); desktopShortcut.forceActiveFocus() }
+        contentItem: ColumnLayout {
+            spacing: 14
+            InkText { text: "Direct game shortcuts"; kind: "title"; Layout.fillWidth: true }
+            InkText { text: "Start this game with your saved settings and GRID0+ sign-in, without opening the launcher."; Layout.fillWidth: true }
+            InkButton { id: desktopShortcut; text: "Create desktop shortcut"; enabled: !shortcuts.busy; onClicked: shortcuts.desktop() }
+            InkText { text: "Exit Steam completely before adding a game. Choose the Steam account to add it to."; kind: "secondary"; Layout.fillWidth: true }
+            InkChoice {
+                id: steamAccount
+                options: shortcuts.accounts
+                current: shortcuts.accounts.length === 1 ? shortcuts.accounts[0].value : ""
+                onPicked: value => current = value
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                InkButton { text: "Choose account folder…"; enabled: !shortcuts.busy; onClicked: steamFolder.open() }
+                InkButton { text: "Add to Steam"; enabled: !shortcuts.busy; onClicked: shortcuts.steam(steamAccount.current) }
+            }
+            InkText { text: "Artwork comes from Wikipedia/Wikimedia, bundled branding, or an image you choose."; kind: "secondary"; Layout.fillWidth: true }
+            InkButton { text: "Choose artwork…"; enabled: !shortcuts.busy; onClicked: artFile.open() }
+            InkText { text: shortcuts.status; visible: text.length > 0; Layout.fillWidth: true }
+            InkButton { text: "Done"; onClicked: shortcutPopup.close() }
+        }
+    }
     InkBackdrop { anchors.fill: parent }
 
     InkButton { // the game's folder, top right
@@ -187,6 +232,11 @@ Item {
             spacing: 10
             InkSwitch { checked: app.hideWhilePlaying; onToggled: app.hideWhilePlaying = checked }
             InkText { text: "Minimize the launcher while playing"; kind: "secondary"; anchors.verticalCenter: parent.verticalCenter; wrapMode: Text.NoWrap }
+        }
+        InkButton {
+            text: "Game shortcuts…"
+            visible: app.prepared
+            onClicked: shortcutPopup.open()
         }
     }
 }

@@ -12,10 +12,13 @@ let package = Package(
     name: "InkypaintLauncher",
     platforms: [.macOS("26.0")],
     targets: [
+        .target(name: "LauncherShortcuts", path: "Shortcuts", publicHeadersPath: "include"),
         .executableTarget(
             name: "Inkypaint",
+            dependencies: ["LauncherShortcuts"],
             path: "Sources/Inkypaint",
             swiftSettings: [.swiftLanguageMode(.v5)]
         )
-    ]
+    ],
+    cxxLanguageStandard: .cxx17
 )

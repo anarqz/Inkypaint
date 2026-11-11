@@ -5820,6 +5820,15 @@ static int run_headless(int argc, char** argv) {
         free(ppm);
         return result;
     }
+    if (getenv("SNX_TEST_INDEX_RESTART")) {
+        int result = check_index_draws(1);
+        vk_pipeline_quiesce();
+        CHECK(!snx_remove_tree(root));
+        free(root);
+        free(shot);
+        free(ppm);
+        return result;
+    }
     if (getenv("SNX_TEST_NVN_CASE")) {
         const char* name = getenv("SNX_TEST_NVN_CASE");
         int result;
@@ -6141,7 +6150,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_layered_surface_loads());
     CHECK(!check_rect_textures());
     CHECK(!check_viewport_orientation());
-    CHECK(!check_index_draws());
+    CHECK(!check_index_draws(0));
     CHECK(!check_pass_breaks());
     CHECK(!check_mesh_inputs());
     CHECK(!check_lone_lane());

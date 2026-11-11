@@ -49,6 +49,16 @@ struct GraphicsPresetTest {
         let reopened = GameSettings(url: url)
         precondition(reopened.file.value("resolution") == "1.5" && reopened.file.value("renderer") == "1")
         precondition(SettingsCatalog.all.first { $0.key == "renderer" }?.nextLaunch == true)
+        // the Renderer picker writes renderer and vulkan_driver together, and reads them back as one choice
+        let renderer = SettingsCatalog.all.first { $0.key == "renderer" }!
+        precondition(reopened.value(renderer) == GameSettings.metal)
+        reopened.set(renderer, GameSettings.vulkanKosmicKrisp)
+        precondition(reopened.file.value("renderer") == "0" && reopened.file.value("vulkan_driver") == "kosmickrisp")
+        precondition(GameSettings(url: url).value(renderer) == GameSettings.vulkanKosmicKrisp)
+        reopened.set(renderer, GameSettings.metal)
+        precondition(reopened.file.value("renderer") == "1" && reopened.file.value("vulkan_driver") == "kosmickrisp")
+        reopened.set(renderer, GameSettings.vulkanAuto)
+        precondition(reopened.file.value("renderer") == "0" && reopened.file.value("vulkan_driver") == "auto")
         precondition(reopened.value(metalCache) == "768")
         precondition(reopened.file.value("grid0_user") == "fixture-user" && reopened.file.value("key_a") == "K")
         reopened.setControllerMapping("south", "A")

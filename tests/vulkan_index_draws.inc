@@ -198,6 +198,20 @@ static int index_cases(GpuChannel* channel, u64 target, u64 indices) {
             fprintf(stderr, "strip of %u byte indices: %u green, %u blue, %u red\n", isz, px.green, px.blue, px.red);
         CHECK(index_half_green(&px));
     }
+    /* Two runs, leading/adjacent/trailing markers, a first-index offset and a negative base vertex. */
+    const u32 runs[] = {0, 6, 8, 9, 11, 6, 6, 9, 10, 11, 6};
+    for (u32 isz = 1; isz <= 4; isz *= 2) {
+        CHECK(!index_buffer(channel, indices, runs, 11, isz, 6));
+        call = (DrawCall){.topology = 5,
+                          .indexed = 1,
+                          .first = 1,
+                          .count = 10,
+                          .base_vertex = (u32)-4,
+                          .instances = g_vk.feat.drawIndirectFirstInstance ? 2 : 1,
+                          .base_instance = g_vk.feat.drawIndirectFirstInstance ? 3 : 0};
+        CHECK(!index_draw(channel, target, &call, &px));
+        CHECK(index_all_green(&px));
+    }
     const u32 strip_ff[4] = {4, 5, 7, 0xFF}, list[6] = {4, 5, 7, 5, 6, 7};
     CHECK(!index_buffer(channel, indices, strip_ff, 4, 1, 0xFF));
     call = (DrawCall){.topology = 5, .indexed = 1, .count = 4, .instances = 1};
@@ -931,7 +945,57 @@ static int shadow_map_cases(GpuChannel* channel, u64 target, u64 address) {
     return 0;
 }
 
-static int check_index_draws(void) {
+/* The last instance writes green=1, the first green=0. Losing the continuous guest instance ID leaves black. */
+static int split_instance_case(GpuChannel* channel, u64 target, u64 indices, u64 address) {
+    if (!g_vk.feat.drawIndirectFirstInstance) return 0;
+    const u64 vertex[] = {
+        0xefd9ff800807ff00ull, 0xeff1ff800707ff00ull,
+        0xefd9ff800907ff00ull, 0xefd800000007ff00ull | 255ull << 39 | 0x2f8ull << 20 | 1, /* ALD R1, instance ID */
+        0x5cb8000000170a01ull,                                                            /* I2F.F32.U32 R1, R1 */
+        0xeff1ff800807ff00ull, 0xe30000000007000full};
+    CHECK(index_program(address + 0x6000, vertex, 7, 0));
+    const u32 runs[] = {4, 5, 7, 2, 5, 6, 7};
+    CHECK(!index_buffer(channel, indices, runs, 7, 2, 2));
+    channel->r3d[0x811] = 0x6000;
+    channel->r3d[0x50E] = 3;
+    DrawCall call = {.topology = 5, .indexed = 1, .count = 7, .instances = 2, .base_instance = 3};
+    IndexPixels px;
+    CHECK(!index_draw(channel, target, &call, &px));
+    CHECK(index_all_green(&px));
+    channel->r3d[0x811] = channel->r3d[0x50E] = 0;
+    return 0;
+}
+
+/* Restart indices written by the GPU stay there: stale guest bytes would draw red instead of the green runs. */
+static int split_owned_index_case(GpuChannel* channel, u64 target, u64 indices, u64 staged) {
+    const u32 stale[] = {0, 1, 3, 2, 1, 2, 3};
+    const u16 runs[] = {4, 5, 7, 2, 5, 6, 7};
+    CHECK(!index_buffer(channel, indices, stale, 7, 2, 2));
+    u8 bytes[sizeof runs];
+    for (u32 i = 0; i < 7; i++) snx_st_le16(bytes + 2 * i, runs[i]);
+    CHECK(!gmem_write(staged, bytes, sizeof bytes));
+    GpuDmaOp copy = {0};
+    copy.width = copy.line_in = copy.line_out = sizeof bytes;
+    copy.lines = 1;
+    copy.src = pitch_side(staged, 0);
+    copy.dst = pitch_side(indices, 0);
+    CHECK(g_renderer->dma_copy(&copy));
+    vk_lock();
+    rt_clear(channel, target, 4, 4, 0, 1);
+    channel->r3d_dirty = ~0u;
+    mx_draw_state_sync(channel);
+    DrawCall call = {.topology = 5, .indexed = 1, .count = 7, .instances = 1};
+    u64 finishes = g_vk_finishes, drawn = g_vk_drawn;
+    vk_render_draw(&channel->ds, &call, &channel->owner);
+    CHECK(g_vk_drawn == drawn + 1 && g_vk_finishes == finishes);
+    IndexPixels px;
+    CHECK(!index_pixels(target, &px));
+    CHECK(index_all_green(&px));
+    vk_unlock();
+    return 0;
+}
+
+static int check_index_draws(int restart_only) {
     const u64 address = 0x478000000ull, cpu = HEAP_BASE + 0x7A0000;
     const u64 positions = address + 0x12000, colors = address + 0x13000, indices = address + 0x14000,
               target = address + 0x18000;
@@ -994,6 +1058,21 @@ static int check_index_draws(void) {
     g_vk.has_index8 = 0; /* the widening on the GPU, which a device without 8-bit indices takes */
     CHECK(!index_cases(channel, target, indices));
     g_vk.has_index8 = had8;
+    int split_restart = g_vk.split_restart;
+    g_vk.split_restart = 1; /* exercise the Polaris driver fallback on any test device */
+    CHECK(!index_cases(channel, target, indices));
+    CHECK(!split_owned_index_case(channel, target, indices, address + 0x11000));
+    CHECK(!split_instance_case(channel, target, indices, address));
+    VkBool32 multi = g_vk.feat.multiDrawIndirect;
+    g_vk.feat.multiDrawIndirect = VK_FALSE;
+    CHECK(!index_cases(channel, target, indices));
+    g_vk.feat.multiDrawIndirect = multi;
+    g_vk.split_restart = split_restart;
+    if (restart_only) {
+        puts("index restart: native and split draws, every index width, instances and GPU-owned indices checked");
+        free(channel);
+        return 0;
+    }
     int had_list_restart = g_vk.has_list_restart;
     g_vk.has_list_restart = 0; /* the way a device without VK_EXT_primitive_topology_list_restart takes */
     CHECK(!index_list_restart_cases(channel, target, indices));

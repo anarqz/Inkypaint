@@ -7,6 +7,8 @@
 #include "launchersettings.h"
 #include "presencemodel.h"
 #include "updater.h"
+#include "shortcutsmodel.h"
+#include "controllerinput.h"
 #include <QGuiApplication>
 #include <QIcon>
 #include <QQmlApplicationEngine>
@@ -14,9 +16,40 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QTimer>
+#include <QCommandLineParser>
+#include <cstring>
+
+static int directMain(int argc, char** argv) {
+    // No QGuiApplication, QML engine or platform plugin: a shortcut needs no display server.
+    QCoreApplication app(argc, argv);
+    QCommandLineParser parser;
+    parser.addOption({"launch-game", "Run a prepared game without a launcher window", "title ID"});
+    parser.addOption({"data-dir", "Game data root", "folder"});
+    parser.addHelpOption();
+    if (!parser.parse(app.arguments()) || !parser.positionalArguments().isEmpty()) {
+        qCritical().noquote() << parser.errorText(); return 2;
+    }
+    migrateLauncherSettings();
+    AppModel model;
+    if (!model.configureDirectLaunch(parser.value("launch-game"), parser.value("data-dir"))) {
+        qCritical("Unknown game title ID."); return 2;
+    }
+    if (!model.prepared()) { qCritical("Game is not prepared. Open Inkypaint to set it up."); return 1; }
+    PresenceModel presence(&model);
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &presence, [&presence] { presence.shutdown(); });
+    QObject::connect(&model, &AppModel::directLaunchFinished, &app, &QCoreApplication::exit);
+    QTimer::singleShot(0, &model, [&] {
+        model.play();
+        if (!model.playing()) { qCritical().noquote() << model.lastExit(); app.exit(1); }
+    });
+    return app.exec();
+}
 
 int main(int argc, char** argv) {
     initializeLauncherIdentity();
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--launch-game") == 0 || std::strncmp(argv[i], "--launch-game=", 14) == 0)
+            return directMain(argc, argv);
     QGuiApplication::setApplicationDisplayName("inkypaint");
     QGuiApplication::setDesktopFileName("inkypaint"); // Wayland matches the window to inkypaint.desktop by it
     QGuiApplication app(argc, argv);
@@ -25,20 +58,25 @@ int main(int argc, char** argv) {
     migrateLauncherSettings();
     AppModel model;
     PresenceModel presence(&model); // Discord's rich presence: inert without an application ID
+    ShortcutsModel shortcuts(&model);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &presence, [&presence] { presence.shutdown(); });
     Updater updater(AppModel::version()); // the Forgejo release check, a moment after the start
     QTimer::singleShot(1500, &updater, [&updater] { updater.check(); });
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("app", &model);
     engine.rootContext()->setContextProperty("updater", &updater);
+    engine.rootContext()->setContextProperty("shortcuts", &shortcuts);
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(1); },
                      Qt::QueuedConnection);
     engine.loadFromModule("Inkypaint", "Main");
     if (engine.rootObjects().isEmpty()) return 1;
     auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
-    QObject::connect(&model, &AppModel::minimizeRequested, window, [window] { window->showMinimized(); });
-    QObject::connect(&model, &AppModel::restoreRequested, window, [window] {
-        window->showNormal();
+    ControllerInput controller(window);
+    QObject::connect(&model, &AppModel::minimizeRequested, window, [window, &model] {
+        if (model.gamingMode()) window->hide(); else window->showMinimized();
+    });
+    QObject::connect(&model, &AppModel::restoreRequested, window, [window, &model] {
+        if (model.gamingMode()) window->showFullScreen(); else window->showNormal();
         window->raise();
         window->requestActivate();
     });

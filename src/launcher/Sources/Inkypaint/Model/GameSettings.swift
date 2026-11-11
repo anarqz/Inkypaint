@@ -79,10 +79,14 @@ enum SettingsCatalog {
                        defaultValue: "1", nextLaunch: true),
         ]),
         SettingGroup(title: "Graphics", symbol: "paintbrush.pointed", settings: [
+            // renderer and vulkan_driver in one picker (GameSettings.rendererChoice): Vulkan through a driver, or Metal
             SettingDef(key: "renderer", section: "Graphics", title: "Renderer",
-                       detail: "Native Metal is in development. It bypasses MoltenVK, but game compatibility is incomplete and unsupported GPU operations stop the run.",
-                       kind: .choice([("0", "Vulkan (MoltenVK)"), ("1", "Metal (experimental)")]),
-                       defaultValue: "0", nextLaunch: true),
+                       detail: "Automatic runs Vulkan on KosmicKrisp where it is installed and the Mac runs it (macOS 26 or later), else on the bundled MoltenVK. KosmicKrisp is Mesa's Vulkan driver for Apple silicon: the app carries it when it was built with a LunarG Vulkan SDK installed, else it is taken from the SDK or Homebrew's mesa. The game's log says which driver ran and why. Native Metal is in development: it bypasses Vulkan, but game compatibility is incomplete and unsupported GPU operations stop the run.",
+                       kind: .choice([(GameSettings.vulkanAuto, "Vulkan (automatic)"),
+                                      (GameSettings.vulkanMoltenVK, "Vulkan (MoltenVK)"),
+                                      (GameSettings.vulkanKosmicKrisp, "Vulkan (KosmicKrisp, experimental)"),
+                                      (GameSettings.metal, "Metal (experimental)")]),
+                       defaultValue: GameSettings.vulkanAuto, nextLaunch: true),
             SettingDef(key: "metal_cache_mb", section: "Graphics", title: "Metal surface cache",
                        detail: "512 MiB keeps the opening landscape's working textures in memory. Smaller caches save memory but can repeatedly reload them. Metal only; other renderer allocations are separate.",
                        kind: .choice([("128", "128 MiB"), ("256", "256 MiB"), ("512", "512 MiB (recommended)"), ("768", "768 MiB"), ("1024", "1024 MiB")]),
@@ -266,11 +270,33 @@ final class GameSettings {
 
     var smoothMotionEnabled: Bool { (file.value("smooth_motion") ?? "0") != "0" }
 
-    func value(_ def: SettingDef) -> String { file.value(def.key) ?? def.defaultValue }
+    /// The Renderer picker's values: the runtime's renderer (0 Vulkan, 1 Metal) with, for Vulkan, its vulkan_driver
+    /// (auto, moltenvk, kosmickrisp), both in [Graphics]
+    static let vulkanAuto = "0", vulkanMoltenVK = "0:moltenvk", vulkanKosmicKrisp = "0:kosmickrisp", metal = "1"
+    private var rendererChoice: String {
+        if (file.value("renderer") ?? "0") == "1" { return Self.metal }
+        switch file.value("vulkan_driver") ?? "auto" {
+        case "moltenvk": return Self.vulkanMoltenVK
+        case "kosmickrisp": return Self.vulkanKosmicKrisp
+        default: return Self.vulkanAuto
+        }
+    }
+
+    func value(_ def: SettingDef) -> String {
+        if def.key == "renderer" { return rendererChoice }
+        return file.value(def.key) ?? def.defaultValue
+    }
 
     func set(_ def: SettingDef, _ value: String) {
         guard self.value(def) != value else { return }
-        file.set(def.key, value, section: def.section)
+        if def.key == "renderer" {
+            let parts = value.split(separator: ":", maxSplits: 1).map(String.init)
+            file.set("renderer", parts.first == "1" ? "1" : "0", section: def.section)
+            /* Metal keeps the Vulkan driver chosen before, for when Vulkan is picked again */
+            if parts.first != "1" { file.set("vulkan_driver", parts.count > 1 ? parts[1] : "auto", section: def.section) }
+        } else {
+            file.set(def.key, value, section: def.section)
+        }
         if def.key == "smooth_motion" && value == "0" {
             file.set("fps_limit", "game", section: "Performance")
         }
