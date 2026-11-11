@@ -225,8 +225,8 @@ int main(void) {
     g.image[0][1] = 0x51;
     g.image[1][2] = 0x62;
     a->wgen = b->wgen = 1;
-    vk_gfx_image_record(a, NULL, SIZE, 0);
-    vk_gfx_image_record(b, NULL, SIZE, 0);
+    vk_gfx_image_record(a, NULL, SIZE, 0, NULL);
+    vk_gfx_image_record(b, NULL, SIZE, 0, NULL);
     release();
     check(g.waits == 0 && g.syncs == 0 && !g.guest[1] && !g.guest[SIZE + 2],
           "linear targets record together without a CPU wait or early visibility");
@@ -240,7 +240,7 @@ int main(void) {
     start();
     g.image[0][1] = 0x77;
     a->wgen = 1;
-    vk_gfx_image_record(a, NULL, SIZE, 0);
+    vk_gfx_image_record(a, NULL, SIZE, 0, NULL);
     release();
     g.guest[1] = 0x99;
     g.dirty = 1;

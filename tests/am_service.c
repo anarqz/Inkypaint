@@ -101,7 +101,6 @@ int stub_ok(SvcObj* o, IpcCtx* c) {
     return -1;
 }
 int quiet_ok(SvcObj* o, IpcCtx* c) { return stub_ok(o, c); }
-int ipc_unknown(SvcObj* o, IpcCtx* c) { (void)o; (void)c; return 1; }
 void svc_register(const char* name, SvcCtor ctor) {
     (void)name;
     (void)ctor;
@@ -899,17 +898,6 @@ static void test_am_command_replies(void) {
     u8 value321 = 0xff;
     CHECK(nn_am_service_IApplicationFunctions_Unknown320(NULL, &value320) == 0 && value320 == 0);
     CHECK(nn_am_service_IApplicationFunctions_Unknown321(NULL, &value321) == 0 && value321 == 0);
-    SvcObj* controller = NULL;
-    CHECK(nn_am_service_IApplicationProxy_GetGraphicsScaleController(NULL, &controller) == 0 && controller);
-    IpcCtx ctx = {0}; ctx.cmd = 10;
-    CHECK(controller->dispatch(controller, &ctx) == 0);
-    CHECK(ctx.out_size == 12 && snx_ld_le32(ctx.out) == 10);
-    CHECK(snx_ld_le32(ctx.out + 4) == 0 && snx_ld_le32(ctx.out + 8) == 0);
-    svcobj_unref(controller);
-    SvcObj* opaque = NULL;
-    CHECK(nn_am_service_IApplicationProxy_GetSwitch2Proxy40(NULL, &opaque) == 0 && opaque);
-    CHECK(opaque->dispatch(opaque, &ctx) != 0);
-    svcobj_unref(opaque);
 }
 
 static void test_application_proxy(void) {

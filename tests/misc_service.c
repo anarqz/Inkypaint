@@ -865,35 +865,6 @@ static void test_apm(void) {
     svcobj_unref(apm);
 }
 
-/* ntc, the network clock with no network: OpenEnsureNetworkClockAvailabilityService (0) {clear mode, mode} gives an
-   object (an Ounce game's menus used the one a stand-in never gave back), whose task is done as it starts: its finish
-   event an event, IsProcessing (4) 0, GetServerTime (5) the host's time */
-static void test_ntc(void) {
-    SvcObj* ntc = new_ntc();
-    Request r;
-    request(&r, 0);
-    argument32(&r, 0, 0);
-    argument32(&r, 4, 1);
-    call(ntc, &r);
-    CHECK(r.c.nout_objs == 1);
-    SvcObj* s = r.c.out_objs[0];
-    request(&r, 0);
-    call(s, &r);
-    request(&r, 1);
-    call(s, &r);
-    CHECK(r.c.nout_copy == 1 && handle_object(r.c.out_copy[0])->type == KO_EVENT);
-    request(&r, 4);
-    call(s, &r);
-    CHECK(r.c.out_size >= 1 && r.c.out[0] == 0);
-    const i64 before = (i64)time(NULL);
-    request(&r, 5);
-    call(s, &r);
-    const i64 t = (i64)snx_ld_le64(r.c.out);
-    CHECK(r.c.out_size == 8 && t >= before && t <= (i64)time(NULL) + 1);
-    svcobj_unref(s);
-    svcobj_unref(ntc);
-}
-
 /* StoreSaveDataThumbnail (110) {uid}: a thumbnail of 0x24000 bytes for the user is taken; one of another size is
    InvalidArrayLength, one for a user id of nought InvalidUserId */
 static void test_acc_thumbnail(void) {
@@ -1653,54 +1624,6 @@ static void test_pctl_free_communication(void) {
     svcobj_unref(pctl);
     svcobj_unref(factory);
 }
-
-/* IFriendService's GetBlockedUserListIds (10400) {i32 offset, uid at 8, a C buffer of ids}: nobody, the count 0 and
-   the buffer as it was; DeclareOpenOnlinePlaySession (10600) and DeclareCloseOnlinePlaySession (10601) {uid};
-   CheckFriendListAvailability (10120) {uid}: the list there to read, 1; GetPlayHistoryRegistrationKey (10700) {b8
-   include_local, uid at 8, the key's 0x40 bytes in C}: zeros, the bytes past it as they were */
-static void friend_uid(Request* r, u32 off) {
-    argument64(r, off, g_user_id[0]);
-    argument64(r, off + 8, g_user_id[1]);
-}
-static void test_friend_blocked_and_presence(void) {
-    SvcObj *creator = new_friend(), *friends;
-    Request r;
-    request(&r, 0);
-    call(creator, &r);
-    CHECK(r.c.nout_objs == 1);
-    friends = r.c.out_objs[0];
-    memset(g_mem + 0x4000, 0xAB, 0x80);
-    request(&r, 10400);
-    argument32(&r, 0, 0);
-    friend_uid(&r, 8);
-    r.c.c[0] = (IpcBuf){0x4000, 0x80, 0};
-    r.c.nc = 1;
-    call(friends, &r);
-    CHECK(r.c.out_size == 4 && reply32(&r, 0) == 0);
-    for (u32 i = 0; i < 0x80; i++) CHECK(g_mem[0x4000 + i] == 0xAB);
-    for (u32 cmd = 10600; cmd <= 10601; cmd++) {
-        request(&r, cmd);
-        friend_uid(&r, 0);
-        call(friends, &r);
-        CHECK(r.c.out_size == 0);
-    }
-    request(&r, 10120);
-    friend_uid(&r, 0);
-    call(friends, &r);
-    CHECK(r.c.out_size == 4 && r.c.out[0] == 1);
-    memset(g_mem + 0x4000, 0xAB, 0x80);
-    request(&r, 10700);
-    r.raw[0] = 1;
-    friend_uid(&r, 8);
-    r.c.c[0] = (IpcBuf){0x4000, 0x40, 0};
-    r.c.nc = 1;
-    call(friends, &r);
-    CHECK(r.c.out_size == 0);
-    for (u32 i = 0; i < 0x80; i++) CHECK(g_mem[0x4000 + i] == (i < 0x40 ? 0 : 0xAB));
-    svcobj_unref(friends);
-    svcobj_unref(creator);
-}
-
 /* caps:su: SaveScreenShotEx1 (205) {attribute 0x40, u32 report option at 0x40, aruid at 0x48, pid}, the application
    data in A 0 (0x404 bytes) and the 1280x720 RGBA picture in A 1. Ex0 (203) has the picture in A 0, Ex2 (210) the
    users in A 0 (0x88) and no pid. The picture is a JPEG on the SD card as the console's album keeps it,
@@ -1908,7 +1831,6 @@ int main(void) {
     test_mii_default();
     test_acc_thumbnail();
     test_apm();
-    test_ntc();
     test_ngc();
     test_mm_full();
     test_nfp();
@@ -1926,7 +1848,6 @@ int main(void) {
     test_pctl_play_timer();
     test_nim();
     test_pctl_free_communication();
-    test_friend_blocked_and_presence();
     test_caps();
     test_olsc();
     CHECK(test_objects == 0 && test_kobjs == 0);

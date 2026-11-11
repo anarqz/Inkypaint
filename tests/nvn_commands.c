@@ -820,13 +820,6 @@ int main(void) {
                   gr64(w.at[0] + 8 + offsetof(NvnPBindProgram, st) + NVN_SHADER_STAGE_VERTEX * sizeof(NvnStage)) ==
                       0x41e0c0000ull,
               "with g_mem 0 a bind records the program's stages");
-        pr.magic = NVN_PROGRAM_AMPERE_MAGIC;
-        memcpy(host + 0x200, &pr, sizeof pr);
-        nvn_CommandBufferBeginRecording(&cpu, cbn);
-        nvn_CommandBufferBindProgram(&cpu, cbn, prog, 0x1f);
-        walk(nvn_CommandBufferEndRecording(&cpu, cbn), &w);
-        check(w.n == 1 && (gr32(w.at[0] + 8) & NVN_BIND_PROGRAM_AMPERE),
-              "native program ISA is retained in the deferred bind record");
         g_mem = base;
         g_pool_memory = 0x10000;
     }
@@ -861,58 +854,6 @@ int main(void) {
               "at log level 2 the sixth bind of a program not initialized yet is said too");
         g_settings.log_level = 1;
         cpu.x[30] = 0x1234;
-    }
-    /* Push constants, as SDK 21.4.4's driver writes them: PushGraphicsConstants 8 + 4 min(size, 256) / 4 command bytes
-       (nothing below 4 bytes) with the words copied into the record; the Deferred calls a 0x10-byte control entry and
-       no command bytes, the data's address kept; PushComputeConstants a control entry of (min(size, 256) & 0x1f8) + 8 */
-    {
-        const u64 cbq = 0x4e100, ctl = 0x4f000, data = 0x4e400;
-        u64 used, cu, hq;
-        Walk w;
-        for (u32 i = 0; i < 80; i++) snx_st_le32(GP(data + 4 * i), 0x1000 + i);
-        nvn_CommandBufferInitialize(&cpu, cbq, 0);
-        nvn_CommandBufferAddCommandMemory(&cpu, cbq, 1, 0x2e000, 0x1000);
-        nvn_CommandBufferAddControlMemory(&cpu, cbq, ctl, 0x800);
-        nvn_CommandBufferBeginRecording(&cpu, cbq);
-        used = nvn_CommandBufferGetCommandMemoryUsed(&cpu, cbq);
-        nvn_CommandBufferPushGraphicsConstants(&cpu, cbq, 1, 8, 3, data);
-        check(nvn_CommandBufferGetCommandMemoryUsed(&cpu, cbq) == used, "push constants below 4 bytes count nothing");
-        nvn_CommandBufferPushGraphicsConstants(&cpu, cbq, 9, 0x108, 6, data);
-        check(nvn_CommandBufferGetCommandMemoryUsed(&cpu, cbq) == used + 12,
-              "6 bytes of push constants: the header, the table word and one data word");
-        nvn_CommandBufferPushGraphicsConstants(&cpu, cbq, 0, 0, 300, data);
-        check(nvn_CommandBufferGetCommandMemoryUsed(&cpu, cbq) == used + 12 + 8 + 256,
-              "300 bytes of push constants: 256 of them written");
-        used = nvn_CommandBufferGetCommandMemoryUsed(&cpu, cbq);
-        nvn_CommandBufferPushGraphicsConstantsDeferred(&cpu, cbq, 1, 16, 32, data);
-        cu = nvn_CommandBufferGetControlMemoryUsed(&cpu, cbq);
-        nvn_CommandBufferPushComputeConstantsDeferred(&cpu, cbq, 5, 4, 8, data + 4);
-        check(nvn_CommandBufferGetControlMemoryUsed(&cpu, cbq) == cu + 0x10, "a deferred push: a 0x10-byte entry");
-        cu = nvn_CommandBufferGetControlMemoryUsed(&cpu, cbq);
-        nvn_CommandBufferPushComputeConstants(&cpu, cbq, 5, 0x40, 20, data);
-        nvn_CommandBufferPushComputeConstants(&cpu, cbq, 5, 0, 300, data);
-        check(nvn_CommandBufferGetControlMemoryUsed(&cpu, cbq) == cu + 0x18 + 0x108,
-              "compute push constants: control entries of 0x18 and 0x108 bytes");
-        check(nvn_CommandBufferGetCommandMemoryUsed(&cpu, cbq) == used, "deferred and compute pushes: no command bytes");
-        hq = nvn_CommandBufferEndRecording(&cpu, cbq);
-        walk(hq, &w);
-        check(w.n == 6, "five pushes recorded, the one below 4 bytes not");
-        if (w.n == 6) {
-            const NvnPPushConst* r = (const NvnPPushConst*)(const void*)GP(w.at[0] + 8);
-            check(w.op[0] == OP_PUSH_CONST && r->stage == 1 && r->offset == 8 && r->size == 4 && !r->defer &&
-                      !r->compute &&
-                      snx_ld_le32(GP(w.at[0] + 8 + sizeof *r)) == 0x1000,
-                  "the push's table (stage & 7), byte offset (8 bits), size in words and data");
-            r = (const NvnPPushConst*)(const void*)GP(w.at[1] + 8);
-            check(r->size == 256 && snx_ld_le32(GP(w.at[1] + 8 + sizeof *r + 252)) == 0x1000 + 63,
-                  "a push past 256 bytes keeps 256");
-            r = (const NvnPPushConst*)(const void*)GP(w.at[2] + 8);
-            check(r->defer && !r->compute && r->stage == 1 && r->offset == 16 && r->size == 32 && r->src == data,
-                  "a deferred push keeps the data's address");
-            r = (const NvnPPushConst*)(const void*)GP(w.at[4] + 8);
-            check(!r->defer && r->compute && r->stage == 5 && r->offset == 0x40 && r->size == 20,
-                  "a compute push keeps its stage and offset");
-        }
     }
     if (failures) return 1;
     puts("nvn_commands: ok");

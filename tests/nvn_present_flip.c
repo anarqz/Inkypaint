@@ -171,6 +171,7 @@ static void test_no_texture(void) {
     check(got.transform == 0, "upper left, no texture: expected transform 0, found %u", got.transform);
 }
 
+GpuState g_gpu; /* gpu.c's, which nvn_queue.c reads */
 int present_display_keeps(u64 period, u64 refresh) {
     (void)period, (void)refresh;
     return 0;

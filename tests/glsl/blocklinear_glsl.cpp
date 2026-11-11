@@ -151,6 +151,10 @@ int main() {
             d = 1 + random_word() % 9;
             bd = random_word() % 3;
         }
+        uint32_t y0 = random_word() % h, rows = 1 + random_word() % (h - y0);
+        uint32_t z0 = random_word() % d, slices = 1 + random_word() % (d - z0);
+        if (i % 4 == 0) y0 = 0, rows = h, z0 = 0, slices = d;
+        one(row_bytes, h, d, bh, bd, y0, rows, z0, slices);
     }
     }
     if (failures) {

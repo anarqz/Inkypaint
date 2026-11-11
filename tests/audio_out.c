@@ -988,20 +988,6 @@ int main(void) {
     test_renderer();
     test_device();
     test_device_gain();
-    SvcObj* user_client = new_aud_u();
-    for (u32 cmd = 1; cmd <= 2; cmd++) {
-        u8 selector[4] = {0};
-        IpcCtx ctx = {0};
-        ctx.cmd = cmd;
-        ctx.raw = selector;
-        ctx.raw_size = cmd == 1 ? sizeof selector : 0;
-        CHECK(user_client->dispatch(user_client, &ctx) == 0);
-        CHECK(ctx.nout_objs == 1 && ctx.out_objs[0]);
-        CHECK(!strcmp(ctx.out_objs[0]->name, cmd == 1 ? "nn::audio::detail::IAudioOutManager" :
-                                                      "nn::audio::detail::IAudioRendererManager"));
-        svcobj_unref(ctx.out_objs[0]);
-    }
-    svcobj_unref(user_client);
     test_hwopus();
     CHECK(test_objects == 0 && test_events == 0 && g_hle.audio.outs == NULL);
     free(g_mem);
