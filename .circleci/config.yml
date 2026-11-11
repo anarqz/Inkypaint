@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 the inkypaint contributors
+version: 2.1
+
+parameters:
+  manual_release:
+    type: boolean
+    default: false
+  release_tag:
+    type: string
+    default: ""
+
+commands:
+  release-checkout:
+    steps:
+      - run:
+          name: Install checkout and validation tools
+          command: |
+            if [[ "$(uname -s)" == Linux ]]; then
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                git openssh-client ca-certificates curl python3 file
+            fi
+      - checkout
+      - run:
+          name: Resolve the release tag and check tracked material
+          command: |
+            tag=${RELEASE_TAG:-${CIRCLE_TAG:-dev-${CIRCLE_SHA1:0:12}}}
+            [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$ ]]
+            git check-ref-format "refs/tags/$tag"
+            test "$(git rev-parse HEAD)" = "$CIRCLE_SHA1"
+            if [[ -n "${CIRCLE_TAG:-}" && "$CIRCLE_TAG" != "$tag" ]]; then
+              echo "The release parameter must match the checked-out tag" >&2
+              exit 1
+            fi
+            if commit=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}"); then
+              test "$commit" = "$CIRCLE_SHA1"
+            fi
+            printf 'export INKY_VERSION=%q\n' "$tag" >> "$BASH_ENV"
+            python3 tests/tracked_material.py --self-test
+            python3 tests/tracked_material.py .
+
+jobs:
+  linux:
+    docker:
+      - image: ubuntu:22.04
+    resource_class: large
+    environment:
+      RELEASE_TAG: << pipeline.parameters.release_tag >>
+      INKY_JOBS: "3"
+    steps:
+      - release-checkout
+      - run:
+          name: Install Ubuntu 22.04 build dependencies
+          command: |
+            scripts/linux-build-deps.sh 23
+            echo 'export PATH="/opt/inkypaint-tools/bin:$PATH"' >> "$BASH_ENV"
+            sha256sum scripts/linux-llvm.sh scripts/llvm-libraries/CMakeLists.txt cmake/llvm_components.cmake scripts/windows-deps.lock.json cmake/dependencies.cmake > /tmp/inkypaint-cache-key
+      - restore_cache:
+          keys:
+            - inkypaint-linux-jammy-v1-{{ checksum "/tmp/inkypaint-cache-key" }}
+      - run:
+          name: Package and smoke-test Linux
+          command: |
+            scripts/package-linux.sh
+            (
+              cd build/linux-package/inkypaint
+              for pane in play files mods settings online; do
+                QT_QPA_PLATFORM=offscreen INKYPAINT_PANE="$pane" INKYPAINT_SCREENSHOT="/tmp/shot-$pane.png" timeout 60 ./inkypaint
+                test -s "/tmp/shot-$pane.png"
+              done
+              ./runtime/scarletnx --help >/dev/null
+            )
+            file build/linux-package/inkypaint/{inkypaint,runtime/scarletnx} | awk '/ELF 64-bit.*x86-64/{n++} END{exit n!=2}'
+            name="inkypaint-$INKY_VERSION-linux-x86_64.tar.gz"
+            tar -tzf "build/$name" >/tmp/linux-archive-files
+            grep -Fxq inkypaint/inkypaint /tmp/linux-archive-files
+            grep -Fxq inkypaint/runtime/scarletnx /tmp/linux-archive-files
+            mkdir -p staging/linux
+            cp "build/$name" staging/linux/
+      - run:
+          name: Show Linux build logs on failure
+          when: on_fail
+          command: |
+            for log in .cache/linux/*.log; do
+              if [ -f "$log" ]; then tail -n 100 "$log"; fi
+            done
+      - save_cache:
+          key: inkypaint-linux-jammy-v1-{{ checksum "/tmp/inkypaint-cache-key" }}
+          paths: [.cache/linux/llvm, .cache/linux/qt, .cache/cpm]
+      - persist_to_workspace:
+          root: staging
+          paths: [linux]
+
+  windows:
+    docker:
+      - image: ubuntu:24.04
+    resource_class: large
+    environment:
+      RELEASE_TAG: << pipeline.parameters.release_tag >>
+      INKY_JOBS: "3"
+    steps:
+      - release-checkout
+      - run:
+          name: Install Windows cross-build dependencies
+          command: |
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              cmake ninja-build nasm nsis python3-venv zstd unzip make perl patch pkg-config \
+              wget gnupg lsb-release software-properties-common xz-utils
+            curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+            bash /tmp/llvm.sh 23
+            apt-get install -y --no-install-recommends lld-23
+            sha256sum scripts/windows-deps.lock.json scripts/windows-deps.py cmake/dependencies.cmake > /tmp/inkypaint-cache-key
+      - restore_cache:
+          keys:
+            - inkypaint-windows-noble-v1-{{ checksum "/tmp/inkypaint-cache-key" }}
+      - run:
+          name: Cross-build and verify Windows packages
+          command: |
+            scripts/package-windows.sh
+            prefix="inkypaint-$INKY_VERSION-windows-x86_64"
+            unzip -tq "build/$prefix.zip"
+            unzip -Z1 "build/$prefix.zip" >/tmp/windows-archive-files
+            grep -Fxq inkypaint/inkypaint.exe /tmp/windows-archive-files
+            grep -Fxq inkypaint/runtime/scarletnx.exe /tmp/windows-archive-files
+            file build/windows-package/inkypaint/{inkypaint.exe,runtime/scarletnx.exe} | awk '/PE32\+.*x86-64/{n++} END{exit n!=2}'
+            file "build/$prefix-setup.exe" | grep -q 'PE32'
+            mkdir -p staging/windows
+            cp "build/$prefix.zip" "build/$prefix-setup.exe" staging/windows/
+      - run:
+          name: Show Windows build logs on failure
+          when: on_fail
+          command: |
+            for log in .cache/windows/*.log; do
+              if [ -f "$log" ]; then tail -n 100 "$log"; fi
+            done
+      - save_cache:
+          key: inkypaint-windows-noble-v1-{{ checksum "/tmp/inkypaint-cache-key" }}
+          paths: [.cache/windows/packages, .cache/windows/hostqt, .cache/cpm]
+      - persist_to_workspace:
+          root: staging
+          paths: [windows]
+
+
+  macos:
+    macos:
+      xcode: "26.6"
+    resource_class: m4pro.medium
+    environment:
+      RELEASE_TAG: << pipeline.parameters.release_tag >>
+      INKY_BUILD_JOBS: "3"
+    steps:
+      - release-checkout
+      - run:
+          name: Install the build tools and MoltenVK
+          command: |
+            test "$(uname -m)" = arm64
+            ./inkypaint.sh setup
+      - restore_cache:
+          keys:
+            - inkypaint-macos-arm64-xcode26.6-v1-{{ checksum "cmake/dependencies.cmake" }}
+      - run:
+          name: Build and verify the Apple Silicon app
+          command: |
+            version=$INKY_VERSION
+            case "$version" in v*) export INKY_VERSION="${version#v}" ;; *) export INKY_VERSION=0.0.0 ;; esac
+            ./inkypaint.sh launcher
+            app=build/launcher/inkypaint.app
+            executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+            lipo -verify_arch arm64 "$app/Contents/MacOS/$executable"
+            xattr -cr "$app"
+            mkdir -p staging/macos
+            archive="staging/macos/inkypaint-$version-macos-arm64.zip"
+            ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
+            unzip -tq "$archive"
+      - run:
+          name: Show macOS build logs on failure
+          when: on_fail
+          command: |
+            for log in logs/*-latest.log; do
+              if [ -f "$log" ]; then tail -n 100 "$log"; fi
+            done
+      - save_cache:
+          key: inkypaint-macos-arm64-xcode26.6-v1-{{ checksum "cmake/dependencies.cmake" }}
+          paths: [.cache/cpm]
+      - persist_to_workspace:
+          root: staging
+          paths: [macos]
+
+  publish:
+    docker:
+      - image: ubuntu:24.04
+    resource_class: small
+    environment:
+      RELEASE_TAG: << pipeline.parameters.release_tag >>
+    steps:
+      - release-checkout
+      - attach_workspace:
+          at: /tmp/inkypaint-release
+      - run:
+          name: Publish verified packages to Forgejo
+          command: python3 .circleci/publish-forgejo.py /tmp/inkypaint-release
+
+workflows:
+  tag-release:
+    unless: << pipeline.parameters.manual_release >>
+    jobs:
+      - linux:
+          filters: &version-tags
+            branches:
+              ignore: /.*/
+            tags:
+              only: /^v.*/
+      - windows:
+          filters: *version-tags
+      - macos:
+          filters: *version-tags
+      - publish:
+          filters: *version-tags
+          requires: [linux, windows, macos]
+          serial-group: << pipeline.project.slug >>/inkypaint-release
+
+  manual-release:
+    when: << pipeline.parameters.manual_release >>
+    jobs:
+      - linux
+      - windows
+      - macos
+      - publish:
+          requires: [linux, windows, macos]
+          serial-group: << pipeline.project.slug >>/inkypaint-release

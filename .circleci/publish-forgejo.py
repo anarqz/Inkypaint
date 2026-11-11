@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 the inkypaint contributors
+
+"""Publish the verified release workspace to Forgejo."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def digest(stream):
+    return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+class Forgejo:
+    def __init__(self, origin, owner, repo, token):
+        parts = urllib.parse.urlsplit(origin)
+        if (parts.scheme != "https" or not parts.hostname or parts.username
+                or parts.password or parts.path not in ("", "/") or parts.query or parts.fragment):
+            raise ValueError("FORGEJO_URL must be an HTTPS origin")
+        if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", item) for item in (owner, repo)):
+            raise ValueError("invalid Forgejo repository")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+            raise ValueError("invalid Forgejo credential")
+        self.origin = origin.rstrip("/")
+        self.endpoint = f"{self.origin}/api/v1/repos/{owner}/{repo}"
+        self.token = token
+        self.client = urllib.request.build_opener(NoRedirect())
+
+    def api(self, path, method="GET", payload=None, missing=False):
+        request = urllib.request.Request(
+            self.endpoint + path, method=method,
+            data=json.dumps(payload).encode() if payload is not None else None,
+            headers={"Authorization": f"token {self.token}", "Content-Type": "application/json"},
+        )
+        try:
+            with self.client.open(request, timeout=45) as response:
+                data = response.read()
+                return json.loads(data) if data else None
+        except urllib.error.HTTPError as error:
+            if missing and error.code == 404:
+                return None
+            raise ValueError(f"Forgejo {method} {path} returned HTTP {error.code}") from None
+
+    def upload(self, release, file):
+        query = urllib.parse.urlencode({"name": file.name})
+        url = f"{self.endpoint}{release}/assets?{query}"
+        output = subprocess.check_output(
+            ["curl", "--fail", "--silent", "--show-error", "--max-time", "600",
+             "--config", "-", "--form", f"attachment=@{file}", url],
+            input=f'header = "Authorization: token {self.token}"\n', text=True,
+        )
+        asset = json.loads(output)
+        if asset["name"] != file.name or asset["size"] != file.stat().st_size:
+            raise ValueError(f"Forgejo returned unexpected metadata for {file.name}")
+
+    def asset_digest(self, asset):
+        url = asset["browser_download_url"]
+        if not url.startswith(self.origin + "/"):
+            raise ValueError("unexpected Forgejo attachment origin")
+        try:
+            # These are public releases. Do not send credentials to asset download URLs.
+            with urllib.request.urlopen(url, timeout=120) as response:
+                return digest(response)
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403, 404):
+                return None
+            raise ValueError(f"attachment download returned HTTP {error.code}") from None
+
+
+def ensure_tag(forge, tag, commit, must_exist):
+    tag_path = "/tags/" + urllib.parse.quote(tag, safe="")
+    for attempt in range(13):
+        existing = forge.api(tag_path, missing=True)
+        if existing:
+            if existing["commit"]["sha"] != commit:
+                raise ValueError(f"Forgejo tag {tag} points to a different commit")
+            return
+        if not must_exist and forge.api("/git/commits/" + commit, missing=True):
+            forge.api("/tags", "POST", {"tag_name": tag, "target": commit})
+            must_exist = True
+            continue
+        if attempt < 12:
+            time.sleep(5)
+    raise ValueError(f"Forgejo did not expose {tag} at the built commit within 60 seconds")
+
+
+def assets_by_name(release):
+    result = {asset["name"]: asset for asset in release["assets"]}
+    if len(result) != len(release["assets"]):
+        raise ValueError("Forgejo release has duplicate attachment names")
+    return result
+
+
+def release_notes(tag, commit):
+    notes = Path(".github/release-notes.md").read_text().replace("@VERSION@", tag)
+    tags = subprocess.check_output(
+        ["git", "tag", "--list", "v*", "--sort=-version:refname"], text=True,
+    ).splitlines()
+    previous = next((name for name in tags if name != tag and "-" not in name), None)
+    revision = [f"{previous}..{commit}"] if previous else ["-n", "40", commit]
+    log = subprocess.check_output(
+        ["git", "log", "--reverse", "--no-merges",
+         "--format=- **%s** (%h)%n%n%w(0,2,2)%b%n", *revision], text=True,
+    )
+    changes = "\n".join(line for line in log.splitlines()
+                        if not re.match(r"^ *(Co-Authored-By|Claude-Session):", line, re.I))
+    heading = f"Every commit since {previous}:\n\n" if previous else ""
+    return f"{notes.rstrip()}\n\n## What changed\n\n{heading}{changes}\n"
+
+
+def publish(forge, tag, commit, workspace, must_exist=False):
+    files = [
+        workspace / "linux" / f"inkypaint-{tag}-linux-x86_64.tar.gz",
+        workspace / "windows" / f"inkypaint-{tag}-windows-x86_64.zip",
+        workspace / "windows" / f"inkypaint-{tag}-windows-x86_64-setup.exe",
+        workspace / "macos" / f"inkypaint-{tag}-macos-arm64.zip",
+    ]
+    hashes = {}
+    for file in files:
+        if not file.is_file() or file.stat().st_size == 0:
+            raise ValueError(f"missing package: {file.name}")
+        with file.open("rb") as stream:
+            hashes[file.name] = digest(stream)
+
+    ensure_tag(forge, tag, commit, must_exist)
+    path = "/releases/tags/" + urllib.parse.quote(tag, safe="")
+    release = forge.api(path, missing=True)
+    if release is None:
+        notes = release_notes(tag, commit)
+        release = forge.api("/releases", "POST", {
+            "tag_name": tag, "target_commitish": commit, "name": f"inkypaint {tag}",
+            "body": notes, "draft": True, "prerelease": "-" in tag,
+        })
+    release_id = release["id"]
+    if type(release_id) is not int or release_id <= 0 or release["tag_name"] != tag:
+        raise ValueError("unexpected Forgejo release identity")
+    release_path = f"/releases/{release_id}"
+    existing = assets_by_name(release)
+    checksum = workspace / "SHA256SUMS"
+    checksum.write_text("".join(f"{value}  {name}\n" for name, value in sorted(hashes.items())))
+    files.append(checksum)
+    with checksum.open("rb") as stream:
+        hashes[checksum.name] = digest(stream)
+
+    if not release["draft"]:
+        if all(file.name in existing and forge.asset_digest(existing[file.name]) == hashes[file.name]
+               for file in files):
+            print(f"{tag} is already published with matching assets")
+            return
+        raise ValueError("published release differs; use a new tag to avoid a partial replacement")
+    if existing.keys() - hashes.keys():
+        raise ValueError("draft contains assets from another publisher; leaving it intact")
+
+    for file in files:
+        asset = existing.get(file.name)
+        if asset and asset["size"] == file.stat().st_size and forge.asset_digest(asset) == hashes[file.name]:
+            continue
+        if asset:
+            asset_id = asset["id"]
+            if type(asset_id) is not int or asset_id <= 0:
+                raise ValueError("invalid Forgejo attachment ID")
+            forge.api(f"{release_path}/assets/{asset_id}", "DELETE")
+        forge.upload(release_path, file)
+
+    uploaded = assets_by_name(forge.api(release_path))
+    if {name: asset["size"] for name, asset in uploaded.items()} != {
+        file.name: file.stat().st_size for file in files
+    }:
+        raise ValueError("Forgejo draft attachment list does not match the workspace")
+    ensure_tag(forge, tag, commit, must_exist=True)
+    published = forge.api(release_path, "PATCH", {"draft": False})
+    if published["draft"] or published["tag_name"] != tag:
+        raise ValueError("Forgejo did not publish the expected release")
+    print(f"Published {tag} with {len(files)} attachments")
+
+
+def main():
+    tag = os.environ["INKY_VERSION"]
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", tag):
+        raise ValueError("invalid release tag")
+    if commit != os.environ["CIRCLE_SHA1"] or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("checkout does not match the CircleCI revision")
+    forge = Forgejo(*(os.environ[key] for key in (
+        "FORGEJO_URL", "FORGEJO_OWNER", "FORGEJO_REPO", "FORGEJO_TOKEN",
+    )))
+    publish(forge, tag, commit, Path(sys.argv[1]),
+            must_exist=bool(os.environ.get("CIRCLE_TAG")) or tag.startswith("v"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"Release command failed with exit code {error.returncode}")
+    except (KeyError, OSError, ValueError) as error:
+        sys.exit(f"Release failed: {error}")

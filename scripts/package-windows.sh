@@ -158,7 +158,7 @@ done
 [ -f local/branding/splatoon3-logo.png ] && cp local/branding/splatoon3-logo.png "$out/"
 cp dist/launcher/inkypaint.ico "$out/"
 
-version=$(git describe --tags --always 2>/dev/null || echo dev)
+version=${INKY_VERSION:-$(git describe --tags --always 2>/dev/null || echo dev)}
 zip="$here/build/inkypaint-$version-windows-x86_64.zip"
 rm -f "$zip"
 "$py" - "$here/build/windows-package" "$zip" <<'PY'
