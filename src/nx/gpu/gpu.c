@@ -937,6 +937,22 @@ static void item_free(GpuItem* it) {
     free(it->late);
     free(it);
 }
+/* Unlinks an item that ran with the queue's lock dropped. A guest's early call queued meanwhile went in before the
+   first non-early item, so prev may no longer lead to it: find it again from the head when it does not. The queue's
+   lock held */
+static void queue_unlink(GpuItem* it, GpuItem* prev) {
+    if ((prev ? prev->next : g_qhead) != it) {
+        GpuItem* q;
+        prev = NULL;
+        for (q = g_qhead; q && q != it; q = q->next) prev = q;
+        if (!q) return; /* not queued: the callers unlink only an item they took from the queue */
+    }
+    if (prev)
+        prev->next = it->next;
+    else
+        g_qhead = it->next;
+    if (g_qtail == it) g_qtail = prev;
+}
 /* the jobs the GPU thread can run now, for the queue's room. The queue's lock held */
 static u32 runnable(void) {
     u32 n = g_qtotal, c;
@@ -966,11 +982,7 @@ static int run_pass(i64* wake) {
                 if (*wake < 0 || *wake > (i64)WAIT_POLL_NS) *wake = WAIT_POLL_NS;
                 continue;
             }
-            if (prev)
-                prev->next = it->next;
-            else
-                g_qhead = it->next;
-            if (g_qtail == it) g_qtail = prev;
+            queue_unlink(it, prev); /* the poll ran unlocked: an early call may be ahead of it now */
             item_free(it);
             pc_broadcast(&g_qcv);
             return 1;
@@ -1033,11 +1045,7 @@ static int run_pass(i64* wake) {
         if (!done)
             g_qparked[it->chan] = 1; /* its jobs make room for others */
         else {
-            if (prev)
-                prev->next = it->next;
-            else
-                g_qhead = it->next;
-            if (g_qtail == it) g_qtail = prev;
+            queue_unlink(it, prev); /* the job ran unlocked: an early call may be ahead of it now */
             g_qjobs[it->chan]--;
             g_qtotal--;
             item_free(it);
