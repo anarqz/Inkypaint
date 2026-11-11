@@ -224,6 +224,7 @@ typedef struct {
     char password[256];
     char answered[2][256]; /* the console's server name last answered with ip and ip2 */
     struct ssl_ctx_st* ctx;
+    struct ssl_ctx_st* public_ctx;
     struct bio_method_st* bio;
     unsigned char ca[2048];
     size_t ca_size;

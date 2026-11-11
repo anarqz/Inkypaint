@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "gui/settings.h"
-#include "3ds/runtime/main.h"
 #include "common/utilities/common.h"
 #include "common/platform/file.h"
 #include "common/utilities/ini_lines.h"
@@ -512,15 +511,15 @@ size_t gui_settings_one(GuiSettings* s, const char* key, const char** argv) {
     return 1;
 }
 /* argv's --key=value for each setting picked whose key starts with prefix (all of them without one) */
-/* argv's --key=value of each setting picked; with ctr, the 3DS driver's only: its tables' (keys that start with ctr_)
-   and the Switch's it takes too */
+/* argv's --key=value of each setting picked; with ctr, the 3DS driver's only: its tables' (keys that start with ctr_).
+   This build has no 3DS driver, so no Switch setting is shared with it */
 static size_t picked_options(GuiSettings* s, const char** argv, int ctr) {
     size_t n = 0;
     int i;
     for (i = s->own; i < s->count; ++i) {
         const char* value = picked(s, i);
         const char* key = s->values[i].key;
-        if (!value || !key || (ctr && strncmp(key, "ctr_", 4) && !snx_ctr_shared_setting(key))) continue;
+        if (!value || !key || (ctr && strncmp(key, "ctr_", 4))) continue;
         snprintf(s->values[i].option, sizeof s->values[i].option, "--%s=%s", s->values[i].key, value);
         argv[n++] = s->values[i].option;
     }

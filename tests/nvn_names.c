@@ -17,10 +17,19 @@
 #include "nx/hle/kernel/kernel.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/loader.h"
+#include "nx/runtime/main.h"
+
 #include "gpu/nvn/nvn.hook.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+GpuState g_gpu; /* gpu.c's, which nvn_queue.c reads */
+int present_display_keeps(u64 period, u64 refresh) { /* present.c's: the names need no display */
+    (void)period;
+    (void)refresh;
+    return 0;
+}
 #include <string.h>
 
 static u8 memory[4 << 20];

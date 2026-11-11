@@ -10,11 +10,10 @@ import LocalAuthentication
 /// account's friends; the game does the same through the runtime (src/nx/hle/services/network/grid0.c), with the
 /// password the launcher hands it when it starts.
 ///
-/// The server is dialled at its address and named by the console's host it stands in for: SwitchNet's edge routes on
-/// the TLS server name and the Host header. The connection is the Mac's own TLS (Network.framework), and the server is
-/// trusted only when its certificate chains to the SwitchNet Local CA and names that host.
+/// Default account requests use public HTTPS. Custom servers use the console hostname and SwitchNet Local CA.
 enum Grid0 {
-    static let defaultServer = "89.168.58.206"
+    static let defaultServer = "login.doughston.dev"
+    static let legacyServer = "89.168.58.206"
     /// The host a console signs in on: the sign-in and the emulator API are served there
     static let accountHost = "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"
     /// The executable of 11.3.0, whose patches GRID0+ publishes (its build ID)
@@ -138,7 +137,11 @@ enum Grid0HTTP {
         guard let end = Grid0.endpoint(server), let port = NWEndpoint.Port(rawValue: end.port) else {
             throw Grid0Error.badServer(server)
         }
-        var head = "\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\nUser-Agent: inkypaint\r\n"
+        let publicAccount = end.port == 443 &&
+            (end.host.lowercased() == Grid0.defaultServer || end.host == Grid0.legacyServer)
+        let tlsHost = publicAccount ? Grid0.defaultServer : host
+        let address = publicAccount ? Grid0.defaultServer : end.host
+        var head = "\(method) \(path) HTTP/1.1\r\nHost: \(tlsHost)\r\nUser-Agent: inkypaint\r\n"
             + "Accept: application/json\r\nConnection: close\r\nContent-Length: \(body?.count ?? 0)\r\n"
         for (k, v) in headers { head += "\(k): \(v)\r\n" }
         var request = Data((head + "\r\n").utf8)
@@ -146,13 +149,20 @@ enum Grid0HTTP {
 
         let tls = NWProtocolTLS.Options()
         let sec = tls.securityProtocolOptions
-        sec_protocol_options_set_tls_server_name(sec, host)
+        sec_protocol_options_set_tls_server_name(sec, tlsHost)
         sec_protocol_options_set_min_tls_protocol_version(sec, .TLSv12)
         sec_protocol_options_add_tls_application_protocol(sec, "http/1.1")
         sec_protocol_options_set_verify_block(sec, { _, trust, complete in
-            complete(Grid0.verify(sec_trust_copy_ref(trust).takeRetainedValue(), host: host))
+            let trust = sec_trust_copy_ref(trust).takeRetainedValue()
+            if publicAccount {
+                let policy = SecPolicyCreateSSL(true, tlsHost as CFString)
+                complete(SecTrustSetPolicies(trust, policy) == errSecSuccess &&
+                         SecTrustEvaluateWithError(trust, nil))
+            } else {
+                complete(Grid0.verify(trust, host: tlsHost))
+            }
         }, .global(qos: .userInitiated))
-        let connection = NWConnection(host: NWEndpoint.Host(end.host), port: port, using: NWParameters(tls: tls))
+        let connection = NWConnection(host: NWEndpoint.Host(address), port: port, using: NWParameters(tls: tls))
         let raw = try await Exchange(connection: connection, request: request).run()
         return try parse(raw)
     }

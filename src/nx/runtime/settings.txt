@@ -1150,7 +1150,7 @@ setting GRID0+
 setting GRID0+ server
     key grid0_server
     text 256
-    default "89.168.58.206"
+    default "login.doughston.dev"
     startup
     help The GRID0+ server: host or host:port (443 without one)
 setting GRID0+ NAT address

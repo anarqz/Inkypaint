@@ -853,13 +853,9 @@ int main(int argc, char** argv) {
                gui_settings_set(&s, "vk_budget_mb", "512") && gui_settings_set(&s, "vsync", "0") &&
                gui_settings_set(&s, "shadows", "0") && gui_settings_set(&s, "docked", "0") &&
                gui_settings_set(&s, "anisotropy", "8") && gui_settings_set(&s, "fps_limit", "120"));
-        assert(gui_settings_ctr_options(&s, options) == 13 && !strcmp(options[0], "--fullscreen=1") &&
-               !strcmp(options[1], "--ctr_separate_windows=1") && !strcmp(options[2], "--ctr_top_resolution=2") &&
-               !strcmp(options[3], "--vsync=0") && !strcmp(options[4], "--anisotropy=8") &&
-               !strcmp(options[5], "--async_pipelines=1") && !strcmp(options[6], "--pipeline_threads=2") &&
-               !strcmp(options[7], "--fps_limit=120") && !strcmp(options[8], "--gamepad_swap_ab=1") &&
-               !strcmp(options[9], "--gamepad_deadzone=35") && !strcmp(options[10], "--gamepad_map=south:A east:B") &&
-               !strcmp(options[11], "--touch=1") && !strcmp(options[12], "--vk_memory=1"));
+        /* this build has no 3DS driver: the 3DS path takes only its own keys */
+        assert(gui_settings_ctr_options(&s, options) == 2 && !strcmp(options[0], "--ctr_separate_windows=1") &&
+               !strcmp(options[1], "--ctr_top_resolution=2"));
         gui_settings_free(&s);
     }
     puts("GUI settings: the runtime's list, picks and a run's options passed");

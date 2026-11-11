@@ -4,6 +4,9 @@
 #include <string.h>
 #include "nx/memory/own.h"
 #include "nx/memory/mem.h"
+#include "nx/gpu/renderer.h"
+
+_Atomic int g_own_out_any; /* vk/owned.c's: no copy engine result waits to land */
 
 u32 g_nown;
 void own_acquire(u64 addr, u64 size) {

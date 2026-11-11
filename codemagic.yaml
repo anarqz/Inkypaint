@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 the inkypaint contributors
+#
+# inkypaint's release on Codemagic. Codemagic clones the repository from Forgejo at each build, so it builds the
+# commit that was pushed last. A version tag (v1.2.3, or v1.2.3-beta.1 or dev-v1.2.3 for a prerelease) builds Linux x86_64 (in
+# Ubuntu 22.04, for glibc 2.35) and Windows x86_64 (cross-built) on a Linux machine, and publishes them to the
+# Forgejo release of the tag with .circleci/publish-forgejo.py, which keeps only the newest release and the newest
+# prerelease. The same tag builds the macOS arm64 app on a Mac. That workflow waits until the release is published,
+# then adds its zip and its line in SHA256SUMS (INKY_APPEND).
+#
+# The environment group "forgejo" holds FORGEJO_TOKEN, a Forgejo token that can write releases on the repository.
+# Nothing of the game is in the packages.
+workflows:
+  release:
+    name: Release (Linux and Windows)
+    instance_type: linux_x2
+    max_build_duration: 120
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+        - pattern: "dev-*"
+          include: true
+    environment:
+      groups:
+        - forgejo
+      vars:
+        FORGEJO_URL: https://git.doughston.dev
+        FORGEJO_OWNER: GRID0-net
+        FORGEJO_REPO: Inkypaint
+        INKY_PACKAGES: linux,windows
+        INKY_JOBS: "4"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/.cache/linux/llvm
+        - $CM_BUILD_DIR/.cache/linux/qt
+        - $CM_BUILD_DIR/.cache/windows/packages
+        - $CM_BUILD_DIR/.cache/windows/hostqt
+        - $CM_BUILD_DIR/.cache/cpm
+    scripts:
+      - name: Check the tag and the tracked material
+        script: |
+          set -euo pipefail
+          tag="${CM_TAG:?a release builds from a tag}"
+          [[ "$tag" =~ ^(v|dev-)[A-Za-z0-9._-]{1,90}$ ]]
+          git fetch --tags --force origin
+          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$CM_COMMIT"
+          python3 tests/tracked_material.py --self-test
+          python3 tests/tracked_material.py .
+      - name: Build Linux in Ubuntu 22.04
+        script: |
+          set -euo pipefail
+          docker run --rm -v "$CM_BUILD_DIR:/src" -w /src -e INKY_VERSION="$CM_TAG" -e INKY_JOBS="$INKY_JOBS" \
+            ubuntu:22.04 bash -euo pipefail -c '
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates zstd
+              git config --global --add safe.directory "*"
+              scripts/linux-build-deps.sh 23
+              export PATH="/opt/inkypaint-tools/bin:$PATH"
+              scripts/package-linux.sh
+              chown -R '"$(id -u):$(id -g)"' build .cache'
+          mkdir -p release/linux
+          cp "build/inkypaint-$CM_TAG-linux-x86_64.tar.gz" release/linux/
+      - name: Build Windows
+        script: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ninja-build nasm nsis \
+            python3-venv zstd
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          sudo bash /tmp/llvm.sh 23
+          sudo apt-get install -y --no-install-recommends lld-23
+          INKY_VERSION="$CM_TAG" scripts/package-windows.sh
+          mkdir -p release/windows
+          cp "build/inkypaint-$CM_TAG-windows-x86_64.zip" "build/inkypaint-$CM_TAG-windows-x86_64-setup.exe" \
+            release/windows/
+      - name: Publish to Forgejo
+        script: |
+          set -euo pipefail
+          INKY_VERSION="$CM_TAG" python3 .circleci/publish-forgejo.py release
+    artifacts:
+      - release/**/inkypaint-*
+      - .cache/linux/*.log
+      - .cache/windows/*.log
+
+  release-macos:
+    name: Release (macOS)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+        - pattern: "dev-*"
+          include: true
+    environment:
+      xcode: latest
+      groups:
+        - forgejo
+      vars:
+        FORGEJO_URL: https://git.doughston.dev
+        FORGEJO_OWNER: GRID0-net
+        FORGEJO_REPO: Inkypaint
+        INKY_PACKAGES: macos
+        INKY_APPEND: "1"
+        INKY_BUILD_JOBS: "3"
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/.cache/cpm
+    scripts:
+      - name: Check the tag and the tracked material
+        script: |
+          set -euo pipefail
+          tag="${CM_TAG:?a release builds from a tag}"
+          [[ "$tag" =~ ^(v|dev-)[A-Za-z0-9._-]{1,90}$ ]]
+          git fetch --tags --force origin
+          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$CM_COMMIT"
+          python3 tests/tracked_material.py .
+      - name: Build the Apple silicon app
+        script: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          ./inkypaint.sh setup
+          # the app's version is the number alone (CFBundleShortVersionString): 1.2.3, or 0.0.0 for a dev tag
+          case "$CM_TAG" in v*) version="${CM_TAG#v}" ;; *) version=0.0.0 ;; esac
+          INKY_VERSION="$version" ./inkypaint.sh launcher
+          app=build/launcher/inkypaint.app
+          xattr -cr "$app"
+          mkdir -p release/macos
+          ditto -c -k --sequesterRsrc --keepParent "$app" "release/macos/inkypaint-$CM_TAG-macos-arm64.zip"
+          unzip -tq "release/macos/inkypaint-$CM_TAG-macos-arm64.zip"
+      - name: Add the app to the Forgejo release
+        script: |
+          set -euo pipefail
+          INKY_VERSION="$CM_TAG" python3 .circleci/publish-forgejo.py release
+    artifacts:
+      - release/**/inkypaint-*
+      - logs/*-latest.log

@@ -20,6 +20,7 @@ VkState g_vk;
 static VkPipelineCache g_pcache;
 static char g_pcache_path[1200], g_pcache_tmp[1230];
 static int g_pcache_dirty;
+static int g_pcache_kept = 1; /* pipeline.c's: a desktop driver's cache is written back */
 static u64 g_pcache_used;
 static PMutex g_pj_lock = PMUTEX_INIT;
 static void *g_pj_head, *g_pw_head;
@@ -29,6 +30,12 @@ static struct {
     u32 nidx, ship_used, ship_said;
 } g_pf;
 #include "nx/gpu/vk/pipeline_cache_save.inc"
+/* The periodic save runs on a thread of its own: wait for it, so each check sees what it did. */
+static void save_wait(void) {
+    vk_pipeline_save(0);
+    while (__atomic_load_n(&g_psave_busy, __ATOMIC_ACQUIRE)) {
+    }
+}
 #undef pm_lock
 #undef pm_unlock
 
@@ -74,37 +81,37 @@ int main(void) {
     snprintf(g_pcache_tmp, sizeof g_pcache_tmp, "pipeline_save_test.tmp");
     reset();
     pcache_note();
-    vk_pipeline_save(0);
+    save_wait();
     CHECK(!snapshots && g_pcache_dirty);
     reset();
     g_pj_head = &queued;
-    vk_pipeline_save(0);
+    save_wait();
     CHECK(!snapshots && g_pcache_dirty);
     reset();
     g_pw_head = &queued;
-    vk_pipeline_save(0);
+    save_wait();
     CHECK(!snapshots && g_pcache_dirty);
     reset();
     g_pj_busy = 1;
-    vk_pipeline_save(0);
+    save_wait();
     CHECK(!snapshots && g_pcache_dirty);
     reset();
     save_lock_event = 1; /* job starts after the first quiet/idle check */
-    vk_pipeline_save(0);
+    save_wait();
     CHECK(!snapshots && g_pcache_dirty && g_pj_busy);
     reset();
     save_lock_event = 2; /* a compile publishes activity while the save mutex is taken */
-    vk_pipeline_save(0);
+    save_wait();
     CHECK(!snapshots && g_pcache_dirty && g_pcache_used == now);
     /* The work stayed dirty; once quiet it is saved, and the driver is not called again without new work. */
     now += PCACHE_QUIET_NS;
-    vk_pipeline_save(0);
+    save_wait();
     CHECK(snapshots == 2 && !g_pcache_dirty);
     FILE* f = fopen(g_pcache_path, "rb");
     char data[4];
     CHECK(f && fread(data, 1, sizeof data, f) == sizeof data && !memcmp(data, "warm", 4));
     CHECK(!fclose(f));
-    vk_pipeline_save(0);
+    save_wait();
     CHECK(snapshots == 2);
     /* Exit retains its unconditional flush, after the renderer has quiesced its workers. */
     reset();

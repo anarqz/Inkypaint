@@ -37,6 +37,7 @@ class Forgejo:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
             raise ValueError("invalid Forgejo credential")
         self.origin = origin.rstrip("/")
+        self.web = f"{self.origin}/{owner}/{repo}"
         self.endpoint = f"{self.origin}/api/v1/repos/{owner}/{repo}"
         self.token = token
         self.client = urllib.request.build_opener(NoRedirect())
@@ -106,8 +107,11 @@ def assets_by_name(release):
     return result
 
 
-def release_notes(tag, commit):
-    notes = Path(".github/release-notes.md").read_text().replace("@VERSION@", tag)
+def release_notes(tag, commit, web):
+    """The release text and the full changes file. The text has one line for each commit of this repository since
+    the last release (the first parent only, so a merge of upstream is one line). The file has every commit with its
+    whole message, the commits of upstream too."""
+    notes = Path(".github/release-notes.md").read_text().replace("@VERSION@", tag).rstrip()
     tags = subprocess.check_output(
         ["git", "tag", "--list", "v*", "--sort=-version:refname"], text=True,
     ).splitlines()
@@ -120,16 +124,33 @@ def release_notes(tag, commit):
     changes = "\n".join(line for line in log.splitlines()
                         if not re.match(r"^ *(Co-Authored-By|Claude-Session):", line, re.I))
     heading = f"Every commit since {previous}:\n\n" if previous else ""
-    return f"{notes.rstrip()}\n\n## What changed\n\n{heading}{changes}\n"
+    full = f"{notes}\n\n## What changed\n\n{heading}{changes}\n"
+    lines = subprocess.check_output(
+        ["git", "log", "--reverse", "--first-parent", f"--format=- %s ([%h]({web}/commit/%H))", *revision],
+        text=True,
+    ).rstrip()
+    where = f"[{previous}...{tag}]({web}/compare/{previous}...{tag})" if previous else f"[the commits]({web}/commits/tag/{tag})"
+    short = (f"{notes}\n\n## What changed\n\n{lines}\n\nThe full message of every commit, upstream's included, is in "
+             f"**CHANGES-{tag}.md** below, and on Forgejo: {where}.\n")
+    return short, full
 
 
 def publish(forge, tag, commit, workspace, must_exist=False):
-    files = [
-        workspace / "linux" / f"inkypaint-{tag}-linux-x86_64.tar.gz",
-        workspace / "windows" / f"inkypaint-{tag}-windows-x86_64.zip",
-        workspace / "windows" / f"inkypaint-{tag}-windows-x86_64-setup.exe",
-        workspace / "macos" / f"inkypaint-{tag}-macos-arm64.zip",
-    ]
+    # INKY_PACKAGES names the platforms this run built (all three when it is unset), as a CI with fewer machines
+    # publishes fewer packages
+    packages = {
+        "linux": [f"inkypaint-{tag}-linux-x86_64.tar.gz"],
+        "windows": [f"inkypaint-{tag}-windows-x86_64.zip", f"inkypaint-{tag}-windows-x86_64-setup.exe"],
+        "macos": [f"inkypaint-{tag}-macos-arm64.zip"],
+    }
+    wanted = os.environ.get("INKY_PACKAGES", "linux,windows,macos").split(",")
+    if not wanted or any(name not in packages for name in wanted):
+        raise ValueError("INKY_PACKAGES must name linux, windows or macos")
+    files = [workspace / name / file for name in wanted for file in packages[name]]
+    short, full = release_notes(tag, commit, forge.web)
+    changes = workspace / f"CHANGES-{tag}.md"
+    changes.write_text(full)
+    files.append(changes)
     hashes = {}
     for file in files:
         if not file.is_file() or file.stat().st_size == 0:
@@ -141,10 +162,9 @@ def publish(forge, tag, commit, workspace, must_exist=False):
     path = "/releases/tags/" + urllib.parse.quote(tag, safe="")
     release = forge.api(path, missing=True)
     if release is None:
-        notes = release_notes(tag, commit)
         release = forge.api("/releases", "POST", {
             "tag_name": tag, "target_commitish": commit, "name": f"inkypaint {tag}",
-            "body": notes, "draft": True, "prerelease": "-" in tag,
+            "body": short, "draft": True, "prerelease": "-" in tag,
         })
     release_id = release["id"]
     if type(release_id) is not int or release_id <= 0 or release["tag_name"] != tag:
@@ -189,18 +209,98 @@ def publish(forge, tag, commit, workspace, must_exist=False):
     print(f"Published {tag} with {len(files)} attachments")
 
 
+def append(forge, tag, workspace, wait=5400):
+    """Add this run's packages to the release of tag that another run published (the macOS machine adds its zip
+    beside the Linux and Windows packages). It waits up to wait seconds for that release, uploads each package that
+    is not there yet, and merges their hashes into SHA256SUMS."""
+    wanted = os.environ.get("INKY_PACKAGES", "macos").split(",")
+    names = {"linux": [f"inkypaint-{tag}-linux-x86_64.tar.gz"],
+             "windows": [f"inkypaint-{tag}-windows-x86_64.zip", f"inkypaint-{tag}-windows-x86_64-setup.exe"],
+             "macos": [f"inkypaint-{tag}-macos-arm64.zip"]}
+    if any(name not in names for name in wanted):
+        raise ValueError("INKY_PACKAGES must name linux, windows or macos")
+    files = [workspace / name / file for name in wanted for file in names[name]]
+    hashes = {}
+    for file in files:
+        if not file.is_file() or file.stat().st_size == 0:
+            raise ValueError(f"missing package: {file.name}")
+        with file.open("rb") as stream:
+            hashes[file.name] = digest(stream)
+
+    path = "/releases/tags/" + urllib.parse.quote(tag, safe="")
+    deadline = time.monotonic() + wait
+    while True:
+        release = forge.api(path, missing=True)
+        if release and not release["draft"]:
+            break
+        if time.monotonic() > deadline:
+            raise ValueError(f"no published release {tag} to add to")
+        print(f"waiting for the release {tag}")
+        time.sleep(60)
+    release_path = f"/releases/{release['id']}"
+    existing = assets_by_name(release)
+    for file in files:
+        asset = existing.get(file.name)
+        if asset:
+            if forge.asset_digest(asset) != hashes[file.name]:
+                raise ValueError(f"{file.name} is already on the release with other contents")
+            continue
+        forge.upload(release_path, file)
+
+    sums = {}
+    old = existing.get("SHA256SUMS")
+    if old:
+        with urllib.request.urlopen(old["browser_download_url"], timeout=60) as response:
+            for line in response.read().decode().splitlines():
+                value, _, name = line.partition("  ")
+                if name:
+                    sums[name] = value
+    if all(sums.get(name) == value for name, value in hashes.items()):
+        print(f"{tag} already lists {', '.join(hashes)}")
+        return
+    sums.update(hashes)
+    checksum = workspace / "SHA256SUMS"
+    checksum.write_text("".join(f"{value}  {name}\n" for name, value in sorted(sums.items())))
+    if old:
+        forge.api(f"{release_path}/assets/{old['id']}", "DELETE")
+    forge.upload(release_path, checksum)
+    print(f"Added {', '.join(hashes)} to {tag}")
+
+
+def prune(forge):
+    """Keep the newest release and the newest prerelease, and delete the other published releases with their
+    attachments. Drafts and git tags stay."""
+    releases, page = [], 1
+    while True:
+        batch = forge.api(f"/releases?limit=50&page={page}") or []
+        releases += batch
+        if len(batch) < 50:
+            break
+        page += 1
+    published = sorted((r for r in releases if not r["draft"]), key=lambda r: r["created_at"], reverse=True)
+    keep = {next((r["id"] for r in published if r["prerelease"] == pre), None) for pre in (False, True)}
+    for release in published:
+        if release["id"] not in keep:
+            forge.api(f"/releases/{release['id']}", "DELETE")
+            print(f"Deleted the old release {release['tag_name']}")
+
+
 def main():
     tag = os.environ["INKY_VERSION"]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", tag):
         raise ValueError("invalid release tag")
-    if commit != os.environ["CIRCLE_SHA1"] or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise ValueError("checkout does not match the CircleCI revision")
+    if commit != os.environ.get("CIRCLE_SHA1", os.environ.get("CM_COMMIT")) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("checkout does not match the CI revision")
     forge = Forgejo(*(os.environ[key] for key in (
         "FORGEJO_URL", "FORGEJO_OWNER", "FORGEJO_REPO", "FORGEJO_TOKEN",
     )))
+    if os.environ.get("INKY_APPEND") == "1":
+        append(forge, tag, Path(sys.argv[1]))
+        return
     publish(forge, tag, commit, Path(sys.argv[1]),
-            must_exist=bool(os.environ.get("CIRCLE_TAG")) or tag.startswith("v"))
+            must_exist=bool(os.environ.get("CIRCLE_TAG") or os.environ.get("CM_TAG")) or tag.startswith("v"))
+    prune(forge)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,7 @@ static struct {
 VkResult vmaCreateBuffer(VmaAllocator, const VkBufferCreateInfo*, const VmaAllocationCreateInfo*, VkBuffer*,
                          VmaAllocation*, VmaAllocationInfo*);
 void vk_mem_track(VmaAllocation);
+void vk_mem_big(const char* at, VmaAllocation a, uint64_t bytes, const VkImageCreateInfo* ii, const char* what);
 VkCommandBuffer vk_cmd(void);
 u32 vk_frame_slot(void);
 u64 vk_frame_id(void);
@@ -107,6 +108,10 @@ VkResult vmaCreateBuffer(VmaAllocator a, const VkBufferCreateInfo* b, const VmaA
 }
 void vk_mem_track(VmaAllocation a) {
     (void)a;
+    abort();
+}
+void vk_mem_big(const char* at, VmaAllocation a, uint64_t bytes, const VkImageCreateInfo* ii, const char* what) {
+    (void)at, (void)a, (void)bytes, (void)ii, (void)what;
     abort();
 }
 VkCommandBuffer vk_cmd(void) { return HANDLE(VkCommandBuffer, 1); }

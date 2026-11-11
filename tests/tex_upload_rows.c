@@ -147,15 +147,17 @@ PFN_vkCreateImageView vkCreateImageView;
 PFN_vkCreateSampler vkCreateSampler;
 PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties;
 /* record.c's wrappers, which the frame's command buffer goes through: made at once here */
-void rec_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout dl, u32 n,
+const char* g_rec_site_file; /* record.c's: where a copy was recorded */
+int g_rec_site_line;
+void(rec_CmdCopyBufferToImage)(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout dl, u32 n,
                               const VkBufferImageCopy* r) {
     vkCmdCopyBufferToImage(cb, src, dst, dl, n, r);
 }
-void rec_CmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
+void(rec_CmdCopyImage)(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                       const VkImageCopy* r) {
     vkCmdCopyImage(cb, src, sl, dst, dl, n, r);
 }
-void rec_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
+void(rec_CmdBlitImage)(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                       const VkImageBlit* r, VkFilter filter) {
     vkCmdBlitImage(cb, src, sl, dst, dl, n, r, filter);
 }

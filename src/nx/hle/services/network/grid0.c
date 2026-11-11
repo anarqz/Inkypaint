@@ -8,7 +8,7 @@
      SPDX-FileCopyrightText: Copyright 2026 citron Emulator Project
    GRID0+ (grid0.h). Its server is dialled at its address and named by the console's host it stands in for: SwitchNet's
    edge routes on the TLS server name and the Host header. Every request is a connection of its own (Connection:
-   close), verified against the SwitchNet Local CA alone: the sign-in carries the password, and nothing is sent to a
+   close). Default account requests use public HTTPS. Other requests use the SwitchNet Local CA. Nothing is sent to a
    server whose certificate doesn't check out. The password never reaches the log.
 
    Work the game shouldn't wait for (the friend list, pictures, the presence) is the worker's, one thread started at
@@ -17,6 +17,7 @@
 #include "nx/hle/services/network/grid0.h"
 #include "nx/hle/services/network/network.h"
 #include "nx/hle/hle.h"
+#include "common/network/cacert.h"
 #include "common/third_party/cjson/cJSON.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/users.h"
@@ -33,7 +34,8 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
-#define GRID0_DEFAULT_SERVER   "89.168.58.206"
+#define GRID0_DEFAULT_SERVER   "login.doughston.dev"
+#define GRID0_LEGACY_SERVER    "89.168.58.206"
 #define GRID0_DEFAULT_NAT      "145.241.167.178"
 /* the host a console signs in on (BAAS): /login and the emulator API are served there */
 #define GRID0_BAAS_HOST        "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"
@@ -192,13 +194,18 @@ void grid0_init(void) {
              g_settings.grid0_user[0] ? "password" : "user name");
         return;
     }
-    if (split_server(g_settings.grid0_server, g->server, sizeof g->server, &g->port, 443) ||
-        address_of(g->server, g->ip)) {
+    if (split_server(g_settings.grid0_server, g->server, sizeof g->server, &g->port, 443)) {
+        WARN("GRID0+: invalid grid0_server=%s: no online play\n", g_settings.grid0_server);
+        return;
+    }
+    if (g->port == 443 && !strcmp(g->server, GRID0_LEGACY_SERVER))
+        snprintf(g->server, sizeof g->server, "%s", GRID0_DEFAULT_SERVER);
+    if (address_of(g->server, g->ip)) {
         WARN("GRID0+: grid0_server=%s is no host or host:port this computer can resolve: no online play\n",
              g_settings.grid0_server);
         return;
     }
-    if (!nat[0] && !strcmp(g->server, GRID0_DEFAULT_SERVER)) nat = GRID0_DEFAULT_NAT;
+    if (!nat[0] && g->port == 443 && !strcasecmp(g->server, GRID0_DEFAULT_SERVER)) nat = GRID0_DEFAULT_NAT;
     memcpy(g->ip2, g->ip, 4);
     if (nat[0] && address_of(nat, g->ip2))
         WARN("GRID0+: grid0_nat_address=%s can't be resolved: Pia's NAT check goes to the server, and won't finish\n",
@@ -287,34 +294,50 @@ static int bio_create(BIO* b) {
     BIO_set_init(b, 1);
     return 1;
 }
-/* the context and BIO method, made once: 0, or -1 */
-static int tls_setup(void) {
+static int add_public_roots(X509_STORE* store) {
+    BIO* pem = BIO_new_mem_buf(snx_cacert_pem, (int)snx_cacert_pem_size);
+    STACK_OF(X509_INFO)* roots = pem ? PEM_X509_INFO_read_bio(pem, NULL, NULL, NULL) : NULL;
+    int ok = roots && sk_X509_INFO_num(roots) > 0;
+    for (int i = 0; ok && i < sk_X509_INFO_num(roots); ++i) {
+        X509* cert = sk_X509_INFO_value(roots, i)->x509;
+        ok = cert && X509_STORE_add_cert(store, cert) == 1;
+    }
+    sk_X509_INFO_pop_free(roots, X509_INFO_free);
+    BIO_free(pem);
+    return ok;
+}
+
+/* The private and public endpoints have separate trust stores. */
+static SSL_CTX* tls_setup(int public_account) {
     HleGrid0* g = &g_hle.grid0;
-    int rc = 0;
+    SSL_CTX** slot = public_account ? &g->public_ctx : &g->ctx;
     pm_lock(&g->lk);
-    if (!g->ctx) {
+    if (!g->bio) {
+        BIO_METHOD* m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "grid0 socket");
+        if (m && BIO_meth_set_write_ex(m, bio_write) && BIO_meth_set_read_ex(m, bio_read) &&
+            BIO_meth_set_ctrl(m, bio_ctrl) && BIO_meth_set_create(m, bio_create))
+            g->bio = m;
+        else
+            BIO_meth_free(m);
+    }
+    if (g->bio && !*slot) {
         SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
         X509_STORE* store = ctx ? SSL_CTX_get_cert_store(ctx) : NULL;
         const unsigned char* p = g->ca;
-        X509* ca = d2i_X509(NULL, &p, (long)g->ca_size);
-        BIO_METHOD* m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "grid0 socket");
-        if (!ctx || !store || !ca || !m || X509_STORE_add_cert(store, ca) != 1 ||
-            !BIO_meth_set_write_ex(m, bio_write) || !BIO_meth_set_read_ex(m, bio_read) ||
-            !BIO_meth_set_ctrl(m, bio_ctrl) || !BIO_meth_set_create(m, bio_create)) {
-            SSL_CTX_free(ctx);
-            BIO_meth_free(m);
-            rc = -1;
-        } else {
+        X509* ca = public_account ? NULL : d2i_X509(NULL, &p, (long)g->ca_size);
+        if (store && (public_account ? add_public_roots(store) : ca && X509_STORE_add_cert(store, ca) == 1) &&
+            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION)) {
             SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-            SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-            g->ctx = ctx;
-            g->bio = m;
+            *slot = ctx;
+        } else {
+            SSL_CTX_free(ctx);
         }
         X509_free(ca);
         ERR_clear_error();
     }
+    SSL_CTX* result = *slot;
     pm_unlock(&g->lk);
-    return rc;
+    return result;
 }
 
 typedef struct Response {
@@ -378,9 +401,6 @@ static void parse_answer(char* data, size_t size, Response* r) {
     r->body[size] = 0;
     r->size = size;
 }
-/* One request to host (one of the console's server names, which the server answers for) on the server, verified
-   against the CA: the answer in *r (status 0 and why without one). auth is a bearer token or NULL, type the body's
-   content type */
 static void request(const char* host, const char* method, const char* path, const char* auth, const char* type,
                     const char* body, Response* r) {
     HleGrid0* g = &g_hle.grid0;
@@ -393,8 +413,12 @@ static void request(const char* host, const char* method, const char* path, cons
     char* data = NULL;
     size_t size = 0, cap = 0, done;
     int e;
+    int public_account = g->port == 443 && !strcasecmp(g->server, GRID0_DEFAULT_SERVER) &&
+                         !strcmp(host, GRID0_BAAS_HOST);
+    SSL_CTX* ctx = tls_setup(public_account);
+    if (public_account) host = GRID0_DEFAULT_SERVER;
     memset(r, 0, sizeof *r);
-    if (tls_setup()) {
+    if (!ctx) {
         snprintf(r->why, sizeof r->why, "OpenSSL can't make a TLS context");
         return;
     }
@@ -413,7 +437,7 @@ static void request(const char* host, const char* method, const char* path, cons
         snprintf(r->why, sizeof r->why, "%s:%u can't be reached (error %d)", g->server, g->port, -e);
         goto done;
     }
-    ssl = SSL_new(g->ctx);
+    ssl = SSL_new(ctx);
     bio = ssl ? BIO_new(g->bio) : NULL;
     if (!bio) {
         snprintf(r->why, sizeof r->why, "OpenSSL can't make a connection");
@@ -421,8 +445,10 @@ static void request(const char* host, const char* method, const char* path, cons
     }
     BIO_set_data(bio, s);
     SSL_set_bio(ssl, bio, bio);
-    SSL_set_tlsext_host_name(ssl, host);
-    SSL_set1_dnsname(ssl, host);
+    if (!SSL_set_tlsext_host_name(ssl, host) || !SSL_set1_dnsname(ssl, host)) {
+        snprintf(r->why, sizeof r->why, "OpenSSL could not configure verification for %s", host);
+        goto done;
+    }
     if (SSL_connect(ssl) != 1) {
         long v = SSL_get_verify_result(ssl);
         snprintf(r->why, sizeof r->why, "the TLS handshake with %s failed%s%s", host, v != X509_V_OK ? ": " : "",

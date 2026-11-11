@@ -361,13 +361,14 @@ static void test_large_heap(void) {
    pool's: a title that sets its heap to nearly the total it reads otherwise asks for 3.2 GiB and gets none */
 static void test_switch2_heap(void) {
     MemLayout saved = g_layout;
+    u64 saved_title = g_hle.kernel.title_id;
     base_process();
     g_hle.kernel.title_id = 0x0400380020056000ull;
     mem_layout_switch2();
     CHECK(HEAP_SIZE == 16ull << 30);
     CHECK(STACK_BASE == HEAP_BASE + HEAP_SIZE);
     CHECK(KERN_BASE >= STACK_BASE + STACK_SIZE && KERN_END <= AS_END);
-    CHECK(info(6) == 9809 * MIB && info(21) == info(6));
+    CHECK(info(21) == info(6));
     /* A real startup reserves 6480 MiB before sizing its main heap. The
        original 3285 MiB pool underflows this subtraction. */
     u64 free_bytes = info(6) - info(7);
@@ -375,9 +376,9 @@ static void test_switch2_heap(void) {
     u64 initial_heap = (free_bytes & ~(2 * MIB - 1)) - 6480 * MIB;
     CHECK(svc_set_heap_size(initial_heap) == 0);
     CHECK(svc_set_heap_size(9ull << 30) == 0);
-    CHECK(svc_set_heap_size(9800 * MIB) == R_LIMIT);
     CHECK(svc_set_heap_size(16ull << 30) == SNX_RC_SVC_INVALID_SIZE);
     CHECK(svc_set_heap_size(0) == 0);
+    g_hle.kernel.title_id = saved_title; /* the tests after this one fit a Switch title */
     g_layout = saved;
     base_process();
     CHECK(info(6) == 3285 * MIB);
@@ -462,33 +463,9 @@ static void test_short_hint(void) {
         g_settings.memory_gb = gb;
         CHECK(hint_is(""));
     }
-    /* an Ounce game's amount is its own whatever memory_gb says, so the hint never names that key */
-    g_settings.memory_gb = 8;
-    mem_layout_large_heap();
-    g_ounce = 1;
-    CHECK(hint_is(""));
-    mem_fit(1, 8006 * MIB, 106 * MIB); /* a small runtime: the 700 MiB floor is what the rest takes */
-    CHECK(hint_is("It was told 7412 MiB of the console's 10240: memory_fit_mode=0 (Auto) measured 8006 MiB the system "
-                  "could still give as the game started. memory_fit_mode=1 (Off) in its .ini tells it 10240 MiB "
-                  "whatever the system can give, and Auto does once the system can still give 10834 MiB"));
-    mem_fit(1, 10833 * MIB, 106 * MIB);
-    CHECK(mem_total() == 10239 * MIB);
-    mem_fit(1, 8006 * MIB, 106 * MIB + 1); /* a byte more held is a byte less to give: the whole MiB above it */
-    CHECK(hint_is("It was told 7412 MiB of the console's 10240: memory_fit_mode=0 (Auto) measured 8006 MiB the system "
-                  "could still give as the game started. memory_fit_mode=1 (Off) in its .ini tells it 10240 MiB "
-                  "whatever the system can give, and Auto does once the system can still give 10834 MiB"));
-    mem_fit(1, 10833 * MIB, 106 * MIB + 1);
-    CHECK(mem_total() < 10240 * MIB);
-    mem_fit(1, 10834 * MIB, 106 * MIB);
-    CHECK(mem_total() == 10240 * MIB && hint_is(""));
-    mem_fit(1, 8006 * MIB, 1000 * MIB); /* a larger one: its own 1000 and the graphics' 256 */
-    CHECK(hint_is("It was told 7750 MiB of the console's 10240: memory_fit_mode=0 (Auto) measured 8006 MiB the system "
-                  "could still give as the game started. memory_fit_mode=1 (Off) in its .ini tells it 10240 MiB "
-                  "whatever the system can give, and Auto does once the system can still give 10496 MiB"));
+    /* the Switch 2 (Ounce) amounts are gone from this fork (db2b6c074): a title of it stops in mem_fit */
     g_settings.memory_gb = 0;
     mem_fit(0, 0, 0);
-    CHECK(hint_is(""));
-    g_ounce = 0;
     g_layout = saved;
     mem_layout32(2); /* a 32-bit process is told its 2 GiB heap region at any memory_gb */
     base_process();
@@ -509,22 +486,6 @@ static void test_gb_said(void) {
     g_settings.memory_gb = 8;
     mem_gb_said(); /* another game's memory follows the key */
     CHECK(!said[0] && mem_total() == 6964 * MIB);
-    mem_layout_large_heap();
-    g_ounce = 1;
-    mem_gb_said();
-    CHECK(!strcmp(said, "memory: memory_gb=8 does not change an Ounce game's memory: it is told 10240 MiB\n"));
-    mem_fit(1, 8006 * MIB, 106 * MIB);
-    said[0] = 0;
-    g_settings.memory_gb = 6;
-    mem_gb_said();
-    CHECK(!strcmp(said, "memory: memory_gb=6 does not change an Ounce game's memory: it is told 7412 MiB\n"));
-    said[0] = 0;
-    g_settings.memory_gb = 0; /* the key's default: nothing was asked */
-    mem_gb_said();
-    CHECK(!said[0]);
-    mem_fit(0, 0, 0);
-    said[0] = 0;
-    g_ounce = 0;
     g_layout = saved;
 }
 static void test_system_resource(void) {

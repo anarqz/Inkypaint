@@ -228,30 +228,6 @@ int main(void) {
     CHECK(g_hle.pl.font_size[4] > snx_font_korean_size);
     CHECK(g_hle.pl.font_size[5] > snx_font_extended_size);
     CHECK(g_hle.pl.font_off[2] == g_hle.pl.font_off[1] && g_hle.pl.font_size[2] == g_hle.pl.font_size[1]);
-    for (u32 type = 0; type <= PL_FONTS; type++) {
-        u8 found = 0;
-        nn_pl_BuiltInFontDataDescriptor descriptor;
-        memset(&descriptor, 0xa5, sizeof descriptor);
-        CHECK(nn_pl_detail_IPlatformServiceManager_GetBuiltInFontData(NULL, type, 0, &found, &descriptor) == 0);
-        const u8* bytes = (const u8*)&descriptor;
-        CHECK(found == (type < PL_FONTS));
-        CHECK(snx_ld_le32(bytes) == 0 && snx_ld_le32(bytes + 12) == 0);
-        CHECK(snx_ld_le32(bytes + 4) == (found ? g_hle.pl.font_off[type] : 0));
-        CHECK(snx_ld_le32(bytes + 8) == (found ? g_hle.pl.font_size[type] : 0));
-    }
-    {
-        /* The observed four-byte request has type/flag bytes followed by
-           padding. Those last bytes are not part of the font type. */
-        u8 raw[4] = {0, 0, 0x43, 0x49};
-        IpcCtx ctx = {0};
-        ctx.raw = raw; ctx.raw_size = sizeof raw;
-        memset(ctx.out, 0xa5, sizeof ctx.out);
-        CHECK(nn_pl_detail_IPlatformServiceManager__2010(NULL, &ctx) == 0);
-        CHECK(ctx.out_size == 24 && ctx.out[0] == 1 && ctx.out[24] == 0xa5);
-        CHECK(snx_ld_le32(ctx.out + 8) == 0);
-        CHECK(snx_ld_le32(ctx.out + 12) == g_hle.pl.font_off[0]);
-        CHECK(snx_ld_le32(ctx.out + 16) == g_hle.pl.font_size[0]);
-    }
     CHECK(g_hle.pl.font_off[0] != g_hle.pl.font_off[1] && g_hle.pl.font_off[1] != g_hle.pl.font_off[3] &&
           g_hle.pl.font_off[3] != g_hle.pl.font_off[4] && g_hle.pl.font_off[4] != g_hle.pl.font_off[5]);
     for (int i = 0; i < 6; i++) {

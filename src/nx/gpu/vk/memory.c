@@ -1084,16 +1084,16 @@ void vk_mem_driver_use(u64* usage, u64* budget) {
     *budget = b[heap].budget;
 }
 
-/* the heap's use as the caches see it, and its budget. The use leaves out the free space inside VMA's blocks, which
-   the next allocations fill before VMA asks the driver for more, and the memory of evicted entries the frames in
-   flight still hold (vk_deferred_bytes): it goes once they are done */
+/* the heap's use as the caches see it, and its budget. The use leaves out the memory of evicted entries the frames in
+   flight still hold (vk_deferred_bytes): it goes once they are done. It keeps the free space inside VMA's blocks: the
+   driver holds it. A game whose dynamic resolution makes targets of new sizes every few frames left 1.3 to 2 GB of
+   holes no new image fit, and with them left out the caches trimmed only once the driver's use was at its budget: the
+   driver then moved memory over PCIe each frame (7.8 of 8 GB used, 2 to 10 GB/s, a frame rate of 12) */
 void vk_mem_use(u64* usage, u64* budget) {
     VmaBudget b[VK_MAX_MEMORY_HEAPS];
     if (g_heap < 0) heap_find();
     vmaGetHeapBudgets(g_vk.vma, b);
-    u64 u = b[g_heap].usage, holes = b[g_heap].statistics.blockBytes - b[g_heap].statistics.allocationBytes,
-        gone = vk_deferred_bytes();
-    u = u > holes ? u - holes : 0;
+    u64 u = b[g_heap].usage, gone = vk_deferred_bytes();
     *usage = u > gone ? u - gone : 0;
     *budget = g_budget_cap && g_budget_cap < b[g_heap].budget ? g_budget_cap : b[g_heap].budget;
 #if defined(__ANDROID__) || defined(__APPLE__)

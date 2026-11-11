@@ -15,8 +15,8 @@
 /// Launcher requests for the default server use the public account endpoint.
 /// Custom servers use the console hostname and the SwitchNet Local CA.
 namespace Grid0 {
-inline const QString defaultServer = QStringLiteral("89.168.58.206");
-inline const QString publicAccountHost = QStringLiteral("login.doughston.dev");
+inline const QString defaultServer = QStringLiteral("login.doughston.dev");
+inline const QString legacyServer = QStringLiteral("89.168.58.206");
 inline const QString accountHost = QStringLiteral("e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com");
 inline const QString gameBuild = QStringLiteral("28C4287AEE36F7499DA60F3E68B54C70DA382D75"); // 11.3.0's build ID
 /// "host" or "host:port" (443 without one); false for anything else

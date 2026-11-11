@@ -118,6 +118,9 @@ endif()
 if(SNX_TRACY AND IOS)
     message(FATAL_ERROR "SNX_TRACY is not available on iOS")
 endif()
+# __FILE__ in the logs is the path in the source tree (src/nx/...), not the folder the build ran in: a release built in
+# a temporary folder put that folder's whole path into every player's log.
+add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=")
 if(SNX_TRACY AND (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"))
     # The sampler's stacks are walked by the frame pointers, which -O2 drops.
     add_compile_options(-fno-omit-frame-pointer)

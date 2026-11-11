@@ -25,6 +25,7 @@
 #include <string.h>
 #include "nx/gpu/vk/gpuprof_setting.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/runtime/inkypaint_graphics.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
@@ -184,7 +185,10 @@ int vk_gpuprof_timed(void) { return g_vk.gfx_timestamp_bits && !g_dead; }
 u64 vk_gpuprof_busy_ns(void) { return __atomic_load_n(&g_stats_busy.ns, __ATOMIC_RELAXED); }
 /* the frame's command buffers timed: for the profile (gp_on), or for the stats box, which shows */
 static int gp_timed(void) {
-    return gp_on() || (__atomic_load_n(&g_settings.stats, __ATOMIC_RELAXED) && vk_gpuprof_timed());
+    /* dynamic resolution needs each frame's GPU time too (inkypaint_graphics_gpu_time) */
+    return gp_on() || ((__atomic_load_n(&g_settings.stats, __ATOMIC_RELAXED) ||
+                        (g_settings.dynamic_resolution && inkypaint_graphics_engine_scale())) &&
+                       vk_gpuprof_timed());
 }
 /* a timestamp into the slot's pool, counted */
 static void gp_stamp(VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkQueryPool pool, u32 query) {
@@ -447,7 +451,7 @@ static i64 gp_ticks(u64 from, u64 to) {
    to end, on the whole timeline. A command buffer's begin is written once the queue reaches it, which may be before
    the one before it ended, in this frame or the last (the slots are read in the order they were used): only what runs
    past the latest end counted is added. The gaps between them, the GPU waiting for the CPU, are left out */
-static void gp_busy(const GpSlot* g, const u64* ts) {
+static u64 gp_busy(const GpSlot* g, const u64* ts) {
     u64 ticks = 0;
     for (u32 i = 0; i < g->nsub; i++) {
         const GpSub* s = &g->sub[i];
@@ -461,7 +465,9 @@ static void gp_busy(const GpSlot* g, const u64* ts) {
         g_stats_busy.end = e;
         g_stats_busy.ended = 1;
     }
-    __atomic_add_fetch(&g_stats_busy.ns, (u64)((double)ticks * g_vk.props.limits.timestampPeriod), __ATOMIC_RELAXED);
+    u64 ns = (u64)((double)ticks * g_vk.props.limits.timestampPeriod);
+    __atomic_add_fetch(&g_stats_busy.ns, ns, __ATOMIC_RELAXED);
+    return ns;
 }
 /* the slot's work is done (frame_recycle, before the slot records again): its times into the sums */
 typedef struct {
@@ -490,7 +496,7 @@ void vk_gpuprof_frame_done(u32 slot) {
         g_stats_busy.ended = 0;
         return;
     }
-    gp_busy(g, ts);
+    inkypaint_graphics_gpu_time(gp_busy(g, ts));
     if (!profile) return;
 #if defined(SNX_TRACY)
     /* the frame's timestamps onto the GPU track. The context is announced calibrated when the device can put its
