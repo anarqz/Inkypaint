@@ -658,11 +658,67 @@ static CpDesc g_cp_desc[CP_LOG];
 static u64 g_cp_seq;
 /* the top bit tells these markers from checkpoints.c's (vk_checkpoints=1), which count up from 1 in the same queues */
 #define CP_MARK ((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1))
+/* VK_AMD_buffer_marker: the GPU writes each draw's or dispatch's sequence number (from 1) to host memory, word 0 as it
+   starts (top of the pipe) and word 1 when it is done (bottom). A hang leaves word 0 at the newest work started and
+   word 1 at the newest done: what is between them is what the GPU was in. Host memory, so it is read after a loss */
+static VkBuffer g_amd_buf;
+static VmaAllocation g_amd_mem;
+static volatile u32* g_amd_words;
+static u64 g_amd_seq;
+void vk_amd_marker_init(void) {
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                             .size = 256,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VmaAllocationCreateInfo ai = {.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                                  .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                  .requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
+    VmaAllocationInfo info;
+    if (!VK_OK(vmaCreateBuffer(g_vk.vma, &bi, &ai, &g_amd_buf, &g_amd_mem, &info)) || !info.pMappedData) {
+        g_vk.has_amd_marker = 0;
+        WARN("vulkan: vk_checkpoints: no host memory for the AMD markers\n");
+        return;
+    }
+    g_amd_words = (volatile u32*)info.pMappedData;
+    g_amd_words[0] = g_amd_words[1] = 0;
+}
 static void vk_checkpoint(VkCommandBuffer cb, const char* what, u64 key, u64 addr, u32 gx, u32 gy, u32 gz) {
+    if (g_vk.has_amd_marker && g_amd_words) {
+        u64 n = __atomic_add_fetch(&g_amd_seq, 1, __ATOMIC_RELAXED);
+        g_cp_desc[(n - 1) & (CP_LOG - 1)] = (CpDesc){what, key, addr, gx, gy, gz};
+        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_amd_buf, 0, (u32)n);
+        vkCmdWriteBufferMarkerAMD(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_amd_buf, 4, (u32)n);
+        return;
+    }
     if (!g_vk.has_nv_checkpoints) return;
     u64 seq = __atomic_fetch_add(&g_cp_seq, 1, __ATOMIC_RELAXED) & (CP_LOG - 1);
     g_cp_desc[seq] = (CpDesc){what, key, addr, gx, gy, gz};
     vkCmdSetCheckpointNV(cb, (const void*)(CP_MARK | (uintptr_t)(seq + 1)));
+}
+/* the AMD markers after a loss: the work started and not done, oldest first, which names the hung draw or dispatch.
+   The words are the low 32 bits of a sequence number: the descriptions keep the last CP_LOG of them */
+static void amd_marker_dump(const char* why) {
+    u32 top = g_amd_words[0], bottom = g_amd_words[1];
+    u64 newest = __atomic_load_n(&g_amd_seq, __ATOMIC_RELAXED);
+    LOG("vulkan: %s: AMD markers: newest work started %u, newest done %u, newest recorded %llu\n", why, top, bottom,
+        (unsigned long long)newest);
+    u32 first = bottom + 1, count = top - bottom;
+    if (top == bottom || count > 64) { /* nothing between them, or the two words from different queues: both named */
+        first = bottom ? bottom : top;
+        count = bottom && top ? 1 : 0;
+        if (top != bottom && top) {
+            CpDesc d = g_cp_desc[(top - 1) & (CP_LOG - 1)];
+            LOG("vulkan: %s: started %u: %s %016llx code %llx grid %ux%ux%u\n", why, top, d.what,
+                (unsigned long long)d.key, (unsigned long long)d.addr, d.gx, d.gy, d.gz);
+        }
+    }
+    for (u32 i = 0; i < count; i++) {
+        u32 n = first + i;
+        if (!n) continue;
+        CpDesc d = g_cp_desc[(n - 1) & (CP_LOG - 1)];
+        LOG("vulkan: %s: %s %u: %s %016llx code %llx grid %ux%ux%u\n", why, top == bottom ? "done" : "in flight", n,
+            d.what ? d.what : "?", (unsigned long long)d.key, (unsigned long long)d.addr, d.gx, d.gy, d.gz);
+    }
 }
 /* A hang or device-lost is usually a GPU fault: read the queues' NV checkpoints (each a draw or dispatch's marker set
    above) so the log names the one that hung. Dumped once: after a device-lost every later VK call fails too */
@@ -697,6 +753,11 @@ static void fault_dump(const char* why) {
 void vk_checkpoint_dump(const char* why) {
     static int dumped;
     fault_dump(why);
+    if (!dumped && g_vk.has_amd_marker && g_amd_words) {
+        dumped = 1;
+        amd_marker_dump(why);
+        return;
+    }
     if (dumped || !g_vk.has_nv_checkpoints) return;
     dumped = 1;
     VkQueue qs[2] = {g_vk.gfx, g_vk.compute};

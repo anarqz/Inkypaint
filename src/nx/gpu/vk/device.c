@@ -802,6 +802,8 @@ static int create_device(void) {
            of it needs the extension to replay, which other vendors' drivers lack */
         g_vk.has_nv_checkpoints =
             g_settings.gpu_checkpoints && snx_vk_extensions_has(&e, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+        g_vk.has_amd_marker = g_settings.gpu_checkpoints && !g_vk.has_nv_checkpoints &&
+                              snx_vk_extensions_has(&e, VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
         has_fault = snx_vk_extensions_has(&e, VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         g_vk.has_coverage_to_color = snx_vk_extensions_has(&e, VK_NV_FRAGMENT_COVERAGE_TO_COLOR_EXTENSION_NAME);
         g_vk.has_post_depth_coverage = snx_vk_extensions_has(&e, VK_EXT_POST_DEPTH_COVERAGE_EXTENSION_NAME);
@@ -874,6 +876,7 @@ static int create_device(void) {
     if (g_vk.has_mixed_samples) ext[next++] = VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME;
     /* vk_checkpoints=1: the hanging draw's or dispatch's marker (record.c's vk_checkpoint_dump), and checkpoints.c's */
     if (g_vk.has_nv_checkpoints) ext[next++] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
+    if (g_vk.has_amd_marker) ext[next++] = VK_AMD_BUFFER_MARKER_EXTENSION_NAME;
     if (g_vk.has_coverage_to_color) ext[next++] = VK_NV_FRAGMENT_COVERAGE_TO_COLOR_EXTENSION_NAME;
     if (g_vk.has_post_depth_coverage) ext[next++] = VK_EXT_POST_DEPTH_COVERAGE_EXTENSION_NAME;
     if (g_vk.sample_locations.available) {
@@ -1731,7 +1734,8 @@ static int create_device(void) {
     if (g_settings.gpu_checkpoints) {
         g_vk.has_checkpoints = g_vk.has_nv_checkpoints;
         if (!g_vk.has_checkpoints)
-            WARN("vulkan: vk_checkpoints: this driver has no VK_NV_device_diagnostic_checkpoints\n");
+            WARN("vulkan: vk_checkpoints: this driver has no VK_NV_device_diagnostic_checkpoints%s\n",
+                 g_vk.has_amd_marker ? ": each draw and dispatch marks its start and end with VK_AMD_buffer_marker" : "");
     }
     u32 nq = g_vk.compute_family == g_vk.gfx_family ? 1 : 2;
     if (g_vk.video_family != ~0u)
@@ -1786,6 +1790,7 @@ static int create_device(void) {
     if (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support)
         vai.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     if (!VK_OK(vmaCreateAllocator(&vai, &g_vk.vma))) return 0;
+    if (g_vk.has_amd_marker) vk_amd_marker_init();
     __atomic_store_n(&g_vma_ready, 1, __ATOMIC_RELEASE);
     if (g_vk.has_descriptor_heaps && !vk_descriptor_heaps_init(&g_vk.descriptor_heap_props)) {
         g_vk.has_descriptor_heaps = 0;

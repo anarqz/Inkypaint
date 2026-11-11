@@ -139,6 +139,9 @@ typedef struct {
     /* VK_NV_device_diagnostic_checkpoints, enabled with vk_checkpoints=1 where the device has it: the draw or dispatch a
        GPU fault hangs on (record.c's vk_checkpoint_dump). has_checkpoints below is checkpoints.c's markers, on it too */
     int has_nv_checkpoints;
+    /* VK_AMD_buffer_marker, enabled with vk_checkpoints=1 where the device has no NV checkpoints: each draw and
+       dispatch writes its marker to host memory as it starts and ends (record.c), which vk_checkpoint_dump names */
+    int has_amd_marker;
     int has_fault; /* VK_EXT_device_fault: the GPU's own report of a fault, at a lost device */
     int has_coverage_to_color, has_post_depth_coverage;
     VkSampleLocationCaps sample_locations;
@@ -657,6 +660,7 @@ void rec_CmdDrawMeshTasks(VkCommandBuffer cb, u32 groups); /* vkCmdDrawMeshTasks
 void rec_CmdDrawMeshTasksIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off);
 /* the programs of the draws recorded next (the vertex or mesh program's hash, the fragment program's), which their
    checkpoints name in vk_checkpoint_dump */
+void vk_amd_marker_init(void); /* the host buffer of the AMD markers, once VMA is there (record.c) */
 void rec_draw_tag(u64 first, u64 second);
 /* max draws of the arguments at buf + off, stride bytes apart (vkCmdDraw[Indexed]Indirect), or with count_buf, as
    many as the 32-bit count at count_buf + count_off says (their Count forms) */
