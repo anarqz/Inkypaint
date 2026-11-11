@@ -13,7 +13,7 @@ name: Release
 # Nothing of the game is in any of them: players set it up from their own copy in the launcher.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "dev-*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -30,7 +30,7 @@ concurrency:
 
 env:
   # One name for all packages and the release, including manual runs on a branch.
-  VERSION: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || format('dev-{0}', github.sha) }}
+  VERSION: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || format('dev-{0}', github.sha) }}
 
 jobs:
   checks:
@@ -58,9 +58,22 @@ jobs:
         run: |
           python3 tests/tracked_material.py --self-test
           python3 tests/tracked_material.py .
+      # the draft release on Forgejo, with its notes and its CHANGES file: each build job uploads its packages to it,
+      # so no package is stored on GitHub (its artifact storage of a private repository is small)
+      - name: Make the draft release on Forgejo
+        env:
+          FORGEJO_URL: https://git.doughston.dev
+          FORGEJO_OWNER: GRID0-net
+          FORGEJO_REPO: Inkypaint
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          INKY_VERSION: ${{ env.VERSION }}
+          INKY_CREATE_TAG: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: python3 .circleci/publish-forgejo.py draft "$RUNNER_TEMP"
 
   linux:
     name: Linux x86_64
+    outputs:
+      sums: ${{ steps.upload.outputs.sums }}
     needs: checks
     runs-on: ubuntu-24.04
     # the oldest system the package runs on: it links glibc's symbols of this one
@@ -72,7 +85,7 @@ jobs:
       - name: Install git
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates zstd curl python3
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -109,14 +122,22 @@ jobs:
             test -s /tmp/shot-$pane.png
           done
           ./runtime/scarletnx --help > /dev/null
-      - uses: actions/upload-artifact@v7
-        with:
-          name: inkypaint-linux-x86_64
-          path: build/inkypaint-*-linux-x86_64.tar.gz
-          if-no-files-found: error
+      - name: Upload to the Forgejo draft
+        id: upload
+        env:
+          FORGEJO_URL: https://git.doughston.dev
+          FORGEJO_OWNER: GRID0-net
+          FORGEJO_REPO: Inkypaint
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          INKY_VERSION: ${{ env.VERSION }}
+        run: |
+          python3 .circleci/publish-forgejo.py upload linux build | tee /tmp/sums-linux
+          { echo "sums<<EOF"; grep -E '^[0-9a-f]{64}  ' /tmp/sums-linux; echo EOF; } >> "$GITHUB_OUTPUT"
 
   windows:
     name: Windows x86_64
+    outputs:
+      sums: ${{ steps.upload.outputs.sums }}
     needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -159,16 +180,22 @@ jobs:
             [ "$f" = "$to" ] || mv "$f" "$to"
           done
           ls -l inkypaint-*
-      - uses: actions/upload-artifact@v7
-        with:
-          name: inkypaint-windows-x86_64
-          path: |
-            build/inkypaint-*-windows-x86_64.zip
-            build/inkypaint-*-windows-x86_64-setup.exe
-          if-no-files-found: error
+      - name: Upload to the Forgejo draft
+        id: upload
+        env:
+          FORGEJO_URL: https://git.doughston.dev
+          FORGEJO_OWNER: GRID0-net
+          FORGEJO_REPO: Inkypaint
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          INKY_VERSION: ${{ env.VERSION }}
+        run: |
+          python3 .circleci/publish-forgejo.py upload windows build | tee /tmp/sums-windows
+          { echo "sums<<EOF"; grep -E '^[0-9a-f]{64}  ' /tmp/sums-windows; echo EOF; } >> "$GITHUB_OUTPUT"
 
   macos:
     name: macOS arm64
+    outputs:
+      sums: ${{ steps.upload.outputs.sums }}
     needs: checks
     runs-on: macos-26
     timeout-minutes: 150
@@ -198,80 +225,38 @@ jobs:
           xattr -cr build/launcher/inkypaint.app
           ditto -c -k --sequesterRsrc --keepParent build/launcher/inkypaint.app "build/inkypaint-$VERSION-macos-arm64.zip"
           ls -l build/*.zip
-      - uses: actions/upload-artifact@v7
-        with:
-          name: inkypaint-macos-arm64
-          path: build/inkypaint-*-macos-arm64.zip
-          if-no-files-found: error
+      - name: Upload to the Forgejo draft
+        id: upload
+        env:
+          FORGEJO_URL: https://git.doughston.dev
+          FORGEJO_OWNER: GRID0-net
+          FORGEJO_REPO: Inkypaint
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          INKY_VERSION: ${{ env.VERSION }}
+        run: |
+          python3 .circleci/publish-forgejo.py upload macos build | tee /tmp/sums-macos
+          { echo "sums<<EOF"; grep -E '^[0-9a-f]{64}  ' /tmp/sums-macos; echo EOF; } >> "$GITHUB_OUTPUT"
 
   release:
     name: Publish the release
     needs: [linux, windows, macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0 # the notes list the commits since the last release
-      - uses: actions/download-artifact@v8
-        with:
-          path: release
-          merge-multiple: true
-      - name: Checksums
-        run: |
-          cd release
-          sha256sum inkypaint-* > SHA256SUMS
-          cat SHA256SUMS
-      - name: Publish
+      # checks every package and the CHANGES file on the draft, adds SHA256SUMS from the hashes of the build jobs,
+      # publishes it, checks each published file against its hash, and keeps only the newest release and prerelease
+      - name: Publish on Forgejo
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ env.VERSION }}
-        run: |
-          prerelease=
-          case "$TAG" in *-*) prerelease=--prerelease ;; esac
-          sed "s/@VERSION@/$VERSION/g" .github/release-notes.md > /tmp/notes.md
-          # What changed: each commit since the last release, its subject and its message. The launcher shows this to
-          # a player before the update and again when it has installed
-          previous=$(git tag --list 'v*' --sort=-version:refname | grep -vxF "$TAG" | grep -v '[-]' | head -n 1 || true)
-          if [ -n "$previous" ]; then range="$previous..$GITHUB_SHA"; else range="-n 40 $GITHUB_SHA"; fi
-          {
-            echo
-            echo "## What changed"
-            echo
-            if [ -n "$previous" ]; then echo "Every commit since $previous:"; echo; fi
-            git log --reverse --no-merges --format='- **%s** (%h)%n%n%w(0,2,2)%b%n' $range |
-              grep -viE '^ *(Co-Authored-By|Claude-Session):'
-          } >> /tmp/notes.md
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" release/* --clobber
-          else
-            gh release create "$TAG" release/* --title "inkypaint $TAG" --notes-file /tmp/notes.md --target "$GITHUB_SHA" $prerelease
-          fi
-      # The launcher reads the latest release from Forgejo, and a mirror carries the git data only. This step makes the
-      # same release there with the same notes and files. It does nothing where the FORGEJO_TOKEN secret is missing (a
-      # token of an account that can write releases on the repository), and it never fails the release
-      - name: Publish to Forgejo
-        continue-on-error: true
-        env:
+          FORGEJO_URL: https://git.doughston.dev
+          FORGEJO_OWNER: GRID0-net
+          FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
-          FORGEJO_API: https://git.doughston.dev/api/v1/repos/GRID0-net/Inkypaint
-          TAG: ${{ env.VERSION }}
+          INKY_VERSION: ${{ env.VERSION }}
+          SUMS: |
+            ${{ needs.linux.outputs.sums }}
+            ${{ needs.windows.outputs.sums }}
+            ${{ needs.macos.outputs.sums }}
         run: |
-          if [ -z "$FORGEJO_TOKEN" ]; then echo "no FORGEJO_TOKEN secret: not publishing to Forgejo"; exit 0; fi
-          prerelease=false
-          case "$TAG" in *-*) prerelease=true ;; esac
-          auth="Authorization: token $FORGEJO_TOKEN"
-          if curl -fsS -H "$auth" "$FORGEJO_API/releases/tags/$TAG" > /dev/null 2>&1; then
-            echo "Forgejo already has the release $TAG"
-            exit 0
-          fi
-          body=$(jq -n --arg tag "$TAG" --arg name "inkypaint $TAG" --rawfile notes /tmp/notes.md --argjson pre "$prerelease" \
-            '{tag_name: $tag, name: $name, body: $notes, prerelease: $pre, draft: true, target_commitish: env.GITHUB_SHA}')
-          id=$(curl -fsS -X POST -H "$auth" -H "Content-Type: application/json" -d "$body" "$FORGEJO_API/releases" | jq -r .id)
-          for f in release/*; do
-            curl -fsS -X POST -H "$auth" -F "attachment=@$f" "$FORGEJO_API/releases/$id/assets?name=$(basename "$f")" > /dev/null
-          done
-          # the draft goes live once all files are there, so the launcher never sees a release without its files
-          curl -fsS -X PATCH -H "$auth" -H "Content-Type: application/json" -d '{"draft": false}' "$FORGEJO_API/releases/$id" > /dev/null
+          printf '%s\n' "$SUMS" > "$RUNNER_TEMP/sums"
+          python3 .circleci/publish-forgejo.py finalize "$RUNNER_TEMP/sums" linux,windows,macos

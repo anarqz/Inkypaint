@@ -18,7 +18,11 @@ import urllib.request
 
 
 def digest(stream):
-    return hashlib.file_digest(stream, "sha256").hexdigest()
+    # by hand, not hashlib.file_digest: the Linux package builds in Ubuntu 22.04, whose Python is 3.10
+    sha = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        sha.update(chunk)
+    return sha.hexdigest()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -267,6 +271,114 @@ def append(forge, tag, workspace, wait=5400):
     print(f"Added {', '.join(hashes)} to {tag}")
 
 
+PACKAGES = {
+    "linux": ["inkypaint-{tag}-linux-x86_64.tar.gz"],
+    "windows": ["inkypaint-{tag}-windows-x86_64.zip", "inkypaint-{tag}-windows-x86_64-setup.exe"],
+    "macos": ["inkypaint-{tag}-macos-arm64.zip"],
+}
+
+
+def find_release(forge, tag):
+    """The release of tag, a draft too: the list shows drafts to a token that can write releases, and the tag lookup
+    of the API leaves them out."""
+    page = 1
+    while True:
+        batch = forge.api(f"/releases?limit=50&page={page}") or []
+        for release in batch:
+            if release["tag_name"] == tag:
+                return release
+        if len(batch) < 50:
+            return None
+        page += 1
+
+
+def step_draft(forge, tag, commit, workspace):
+    """Make the draft release of tag with its notes and its CHANGES file, before any package builds. A run that is
+    repeated finds the draft (or the published release) and changes nothing."""
+    # a run by hand for a commit without a tag makes the tag (INKY_CREATE_TAG=1)
+    ensure_tag(forge, tag, commit, must_exist=os.environ.get("INKY_CREATE_TAG") != "1")
+    release = find_release(forge, tag)
+    if release and not release["draft"]:
+        print(f"{tag} is already published")
+        return
+    short, full = release_notes(tag, commit, forge.web)
+    if release is None:
+        release = forge.api("/releases", "POST", {
+            "tag_name": tag, "target_commitish": commit, "name": f"inkypaint {tag}",
+            "body": short, "draft": True, "prerelease": "-" in tag,
+        })
+    changes = workspace / f"CHANGES-{tag}.md"
+    changes.write_text(full)
+    if changes.name not in assets_by_name(release):
+        forge.upload(f"/releases/{release['id']}", changes)
+    print(f"draft {tag} ready")
+
+
+def step_upload(forge, tag, platform, folder):
+    """Upload the packages of one platform to the draft of tag, and print their hashes as SHA256SUMS lines (the
+    finalize step collects them). An asset of the same size and name stays; another one is replaced."""
+    if platform not in PACKAGES:
+        raise ValueError("the platform must be linux, windows or macos")
+    release = find_release(forge, tag)
+    if release is None:
+        raise ValueError(f"no draft release {tag}; the draft step must run first")
+    existing = assets_by_name(release)
+    lines = []
+    for name in (pattern.format(tag=tag) for pattern in PACKAGES[platform]):
+        file = folder / name
+        if not file.is_file() or file.stat().st_size == 0:
+            raise ValueError(f"missing package: {name}")
+        with file.open("rb") as stream:
+            lines.append(f"{digest(stream)}  {name}")
+        asset = existing.get(name)
+        if asset and asset["size"] == file.stat().st_size:
+            continue
+        if not release["draft"]:
+            raise ValueError(f"{tag} is published and {name} differs; use a new tag")
+        if asset:
+            forge.api(f"/releases/{release['id']}/assets/{asset['id']}", "DELETE")
+        forge.upload(f"/releases/{release['id']}", file)
+    print("\n".join(lines))
+
+
+def step_finalize(forge, tag, sums_file, platforms):
+    """Check that the draft of tag has every package of platforms and its CHANGES file, add SHA256SUMS from the hashes
+    that the upload steps printed, publish it, and check each published file against its hash."""
+    release = find_release(forge, tag)
+    if release is None:
+        raise ValueError(f"no release {tag}")
+    sums = {}
+    for line in sums_file.read_text().splitlines():
+        value, _, name = line.strip().partition("  ")
+        if re.fullmatch(r"[0-9a-f]{64}", value) and name:
+            sums[name] = value
+    wanted = [pattern.format(tag=tag) for platform in platforms for pattern in PACKAGES[platform]]
+    missing = [name for name in wanted if name not in sums]
+    if missing:
+        raise ValueError(f"no hash for {', '.join(missing)}")
+    existing = assets_by_name(release)
+    absent = [name for name in wanted + [f"CHANGES-{tag}.md"] if name not in existing]
+    if absent:
+        raise ValueError(f"the release has no {', '.join(absent)}")
+    path = f"/releases/{release['id']}"
+    if release["draft"]:
+        checksum = sums_file.parent / "SHA256SUMS"
+        checksum.write_text("".join(f"{sums[name]}  {name}\n" for name in sorted(wanted)))
+        old = existing.get("SHA256SUMS")
+        if old:
+            forge.api(f"{path}/assets/{old['id']}", "DELETE")
+        forge.upload(path, checksum)
+        published = forge.api(path, "PATCH", {"draft": False})
+        if published["draft"]:
+            raise ValueError("Forgejo did not publish the release")
+        release = forge.api(path)
+    bad = [name for name, asset in assets_by_name(release).items()
+           if name in sums and forge.asset_digest(asset) != sums[name]]
+    if bad:
+        raise ValueError(f"published files differ from the built ones: {', '.join(bad)}")
+    print(f"Published {tag} with {len(wanted)} packages")
+
+
 def prune(forge):
     """Keep the newest release and the newest prerelease, and delete the other published releases with their
     attachments. Drafts and git tags stay."""
@@ -287,6 +399,23 @@ def prune(forge):
 
 def main():
     tag = os.environ["INKY_VERSION"]
+    if len(sys.argv) > 1 and sys.argv[1] in ("draft", "upload", "finalize"):
+        # the steps of a release that builds its platforms in separate jobs (.github/workflows/release.yml)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", tag):
+            raise ValueError("invalid release tag")
+        forge = Forgejo(*(os.environ[key] for key in (
+            "FORGEJO_URL", "FORGEJO_OWNER", "FORGEJO_REPO", "FORGEJO_TOKEN",
+        )))
+        step = sys.argv[1]
+        if step == "draft":
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+            step_draft(forge, tag, commit, Path(sys.argv[2]))
+        elif step == "upload":
+            step_upload(forge, tag, sys.argv[2], Path(sys.argv[3]))
+        else:
+            step_finalize(forge, tag, Path(sys.argv[2]), sys.argv[3].split(","))
+            prune(forge)
+        return
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", tag):
         raise ValueError("invalid release tag")
