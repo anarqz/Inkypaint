@@ -16,7 +16,7 @@
 #include "nx/hle/hle.h"
 #include "hle/services/network/friends.swipc.inc"
 
-#define FRIEND_NO_NOTIFICATIONS RC(124, 15) /* account's NoNotifications, which friends answers too */
+#define FRIEND_NO_NOTIFICATIONS SNX_RC_ACCOUNT_NO_NOTIFICATIONS /* account's NoNotifications, which friends answers too */
 #define FRIEND_RECORD           0x200       /* nn::friends::detail::FriendImpl */
 #define FRIEND_PRESENCE         0xE0        /* nn::friends::detail::UserPresenceImpl */
 #define FRIEND_FIRST_WAIT_MS    2000

@@ -128,6 +128,29 @@ u8* plat_vm_reserve_at(u64 addr, u64 size) {
     reservation_size = size;
     return (u8*)p;
 }
+/* plat_posix.c's look at the maps (platform_posix tests it), which mem_foreign asks only of NCE's reservation: the
+   named mappings test_moved lists, each said by its start unless own claims it, and the range it was asked for */
+static struct {
+    u64 named[2][2], lo, hi;
+    int n, calls;
+} foreign;
+int plat_vm_foreign(u64 lo, u64 hi, int (*own)(u64 a, u64 b), char* out, size_t size) {
+    size_t at = 0;
+    int found = 0;
+    foreign.calls++;
+    foreign.lo = lo, foreign.hi = hi;
+    if (size) out[0] = 0;
+    for (int i = 0; i < foreign.n; i++) {
+        int k;
+        if (own(foreign.named[i][0], foreign.named[i][1])) continue;
+        k = at < size
+                ? snprintf(out + at, size - at, "%s%#llx", found ? "; " : "", (unsigned long long)foreign.named[i][0])
+                : 0;
+        at += k > 0 ? (size_t)k : 0;
+        found++;
+    }
+    return found;
+}
 /* nce.c, whose NCE no game here is of: mem.c's reservation asks it first */
 int nce_wanted(void) { return 0; }
 int plat_vm_commit(u8* p, u64 size) {
@@ -180,13 +203,15 @@ u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) { /* nothing is the G
     (void)addr, (void)size, (void)out, (void)max;
     return 0;
 }
+/* guest memory moved into a GPU's buffer and back (mem_migrate): refused, but for test_moved's, which maps nothing */
+static int share_ok;
 int plat_vm_share(u8* p, int fd, u64 size) {
     (void)p, (void)fd, (void)size;
-    return -1;
+    return share_ok ? 0 : -1;
 }
 int plat_vm_unshare(u8* p, u64 size) {
     (void)p, (void)size;
-    return -1;
+    return share_ok ? 0 : -1;
 }
 void plat_freeze(u8* p, u64 size) { (void)p, (void)size; }
 void plat_thaw(void) {}
@@ -195,10 +220,12 @@ void gpu_mem_changed(u64 a, u64 size) {
     (void)size;
 }
 static u64 mapping_a, mapping_size; /* the guest range the last change named */
-static void mapping_begin(u64 a, u64 size, int full) {
-    CHECK(full == 1 && size != 0);
+static int mapping_kind;            /* and its kind (GPU_MAPPING_*) */
+static void mapping_begin(u64 a, u64 size, int kind) {
+    CHECK((kind == GPU_MAPPING_GUEST || kind == GPU_MAPPING_GUEST_ONLY) && size != 0);
     mapping_a = a;
     mapping_size = size;
+    mapping_kind = kind;
     CHECK(mapping_depth == 0);
     mapping_depth++;
     mapping_begins++;
@@ -231,6 +258,7 @@ void fatal(const char* fmt, ...) {
 }
 u64 plat_ns(void) { return 1; }
 u64 guest_ticks(void) { return 1; }
+int g_ounce; /* main.c's: a Switch program */
 int kthread_live_count(void) { return 1; }
 static KObj* test_handle; /* what handle 0x1234 names, for the shared memory test */
 KObj* h_get_ref(u32 h, int type) {
@@ -265,33 +293,37 @@ static void test_heap(void) {
     CHECK(used_memory() == 56 * MIB);
     CHECK(info(6) == 3285 * MIB && info(7) == 56 * MIB);
     CHECK(info(21) == info(6) && info(22) == info(7));
-    CHECK(info(29) == 0 && info(30) == 0 && info(31) == 0 && info(32) == 0);
-    CHECK(info(33) == 0x1000);
-    for (u32 id = 29; id <= 33; id++) {
-        u64 value;
-        CHECK(svc_get_info(id, H_CUR_PROC, 1, &value) == R_BADENUM);
-        CHECK(svc_get_info(id, 0xdead, 0, &value) == R_BADHANDLE);
+    CHECK(info(33) == 0x1000);             /* guest page size, also on hosts with larger pages */
+    CHECK(info(29) == 0 && info(30) == 0); /* no remote address space */
+    CHECK(info(31) == 0 && info(32) == 0); /* no remote allocations */
+    static const u32 process_ids[] = {29, 30, 31, 32, 33};
+    for (size_t i = 0; i < sizeof process_ids / sizeof process_ids[0]; ++i) {
+        u32 id = process_ids[i];
+        u64 out = ~0ull;
+        CHECK(svc_get_info(id, H_CUR_PROC, 1, &out) == SNX_RC_SVC_INVALID_ENUM_VALUE);
+        CHECK(svc_get_info(id, 0, 0, &out) == SNX_RC_SVC_INVALID_HANDLE);
+        CHECK(svc_get_info(id, 0x1234, 0, &out) == SNX_RC_SVC_INVALID_HANDLE);
     }
     CHECK(svc_set_heap_size(3200 * MIB) == 0); /* the reported startup failure */
     CHECK(g_heap_size == 3200 * MIB && used_memory() == 3256 * MIB);
     CHECK(state(HEAP_BASE) == MS_NORMAL);
     CHECK(svc_set_heap_size(3228 * MIB) == 0);
     int calls = commit_calls;
-    CHECK(svc_set_heap_size(3230 * MIB) == R_LIMIT);
+    CHECK(svc_set_heap_size(3230 * MIB) == SNX_RC_SVC_LIMIT_REACHED);
     CHECK(commit_calls == calls && g_heap_size == 3228 * MIB);
     CHECK(svc_set_heap_size(3228 * MIB) == 0);
     CHECK(commit_calls == calls);
     CHECK(svc_set_heap_size(0) == 0 && g_heap_size == 0);
     CHECK(state(HEAP_BASE) == MS_FREE);
-    CHECK(svc_set_heap_size(3200 * MIB + 1) == R_BADSIZE);
-    CHECK(svc_set_heap_size(8ull << 30) == R_BADSIZE);
-    CHECK(svc_set_heap_size(~0ull) == R_BADSIZE);
+    CHECK(svc_set_heap_size(3200 * MIB + 1) == SNX_RC_SVC_INVALID_SIZE);
+    CHECK(svc_set_heap_size(8ull << 30) == SNX_RC_SVC_INVALID_SIZE);
+    CHECK(svc_set_heap_size(~0ull) == SNX_RC_SVC_INVALID_SIZE);
     g_heap_max = 3000 * MIB;
-    CHECK(svc_set_heap_size(3200 * MIB) == R_OUTOFMEM);
+    CHECK(svc_set_heap_size(3200 * MIB) == SNX_RC_SVC_OUT_OF_MEMORY);
     g_heap_max = 0;
     CHECK(svc_set_heap_size(2 * MIB) == 0);
     fail_commit_after = 1;
-    CHECK(svc_set_heap_size(4 * MIB) == R_OUTOFMEM);
+    CHECK(svc_set_heap_size(4 * MIB) == SNX_RC_SVC_OUT_OF_MEMORY);
     CHECK(g_heap_size == 2 * MIB && state(HEAP_BASE + 2 * MIB) == MS_FREE);
     CHECK(svc_set_heap_size(0) == 0);
     for (int gb = 4; gb <= 8; gb += 2) {
@@ -300,6 +332,30 @@ static void test_heap(void) {
         CHECK(svc_set_heap_size(3200 * MIB) == 0);
         CHECK(svc_set_heap_size(0) == 0);
     }
+}
+static void test_large_heap(void) {
+    MemLayout saved = g_layout;
+    base_process();
+    g_settings.memory_gb = 12;
+    mem_layout_large_heap();
+    CHECK(g_layout.heap_size == 12ull << 30);
+    CHECK(g_layout.stack == saved.stack + (4ull << 30));
+    CHECK(g_layout.kern == saved.kern + (4ull << 30));
+    CHECK(mem_total() == 10ull << 30);
+    CHECK(info(5) == 12ull << 30 && info(6) == 10ull << 30);
+    CHECK(svc_set_heap_size(8500 * MIB) == 0);
+    CHECK(g_heap_size == 8500 * MIB && state(HEAP_BASE + 8499 * MIB) == MS_NORMAL);
+    CHECK(svc_set_heap_size(0) == 0);
+    CHECK(svc_set_heap_size(12ull << 30) == SNX_RC_SVC_INVALID_SIZE);
+    /* an Ounce game gets the same budget with memory_gb at its default */
+    g_settings.memory_gb = 0;
+    g_ounce = 1;
+    CHECK(mem_total() == 10ull << 30 && info(5) == 12ull << 30);
+    CHECK(svc_set_heap_size(8500 * MIB) == 0);
+    CHECK(svc_set_heap_size(0) == 0);
+    g_ounce = 0;
+    CHECK(mem_total() == 3285 * MIB);
+    g_layout = saved;
 }
 /* a 32-bit process's GetInfo total is its heap region's size (2 GiB without an alias region), not the application
    pool's: a title that sets its heap to nearly the total it reads otherwise asks for 3.2 GiB and gets none */
@@ -320,12 +376,12 @@ static void test_switch2_heap(void) {
     CHECK(svc_set_heap_size(initial_heap) == 0);
     CHECK(svc_set_heap_size(9ull << 30) == 0);
     CHECK(svc_set_heap_size(9800 * MIB) == R_LIMIT);
-    CHECK(svc_set_heap_size(16ull << 30) == R_BADSIZE);
+    CHECK(svc_set_heap_size(16ull << 30) == SNX_RC_SVC_INVALID_SIZE);
     CHECK(svc_set_heap_size(0) == 0);
     g_layout = saved;
     base_process();
     CHECK(info(6) == 3285 * MIB);
-    CHECK(svc_set_heap_size(9ull << 30) == R_BADSIZE);
+    CHECK(svc_set_heap_size(9ull << 30) == SNX_RC_SVC_INVALID_SIZE);
 }
 static void test_heap32(void) {
     MemLayout saved = g_layout;
@@ -335,14 +391,14 @@ static void test_heap32(void) {
     CHECK(info(5) == 2ull << 30);
     CHECK(info(6) == 2ull << 30 && info(7) == 23 * MIB);
     CHECK(info(21) == 2ull << 30 && info(22) == 23 * MIB);
-    CHECK(svc_set_heap_size(3260 * MIB) == R_OUTOFMEM); /* the pool's total, more than the heap region */
+    CHECK(svc_set_heap_size(3260 * MIB) == SNX_RC_SVC_OUT_OF_MEMORY); /* the pool's total, more than the heap region */
     CHECK(svc_set_heap_size(2022 * MIB) == 0);          /* what it asks once GetInfo names the heap region */
     CHECK(svc_set_heap_size(0) == 0);
     mem_layout32(1); /* with an alias region the heap is 1 GiB */
     base_process();
     g_code_memory = 22 * MIB;
     CHECK(info(5) == 1ull << 30 && info(6) == 1ull << 30 && info(21) == 1ull << 30);
-    CHECK(svc_set_heap_size(3260 * MIB) == R_OUTOFMEM);
+    CHECK(svc_set_heap_size(3260 * MIB) == SNX_RC_SVC_OUT_OF_MEMORY);
     CHECK(svc_set_heap_size(1000 * MIB) == 0);
     CHECK(svc_set_heap_size(0) == 0);
     g_layout = saved;
@@ -356,7 +412,7 @@ static void test_fit(void) {
     CHECK(mem_fit_budget(100 * MIB, 100 * MIB) == 1024 * MIB);   /* a GiB however little is left */
     mem_fit(1, 2000 * MIB, 300 * MIB);
     CHECK(g_hle.svcmem.fit == 1600 * MIB && mem_total() == 1600 * MIB && info(6) == 1600 * MIB);
-    CHECK(svc_set_heap_size(1546 * MIB) == R_LIMIT); /* 56 MiB used: 1544 is the most */
+    CHECK(svc_set_heap_size(1546 * MIB) == SNX_RC_SVC_LIMIT_REACHED); /* 56 MiB used: 1544 is the most */
     CHECK(svc_set_heap_size(1544 * MIB) == 0 && svc_set_heap_size(0) == 0);
     mem_fit(1, 8000 * MIB, 1000 * MIB); /* more than the console's: the console's */
     CHECK(mem_total() == 3285 * MIB);
@@ -377,17 +433,111 @@ static void test_fit(void) {
         g_layout = saved;
     }
 }
+/* a crash's hint for a game short of memory: the amount the game was told, what gave it, and only a key that tells
+   this game more, with the amount it gives */
+static int hint_is(const char* text) {
+    char hint[512] = "unset";
+    int has = mem_short_hint(hint, sizeof hint);
+    if (strcmp(hint, text)) fprintf(stderr, "the hint is \"%s\"\n", hint);
+    return !strcmp(hint, text) && has == (text[0] != 0);
+}
+static void test_short_hint(void) {
+    MemLayout saved = g_layout;
+    base_process();
+    mem_fit(0, 0, 0);
+    CHECK(hint_is("It was told 3285 MiB (memory_gb=0): memory_gb=6 in its .ini tells it 4916 MiB"));
+    g_settings.memory_gb = 4;
+    CHECK(hint_is("It was told 3285 MiB (memory_gb=4): memory_gb=6 in its .ini tells it 4916 MiB"));
+    mem_fit(1, 4400 * MIB, 300 * MIB); /* 4000 MiB for the game: more than it has, less than memory_gb=6's */
+    CHECK(hint_is("It was told 3285 MiB (memory_gb=4): memory_gb=6 in its .ini tells it 4000 MiB of its 4916, as "
+                  "memory_fit_mode=0 (Auto) measured 4400 MiB the system could still give as the game started"));
+    mem_fit(1, 2000 * MIB, 300 * MIB); /* less than it has: memory_gb=6 would tell it the same 1600 */
+    CHECK(hint_is("It was told 1600 MiB of the console's 3285: memory_fit_mode=0 (Auto) measured 2000 MiB the system "
+                  "could still give as the game started. memory_fit_mode=1 (Off) in its .ini tells it 3285 MiB "
+                  "whatever the system can give, and Auto does once the system can still give 3685 MiB"));
+    mem_fit(1, 3685 * MIB, 300 * MIB); /* which is what that last amount gives */
+    CHECK(mem_total() == 3285 * MIB);
+    mem_fit(0, 0, 0);
+    for (int gb = 6; gb <= 12; gb += 2) { /* no key tells it more than these do, 12 being experimental */
+        g_settings.memory_gb = gb;
+        CHECK(hint_is(""));
+    }
+    /* an Ounce game's amount is its own whatever memory_gb says, so the hint never names that key */
+    g_settings.memory_gb = 8;
+    mem_layout_large_heap();
+    g_ounce = 1;
+    CHECK(hint_is(""));
+    mem_fit(1, 8006 * MIB, 106 * MIB); /* a small runtime: the 700 MiB floor is what the rest takes */
+    CHECK(hint_is("It was told 7412 MiB of the console's 10240: memory_fit_mode=0 (Auto) measured 8006 MiB the system "
+                  "could still give as the game started. memory_fit_mode=1 (Off) in its .ini tells it 10240 MiB "
+                  "whatever the system can give, and Auto does once the system can still give 10834 MiB"));
+    mem_fit(1, 10833 * MIB, 106 * MIB);
+    CHECK(mem_total() == 10239 * MIB);
+    mem_fit(1, 8006 * MIB, 106 * MIB + 1); /* a byte more held is a byte less to give: the whole MiB above it */
+    CHECK(hint_is("It was told 7412 MiB of the console's 10240: memory_fit_mode=0 (Auto) measured 8006 MiB the system "
+                  "could still give as the game started. memory_fit_mode=1 (Off) in its .ini tells it 10240 MiB "
+                  "whatever the system can give, and Auto does once the system can still give 10834 MiB"));
+    mem_fit(1, 10833 * MIB, 106 * MIB + 1);
+    CHECK(mem_total() < 10240 * MIB);
+    mem_fit(1, 10834 * MIB, 106 * MIB);
+    CHECK(mem_total() == 10240 * MIB && hint_is(""));
+    mem_fit(1, 8006 * MIB, 1000 * MIB); /* a larger one: its own 1000 and the graphics' 256 */
+    CHECK(hint_is("It was told 7750 MiB of the console's 10240: memory_fit_mode=0 (Auto) measured 8006 MiB the system "
+                  "could still give as the game started. memory_fit_mode=1 (Off) in its .ini tells it 10240 MiB "
+                  "whatever the system can give, and Auto does once the system can still give 10496 MiB"));
+    g_settings.memory_gb = 0;
+    mem_fit(0, 0, 0);
+    CHECK(hint_is(""));
+    g_ounce = 0;
+    g_layout = saved;
+    mem_layout32(2); /* a 32-bit process is told its 2 GiB heap region at any memory_gb */
+    base_process();
+    CHECK(info(6) == 2ull << 30 && hint_is(""));
+    mem_fit(1, 2000 * MIB, 300 * MIB);
+    CHECK(hint_is("It was told 1600 MiB of the console's 2048: memory_fit_mode=0 (Auto) measured 2000 MiB the system "
+                  "could still give as the game started. memory_fit_mode=1 (Off) in its .ini tells it 2048 MiB "
+                  "whatever the system can give, and Auto does once the system can still give 2448 MiB"));
+    mem_fit(0, 0, 0);
+    g_layout = saved;
+}
+/* memory_gb given for an Ounce game: the log says once that it changes nothing there, and the amount in effect */
+static void test_gb_said(void) {
+    MemLayout saved = g_layout;
+    base_process();
+    mem_fit(0, 0, 0);
+    said[0] = 0;
+    g_settings.memory_gb = 8;
+    mem_gb_said(); /* another game's memory follows the key */
+    CHECK(!said[0] && mem_total() == 6964 * MIB);
+    mem_layout_large_heap();
+    g_ounce = 1;
+    mem_gb_said();
+    CHECK(!strcmp(said, "memory: memory_gb=8 does not change an Ounce game's memory: it is told 10240 MiB\n"));
+    mem_fit(1, 8006 * MIB, 106 * MIB);
+    said[0] = 0;
+    g_settings.memory_gb = 6;
+    mem_gb_said();
+    CHECK(!strcmp(said, "memory: memory_gb=6 does not change an Ounce game's memory: it is told 7412 MiB\n"));
+    said[0] = 0;
+    g_settings.memory_gb = 0; /* the key's default: nothing was asked */
+    mem_gb_said();
+    CHECK(!said[0]);
+    mem_fit(0, 0, 0);
+    said[0] = 0;
+    g_ounce = 0;
+    g_layout = saved;
+}
 static void test_system_resource(void) {
     base_process();
-    CHECK(svc_map_physical(ALIAS_BASE, 0x1000) == R_BADSTATE);
-    CHECK(svc_unmap_physical(ALIAS_BASE, 0x1000) == R_BADSTATE);
+    CHECK(svc_map_physical(ALIAS_BASE, 0x1000) == SNX_RC_SVC_INVALID_STATE);
+    CHECK(svc_unmap_physical(ALIAS_BASE, 0x1000) == SNX_RC_SVC_INVALID_STATE);
     g_hle.kernel.sysres_size = 64 * MIB;
     CHECK(info(16) == 64 * MIB);
     CHECK(info(6) == 3285 * MIB && info(21) == 3221 * MIB);
     CHECK(info(7) == 120 * MIB && info(22) == 56 * MIB);
-    CHECK(svc_set_heap_size(3200 * MIB) == R_LIMIT);
+    CHECK(svc_set_heap_size(3200 * MIB) == SNX_RC_SVC_LIMIT_REACHED);
     CHECK(svc_set_heap_size(3164 * MIB) == 0);
-    CHECK(svc_map_physical(ALIAS_BASE, 2 * MIB) == R_LIMIT);
+    CHECK(svc_map_physical(ALIAS_BASE, 2 * MIB) == SNX_RC_SVC_LIMIT_REACHED);
     CHECK(g_phys_mapped == 0 && state(ALIAS_BASE) == MS_FREE);
     CHECK(svc_set_heap_size(0) == 0);
     CHECK(svc_map_physical(ALIAS_BASE, 2 * MIB) == 0);
@@ -396,16 +546,16 @@ static void test_system_resource(void) {
     CHECK(g_phys_mapped == 3 * MIB); /* overlap is charged once */
     int calls = commit_calls;
     CHECK(svc_map_physical(ALIAS_BASE, 3 * MIB) == 0 && commit_calls == calls);
-    CHECK(svc_set_heap_size(3164 * MIB) == R_LIMIT);     /* the opposite allocation order */
+    CHECK(svc_set_heap_size(3164 * MIB) == SNX_RC_SVC_LIMIT_REACHED); /* the opposite allocation order */
     CHECK(svc_unmap_physical(ALIAS_BASE, 4 * MIB) == 0); /* includes a free tail */
     CHECK(g_phys_mapped == 0);
     CHECK(svc_unmap_physical(ALIAS_BASE, 4 * MIB) == 0);
-    CHECK(svc_map_physical(ALIAS_BASE + 1, 0x1000) == R_BADADDR);
-    CHECK(svc_map_physical(ALIAS_BASE, 0) == R_BADSIZE);
-    CHECK(svc_map_physical(ALIAS_BASE, 1) == R_BADSIZE);
-    CHECK(svc_map_physical(0xfffffffffffff000ull, 0x2000) == R_BADREGION);
-    CHECK(svc_map_physical(HEAP_BASE, 0x1000) == R_BADREGION);
-    CHECK(svc_map_physical(ALIAS_BASE + ALIAS_SIZE - 0x1000, 0x2000) == R_BADREGION);
+    CHECK(svc_map_physical(ALIAS_BASE + 1, 0x1000) == SNX_RC_SVC_INVALID_ADDRESS);
+    CHECK(svc_map_physical(ALIAS_BASE, 0) == SNX_RC_SVC_INVALID_SIZE);
+    CHECK(svc_map_physical(ALIAS_BASE, 1) == SNX_RC_SVC_INVALID_SIZE);
+    CHECK(svc_map_physical(0xfffffffffffff000ull, 0x2000) == SNX_RC_SVC_INVALID_MEMORY_REGION);
+    CHECK(svc_map_physical(HEAP_BASE, 0x1000) == SNX_RC_SVC_INVALID_MEMORY_REGION);
+    CHECK(svc_map_physical(ALIAS_BASE + ALIAS_SIZE - 0x1000, 0x2000) == SNX_RC_SVC_INVALID_MEMORY_REGION);
 }
 static void test_rollback(void) {
     base_process();
@@ -415,7 +565,7 @@ static void test_rollback(void) {
     gw32(a + 0x1000, 0x12345678);
     int decommits = decommit_calls;
     fail_commit_after = 2; /* first hole succeeds, second fails */
-    CHECK(svc_map_physical(a, 0x3000) == R_OUTOFMEM);
+    CHECK(svc_map_physical(a, 0x3000) == SNX_RC_SVC_OUT_OF_MEMORY);
     /* the first hole given back: decommitted, or zeroed where it shares a host page with a + 0x1000 */
     CHECK(decommit_calls == decommits + (host_page == 0x1000));
     CHECK(g_phys_mapped == 0x1000);
@@ -429,11 +579,11 @@ static void test_rollback(void) {
     /* A failed unmap must not remove either normal pages or an unrelated shared mapping. */
     CHECK(svc_map_physical(a, 0x1000) == 0);
     CHECK(mem_map(a + 0x1000, 0x1000, MS_SHARED, PERM_RW) == 0);
-    CHECK(svc_unmap_physical(a, 0x2000) == R_BADMEMSTATE);
+    CHECK(svc_unmap_physical(a, 0x2000) == SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     CHECK(g_phys_mapped == 0x1000 && state(a) == MS_NORMAL && state(a + 0x1000) == MS_SHARED);
     CHECK(mem_unmap(a + 0x1000, 0x1000) == 0);
     CHECK(mem_set_attr(a, 0x1000, 1, 1) == 0);
-    CHECK(svc_unmap_physical(a, 0x1000) == R_BADMEMSTATE);
+    CHECK(svc_unmap_physical(a, 0x1000) == SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     CHECK(g_phys_mapped == 0x1000);
     CHECK(mem_set_attr(a, 0x1000, 1, 0) == 0);
     /* Unlike a heap shrink, physical unmapping permits a normal page whose permissions changed. */
@@ -445,11 +595,11 @@ static void test_locked_shrink(void) {
     base_process();
     CHECK(svc_set_heap_size(4 * MIB) == 0);
     CHECK(mem_set_attr(HEAP_BASE + 2 * MIB, 0x1000, 1, 1) == 0);
-    CHECK(svc_set_heap_size(2 * MIB) == R_BADMEMSTATE);
+    CHECK(svc_set_heap_size(2 * MIB) == SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     CHECK(g_heap_size == 4 * MIB && state(HEAP_BASE + 3 * MIB) == MS_NORMAL);
     CHECK(mem_set_attr(HEAP_BASE + 2 * MIB, 0x1000, 1, 0) == 0);
     CHECK(mem_set_state(HEAP_BASE + 2 * MIB, 0x1000, MS_NORMAL, PERM_R) == 0);
-    CHECK(svc_set_heap_size(2 * MIB) == R_BADMEMSTATE);
+    CHECK(svc_set_heap_size(2 * MIB) == SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     CHECK(mem_set_state(HEAP_BASE + 2 * MIB, 0x1000, MS_NORMAL, PERM_RW) == 0);
     CHECK(svc_set_heap_size(2 * MIB) == 0);
     CHECK(svc_set_heap_size(0) == 0);
@@ -479,7 +629,8 @@ static void test_shared_budget(void) {
         while (__atomic_load_n(&ready, __ATOMIC_SEQ_CST) != 2) sched_yield();
         __atomic_store_n(&go, 1, __ATOMIC_SEQ_CST);
         CHECK(pthread_join(t[0], NULL) == 0 && pthread_join(t[1], NULL) == 0);
-        CHECK((q[0].result == 0 && q[1].result == R_LIMIT) || (q[0].result == R_LIMIT && q[1].result == 0));
+        CHECK((q[0].result == 0 && q[1].result == SNX_RC_SVC_LIMIT_REACHED) ||
+              (q[0].result == SNX_RC_SVC_LIMIT_REACHED && q[1].result == 0));
         CHECK(used_memory() == mem_total());
         CHECK(svc_set_heap_size(0) == 0);
         CHECK(svc_unmap_physical(ALIAS_BASE, 2 * MIB) == 0);
@@ -490,15 +641,32 @@ static void test_mapping_boundary(void) {
     base_process();
     g_gpu_mapping_begin = mapping_begin;
     g_gpu_mapping_end = mapping_end;
+    /* the range it changes. Its own pages alone are landed or dropped there (GPU_MAPPING_GUEST_ONLY): the renderer
+       lets a change that nothing of it covers go on without its lock */
     CHECK(mem_map(ALIAS_BASE, 0x1000, MS_SHARED, PERM_RW) == 0);
-    CHECK(mapping_a == ALIAS_BASE && mapping_size == 0x1000); /* the range it changes */
+    CHECK(mapping_a == ALIAS_BASE && mapping_size == 0x1000 && mapping_kind == GPU_MAPPING_GUEST_ONLY);
     CHECK(mem_unmap(ALIAS_BASE, 0x1000) == 0);
-    CHECK(mapping_a == ALIAS_BASE && mapping_size == 0x1000);
+    CHECK(mapping_a == ALIAS_BASE && mapping_size == 0x1000 && mapping_kind == GPU_MAPPING_GUEST_ONLY);
+    CHECK(mem_map_physical(ALIAS_BASE, 0x2000, mem_total()) == 0);
+    CHECK(mapping_a == ALIAS_BASE && mapping_size == 0x2000 && mapping_kind == GPU_MAPPING_GUEST_ONLY);
+    CHECK(mem_unmap_physical(ALIAS_BASE, 0x2000) == 0);
+    CHECK(mapping_a == ALIAS_BASE && mapping_size == 0x2000 && mapping_kind == GPU_MAPPING_GUEST_ONLY);
+    /* the heap's change: any of it, and a view's source lands what the GPU holds of it, beyond the range */
     CHECK(mem_heap_set(0x2000, mem_total()) == 0);
-    CHECK(mapping_a == 0 && mapping_size == ~0ull); /* the heap's change: any of it */
+    CHECK(mapping_a == 0 && mapping_size == ~0ull && mapping_kind == GPU_MAPPING_GUEST);
     CHECK(mem_heap_set(0x2000, mem_total()) == 0);
+    CHECK(mem_map(ALIAS_BASE, 0x1000, MS_NORMAL, PERM_RW) == 0);
+    CHECK(mem_alias_begin(ALIAS_BASE, 0x1000) == 0);
+    CHECK(mapping_a == ALIAS_BASE && mapping_kind == GPU_MAPPING_GUEST);
+    CHECK(mem_alias_map(ALIAS_BASE + 0x10000, ALIAS_BASE, 0x1000, MS_STACK, PERM_RW) == 0);
+    CHECK(mapping_a == ALIAS_BASE + 0x10000 && mapping_kind == GPU_MAPPING_GUEST);
+    CHECK(mem_alias_unmap(ALIAS_BASE + 0x10000, 0x1000, ALIAS_BASE) == 0);
+    CHECK(mapping_a == ALIAS_BASE + 0x10000 && mapping_kind == GPU_MAPPING_GUEST);
+    mem_alias_end(ALIAS_BASE, 0x1000);
+    CHECK(mapping_a == ALIAS_BASE && mapping_kind == GPU_MAPPING_GUEST);
+    CHECK(mem_unmap(ALIAS_BASE, 0x1000) == 0);
     CHECK(mem_heap_set(0, mem_total()) == 0);
-    CHECK(mapping_begins == 4 && mapping_ends == 4 && mapping_depth == 0);
+    CHECK(mapping_begins == 12 && mapping_ends == 12 && mapping_depth == 0);
     g_gpu_mapping_begin = NULL;
     g_gpu_mapping_end = NULL;
 }
@@ -510,30 +678,40 @@ static void test_map_memory(void) {
     src = HEAP_BASE + 0x3000;
     CHECK(mem_map(info, 0x1000, MS_STACK, PERM_RW) == 0);
     gw32(src, 0xCAFE);
-    CHECK(svc_map_memory(dst + 1, src, 0x1000) == R_BADADDR);
-    CHECK(svc_map_memory(dst, src, 0) == R_BADSIZE);
-    CHECK(svc_map_memory(HEAP_BASE, src, 0x1000) == R_BADREGION);
+    CHECK(svc_map_memory(dst + 1, src, 0x1000) == SNX_RC_SVC_INVALID_ADDRESS);
+    CHECK(svc_map_memory(dst, src, 0) == SNX_RC_SVC_INVALID_SIZE);
+    CHECK(svc_map_memory(HEAP_BASE, src, 0x1000) == SNX_RC_SVC_INVALID_MEMORY_REGION);
     CHECK(svc_map_memory(dst, src, 0x2000) == 0);
     CHECK(gr32(dst) == 0xCAFE && state(dst) == MS_STACK);
     CHECK(svc_query(info, src) == 0);
     CHECK(gr64(info) == src && gr64(info + 8) == 0x2000 && gr32(info + 16) == (MS_NORMAL & 0xFF));
     CHECK(gr32(info + 20) == 1 && gr32(info + 24) == PERM_NONE); /* locked, no permission */
-    CHECK(svc_map_memory(dst + 0x4000, src, 0x1000) == R_BADMEMSTATE);
-    CHECK(svc_set_heap_size(0) == R_BADMEMSTATE);
+    CHECK(svc_map_memory(dst + 0x4000, src, 0x1000) == SNX_RC_SVC_INVALID_CURRENT_MEMORY);
+    CHECK(svc_set_heap_size(0) == SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     gw32(dst + 0x1000, 0xBEEF);
     CHECK(svc_unmap_memory(dst, src, 0x2000) == 0);
     CHECK(gr32(src + 0x1000) == 0xBEEF && state(dst) == MS_FREE);
     /* the alias region takes the view too, as normal memory */
     CHECK(svc_map_memory(ALIAS_BASE, src, 0x1000) == 0 && state(ALIAS_BASE) == MS_NORMAL && gr32(ALIAS_BASE) == 0xCAFE);
-    CHECK(svc_unmap_memory(dst, src, 0x1000) == R_BADMEMSTATE); /* not where it is mapped */
+    CHECK(svc_unmap_memory(dst, src, 0x1000) == SNX_RC_SVC_INVALID_CURRENT_MEMORY); /* not where it is mapped */
     CHECK(svc_unmap_memory(ALIAS_BASE, src, 0x1000) == 0 && state(ALIAS_BASE) == MS_FREE && state(src) == MS_NORMAL);
     CHECK(svc_query(info, AS_END + 5) == 0 && gr64(info) == AS_END && gr32(info + 16) == MS_INACCESSIBLE);
     CHECK(svc_query(0, HEAP_BASE) == 0xE601);
     CHECK(svc_set_mem_perm(src, 0x1000, PERM_RX) == 0xD801);
     CHECK(svc_set_mem_perm(src, 0x1000, PERM_R) == 0);
-    CHECK(svc_set_mem_attr(src, 0x1000, 1, 1) == R_BADCOMBO);
+    CHECK(svc_set_mem_attr(src, 0x1000, 1, 1) == SNX_RC_SVC_INVALID_COMBINATION);
     CHECK(svc_set_mem_attr(src, 0x1000, 8, 8) == 0);
     CHECK(svc_set_mem_attr(src, 0x1000, 8, 0) == 0);
+    CHECK(svc_set_gpu_mem_attr(src, 0x1000, MA_GPU_SHARABLE, MA_GPU_SHARABLE) == 0);
+    {
+        MemBlock b;
+        mem_query(src, &b);
+        CHECK((b.attr & MA_GPU_SHARABLE) != 0);
+    }
+    CHECK(svc_set_mem_attr(src, 0x1000, 8, 8) == 0);
+    CHECK(svc_set_mem_attr(src, 0x1000, 8, 0) == 0);
+    CHECK(svc_set_gpu_mem_attr(src, 0x1000, MA_GPU_SHARABLE, 0) == 0);
+    CHECK(svc_set_gpu_mem_attr(src, 0x1000, 8, 8) == SNX_RC_SVC_INVALID_COMBINATION);
     CHECK(svc_set_mem_perm(src, 0x1000, PERM_RW) == 0);
     CHECK(mem_unmap(info, 0x1000) == 0);
     CHECK(svc_set_heap_size(0) == 0);
@@ -634,17 +812,17 @@ static void test_shared_memory(void) {
     base_process();
     test_handle = &s->o;
     kshmem_ptr(s)[0] = 7;
-    CHECK(svc_map_shm(0x1234, HEAP_BASE, 0x2000, PERM_R) == R_BADREGION);
+    CHECK(svc_map_shm(0x1234, HEAP_BASE, 0x2000, PERM_R) == SNX_RC_SVC_INVALID_MEMORY_REGION);
     /* another size than the object's (InvalidSize on the console) maps the whole object, and unmaps all of it */
     CHECK(svc_map_shm(0x1234, a, 0x1000, PERM_R) == 0 && s->gsize == 0x2000 && state(a + 0x1000) == MS_SHARED);
     CHECK(svc_unmap_shm(0x1234, a, 0x1000) == 0 && state(a) == MS_FREE && state(a + 0x1000) == MS_FREE);
     CHECK(svc_map_shm(0x1234, a, 0x2000, PERM_RX) == 0xD801);
-    CHECK(svc_map_shm(0x1235, a, 0x2000, PERM_R) == R_BADHANDLE);
+    CHECK(svc_map_shm(0x1235, a, 0x2000, PERM_R) == SNX_RC_SVC_INVALID_HANDLE);
     CHECK(svc_map_shm(0x1234, a, 0x2000, PERM_R) == 0);
     CHECK(GP(a)[0] == 7 && kshmem_ptr(s) == GP(a) && state(a) == MS_SHARED);
-    CHECK(svc_map_shm(0x1234, a + 0x10000, 0x2000, PERM_R) == R_BADSTATE);
+    CHECK(svc_map_shm(0x1234, a + 0x10000, 0x2000, PERM_R) == SNX_RC_SVC_INVALID_STATE);
     kshmem_ptr(s)[1] = 9;
-    CHECK(svc_unmap_shm(0x1234, a + 0x1000, 0x2000) == R_BADMEMSTATE);
+    CHECK(svc_unmap_shm(0x1234, a + 0x1000, 0x2000) == SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     CHECK(svc_unmap_shm(0x1234, a, 0x2000) == 0);
     CHECK(kshmem_ptr(s) == s->host && s->host[1] == 9 && state(a) == MS_FREE);
     test_handle = NULL;
@@ -677,6 +855,20 @@ static int console_layout(u64 end) {
            g_layout.stack == 0x1300000000ull && g_layout.stack_size == 2ull << 30 && g_layout.kern == 0x1380000000ull &&
            g_layout.kern_end == 0x13C0000000ull;
 }
+/* mem_layout_large_heap on the layout mem_init made: the heap region 4 GiB larger and the stack region after it 4 GiB
+   up, with the kernel's pages where they follow the stack (the console's regions, whatever the reservation past
+   them) or kept at the end; nothing where the 4 GiB don't fit. The layout is put back after */
+static int large_heap(int grows, int kern_moves) {
+    MemLayout was = g_layout;
+    u64 up = grows ? 4ull << 30 : 0, kern_up = kern_moves ? up : 0;
+    mem_layout_large_heap();
+    int ok = g_layout.heap == was.heap && g_layout.heap_size == was.heap_size + up &&
+             g_layout.stack == was.stack + up && g_layout.stack_size == was.stack_size &&
+             g_layout.kern == was.kern + kern_up && g_layout.kern_end == was.kern_end + kern_up &&
+             g_layout.end == was.end;
+    g_layout = was;
+    return ok;
+}
 static void test_ladder(void) {
     int fds[2], status = 0;
     u64 got[2 * (LADDER_N + 2)];
@@ -686,6 +878,7 @@ static void test_ladder(void) {
     /* a host that gives it: the console's whole address space, asked first, and the game told so */
     reserve_again();
     CHECK(g_mem && g_as_size == 512ull << 30 && console_layout(512ull << 30));
+    CHECK(large_heap(1, 1));
     CHECK(asked_n == 1 && asked_watched(0, 1));
     CHECK(strstr(said, "memory: 512 GiB of address space reserved, the console's\n"));
     CHECK(info(12) == 0x8000000ull && info(13) == (512ull << 30) - 0x8000000ull);
@@ -694,6 +887,7 @@ static void test_ladder(void) {
     refuse_above = 256ull << 30;
     reserve_again();
     CHECK(g_mem && g_as_size == 256ull << 30 && console_layout(256ull << 30));
+    CHECK(large_heap(1, 1));
     CHECK(asked_n == 2 && asked_watched(0, 2));
     CHECK(strstr(said, "memory: 512 GiB of address space refused: "));
     CHECK(strstr(said, "memory: 256 GiB of address space reserved, of the console's 512: the game's address space ends "
@@ -703,6 +897,7 @@ static void test_ladder(void) {
     refuse_above = 128ull << 30;
     reserve_again();
     CHECK(g_mem && g_as_size == 128ull << 30 && console_layout(128ull << 30));
+    CHECK(large_heap(1, 1));
     CHECK(asked_n == 3 && asked_watched(0, 3));
     let_go();
     /* a Windows that gives no reservation with the write watch: every tier with it, then 512 and 256 GiB without */
@@ -774,12 +969,14 @@ static void test_alias_layouts(void) {
         CHECK(info(12) == 0x8000000ull && info(13) == size - 0x8000000ull);
         CHECK(info(14) == 28ull << 30 && info(15) == 2ull << 30);
         CHECK(STACK_BASE + STACK_SIZE + (1ull << 30) <= KERN_BASE);
+        /* the kernel's pages stay in the last GiB: 4 GiB more heap fit before them in 48 GiB, not in 32 */
+        CHECK(large_heap(size >= (48ull << 30), 0));
         /* the region's edges */
         CHECK(svc_map_physical(ALIAS_BASE + ALIAS_SIZE - 0x1000, 0x1000) == 0);
         CHECK(g_phys_mapped == 3 * 0x1000 && state(ALIAS_BASE + want - 0x1000) == MS_NORMAL);
-        CHECK(svc_map_physical(ALIAS_BASE + ALIAS_SIZE - 0x1000, 0x2000) == R_BADREGION);
-        CHECK(svc_map_physical(ALIAS_BASE - 0x1000, 0x1000) == R_BADREGION);
-        CHECK(svc_map_physical(HEAP_BASE, 0x1000) == R_BADREGION);
+        CHECK(svc_map_physical(ALIAS_BASE + ALIAS_SIZE - 0x1000, 0x2000) == SNX_RC_SVC_INVALID_MEMORY_REGION);
+        CHECK(svc_map_physical(ALIAS_BASE - 0x1000, 0x1000) == SNX_RC_SVC_INVALID_MEMORY_REGION);
+        CHECK(svc_map_physical(HEAP_BASE, 0x1000) == SNX_RC_SVC_INVALID_MEMORY_REGION);
         CHECK(svc_unmap_physical(ALIAS_BASE, ALIAS_SIZE) == 0 && g_phys_mapped == 0);
         g_hle.kernel.sysres_size = 0;
         CHECK(munmap(reservation, reservation_size) == 0);
@@ -847,7 +1044,52 @@ static void test_moved(void) {
     /* the 62 GiB an engine reserves in the alias region at startup (AllocateAddressRegion), which ends the game when it
        doesn't fit, there in the moved layout too */
     CHECK(mem_find_free(ALIAS_BASE, ALIAS_BASE + ALIAS_SIZE, 62ull << 30, 0x1000) == ALIAS_BASE);
+    { /* what is not the game's in its addresses (mem_foreign), asked of the moved reservation: a named mapping over
+         guest memory moved into a GPU's buffer is the runtime's own, one beside it another owner's */
+        char out[64], want[64];
+        share_ok = 1;
+        CHECK(mem_migrate(HEAP_BASE, 0x1000, 7) == 0);
+        foreign.named[0][0] = HEAP_BASE, foreign.named[0][1] = HEAP_BASE + 0x1000;
+        foreign.named[1][0] = HEAP_BASE + 0x1000, foreign.named[1][1] = HEAP_BASE + 0x2000;
+        foreign.n = 2;
+        CHECK(mem_foreign(out, sizeof out) == 1 && foreign.lo == by + 0x8000000ull && foreign.hi == by + size);
+        snprintf(want, sizeof want, "%#llx", (unsigned long long)(HEAP_BASE + 0x1000));
+        CHECK(!strcmp(out, want));
+        CHECK(mem_unmigrate(HEAP_BASE, 0x1000) == 0);
+        CHECK(mem_foreign(out, sizeof out) == 2); /* moved back, it is no buffer's */
+        foreign.n = 0;
+        share_ok = 0;
+    }
     CHECK(mem_unmap(HEAP_BASE, 0x1000) == 0);
+    { /* a crash report's line on where a fault lies: below, in and past the moved layout, whose addresses are the
+         host's */
+        char out[256], want[256];
+        mem_place((void*)(uintptr_t)0x8000000ull, out, sizeof out);
+        snprintf(want, sizeof want, "0x8000000 lies below the game's address space, which starts at %#llx, by %#llx",
+                 (unsigned long long)(by + 0x8000000ull), (unsigned long long)by);
+        CHECK(!strcmp(out, want));
+        mem_place((void*)(uintptr_t)(by + (68ull << 30)), out, sizeof out);
+        snprintf(want, sizeof want, "%#llx lies in the game's address space, %#llx to %#llx: game address %#llx",
+                 (unsigned long long)(by + (68ull << 30)), (unsigned long long)(by + 0x8000000ull),
+                 (unsigned long long)(by + size), (unsigned long long)(by + (68ull << 30)));
+        CHECK(!strcmp(out, want));
+        mem_place((void*)(uintptr_t)(by + size + 0x5000), out, sizeof out);
+        snprintf(want, sizeof want,
+                 "%#llx lies past the end of the game's address space at %#llx, by 0x5000: its layout holds 128 GiB, "
+                 "the console's 512",
+                 (unsigned long long)(by + size + 0x5000), (unsigned long long)(by + size));
+        CHECK(!strcmp(out, want));
+        /* past the console's 512 GiB from the moved origin (the runtime's heap, a library): no layout's size to blame */
+        mem_place((void*)(uintptr_t)(by + AS_TOP), out, sizeof out);
+        snprintf(want, sizeof want,
+                 "%#llx lies past the end of the game's address space at %#llx, by %#llx, past the console's 512 GiB "
+                 "too",
+                 (unsigned long long)(by + AS_TOP), (unsigned long long)(by + size),
+                 (unsigned long long)(AS_TOP - size));
+        CHECK(!strcmp(out, want));
+        mem_place((void*)(uintptr_t)(by + AS_TOP - 1), out, sizeof out);
+        CHECK(strstr(out, ": its layout holds 128 GiB, the console's 512") != NULL);
+    }
     fflush(stdout);
     child = fork();
     if (!child) {
@@ -875,6 +1117,11 @@ int main(void) {
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__)
     g_console = g_layout;
 #endif
+    { /* a crash before the reservation */
+        char out[96];
+        mem_place((void*)(uintptr_t)0x1234, out, sizeof out);
+        CHECK(!strcmp(out, "0x1234: no address space is reserved for the game yet"));
+    }
     hle_init();
     /* this host's pages, then those of hosts with larger ones (16 KiB: Apple silicon, some Android kernels; 64 KiB:
        PowerPC64 and some AArch64 distributions), which mem.c commits in whole */
@@ -890,9 +1137,12 @@ int main(void) {
         mem_init();
         CHECK(mem_ww_probe(NULL) == -1 && scanned == g_mem && g_mem); /* the tracking starts at g_mem */
         test_heap();
+        test_large_heap();
         test_heap32();
         test_switch2_heap();
         test_fit();
+        test_short_hint();
+        test_gb_said();
         test_system_resource();
         test_rollback();
         test_locked_shrink();
@@ -915,6 +1165,20 @@ int main(void) {
     refuse_above = 24ull << 30;
     mem_reserve();
     CHECK(g_mem && g_as_size == 24ull << 30 && g_layout.end == 24ull << 30);
+    { /* past a reservation smaller than the console's: a game address no layout here holds */
+        char out[256], want[256];
+        mem_place(g_mem + (24ull << 30) + 0x40, out, sizeof out);
+        snprintf(want, sizeof want,
+                 "%#llx lies past the end of the game's address space at %#llx, by 0x40: its layout holds 24 GiB, "
+                 "the console's 512",
+                 (unsigned long long)(uintptr_t)(g_mem + (24ull << 30) + 0x40),
+                 (unsigned long long)(uintptr_t)(g_mem + (24ull << 30)));
+        CHECK(!strcmp(out, want));
+        mem_place(g_mem + 0x1000, out, sizeof out);
+        CHECK(strstr(out, ": game address 0x1000") != NULL);
+        /* a reservation the system placed: no other owner's fixed address lies there, and nothing is looked at */
+        CHECK(mem_foreign(out, sizeof out) == -1 && !out[0] && !foreign.calls);
+    }
     CHECK(g_layout.alias == 4ull << 30 && g_layout.alias_size == 4ull << 30 && g_layout.heap == 8ull << 30 &&
           g_layout.heap_size == 8ull << 30 && g_layout.stack == 16ull << 30 && g_layout.stack_size == 2ull << 30 &&
           g_layout.kern == 23ull << 30 && g_layout.kern_end == 24ull << 30);

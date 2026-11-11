@@ -14,7 +14,7 @@
 void ini_override(const char* k, const char* v);
 const char* ini_overridden(const char* k); /* k's value for this run, NULL when nothing gave one */
 /* deprecated_env.c: the environment variables an older version read for settings the .ini has now
-   (docs/DEPRECATIONS.md). ini_open makes each one set this run's value for its setting as ini_override does, unless
+   (docs/user/deprecations.md). ini_open makes each one set this run's value for its setting as ini_override does, unless
    the command line or a variable before it gives that key; then says each, with the value in effect */
 void options_old_environment(void);
 void options_old_environment_say(void);
@@ -43,6 +43,20 @@ int options_settings(char* out, size_t n);
    else -1, memory_fit_mode's default, as 0 was then memory_fit's own, which every game's .ini had written; -2 for
    any other value */
 int options_memory_fit_old(const char* old, int ios);
+/* astc_bc's value old as astc_mode's (0 Auto, 1 Exact): 1 is 0; 0 is -1, astc_mode's default, as 0 was astc_bc's own,
+   which every game's .ini had written; -2 for any other value */
+int options_astc_bc_old(const char* old);
+/* controls_opacity's value old as controls_alpha's: the built-in look as it was, controls_opacity's p percent of rEden's
+   drawables (0.6 opaque at most) being the art made opaque at 0.6 p / 100, which SNX_VPAD_BUILTIN_CURVE gives at
+   100 (0.006 p) ^ (1 / curve), rounded: 100 is 50. A whole number past 0 to 100 as the nearer end, as
+   controls_opacity's reader took it. 50 is -1, controls_alpha's default, as 50 was then controls_opacity's own, which
+   the .ini files made since it was had written; -2 for a value that is not a whole number */
+int options_controls_opacity_old(const char* old);
+/* vk_descriptors's value old as vk_descriptors_mode's, whose values are the same (0 Sets, 1 Buffers, 2 Heaps, 3
+   Automatic): the command line's (given 1) as it is, a choice of that run; the .ini's (given 0) as it is but 0 and 3,
+   which are -1, vk_descriptors_mode's default, as 0 was vk_descriptors's own until 3 was, and every game's .ini had
+   written its default; -2 for a value that is not a whole number from 0 to 3 */
+int options_vk_descriptors_old(const char* old, int given);
 /* the path ini_open read, "" before it */
 const char* ini_file(void);
 /* about once a second, from the main loop. final: at exit, where an edit still being saved is left for the next start
@@ -54,14 +68,22 @@ extern int g_opt_fps;                              /* atomic: the game's threads
 void fps_limit_text(int fps, char* out, size_t n); /* g_opt_fps as fps_limit's value: "game", "0", "30"... */
 
 /* The TV mode in effect now: 0 handheld, 1 TV (docked). docked's Auto asks the host's power state, and
-   options_tv_mode_update keeps g_settings.tv_mode at the mode it picks */
-static inline int snx_tv_mode(void) { return g_settings.tv_mode; }
+   options_tv_mode_update keeps g_settings.tv_mode at the mode it picks from the frontend's thread, while the game's
+   threads read it */
+static inline int snx_tv_mode(void) { return __atomic_load_n(&g_settings.tv_mode, __ATOMIC_RELAXED); }
 /* docked's set function: 0 Off, 1 On, 2 Auto, which picks the mode in effect now */
 void options_tv_mode_set(const IniOpt* o, const char* v);
 /* starts the host's power watcher and logs the mode Auto picks, once the window backend is up */
 void options_tv_mode_start(void);
-/* the watcher's change, each frame: the new mode, its events, and the log line when it changed */
+/* the frontend's tick: a step's new mode told to the services; Auto's watcher's change, its events and its log line */
 void options_tv_mode_update(void);
+/* the choice in effect: docked's (0 Off, 1 On, 2 Auto) until a step changes it */
+int options_tv_mode_choice(void);
+/* hotkey_tv_mode's and the game's menu's TV mode row's, on the frontend's thread: the next choice round On, Off and
+   Auto (step < 0 the other way), in effect at once and for this run only, the .ini's docked as it was. Its line in the
+   log, the same words in text (size bytes, 0 for none), and the choice. The services hear of a new mode on the next
+   options_tv_mode_update: the menu's pads step it under the input's lock, which hid's change takes */
+int options_tv_mode_step(int step, char* text, size_t size);
 /* ldn, read: local wireless over the LAN (ldn_mitm's protocol), through an Eden room, or off
    (hle/services/network/ldn.c) */
 enum { SNX_OPT_LDN_LAN, SNX_OPT_LDN_ROOM, SNX_OPT_LDN_OFF };

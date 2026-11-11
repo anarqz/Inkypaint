@@ -1,15 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* The platform layer on Linux, Android, FreeBSD and Apple systems: threads, condition variables, the guest's address
-   space with written-page tracking, file reads and maps, the environment and the crash handler
-   (plat_sdl.c has the clocks, sleeping, libraries and path queries) */
+   space with written-page tracking, the environment and the crash handler
+   (plat_sdl.c has the libraries and path queries, common/platform the clocks, sleeping and files) */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* REG_RIP, pipe2 */
 #endif
 #include "nx/runtime/platform/plat.h"
+#include "common/utilities/bits.h"
+#include "common/platform/vm.h"
+#include "common/utilities/run_mark.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/nce/nce.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/tracy.h"
 #include "snx_settings.h"
 #include <SDL3/SDL_thread.h>
 #include <errno.h>
@@ -49,9 +53,9 @@
 #include <asm/sigcontext.h> /* the signal frame's ESR record (context_write) */
 #endif
 #endif
+#include <dlfcn.h> /* Android's libnativewindow (plat_gpu_buffer) */
 #if defined(__ANDROID__)
 #include <android/hardware_buffer.h>
-#include <dlfcn.h>
 #include <jni.h>
 #include <sys/system_properties.h>
 #endif
@@ -77,200 +81,16 @@
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
-/* the crash report needs about 12 KiB of stack; a thread whose own stack overflowed has none left */
-#define ALT_STACK_SIZE 32768
-/* below this a thread is a small helper that gets no alternate signal stack */
-#define ALT_STACK_MIN_THREAD ((size_t)256 << 10)
-/* the least stack a thread gets: FreeBSD's PTHREAD_STACK_MIN (2 KiB on amd64) is less than its dynamic linker takes
-   to bind the thread's first call, so never under glibc's 16 KiB */
-#define THREAD_STACK_FLOOR   ((size_t)PTHREAD_STACK_MIN > 16384 ? (size_t)PTHREAD_STACK_MIN : (size_t)16384)
-
-/* ================================================================ condition variables */
-void pc_init(PCond* c) {
-#if defined(__APPLE__)
-    pthread_cond_init(&c->c, NULL); /* Darwin has no clock attribute: timed waits are relative there */
-#else
-    pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, CLOCK_MONOTONIC); /* deadlines don't move when the wall clock is set */
-    pthread_cond_init(&c->c, &a);
-    pthread_condattr_destroy(&a);
-#endif
-}
-void pc_signal(PCond* c) { pthread_cond_signal(&c->c); }
-void pc_broadcast(PCond* c) { pthread_cond_broadcast(&c->c); }
-static int cond_wait(PCond* c, PMutex* m, i64 timeout_ns) {
-    struct timespec ts;
-    int r;
-    if (timeout_ns < 0) {
-        pthread_cond_wait(&c->c, &m->l);
-        return 0;
-    }
-#if defined(__APPLE__)
-    ts.tv_sec = (time_t)(timeout_ns / 1000000000);
-    ts.tv_nsec = (long)(timeout_ns % 1000000000);
-    r = pthread_cond_timedwait_relative_np(&c->c, &m->l, &ts);
-#else
-    {
-        u64 sec;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        sec = (u64)timeout_ns / 1000000000u;
-        ts.tv_nsec += (long)((u64)timeout_ns % 1000000000u);
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_nsec -= 1000000000L;
-            sec++;
-        }
-        ts.tv_sec = (time_t)((u64)ts.tv_sec + sec);
-    }
-    r = pthread_cond_timedwait(&c->c, &m->l, &ts);
-#endif
-    return r == ETIMEDOUT;
-}
-/* the wait noted while it lasts, for a hang report (pm_waits) */
-int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
-    int r;
-    pm_wait_note(m, __builtin_return_address(0), 1);
-    r = cond_wait(c, m, timeout_ns);
-    pm_wait_note(NULL, NULL, 0);
-    return r;
-}
-
-#if defined(__APPLE__)
-/* libSystem's, which libc++'s atomic waits use too: the public os_sync_wait_on_address needs macOS 14.4 */
-extern int __ulock_wait(u32 operation, void* addr, u64 value, u32 timeout_us);
-extern int __ulock_wake(u32 operation, void* addr, u64 wake_value);
-#define SNX_UL_COMPARE_AND_WAIT 1u
-#define SNX_ULF_WAKE_ALL        0x100u
-#define SNX_ULF_NO_ERRNO        0x1000000u
-#endif
-void plat_wait_word(u32* w, u32 v, i64 timeout_ns) {
-#if defined(__linux__)
-    struct timespec ts;
-    if (timeout_ns >= 0) {
-        ts.tv_sec = (time_t)(timeout_ns / 1000000000);
-        ts.tv_nsec = (long)(timeout_ns % 1000000000);
-    }
-    syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, timeout_ns >= 0 ? &ts : NULL, NULL, 0);
-#elif defined(__FreeBSD__)
-    struct _umtx_time ut = {0};
-    if (timeout_ns < 0) {
-        _umtx_op(w, UMTX_OP_WAIT_UINT_PRIVATE, v, NULL, NULL);
-        return;
-    }
-    ut._timeout.tv_sec = (time_t)(timeout_ns / 1000000000);
-    ut._timeout.tv_nsec = (long)(timeout_ns % 1000000000);
-    ut._clockid = CLOCK_MONOTONIC;
-    _umtx_op(w, UMTX_OP_WAIT_UINT_PRIVATE, v, (void*)(uintptr_t)sizeof ut, &ut);
-#elif defined(__NetBSD__)
-    /* NetBSD's __futex takes Linux's operations, a relative timeout for FUTEX_WAIT included */
-    struct timespec ts;
-    if (timeout_ns >= 0) {
-        ts.tv_sec = (time_t)(timeout_ns / 1000000000);
-        ts.tv_nsec = (long)(timeout_ns % 1000000000);
-    }
-    syscall(SYS___futex, w, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, v, timeout_ns >= 0 ? &ts : NULL, NULL, 0, 0);
-#else
-    /* 0 waits without limit: a timeout is at least a microsecond, and at most what the 32 bits hold */
-    u64 us = timeout_ns < 0 ? 0 : (u64)timeout_ns / 1000u + 1u;
-    __ulock_wait(SNX_UL_COMPARE_AND_WAIT | SNX_ULF_NO_ERRNO, w, v, us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)us);
-#endif
-}
-void plat_wake_word(u32* w) {
-#if defined(__linux__)
-    syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-#elif defined(__FreeBSD__)
-    _umtx_op(w, UMTX_OP_WAKE_PRIVATE, INT_MAX, NULL, NULL);
-#elif defined(__NetBSD__)
-    syscall(SYS___futex, w, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, INT_MAX, NULL, NULL, 0, 0);
-#else
-    __ulock_wake(SNX_UL_COMPARE_AND_WAIT | SNX_ULF_WAKE_ALL | SNX_ULF_NO_ERRNO, w, 0);
-#endif
-}
-
 /* ================================================================ threads */
-typedef struct {
-    PThreadFn fn;
-    void* arg;
-    int alt_stack;
-} ThreadStart;
-
-static void alt_stack_off(void) {
-    stack_t ss;
-    memset(&ss, 0, sizeof ss);
-    ss.ss_flags = SS_DISABLE;
-    sigaltstack(&ss, NULL);
-}
-
-/* the alternate stack lives in this frame for as long as fn runs, and is switched off before the frame goes. Not
-   inlined: in thread_start's frame the array would take its room on every thread, the small ones too */
-__attribute__((noinline)) static void run_with_alt_stack(PThreadFn fn, void* arg) {
-    char stack[ALT_STACK_SIZE];
-    stack_t ss;
-    memset(&ss, 0, sizeof ss);
-    ss.ss_sp = stack;
-    ss.ss_size = sizeof stack;
-    sigaltstack(&ss, NULL);
-    fn(arg);
-    alt_stack_off();
-}
-
+/* touches t_plat_posix, which the fault handlers use, before the thread can fault */
 static void wp_thread_start(void);
-static void* thread_start(void* p) {
-    ThreadStart s = *(ThreadStart*)p;
-    free(p);
-    wp_thread_start();
-    if (s.alt_stack)
-        run_with_alt_stack(s.fn, s.arg);
-    else
-        s.fn(s.arg);
-    SDL_CleanupTLS(); /* SDL's per-thread state (plat_sdl.c's calls set its error text) */
-    return NULL;
-}
-
-#if defined(__linux__) && !defined(__ANDROID__)
-/* every CPU the process may use (plat_cpus), which plat_thread gives each thread it starts: one a game thread started
-   would otherwise run only on the share of that thread's core (plat_thread_cpus) */
-static cpu_set_t g_all_cpus;
-#endif
-int plat_thread(PThreadFn fn, void* arg, size_t stack) {
-    ThreadStart* s = malloc(sizeof *s);
-    pthread_attr_t a;
-    pthread_t t;
-    int r;
-    if (!s) return -1;
-    s->fn = fn;
-    s->arg = arg;
-    s->alt_stack = stack == 0 || stack >= ALT_STACK_MIN_THREAD;
-    pthread_attr_init(&a);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-#if defined(__linux__) && !defined(__ANDROID__)
-    if (CPU_COUNT(&g_all_cpus)) pthread_attr_setaffinity_np(&a, sizeof g_all_cpus, &g_all_cpus);
-#endif
-    if (stack) {
-        /* smaller than the minimum, setstacksize fails and the default would be used silently */
-        if (stack < THREAD_STACK_FLOOR) stack = THREAD_STACK_FLOOR;
-#if defined(__APPLE__)
-        {
-            size_t page = (size_t)sysconf(_SC_PAGESIZE); /* 16 KiB on Apple silicon; Darwin wants whole pages */
-            stack = (stack + page - 1) / page * page;
-        }
-#endif
-        pthread_attr_setstacksize(&a, stack);
-    }
-    r = pthread_create(&t, &a, thread_start, s);
-    pthread_attr_destroy(&a);
-    if (r) {
-        free(s);
-        errno = r; /* the reason, for what the caller says */
-        return -1;
-    }
-    return 0;
-}
-void plat_thread_exit(void) {
-    /* pthread_exit leaves run_with_alt_stack's frame without returning through it */
-    alt_stack_off();
-    SDL_CleanupTLS();
-    pthread_exit(NULL);
+/* what each thread plat_thread starts (common/platform/thread.c) does here: the fault handlers' state touched before it
+   can fault, and SDL's per-thread state (plat_sdl.c's calls set its error text) ended with it. A constructor, so it is
+   in place before any thread, in the runtime and in each test that compiles this file */
+static void sdl_thread_end(void) { SDL_CleanupTLS(); }
+__attribute__((constructor)) static void plat_posix_threads(void) {
+    static const PThreadHooks hooks = {wp_thread_start, sdl_thread_end};
+    plat_thread_hooks(&hooks);
 }
 
 /* ================================================================ the host's power source */
@@ -284,6 +104,7 @@ int plat_power_take_change(void) { return __atomic_exchange_n(&g_power_changed, 
 static void power_watch_thread(void* arg) {
     int fd = (int)(intptr_t)arg;
     char buf[4096];
+    SNX_THREAD_NAME("power watch");
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof buf, 0);
         if (n <= 0) {
@@ -337,6 +158,7 @@ static void apple_power_changed(void* context) {
 static void apple_power_thread(void* arg) {
     CFRunLoopSourceRef source = IOPSNotificationCreateRunLoopSource(apple_power_changed, NULL);
     (void)arg;
+    SNX_THREAD_NAME("power watch");
     if (!source) return;
     CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode);
     CFRunLoopRun();
@@ -348,35 +170,65 @@ int plat_power_watch(void) {
 #else
 int plat_power_watch(void) { return -1; } /* no watcher here: the caller polls */
 #endif
-/* Linux only: Android's CPUs differ in speed, so a fixed share of them would make a core slow */
 #if defined(__linux__) && !defined(__ANDROID__)
-int plat_cpus(int* ids, int max) {
-    int c, n = 0;
-    if (sched_getaffinity(0, sizeof g_all_cpus, &g_all_cpus)) {
-        CPU_ZERO(&g_all_cpus);
-        return 0;
+/* The kernel's pressure stall information for memory: the trigger wakes the thread when the system's tasks together
+   waited for memory past PSI_TRIGGER's share of a window, the thrashing before the OOM killer ends a process with no
+   signal it can catch. 2 s is the shortest window a process without privileges may ask; a kernel before 6.5 refuses
+   that, and one built without PSI has no file */
+#define PSI_FILE    "/proc/pressure/memory"
+#define PSI_TRIGGER "some 200000 2000000" /* 0.2 s of stall in a window of 2 s */
+static int (*g_psi_say)(const char* why); /* set while the watch runs */
+static void psi_thread(void* arg) {
+    int fd = (int)(intptr_t)arg;
+    SNX_THREAD_NAME("memory pressure");
+    for (;;) {
+        struct pollfd p = {fd, POLLPRI, 0};
+        char now[256], why[320];
+        ssize_t n;
+        if (poll(&p, 1, -1) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (p.revents & (POLLERR | POLLNVAL)) break;
+        /* the file's first line, the pressure now: "some avg10=... avg60=... avg300=... total=..." */
+        n = pread(fd, now, sizeof now - 1, 0);
+        now[n > 0 ? n : 0] = 0;
+        now[strcspn(now, "\n")] = 0;
+        snprintf(why, sizeof why,
+                 "the system's tasks waited for memory 0.2 s of 2 s, Linux's pressure trigger \"" PSI_TRIGGER
+                 "\" (now %s)",
+                 now[0] ? now : "unread");
+        if (!g_psi_say(why)) break;
     }
-    for (c = 0; c < CPU_SETSIZE && n < max; c++)
-        if (CPU_ISSET(c, &g_all_cpus)) ids[n++] = c;
-    return n;
+    close(fd);
 }
-void plat_thread_cpus(const int* ids, int n) {
-    cpu_set_t s;
-    int i;
-    CPU_ZERO(&s);
-    for (i = 0; i < n; i++) CPU_SET(ids[i], &s);
-    if (sched_setaffinity(0, sizeof s, &s))
-        WARN_LIMIT(1, "Could not move a game thread to its CPUs: %s\n", strerror(errno));
-}
-#else
-int plat_cpus(int* ids, int max) {
-    (void)ids;
-    (void)max;
+int plat_memory_watch(int (*say)(const char* why)) {
+    static const char trigger[] = PSI_TRIGGER;
+    char why[256];
+    int fd;
+    if (g_psi_say) return 0;
+    fd = open(PSI_FILE, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 || write(fd, trigger, sizeof trigger) < 0) {
+        snx_os_error(why, sizeof why);
+        LOG("memory: no watch of the system's memory pressure: " PSI_FILE " %s: %s\n",
+            fd < 0 ? "does not open" : "refuses the trigger \"" PSI_TRIGGER "\"", why);
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    g_psi_say = say;
+    if (plat_thread(psi_thread, (void*)(intptr_t)fd, 0)) {
+        snx_os_error(why, sizeof why);
+        LOG("memory: no watch of the system's memory pressure: its thread does not start: %s\n", why);
+        g_psi_say = NULL;
+        close(fd);
+        return -1;
+    }
     return 0;
 }
-void plat_thread_cpus(const int* ids, int n) {
-    (void)ids;
-    (void)n;
+#else
+int plat_memory_watch(int (*say)(const char* why)) {
+    (void)say;
+    return -1;
 }
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -459,9 +311,9 @@ void plat_system_info(char* out, size_t cap) {
     snprintf(out, cap, "%s%s%s, %ld threads, %llu GB RAM", os, *c ? ", " : "", c, threads > 0 ? threads : 0,
              (ram + (512ull << 20)) >> 30);
 }
-void plat_yield(void) { sched_yield(); }
 void plat_exit_now(int code) {
     fflush(NULL);
+    snx_run_mark_end(); /* an exit: _exit runs no atexit handler */
     _exit(code);
 }
 
@@ -550,6 +402,9 @@ void plat_vm_track(u8* p, u64 size) {
             pm = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
             if (pm >= 0) {
                 g_pagemap = pm;
+                if (g_settings.write_tracking_hot_pages == 1)
+                    WARN("memory: write_tracking_hot=1 leaves pages hot only where page protection tracks the writes, "
+                         "and userfaultfd tracks them here (write_tracking=0): no page is hot this run\n");
                 if (traps_by_signal()) wp_init(p, size, 0); /* the states for the traps alone */
                 return;
             }
@@ -561,6 +416,9 @@ void plat_vm_track(u8* p, u64 size) {
     }
 #endif
     (void)by_signal;
+    if (no_ww && g_settings.write_tracking_hot_pages == 1)
+        WARN("memory: write_tracking_hot=1 leaves pages hot only where page protection tracks the writes, and "
+             "write_tracking=2 tracks none: no page is hot this run\n");
     /* the states also serve traps by protection, where userfaultfd's minor faults don't (plat_trap_init) */
     if (!no_ww || !g_uffd_minor_on() || traps_by_signal()) wp_init(p, size, !no_ww);
 }
@@ -603,6 +461,26 @@ static unsigned g_wp_shift; /* the host's page, log2 */
 static u64 g_wp_budget;     /* atomic: pages the tracking and the traps may hold at once */
 static u64 g_wp_held;       /* atomic: pages they hold now (WP_PROT or WP_TRAP) */
 static u32 g_wp_opened;     /* atomic: moves whenever pages become writable (a fault's, a mapping change's) */
+/* Hot pages (write_tracking_hot=1): a page the scans of its leaf report written WP_HOT_AFTER times in a row is left
+   writable, and reported written by every scan after without its fault, as a page written in every epoch would be;
+   at its WP_HOT_AFTER + WP_HOT_FOR-th report in a row it is protected again and counted from zero, so a page no longer
+   written goes quiet. A scan that finds it unwritten, a trap or a mapping change starts its count over. Reporting a
+   page written when it wasn't costs a cache a hash, but a render target's write-back a pixel: it keeps memory's bytes
+   on the pages written since its baseline, so it protects its hot pages again first (plat_ww_cool). The count, a byte
+   per host page, changes under the page's lock */
+#define WP_HOT_AFTER 2
+#define WP_HOT_FOR   32
+static u8* g_wp_hot;   /* the counts; NULL with write_tracking_hot=0 */
+static u64 g_wp_hot_n; /* atomic: pages hot now (counted WP_HOT_AFTER or more) */
+/* A mark per group of pages that a scan has something to do in: a page of it became written, or has a hot count. The
+   scans read a state for each page of the leaves checks need, thousands in a scan and hundreds of thousands of scans
+   a minute, with a few written pages in one group of twelve. The state of a page is stored before its mark, and a
+   scan that takes in a whole group takes the mark before it reads the states: a write that a scan misses left a mark
+   for the next one. A scan of a part of a group leaves the mark, for the pages it doesn't read. NULL: scans read
+   every page */
+#define WP_GROUP_SHIFT 6
+#define WP_GROUP_MASK  (((u64)1 << WP_GROUP_SHIFT) - 1)
+static u8* g_wp_marks;
 /* this thread's state. The fault handlers read it, so wp_thread_start touches it before the thread can fault: on
    Darwin a thread's first access to a _Thread_local variable may allocate, which a signal handler mustn't */
 static _Thread_local struct {
@@ -611,24 +489,21 @@ static _Thread_local struct {
     u32 wp_retried_at;
     void* frz_retried; /* the address a thawed write was let go again at once (frozen_wait) */
     int crashed;       /* this thread faulted already */
-#if defined(__linux__)
-    u32 tid; /* plat_tid's */
-#endif
 } t_plat_posix;
 /* a range frozen while it is copied (plat_freeze, below) */
 static u8 *g_frz_lo, *g_frz_hi;
 static int g_frozen; /* a futex word: 1 while frozen */
 static void fault_handler_install(void);
 /* Ranges the kernel is writing now (plat_ww_open to plat_ww_close), which scans don't protect again. A slot is claimed
-   (busy 1), filled, then published (busy 2) before any of its pages is opened, so a scan that locks such a page finds
-   it published */
+   (busy), filled, then published (its bit in g_ww_open_live) before any of its pages is opened, so a scan that locks
+   such a page finds it published */
 #define WW_OPEN_N 32
-static int g_ww_open_busy[WW_OPEN_N]; /* atomic */
+static int g_ww_open_busy[WW_OPEN_N]; /* atomic: claimed */
 static u8* g_ww_open_lo[WW_OPEN_N];
 static u8* g_ww_open_hi[WW_OPEN_N];
-static int g_ww_open_n; /* atomic: slots claimed, to skip the search */
+static u32 g_ww_open_live; /* atomic: the published slots, a bit each, read in one load */
+typedef char snx_ww_open_in_a_word[WW_OPEN_N <= 32 ? 1 : -1];
 
-/* touches t_plat_posix, which the fault handlers use, before the thread can fault */
 static void wp_thread_start(void) {
     __atomic_store_n(&t_plat_posix.wp_retried, NULL, __ATOMIC_RELAXED);
     __atomic_store_n(&t_plat_posix.wp_retried_at, 0, __ATOMIC_RELAXED);
@@ -646,7 +521,36 @@ static u8 wp_lock(u64 i) {
             return s;
     }
 }
-static void wp_unlock(u64 i, u8 s) { __atomic_store_n(&g_wp[i], s, __ATOMIC_RELEASE); }
+/* page i has something for the next scan to do */
+static void wp_mark(u64 i) {
+    if (g_wp_marks) __atomic_store_n(&g_wp_marks[i >> WP_GROUP_SHIFT], 1, __ATOMIC_SEQ_CST);
+}
+/* Every state but the lock's comes through here, so a page that becomes written can't miss its mark */
+static void wp_unlock(u64 i, u8 s) {
+    __atomic_store_n(&g_wp[i], s, __ATOMIC_RELEASE);
+    if ((s & (WP_MAPPED | WP_CLEAN | WP_ARMED | WP_TRAP)) == WP_MAPPED) wp_mark(i);
+}
+/* page i's count starts over (its lock held) */
+static void wp_hot_over(u64 i) {
+    u8 n = g_wp_hot ? __atomic_load_n(&g_wp_hot[i], __ATOMIC_RELAXED) : 0;
+    if (!n) return;
+    if (n >= WP_HOT_AFTER) __atomic_fetch_sub(&g_wp_hot_n, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wp_hot[i], 0, __ATOMIC_RELAXED);
+}
+/* page i, locked, written and about to be reported by a scan: 1 when it stays writable, hot; 0 when it is protected */
+static int wp_hot_report(u64 i) {
+    unsigned n;
+    if (!g_wp_hot) return 0;
+    n = __atomic_load_n(&g_wp_hot[i], __ATOMIC_RELAXED) + 1u;
+    if (n == WP_HOT_AFTER + WP_HOT_FOR) { /* protected again, and hot again only after WP_HOT_AFTER reports */
+        wp_hot_over(i);
+        return 0;
+    }
+    if (n == WP_HOT_AFTER) __atomic_fetch_add(&g_wp_hot_n, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wp_hot[i], (u8)n, __ATOMIC_RELAXED);
+    wp_mark(i); /* the next scan must look: if the page isn't written then, its count starts over */
+    return n >= WP_HOT_AFTER;
+}
 /* the host pages [*lo, *hi) of [p, p + size), within the reservation: 0, or -1 when there are none */
 static int wp_pages(const u8* p, u64 size, u64* lo, u64* hi) {
     u64 mask = ((u64)1 << g_wp_shift) - 1, a, e, end = g_wp_pages << g_wp_shift;
@@ -680,6 +584,7 @@ static void wp_let(const u8* p, u64 size, u8 to, int changed) {
         if (!to && !s) continue;
         if (changed && (s & (WP_PROT | WP_TRAP))) freed++;
         if (changed && (s & WP_TRAP)) woken = 1;
+        if (changed) wp_hot_over(i);
         wp_unlock(i, changed ? to : (u8)(s & ~(WP_LOCK | WP_CLEAN)));
     }
     if (freed) __atomic_fetch_sub(&g_wp_held, freed, __ATOMIC_RELAXED);
@@ -695,11 +600,10 @@ static int frozen_at(const void* a) {
 static int wp_kernel_writing(u64 i) {
     u8* a = g_wp_base + (i << g_wp_shift);
     u8* e = a + ((u64)1 << g_wp_shift);
-    int k;
-    if (!__atomic_load_n(&g_ww_open_n, __ATOMIC_SEQ_CST)) return 0;
-    for (k = 0; k < WW_OPEN_N; k++)
-        if (__atomic_load_n(&g_ww_open_busy[k], __ATOMIC_SEQ_CST) == 2 && g_ww_open_lo[k] < e && g_ww_open_hi[k] > a)
-            return 1;
+    for (u32 live = __atomic_load_n(&g_ww_open_live, __ATOMIC_SEQ_CST); live; live &= live - 1) {
+        u32 k = snx_ctz32(live);
+        if (g_ww_open_lo[k] < e && g_ww_open_hi[k] > a) return 1;
+    }
     return 0;
 }
 /* a protection change failed for want of mappings: the budget comes down to half what is held, and every page the
@@ -746,6 +650,7 @@ static int wp_reserve(u64 n) {
    again if its page is still held. The callback lands the page through the mirror and calls plat_trap_continue, which
    opens the pages. Nothing but atomics, mprotect and futexes runs in the handler */
 static int g_trap_signal; /* plat_trap_* are this backend's */
+static void (*g_trap_told)(u32 tid); /* plat_trap_waiting's */
 static void (*g_trap_cb)(u8* p, int write, u32 tid);
 #define TRAP_RING 256u
 typedef struct {
@@ -811,6 +716,7 @@ static void trap_wait(u64 i, int write) {
 }
 static void* trap_signal_thread(void* arg) {
     (void)arg;
+    SNX_THREAD_NAME("memory traps");
     for (;;) {
         u32 seen = __atomic_load_n(&g_trap_posted, __ATOMIC_SEQ_CST);
         for (;;) {
@@ -820,6 +726,8 @@ static void* trap_signal_thread(void* arg) {
             got = *m;
             __atomic_store_n(&m->seq, g_trap_tail + TRAP_RING, __ATOMIC_RELEASE);
             g_trap_tail++;
+            void (*told)(u32) = __atomic_load_n(&g_trap_told, __ATOMIC_ACQUIRE);
+            if (told) told(got.tid);
             g_trap_cb(got.p, got.write, got.tid);
         }
         trap_futex_wait(&g_trap_posted, seen);
@@ -889,18 +797,39 @@ static void wp_protect(u64 i, u64 n, void (*cb)(u8* p, u64 size)) {
     if (shed) wp_shed();
 }
 static int wp_scan(u8* p, u64 size, void (*cb)(u8* p, u64 size)) {
-    u64 i, lo, hi, run = 0, n = 0;
+    u64 i, lo, hi, run = 0, n = 0, page = (u64)1 << g_wp_shift;
     if (wp_pages(p, size, &lo, &hi)) return size ? -1 : 0;
     for (i = lo; i < hi; i++) {
+        if (g_wp_marks && (i == lo || !(i & WP_GROUP_MASK))) { /* a group starts, or the first one's part of it */
+            u64 group = i >> WP_GROUP_SHIFT, next = (group + 1) << WP_GROUP_SHIFT;
+            if (!__atomic_load_n(&g_wp_marks[group], __ATOMIC_ACQUIRE)) {
+                if (n) wp_protect(run, n, cb);
+                n = 0;
+                i = (next < hi ? next : hi) - 1;
+                continue;
+            }
+            if (!(i & WP_GROUP_MASK) && next <= hi) (void)__atomic_exchange_n(&g_wp_marks[group], 0, __ATOMIC_SEQ_CST);
+        }
         u8 s = __atomic_load_n(&g_wp[i], __ATOMIC_RELAXED);
         if ((s & (WP_MAPPED | WP_CLEAN | WP_ARMED | WP_TRAP)) == WP_MAPPED) {
             s = wp_lock(i);
             /* written, and no system call writing it: locked until its run is protected */
             if ((s & (WP_MAPPED | WP_CLEAN | WP_ARMED | WP_TRAP)) == WP_MAPPED && !wp_kernel_writing(i)) {
-                if (!n) run = i;
-                n++;
+                if (!wp_hot_report(i)) {
+                    if (!n) run = i;
+                    n++;
+                    continue;
+                }
+                if (n) wp_protect(run, n, cb);
+                n = 0;
+                wp_unlock(i, s); /* hot: written, and left writable */
+                cb(g_wp_base + (i << g_wp_shift), page);
                 continue;
             }
+            wp_unlock(i, s);
+        } else if (g_wp_hot && __atomic_load_n(&g_wp_hot[i], __ATOMIC_RELAXED)) {
+            s = wp_lock(i); /* not written since the last scan, or a trap's: its count starts over */
+            if ((s & (WP_MAPPED | WP_CLEAN | WP_ARMED | WP_TRAP)) != WP_MAPPED) wp_hot_over(i);
             wp_unlock(i, s);
         }
         if (n) wp_protect(run, n, cb);
@@ -945,6 +874,24 @@ static void wp_init(u8* p, u64 size, int track) {
     g_wp_shift = shift;
     __atomic_store_n(&g_wp_budget, budget, __ATOMIC_RELAXED);
     g_wp_track = track;
+    if (track && g_settings.write_tracking_hot_pages == 1) {
+        void* h = mmap(NULL, (size_t)(size >> shift), PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (h == MAP_FAILED)
+            WARN("memory: write_tracking_hot=1 needs %llu bytes for its counts, which mmap refused (error %d): no page "
+                 "is hot this run\n",
+                 (unsigned long long)(size >> shift), errno);
+        else {
+            g_wp_hot = (u8*)h;
+            LOG("memory: hot pages (write_tracking_hot=1): a page written in %d scans in a row stays writable for %d\n",
+                WP_HOT_AFTER, WP_HOT_FOR);
+        }
+    }
+    if (track) {
+        void* m = mmap(NULL, (size_t)((size >> shift >> WP_GROUP_SHIFT) + 1), PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (m != MAP_FAILED) g_wp_marks = (u8*)m;
+    }
     wp_thread_start();
     __atomic_store_n(&g_wp, (u8*)s, __ATOMIC_RELEASE);
 }
@@ -978,8 +925,7 @@ void plat_ww_open(u8* p, u64 size) {
     }
     g_ww_open_lo[slot] = p;
     g_ww_open_hi[slot] = p + size;
-    __atomic_fetch_add(&g_ww_open_n, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&g_ww_open_busy[slot], 2, __ATOMIC_SEQ_CST);
+    __atomic_fetch_or(&g_ww_open_live, 1u << slot, __ATOMIC_SEQ_CST);
     /* a range being moved (plat_freeze) takes the write when the move is done: opened now, the kernel would write
        the old pages, which the move has copied already */
     frozen_until_thaw(p, p + size);
@@ -1008,15 +954,43 @@ void plat_ww_open(u8* p, u64 size) {
     }
 }
 void plat_ww_close(u8* p, u64 size) {
-    int k;
     if (!g_wp_track || !g_wp) return;
-    for (k = 0; k < WW_OPEN_N; k++)
-        if (__atomic_load_n(&g_ww_open_busy[k], __ATOMIC_SEQ_CST) == 2 && g_ww_open_lo[k] == p &&
-            g_ww_open_hi[k] == p + size) {
-            __atomic_store_n(&g_ww_open_busy[k], 0, __ATOMIC_SEQ_CST);
-            __atomic_fetch_sub(&g_ww_open_n, 1, __ATOMIC_SEQ_CST);
+    for (u32 live = __atomic_load_n(&g_ww_open_live, __ATOMIC_SEQ_CST); live; live &= live - 1) {
+        u32 k = snx_ctz32(live);
+        /* the bit this close took, so two closes of one range free two slots */
+        if (g_ww_open_lo[k] == p && g_ww_open_hi[k] == p + size &&
+            __atomic_fetch_and(&g_ww_open_live, ~(1u << k), __ATOMIC_SEQ_CST) & 1u << k) {
+            __atomic_store_n(&g_ww_open_busy[k], 0, __ATOMIC_RELEASE);
             return;
         }
+    }
+}
+int plat_ww_hot_in(const u8* p, u64 size) {
+    u64 i, lo, hi;
+    if (!g_wp_hot || !__atomic_load_n(&g_wp_hot_n, __ATOMIC_RELAXED) || wp_pages(p, size, &lo, &hi)) return 0;
+    for (i = lo; i < hi; i++)
+        if (__atomic_load_n(&g_wp_hot[i], __ATOMIC_RELAXED) >= WP_HOT_AFTER) return 1;
+    return 0;
+}
+void plat_ww_cool(u8* p, u64 size, void (*cb)(u8* p, u64 size)) {
+    u64 i, lo, hi, run = 0, n = 0;
+    if (!g_wp_hot || !__atomic_load_n(&g_wp_hot_n, __ATOMIC_RELAXED) || wp_pages(p, size, &lo, &hi)) return;
+    /* each hot page locked, its count over, and protected in runs and reported (wp_protect), as a scan does */
+    for (i = lo; i < hi; i++) {
+        if (__atomic_load_n(&g_wp_hot[i], __ATOMIC_RELAXED) >= WP_HOT_AFTER) {
+            u8 s = wp_lock(i);
+            wp_hot_over(i);
+            if ((s & (WP_MAPPED | WP_CLEAN | WP_ARMED | WP_TRAP)) == WP_MAPPED && !wp_kernel_writing(i)) {
+                if (!n) run = i;
+                n++;
+                continue;
+            }
+            wp_unlock(i, s);
+        }
+        if (n) wp_protect(run, n, cb);
+        n = 0;
+    }
+    if (n) wp_protect(run, n, cb);
 }
 
 #if defined(__linux__) && defined(PAGEMAP_SCAN)
@@ -1055,7 +1029,7 @@ int plat_ww_scan(u8* p, u64 size, void (*cb)(u8* p, u64 size)) {
         arg.size = sizeof arg;
         /* no PM_SCAN_CHECK_WPASYNC: a range not registered for the write watch (an owned span, in minor mode for its
            trap: plat_trap_arm) is skipped rather than failing the scan with EPERM. Its consumers use the ownership
-           map (docs/GPU_OWNERSHIP.md) */
+           map (docs/layers/gpu/ownership.md) */
         arg.flags = PM_SCAN_WP_MATCHING;
         arg.start = start;
         arg.end = end;
@@ -1136,36 +1110,20 @@ int plat_address_space(u64* mapped, u64* largest_free) {
     *largest_free = hole;
     return 1;
 }
-/* mmap aligns to the host's own page: the reservation takes SNX_PLAT_PAGE_MAX more and trims the rest, so guest
-   addresses sit at the same place in any page plat_vm_page may work in as their host addresses */
-u8* plat_vm_reserve(u64 size) {
-    u64 host = (u64)sysconf(_SC_PAGESIZE), align = SNX_PLAT_PAGE_MAX, extra = align > host ? align - host : 0, head;
-    u8* p = (u8*)mmap(NULL, (size_t)(size + extra), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == (u8*)MAP_FAILED) return NULL;
-    head = (align - (u64)(uintptr_t)p % align) % align;
-    if (head) munmap(p, (size_t)head);
-    if (extra > head) munmap(p + head + size, (size_t)(extra - head));
-    return p + head;
-}
+/* aligned to SNX_PLAT_PAGE_MAX, so guest addresses sit at the same place in any page plat_vm_page may work in as their
+   host addresses */
+u8* plat_vm_reserve(u64 size) { return (u8*)plat_mem_reserve(size, SNX_PLAT_PAGE_MAX); }
 u8* plat_vm_reserve_unwatched(u64 size) {
     (void)size;
     errno = ENOSYS;
     return NULL;
 }
 u8* plat_vm_reserve_at(u64 addr, u64 size) {
-#if defined(MAP_FIXED_NOREPLACE)
-    u8* want = (u8*)(uintptr_t)addr;
+#if defined(MAP_FIXED_NOREPLACE) /* NCE's hosts */
     u8* p;
     if (addr % plat_vm_page()) return NULL;
-    p = (u8*)mmap(want, (size_t)size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
-                  -1, 0);
-    if (p == (u8*)MAP_FAILED) return NULL;
-    if (p != want) { /* a kernel before 4.17 takes the flag as a hint */
-        munmap(p, (size_t)size);
-        errno = EEXIST;
-        return NULL;
-    }
-    g_vm_exec = PROT_EXEC;
+    p = (u8*)plat_mem_reserve_at(addr, size);
+    if (p) g_vm_exec = PROT_EXEC;
     return p;
 #else
     (void)addr;
@@ -1177,7 +1135,7 @@ u8* plat_vm_reserve_at(u64 addr, u64 size) {
 int plat_vm_commit(u8* p, u64 size) {
     int r;
     wp_hold(p, size, WP_MAPPED);
-    r = mprotect(p, (size_t)size, PROT_READ | PROT_WRITE | g_vm_exec) ? -1 : 0;
+    r = plat_mem_protect(p, size, PLAT_MEM_READ | PLAT_MEM_WRITE | (g_vm_exec ? PLAT_MEM_EXEC : 0u));
     wp_let(p, size, WP_MAPPED, !r);
     return r;
 }
@@ -1187,9 +1145,7 @@ void plat_vm_decommit(u8* p, u64 size) {
     madvise(p, (size_t)size, MADV_DONTNEED);
     mprotect(p, (size_t)size, PROT_NONE);
 #else
-    /* only Linux's MADV_DONTNEED drops the contents (Darwin's may keep them, FreeBSD's does): fresh pages over the
-       range are certain to read zero */
-    mmap(p, (size_t)size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    (void)plat_mem_decommit(p, size); /* fresh pages: only Linux's MADV_DONTNEED drops the contents */
 #endif
     wp_let(p, size, 0, 1);
 }
@@ -1338,6 +1294,108 @@ void plat_gpu_buffer_free(int fd, void* handle, u64 size) {
 #endif
 }
 
+#if defined(__linux__)
+/* the alias pool's memfd, whose name its mappings carry in /proc/self/maps */
+#define ALIAS_NAME "snx-alias"
+#define ALIAS_MAPS "/memfd:" ALIAS_NAME " (deleted)"
+/* Each whole line of the maps read from fd, to line(line, ctx), which stops the reading by returning nonzero. 0 at the
+   end of the file or when line stopped it; -1 when a read fails (errno), which says nothing of what follows: the
+   caller must not take the lines it did not get as unmapped. read(2) into a buffer of its own, so a crash handler may
+   call it */
+static int maps_lines(int fd, int (*line)(char*, void*), void* ctx) {
+    char buf[8192];
+    size_t have = 0;
+    for (;;) {
+        ssize_t n = read(fd, buf + have, sizeof buf - 1 - have);
+        char *at = buf, *nl;
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (n == 0) return 0;
+        have += (size_t)n;
+        while ((nl = (char*)memchr(at, '\n', have - (size_t)(at - buf)))) {
+            *nl = 0;
+            if (line(at, ctx)) return 0;
+            at = nl + 1;
+        }
+        have -= (size_t)(at - buf);
+        memmove(buf, at, have);
+        if (have == sizeof buf - 1) have = 0; /* a line longer than the buffer, none of /proc/self/maps' */
+    }
+}
+/* plat_vm_foreign over one reading of the maps */
+typedef struct {
+    u64 lo, hi, cursor; /* the range, and how far the lines read so far reach into it */
+    int (*own)(u64 a, u64 b);
+    char* out;
+    size_t size, at;
+    int found;
+} Foreign;
+/* one more thing of the process in the range, said after the ones before as far as out holds it */
+static void foreign_add(Foreign* f, const char* what, u64 a, u64 b, const char* perms, const char* name) {
+    f->found++;
+    if (f->at < f->size) {
+        int n = snprintf(f->out + f->at, f->size - f->at, "%s%s %#llx-%#llx%s%s%s%s", f->at ? "; " : "", what,
+                         (unsigned long long)a, (unsigned long long)b, perms ? " " : "", perms ? perms : "",
+                         name ? " " : "", name ? name : "");
+        f->at += n > 0 ? (size_t)n : 0;
+        if (f->at >= f->size) f->at = f->size; /* cut: out ends where it was full */
+    }
+}
+/* A run the maps listed with nothing in it, unless it is mapped whole now. The maps are read in pieces while other
+   threads map and unmap, and a kernel that finds its place again by the mappings it listed may miss one that changed
+   between two pieces: msync, which fails with ENOMEM on a range with a hole, asks again. A system call, so a crash
+   handler may call it */
+static int unmapped(u64 a, u64 b) {
+    int err = errno, hole = msync((void*)(uintptr_t)a, (size_t)(b - a), MS_ASYNC) != 0;
+    errno = err;
+    return hole;
+}
+/* one line of /proc/self/maps: start-end perms offset dev inode [name] */
+static int foreign_line(char* line, void* ctx) {
+    Foreign* f = (Foreign*)ctx;
+    unsigned long long a, b;
+    char perms[8];
+    int name_at = 0;
+    const char* name;
+    if (sscanf(line, "%llx-%llx %7s %*s %*s %*s %n", &a, &b, perms, &name_at) < 3 || b <= f->lo) return 0;
+    if (a >= f->hi) return 1; /* the maps are in address order: the rest lies past the range */
+    if (a > f->cursor && unmapped(f->cursor, a)) foreign_add(f, "nothing mapped at", f->cursor, a, NULL, NULL);
+    if (b > f->cursor) f->cursor = b;
+    name = name_at ? line + name_at : "";
+    if (name[0] && strcmp(name, ALIAS_MAPS) && !(f->own && f->own(a > f->lo ? a : f->lo, b < f->hi ? b : f->hi)))
+        foreign_add(f, "mapped at", a, b, perms, name);
+    return 0;
+}
+/* plat_vm_foreign over the maps read from fd */
+static int foreign_scan(int fd, u64 lo, u64 hi, int (*own)(u64 a, u64 b), char* out, size_t size) {
+    Foreign f = {.lo = lo, .hi = hi, .cursor = lo, .own = own, .out = out, .size = size};
+    if (size) out[0] = 0;
+    if (maps_lines(fd, foreign_line, &f)) {
+        if (size) out[0] = 0;
+        return -1;
+    }
+    if (f.cursor < hi && unmapped(f.cursor, hi)) foreign_add(&f, "nothing mapped at", f.cursor, hi, NULL, NULL);
+    return f.found;
+}
+#endif
+int plat_vm_foreign(u64 lo, u64 hi, int (*own)(u64 a, u64 b), char* out, size_t size) {
+#if defined(__linux__)
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC), found, err;
+    if (size) out[0] = 0;
+    if (fd < 0) return -1;
+    found = foreign_scan(fd, lo, hi, own, out, size);
+    err = errno;
+    close(fd);
+    errno = err;
+    return found;
+#else
+    (void)lo, (void)hi, (void)own;
+    if (size) out[0] = 0;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 /* The alias pool (Linux and Android): one memfd, as large as asked and sparse, whose pages mem.c maps at guest
    addresses with MAP_SHARED, so two addresses of the reservation (and a service's mapping outside it) are the same
    pages, and a freed range is punched out so it reads zero when handed out again. The other systems here keep mem.c's
@@ -1348,7 +1406,7 @@ static u64 g_alias_size;
 
 int plat_alias_init(u64 size) {
 #if defined(__linux__) && defined(SYS_memfd_create) && defined(FALLOC_FL_PUNCH_HOLE)
-    long fd = syscall(SYS_memfd_create, "snx-alias", 1u /* MFD_CLOEXEC */);
+    long fd = syscall(SYS_memfd_create, ALIAS_NAME, 1u /* MFD_CLOEXEC */);
     if (fd < 0) return -1;
     if (ftruncate((int)fd, (off_t)size)) {
         close((int)fd);
@@ -1375,24 +1433,39 @@ int plat_alias_map(u8* p, u64 off, u64 size) {
 int plat_alias_unmap(u8* p, u64 size) {
     int r;
     wp_hold(p, size, 0);
-    r = mmap(p, (size_t)size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED;
+    r = plat_mem_decommit(p, size);
     wp_let(p, size, 0, !r);
     if (r) return -1;
     ww_remapped(p, size); /* the anonymous mapping is a new one too */
     return 0;
 }
-int plat_vm_map_fd(u8* p, u64 size, int fd, u64 off) {
+int plat_vm_map_fd(u8* p, u64 size, int fd, u64 off, u64 allocation_size) {
     int r;
+    if (!size || off > allocation_size || size > allocation_size - off || allocation_size > SIZE_MAX) return -1;
     wp_hold(p, size, WP_MAPPED);
     r = mmap(p, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)off) == MAP_FAILED;
+#if defined(__linux__)
+    if (r) {
+        /* NVIDIA's dma-buf mmap rejects a nonzero offset. mremap moves a subrange of a full zero-offset mapping,
+           preserving the same pages at both guest addresses. A copy cannot preserve writes through either alias. */
+        void* base = mmap(NULL, (size_t)allocation_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (base != MAP_FAILED) {
+            uintptr_t a = (uintptr_t)base, b = (uintptr_t)p;
+            if (b >= a ? b - a >= allocation_size : a - b >= size)
+                r = mremap((u8*)base + off, (size_t)size, (size_t)size, MREMAP_MAYMOVE | MREMAP_FIXED, p) == MAP_FAILED;
+            if (r)
+                munmap(base, (size_t)allocation_size);
+            else {
+                /* The moved range is now a hole that another thread can map. Release only our remaining pages. */
+                if (off) munmap(base, (size_t)off);
+                u64 tail = allocation_size - off - size;
+                if (tail) munmap((u8*)base + off + size, (size_t)tail);
+            }
+        }
+    }
+#endif
     wp_let(p, size, WP_MAPPED, !r);
     return r ? -1 : 0;
-}
-int plat_vm_fd_mappable(int fd, u64 off, u64 size) {
-    void* p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)off);
-    if (p == MAP_FAILED) return 0;
-    munmap(p, (size_t)size);
-    return 1;
 }
 void plat_vm_fd_close(int fd) {
     if (fd >= 0) close(fd);
@@ -1438,14 +1511,29 @@ u8* plat_alias_host(u64 off, u64 size) {
 }
 void plat_alias_host_free(u8* p, u64 size) { munmap(p, (size_t)size); }
 static u64 g_alias_size;
-u32 plat_tid(void) {
+void plat_thread_where(u32 tid, char* out, size_t n) {
+    snprintf(out, n, "?");
 #if defined(__linux__)
-    /* kept per thread: vk_lock asks it on every acquire, thousands of times a frame in one game, and each was a
-       system call */
-    if (!t_plat_posix.tid) t_plat_posix.tid = (u32)syscall(SYS_gettid);
-    return t_plat_posix.tid;
+    char path[64], buf[256], chan[64] = "";
+    ssize_t len;
+    int fd;
+    snprintf(path, sizeof path, "/proc/self/task/%u/stat", (unsigned)tid);
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return;
+    len = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (len <= 0) return;
+    buf[len] = 0;
+    const char* state = strrchr(buf, ')'); /* after the name, which may hold anything */
+    if (!state || state[1] != ' ' || !state[2]) return;
+    snprintf(path, sizeof path, "/proc/self/task/%u/wchan", (unsigned)tid);
+    if ((fd = open(path, O_RDONLY | O_CLOEXEC)) >= 0) {
+        len = read(fd, chan, sizeof chan - 1);
+        close(fd);
+        chan[len > 0 ? len : 0] = 0;
+    }
+    snprintf(out, n, "%c%s%s", state[2], chan[0] && strcmp(chan, "0") ? " " : "", strcmp(chan, "0") ? chan : "");
 #else
-    return (u32)(uintptr_t)pthread_self();
+    (void)tid;
 #endif
 }
 /* /proc's view of the thread: running (R) is no wait, and a sleep's wait channel names the kernel function it sleeps
@@ -1630,13 +1718,28 @@ u8* plat_alias_mirror(void) {
     return (u8*)v;
 }
 
-/* ---- traps: userfaultfd minor faults on the pool's pages, answered on a thread of their own */
+void plat_trap_waiting(void (*waiting)(u32 tid)) { __atomic_store_n(&g_trap_told, waiting, __ATOMIC_RELEASE); }
+
+/* ---- traps: userfaultfd minor faults on the pool's pages, answered on a thread of their own. A reader takes each
+   fault from the userfaultfd as it comes, tells of its thread (plat_trap_waiting), and queues it for the landing
+   thread: a landing can wait for the GPU for seconds, and a fault read only after it kept its thread's emulated core
+   all that time */
 #if SNX_UFFD_MINOR
+#define TRAP_QUEUE 1024u
 static void (*g_trap_fault)(u8* p, int write, u32 tid);
+static struct {
+    u8* p;
+    u32 tid;
+    int write;
+} g_trap_queue[TRAP_QUEUE];
+static u32 g_trap_qhead, g_trap_qtail; /* under g_trap_qlk: the reader adds at head, the landing thread takes at tail */
+static pthread_mutex_t g_trap_qlk = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_trap_qmore = PTHREAD_COND_INITIALIZER, g_trap_qroom = PTHREAD_COND_INITIALIZER;
 static void* trap_thread(void* arg) {
     struct uffd_msg msg[16];
     u64 page = (u64)sysconf(_SC_PAGESIZE);
     (void)arg;
+    SNX_THREAD_NAME("memory traps");
     for (;;) {
         struct pollfd pf;
         ssize_t n;
@@ -1647,11 +1750,35 @@ static void* trap_thread(void* arg) {
         if (poll(&pf, 1, -1) <= 0) continue;
         n = read(g_uffd, msg, sizeof msg);
         if (n <= 0) continue;
-        for (i = 0; i < (int)(n / (ssize_t)sizeof *msg); i++)
-            if (msg[i].event == UFFD_EVENT_PAGEFAULT)
-                g_trap_fault((u8*)(uintptr_t)(msg[i].arg.pagefault.address & ~(page - 1)),
-                             (msg[i].arg.pagefault.flags & UFFD_PAGEFAULT_FLAG_WRITE) != 0,
-                             msg[i].arg.pagefault.feat.ptid);
+        for (i = 0; i < (int)(n / (ssize_t)sizeof *msg); i++) {
+            if (msg[i].event != UFFD_EVENT_PAGEFAULT) continue;
+            u32 tid = msg[i].arg.pagefault.feat.ptid;
+            void (*told)(u32) = __atomic_load_n(&g_trap_told, __ATOMIC_ACQUIRE);
+            if (told) told(tid);
+            pthread_mutex_lock(&g_trap_qlk);
+            while (g_trap_qhead - g_trap_qtail == TRAP_QUEUE) pthread_cond_wait(&g_trap_qroom, &g_trap_qlk);
+            g_trap_queue[g_trap_qhead % TRAP_QUEUE].p = (u8*)(uintptr_t)(msg[i].arg.pagefault.address & ~(page - 1));
+            g_trap_queue[g_trap_qhead % TRAP_QUEUE].write = (msg[i].arg.pagefault.flags & UFFD_PAGEFAULT_FLAG_WRITE) != 0;
+            g_trap_queue[g_trap_qhead % TRAP_QUEUE].tid = tid;
+            g_trap_qhead++;
+            pthread_cond_signal(&g_trap_qmore);
+            pthread_mutex_unlock(&g_trap_qlk);
+        }
+    }
+    return NULL;
+}
+static void* trap_land_thread(void* arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_trap_qlk);
+        while (g_trap_qhead == g_trap_qtail) pthread_cond_wait(&g_trap_qmore, &g_trap_qlk);
+        u8* p = g_trap_queue[g_trap_qtail % TRAP_QUEUE].p;
+        int write = g_trap_queue[g_trap_qtail % TRAP_QUEUE].write;
+        u32 tid = g_trap_queue[g_trap_qtail % TRAP_QUEUE].tid;
+        g_trap_qtail++;
+        pthread_cond_signal(&g_trap_qroom);
+        pthread_mutex_unlock(&g_trap_qlk);
+        g_trap_fault(p, write, tid);
     }
     return NULL;
 }
@@ -1717,9 +1844,9 @@ int plat_trap_init(void (*fault)(u8* p, int write, u32 tid)) {
     g_trap_fault = fault;
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&t, &a, trap_thread, NULL)) {
+    if (pthread_create(&t, &a, trap_land_thread, NULL) || pthread_create(&t, &a, trap_thread, NULL)) {
         pthread_attr_destroy(&a);
-        return -1;
+        return -1; /* a landing thread without its reader waits for nothing */
     }
     pthread_attr_destroy(&a);
     return 0;
@@ -1866,6 +1993,20 @@ void plat_trap_disarm(u8* p, u64 size) {
 #endif
 }
 
+/* the landing writes through the pool's mirror here: no trap lands in place, nor is a landed page read in place */
+int plat_trap_fill(u8* p, const void* src, u64 size) {
+    (void)p;
+    (void)src;
+    (void)size;
+    return -1;
+}
+int plat_vm_read(const void* p, void* dst, u64 size) {
+    (void)p;
+    (void)dst;
+    (void)size;
+    return -1;
+}
+
 /* ---- a range frozen while it is copied: a write to it waits in the signal handler (fault_signal) for the thaw */
 static int frozen_wait(void* a, int access);
 
@@ -2007,94 +2148,9 @@ static int frozen_wait(void* a, int access) {
 /* ================================================================ environment */
 int plat_setenv(const char* name, const char* value) { return setenv(name, value, 1); }
 
-/* ================================================================ files */
-i64 plat_pread(FILE* f, void* buf, u64 size, u64 off) {
-    int fd = fileno(f);
-    u64 got = 0;
-    if (fd < 0 || size > (u64)INT64_MAX || off > (u64)INT64_MAX - size) return -1;
-    /* pread may return less than asked (past 2 GiB on Linux, or interrupted): go on until done or at the end */
-    while (got < size) {
-        ssize_t r = pread(fd, (u8*)buf + got, (size_t)(size - got), (off_t)(off + got));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) break;
-        got += (u64)r;
-    }
-    return (i64)got;
-}
-
-static void file_map_clear(PFileMap* m) {
-    m->data = NULL;
-    m->size = 0;
-    m->borrowed = 0;
-    m->heap = 0;
-}
-/* stat_it: the size comes from fstat, and the file must be a regular one; else known is trusted */
-static int file_map(PFileMap* m, const char* path, int stat_it, u64 known) {
-    int fd;
-    u64 size = known;
-    void* p;
-    file_map_clear(m);
-    fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    if (stat_it) {
-        struct stat st;
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) {
-            close(fd);
-            return -1;
-        }
-        size = (u64)st.st_size;
-    }
-    if (size > (u64)SIZE_MAX || size > (u64)INT64_MAX) {
-        close(fd);
-        return -1;
-    }
-    if (!size) {
-        close(fd);
-        return 0;
-    }
-    p = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd); /* the mapping keeps the file */
-    if (p == MAP_FAILED) return -1;
-    m->data = (const u8*)p;
-    m->size = size;
-    return 0;
-}
-int plat_file_map(PFileMap* m, const char* path) { return file_map(m, path, 1, 0); }
-int plat_file_map_sized(PFileMap* m, const char* path, u64 size) { return file_map(m, path, 0, size); }
-void plat_file_unmap(PFileMap* m) {
-    if (m->heap)
-        free((void*)m->data);
-    else if (m->data && !m->borrowed) munmap((void*)m->data, (size_t)m->size);
-    file_map_clear(m);
-}
-int plat_file_write_mapped(const char* path, u64 size, u64 (*fill)(void*, u64, void*), void* arg) {
-    int fd, ok = 0;
-    void* data;
-    u64 used;
-    if (!size || size > SIZE_MAX || size > INT64_MAX) return -1;
-    fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    if (!ftruncate(fd, (off_t)size)) {
-        data = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (data != MAP_FAILED) {
-            used = fill(data, size, arg);
-            ok = used && used <= size && !msync(data, (size_t)used, MS_SYNC);
-            if (munmap(data, (size_t)size)) ok = 0;
-            if (ok && ftruncate(fd, (off_t)used)) ok = 0;
-        }
-    }
-    if (close(fd)) ok = 0;
-    if (!ok) remove(path);
-    return ok ? 0 : -1;
-}
-
-
 /* ================================================================ the crash handler */
 static int g_crash_reporting; /* a thread is reporting a crash */
-static char g_main_alt_stack[ALT_STACK_SIZE];
+static char g_main_alt_stack[PLAT_ALT_STACK_SIZE];
 
 static void* context_pc(void* ctx) {
     ucontext_t* uc = (ucontext_t*)ctx;
@@ -2188,9 +2244,3 @@ void plat_crash_code_module(const void* inside) { (void)inside; }
 void plat_crash_handler_check(void) {}
 
 void plat_prof_start(void) {}
-
-u64 plat_monotonic_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (u64)ts.tv_sec * 1000000000u + (u64)ts.tv_nsec;
-}

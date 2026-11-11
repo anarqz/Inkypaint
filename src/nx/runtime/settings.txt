@@ -190,8 +190,9 @@ setting Stats
     int 0 1
     default 0
     words Off|On
-    help 1 = the frames a second, the last frame's time, the processor and memory the game takes and a graph of its
-    help last 120 frames' times, in a corner over the game. F12 or the game's menu turns it on and off
+    help 1 = the frames a second, the last frame's time, the processor and memory the game takes, the GPU's busy share
+    help and time a frame, the video memory it uses of the driver's budget and a graph of its last 120 frames' times,
+    help in a corner over the game. F12 or the game's menu turns it on and off
 setting Stats corner
     key stats_corner
     text 3
@@ -336,6 +337,28 @@ setting Vulkan Video decode
     help 1 = H.264 movies decode on the GPU with Vulkan Video (FFmpeg's Vulkan decoder), where the GPU and its driver
     help have an H.264 decode queue. Experimental and untested. 0 = FFmpeg decodes them on the CPU. VP9 movies always
     help decode on the CPU
+setting Vulkan driver
+    key vulkan_driver
+    label Vulkan driver
+    text 16
+    default auto
+    startup
+    words auto=Auto|moltenvk=MoltenVK|kosmickrisp=KosmicKrisp (experimental)
+    help The Vulkan driver a game runs on, on macOS: auto = KosmicKrisp where the Mac has it and runs it (Apple
+    help silicon, macOS 26 or later), else the MoltenVK the app carries, else the system's loader; moltenvk = a
+    help MoltenVK library; kosmickrisp = Mesa's KosmicKrisp through the Vulkan loader (experimental). The log says
+    help which driver runs and why. On every other system the game runs on the system's driver whatever the value (on
+    help Android, gpu_driver's), and the log says so for moltenvk and kosmickrisp. Any other value stops the game,
+    help saying so
+setting Mesh draws
+    key mesh_draws
+    label Mesh shader draws (experimental)
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = an Ounce game's mesh draws (DrawMeshTasks) draw with VK_EXT_mesh_shader, where the GPU has it.
+    help Experimental: on one NVIDIA GPU most runs with them ended in a GPU fault. 0 = they are skipped
 setting Vertex input dynamic state
     key vertex_input_dynamic_state
     text 16
@@ -343,21 +366,75 @@ setting Vertex input dynamic state
     startup
     words auto=Auto|on=On|off=Off
     help How a draw gives the GPU its vertex layout. auto = as dynamic state (VK_EXT_vertex_input_dynamic_state) where
-    help the GPU's driver has it, but NVIDIA's before 580.119.02 and Intel's Windows driver before 27.20.100.0, which
-    help draw it wrong, and on Android, as Eden; on = as dynamic state wherever the driver has it, those too; off = in
-    help the pipeline. Dynamic,
+    help the GPU's driver has it, but on the drivers known to draw it wrong (the extension bans: NVIDIA's before
+    help 580.119.02, Intel's Windows driver before 27.20.100.0, Arm's Mali before r48, Qualcomm's on Android) and on
+    help Android, as Eden; on = as dynamic state wherever the driver has it, those too; off = in the pipeline. Dynamic,
     help one pipeline serves every layout a program is drawn with, so fewer pipelines are made; in the pipeline, each
     help layout takes one of its own. Any other value stops the game, saying so
-setting ASTC BC
-    label ASTC as BC7
-    key astc_bc
-    int 0 1
+setting Vulkan ban ignore
+    label Ignore driver bans
+    key vulkan_ban_ignore
+    text 512
+    default ""
+    startup
+    help Keys of the extension bans (the drivers known to break a Vulkan extension or feature), separated by commas,
+    help whose bans this run goes over, to test again whether the driver still breaks them: VK_KHR_present_id2 or
+    help VK_KHR_present_id2,shaderFloat16. The log says each with the ban it goes over. Empty: every ban holds. A key
+    help the table has not stops the game, naming the nearest ones it has
+setting ASTC mode
+    label ASTC textures
+    key astc_mode
+    int 0 3
     default 0
     startup
-    words Off|On
-    help 0 = ASTC textures are decoded to RGBA8, exactly as the game's blocks decode. 1 = on a GPU that samples BCn
-    help but not ASTC (most desktop ones), they are decoded and then encoded again as BC7, in a quarter of RGBA8's
-    help memory, close to what the blocks decode to but not always the same. Where the GPU samples ASTC it does nothing
+    words Auto|Exact|BC7|BC7 at load
+    help How a GPU that samples BCn but not ASTC (most desktop ones) holds ASTC textures. Auto = BC7 at load for an Ounce
+    help game, as feat/ounce holds them; for any other, Exact where the GPU's memory budget is 8 GB or more as the game
+    help starts, else BC7. Exact = decoded to RGBA8, exactly as the game's
+    help blocks decode, in four times the memory. BC7 = shown at once decoded to RGBA8, then encoded again as BC7 between
+    help frames, a few at a time, into a quarter of RGBA8's memory, close to what the blocks decode to but not always the
+    help same. A later run loads them from the BC7 cache. BC7 at load = encoded as BC7 as each texture loads, with no
+    help RGBA8 image before it, as feat/ounce does (temporary, to compare). Where the GPU samples ASTC it does
+    help nothing. It takes the place of astc_bc, whose 1 is Auto
+setting BC7 queue
+    key bc7_queue
+    int 0 16384
+    default 0
+    startup
+    words Auto|#
+    help The thousands of blocks the BC7 encoder may have queued on the GPU before an upload waits for it to do them.
+    help 0 = by the GPU's own memory: 256 for every 2 GB of it, from 256 to 4096, and 256 on a GPU that shares the
+    help computer's memory (a GT 1030, 2 GB, lost the device with more queued). 1 to 16384 = that many thousand
+setting ASTC quick Mtexels
+    label Very large ASTC textures from (megatexels)
+    key astc_quick_mtexels
+    int 0 4096
+    default 8
+    words Never|#
+    help With ASTC textures encoded as BC7 as they load (Auto for an Ounce game, or BC7 at load), a texture level of
+    help this many megatexels or more, all its layers counted (8 = 4096x2048, or two layers of 2048x2048), is encoded
+    help quickly where the game first needs it, with softer edges, and its better version is made in the background
+    help (ASTC background): it replaces the quick one as it comes and is kept in the BC7 cache, which the next run loads.
+    help 0 = never: every level takes the better encode at once, which can stop the game for seconds on a big texture
+    help array
+setting ASTC background
+    label Better ASTC textures made by
+    key astc_background
+    int 0 2
+    default 2
+    words Nobody|CPU|GPU
+    help Who makes the better version of the very large ASTC textures encoded quickly (ASTC quick Mtexels): 2 = the
+    help GPU, a piece after each frame; 1 = worker threads that run only where a CPU has nothing else to do, for a game
+    help the GPU holds back on a computer with cores to spare (one game's took them 10 minutes of CPU time where the
+    help GPU took 13 seconds); 0 = nobody: they stay as they were encoded quickly
+setting ASTC background threads
+    label Threads for better ASTC textures
+    key astc_background_threads
+    int 0 32
+    default 0
+    words Auto|#
+    help The worker threads of ASTC background's CPU: 0 = a quarter of the computer's threads, one to eight;
+    help 1 to 32 = that many. They take only CPUs the game leaves idle
 
 table g_performance_ini
 setting FPS limit
@@ -381,7 +458,9 @@ setting Memory (GB)
     default 0
     startup
     help The memory the game sees: below 6 the console's 3.2 GB, 6 = 4.8 GB, 8 = 6.8 GB. A game that runs out on
-    help the console's amount needs 6. 10 = 8.0 GB, 12 = 9.6 GB. Raiders uses the Switch 2 pool automatically
+    help the console's amount needs 6. 10 = 8.0 GB. 12 is experimental: it gives a 10 GiB application budget and a
+    help larger heap region for newer games. It requires a host with enough available memory and address space.
+    help Raiders uses the Switch 2 pool automatically
 setting Memory fit mode
     label Memory fit
     key memory_fit_mode
@@ -392,7 +471,7 @@ setting Memory fit mode
     help Auto = the game sees no more of Memory (GB) than the device can still give it, measured as it starts, less
     help what the rest of ScarletNX takes: a device with less than the console's is not run out of memory, and one that
     help can give it all shows the game all of it. Off = all of it, whatever the device can give. It takes the place of
-    help memory_fit, whose 0 was Off (docs/DEPRECATIONS.md)
+    help memory_fit, whose 0 was Off (docs/user/deprecations.md)
 setting Heap limit (MB)
     key heap_max_mb
     text 32
@@ -435,8 +514,8 @@ setting Pipeline threads
     startup
     words Auto|#
     help The threads that make the GPU's new pipelines while the game goes on: 0 = all the computer's threads but
-    help two, two to twelve; 1 to 32 = that many. More make a first run's new pipelines sooner, with less CPU left
-    help for the game
+    help two, two to twelve; 1 to 32 = that many. Past the first two they run at the system's low priority, so more
+    help make a first run's new pipelines sooner and the game's own threads still go first
 setting Async pipelines
     key async_pipelines
     int 0 1
@@ -446,6 +525,15 @@ setting Async pipelines
     help pause where a new shader first appears, and the things it draws show up a few frames late. Off by default so first draws are preserved.
     help Metal compiles one of Splatoon 3's larger programs in up to 0.6 s, and each pipeline once made is kept for
     help later runs
+setting Pipeline libraries
+    key pipeline_libraries
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = where the GPU has graphics pipeline libraries, a new pipeline links parts of its shaders that compile
+    help once, and an optimized one is made in the background: a new state of a known shader no longer stalls the
+    help game for a compile. 0 = each pipeline compiles its shaders whole
 setting Prepare shaders
     key prepare_shaders
     int 0 2
@@ -456,7 +544,7 @@ setting Prepare shaders
     help is updated. Off = shaders are made only when the game first draws with them. While playing = prepared in the
     help background, used once all are ready. Before starting = a loading screen waits for them and for the shader cache
     help of earlier sessions. Any key, button or tap starts the game at once and the rest is prepared while you play.
-    help Esc quits (on Android, back opens the menu)
+    help Esc twice quits (on Android, back opens the menu)
 setting Compress shader cache
     key compress_shader_cache
     int 0 1
@@ -598,14 +686,23 @@ setting Controls scale
     step 10
     shift 50
     help Their size: 0 to 100, for 50% to 150%
-setting Controls opacity
-    key controls_opacity
+setting Controls alpha
+    key controls_alpha
     int 0 100
-    default 100
+    default 50
     label Opacity
     words #%
     step 10
     help Their opacity, in percent
+setting Controls skin
+    key controls_skin
+    text 512
+    default line
+    label Skin
+    set vpad_skin_choose
+    help Their look: line (white lines) or yorha, ScarletNX's own; empty for the built-in one; or the path of a RetroArch
+    help overlay's .cfg (of its pages not named portrait, the one with the most controls). The game's menu goes round the
+    help built-in look and ScarletNX's own
 setting Relative stick center
     key controls_rel_center
     int 0 1
@@ -776,6 +873,16 @@ setting Pair Joy-Cons
     set gamepad_joycon_pair_set
     words Separate|Together
     help 1 = a left and right Joy-Con play together; restart the game after changing this
+setting Controller assignment
+    key gamepad_assign
+    int 0 1
+    default 0
+    label Assignment
+    words Manual|Console
+    help 0 = each player's controller as gamepad_p<N>_device names it, the next to connect where it names none;
+    help 1 = as a console's (Eden's Modern Console): each controller that connects takes the lowest free player, one
+    help that leaves keeps its player 45 s, the game pauses once one has been gone 3 s until it comes back or + is let
+    help go on another controller, and a notice says each that joins or leaves, with its player
 
 table g_gamepad_map_ini
 setting Button map
@@ -833,6 +940,142 @@ setting Player button map
     set gamepad_player_map_set
     help Player N's map, as gamepad_map; empty = gamepad_map's
 end
+
+# the runtime's keys (platform/hotkeys.c, backend/sdl3.c): F1's help and the game's menu show them
+table g_hotkeys_ini
+setting Help shortcut
+    key hotkey_help
+    text 64
+    default F1
+    label Help
+    set hotkey_set
+    help The key that shows the keys' help, as SDL names it (F1, Pause, Return, Escape, A), after Ctrl+, Alt+, Shift+ or
+    help GUI+ for the modifiers held with it (Ctrl+Shift+F12). Empty: no key. A name SDL doesn't know is refused, said
+    help in the log with the key in effect
+setting Menu shortcut
+    key hotkey_menu
+    text 64
+    default F2
+    label Menu
+    set hotkey_set
+    help The key that opens and closes the game's menu, as hotkey_help's. Back and a controller's Home open it too
+setting Screenshot shortcut
+    key hotkey_screenshot
+    text 64
+    default F3
+    label Screenshot
+    set hotkey_set
+    help The key that takes a screenshot, as hotkey_help's
+setting FPS limit shortcut
+    key hotkey_fps_limit
+    text 64
+    default F4
+    label FPS limit
+    set hotkey_set
+    help The key that turns the FPS limit off and back on, as hotkey_help's
+setting Thread dump shortcut
+    key hotkey_thread_dump
+    text 64
+    default F5
+    label Thread dump
+    set hotkey_set
+    help The key that writes every thread's state to the log, as hotkey_help's
+setting Showcase shortcut
+    key hotkey_showcase
+    text 64
+    default F6
+    label Showcase
+    set hotkey_set
+    help The key that turns showcase on and off, as hotkey_help's
+setting Save state shortcut
+    key hotkey_save_state
+    text 64
+    default F7
+    label Save state
+    set hotkey_set
+    help The key that saves the game's state to the selected slot, as hotkey_help's
+setting Load state shortcut
+    key hotkey_load_state
+    text 64
+    default F8
+    label Load state
+    set hotkey_set
+    help The key that loads the selected slot's state, as hotkey_help's
+setting Next slot shortcut
+    key hotkey_next_slot
+    text 64
+    default F9
+    label Next slot
+    set hotkey_set
+    help The key that selects the next save state slot, as hotkey_help's
+# SNX_TRACY_DEBUG_BEGIN
+setting Tracy capture shortcut
+    key hotkey_tracy
+    text 64
+    default F10
+    label Tracy capture
+    set hotkey_set
+    help The key that records a 60-second Tracy capture, as hotkey_help's
+# SNX_TRACY_DEBUG_END
+setting Pause shortcut
+    key hotkey_pause
+    text 64
+    default Pause
+    label Pause
+    set hotkey_set
+    help The key that pauses the whole game and resumes it, as hotkey_help's
+setting Fullscreen shortcut
+    key hotkey_fullscreen
+    text 64
+    default F11
+    label Fullscreen
+    set hotkey_set
+    help The key that switches fullscreen, as hotkey_help's
+setting Second fullscreen shortcut
+    key hotkey_fullscreen_2
+    text 64
+    default Alt+Return
+    label Fullscreen 2
+    set hotkey_set
+    help A second key that switches fullscreen, as hotkey_help's
+setting Stats shortcut
+    key hotkey_stats
+    text 64
+    default F12
+    label Stats
+    set hotkey_set
+    help The key that turns the stats on and off, as hotkey_help's
+setting RenderDoc capture shortcut
+    key hotkey_capture
+    text 64
+    default Ctrl+Shift+F12
+    label RenderDoc capture
+    set hotkey_set
+    help The key that captures the next frame with RenderDoc while RenderDoc is in the game (renderdoc), as
+    help hotkey_help's
+setting Mouse shortcut
+    key hotkey_mouse
+    text 64
+    default Ctrl+G
+    label Let the mouse go
+    set hotkey_set
+    help The key that lets the mouse go from a game that holds it (an Ounce game's Joy-Con mouse mode), and holds it
+    help again, as hotkey_help's
+setting Quit shortcut
+    key hotkey_quit
+    text 64
+    default Escape
+    label Quit
+    set hotkey_set
+    help The key that quits the game, as hotkey_help's: a first press warns, and a second within 3 seconds quits
+setting TV mode shortcut
+    key hotkey_tv_mode
+    text 64
+    default Ctrl+D
+    label TV mode
+    set hotkey_set
+    help The key, as hotkey_help's, that steps the TV mode round On, Off and Auto while the game runs, as the game's
+    help menu's TV mode row does: for this run, docked keeps the .ini's choice
 
 table g_network_ini
 setting Network
@@ -1205,12 +1448,43 @@ setting Shader captures
     help (snx-shaderc's corpus)
 setting Vulkan validation layer
     key vk_validation
-    int 0 1
+    int 0 2
     default 0
     startup
-    words Off|On
+    words Off|On|GPU-assisted
     help 1 = the Vulkan validation layer (VK_LAYER_KHRONOS_validation, the Vulkan SDK's) checks every Vulkan call and
-    help logs what it finds. It slows the game down a lot, and a missing layer is only a warning
+    help logs what it finds. It slows the game down a lot, and a missing layer is only a warning. 2 = also GPU-assisted
+    help validation, which finds out-of-bounds and unwritten descriptor accesses in shaders, and is slower again
+setting Vulkan pipeline cache
+    key vk_pipeline_cache
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = the GPU driver's compiled pipelines are kept between runs (shader_cache/vk_pipelines.bin). 0 = they are
+    help neither read nor written: every pipeline is compiled again, as in a first run, to measure that
+setting GPU mirror past limit
+    key vk_mirror_past_limit
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = the GPU mirror of guest memory, where an Ounce game's programs read and write their storage, is made even
+    help where it is bigger than the device's maxBufferSize, as feat/ounce makes it: RADV (4 GiB) makes and runs it,
+    help though the validation layer calls it invalid. 0 = only where it fits; elsewhere the storage results land
+    help through the CPU, several times slower in one game. With vk_validation on it is made only where it fits,
+    help as the layer would report it. Temporary, to compare
+setting Vulkan API
+    label Vulkan version
+    key vk_api
+    text 8
+    default auto
+    startup
+    words auto=Auto|1.2=1.2
+    help The Vulkan version the renderer runs at. auto = the device's, up to 1.3: a device with only 1.2 runs the 1.2
+    help way where it has the extensions 1.3 took in. 1.2 = the 1.2 way on a 1.3 device too, to test it: the 1.3
+    help features from those extensions, shaders in SPIR-V 1.5, no Vulkan Video decode. Any other value stops the game,
+    help saying so
 setting Native ASTC
     key native_astc
     int 0 1
@@ -1239,6 +1513,16 @@ setting Native ETC2
     help 1 = ETC2 and EAC textures are sampled as the game's blocks where the GPU samples ETC2 (most phone and tablet
     help GPUs), in a quarter to an eighth of the memory. 0 = they are decoded on the GPU, as they are on GPUs without
     help ETC2 (most desktop ones), to compare the two. On such a GPU 1 is a warning at start
+setting CPU extensions
+    key cpu_extensions
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    recompile
+    help Experimental: decode LSE atomics, RCpc loads and PAuth branches and signing instructions with authentication disabled by the
+    help emulated system controls. No pointer authentication protection is provided. This is not a complete
+    help newer-console CPU profile. Set the same value for recompilation and each run.
 setting SLP vectorizer
     key slp_vectorizer
     int 0 1
@@ -1260,6 +1544,17 @@ setting FPSR flags
     help invalid, and the saturation flag QC) as the console raises them, which costs every such operation a test of
     help its result. 0 = only the results are the console's: a game that never reads FPSR (few do) runs its floating
     help point and saturating arithmetic faster. It applies to the next recompile, and to the JIT's next run
+setting ABI contract
+    key abi_contract
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    recompile
+    help 1 = the game's calls follow the AArch64 procedure call standard, so the recompiler keeps the callee-saved
+    help registers in their host locations across a call and does not store the caller-saved ones that are dead
+    help after it. A checking mode in tests reports a function that does not preserve them. It applies to the next
+    help recompile, and to the JIT's next run
 setting Volatile load/stores
     key volatile_memory
     int 0 1
@@ -1323,22 +1618,33 @@ setting Write tracking
     default 0
     startup
     words Auto|Protection|Off
-    help How the runtime finds the guest pages written since the caches last looked (docs/ARCHITECTURE.md). 0 = the
+    help How the runtime finds the guest pages written since the caches last looked (docs/dev/architecture.md). 0 = the
     help host's own: userfaultfd's write protection on Linux 6.7 and later, the reservation's write watch on Windows,
     help page protection on the other hosts. 1 = page protection and the fault handler, as macOS, FreeBSD, Android
     help and older Linux track (not on Windows, which says so at start). 2 = none: the caches compare guest memory's
     help contents, to measure and test that path
+setting Write tracking hot pages
+    key write_tracking_hot
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = with page protection (write_tracking=1, or the host's own on macOS, iOS, FreeBSD, Android and Linux
+    help before 6.7), a page the scans find written twice in a row stays writable, without its fault, and reads as
+    help written at each scan, for 32 scans; then it is protected again. A render target protects its pages again
+    help before each baseline, so its write-back keeps the GPU's pixels. 0 = every written page is protected again at
+    help each scan. Nothing where userfaultfd or Windows' write watch tracks the writes, which say so at start
 setting Memory traps
     key memory_traps
     int 0 2
     default 0
     startup
     words Auto|Protection|Off
-    help How the runtime traps guest memory the GPU owns until the CPU touches it (docs/GPU_OWNERSHIP.md). 0 =
-    help userfaultfd's minor faults where Linux has them, else page protection; none yet on Windows, macOS and
-    help FreeBSD. 1 = page protection and the fault handler, as Android and Linux before 5.13 trap (Linux and Android
-    help only: elsewhere it says so at start). 2 = none: a GPU result lands in guest memory at its fence, to measure
-    help and test that path
+    help How the runtime traps guest memory the GPU owns until the CPU touches it (docs/layers/gpu/ownership.md). 0 =
+    help userfaultfd's minor faults where Linux has them, else page protection, which Windows uses with an exception
+    help handler; none yet on macOS and FreeBSD. 1 = page protection and the fault handler, as Android, Linux before
+    help 5.13 and Windows trap (Linux, Android and Windows only: elsewhere it says so at start). 2 = none: a GPU result
+    help lands in guest memory at its fence, to measure and test that path
 setting Host page size
     key host_page
     int 0 1048576
@@ -1346,16 +1652,28 @@ setting Host page size
     startup
     help The page size the runtime works in, in bytes: a power of two larger than the host's own, up to 1 MiB.
     help 16384 or 65536 run as a host with 16 or 64 KiB pages does (views copy, a host page holds several guest
-    help pages: docs/PPC64.md). 0 = the host's own. Any other value runs with the host's own, said at start
+    help pages: docs/hosts/ppc64.md). 0 = the host's own. Any other value runs with the host's own, said at start
+setting NCE foreign scan
+    label NCE address scan
+    key nce_foreign_scan
+    int 0 3600
+    default 0
+    startup
+    words Off|# s
+    help Under NCE, the seconds between two looks at the game's addresses for what of the host's process is not the
+    help game's (another owner's mapping over its memory, a run nothing maps), 1 to 3600, each new finding logged once.
+    help 0 = off: only as the game's code starts and in a crash report. Each look reads /proc/self/maps, a few
+    help milliseconds
 setting GPU page check
     key gpu_page_check
     int 0 1
     default 0
     startup
     words Off|On
-    help 1 = the GPU's written pages (gpu/writes.c) and the renderer's pending results (gpu/vk/pending_pages.c), which
-    help the runtime counts by GPU page, are also counted by guest address, and each lookup translates its range
-    help through the GMMU too: the log warns of each write or result only that finds. Slow: for checking those tables
+    help 1 = the GPU's written pages (gpu/maxwell/write_pages.c) and the renderer's pending results
+    help (gpu/vk/pending_pages.c), which the runtime counts by GPU page, are also counted by guest address, and each
+    help lookup translates its range through the GMMU too: the log warns of each write or result only that finds. Slow:
+    help for checking those tables
 setting Draw state check
     key draw_state_check
     int 0 1
@@ -1395,7 +1713,7 @@ setting Hook families verified
     startup
     help The families of hooks whose pure hooks (hle/hook/hooks.hook's pure, such as libc's memcpy) are checked on
     help every call: the function's own code runs on copies of the memory it writes, then the handler on the game's,
-    help and the log names each call whose result, registers or bytes differ (docs/HOOKS.md). Slow: for checking a
+    help and the log names each call whose result, registers or bytes differ (docs/platforms/nx/hooks.md). Slow: for checking a
     help hook, never for playing. Empty: none
 setting Shader corpus
     key shader_corpus
@@ -1404,6 +1722,14 @@ setting Shader corpus
     startup
     help A folder that keeps each translated shader for snx-shaderc (gpu/shader/corpus.c). With it every shader is
     help translated, and none is kept for the next run. Empty: none, or captures/shaders with Shader captures
+setting SM86 dump
+    key sm86_dump
+    text 1024
+    default ""
+    startup
+    help A folder that keeps the bytes of each Ounce program (SM86) the translator refuses, and of each block of
+    help shader memory with no whole program in it, for tools/snx_sm86.c (the game's own code: keep it local). Empty:
+    help none
 setting GPU trace target
     key gpu_trace_target
     text 64
@@ -1418,6 +1744,15 @@ setting GPU profile
     startup
     words Off|On
     help 1 = the GPU's time per rendering pass, summed per target and logged every 10 seconds (Vulkan timestamps)
+setting GPU checkpoints
+    key vk_checkpoints
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = records what the GPU is doing as it goes (VK_NV_device_diagnostic_checkpoints), and when the device is
+    help lost logs the work each queue reached. Where the driver has no such extension it is only a warning. Off, the
+    help device is made without it, so a RenderDoc capture also replays on a driver that lacks it
 setting Guest memory
     key vk_memory
     int 0 2
@@ -1425,11 +1760,12 @@ setting Guest memory
     startup
     words Auto|Copy|UMA
     help How the GPU reads and writes guest buffers (vertices, indices, storage, the engines' results;
-    help docs/GPU_OWNERSHIP.md). 1 = copied into the renderer's buffers when they change, and back. 2 = read and written
+    help docs/layers/gpu/ownership.md). 1 = copied into the renderer's buffers when they change, and back. 2 = read and written
     help where they are in guest memory (VK_EXT_external_memory_host; on Android without it, guest memory moves into
     help AHardwareBuffers), as the console's GPU does: for a GPU that shares system memory. On a discrete GPU it goes
     help across the bus, which is slow, but it shows that the path is correct. 0 = 2 on a GPU that shares system memory,
-    help but never the moves into AHardwareBuffers, else 1
+    help but never the moves into AHardwareBuffers, else 1. A 3DS game takes it too, for the board's RAM: 1 = the GPU
+    help works on a copy of it in its own memory, 2 = on the RAM in place (docs/platforms/3ds/README.md)
 setting Buffer copy stats
     key vk_buffer_stats
     int 0 1
@@ -1447,14 +1783,17 @@ setting NVN storage ordering
     help Deferred records the ordering requirement and emits a Vulkan barrier at the next dependent buffer use.
     help 0 keeps conservative per-draw dependencies for comparisons or command recordings from older builds.
 setting Descriptor buffers
-    key vk_descriptors
-    int 0 1
-    default 0
+    key vk_descriptors_mode
+    int 0 3
+    default 3
     startup
-    words Sets|Buffers
-    help 1 = graphics descriptors use addressable Vulkan buffers when supported, with no descriptor-set allocations.
-    help Compute keeps its own descriptor pools. It also skips the guest's fragment barriers, which the tracking
-    help of targets and buffers orders. 0 = descriptor sets for graphics too, and every fragment barrier
+    words Sets|Buffers|Heaps|Automatic
+    help 3, Automatic, is 2 on a GPU that shares the system's memory (an integrated one, a phone's) and 0 on one with
+    help memory of its own. 2: graphics descriptors in heaps where the device has them, else buffers, else sets.
+    help 1 uses descriptor buffers where supported, else sets. A heap draw whose resource cannot be encoded uses
+    help buffers or sets. Compute keeps its own descriptor pools. With buffers or heaps in use, the guest's fragment
+    help barriers are skipped, which the tracking of targets and buffers orders. 0 = descriptor sets for graphics
+    help too, and every fragment barrier
 setting Vulkan recording thread
     key vk_record
     int 0 1
@@ -1488,8 +1827,9 @@ setting RenderDoc captures
     text 1024
     default ""
     startup
-    help The path's stem of RenderDoc captures (RenderDoc's library is loaded before the Vulkan instance), of the
-    help presents RenderDoc frames names. Empty: RenderDoc isn't loaded
+    help The path's stem of RenderDoc captures (RenderDoc's library is loaded before the Vulkan instance): the capture
+    help key's (hotkey_capture) and the game's menu's of the next frame, and the presents RenderDoc frames names. Empty:
+    help RenderDoc isn't loaded, and a game RenderDoc's program started captures where that program says
 setting RenderDoc frames
     key renderdoc_frames
     text 512
@@ -1577,6 +1917,23 @@ setting Script
     once
     set unattended_script_set
     help The scripted input: when:buttons, comma between, when in ms or a present's number and f (300f)
+setting Input record
+    key input_record
+    int 0 9
+    default 0
+    once
+    set unattended_record_set
+    help The game's slot player 1's input is recorded to as it runs, 1 to 9, 0 for none: tas/<id>.<slot>.snxtas in
+    help the game's folder, replaced, a line frame:buttons:lx,ly,rx,ry each present the input changed (frame the
+    help presents since the game's start, buttons in hex as the script's)
+setting Input replay
+    key input_replay
+    int 0 9
+    default 0
+    once
+    set unattended_replay_set
+    help The game's slot whose recording is played as player 1's input present by present, 1 to 9, 0 for none:
+    help neutral before its first line, the controls again at the present after its last line's
 setting Keyboard text
     key swkbd_text
     text 2004
@@ -1747,7 +2104,7 @@ setting Vita lockstep
     default -1
     words Off|#
     help From this import call on (0 = the first), every instruction group of the Vita game also runs in Unicorn, and
-    help the first difference in registers, flags or written memory stops the run with both states (docs/VITA.md).
+    help the first difference in registers, flags or written memory stops the run with both states (docs/platforms/vita/README.md).
     help Only in a build configured with -DSNX_VITA_LOCKSTEP=ON: another build says so at start. -1 = off
 setting Vita lockstep steps
     key vita_lockstep_steps
@@ -1757,14 +2114,91 @@ setting Vita lockstep steps
     help With vita_lockstep, how many instruction groups are compared before the game runs on without Unicorn.
     help 0 = no limit
 
+# ---- the Vulkan extensions ----
+
+# One setting per Vulkan extension the Switch's renderer can use (gpu/vk/device.c), auto by default: ScarletNX decides
+# whether to use it (gpu/vk/extension_bans.c, by the extension bans), and the driver says whether it is there.
+# settingsgen checks each against the Khronos registry and makes its key, the name in lowercase, and help
+table g_vk_extensions_ini vulkan
+setting @VK_ANDROID_external_memory_android_hardware_buffer
+setting @VK_EXT_attachment_feedback_loop_dynamic_state
+setting @VK_EXT_attachment_feedback_loop_layout
+setting @VK_EXT_blend_operation_advanced
+setting @VK_EXT_calibrated_timestamps
+setting @VK_EXT_conditional_rendering
+setting @VK_EXT_conservative_rasterization
+setting @VK_EXT_custom_border_color
+setting @VK_EXT_depth_clip_control
+setting @VK_EXT_depth_range_unrestricted
+setting @VK_EXT_descriptor_buffer
+setting @VK_EXT_descriptor_heap
+setting @VK_EXT_device_fault
+setting @VK_EXT_extended_dynamic_state
+setting @VK_EXT_extended_dynamic_state2
+setting @VK_EXT_extended_dynamic_state3
+setting @VK_EXT_external_memory_dma_buf
+setting @VK_EXT_external_memory_host
+setting @VK_EXT_fragment_shader_interlock
+setting @VK_EXT_graphics_pipeline_library
+setting @VK_EXT_index_type_uint8
+setting @VK_EXT_load_store_op_none
+setting @VK_EXT_map_memory_placed
+setting @VK_EXT_memory_budget
+setting @VK_EXT_mesh_shader
+setting @VK_EXT_pipeline_creation_feedback
+setting @VK_EXT_pipeline_robustness
+setting @VK_EXT_post_depth_coverage
+setting @VK_EXT_present_timing
+setting @VK_EXT_primitive_topology_list_restart
+setting @VK_EXT_provoking_vertex
+setting @VK_EXT_robustness2
+setting @VK_EXT_sample_locations
+setting @VK_EXT_shader_atomic_float
+setting @VK_EXT_shader_demote_to_helper_invocation
+setting @VK_EXT_transform_feedback
+setting @VK_EXT_vertex_attribute_divisor
+setting @VK_EXT_vertex_input_dynamic_state
+setting @VK_GOOGLE_display_timing
+setting @VK_KHR_calibrated_timestamps
+setting @VK_KHR_cooperative_matrix
+setting @VK_KHR_dynamic_rendering
+setting @VK_KHR_dynamic_rendering_local_read
+setting @VK_KHR_extended_flags
+setting @VK_KHR_external_memory_fd
+setting @VK_KHR_format_feature_flags2
+setting @VK_KHR_index_type_uint8
+setting @VK_KHR_load_store_op_none
+setting @VK_KHR_maintenance4
+setting @VK_KHR_maintenance5
+setting @VK_KHR_maintenance8
+setting @VK_KHR_map_memory2
+setting @VK_KHR_pipeline_library
+setting @VK_KHR_portability_subset
+setting @VK_KHR_present_id
+setting @VK_KHR_present_id2
+setting @VK_KHR_present_wait
+setting @VK_KHR_present_wait2
+setting @VK_KHR_shader_clock
+setting @VK_KHR_shader_maximal_reconvergence
+setting @VK_KHR_swapchain
+setting @VK_KHR_synchronization2
+setting @VK_KHR_video_decode_h264
+setting @VK_KHR_video_decode_queue
+setting @VK_KHR_video_queue
+setting @VK_NV_device_diagnostic_checkpoints
+setting @VK_NV_fragment_coverage_to_color
+setting @VK_NV_framebuffer_mixed_samples
+setting @VK_VALVE_shader_mixed_float_dot_product
+
 section Game: g_game_ini
 section Display: g_display_ini
-section Graphics: g_graphics_ini
+section Graphics: g_graphics_ini, g_vk_extensions_ini/Vulkan Extensions
 section 3DS: g_ctr_display_ini
 section Performance: g_performance_ini
 section On-screen controls: g_vpad_ini, g_backend_ini, g_vpad_shown_ini/Buttons    backend
 section Controllers: g_gamepad_ini, g_gamepad_map_ini/Button map, g_gamepad_players_ini/Player    backend
 section Keyboard and mouse: g_kbm_ini    backend
+section Shortcuts: g_hotkeys_ini    backend
 section Network: g_network_ini
 section User: g_user_ini
 section Debug: g_debug_ini
@@ -1794,6 +2228,11 @@ setting Extract game container
     default off
     words on=On
     help Extract a dump's ExeFS and RomFS into its game's folder. Off, the game reads them from the dump
+setting Java home
+    key java_home
+    text 192
+    help The JDK, 21 or later, that Android apps run on: the folder that holds its lib/server (bin/server on Windows).
+    help Empty = the one the build found. Set, the launcher gives it to scarletnx-android as --java-home
 # SNX_TRACY_BEGIN
 setting Tracy capture
     key tracy_capture

@@ -47,7 +47,7 @@ there are two ways to play with friends:
   this uses GRID0+'s servers, not Nintendo's, and needs GRID0+'s game patches compiled in.
 
 LAN and GRID0+ are separate options, you don't need a GRID0+ account just to use LAN.
-[networking details here](docs/NETWORKING.md).
+[networking details here](docs/platforms/nx/networking.md).
 
 ## Where it's at
 
@@ -70,7 +70,7 @@ want to build it yourself? these are the package scripts. `.github/workflows/rel
 | Linux | `scripts/package-linux.sh` (`scripts/linux-build-deps.sh` installs what it needs on Ubuntu 22.04) | Linux x86_64 |
 
 Windows and Linux use the [Qt launcher](src/launcher-qt/README.md), macOS uses the
-[SwiftUI launcher](src/launcher/README.md). more build details are in [docs/BUILD.md](docs/BUILD.md).
+[SwiftUI launcher](src/launcher/README.md). more build details are in [docs/BUILD.md](docs/dev/build.md).
 
 ## Playing from the checkout on a Mac
 
@@ -113,7 +113,7 @@ the GPU's commands and shaders to Vulkan (through MoltenVK on macOS).
 
 inkypaint builds on that for Splatoon 3 specifically, with the rendering fixes, launcher, display support, and
 GRID0+ integration. the other console and Linux ABI drivers from upstream aren't part of this fork.
-there's more on the internals in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+there's more on the internals in [docs/ARCHITECTURE.md](docs/dev/architecture.md).
 
 ## License
 

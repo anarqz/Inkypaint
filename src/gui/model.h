@@ -15,6 +15,7 @@ enum {
     GUI_3DS,
     GUI_VITA,
     GUI_GBA,
+    GUI_ANDROID, /* an app's .apk, .xapk or .apks, run as it is by scarletnx-android */
     GUI_KEYS,
     GUI_SETTINGS, /* the game's .ini settings, the launcher's own for the runs and its App: settings.h */
     GUI_LOG,      /* the logs in one file, for a bug report: a phone has no terminal to copy them from */
@@ -38,6 +39,31 @@ typedef struct {
 /* what a key on the menu asks of the GUI: nothing more, the Settings or the logs shared */
 typedef enum { GUI_MENU_STAY, GUI_MENU_SETTINGS, GUI_MENU_LOG, GUI_MENU_FOLDERS } GuiMenuDo;
 GuiMenuDo gui_menu_key(GuiMenu* menu, GuiKey key);
+/* How the menu runs a load's driver (main.c's find_driver and the argv of launch), by where a platform keeps them */
+typedef enum {
+    /* a computer's, and iOS's: each driver a program of its own name beside the menu or on PATH (a link to scarletnx);
+       on Windows, which has no links, the program the menu is part of, with the driver's name first, where it has it */
+    GUI_DRIVERS_PROGRAMS,
+    /* Android's app: libscarletnx-run.so, as the libraries folder takes lib*.so alone, runs libscarletnx.so (every
+       driver its build has, src/multicall), the driver's name first but for the Switch's, its name for any other */
+    GUI_DRIVERS_APP,
+} GuiDriversWay;
+typedef struct {
+    const char* file;  /* the program, looked for in the drivers' folder then on PATH; NULL: the menu's own (self) */
+    const char* first; /* the driver's name, the program's first argument (src/multicall); NULL: the program is it */
+} GuiDriverRun;
+/* the name src/multicall knows item's driver by (scarletnx-switch, scarletnx-3ds...); NULL for an item that is no load */
+const char* gui_driver_name(int item);
+/* the loads whose driver a program has, a bit an item (1u << GUI_3DS), from the drivers' names a space apart, as the
+   build lists them; a name no load runs adds none */
+unsigned gui_drivers_held(const char* names);
+/* How item's driver runs, the way's way: self, whether the menu is part of a program that runs drivers; held, the
+   loads whose driver that program has (gui_drivers_held). False, with run's members NULL, for an item that is no load
+   and, in the app, for a driver its build has not */
+bool gui_driver_run(GuiDriversWay way, int item, bool self, unsigned held, GuiDriverRun* run);
+/* why item's driver does not run when the app's build has not got it, into out: load is the item's text, translated,
+   and file the name of one dropped or picked that opens with it, NULL for none */
+void gui_driver_absent(int item, const char* load, const char* file, char* out, size_t size);
 /* The menu's questions, one box for all (main.c's render_ask): shown or not, which one, the choice in focus (the first
    stays first: it keeps things as they are), and whether its second choice takes a second press */
 enum { GUI_CONFIRM_KEEP, GUI_CONFIRM_ABORT };
@@ -59,7 +85,8 @@ typedef enum {
     GUI_ASK_CLOSE,  /* the window closed while a run goes: it ends with the menu */
     GUI_ASK_MADE,   /* a dump, package or ROM a game was made from already: play the game, or recompile it */
     GUI_ASK_DRIVER, /* a GPU driver package removed (Settings > App > GPU Drivers) */
-    GUI_ASK_ERROR   /* a failure of the system's, said whole (main.c's say_failure): OK alone, which closes it */
+    GUI_ASK_CRASH,  /* edenprobe's crash list cleared (GPU Drivers' Clear Crash List) */
+    GUI_ASK_ERROR   /* a failure of the system's, or Run edenprobe's counts, said whole: OK alone, which closes it */
 } GuiAsk;
 typedef struct {
     bool shown;
@@ -77,8 +104,9 @@ typedef enum { GUI_CHOICE_STAY, GUI_CHOICE_TAKE, GUI_CHOICE_BACK } GuiChoiceDo;
 GuiChoiceDo gui_choice_key(GuiChoice* choice, GuiKey key);
 /* The setup's first step, Appearance: Language, Theme and UI scale a row each, as Settings > App has them, the Side
    panel, and Games' View and Icon size as its View box has them, then Next under them. Up and Down move round them all;
-   Left and Right change a row's value a step either way, UI scale's open its dialog; Select steps a row's value on and
-   opens UI scale's dialog, as Settings > App's Enter does, and goes on from Next; Cancel goes back */
+   Left and Right change a row's value a step either way, UI scale's open its dialog; Select steps a row's value on,
+   opens the box of themes on Theme and UI scale's dialog on UI scale, as Settings > App's Enter does, and goes on from
+   Next; Cancel goes back */
 enum {
     GUI_APPEARANCE_LANGUAGE,
     GUI_APPEARANCE_THEME,
@@ -93,6 +121,7 @@ typedef enum {
     GUI_APPEARANCE_STAY,
     GUI_APPEARANCE_CHANGE, /* the row's value, *step (-1 or 1) away */
     GUI_APPEARANCE_SIZES,  /* UI scale's dialog opened */
+    GUI_APPEARANCE_THEMES, /* the box of themes opened */
     GUI_APPEARANCE_ON,     /* the next step */
     GUI_APPEARANCE_BACK
 } GuiAppearanceDo;

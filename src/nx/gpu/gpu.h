@@ -4,6 +4,7 @@
    and its GPU thread, and the structures the 2D engine and VIC hand the renderer */
 #ifndef SNX_GPU_H
 #define SNX_GPU_H
+#include "nx/gpu/texture/pixel_format.h"
 #include "common/cpu/aarch64/cpu.h"
 #include "nx/gpu/pushbuffer.h"
 #include "nx/gpu/draw_state.h"
@@ -25,24 +26,24 @@ int gpu_class_known(u32 cls);
 /* The macro engine (mme.c) of a channel, kept between steps: a method a macro sends can make the stream wait
    (gpu_park), and the macro goes on from here (mme_resume) once the wait ends */
 typedef struct {
-    u32 regs[8];     /* r0 reads as 0 */
-    u32 carry;       /* of the last add or subtract */
-    u32 method;      /* where the next send goes */
-    u32 incr;        /* how far the method moves after a send */
-    u32 pc;          /* the next instruction, a word index into the channel's macro memory */
-    u32 target;      /* where a taken branch goes once its delay slot has run */
-    u32 np, next;    /* the parameters of the call (in the channel's mme_params) and the next one to fetch */
-    u32 steps;       /* instructions run in this call, against a macro that never ends */
-    int running;     /* a call started and not ended: a wait stopped it */
-    int branch;      /* a branch was taken: after the next instruction, its delay slot, pc becomes target */
-    int slot;        /* the next instruction is a delay slot, whose exit bit doesn't count */
-    int exiting;     /* the call ends after the next instruction, the exit's delay slot */
+    u32 regs[8];  /* r0 reads as 0 */
+    u32 carry;    /* of the last add or subtract */
+    u32 method;   /* where the next send goes */
+    u32 incr;     /* how far the method moves after a send */
+    u32 pc;       /* the next instruction, a word index into the channel's macro memory */
+    u32 target;   /* where a taken branch goes once its delay slot has run */
+    u32 np, next; /* the parameters of the call (in the channel's mme_params) and the next one to fetch */
+    u32 steps;    /* instructions run in this call, against a macro that never ends */
+    int running;  /* a call started and not ended: a wait stopped it */
+    int branch;   /* a branch was taken: after the next instruction, its delay slot, pc becomes target */
+    int slot;     /* the next instruction is a delay slot, whose exit bit doesn't count */
+    int exiting;  /* the call ends after the next instruction, the exit's delay slot */
 } GpuMme;
 
 /* Inline-to-memory (Eden's engine_upload.h): the methods at 0x60-0x6D of the 3D, compute and inline-to-memory
    classes (maxwell/inline_to_memory_regs.h). A launch (exec_upload, i2m_launch) latches the registers' destination,
    and the data words (data_upload, i2m_data) fill the buffer; the last byte writes it to memory */
-typedef struct { /* Eden's Upload::Registers, as the launch found them */
+typedef struct {                    /* Eden's Upload::Registers, as the launch found them */
     u32 line_length_in, line_count; /* bytes a line, and lines */
     struct {
         u64 address;
@@ -62,13 +63,13 @@ typedef struct { /* Eden's Upload::State */
 } GpuI2m;
 
 /* The register files a channel keeps of each engine, by method index (byte offset / 4) */
-#define GPU_ENGINE_METHODS 0x1000 /* a command header's 12-bit method (pushbuffer.h) reaches all of them */
-#define PULLER_NUM_REGS PULLER_NON_PULLER_METHODS /* Eden's Puller::Regs::NUM_REGS */
-#define MAXWELL3D_NUM_REGS 0xE00 /* Eden's Maxwell3D::Regs::NUM_REGS: the registers, and the macro calls above */
+#define GPU_ENGINE_METHODS     0x1000 /* a command header's 12-bit method (pushbuffer.h) reaches all of them */
+#define PULLER_NUM_REGS        PULLER_NON_PULLER_METHODS /* Eden's Puller::Regs::NUM_REGS */
+#define MAXWELL3D_NUM_REGS     0xE00 /* Eden's Maxwell3D::Regs::NUM_REGS: the registers, and the macro calls above */
 #define KEPLER_COMPUTE_METHODS GPU_ENGINE_METHODS /* Eden's NUM_REGS is 0xCF8: compute_method takes all 12 bits */
-#define FERMI2D_METHODS 0x400 /* the 2D engine's methods kept (Eden's Fermi2D::Regs::NUM_REGS is 0x258) */
-#define MAXWELL_DMA_METHODS 0x200 /* the copy engine's methods kept (its registers end below 0x1D0) */
-#define KEPLER_I2M_METHODS 0x80   /* the inline-to-memory class's (Eden's KeplerMemory::Regs::NUM_REGS is 0x7F) */
+#define FERMI2D_METHODS        0x400 /* the 2D engine's methods kept (Eden's Fermi2D::Regs::NUM_REGS is 0x258) */
+#define MAXWELL_DMA_METHODS    0x200 /* the copy engine's methods kept (its registers end below 0x1D0) */
+#define KEPLER_I2M_METHODS     0x80  /* the inline-to-memory class's (Eden's KeplerMemory::Regs::NUM_REGS is 0x7F) */
 #define GPU_CHANNELS 128 /* channels, one per syncpoint id: nvdrv hands out ids below 128 (NvRmStream's tables) */
 
 /* Groups of the 3D engine's registers, a bit each in GpuChannel.r3d_dirty: maxwell3d_method sets a group's bit when
@@ -119,8 +120,8 @@ typedef struct GpuChannel {
     u32 r3d_dirty;
     DsState ds; /* what a draw reads of the registers, for the renderer (maxwell/draw_state.c mx_draw_state_sync) */
     u32 r3d_shadow[MAXWELL3D_NUM_REGS]; /* the MME shadow RAM (SET_MME_SHADOW_RAM_CONTROL, 3D 0x49) */
-    u32 shadow_mode;       /* 0 or 1 track, 2 passthrough, 3 replay */
-    u32 rcomp[KEPLER_COMPUTE_METHODS]; /* compute's (maxwell/kepler_compute_regs.h) */
+    u32 shadow_mode;                    /* 0 or 1 track, 2 passthrough, 3 replay */
+    u32 rcomp[KEPLER_COMPUTE_METHODS];  /* compute's (maxwell/kepler_compute_regs.h) */
     u32 r2d[FERMI2D_METHODS];
     u32 rdma[MAXWELL_DMA_METHODS];
     u32 ri2m[KEPLER_I2M_METHODS];
@@ -149,7 +150,7 @@ typedef struct GpuChannel {
     /* counter reports (3D 0x6C3 operation 2): g_draws at each selector's last reset, and the selectors reset */
     u64 counter_base[32];
     u32 counter_reset;
-    u32 instance_count; /* the instance the next draw is: BEGIN's next-instance bit and the SUBSEQUENT methods count */
+    u32 instance_count;  /* the instance the next draw is: BEGIN's next-instance bit and the SUBSEQUENT methods count */
     u32* inline_indices; /* the 3D inline index methods' indices, widened to u32 (host numbers), until END draws them */
     u32 inline_n, inline_cap;
     /* the copy engine's launches of the job running: a submission-time copy of a linear source belongs to one */
@@ -177,7 +178,6 @@ enum {
 typedef struct {
     GpuChannel* chan[GPU_CHANNELS]; /* by syncpoint id */
     int nchan;
-    int gob_switch2; /* block linear surfaces in Switch 2's GOB order (texture/blocklinear.h), set at startup */
 } GpuState;
 extern GpuState g_gpu;
 
@@ -224,6 +224,9 @@ typedef struct NvdecPic {
     u64 luma, chroma, ext_y, ext_c;
     u32 pitch_y, pitch_c, surf_h, bh;
     const void* hw;
+    /* the surfaces are NV12 rows pitch_y and pitch_c bytes apart (the Ounce's video images), not block linear: bh and
+       surf_h aren't read */
+    int pitch_linear;
 } NvdecPic;
 /* A launch of the DMA copy engine (maxwell/dma.c), for the renderer, which does it on the GPU: lines of width
    elements from src to dst, each side pitch linear (rows pitch bytes apart from addr) or block linear (a surface wb
@@ -261,7 +264,10 @@ typedef struct {
    bpp is the source's pixel, sn * sb bytes. texconv.glsl's TC_BLIT_FLOAT takes it as it is */
 #define GPU_BLIT_FLOAT(sn, sb, dn, db, sx) ((sn) | (sb) << 4 | (dn) << 8 | (db) << 12 | (u32)(sx) << 16)
 /* the bytes of a blit's destination pixel */
-#define GPU_BLIT_DST_BPP(b)                ((b)->fmt ? ((b)->fmt >> 8 & 15) * ((b)->fmt >> 12 & 15) : (b)->bpp)
+#define GPU_BLIT_DST_BPP(b)                                                                                            \
+    (((b)->fmt & GPU_BLIT_CONVERT_BIT) ? GPU_PIXEL_BYTES((b)->fmt >> 16)                                               \
+     : (b)->fmt                        ? ((b)->fmt >> 8 & 15) * ((b)->fmt >> 12 & 15)                                  \
+                                       : (b)->bpp)
 
 /* ---- gpu.c: guest memory through the GPU's address space. A read lands the renderer's pending results over the
    range first, a write lets it land what would overwrite the write later, and records the write (gpu_mem_written).
@@ -346,12 +352,15 @@ void dma_snap_staged_free(DmaStaged* d);
    address and by the guest pages behind them */
 void gpu_mem_written(u64 gva, u64 size);
 void gpu_mem_written_shader(u64 gva, u64 size); /* a shader's result landing in guest memory */
+/* the GPU's pages [gva, gva + size) map other guest memory now (nvdrv.c's mapping changes): they alone read as
+   written, as no guest byte changed */
+void gpu_mem_remapped(u64 gva, u64 size);
 /* guest CPU bytes [cpu, cpu + size) written by an engine that doesn't go through the GPU's address space (VIC's
    picture, published over them, memory/own.c): what is built from them checks them again */
 void gpu_mem_written_cpu(u64 cpu, u64 size);
 /* fn(cpu, n) for each run of guest memory that a GPU-side write above changes (gpu/vk/uma.c's hazard count) */
 void gpu_set_write_watch(void (*fn)(u64 cpu, u64 n));
-u64 gpu_mem_generation(void);                   /* the last generation fully published */
+u64 gpu_mem_generation(void);   /* the last generation fully published */
 void gpu_mem_written_all(void); /* a save state's load: every page written, after anything asked before */
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz); /* a GPU-side write after since touched [a, a + sz) */
 /* fn(ctx, at, n) for each run of [a, a + sz) on the GPU pages a GPU-side write after since touched, in order: what
@@ -371,6 +380,9 @@ void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans);
 void gpu_call_early(void (*fn)(void*), void* arg); /* gpu_call ahead of the queued jobs and calls (gpu.c) */
 /* on the GPU thread, inside a call's long stream: the early calls queued, run now (gpu.c) */
 void gpu_run_early(void);
+/* Cooperative calls return 0 while waiting and 1 when complete. A lane's calls stay ordered; other lanes and
+   ordinary calls can run while it waits. The callback owns its resume cursor. Lane is in [0,63]. */
+void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane);
 /* a verify channel with its id (from GPU_VERIFY_ID), reset as a new channel is, and freed; and a word of its stream,
    decoded at once: its 3D engine's methods only, the puller's binds, and the 3D engine's held constants and draw
    flushed before any other engine's method, as method_call does. On the GPU thread */
@@ -391,6 +403,9 @@ void gpu_park(GpuChannel* ch, u32 kind, u64 addr, u32 val, int geq);
 /* something a parked channel may wait for changed (a syncpoint increment, on the GPU thread or off it): look again.
    Any thread */
 void gpu_kick(void);
+/* the CPU signals what a GPU stream may wait for (an NVN event, a syncpoint increment through nvhost-ctrl): what it
+   wrote before is for the work after the wait to see (renderer.h mem_may_have_changed). Before the signal, any thread */
+void gpu_cpu_signal(void);
 /* a game pause, with no guest thread left to submit: the GPU thread runs what is queued up to now (channels waiting on
    the CPU stay parked), the renderer finishes (Renderer.idle), and the thread waits until gpu_release. 0, or -1 when it
    didn't get there within timeout_ms (and won't stop when it does) */
@@ -410,10 +425,17 @@ extern void (*g_gpu_mem_changed)(u64 cpu_addr, u64 len); /* the renderer's side 
    results overlap (size > 0), and before anything the game can observe (gpu_signal_point, size 0) */
 extern void (*g_gpu_before_write)(u64 gva, u64 size);
 extern int g_gpu_releases; /* the renderer holds releases waiting to happen (renderer.h release_need) */
-/* the renderer's memory lock held across a change of backing. full is for CPU guest pages, whose GPU aliases are
-   unknown: gva and size are then the guest range (size ~0: any of it). GPU address space changes give their GPU
-   range. Begin is taken before the memory manager's own lock */
-extern void (*g_gpu_mapping_begin)(u64 gva, u64 size, int full);
+/* what a change of backing changes (g_gpu_mapping_begin's kind) */
+enum {
+    GPU_MAPPING_GMMU = 0,  /* the GPU address space: gva and size are its GPU range */
+    GPU_MAPPING_GUEST = 1, /* guest pages, whose GPU aliases are unknown: gva and size the guest range (size ~0: any) */
+    /* guest pages as GPU_MAPPING_GUEST, where the change lands or drops GPU-owned memory only on the host pages of
+       [gva, gva + size): one that nothing of the renderer covers waits for no renderer work */
+    GPU_MAPPING_GUEST_ONLY = 2
+};
+/* the renderer's memory lock held across a change of backing, of the kind above. Begin is taken before the memory
+   manager's own lock */
+extern void (*g_gpu_mapping_begin)(u64 gva, u64 size, int kind);
 extern void (*g_gpu_mapping_end)(void);
 
 /* ---- engines.c: the 3D engine's methods and the report semaphores */

@@ -1,22 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "nx/runtime/driver/game_name.h"
+#include "common/utilities/common.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 char* snx_game_title(const char* name, const SnxNpdm* npdm, const char* input) {
-    const char *start, *s;
+    const char* s;
     char *out, *dot;
     size_t n = 0;
     int input_name = 0;
     if (!name && npdm->name[0] && strcmp(npdm->name, "Application")) name = npdm->name;
     if (!name) {
-        start = input;
-        for (s = input; *s; ++s)
-            if (*s == '/' || *s == '\\') start = s + 1;
-        name = start;
+        name = snx_path_leaf(input);
         input_name = 1;
     }
     out = (char*)snx_alloc(strlen(name) + 1);
@@ -36,7 +34,7 @@ char* snx_game_title(const char* name, const SnxNpdm* npdm, const char* input) {
     return out;
 }
 char* snx_game_shown(const char* name, const SnxProgram* program, char* why, size_t why_size) {
-    char shown[0x200];
+    char shown[0x200], text[17];
     SnxU64 id;
     if (why_size) why[0] = 0;
     /* a title ID names the game's files, as the driver names a dump's game read in place; nobody calls it that */
@@ -44,6 +42,13 @@ char* snx_game_shown(const char* name, const SnxProgram* program, char* why, siz
         snx_nacp_name_why(program->nacp, program->nacp_size, shown, sizeof shown, program->nacp ? why : NULL,
                           program->nacp ? why_size : 0))
         return snx_strdup(shown);
+    /* an extracted game's folder is named by whoever extracted it (base, exefs): a game with no name of its own, its
+       control.nacp's or its NPDM's (one other than the SDK's "Application"), shows by its title ID instead, as a dump
+       whose control.nacp gives none */
+    if (!name && program->entry_path && snx_is_dir(program->entry_path) &&
+        (!program->npdm.name[0] || !strcmp(program->npdm.name, "Application")) &&
+        snx_title_text(program->npdm.title_id, text))
+        return snx_strdup(text);
     return snx_game_title(name, &program->npdm, program->entry_path);
 }
 char* snx_game_name(const char* name, const SnxNpdm* npdm, const char* input) {

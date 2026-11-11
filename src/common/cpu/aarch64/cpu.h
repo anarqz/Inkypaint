@@ -33,7 +33,7 @@ typedef double f64;
 /* The version of the contract between a game module and the runtime: this header (the CPU layout, the SNX_FP_*
    numbers), the helpers in cpu_helpers.c, RtAPI and the module descriptor. The recompiler writes it into each
    module and the runtime refuses any other. Bump it for any change of layout or of a helper's results:
-   docs/ARCHITECTURE.md's Module ABI says what changes it, and tests/module_contract.c fails when the layout moves
+   docs/dev/architecture.md's Module ABI says what changes it, and tests/module_contract.c fails when the layout moves
    while it stays.
    7: CPU.poll and RtAPI.poll, read on the backward branches of generated code.
    8: the FP/SIMD emitters and discovery changes.
@@ -489,7 +489,8 @@ SnxFpReply snx_fp_host_compare(u64 a, u64 b, int width, int signal, u32 fpcr);
 SnxFpReply snx_fp_host_minmax(u64 a, u64 b, int width, int minimum, int numeric, u32 fpcr);
 /* a vector's lanes through one of them in one call: desc's nibbles the helper (0 binary, 1 fma x + y * z, 2 unary,
    3 minmax), the width in bytes, the lane count, the operation and minmax's numeric. It touches only the memory of
-   its pointers, and returns FPSR after the lanes (fpsr in, for snx_fp_host_binary's lanes) */
+   its pointers, and returns FPSR after the lanes (fpsr in, for snx_fp_host_binary's lanes). It does not retain the
+   pointers. out may alias x: each lane consumes its input before writing, and the vector path reads all inputs first. */
 u32 snx_fp_host_lanes(void* out, const void* x, const void* y, const void* z, u32 desc, u32 fpcr, u32 fpsr);
 
 /* the same against a CPU structure, for the tests that drive them directly */
@@ -559,7 +560,7 @@ SNX_INLINE void dc_zva(u8* M, u64 a) { memset(MP(a & ~(u64)63), 0, 64); }
    stores stay plain host ones, on x86-64, AArch64 and PowerPC64 hosts alike.
    The monitor is value based: a store-exclusive succeeds when the monitor is armed for the same address and size
    and a compare-and-swap from the value the load read succeeds. It is cleared after each store-exclusive. Status
-   0 is success. Unlike hardware it sees no ABA and ordinary stores don't clear it (docs/DIVERGENCES.md). */
+   0 is success. Unlike hardware it sees no ABA and ordinary stores don't clear it (docs/history/divergences.md). */
 /* Guest memory holds whatever the guest stored last, at any width: the helpers' typed accesses to it go through
    these, which may alias every other access as a char's would, so none is assumed apart from another of a different
    type once the helpers are inlined into each other */
@@ -618,8 +619,8 @@ SNX_INLINE u32 stx(CPU* c, u8* M, u64 a, u32 sz, u64 v) {
     u32 stored = 0;
     /* the size bits and a pair's flag, which a pair's load sets and its store names too: masked off on both sides,
        so a pair (0x13) covers a single (0x03) and a single inside a wider single succeeds */
-    u64 armed = 8ull << (c->excl_size & 3), this = 8ull << (sz & 3);
-    if (c->excl_on && c->excl_addr == a && this <= armed) {
+    u64 armed = 8ull << (c->excl_size & 3), requested = 8ull << (sz & 3);
+    if (c->excl_on && c->excl_addr == a && requested <= armed) {
         if (sz == 0)
             stored = snx_cas8((u8*)MP(a), (u8)c->excl_val, (u8)v);
         else if (sz == 1)

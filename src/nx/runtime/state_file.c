@@ -12,6 +12,7 @@
 #include "nx/runtime/state_file.h"
 #include "common/utilities/endian.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/runtime/platform/tracy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +78,7 @@ static int out(StateWriter* w, const void* p, size_t n);
 static void worker(void* arg) {
     StateWriter* w = (StateWriter*)arg;
     ZSTD_CCtx* z = ZSTD_createCCtx();
+    SNX_THREAD_NAME("state compress");
     if (z) {
         ZSTD_CCtx_setParameter(z, ZSTD_c_compressionLevel, LEVEL);
         ZSTD_CCtx_setParameter(z, ZSTD_c_checksumFlag, 1);
@@ -169,7 +171,7 @@ StateWriter* sw_open(const char* path, const SnxStateHeader* h, const u8* thumb,
     pm_init(&w->lk);
     pc_init(&w->cv);
     {
-        int ids[64], cpus = plat_cpus(ids, 64), i, ok = 1;
+        int cpus = plat_cpu_count(), i, ok = 1;
         w->nworkers = cpus > 1 ? (cpus - 1 < WORKERS ? cpus - 1 : WORKERS) : 1;
         for (i = 0; i < RING; i++) {
             w->ring[i].in = (u8*)malloc(CHUNK);
@@ -275,7 +277,10 @@ int sw_finish(StateWriter* w, char* why, size_t whysize) {
     fclose(w->f);
     w->f = NULL;
     r = plat_replace_file(w->part, w->path);
-    if (r) why_set(why, whysize, "the file can't be moved into place");
+    if (r) {
+        why_set(why, whysize, "the file can't be moved into place");
+        remove(w->part);
+    }
     writer_free(w);
     return r;
 }

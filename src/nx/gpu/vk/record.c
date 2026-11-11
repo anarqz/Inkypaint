@@ -5,12 +5,12 @@
    rec_Cmd* functions copy a command's arguments into a ring, and the recording thread makes the Vulkan call. A
    command buffer is begun, ended and submitted from the ring too, in order with its commands.
 
-   Only the frame's command buffer (vk_cmd) goes through the ring. A command for any other one (compute's, VIC's)
-   is made at once, as are commands while vk_record=0. Whoever adds to the ring holds vk_lock, so there is one
-   producer at a time. A present goes through the ring too, after the submission whose semaphore it waits on. What
-   else has to happen after the queued commands are recorded and submitted waits for the ring to drain
-   (vk_rec_sync): a new command buffer from the frame's pool, a device wait. Waits on the graphics timeline need
-   none, as a timeline value can be waited for before its submission. */
+   Only the frame's command buffers (vk_cmd, and vk_cmd_upload's that runs before it) go through the ring. A command for
+   any other one (compute's, VIC's) is made at once, as are commands while vk_record=0. Whoever adds to the ring holds
+   vk_lock, so there is one producer at a time. A present goes through the ring too, after the submission whose
+   semaphore it waits on. What else has to happen after the queued commands are recorded and submitted waits for the
+   ring to drain (vk_rec_sync): a new command buffer from the frame's pool, a device wait. Waits on the graphics
+   timeline need none, as a timeline value can be waited for before its submission. */
 #include <stdlib.h>
 #include <string.h>
 #include "common/utilities/common.h"
@@ -18,6 +18,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/vk/descriptor_heaps.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/tracy.h"
 
@@ -42,16 +43,16 @@ static u64 g_head;
 static char g_pad0[64];
 static u64 g_tail;
 static char g_pad1[64];
+static u32 g_rec_tid; /* the recording thread's plat_tid: a vk_rec_sync from it waits for no one */
 static int g_sleep; /* the consumer waits on g_cv for more */
 static PMutex g_m;
 static PCond g_cv;
 
-static _Thread_local int t_on_rec; /* this thread is the recording thread */
 
 static void rec_thread(void* arg) {
     u64 tail = 0;
     (void)arg;
-    t_on_rec = 1;
+    __atomic_store_n(&g_rec_tid, plat_tid(), __ATOMIC_RELEASE); /* other threads read it in vk_rec_sync */
     SNX_THREAD_NAME("Vulkan recorder");
     (void)g_pad0;
     (void)g_pad1;
@@ -109,7 +110,9 @@ u64 vk_rec_behind(void) {
 }
 
 /* a command for cb goes through the ring */
-static int rec_on(VkCommandBuffer cb) { return cb == g_rec_cb && g_rec > 0; }
+static int rec_on(VkCommandBuffer cb) {
+    return g_rec > 0 && (cb == g_rec_cb || (cb && cb == vk_cmd_upload_recording()));
+}
 
 static void wake(void) {
     if (__atomic_load_n(&g_sleep, __ATOMIC_SEQ_CST)) {
@@ -197,6 +200,9 @@ static void* rec_push(RecFn fn, u64 size) {
         if (p) return p;
     }
     u64 need = (sizeof(RecHdr) + size + 15) & ~15ull, at = g_pending & (REC_CAP - 1);
+    /* one that could never fit would wait for room forever, with vk_lock held and every thread that takes it behind */
+    if (need > REC_CAP / 2)
+        fatal("vulkan: a command of %llu bytes, past what the recording ring takes", (unsigned long long)need);
     if (at + need > REC_CAP) { /* the packet doesn't fit before the end: the rest is skipped */
         u64 skip = REC_CAP - at;
         while (g_pending + skip - __atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) > REC_CAP) {
@@ -224,23 +230,49 @@ static void rec_commit(void) {
 }
 
 void vk_rec_sync(void) {
-    /* the recording thread would wait for its own ring to drain, for good: a lost device's submission there calls
-       fatal, whose release of the window (vk_window_release) syncs. That froze the game on its last frame with the
-       error never shown, the GPU thread waiting for vk_lock */
-    if (g_rec <= 0 || t_on_rec) return;
+    if (g_rec <= 0) return;
+    /* The recording thread moves g_tail itself, after the packet it runs returns. A wait from one of its own packets
+       would wait for itself: a submit that found the device lost calls fatal(), which releases the window through
+       here, and the process then spins at full speed instead of showing the error (record.c's submit_run). Every
+       packet before this one is already recorded, and the packet after it is not part of what the caller asks for */
+    u32 self = plat_tid();
+    if (__atomic_load_n(&g_rec_tid, __ATOMIC_ACQUIRE) == self) return;
     vk_lock(); /* no command is added meanwhile. An open pass stays held: none of it is submitted before it ends */
     publish();
     while (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) != g_pending) plat_yield();
     vk_unlock();
 }
 
+typedef struct {
+    void (*fn)(void*);
+    void* arg;
+} RecCall;
+static void rec_call_run(const void* p) {
+    const RecCall* c = p;
+    c->fn(c->arg);
+}
+void vk_rec_run(void (*fn)(void*), void* arg) {
+    RecCall* c;
+    if (!rec_enabled()) {
+        fn(arg);
+        return;
+    }
+    vk_lock(); /* the ring has one producer at a time */
+    c = rec_push(rec_call_run, sizeof *c);
+    c->fn = fn;
+    c->arg = arg;
+    publish();
+    vk_unlock();
+    vk_rec_sync(); /* the packet, and the commands queued before it */
+}
+
 void vk_rec_queue(VkQueue q) {
     if (q == g_vk.gfx) vk_rec_sync();
 }
 
-/* The graphics and the compute queue's locks (vk_queue_lock): this thread submits and presents on the graphics queue
-   while the GPU thread may bind an image's pieces on it (memory.c). The compute queue's is the graphics queue's when
-   they are one queue */
+/* The graphics and the compute queue's locks (vk_queue_lock): this thread submits, presents and binds sparse memory
+   (memory.c) on the graphics queue while the GPU thread may submit compute on it. The compute queue's is the graphics
+   queue's when they are one queue */
 static PMutex g_gfx_qlock = PMUTEX_INIT, g_compute_qlock = PMUTEX_INIT;
 static PMutex* queue_mutex(VkQueue q) { return q == g_vk.gfx ? &g_gfx_qlock : &g_compute_qlock; }
 void vk_queue_lock(VkQueue q) { pm_lock(queue_mutex(q)); }
@@ -275,30 +307,47 @@ void vk_rec_reset_pool(VkCommandPool pool) {
     *(VkCommandPool*)rec_push(reset_pool_run, sizeof pool) = pool;
 }
 
+void vk_rec_begin_upload(VkCommandBuffer cb) {
+    if (!rec_enabled()) {
+        begin_run(&cb);
+        return;
+    }
+    *(VkCommandBuffer*)rec_push(begin_run, sizeof cb) = cb;
+}
+
 typedef struct {
-    VkCommandBuffer cb;
-    VkSemaphoreSubmitInfo w[2], s[2];
+    VkCommandBuffer up, cb;
+    VkSemaphoreSubmitInfo w[3], s[2];
     u32 nw, ns;
     VkSemaphore timeline;
     u64 value;
 } Submit;
+/* the graphics timeline value of the last submission vkQueueSubmit2 took (atomic): the GPU has that work. A value
+   handed to the ring after it is not on the GPU yet (vk_wait_semaphore) */
+static u64 g_gfx_queued;
+u64 vk_rec_gfx_queued(void) { return __atomic_load_n(&g_gfx_queued, __ATOMIC_ACQUIRE); }
 static void submit_run(const void* p) {
     const Submit* x = p;
+    VkCommandBufferSubmitInfo c[2] = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = x->up},
+                                      {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = x->cb}};
+    if (x->up) VK_OK(vkEndCommandBuffer(x->up));
     VK_OK(vkEndCommandBuffer(x->cb));
-    VkCommandBufferSubmitInfo c = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = x->cb};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
                         .waitSemaphoreInfoCount = x->nw,
                         .pWaitSemaphoreInfos = x->w,
-                        .commandBufferInfoCount = 1,
-                        .pCommandBufferInfos = &c,
+                        .commandBufferInfoCount = x->up ? 2u : 1u,
+                        .pCommandBufferInfos = x->up ? c : c + 1,
                         .signalSemaphoreInfoCount = x->ns,
                         .pSignalSemaphoreInfos = x->s};
     vk_wait_foreground();
     vk_queue_lock(g_vk.gfx);
     VkResult r = vkQueueSubmit2(g_vk.gfx, 1, &si, VK_NULL_HANDLE);
     vk_queue_unlock(g_vk.gfx);
+    if (r == VK_SUCCESS && x->timeline == vk_gfx_timeline())
+        __atomic_store_n(&g_gfx_queued, x->value, __ATOMIC_RELEASE);
     if (r == VK_ERROR_DEVICE_LOST) {
         vk_ok_(r, "vkQueueSubmit2 (graphics)", __FILE__, __LINE__);
+        vk_ck_report();
         fatal("vulkan: the GPU device was lost (driver reset or crash)");
     }
     VK_OK(r);
@@ -311,9 +360,9 @@ static void submit_run(const void* p) {
         VK_OK(vkSignalSemaphore(g_vk.dev, &ss));
     }
 }
-void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, const VkSemaphoreSubmitInfo* s,
-                   u32 ns) {
-    Submit x = {.cb = cb, .nw = nw, .ns = ns, .timeline = s[0].semaphore, .value = s[0].value};
+void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
+                   const VkSemaphoreSubmitInfo* s, u32 ns) {
+    Submit x = {.up = up, .cb = cb, .nw = nw, .ns = ns, .timeline = s[0].semaphore, .value = s[0].value};
     memcpy(x.w, w, nw * sizeof *w);
     memcpy(x.s, s, ns * sizeof *s);
     pass_flush();
@@ -324,6 +373,15 @@ void vk_rec_submit(VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw, c
     }
     *(Submit*)rec_push(submit_run, sizeof x) = x;
     publish(); /* the timeline value is waited for by whoever needs the work done */
+}
+
+void vk_rec_call(void (*fn)(const void* arg), const void* arg, u64 size) {
+    if (!rec_enabled()) {
+        fn(arg);
+        return;
+    }
+    memcpy(rec_push(fn, size), arg, size);
+    rec_commit();
 }
 
 /* A present, after the frame's submission. The GPU thread waited for the ring to drain before presenting, and so
@@ -459,6 +517,7 @@ static void bind_pipeline_run(const void* p) {
     if (pipe) vkCmdBindPipeline(x->cb, x->bp, pipe);
 }
 static void bind_pipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p, int allow_async) {
+    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) vk_descriptor_heaps_pipeline_state(0);
     if (!rec_on(cb)) {
         VkPipeline pipe = vk_pipeline_resolve(p);
         if (pipe) vkCmdBindPipeline(cb, bp, pipe);
@@ -496,21 +555,114 @@ static int rec_drop_draw(VkCommandBuffer cb) {
         WARN("vulkan: a pipeline couldn't be made: its draws are dropped\n");
     return 1;
 }
+/* the programs of the draws recorded next (rec_draw_tag), which their checkpoints carry: the GPU thread's */
+static u64 g_rec_tag[2];
+void rec_draw_tag(u64 first, u64 second) {
+    g_rec_tag[0] = first;
+    g_rec_tag[1] = second;
+}
 typedef struct {
     VkCommandBuffer cb;
     u32 a1, a2, a3, a4;
+    u64 tag[2];
 } DrawArgs;
+/* NV checkpoints name the draw or dispatch that faults. The marker is a small index into a ring of descriptions the
+   recording thread fills, not a string pointer: a string ring of the same size would be overwritten before the GPU (which
+   lags the recorder by up to the 4 MiB command ring) reads it. The ring covers that whole lag, so an entry is intact
+   when the checkpoint dump reads it */
+#define CP_LOG (1u << 20)
+typedef struct {
+    const char* what;
+    u64 key;
+    u64 addr;
+    u32 gx, gy, gz;
+} CpDesc;
+static CpDesc g_cp_desc[CP_LOG];
+static u64 g_cp_seq;
+/* the top bit tells these markers from checkpoints.c's (vk_checkpoints=1), which count up from 1 in the same queues */
+#define CP_MARK ((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1))
+static void vk_checkpoint(VkCommandBuffer cb, const char* what, u64 key, u64 addr, u32 gx, u32 gy, u32 gz) {
+    if (!g_vk.has_nv_checkpoints) return;
+    u64 seq = __atomic_fetch_add(&g_cp_seq, 1, __ATOMIC_RELAXED) & (CP_LOG - 1);
+    g_cp_desc[seq] = (CpDesc){what, key, addr, gx, gy, gz};
+    vkCmdSetCheckpointNV(cb, (const void*)(CP_MARK | (uintptr_t)(seq + 1)));
+}
+/* A hang or device-lost is usually a GPU fault: read the queues' NV checkpoints (each a draw or dispatch's marker set
+   above) so the log names the one that hung. Dumped once: after a device-lost every later VK call fails too */
+/* The GPU's own report of what it faulted on (VK_EXT_device_fault): its description, the addresses it names (the
+   instruction's, a read's or a write's) and the driver's codes. A hang names no address, but says it was one */
+static void fault_dump(const char* why) {
+    static const char* const kinds[] = {"none", "read invalid", "write invalid", "execute invalid",
+                                        "instruction pointer unknown", "instruction pointer invalid",
+                                        "instruction pointer fault"};
+    static int dumped;
+    if (dumped || !g_vk.has_fault) return;
+    dumped = 1;
+    VkDeviceFaultCountsEXT n = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    if (vkGetDeviceFaultInfoEXT(g_vk.dev, &n, NULL) < 0) return;
+    VkDeviceFaultAddressInfoEXT* a = n.addressInfoCount ? calloc(n.addressInfoCount, sizeof *a) : NULL;
+    VkDeviceFaultVendorInfoEXT* v = n.vendorInfoCount ? calloc(n.vendorInfoCount, sizeof *v) : NULL;
+    VkDeviceFaultInfoEXT info = {.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT, .pAddressInfos = a, .pVendorInfos = v};
+    n.vendorBinarySize = 0; /* not asked for */
+    if ((!n.addressInfoCount || a) && (!n.vendorInfoCount || v) && vkGetDeviceFaultInfoEXT(g_vk.dev, &n, &info) >= 0) {
+        LOG("vulkan: %s: the GPU reports %s\n", why, info.description);
+        for (u32 i = 0; i < n.addressInfoCount; i++)
+            LOG("vulkan: %s: fault address %#llx (%s, within %#llx)\n", why, (unsigned long long)a[i].reportedAddress,
+                (u32)a[i].addressType < sizeof kinds / sizeof *kinds ? kinds[a[i].addressType] : "another kind",
+                (unsigned long long)a[i].addressPrecision);
+        for (u32 i = 0; i < n.vendorInfoCount; i++)
+            LOG("vulkan: %s: driver fault %s, code %#llx data %#llx\n", why, v[i].description,
+                (unsigned long long)v[i].vendorFaultCode, (unsigned long long)v[i].vendorFaultData);
+    }
+    free(a);
+    free(v);
+}
+void vk_checkpoint_dump(const char* why) {
+    static int dumped;
+    fault_dump(why);
+    if (dumped || !g_vk.has_nv_checkpoints) return;
+    dumped = 1;
+    VkQueue qs[2] = {g_vk.gfx, g_vk.compute};
+    const char* names[2] = {"graphics", "compute"};
+    u32 qi;
+    if (g_vk.compute == g_vk.gfx || !g_vk.compute) { /* one queue: dump it once */
+        qs[1] = VK_NULL_HANDLE;
+    }
+    for (qi = 0; qi < 2 && qs[qi]; qi++) {
+        u32 n = 0, i;
+        vkGetQueueCheckpointDataNV(qs[qi], &n, NULL);
+        if (!n) continue;
+        VkCheckpointDataNV* c = (VkCheckpointDataNV*)calloc(n, sizeof *c);
+        if (!c) continue;
+        vkGetQueueCheckpointDataNV(qs[qi], &n, c);
+        for (i = 0; i < n; i++) {
+            uintptr_t mark = (uintptr_t)c[i].pCheckpointMarker;
+            u64 idx = (mark & CP_MARK) ? (u64)(mark & ~CP_MARK) : 0; /* 0: checkpoints.c's, which vk_ck_report names */
+            if (idx >= 1 && idx <= CP_LOG) {
+                CpDesc d = g_cp_desc[idx - 1];
+                LOG("vulkan: %s (%s) checkpoint[%u] stage %#x: %s %016llx code %llx grid %ux%ux%u\n", why, names[qi], i,
+                    c[i].stage, d.what, (unsigned long long)d.key, (unsigned long long)d.addr, d.gx, d.gy, d.gz);
+            } else {
+                LOG("vulkan: %s (%s) checkpoint[%u] stage %#x: marker %p\n", why, names[qi], i, c[i].stage,
+                    c[i].pCheckpointMarker);
+            }
+        }
+        free(c);
+    }
+}
 static void draw_run(const void* p) {
     const DrawArgs* x = p;
+    vk_checkpoint(x->cb, "draw", x->tag[0], x->tag[1], 0, 0, 0);
     if (!rec_drop_draw(x->cb)) vkCmdDraw(x->cb, x->a1, x->a2, x->a3, x->a4);
 }
 void rec_CmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vertex, u32 first_instance) {
     if (!rec_on(cb)) {
+        vk_checkpoint(cb, "draw", g_rec_tag[0], g_rec_tag[1], 0, 0, 0);
         vkCmdDraw(cb, vertices, instances, first_vertex, first_instance);
         return;
     }
     DrawArgs* x = rec_push(draw_run, sizeof *x);
-    *x = (DrawArgs){cb, vertices, instances, first_vertex, first_instance};
+    *x = (DrawArgs){cb, vertices, instances, first_vertex, first_instance, {g_rec_tag[0], g_rec_tag[1]}};
     rec_commit();
 }
 typedef struct {
@@ -518,20 +670,60 @@ typedef struct {
     u32 a1, a2, a3;
     i32 a4;
     u32 a5;
+    u64 tag[2];
 } DrawIndexedArgs;
 static void draw_indexed_run(const void* p) {
     const DrawIndexedArgs* x = p;
+    vk_checkpoint(x->cb, "draw_indexed", x->tag[0], x->tag[1], 0, 0, 0);
     if (!rec_drop_draw(x->cb)) vkCmdDrawIndexed(x->cb, x->a1, x->a2, x->a3, x->a4, x->a5);
 }
 void rec_CmdDrawIndexed(VkCommandBuffer cb, u32 indices, u32 instances, u32 first_index, i32 vertex_offset,
                         u32 first_instance) {
     if (!rec_on(cb)) {
+        vk_checkpoint(cb, "draw_indexed", g_rec_tag[0], g_rec_tag[1], 0, 0, 0);
         vkCmdDrawIndexed(cb, indices, instances, first_index, vertex_offset, first_instance);
         return;
     }
     DrawIndexedArgs* x = rec_push(draw_indexed_run, sizeof *x);
-    *x = (DrawIndexedArgs){cb, indices, instances, first_index, vertex_offset, first_instance};
+    *x = (DrawIndexedArgs){cb, indices, instances, first_index, vertex_offset, first_instance,
+                           {g_rec_tag[0], g_rec_tag[1]}};
     rec_commit();
+}
+/* an Ounce's mesh draw: groups workgroups in a row (render.c) */
+/* a mesh draw of groups workgroups, or with buf the one record {x, y, z} at off there (vkCmdDrawMeshTasksIndirectEXT) */
+typedef struct {
+    VkCommandBuffer cb;
+    VkBuffer buf;
+    VkDeviceSize off;
+    u32 groups;
+    u64 tag[2];
+} DrawMeshArgs;
+static void draw_mesh_now(const DrawMeshArgs* x) {
+    vk_checkpoint(x->cb, "mesh", x->tag[0], x->tag[1], 0, 0, 0);
+    if (x->buf)
+        vkCmdDrawMeshTasksIndirectEXT(x->cb, x->buf, x->off, 1, 16);
+    else
+        vkCmdDrawMeshTasksEXT(x->cb, x->groups, 1, 1);
+}
+static void draw_mesh_run(const void* p) {
+    if (!rec_drop_draw()) draw_mesh_now((const DrawMeshArgs*)p);
+}
+static void rec_draw_mesh(const DrawMeshArgs* a) {
+    if (!rec_on(a->cb)) {
+        draw_mesh_now(a);
+        return;
+    }
+    DrawMeshArgs* x = rec_push(draw_mesh_run, sizeof *x);
+    *x = *a;
+    rec_commit();
+}
+void rec_CmdDrawMeshTasks(VkCommandBuffer cb, u32 groups) {
+    DrawMeshArgs a = {cb, VK_NULL_HANDLE, 0, groups, {g_rec_tag[0], g_rec_tag[1]}};
+    rec_draw_mesh(&a);
+}
+void rec_CmdDrawMeshTasksIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off) {
+    DrawMeshArgs a = {cb, buf, off, 0, {g_rec_tag[0], g_rec_tag[1]}};
+    rec_draw_mesh(&a);
 }
 /* the indirect draws: kind bit 0 indexed, bit 1 limited by the count at count_buf */
 typedef struct {
@@ -539,8 +731,10 @@ typedef struct {
     VkBuffer buf, count_buf;
     VkDeviceSize off, count_off;
     u32 kind, max, stride;
+    u64 tag[2];
 } DrawIndirectArgs;
 static void draw_indirect_now(const DrawIndirectArgs* x) {
+    vk_checkpoint(x->cb, "draw_indirect", x->tag[0], x->tag[1], 0, 0, 0);
     switch (x->kind) {
         case 0: vkCmdDrawIndirect(x->cb, x->buf, x->off, x->max, x->stride); break;
         case 1: vkCmdDrawIndexedIndirect(x->cb, x->buf, x->off, x->max, x->stride); break;
@@ -556,7 +750,7 @@ static void draw_indirect_run(const void* p) {
 void rec_CmdDrawIndirect(VkCommandBuffer cb, int indexed, VkBuffer buf, VkDeviceSize off, VkBuffer count_buf,
                          VkDeviceSize count_off, u32 max, u32 stride) {
     DrawIndirectArgs a = {cb, buf, count_buf, off, count_off, (indexed ? 1u : 0u) | (count_buf ? 2u : 0u), max,
-                          stride};
+                          stride, {g_rec_tag[0], g_rec_tag[1]}};
     if (!rec_on(cb)) {
         draw_indirect_now(&a);
         return;
@@ -566,8 +760,74 @@ void rec_CmdDrawIndirect(VkCommandBuffer cb, int indexed, VkBuffer buf, VkDevice
     rec_commit();
 }
 REC3(CmdBindIndexBuffer, VkBuffer, VkDeviceSize, VkIndexType)
-REC3(CmdDispatch, u32, u32, u32)
-REC2(CmdDispatchIndirect, VkBuffer, VkDeviceSize)
+/* generated under other names: the calls go through vk_gpuprof's timing of each dispatch first, and each carries a
+   checkpoint so a hanging dispatch (a Xid 109 CTX SWITCH TIMEOUT) is named in vk/owned.c's queue checkpoint dump */
+typedef struct {
+    VkCommandBuffer cb;
+    u32 a1, a2, a3;
+    u64 key, addr;
+} DispatchArgs;
+static void dispatch_run(const void* p) {
+    const DispatchArgs* x = p;
+    vk_checkpoint(x->cb, "cs", x->key, x->addr, x->a1, x->a2, x->a3);
+    vkCmdDispatch(x->cb, x->a1, x->a2, x->a3);
+}
+static void rec_CmdDispatch_raw(VkCommandBuffer cb, u32 a1, u32 a2, u32 a3, u64 key, u64 addr) {
+    if (!rec_on(cb)) {
+        vk_checkpoint(cb, "cs", key, addr, a1, a2, a3);
+        vkCmdDispatch(cb, a1, a2, a3);
+        return;
+    }
+    DispatchArgs* x = rec_push(dispatch_run, sizeof *x);
+    *x = (DispatchArgs){cb, a1, a2, a3, key, addr};
+    rec_commit();
+}
+typedef struct {
+    VkCommandBuffer cb;
+    VkBuffer a1;
+    VkDeviceSize a2;
+    u64 key, addr;
+} DispatchIndirectArgs;
+static void dispatch_indirect_run(const void* p) {
+    const DispatchIndirectArgs* x = p;
+    vk_checkpoint(x->cb, "cs", x->key, x->addr, 1, 1, 1); /* the grid is in the buffer */
+    vkCmdDispatchIndirect(x->cb, x->a1, x->a2);
+}
+static void rec_CmdDispatchIndirect_raw(VkCommandBuffer cb, VkBuffer a1, VkDeviceSize a2, u64 key, u64 addr) {
+    if (!rec_on(cb)) {
+        vk_checkpoint(cb, "cs", key, addr, 1, 1, 1);
+        vkCmdDispatchIndirect(cb, a1, a2);
+        return;
+    }
+    DispatchIndirectArgs* x = rec_push(dispatch_indirect_run, sizeof *x);
+    *x = (DispatchIndirectArgs){cb, a1, a2, key, addr};
+    rec_commit();
+}
+void rec_CmdDispatch(VkCommandBuffer cb, u32 x, u32 y, u32 z) {
+    int timed = vk_gpuprof_dispatch_begin(cb);
+    rec_CmdDispatch_raw(cb, x, y, z, 0, 0);
+    if (timed) vk_gpuprof_dispatch_end(cb);
+}
+void rec_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off) {
+    int timed = vk_gpuprof_dispatch_begin(cb);
+    rec_CmdDispatchIndirect_raw(cb, buf, off, 0, 0);
+    if (timed) vk_gpuprof_dispatch_end(cb);
+}
+/* the game's compute dispatches (compute.c) carry the program's key and code address, so a fault names its shader, and
+   vk_gpu_profile sums their time by program */
+void rec_CmdDispatchKey(VkCommandBuffer cb, u32 x, u32 y, u32 z, u64 key, u64 addr) {
+    vk_gpuprof_tag(key);
+    int timed = vk_gpuprof_dispatch_begin(cb);
+    rec_CmdDispatch_raw(cb, x, y, z, key, addr);
+    if (timed) vk_gpuprof_dispatch_end(cb);
+}
+void rec_CmdDispatchIndirectKey(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, u64 key, u64 addr) {
+    vk_gpuprof_tag(key);
+    int timed = vk_gpuprof_dispatch_begin(cb);
+    rec_CmdDispatchIndirect_raw(cb, buf, off, key, addr);
+    if (timed) vk_gpuprof_dispatch_end(cb);
+}
+REC1(CmdSetCheckpointNV, const void*) /* checkpoints.c's markers (vk_checkpoints=1) */
 REC0(CmdEndRendering)
 REC1(CmdSetCullMode, VkCullModeFlags)
 REC1(CmdSetFrontFace, VkFrontFace)
@@ -588,10 +848,18 @@ REC2(CmdSetStencilReference, VkStencilFaceFlags, u32)
 REC2(CmdSetStencilCompareMask, VkStencilFaceFlags, u32)
 REC2(CmdSetStencilWriteMask, VkStencilFaceFlags, u32)
 REC1(CmdSetAttachmentFeedbackLoopEnableEXT, VkImageAspectFlags)
+REC1(CmdSetPolygonModeEXT, VkPolygonMode)
+REC1(CmdSetDepthClampEnableEXT, VkBool32)
+REC1(CmdSetProvokingVertexModeEXT, VkProvokingVertexModeEXT)
+REC1(CmdSetConservativeRasterizationModeEXT, VkConservativeRasterizationModeEXT)
+REC1(CmdSetExtraPrimitiveOverestimationSizeEXT, float)
+REC1(CmdSetPatchControlPointsEXT, u32)
+REC1(CmdSetDepthClipNegativeOneToOneEXT, VkBool32)
 REC3(CmdResetQueryPool, VkQueryPool, u32, u32)
 REC3(CmdWriteTimestamp2, VkPipelineStageFlags2, VkQueryPool, u32)
 REC3(CmdBeginQuery, VkQueryPool, u32, VkQueryControlFlags)
 REC2(CmdEndQuery, VkQueryPool, u32)
+REC4(CmdFillBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, u32)
 REC7(CmdCopyQueryPoolResults, VkQueryPool, u32, u32, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags)
 REC0(CmdEndConditionalRenderingEXT)
 
@@ -662,6 +930,11 @@ static void push_run(const void* p) {
 }
 void rec_CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderStageFlags stages, u32 offset, u32 size,
                           const void* data) {
+    if (vk_descriptor_heaps_active() && vk_graphics_playout_is(layout)) {
+        rec_CmdPushDataEXT(cb, offset, size, data);
+        return;
+    }
+    vk_descriptor_heaps_invalidate();
     /* the device reads push constants as it reads memory, little-endian: a big-endian host swaps the words */
     if (!rec_on(cb)) {
         u32 le[64];
@@ -682,6 +955,57 @@ void rec_CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderS
 
 typedef struct {
     VkCommandBuffer cb;
+    u32 offset, size;
+} HeapPushArgs;
+static void heap_push_run(const void* p) {
+    const HeapPushArgs* x = p;
+    VkPushDataInfoEXT info = {.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = x->offset,
+        .data = {.address = (const u8*)p + REC_AL(sizeof *x), .size = x->size}};
+    vkCmdPushDataEXT(x->cb, &info);
+}
+void rec_CmdPushDataEXT(VkCommandBuffer cb, u32 offset, u32 size, const void* data) {
+    vk_descriptors_invalidate();
+    if (!rec_on(cb)) {
+        u32 le[64];
+        if (SNX_HOST_BE && size <= sizeof le) {
+            memcpy(le, data, size);
+            snx_le32_array(le, size / 4);
+            data = le;
+        }
+        VkPushDataInfoEXT info = {.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, .offset = offset,
+                                  .data = {.address = data, .size = size}};
+        vkCmdPushDataEXT(cb, &info);
+        return;
+    }
+    HeapPushArgs* x = rec_push(heap_push_run, REC_AL(sizeof *x) + size);
+    *x = (HeapPushArgs){cb, offset, size};
+    memcpy((u8*)x + REC_AL(sizeof *x), data, size);
+    snx_le32_array((u8*)x + REC_AL(sizeof *x), size / 4);
+    rec_commit();
+}
+typedef struct {
+    VkCommandBuffer cb;
+    VkBindHeapInfoEXT resource, sampler;
+} HeapBindArgs;
+static void heap_bind_run(const void* p) {
+    const HeapBindArgs* x = p;
+    vkCmdBindResourceHeapEXT(x->cb, &x->resource);
+    vkCmdBindSamplerHeapEXT(x->cb, &x->sampler);
+}
+void rec_CmdBindDescriptorHeapsEXT(VkCommandBuffer cb, const VkBindHeapInfoEXT* resource,
+                                  const VkBindHeapInfoEXT* sampler) {
+    vk_descriptors_invalidate();
+    HeapBindArgs args = {cb, *resource, *sampler};
+    if (!rec_on(cb)) {
+        heap_bind_run(&args);
+        return;
+    }
+    HeapBindArgs* x = rec_push(heap_bind_run, sizeof *x);
+    *x = args;
+    rec_commit();
+}
+typedef struct {
+    VkCommandBuffer cb;
     VkPipelineBindPoint bp;
     VkPipelineLayout layout;
     u32 first, n, ndyn;
@@ -696,8 +1020,12 @@ static void sets_run(const void* p) {
         if (!(real[i] = rec_set_real(sets[i]))) return; /* a set the pools had no room for: not bound */
     vkCmdBindDescriptorSets(x->cb, x->bp, x->layout, x->first, x->n, real, x->ndyn, x->ndyn ? dyn : NULL);
 }
+static u64 g_set_binds;
+u64 vk_rec_set_binds(void) { return __atomic_load_n(&g_set_binds, __ATOMIC_RELAXED); }
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first, u32 n,
                                const VkDescriptorSet* sets, u32 ndyn, const u32* dyn) {
+    vk_descriptor_heaps_invalidate();
+    __atomic_add_fetch(&g_set_binds, 1, __ATOMIC_RELAXED);
     if (!rec_on(cb)) {
         vkCmdBindDescriptorSets(cb, bp, layout, first, n, sets, ndyn, dyn);
         return;
@@ -722,6 +1050,7 @@ static void descriptor_buffer_run(const void* p) {
     vkCmdBindDescriptorBuffersEXT(x->cb, 1, &info);
 }
 void rec_CmdBindDescriptorBuffersEXT(VkCommandBuffer cb, VkDeviceAddress address) {
+    vk_descriptor_heaps_invalidate();
     DescriptorBufferArgs args = {cb, address};
     if (!rec_on(cb)) {
         descriptor_buffer_run(&args);
@@ -745,6 +1074,7 @@ static void descriptor_offsets_run(const void* p) {
 }
 void rec_CmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer cb, VkPipelineLayout layout, u32 first, u32 count,
                                          const VkDeviceSize* offsets) {
+    vk_descriptor_heaps_invalidate();
     DescriptorOffsetsArgs args = {.cb = cb, .layout = layout, .first = first, .count = count};
     for (u32 i = 0; i < count && i < 5; i++) args.offsets[i] = offsets[i];
     if (!rec_on(cb)) {
@@ -969,8 +1299,14 @@ static void clear_depth_run(const void* p) {
                                 XFER_REGIONS(x));
 }
 u64 g_rec_xfers, g_rec_barriers; /* copies and blits, and barriers, put in the frame's ring (gpuprof.c's gaps) */
+u64 g_rec_barriers_synced;       /* barriers with a pNext chain, recorded after the ring drained */
 u64 g_rec_xfer_kind[3], g_rec_buf_bytes; /* buffer copies, buffer-image copies, image copies and blits; buffer bytes */
 static void copy_buffer_run(const void* p);
+static u64 copy_bytes(u32 n, const VkBufferCopy* r) {
+    u64 b = 0;
+    for (u32 i = 0; i < n; i++) b += r[i].size;
+    return b;
+}
 static void buffer_to_image_run(const void* p);
 static void image_to_buffer_run(const void* p);
 static XferArgs* rec_xfer(RecFn fn, VkCommandBuffer cb, u64 h1, VkImageLayout l1, u64 h2, VkImageLayout l2, u32 n,
@@ -992,7 +1328,7 @@ static XferArgs* rec_xfer(RecFn fn, VkCommandBuffer cb, u64 h1, VkImageLayout l1
     memcpy((u8*)x + REC_AL(sizeof *x), regions, size);
     return x;
 }
-void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
+static void rec_CmdCopyBuffer_raw(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
     if (!rec_on(cb)) {
         vkCmdCopyBuffer(cb, src, dst, n, r);
         return;
@@ -1000,14 +1336,32 @@ void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, co
     rec_xfer(copy_buffer_run, cb, (u64)src, 0, (u64)dst, 0, n, r, n * sizeof *r);
     rec_commit();
 }
-void rec_CmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
-                      const VkImageCopy* r) {
+void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
+    /* timed for vk_gpu_profile by where it was recorded */
+    int timed = vk_gpuprof_profiled(cb) &&
+                vk_gpuprof_op_begin(cb, VK_OP_COPY,
+                                    (u64)((const u8*)__builtin_return_address(0) - (const u8*)vk_gpuprof_base()),
+                                    copy_bytes(n, r));
+    rec_CmdCopyBuffer_raw(cb, src, dst, n, r);
+    if (timed) vk_gpuprof_op_end(cb);
+}
+static void rec_CmdCopyImage_raw(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl,
+                                 u32 n, const VkImageCopy* r) {
     if (!rec_on(cb)) {
         vkCmdCopyImage(cb, src, sl, dst, dl, n, r);
         return;
     }
     rec_xfer(copy_image_run, cb, (u64)src, sl, (u64)dst, dl, n, r, n * sizeof *r);
     rec_commit();
+}
+void rec_CmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
+                      const VkImageCopy* r) {
+    /* timed for vk_gpu_profile by where it was recorded */
+    int timed = vk_gpuprof_profiled(cb) &&
+                vk_gpuprof_op_begin(cb, VK_OP_IMAGE,
+                                    (u64)((const u8*)__builtin_return_address(0) - (const u8*)vk_gpuprof_base()), 0);
+    rec_CmdCopyImage_raw(cb, src, sl, dst, dl, n, r);
+    if (timed) vk_gpuprof_op_end(cb);
 }
 void rec_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                       const VkImageBlit* r, VkFilter filter) {
@@ -1027,8 +1381,8 @@ void rec_CmdResolveImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkIm
     rec_xfer(resolve_run, cb, (u64)src, sl, (u64)dst, dl, n, r, n * sizeof *r);
     rec_commit();
 }
-void rec_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout dl, u32 n,
-                              const VkBufferImageCopy* r) {
+static void rec_CmdCopyBufferToImage_raw(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout dl, u32 n,
+                                         const VkBufferImageCopy* r) {
     if (!rec_on(cb)) {
         vkCmdCopyBufferToImage(cb, src, dst, dl, n, r);
         return;
@@ -1036,14 +1390,32 @@ void rec_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkI
     rec_xfer(buffer_to_image_run, cb, (u64)src, 0, (u64)dst, dl, n, r, n * sizeof *r);
     rec_commit();
 }
-void rec_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkBuffer dst, u32 n,
+void rec_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout dl, u32 n,
                               const VkBufferImageCopy* r) {
+    /* timed for vk_gpu_profile by where it was recorded */
+    int timed = vk_gpuprof_profiled(cb) &&
+                vk_gpuprof_op_begin(cb, VK_OP_TO_IMAGE,
+                                    (u64)((const u8*)__builtin_return_address(0) - (const u8*)vk_gpuprof_base()), 0);
+    rec_CmdCopyBufferToImage_raw(cb, src, dst, dl, n, r);
+    if (timed) vk_gpuprof_op_end(cb);
+}
+static void rec_CmdCopyImageToBuffer_raw(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkBuffer dst, u32 n,
+                                         const VkBufferImageCopy* r) {
     if (!rec_on(cb)) {
         vkCmdCopyImageToBuffer(cb, src, sl, dst, n, r);
         return;
     }
     rec_xfer(image_to_buffer_run, cb, (u64)src, sl, (u64)dst, 0, n, r, n * sizeof *r);
     rec_commit();
+}
+void rec_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkBuffer dst, u32 n,
+                              const VkBufferImageCopy* r) {
+    /* timed for vk_gpu_profile by where it was recorded */
+    int timed = vk_gpuprof_profiled(cb) &&
+                vk_gpuprof_op_begin(cb, VK_OP_TO_BUFFER,
+                                    (u64)((const u8*)__builtin_return_address(0) - (const u8*)vk_gpuprof_base()), 0);
+    rec_CmdCopyImageToBuffer_raw(cb, src, sl, dst, n, r);
+    if (timed) vk_gpuprof_op_end(cb);
 }
 void rec_CmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearColorValue* c, u32 n,
                             const VkImageSubresourceRange* r) {
@@ -1121,7 +1493,10 @@ static int barrier_chained(const VkDependencyInfo* d) {
 void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
     if (rec_on(cb)) g_rec_barriers++;
     if (!rec_on(cb) || barrier_chained(d)) {
-        if (rec_on(cb)) vk_rec_sync();
+        if (rec_on(cb)) {
+            g_rec_barriers_synced++;
+            vk_rec_sync();
+        }
         vkCmdPipelineBarrier2(cb, d);
         return;
     }
@@ -1159,6 +1534,7 @@ static void rendering_run(const void* p) {
     vkCmdBeginRendering(x->cb, &ri);
 }
 void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
+    vk_ck(cb, VK_CK_PASS, ri->renderArea.extent.width, ri->renderArea.extent.height, ri->colorAttachmentCount, 0);
     int chained = ri->pNext || (ri->pDepthAttachment && ri->pDepthAttachment->pNext) ||
                   (ri->pStencilAttachment && ri->pStencilAttachment->pNext);
     for (u32 i = 0; i < ri->colorAttachmentCount && !chained; i++) chained = ri->pColorAttachments[i].pNext != NULL;
@@ -1234,7 +1610,7 @@ static u32 rec_alloc_n(RecPools* f, VkDescriptorSetLayout layout, VkDescriptorSe
         if (tries == 2) count = 1;
         if (f->ipool == f->npool) {
             if (f->npool == (int)(sizeof f->pool / sizeof f->pool[0])) return 0;
-            if (!(f->pool[f->npool] = vk_desc_pool_new())) return 0;
+            if (!(f->pool[f->npool] = vk_desc_pool_new(VK_POOL_ARRAY_SETS_FOR(layout)))) return 0;
             f->npool++;
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -1242,7 +1618,10 @@ static u32 rec_alloc_n(RecPools* f, VkDescriptorSetLayout layout, VkDescriptorSe
                                           .descriptorSetCount = count,
                                           .pSetLayouts = layouts};
         VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, sets);
-        if (r == VK_SUCCESS) return count;
+        if (r == VK_SUCCESS) {
+            vk_desc_taken(layout, count);
+            return count;
+        }
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) {
             VK_OK(r);
             return 0;

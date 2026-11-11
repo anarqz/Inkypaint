@@ -17,10 +17,14 @@
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
 #include "common/cpu/recompiler/llvm/ir.h"
 #include "common/utilities/build_info.h"
+#include "common/utilities/cli.h"
+#include "common/utilities/endian.h"
+#include "common/utilities/ascii.h"
 #include "common/utilities/common.h"
 #include "common/utilities/coxx_patch.h"
 #include "nx/runtime/driver/inkypaint.h"
 #include "common/utilities/ini_lines.h"
+#include "common/utilities/run_mark.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_loader.h"
 #include "nx/gpu/nvn/nvn_copy.h"
@@ -42,6 +46,7 @@
 #include "nx/runtime/clock.h"
 #include "nx/runtime/gdbstub.h"
 #include "nx/runtime/loader.h"
+#include "nx/loader/ounce.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/pause.h"
 #include "nx/runtime/state.h"
@@ -50,8 +55,11 @@
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/hud.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/gpu/shader/shader.h"
+#include "nx/gpu/texture/blocklinear.h"
 #include "nx/runtime/platform/overlay.h"
 #include "nx/runtime/platform/prepare_screen.h"
+#include "nx/runtime/platform/resources.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/tracy.h"
 #include "nx/runtime/platform/ui.h"
@@ -59,6 +67,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -93,6 +102,7 @@ int g_program;
 char g_addonrec[256];
 char g_confdir[1024], g_statedir[1024], g_cachedir[1024];
 volatile int g_quit;
+int g_ounce;
 int (*snx_menu)(const char* self);
 void (*snx_menu_run_theme)(const char* folder, SnxRunTheme* out);
 const SnxModule* g_mod;
@@ -107,8 +117,6 @@ typedef const SnxModule* (*ModuleFn)(void);
 typedef const SnxArmModule* (*ArmModuleFn)(void);
 typedef const SnxVariants* (*VariantsFn)(void);
 typedef const SnxRoutes* (*RoutesFn)(void);
-
-static int is_separator(char c) { return c == '/' || c == '\\'; }
 
 /* ---- the game to run ---- */
 
@@ -159,14 +167,14 @@ static void name_game(const char* from) {
     size_t n, cut;
     snprintf(path, sizeof path, "%s", from);
     n = strlen(path);
-    while (n > 1 && is_separator(path[n - 1])) path[--n] = 0;
+    while (n > 1 && snx_is_any_separator(path[n - 1])) path[--n] = 0;
     if (plat_is_dir(path)) {
-        for (cut = n; cut && !is_separator(path[cut - 1]); cut--) continue;
+        for (cut = n; cut && !snx_is_any_separator(path[cut - 1]); cut--) continue;
         snprintf(base, sizeof base, "%s", path + cut);
         snprintf(path + n, sizeof path - n, "/%s", base);
         n = strlen(path);
     }
-    for (cut = n; cut && !is_separator(path[cut - 1]); cut--) continue;
+    for (cut = n; cut && !snx_is_any_separator(path[cut - 1]); cut--) continue;
     snprintf(g_exename, sizeof g_exename, "%s", path + cut);
     drop_suffix(g_exename, ".exe");
     drop_suffix(g_exename, ".EXE");
@@ -412,8 +420,8 @@ static void addon_init(char* ini, size_t ini_size, char* base, size_t base_size)
     size_t n = dir ? strlen(dir) : 0, cut;
     SnxU64 id = 0;
     base[0] = 0;
-    while (n > 1 && is_separator(dir[n - 1])) dir[--n] = 0;
-    for (cut = n; cut && !is_separator(dir[cut - 1]); cut--) continue;
+    while (n > 1 && snx_is_any_separator(dir[n - 1])) dir[--n] = 0;
+    for (cut = n; cut && !snx_is_any_separator(dir[cut - 1]); cut--) continue;
     if (dir && snx_addon_name(dir + cut, g_exename, &id)) {
         SnxU64 game = 0;
         int kind;
@@ -500,6 +508,33 @@ static const char* game_shown(const char* title, char* name, size_t size, char* 
     return kept;
 }
 
+/* a start of the game that did not end with an exit (run_mark.h), in its log, with what the system says of it */
+static void mark_said(void* data, const SnxRunMark* mark) {
+#ifdef __ANDROID__
+    char* cause = backend_exit_reason(mark->pid, mark->started);
+#else
+    const char* cause = "a crash (whose report ends that run's log, in logs/), a kill (by the system for its "
+                        "memory, or by the user) or a power loss, which the system does not name";
+#endif
+    *(int*)data = 1;
+    if (!mark->text)
+        LOG("last start: pid %lld, unknown whether it ended with an exit: %s\n", mark->pid, mark->left);
+    else
+        LOG("last start: %s did not end with an exit: %s\n", mark->text[0] ? mark->text : "a mark with no text", cause);
+    if (mark->text && mark->left) LOG("last start: %s, so the next start says it again\n", mark->left);
+#ifdef __ANDROID__
+    free(cause);
+#endif
+}
+/* the game's start's mark (run_mark.h) in its log's folder, after each start of it that left its own there unended is
+   said. On iOS the game runs under the launcher's, in the launcher's process */
+static void mark_start(void) {
+    char why[1024];
+    int any = 0, made = snx_run_mark_start(g_statedir[0] ? g_statedir : ".", mark_said, &any, why, sizeof why);
+    if (made < 0) LOG("start mark: %s: the next start cannot tell whether this one ended with an exit\n", why);
+    if (!made && !any) LOG("last start: ended with an exit, or none before\n");
+}
+
 /* nothing is moved: a game an older version laid out beside the others (its folder named otherwise) runs where it
    is, each start saying where its folder goes */
 static void say_old_layout(void) {
@@ -508,39 +543,52 @@ static void say_old_layout(void) {
     full = snx_absolute(g_exedir[0] ? g_exedir : ".");
     size_t n = full ? strlen(full) : 0, cut;
     for (;;) { /* "games/", "games/." and "games" alike */
-        while (n > 1 && is_separator(full[n - 1])) full[--n] = 0;
-        if (n > 2 && full[n - 1] == '.' && is_separator(full[n - 2]))
+        while (n > 1 && snx_is_any_separator(full[n - 1])) full[--n] = 0;
+        if (n > 2 && full[n - 1] == '.' && snx_is_any_separator(full[n - 2]))
             full[n -= 2] = 0;
         else
             break;
     }
-    for (cut = n; cut && !is_separator(full[cut - 1]); cut--) continue;
+    for (cut = n; cut && !snx_is_any_separator(full[cut - 1]); cut--) continue;
     if (full && strcmp(full + cut, g_exename))
         WARN("%s/%s and its files were left by an older version: this one keeps them in %s/%s/ "
-             "(docs/DEPRECATIONS.md says how to move them)\n",
+             "(docs/user/deprecations.md says how to move them)\n",
              full, g_exename, full, g_exename);
     free(full);
 }
 
 /* ---- the program's metadata ---- */
 
-static u32 rd32le(const u8* p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
 
 /* exefs/main.npdm's MMU flags (its byte at 0x0C): the address space type, which decides the layout mem_init sizes
    its blocks in and the loader places the code at. The npdm is read through the fs, which fs_init has just brought
    up. A 64-bit program of type 1 is the console's pre-2.0 36-bit one, and mem_layout36's comment says what the
    layout has to guarantee for it: what its SDK marshals into an IPC buffer descriptor drops every address bit above
-   36, and the 39-bit layout's stack and heap, above 64 GiB, came back as addresses with no memory behind them */
+   36, and the 39-bit layout's stack and heap, above 64 GiB, came back as addresses with no memory behind them.
+
+   It also tells an Ounce program (loader/ounce.h), which is g_ounce, and everything that follows from it: the CPU
+   features of the runtime JIT (guest_jit.c), SM86 shaders, the T239's GOB, the 31.25 MHz tick, and the larger heap
+   and application pool, as memory_gb 12 gives (svc_mem.c) */
 static void npdm_layout(void) {
     u64 size = 0;
     unsigned char* d = fs_read_file("exefs/main.npdm", &size);
-    if (!d) return;
-    if (size >= 0x80 && size <= 0x4000 && !memcmp(d, "META", 4)) {
-        unsigned flags = d[0x0c];
-        if ((flags & 1) && ((flags >> 1) & 7) == 1) {
-            mem_layout36();
-            LOG("npdm: a 36-bit address space: 64 GiB, the code region at a fixed 128 MiB\n");
-        }
+    int meta = d && size >= 0x80 && size <= 0x4000 && !memcmp(d, "META", 4);
+    if (meta && snx_npdm_ounce(d, size)) {
+        g_ounce = g_shader_sm86 = g_gob_native = 1;
+        g_shader_sm86_dump = g_settings.sm86_dump[0] ? g_settings.sm86_dump : NULL;
+        clock_ounce();
+        LOG("npdm: an Ounce program\n");
+    }
+    if (!g_arm_mod && (g_settings.memory_gb >= 12 || g_ounce)) mem_layout_large_heap();
+    if (!g_arm_mod && g_ounce) {
+        mem_layout_ounce_alias();
+        LOG("memory: alias region %#llx, %llu GiB; heap region %#llx; stack region %#llx\n",
+            (unsigned long long)ALIAS_BASE, (unsigned long long)(ALIAS_SIZE >> 30), (unsigned long long)HEAP_BASE,
+            (unsigned long long)STACK_BASE);
+    }
+    if (meta && (d[0x0c] & 1) && ((d[0x0c] >> 1) & 7) == 1) {
+        mem_layout36();
+        LOG("npdm: a 36-bit address space: 64 GiB, the code region at a fixed 128 MiB\n");
     }
     free(d);
 }
@@ -558,14 +606,14 @@ static void read_npdm(void) {
         free(d);
         return;
     }
-    g_hle.kernel.sysres_size = rd32le(d + 0x14);
-    aci = rd32le(d + 0x70);
-    aci_size = rd32le(d + 0x74);
+    g_hle.kernel.sysres_size = snx_ld_le32(d + 0x14);
+    aci = snx_ld_le32(d + 0x70);
+    aci_size = snx_ld_le32(d + 0x74);
     if (aci < size && aci_size >= 0x38 && aci_size <= size - aci && !memcmp(d + aci, "ACI0", 4)) {
-        caps = rd32le(d + aci + 0x30);
-        caps_size = rd32le(d + aci + 0x34);
+        caps = snx_ld_le32(d + aci + 0x30);
+        caps_size = snx_ld_le32(d + aci + 0x34);
         for (i = 0; caps < aci_size && caps_size <= aci_size - caps && i + 4 <= caps_size; i += 4) {
-            u32 cap = rd32le(d + aci + caps + i), lowest, highest, min_core, max_core;
+            u32 cap = snx_ld_le32(d + aci + caps + i), lowest, highest, min_core, max_core;
             if ((cap & 0xF) != 0x7) continue; /* ThreadInfo: three ones, then a zero */
             lowest = cap >> 4 & 63;
             highest = cap >> 10 & 63;
@@ -627,14 +675,77 @@ static void write_threads(u64 second) {
 
 /* the host threads blocked on a mutex or waiting on a condition variable: the caller as an offset from pm_lock and the
    mutex as one from pm_wait_base, which the runtime's symbols name (nm, addr2line). The watchdog's own report of a
-   deadlock, where no thread notes what it waits for in game terms */
+   deadlock, where no thread notes what it waits for in game terms. Waits of one mutex and caller that many threads
+   share (the guest threads' kernel waits) are one line with their count, so the few others are not lost in them */
+#define LOCK_WAITS 512
+#define LOCK_WAITS_GROUP 4
 static void report_lock_waits(void) {
-    PmWait w[64];
-    int n = pm_waits(w, 64), i;
-    for (i = 0; i < n; i++)
-        WARN("  host thread %llu %s mutex base%+lld, called from pm_lock%+lld\n", (unsigned long long)w[i].tid,
-             w[i].cond ? "waits on a condition with" : "waits for", (long long)((intptr_t)w[i].m - (intptr_t)pm_wait_base()),
-             (long long)((intptr_t)w[i].at - (intptr_t)pm_lock));
+    PmWait w[LOCK_WAITS]; /* 16 KB of the frontend thread's stack */
+    int n = pm_waits(w, LOCK_WAITS);
+    for (int i = 0; i < n; i++) {
+        int same = 0, first = 1;
+        char who[64];
+        for (int j = 0; j < n; j++)
+            if (w[j].m == w[i].m && w[j].at == w[i].at && w[j].cond == w[i].cond) {
+                same++;
+                if (j < i) first = 0;
+            }
+        if (same > LOCK_WAITS_GROUP && !first) continue;
+        if (same > LOCK_WAITS_GROUP)
+            snprintf(who, sizeof who, "%d host threads %s", same, w[i].cond ? "wait on a condition with" : "wait for");
+        else
+            snprintf(who, sizeof who, "host thread %llu %s", (unsigned long long)w[i].tid,
+                     w[i].cond ? "waits on a condition with" : "waits for");
+        WARN("  %s mutex base%+lld, called from pm_lock%+lld\n", who,
+             (long long)((intptr_t)w[i].m - (intptr_t)pm_wait_base()), (long long)((intptr_t)w[i].at - (intptr_t)pm_lock));
+    }
+}
+void resources_text(char* out, size_t size) {
+    size_t n;
+#ifdef MODULE_PACK
+    gui_apple_stats(out, size);
+#else
+    SnxU64 left = 0;
+    if (snx_memory_available(&left))
+        snprintf(out, size, "resources: footprint %llu MiB, the system has %llu MiB free",
+                 (unsigned long long)(snx_footprint() >> 20), (unsigned long long)(left >> 20));
+    else
+        snprintf(out, size, "resources: footprint %llu MiB, the system has ? MiB free",
+                 (unsigned long long)(snx_footprint() >> 20));
+#endif
+    /* the blocks of the renderer: on iOS beside Metal's total, where what Metal holds past them is MoltenVK's own
+       (descriptor pools, pipelines, argument buffers), not the game's textures and buffers */
+    n = strlen(out);
+    if (g_renderer && g_renderer->memory_blocks && n < size)
+        snprintf(out + n, size - n, ", VMA blocks %llu MiB", (unsigned long long)(g_renderer->memory_blocks() >> 20));
+}
+/* log level 2: the three host threads with the most CPU time since the last line, by their names. iOS reported a CPU
+   exception (90 s of CPU in 93 s) that named no thread */
+static void threads_line(void) {
+    static SnxThreadInfo now[THREADS_SEEN];
+    static ThreadsWindow window;
+    char line[512];
+    int n = snx_threads(now, THREADS_SEEN);
+    if (n < 0) {
+        LOG_LIMIT(1, "threads: the system lists none of the process's threads, so no threads line\n");
+        return;
+    }
+    if (threads_line_text(&window, now, (unsigned)n, plat_ns(), line, sizeof line)) LOG("%s\n", line);
+}
+/* a "memory: " line, with the GPU heaps, the first time that what the system still gives the process falls under
+   each floor (resources.c): iOS's room for the app, whose warnings can come too late or not at all before it ends the
+   app (one came 0.1 s before); elsewhere the system's free memory, past which it takes memory back (Android's low
+   memory killer, Linux's OOM killer) or pages. Each frontend tick until the last floor */
+static void memory_floors(void) {
+    static unsigned next;
+    SnxU64 left = 0;
+    unsigned under;
+    if (next >= MEMORY_FLOORS || !snx_memory_available(&left) || !(under = memory_floor_crossed(left, &next))) return;
+    char stats[320], gpu[1024] = "";
+    resources_text(stats, sizeof stats);
+    if (g_renderer && g_renderer->memory_text) g_renderer->memory_text(gpu, sizeof gpu);
+    LOG("memory: under %u MiB free: %s, %s\n", under, stats, gpu);
+    log_sync();
 }
 static u64 frontend_phase(const char* name, u64 began) {
     u64 now = plat_ns();
@@ -645,7 +756,7 @@ static u64 frontend_phase(const char* name, u64 began) {
 }
 static void frontend_loop(void) {
     const u64 period = 1000000000u / VI_REFRESH_HZ;
-    u64 tick = 0, next = plat_ns(), now, changed = next, rate_at = next;
+    u64 tick = 0, next = plat_ns(), now, changed = next, rate_at = next, resources_at = next;
     int frames = 0, stalls = 0, rate_frames = 0;
     double recent_fps = -1;
     while (!g_quit) {
@@ -687,6 +798,7 @@ static void frontend_loop(void) {
 #endif
         pause_unattended();
         state_poll();
+        if (!paused) kernel_core_watch();
         /* here and not on the GPU thread, where writing the pipeline cache would hold up every channel */
         if (tick % 300 == 0) {
             save_hints();
@@ -705,13 +817,18 @@ static void frontend_loop(void) {
                 recent_fps, (double)(now - rate_at) / 1e9, shown);
             rate_at = now;
             rate_frames = shown;
-#ifdef MODULE_PACK
-            {
+            if (g_settings.log_level >= 2) threads_line();
+        }
+        /* log level 2: the memory each second, as a game can take 1 GiB in less than that, and the line at each floor
+           of free memory */
+        if (g_settings.log_level >= 2) {
+            if (now - resources_at >= 1000000000u) {
                 char line[320];
-                gui_apple_stats(line, sizeof line);
+                resources_text(line, sizeof line);
                 LOG("%s\n", line);
+                resources_at = now;
             }
-#endif
+            memory_floors();
         }
         /* a paused game shows nothing new, and isn't stalled; nor is one that waits for the keyboard's box */
         if (shown != frames || paused || overlay_keyboard_shown()) {
@@ -750,44 +867,7 @@ static void frontend_loop(void) {
    starts the game at once (the rest is made in the background as it runs), the run quits (the window closed, Esc),
    or an unattended run's time limit passes. Then the game starts, its window black until it draws. It shows past a
    quarter second only, so a run with little to make doesn't flash it */
-enum { STEP_FIND, STEP_TRANSLATE, STEP_PIPES, STEP_KINDS };
-/* the next row of the screen, a step of a kind first seen at work at *began (set to now_ms the first time) */
-static SnxPrepareStep* prepare_step(SnxPrepareStep* st, int* n, u64* began, u64 now_ms, const char* label, u32 value,
-                                    u32 total, int done) {
-    SnxPrepareStep* s = &st[(*n)++];
-    *s = (SnxPrepareStep){0};
-    if (!*began) *began = now_ms;
-    s->label = label;
-    s->value = value;
-    s->total = total;
-    s->started_ms = *began; /* for the theme's time left */
-    s->done = done;
-    return s;
-}
-/* the screen's rows for p into st (STEP_KINDS of SNX_PREPARE_STEPS at most): their count */
-static int prepare_steps(const RendererPrepare* p, SnxPrepareStep* st, u64 began[STEP_KINDS], u64 now_ms) {
-    SnxPrepareStep* s;
-    int n = 0;
-    if (p->files) { /* the walk that finds the programs, then their translation */
-        s = prepare_step(st, &n, &began[STEP_FIND], now_ms, "FINDING SHADERS", p->files_seen, p->files,
-                         p->programs || !p->scanning);
-        snprintf(s->detail, sizeof s->detail, "%s", "files checked");
-    }
-    if (p->programs) {
-        s = prepare_step(st, &n, &began[STEP_TRANSLATE], now_ms, "PREPARING SHADERS", p->programs_done, p->programs,
-                         !p->scanning);
-        snprintf(s->detail, sizeof s->detail, "(%u new)", p->shipped);
-    }
-    if (p->pipes) {
-        /* the pipelines of earlier runs, made from the shader cache: a player knows them by that name */
-        s = prepare_step(st, &n, &began[STEP_PIPES], now_ms, "LOADING SHADER CACHE", p->pipes_made, p->pipes,
-                         p->pipes_made >= p->pipes);
-        snprintf(s->detail, sizeof s->detail, "%s", "from earlier sessions");
-    }
-    return n;
-}
 typedef char prepare_note_sizes[RENDERER_NOTE_SIZE == SNX_PREPARE_NOTE_SIZE ? 1 : -1]; /* the renderer's, handed on */
-typedef char prepare_step_room[STEP_KINDS <= SNX_PREPARE_STEPS ? 1 : -1];
 static void prepare_draw(const SnxRunTheme* look, const char* title, const SnxPrepareStep* st, int n,
                          const RendererPrepare* p, const char* foot) {
     ui_lock();
@@ -800,7 +880,7 @@ static void prepare_wait(const char* title) {
     RendererPrepare p;
     SnxRunTheme theme = {0}, *look = NULL;
     SnxPrepareStep st[SNX_PREPARE_STEPS];
-    u64 began[STEP_KINDS] = {0}, t0 = plat_ns(), moved = t0;
+    u64 began[SNX_PREPARE_KINDS] = {0}, t0 = plat_ns(), moved = t0;
     u32 was = 0;
     int shown = 0, themed = 0, n = 0, stalls = 0;
     char ended[96] = "", how[96];
@@ -843,7 +923,7 @@ static void prepare_wait(const char* title) {
                  (unsigned long long)(STALL_NS / 1000000000u), p.files_seen, p.files, p.programs_done, p.programs,
                  p.pipes_made, p.pipes, p.loaded ? "read" : "still being read");
         }
-        n = prepare_steps(&p, st, began, now / 1000000u);
+        n = prepare_screen_steps(&p, st, began, now / 1000000u);
         if (now - t0 >= 250000000ull && n && backend_window_shown()) { /* not for a headless run */
             char* dir = !themed && snx_menu_run_theme ? backend_launcher_folder() : NULL;
             if (dir) {
@@ -857,7 +937,7 @@ static void prepare_wait(const char* title) {
                          "Any button or tap: start now. The rest is prepared while you play. Back: menu.");
 #else
             prepare_draw(look, title, st, n, &p,
-                         "Any key, button or tap: start now. The rest is prepared while you play. Esc: quit.");
+                         "Any key, button or tap: start now. The rest is prepared while you play. Esc twice: quit.");
 #endif
             shown = 1;
         }
@@ -866,7 +946,7 @@ static void prepare_wait(const char* title) {
     g_renderer->prepare(&p);
     if (shown && !g_quit) { /* the steps as they ended, a quarter second; then gone, the window black until the game
                                draws */
-        n = prepare_steps(&p, st, began, plat_ns() / 1000000u);
+        n = prepare_screen_steps(&p, st, began, plat_ns() / 1000000u);
         plat_sleep_ns(40000000); /* refresh's pace after the loop's last picture, so this one isn't dropped */
         prepare_draw(look, title, st, n, &p, "");
         plat_sleep_ns(250000000);
@@ -953,7 +1033,7 @@ static void exe_folder(char* out, size_t size) {
     size_t n;
     snprintf(out, size, "%s", g_exedir[0] ? g_exedir : ".");
     n = strlen(out);
-    while (n > 1 && is_separator(out[n - 1])) out[--n] = 0;
+    while (n > 1 && snx_is_any_separator(out[n - 1])) out[--n] = 0;
 }
 /* <game>.next in the game's folder, read and taken away when it names this program, before anything reads the game's
    files: what the program that ended for it handed over. One naming another program is left for that one */
@@ -961,7 +1041,7 @@ static void handover_take(void) {
     char folder[sizeof g_exedir], path[sizeof g_exedir + 300];
     const char* leaf;
     exe_folder(folder, sizeof folder);
-    for (leaf = folder + strlen(folder); leaf > folder && !is_separator(leaf[-1]); leaf--) continue;
+    for (leaf = folder + strlen(folder); leaf > folder && !snx_is_any_separator(leaf[-1]); leaf--) continue;
     if (snx_path_format(path, sizeof path, "%s/%s.next", folder, leaf)) return;
     g_next_taken = snx_next_read(path, &g_next, g_next_why, sizeof g_next_why);
     if (g_next_taken > 0 && strcmp(g_next.program, g_exename)) { /* another's */
@@ -1044,6 +1124,12 @@ int snx_main(int argc, char** argv) {
     const SnxModule* mod;
     u64 entry = 0; /* the main thread's, in the module as it runs (nce_module) */
     int status, i;
+    /* --game DIR and the run's settings the drivers share (--seconds N, --frames N, --shot PATH, --script SPEC), given
+       apart, as the --key=value the settings are read as (common/utilities/cli.h) */
+    const unsigned apart = SNX_CLI_BIT(SNX_CLI_GAME) | SNX_CLI_BIT(SNX_CLI_SECONDS) | SNX_CLI_BIT(SNX_CLI_FRAMES) |
+                           SNX_CLI_BIT(SNX_CLI_SHOT) | SNX_CLI_BIT(SNX_CLI_SCRIPT);
+    char** joined = snx_cli_joined(argc, argv, apart, &argc);
+    argv = joined;
     hle_init(); /* before anything, the options included, touches g_hle */
     nvn_init(); /* and g_nvn */
     /* The driver's dump-play options also belong to the runtime when it reads the dump in place. */
@@ -1112,15 +1198,11 @@ int snx_main(int argc, char** argv) {
     /* this run's settings: each --key=value before a "--" (-v is log=2); -f and --fullscreen=0|1 through startup.c's
        record of the last given, which a --fullscreen=... here would only repeat */
     for (i = 1; i < argc && strcmp(argv[i], "--"); i++) {
-        const char *arg = argv[i], *eq = strchr(arg, '=');
+        const char* arg = argv[i];
         char key[64];
+        const char* value = ini_arg(arg, key, sizeof key);
         if (!strcmp(arg, "-v")) ini_override("log", "2");
-        if (strncmp(arg, "--", 2) || !eq || (size_t)(eq - arg - 2) >= sizeof key || !strncmp(arg, "--game=", 7) ||
-            !strncmp(arg, "--fullscreen=", 13))
-            continue;
-        memcpy(key, arg + 2, (size_t)(eq - arg - 2));
-        key[eq - arg - 2] = 0;
-        ini_override(key, eq + 1);
+        if (value && strcmp(key, "game") && strcmp(key, "fullscreen")) ini_override(key, value);
     }
     if (g_cli_fullscreen >= 0) ini_override("fullscreen", g_cli_fullscreen ? "1" : "0");
     snprintf(ini, sizeof ini, "%s%s.ini", g_confdir, g_exename);
@@ -1140,6 +1222,11 @@ int snx_main(int argc, char** argv) {
        public reports and the folder names their account */
     LOG("ScarletNX - %s\n", title);
     LOG("build: %s\n", snx_build_log_line());
+    {
+        char run[SNX_RUN_LOG_LINE];
+        snx_run_log_line(run, (long long)time(NULL));
+        LOG("%s\n", run);
+    }
     {
         char sys[384];
         plat_system_info(sys, sizeof sys);
@@ -1169,6 +1256,7 @@ int snx_main(int argc, char** argv) {
     if (snx_tracy_init(title)) WARN("tracy: no capture this run; it goes on without one\n");
     LOG("startup: checking game layout\n");
     say_old_layout();
+    mark_start();
     /* before the JIT's first load (jit_init, arm.c's blocks, the GPU's macros), and only when asked: GDB stops the
        game to read each one */
     if (g_opt_gdb && g_settings.gdb_jit_symbols) {
@@ -1185,14 +1273,16 @@ int snx_main(int argc, char** argv) {
     snx_ir_slp_vectorizer(g_settings.slp_vectorizer); /* before the JIT's first compile too */
     snx_ir_fpsr_flags(g_settings.fpsr_flags);
     snx_ir_volatile_memory(g_settings.volatile_load_stores);
+    snx_ir_abi_contract(g_settings.abi_contract);
     snx_ir_diagnostics(g_settings.ir_stats, g_settings.ir_dump_pc);
     snx_ir_branch_profile(g_settings.ir_branch_profile);
 
     fs_init(keys, title_keys); /* the npdm is read through it, and mem_init's layout comes before */
-    npdm_layout(); /* the address space type's layout, before mem_init sizes its blocks in it */
-    if (snx_nx_is_switch2(g_hle.kernel.title_id)) {
+    npdm_layout(); /* the address space type's layout and the larger heap, before mem_init sizes its blocks in it */
+    /* Raiders by its title when its NPDM does not say Ounce (npdm_layout then laid the Ounce's layout and GOB) */
+    if (!g_ounce && snx_nx_is_switch2(g_hle.kernel.title_id)) {
         mem_layout_switch2();
-        g_gpu.gob_switch2 = 1; /* its GPU's GOB order, before the GPU starts */
+        g_gob_native = 1; /* its GPU's GOB order (texture/blocklinear.h), before the GPU starts */
     }
     free(keys);
     free(title_keys);
@@ -1209,7 +1299,9 @@ int snx_main(int argc, char** argv) {
         int measured = snx_memory_available(&available);
         mem_fit(measured, available, footprint);
     }
+    mem_gb_said();
     kernel_init();
+    plat_trap_waiting(kthread_fault_lend);
     dispatch_init();
     if (g_arm_mod) arm_dispatch_init();
     LOG("startup: loading runtime hints\n");
@@ -1294,5 +1386,6 @@ int snx_main(int argc, char** argv) {
 done:
     free(keys);
     free(title_keys);
+    free(joined);
     return status;
 }

@@ -2,7 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* glslc: the OpenGL ES shading language compiled into SPIR-V, for the backends that run OpenGL ES programs on Vulkan.
    It takes GLSL ES 1.00, 3.00, 3.10 and 3.20 (what an OpenGL ES 3.2 GPU of the Mali-G52's class takes) for the
-   vertex, fragment and compute stages, and writes a SPIR-V 1.3 module for Vulkan 1.1. docs/GLSLC.md lists what it
+   vertex, fragment and compute stages, and writes a SPIR-V 1.3 module for Vulkan 1.1. docs/layers/gpu/glslc.md lists what it
    compiles, what it does not yet, and how the OpenGL ES interface (locations, bindings, loose uniforms) maps onto
    Vulkan's. Nothing in the build compiles a shader with it: ScarletNX's own shaders are Vulkan GLSL, compiled by the
    host's glslangValidator (cmake/glsl.cmake).
@@ -24,7 +24,8 @@
 /* The bounds of one compilation. Positions and indices are 16 bits, so none is past 65535 */
 #define SNX_GLSLC_MAX_SOURCE       65535u  /* bytes of source: a view's position is 16 bits */
 #define SNX_GLSLC_MAX_TOKENS       32768u  /* tokens after preprocessing, the end included */
-#define SNX_GLSLC_MAX_MACROS       512u    /* #define'd names, predefined ones included */
+#define SNX_GLSLC_MAX_MACROS       512u    /* #define'd names, the predefined ones the shader reads included */
+#define SNX_GLSLC_MAX_NAMES        8192u   /* distinct names the preprocessor reads, predefined macros' included */
 #define SNX_GLSLC_MAX_MACRO_TOKENS 8192u   /* the parameters and bodies of every macro */
 #define SNX_GLSLC_MAX_EXPANSION    4096u   /* the tokens one macro use expands to, with its arguments */
 #define SNX_GLSLC_MAX_MACRO_DEPTH  32u     /* macros expanding inside each other */
@@ -116,9 +117,16 @@ typedef int (*GlslcBindFn)(void* user, const GlslcResource* resource, uint32_t* 
 typedef struct {
     GlslcStage stage;
     /* NULL: each resource at the set and binding it gives, else at the first free binding of set 0. The default
-       uniform block is not the map's: it takes the first free binding of set 0 after the others */
+       uniform block takes the first free binding of set 0 after the others, unless map_default gives it to the map */
     GlslcBindFn bind;
     void* bind_user; /* bind's first argument */
+    /* nonzero: bind places the default uniform block too, as a UNIFORM_BLOCK with an empty name and its size, after
+       the other resources. A program's stages each have a default block, and the backend puts them apart */
+    int map_default;
+    /* nonzero: a fragment shader reads gl_FragCoord.y as y * flip.x + flip.y and gl_PointCoord.y as y * flip.z +
+       flip.w, flip a vec4 at offset 0 of a push constant block. A backend that draws a framebuffer with a negative
+       viewport height (GL's origin) gives (-1, height, 1, 0) there, and (1, 0, -1, 1) for one drawn upright */
+    int flip_y;
 } GlslcOptions;
 
 /* The scratch memory of compilations: every array of the bounds above, carved anew by each compilation, so nothing

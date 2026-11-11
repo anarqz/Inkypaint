@@ -40,7 +40,8 @@ static inline void ev_clear(u32 id) {
 }
 static inline u8* shm_ptr(u32 id) { return kshmem_ptr(kshm(id)); }
 u32 ev_handle(u32 ev); /* a handle to the event for a reply, with its own reference */
-/* a new event for a reply that only the game holds, signaled or not. Returns 0, for a handler to return */
+/* a new event for a reply that only the game holds, signaled or not. Returns 0, OutOfHandles with the handle table
+   full or OutOfResource with every event in use, for a handler to return */
 int new_event(u32* event, const char* name, int signaled);
 u32 owned_event(const char* name); /* a new event the service keeps a reference on: its id */
 
@@ -52,6 +53,7 @@ extern const u64 g_user_id[2];
 void am_init(void); /* the applet events, and the messages queued at startup */
 SvcObj* new_appletoe(void);
 SvcObj* new_appletae(void);
+SvcObj* new_gsv_session(void); /* the TIPC graphics supervisor session that am returns */
 
 /* ---- users.c: the console's users (common/utilities/users.h) */
 void snx_users_init(void); /* snx_users_load of the data folder's users/, the game stopped if it says no */
@@ -85,12 +87,17 @@ void audio_clock(void* arg);
 SvcObj* new_audren(void);
 SvcObj* new_aud_u(void);
 SvcObj* new_audout(void);
+SvcObj* new_audin(void); /* audin:u: no microphone to open */
+SvcObj* new_aud(void);   /* aud:u, the Ounce native audio manager */
 SvcObj* new_hwopus(void);
 
 /* ---- misc.c: the small services */
 SvcObj* new_apm(void);
 SvcObj* new_lm(void);
 SvcObj* new_pctl(void);
+SvcObj* new_chat(void);
+SvcObj* new_ntc(void);
+SvcObj* new_stpl(void);
 SvcObj* new_ns(void);
 SvcObj* new_prepo(void);
 SvcObj* new_psm(void);
@@ -100,6 +107,7 @@ SvcObj* new_mm(void);
 SvcObj* new_nfp(void);
 SvcObj* new_nfc(void);
 SvcObj* new_caps(void);
+SvcObj* new_capssu(void);
 SvcObj* new_bcat(void);
 SvcObj* new_nim(void);
 SvcObj* new_aoc(void);
@@ -108,12 +116,12 @@ SvcObj* new_mii(void);
 SvcObj* new_ectx(void);
 SvcObj* new_spl(void);
 SvcObj* new_btmu(void);
-SvcObj* new_audin(void);
 u32 apm_configuration(u32 mode); /* apm's performance configuration of a mode, Normal (0) or Boost */
 void apm_set_configuration(u32 mode, u32 config);
 void apm_cpu_boost(u32 boost); /* am's SetCpuBoostMode: Boost mode's configuration for it */
 SvcObj* new_ngc(void);
 SvcObj* new_ngct(void);
+SvcObj* new_olsc(void);
 
 /* ---- audren.c: the audio renderer */
 int audren_update(SvcObj* o, IpcBuf in, IpcBuf out); /* RequestUpdate, on its input and output buffers */
@@ -201,7 +209,7 @@ typedef struct {
 typedef struct {
     u32 obj;
     u32 applet_id, mode;
-    u32 state_ev, out_ev, interactive_ev;
+    u32 state_ev, out_ev, interactive_ev, unknown170_ev; /* unknown170_ev: never signaled (am.swipc) */
     SvcObj* in[AM_IN_DATA]; /* the storages the game pushed, in order (common arguments first) */
     int nin;
     SvcObj* out[AM_OUT_DATA]; /* the interactive replies, oldest first */
@@ -269,10 +277,10 @@ typedef struct {
 #define AUDOUT_BUFFERS 64 /* appended and released buffers an audio out holds */
 #define AUDOUT_MAX     32 /* the audio outs open at once: the console's audout:u has a dozen (Eden's 12 sessions) */
 #define AUDDEV_MAX     32 /* the IAudioDevices: one per GetAudioDeviceService, a few in a game's run */
-/* the firmware keeps 24 decoders (OutOfOpusDecoders after); a closing one is still in the pool after the count of
-   open ones dropped, which a decoder opened on another thread meanwhile may need room beside */
+/* the firmware keeps 24 decoders (OutOfOpusDecoders after), as many as the pool holds: audio.c counts the slots
+   taken, a closing decoder's among them, before an open takes one */
 #define SNX_HWOPUS_MAX_DECODERS 24
-#define HWOPUS_POOL             (2 * SNX_HWOPUS_MAX_DECODERS)
+#define HWOPUS_POOL             SNX_HWOPUS_MAX_DECODERS
 struct AVCodecContext;
 struct AVPacket;
 struct AVFrame;
@@ -325,10 +333,19 @@ typedef struct {
     float* hist; /* the last ntaps samples of each channel at 48 kHz, a ring at hpos */
     u32 queued, cap, phase, ntaps, hpos;
 } HwOpus;
+/* a decoder of one stream outside the service (audio.c), for hle/hook/codec.c: NULL when it can't be opened. A packet
+   is the service's, behind its 8 byte header; out takes its samples, interleaved, little-endian */
+HwOpus* hwopus_new(u32 rate, u32 channels);
+void hwopus_delete(HwOpus* h);
+int hwopus_decode_packet(HwOpus* h, const u8* in, u64 in_size, i16* out, u64 out_size, int reset, u32* consumed,
+                         u32* samples);
+/* the Ounce's output streams (hle/hook/audio_stream.c) played up to now, guest time: the audio clock's turn */
+void outstream_tick(u64 now);
 typedef struct {
     u32 ev;              /* the renderers' system event, every frame */
     AudOut* outs;        /* every open audio out, for the clock */
     float device_volume; /* the output device's, as SetAudioDeviceOutputVolume set it */
+    u8 auto_tune;        /* the output volume's auto-tune mode, for its getter: what plays keeps its volume */
     u32 hwopus_live;     /* decoders open, across every hwopus session */
     AudOut outs_pool[AUDOUT_MAX];
     AudRen rens[SNX_AUDREN_MAX];
@@ -339,7 +356,7 @@ typedef struct {
 } HleAudio;
 /* audio's host side: locks and condition variables, which a save state never holds (hle.h's g_host) */
 typedef struct {
-    PMutex lk; /* the audio outs, and the device's volume */
+    PMutex lk; /* the audio outs, the device's volume, and an hwopus open's count and take */
     /* a game pause: hold asks the clock's thread to stop at the top of its turn, held says it has, both under lk */
     PCond hold_cv;
 } HostAudio;

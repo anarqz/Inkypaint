@@ -2,8 +2,9 @@
    Copyright 2026 the ScarletNX contributors */
 /* ipc.c's parse() and ipc_handle() driven with raw HIPC messages in guest memory, laid out byte for byte as libnx's
    client builds them: plain, domain and TIPC requests, the control requests, the requests sf refuses with a result
-   and the ones the kernel refuses before the server sees them, what a failed command returns, and the crash report's
-   ring. The kernel under ipc.c (handles, objects, locks, guest memory, logging) is stood in for here */
+   and the ones the kernel refuses before the server sees them, what a failed command returns, the crash report's
+   ring, and log=2's counters with their line. The kernel under ipc.c (handles, objects, locks, guest memory, logging)
+   is stood in for here */
 #include <stdarg.h>
 #include <stddef.h>
 
@@ -34,10 +35,18 @@ void pm_unlock(PMutex* m) {
     CHECK(test_locks > 0);
     test_locks--;
 }
+/* the clock: a request takes test_takes of it in its handler, so the counters' times are exact */
+static u64 test_now = 1000, test_takes;
+u64 plat_ns(void) { return test_now; }
+static char test_line[2048]; /* the last "ipc:" line of the verbose log, the counters' */
 void logf_(int level, const char* format, ...) {
-    (void)level;
-    if (!test_log) return;
     va_list args;
+    if (level == 2 && !strncmp(format, "ipc:", 4)) {
+        va_start(args, format);
+        vsnprintf(test_line, sizeof test_line, format, args);
+        va_end(args);
+    }
+    if (!test_log) return;
     va_start(args, format);
     vfprintf(stderr, format, args);
     va_end(args);
@@ -79,7 +88,10 @@ void kobj_unref(KObj* o) {
     else if (o->type == KO_SESSION)
         ksession_destroy(o);
 }
+static int handles_left = -1; /* how many more handles the table gives, when a test bounds it */
 u32 h_new(KObj* o) {
+    if (!handles_left) return 0; /* the table is full */
+    if (handles_left > 0) handles_left--;
     for (u32 i = 0; i < 64; i++)
         if (!handles[i]) {
             kobj_ref(o);
@@ -97,7 +109,7 @@ KObj* h_get_ref(u32 h, int type) {
 }
 int h_close(u32 h) {
     KObj* o = handle_object(h);
-    if (!o) return R_BADHANDLE;
+    if (!o) return SNX_RC_SVC_INVALID_HANDLE;
     handles[h - H_BASE] = NULL;
     kobj_unref(o);
     return 0;
@@ -336,8 +348,11 @@ static SvcObj* test_object(const char* name) {
 #define RC_FAIL RC(5, 7)
 /* records what reached it. 1 answers the sum of two words and a constant, 2 fails after putting handles, an object
    and data in the reply, 3 answers an object, 4 answers a missing object, 5 answers 0xD0 bytes, 6 0x100 bytes (more
-   than fits), 7 two copy handles and 0xD0 bytes, 8 claims the crash report ring's next 32 entries while it runs */
+   than fits), 7 two copy handles and 0xD0 bytes, 8 claims the crash report ring's next 32 entries while it runs, 11
+   answers a copy handle, two objects and a word; 9, 10 and 20 to 28 are commands it doesn't have, which the tests
+   of the requests it refuses and of the counters send */
 static int test_dispatch(SvcObj* self, IpcCtx* c) {
+    test_now += test_takes;
     got.calls++;
     got.self = self;
     got.type = c->type, got.cmd = c->cmd, got.token = c->token, got.raw_size = c->raw_size;
@@ -382,6 +397,12 @@ static int test_dispatch(SvcObj* self, IpcCtx* c) {
             return 0;
         case 8:
             for (int i = 0; i < 32; i++) ring_claim();
+            return 0;
+        case 11:
+            out_copy_h(c, event_handle());
+            out_obj(c, test_object("test:child"));
+            out_obj(c, test_object("test:child"));
+            out32(c, 0xBAD);
             return 0;
         default: return RC(10, 221);
     }
@@ -901,6 +922,78 @@ static void reply_sizes(void) {
     CHECK(h_close(h) == 0);
 }
 
+/* log=2's counters: each served request counts on its (service, command) pair with the time it took, and
+   ipc_stats_log gives a window's sum and the 8 pairs that took the most; nothing counts on another log level */
+static void counted(u32 h, u32 cmd, int times, u64 takes) {
+    test_takes = takes;
+    for (int i = 0; i < times; i++) {
+        clear();
+        cmif_make_request(msg(), (CmifRequestFormat){.request_id = cmd});
+        send(h);
+    }
+    test_takes = 0;
+}
+static void counters(u32 h) {
+    u32 used;
+    g_settings.log_level = 1;
+    counted(h, 9, 4, 250000);
+    ipc_stats_log(5000000000u);
+    CHECK(!g_host.ipc.nstat && !g_host.ipc.stat_since && !test_line[0]);
+    g_settings.log_level = 2;
+    ipc_stats_log(6000000000u); /* the first call only starts the window */
+    CHECK(!test_line[0]);
+    counted(h, 9, 5, 250000);
+    counted(h, 10, 3, 1000);
+    counted(h, 1, 2, 0);
+    ipc_stats_log(8000000000u);
+    CHECK(!strcmp(test_line, "ipc: 10 requests served in 2.00 s (5 a second) took 1.253 ms, to 3 commands; the most "
+                             "time: test:p cmd 9 5 in 1.250 ms, test:p cmd 10 3 in 0.003 ms, test:p cmd 1 2 in 0.000 "
+                             "ms\n"));
+    /* the next window starts empty, with the pairs known */
+    ipc_stats_log(9000000000u);
+    CHECK(!strcmp(test_line, "ipc: 0 requests served in 1.00 s (0 a second) took 0.000 ms, to 0 commands; the most "
+                             "time: none\n"));
+    CHECK(g_host.ipc.nstat == 3);
+    /* 9 pairs: the line names the 8 that took the most, and sums them all */
+    for (u32 i = 0; i < 9; i++) counted(h, 20 + i, 1, 1000 * (i + 1));
+    ipc_stats_log(10000000000u);
+    CHECK(strstr(test_line, "ipc: 9 requests served in 1.00 s (9 a second) took 0.045 ms, to 9 commands; the most "
+                            "time: test:p cmd 28 1 in 0.009 ms, test:p cmd 27 1 in 0.008 ms,"));
+    CHECK(strstr(test_line, "test:p cmd 21 1 in 0.002 ms\n") && !strstr(test_line, "cmd 20 "));
+    /* what is served on log level 1 is not counted, and the level's return starts a new window */
+    g_settings.log_level = 1;
+    test_line[0] = 0;
+    counted(h, 9, 1, 250000);
+    ipc_stats_log(11000000000u);
+    CHECK(!test_line[0] && !g_host.ipc.stat_since);
+    g_settings.log_level = 2;
+    counted(h, 9, 1, 250000); /* before the window: dropped as it starts */
+    ipc_stats_log(12000000000u);
+    CHECK(!test_line[0]);
+    /* a full table: the pairs past it count in one sum, and those in it go on apart */
+    used = g_host.ipc.nstat;
+    for (u32 cmd = 0; cmd < IPC_STAT_PAIRS + 100; cmd++) stat_add("stat:fill", cmd, 1000);
+    CHECK(g_host.ipc.nstat == IPC_STAT_PAIRS && g_host.ipc.stat_rest.n == 100 + used);
+    stat_add("stat:new", 1, 5000);
+    counted(h, 9, 2, 250000);
+    ipc_stats_log(13000000000u);
+    {
+        char want[256];
+        snprintf(want, sizeof want,
+                 "ipc: %u requests served in 1.00 s (%u a second) took %.3f ms, to %u commands; "
+                 "the most time: test:p cmd 9 2 in 0.500 ms, stat:fill cmd ",
+                 IPC_STAT_PAIRS + 103, IPC_STAT_PAIRS + 103, (double)(IPC_STAT_PAIRS + 100) / 1e3 + 0.505,
+                 IPC_STAT_PAIRS - used + 1);
+        CHECK(!strncmp(test_line, want, strlen(want)));
+        snprintf(want, sizeof want, "; %u more in %.3f ms to commands past the first %d\n", 101 + used,
+                 (double)(100 + used) / 1e3 + 0.005, IPC_STAT_PAIRS);
+        CHECK(strstr(test_line, want));
+    }
+    g_settings.log_level = 1;
+    ipc_stats_log(14000000000u);
+    CHECK(!g_host.ipc.stat_rest.n);
+}
+
 /* the crash report's ring: one entry a request, served or not, and a request whose service runs long leaves alone the
    entry that took its slot meanwhile */
 static void ring_entries(u32 h) {
@@ -1007,6 +1100,60 @@ static void clones(void) {
     CHECK(h_close(h) == 0 && objects_live == objects);
 }
 
+/* The handle table filling up under a reply: an object that gets no session fails the request with OutOfHandles, and
+   what the reply held until then goes (the first object's session, the copy handle, the data), where the game would
+   get success with a move handle of 0. A clone that gets no handle fails the same way, and takes nothing with it */
+static void full_handle_table(void) {
+    int objects = objects_live, events = events_live;
+    SvcObj* root = test_object("test:f");
+    u32 h = session_new(root), open = 0;
+    for (u32 i = 0; i < 64; i++) open += handles[i] != NULL;
+    clear();
+    cmif_make_request(msg(), (CmifRequestFormat){.request_id = 11});
+    handles_left = 2; /* the event's and the first object's */
+    CHECK(send(h) == 0);
+    handles_left = -1;
+    CmifResponse resp = cmif_parse_response(msg(), 0, 0);
+    CHECK(resp.result == SNX_RC_SVC_OUT_OF_HANDLES);
+    CHECK(snx_ld_le32(msg() + 4) >> 31 == 0); /* no handle descriptor: neither a copy nor a move handle */
+    CHECK(objects_live == objects + 1 && events_live == events);
+    for (u32 i = 0; i < 64; i++) open -= handles[i] != NULL;
+    CHECK(open == 0); /* the handles there were before the request, and no other */
+    /* CloneCurrentObject and CloneCurrentObjectEx */
+    for (u32 cmd = 2; cmd <= 4; cmd += 2) {
+        clear();
+        cmif_make_control_request(msg(), cmd, cmd == 4 ? 4 : 0);
+        handles_left = 0;
+        CHECK(send(h) == 0);
+        handles_left = -1;
+        CHECK(cmif_parse_response(msg(), 0, 0).result == SNX_RC_SVC_OUT_OF_HANDLES && root->refs == 1);
+    }
+    CHECK(h_close(h) == 0 && objects_live == objects);
+}
+
+/* every domain in use (DOMAIN_MAX sessions converted): ConvertCurrentObjectToDomain answers sf's OutOfDomains and the
+   session stays plain, with its object's references as they were; with a domain free again it converts */
+static void full_domains(void) {
+    int objects = objects_live;
+    SvcObj* root = test_object("test:d");
+    u32 h = session_new(root);
+    KSession* s = (KSession*)handle_object(h);
+    u8 filled[DOMAIN_MAX] = {0};
+    for (u32 i = 0; i < DOMAIN_MAX; i++) /* every free slot taken, as a pool's slot that isn't zero is */
+        if (!g_hle.ipc.domains[i].refs) g_hle.ipc.domains[i].refs = filled[i] = 1;
+    clear();
+    cmif_make_control_request(msg(), 0, 0);
+    CHECK(send(h) == 0);
+    CHECK(cmif_parse_response(msg(), 0, 0).result == SNX_RC_SF_HIPC_OUT_OF_DOMAINS && !s->domain && root->refs == 1);
+    for (u32 i = 0; i < DOMAIN_MAX; i++)
+        if (filled[i]) g_hle.ipc.domains[i].refs = 0;
+    clear();
+    cmif_make_control_request(msg(), 0, 0);
+    CHECK(send(h) == 0);
+    CHECK(cmif_parse_response(msg(), 0, 0).result == 0 && s->domain && root->refs == 2);
+    CHECK(h_close(h) == 0 && objects_live == objects);
+}
+
 /* what sf closes the session for: a message type it doesn't serve, a TIPC close, a CMIF close. The client's
    SendSyncRequest and every later one get SessionClosed, and the crash report's ring shows them */
 static void session_closes(void) {
@@ -1044,6 +1191,7 @@ int main(void) {
     SvcObj* root = test_object("test:p");
     u32 h = session_new(root);
     plain_requests(h, root);
+    counters(h);
     ring_entries(h);
     plain_refusals(h);
     kernel_refusals(h);
@@ -1053,6 +1201,8 @@ int main(void) {
     domain_requests(h, root);
     failed_command(h, 1);
     clones();
+    full_handle_table();
+    full_domains();
     session_closes();
     /* a plain Close (type 2): sf closes the session, and the client then closes its handle */
     clear();

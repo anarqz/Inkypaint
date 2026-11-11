@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The memory model of the device, and guest memory that the GPU reads in place (vk_memory, docs/GPU_OWNERSHIP.md).
+/* The memory model of the device, and guest memory that the GPU reads in place (vk_memory, docs/layers/gpu/ownership.md).
 
    The console's CPU and GPU share one memory: a game writes vertices and indices, and the GPU reads those bytes with no
    copy. The copy path (buffer.c) checks each guest range at each guest submit, and copies what changed into a staging
@@ -177,7 +177,6 @@ typedef struct {
     View* view; /* sorted by dst */
     u32 nview, capview;
     int can_view;   /* and exports a chunk as a dma-buf, which a view maps */
-    int view_probed; /* the first chunk's dma-buf mapped by the CPU once, can_view cleared if it can't be */
     int can_place;  /* the device maps memory where it is told, and gives the address back reserved */
     int placed;     /* on: the windows committed whole are chunks (vk_uma_placed) */
     u32 place_type; /* the memory type of the chunks: host-visible and coherent, cached where it can be */
@@ -219,36 +218,12 @@ static const char* model_name(int m) {
            : m == VK_MEM_REBAR ? "discrete, the CPU maps all of its memory (resizable BAR)"
                                : "discrete, the CPU maps a small window of its memory";
 }
-/* Which memory the device has: an integrated GPU, or one that isn't discrete whose biggest device-local heap the CPU
-   maps and holds most of the memory, shares the CPU's. A discrete GPU whose device-local and host-visible memory is at
-   least half of its biggest device-local heap has resizable BAR. Else the window is small (256 MiB without resizable
-   BAR). */
+/* Which memory the device has (vk_common.h's snx_vk_memory_model, which the 3DS's device asks too) */
 static int mem_model(void) {
     VkPhysicalDeviceMemoryProperties mp;
-    u64 total = 0, dl = 0, dlhv = 0;
-    int dl_heap = -1;
     vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
-    for (u32 h = 0; h < mp.memoryHeapCount; h++) {
-        total += mp.memoryHeaps[h].size;
-        if ((mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[h].size > dl) {
-            dl = mp.memoryHeaps[h].size;
-            dl_heap = (int)h;
-        }
-    }
-    for (u32 t = 0; t < mp.memoryTypeCount; t++) {
-        VkMemoryPropertyFlags f = mp.memoryTypes[t].propertyFlags;
-        u64 size = mp.memoryHeaps[mp.memoryTypes[t].heapIndex].size;
-        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && size > dlhv)
-            dlhv = size;
-    }
-    if (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
-        g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
-        return VK_MEM_UMA;
-    /* not a discrete GPU with resizable BAR and more memory of its own than the system's */
-    if (g_vk.props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && dl_heap >= 0 && dlhv == dl && dl > total / 2)
-        return VK_MEM_UMA;
-    if (dl && dlhv >= dl / 2) return VK_MEM_REBAR;
-    return VK_MEM_SMALL_BAR;
+    SnxVkMemoryModel model = snx_vk_memory_model(g_vk.props.deviceType, &mp);
+    return model == SNX_VK_UMA ? VK_MEM_UMA : model == SNX_VK_REBAR ? VK_MEM_REBAR : VK_MEM_SMALL_BAR;
 }
 /* before the device is made: the model, and the path that vk_memory (0 auto, 1 copy, 2 UMA) and the device's
    extensions give: guest memory imported where it is, else (Android) moved into AHardwareBuffers. The extension to
@@ -537,7 +512,6 @@ static void chunk_reap(void) {
             pm_unlock(&g_uma.lk);
         }
 }
-static int chunk_fd(Chunk* c);
 /* GPU memory for the window at cpu, mapped there over the reservation: 0 when the driver refuses */
 static int chunk_make(Chunk* c, u64 cpu) {
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -586,17 +560,6 @@ static int chunk_make(Chunk* c, u64 cpu) {
         plat_alias_unmap(GP(cpu), MEM_PLACED); /* the reservation again, whatever a failed map left there */
         chunk_destroy(c);
         return 0;
-    }
-    /* A driver that exports the dma-buf can still refuse the CPU's mmap of it past its start, which a view of a
-       piece of a chunk needs (NVIDIA's 615 gives EINVAL there and maps offset 0): then each view is a copy, and
-       vk_uma_can_view says so before one is tried */
-    if (g_uma.can_view && !g_uma.view_probed) {
-        int fd = chunk_fd(c);
-        g_uma.view_probed = 1;
-        if (fd < 0 || !plat_vm_fd_mappable(fd, 0x10000, 0x1000)) {
-            g_uma.can_view = 0;
-            LOG("vulkan: the driver's dma-bufs of GPU memory cannot be mapped by the CPU: views of it are copies\n");
-        }
     }
     return 1;
 }
@@ -764,7 +727,7 @@ static int placed_view(u64 dst, u64 src, u64 size) {
         u64 s = src + at, n = view_piece(s, size - at);
         Chunk* c = placed_of(&s, n);
         int fd = chunk_fd(c);
-        if (fd < 0 || plat_vm_map_fd(GP(dst + at), n, fd, s - c->cpu)) {
+        if (fd < 0 || plat_vm_map_fd(GP(dst + at), n, fd, s - c->cpu, MEM_PLACED)) {
             plat_alias_unmap(GP(dst + at), n); /* whatever a failed MAP_FIXED left */
             if (at) view_unmap(dst, at);
             LOG_LIMIT(8, "vulkan: a view of GPU memory %llx+%llx at %llx could not be mapped: it is a copy\n",
@@ -980,10 +943,16 @@ static u32 imp_get(u64 cpu, u64 len) {
     }
     Imp m;
     u64 t0 = plat_ns();
+    /* the driver takes the pages for writing, and refuses those a scan protected (write tracking by protection,
+       write_tracking=1 or a host without userfaultfd's): they open for the import, and close once it is in the table,
+       whose pages the scans leave alone from then on (vk_uma_import_in) */
+    const int opened = !g_uma.migrate;
+    if (opened) plat_ww_open(GP(lo), hi - lo);
     const char* why = g_uma.migrate                       ? region_make(&m, lo, hi - lo)
                       : imp_make(&m, lo, hi - lo, GP(lo)) ? NULL
                                                           : snx_vk_result_str(g_uma.import_result);
     if (why) {
+        if (opened) plat_ww_close(GP(lo), hi - lo);
         fail(lo, hi, why);
         return ~0u; /* the imports there stay */
     }
@@ -996,6 +965,7 @@ static u32 imp_get(u64 cpu, u64 len) {
     g_uma.imp[first] = m;
     g_uma.nimp++;
     pm_unlock(&g_uma.lk);
+    if (opened) plat_ww_close(GP(lo), hi - lo);
     return first;
 }
 
@@ -1140,6 +1110,7 @@ int vk_uma_pending_cpu(u64 cpu, u64 len) {
     return g_uma_any && len && pend_hit_pages(&g_uma.out_pages, cpu >> 12, (cpu + len - 1) >> 12);
 }
 u64 vk_uma_out_adds(void) { return g_uma.out_pages.adds; }
+u64 vk_uma_out_waits(void) { return g_uma.out_waits; }
 /* the newest submit with an in-place write over guest memory [cpu, cpu + n), 0 for none */
 static u64 newest_out(u64 cpu, u64 n) {
     for (u32 k = g_uma.nout; k-- > 0;)
@@ -1222,6 +1193,33 @@ int vk_uma_publish(u64 cpu, u64 len, VkBuffer src, u64 off) {
 }
 int vk_uma_copy_pending(u64 cpu, u64 len, VkBuffer* buf, u64* off) {
     return vk_uma_pending_cpu(cpu, len) && bind(cpu, len, 1, buf, off);
+}
+u64 vk_uma_import_part(u64 cpu, u64 len, int* held) {
+    *held = 0;
+    if (!vk_uma() || !len || g_uma.nchunk) return 0; /* placed memory isn't split here */
+    drop_dead();
+    u32 i = imp_find(cpu);
+    if (i < g_uma.nimp && g_uma.imp[i].cpu <= cpu) {
+        u64 end = g_uma.imp[i].cpu + g_uma.imp[i].size;
+        *held = 1;
+        return end - cpu < len ? end - cpu : len;
+    }
+    return i < g_uma.nimp && g_uma.imp[i].cpu - cpu < len ? g_uma.imp[i].cpu - cpu : len;
+}
+/* The GPU writes guest memory [cpu, cpu + len) where it is, from a program of the runtime's own recorded next
+   (buffer.c's write-back of a logged result, between barriers of the caller's before and after it, as
+   vk_uma_publish's copy): an import holding it, made if there is none and the driver takes the pages, as vk_uma_write
+   binds a shader's. Asked twice: a full table lets its least recently used import go and makes none (imp_get), and
+   the caller would make the part GPU-owned instead, its pages trapped and in the alias pool for good */
+int vk_uma_gpu_write(u64 cpu, u64 len, VkBuffer* buf, u64* off) {
+    return vk_uma() && len && (bind(cpu, len, 4, buf, off) || bind(cpu, len, 4, buf, off));
+}
+/* that write recorded: pending until its submit is done, as a shader's in place (out_add), and the caller's barrier
+   after it orders what reads or writes the bytes next (order) */
+void vk_uma_gpu_wrote(u64 cpu, u64 len) {
+    out_add(0, cpu, len);
+    g_uma.barrier_no += 2;
+    g_uma.barriers += 2;
 }
 /* the pages of [cpu, cpu + len) as read in place by the submit being recorded: once a submit for each range, as draws
    bind the same ranges again and again */

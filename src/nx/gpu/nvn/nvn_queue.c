@@ -26,9 +26,16 @@
 #include "nx/runtime/platform/log.h"
 #include <string.h>
 
+u64 nvn_now(void) { return plat_ns() + (u64)__atomic_load_n(&g_nvn.queue.clock, __ATOMIC_RELAXED); }
+/* a time on the pacer's clock as plat_ns tells it, for the renderer: 0 (unknown) for 0, or one before the process */
+static u64 host_ns(u64 t) {
+    i64 h = (i64)(t - (u64)__atomic_load_n(&g_nvn.queue.clock, __ATOMIC_RELAXED));
+    return t && h > 0 ? (u64)h : 0;
+}
+
 /* when the queue's work so far is done: its last wait, or now */
 static u64 queue_ready(const NvnQueue* q) {
-    u64 now = plat_ns();
+    u64 now = nvn_now();
     return q->ready > now ? q->ready : now;
 }
 /* a sync that signals once syncpoint syncpt reaches value (0: none), the presents' syncpoint reaches shown (0: none)
@@ -81,6 +88,23 @@ void nvn_QueueBuilderSetPrimaryQueue(CPU* c, u64 b, u64 primary) {
 u64 nvn_QueueBuilderGetDevice(CPU* c, u64 b) {
     (void)c;
     return QB(b)->device;
+}
+/* the Ounce's primary queue (API 231+): a secondary queue's primary graphics queue */
+void nvn_QueueBuilderSetPrimaryQueue(CPU* c, u64 b, u64 primary) {
+    (void)c;
+    QB(b)->primary = primary;
+}
+/* the Ounce's ray-tracing memory (API 231+): no ray tracing in the games the runtime runs yet */
+void nvn_QueueBuilderSetRayTracingMemorySize(CPU* c, u64 b, u64 size) {
+    (void)c, (void)b, (void)size;
+}
+u64 nvn_QueueBuilderGetRayTracingMemorySize(CPU* c, u64 b) {
+    (void)c, (void)b;
+    return 0;
+}
+u64 nvn_QueueGetTotalRayTracingMemoryUsed(CPU* c, u64 q) {
+    (void)c, (void)q;
+    return 0;
 }
 /* the sizes, 32 bits as the game's driver keeps them, each marked as set */
 void nvn_QueueBuilderSetCommandMemorySize(CPU* c, u64 b, u64 size) {
@@ -203,7 +227,10 @@ void nvn_QueueFinish(CPU* c, u64 q) {
     nvn_wait_end();
 }
 /* the queue's later work waits on the GPU for the sync, so it is done no earlier than the sync signals */
-static void wait_sync(NvnQueue* o, const NvnSync* s) { nvn_sync_hold(&o->ready, &o->shown, s); }
+static void wait_sync(NvnQueue* o, const NvnSync* s) {
+    nvn_sync_hold(&o->ready, &o->shown, s);
+    nvn_replay_wait(o->replay, s);
+}
 int nvn_QueueWaitSync(CPU* c, u64 q, u64 sync) {
     (void)c;
     wait_sync(NVN_OBJ(NvnQueue, q), NVN_OBJ(const NvnSync, sync));
@@ -243,7 +270,7 @@ static int shown_wait(const NvnSync* s, u64 start, i64 left, int* waited) {
         return 1;
     }
     if (__atomic_load_n(&g_nvn.queue.stuck, __ATOMIC_RELAXED)) return 1;
-    now = plat_ns();
+    now = nvn_now();
     bound = (s->ready > now ? s->ready : now) + 2 * __atomic_load_n(&g_nvn.queue.period, __ATOMIC_RELAXED);
     until = left >= 0 && start + (u64)left < bound ? start + (u64)left : bound;
     wait = until > now ? (i64)(until - now) : 0;
@@ -258,35 +285,31 @@ static int shown_wait(const NvnSync* s, u64 start, i64 left, int* waited) {
 }
 /* A fenced sync signals once its syncpoint reaches its value (the replay reached it), the present it waits for is on
    the display (shown_wait) and the pacer's clock reaches its ready time: the wait blocks until all three, or for the
-   timeout (nanoseconds, ~0 for good). One never fenced waits out its timeout, as on the console */
+   timeout (nanoseconds, ~0 for good). One never fenced has nothing to wait for: the wait fails at once, whatever
+   the timeout, as the game's driver answers it */
 static i32 sync_wait(CPU* c, u64 sync, u64 timeout) {
     const NvnSync* s = NVN_OBJ(const NvnSync, sync);
-    u64 start = plat_ns(), now, ready;
+    u64 start = nvn_now(), now, ready;
     i64 left = timeout > (u64)INT64_MAX ? -1 : (i64)timeout;
     int waited = 0;
     if (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) {
-        LOG_LIMIT(8, "nvn: sync %llx waited on before anything fenced it (timeout %llx, called from %llx)\n",
+        LOG_LIMIT(8,
+                  "nvn: sync %llx waited on before anything fenced it (timeout %llx, called from %llx): the wait "
+                  "fails at once\n",
                   (unsigned long long)sync, (unsigned long long)timeout, (unsigned long long)c->x[30]);
-        if (left > 0) plat_sleep_ns(left);
-        return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+        return NVN_SYNC_WAIT_RESULT_FAILED;
     }
     if (s->syncpt && !syncpt_wait(s->syncpt, s->value, 0)) {
-        u32 slot;
-        int reached;
-        if (!left) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
-        slot = nvn_replay_block(s->syncpt, s->value); /* the GPU thread doesn't hold this work back for the CPU */
-        reached = syncpt_wait(s->syncpt, s->value, left);
-        nvn_replay_unblock(slot);
-        if (!reached) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+        if (!left || !syncpt_wait(s->syncpt, s->value, left)) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
         waited = 1;
     }
     if (s->shown) {
-        now = plat_ns();
+        now = nvn_now();
         if (left >= 0) left = (u64)left > now - start ? left - (i64)(now - start) : 0;
         start = now;
         if (!shown_wait(s, start, left, &waited)) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
     }
-    now = plat_ns();
+    now = nvn_now();
     ready = s->ready;
     if (ready > now) {
         u64 used = now - start;
@@ -315,6 +338,13 @@ void nvn_WindowBuilderSetDefaults(CPU* c, u64 b) {
     (void)c;
     memset(GP(b), 0, sizeof(NvnWindowBuilder)); /* guest memory: every byte the game sees */
     WB(b)->interval = 1;
+    /* the Ounce's builder: the driver's defaults, the color space 0 and the metadata of Rec. 709 primaries with
+       a D65 white point, 0.03 to 1000 nits, and content light levels of 200 and 60 (its rodata) */
+    if (g_nvn.loader.api >= 231u << 16) {
+        static const NvnWindowBuilderHdr hdr = {
+            0, {0.64f, 0.33f, 0.3f, 0.6f, 0.15f, 0.06f, 0.3127f, 0.329f, 0.03f, 1000.0f, 200.0f, 60.0f}};
+        *NVN_WB_HDR(b) = hdr;
+    }
 }
 /* the device and the native window: one each, which SDK 5's 0x2c bytes of builder have no room for. The runtime has
    one device (nvn_device), and the native window is the last one a builder named (NvnQueueState) */
@@ -402,8 +432,9 @@ int nvn_WindowInitialize(CPU* c, u64 w, u64 b) {
     o.native = __atomic_load_n(&g_nvn.queue.native_window, __ATOMIC_RELAXED);
     memcpy(o.texture, s->texture, sizeof o.texture);
     memcpy(GP(w), &o, sizeof o);
-    LOG("nvn: window %llx: %d textures, first %dx%d format %#x, present interval %d\n", (unsigned long long)w,
-        o.count, o.count && o.texture[0] ? (int)NVN_OBJ(NvnTexture, o.texture[0])->d.width : 0,
+    if (g_nvn.loader.api >= 231u << 16) *NVN_WIN_HDR(w) = *NVN_WB_HDR(b);
+    LOG("nvn: window %llx: %d textures, first %dx%d format %#x, present interval %d\n", (unsigned long long)w, o.count,
+        o.count && o.texture[0] ? (int)NVN_OBJ(NvnTexture, o.texture[0])->d.width : 0,
         o.count && o.texture[0] ? (int)NVN_OBJ(NvnTexture, o.texture[0])->d.height : 0,
         o.count && o.texture[0] ? NVN_OBJ(NvnTexture, o.texture[0])->d.format : 0, o.interval);
     return 1;
@@ -417,6 +448,68 @@ void nvn_WindowSetCrop(CPU* c, u64 w, i32 x, i32 y, i32 width, i32 height) {
     o->crop[1] = y;
     o->crop[2] = width;
     o->crop[3] = height;
+}
+/* The Ounce's color space and HDR metadata (API 231), which the window keeps for its getters. The runtime presents
+   in SDR: a game that asks for another color space is logged */
+void nvn_WindowBuilderSetColorSpace(CPU* c, u64 b, i32 space) {
+    (void)c;
+    if (space) LOG_LIMIT(1, "nvn: a window of color space %d is presented in SDR\n", space);
+    NVN_WB_HDR(b)->color_space = space;
+}
+i32 nvn_WindowBuilderGetColorSpace(CPU* c, u64 b) {
+    (void)c;
+    return NVN_WB_HDR(b)->color_space;
+}
+static void hdr_display_set(f32* hdr, f32 rx, f32 ry, f32 gx, f32 gy, f32 bx, f32 by, f32 wx, f32 wy, f32 min,
+                            f32 max) {
+    const f32 v[10] = {rx, ry, gx, gy, bx, by, wx, wy, min, max};
+    memcpy(hdr, v, sizeof v);
+}
+/* the getters' ten pointers, in the order of the setter's values */
+static void hdr_display_get(const f32* hdr, u64 rx, u64 ry, u64 gx, u64 gy, u64 bx, u64 by, u64 wx, u64 wy, u64 min,
+                            u64 max) {
+    const u64 to[10] = {rx, ry, gx, gy, bx, by, wx, wy, min, max};
+    for (u32 i = 0; i < 10; i++) memcpy(GP(to[i]), &hdr[i], sizeof hdr[i]);
+}
+void nvn_WindowBuilderSetHdrDisplayMetadata(CPU* c, u64 b, f32 rx, f32 ry, f32 gx, f32 gy, f32 bx, f32 by, f32 wx,
+                                            f32 wy, f32 min, f32 max) {
+    (void)c;
+    hdr_display_set(NVN_WB_HDR(b)->hdr, rx, ry, gx, gy, bx, by, wx, wy, min, max);
+}
+void nvn_WindowBuilderGetHdrDisplayMetadata(CPU* c, u64 b, u64 rx, u64 ry, u64 gx, u64 gy, u64 bx, u64 by, u64 wx,
+                                            u64 wy, u64 min, u64 max) {
+    (void)c;
+    hdr_display_get(NVN_WB_HDR(b)->hdr, rx, ry, gx, gy, bx, by, wx, wy, min, max);
+}
+void nvn_WindowBuilderSetHdrContentMetadata(CPU* c, u64 b, f32 max_cll, f32 max_fall) {
+    (void)c;
+    NVN_WB_HDR(b)->hdr[10] = max_cll;
+    NVN_WB_HDR(b)->hdr[11] = max_fall;
+}
+void nvn_WindowBuilderGetHdrContentMetadata(CPU* c, u64 b, u64 max_cll, u64 max_fall) {
+    (void)c;
+    memcpy(GP(max_cll), &NVN_WB_HDR(b)->hdr[10], sizeof(f32));
+    memcpy(GP(max_fall), &NVN_WB_HDR(b)->hdr[11], sizeof(f32));
+}
+void nvn_WindowSetHdrDisplayMetadata(CPU* c, u64 w, f32 rx, f32 ry, f32 gx, f32 gy, f32 bx, f32 by, f32 wx, f32 wy,
+                                     f32 min, f32 max) {
+    (void)c;
+    hdr_display_set(NVN_WIN_HDR(w)->hdr, rx, ry, gx, gy, bx, by, wx, wy, min, max);
+}
+void nvn_WindowGetHdrDisplayMetadata(CPU* c, u64 w, u64 rx, u64 ry, u64 gx, u64 gy, u64 bx, u64 by, u64 wx, u64 wy,
+                                     u64 min, u64 max) {
+    (void)c;
+    hdr_display_get(NVN_WIN_HDR(w)->hdr, rx, ry, gx, gy, bx, by, wx, wy, min, max);
+}
+void nvn_WindowSetHdrContentMetadata(CPU* c, u64 w, f32 max_cll, f32 max_fall) {
+    (void)c;
+    NVN_WIN_HDR(w)->hdr[10] = max_cll;
+    NVN_WIN_HDR(w)->hdr[11] = max_fall;
+}
+void nvn_WindowGetHdrContentMetadata(CPU* c, u64 w, u64 max_cll, u64 max_fall) {
+    (void)c;
+    memcpy(GP(max_cll), &NVN_WIN_HDR(w)->hdr[10], sizeof(f32));
+    memcpy(GP(max_fall), &NVN_WIN_HDR(w)->hdr[11], sizeof(f32));
 }
 /* A frame's time on the display: the window's interval in refreshes (0: no wait), or what fps_limit says. With the
    game's own pace, where the renderer learns when frames are displayed (renderer.h display_wait: a display clock,
@@ -463,7 +556,7 @@ static u64 present_period(const NvnWindow* o, int* paced) {
    slots a minute ahead of the clock. Only the pacer's slot is waited for: the display's showing of the frame is the
    sync's (on_display), which such a game's queue carries to its fences */
 static void slot_wait(const NvnWindow* o, i32 i) {
-    u64 now = plat_ns();
+    u64 now = nvn_now();
     if (o->shown_at[i] <= now) return;
     nvn_wait_begin();
     plat_sleep_ns((i64)(o->shown_at[i] - now));
@@ -475,7 +568,7 @@ static void acquire(NvnWindow* o, NvnSync* s, u64 index) {
     gw32(index, (u32)i);
     if (i < 4) {
         slot_wait(o, i);
-        u64 now = plat_ns();
+        u64 now = nvn_now();
         o->released[i] = o->available[i] > now ? o->available[i] : now;
         fence_at(s, o->syncpt[i], o->value[i], o->on_display[1], o->available[i]);
     } else
@@ -560,7 +653,7 @@ void nvn_QueuePresentTexture(CPU* c, u64 q, u64 w, i32 index) {
     }
     /* the game's pace for the renderer's holds, with interval 0 or fps_limit none, as vi's present_pace gives it */
     p.period_ns = __atomic_load_n(&g_opt_fps, __ATOMIC_RELAXED) == SNX_FPS_GAME ? period : 0;
-    p.released_ns = index >= 0 && index < 4 ? o->released[index] : 0;
+    p.released_ns = index >= 0 && index < 4 ? host_ns(o->released[index]) : 0;
     value = nvn_replay_present(queue->replay, &p, &shown);
     o->on_display[1] = o->on_display[0];
     o->on_display[0] = paced ? shown : 0;

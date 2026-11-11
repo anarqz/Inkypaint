@@ -7,6 +7,8 @@
 #include "gui/i18n.h"
 #include "gui/latin.h"
 #include "gui/wide.h"
+#include "common/utilities/bits.h"
+#include "common/utilities/ascii.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +39,8 @@ GuiMenuDo gui_menu_key(GuiMenu* menu, GuiKey key) {
                 case GUI_LINUX:
                 case GUI_3DS:
                 case GUI_VITA: menu->view = GUI_LOAD_DROP; break;
-                case GUI_GBA: menu->view = GUI_LOAD_DROP; break;
+                case GUI_GBA:
+                case GUI_ANDROID: menu->view = GUI_LOAD_DROP; break;
                 case GUI_KEYS: menu->view = GUI_LOAD_KEYS; break;
                 case GUI_SETTINGS: return GUI_MENU_SETTINGS;
                 case GUI_LOG: return GUI_MENU_LOG;
@@ -49,6 +52,51 @@ GuiMenuDo gui_menu_key(GuiMenu* menu, GuiKey key) {
         default: break;
     }
     return GUI_MENU_STAY;
+}
+const char* gui_driver_name(int item) {
+    switch (item) {
+        case GUI_SWITCH: return "scarletnx-switch";
+        case GUI_LINUX: return "scarletnx-gnuabi";
+        case GUI_3DS: return "scarletnx-3ds";
+        case GUI_VITA: return "scarletnx-vita";
+        case GUI_GBA: return "scarletnx-agb";
+        case GUI_ANDROID: return "scarletnx-android";
+        default: return NULL;
+    }
+}
+unsigned gui_drivers_held(const char* names) {
+    unsigned held = 0;
+    for (const char* word = names + strspn(names, " "); *word; word += strspn(word, " ")) {
+        size_t n = strcspn(word, " ");
+        for (int item = GUI_SWITCH; item <= GUI_ANDROID; ++item)
+            if (strlen(gui_driver_name(item)) == n && !strncmp(word, gui_driver_name(item), n)) held |= 1u << item;
+        word += n;
+    }
+    return held;
+}
+bool gui_driver_run(GuiDriversWay way, int item, bool self, unsigned held, GuiDriverRun* run) {
+    const char* name = gui_driver_name(item);
+    bool has = name && (held >> item & 1u);
+    run->file = run->first = NULL;
+    if (!name) return false;
+    if (way == GUI_DRIVERS_APP) {
+        if (!has) return false;
+        run->file = "libscarletnx-run.so";
+        run->first = item == GUI_SWITCH ? NULL : name;
+    } else if (item == GUI_SWITCH)
+        run->file = self ? NULL : "scarletnx";
+    else if (self && has)
+        run->first = name;
+    else
+        run->file = name;
+    return true;
+}
+void gui_driver_absent(int item, const char* load, const char* file, char* out, size_t size) {
+    const char* name = gui_driver_name(item) ? gui_driver_name(item) : "?";
+    if (file)
+        snprintf(out, size, snx_tr("%s opens with %s, whose driver %s this app does not include."), file, load, name);
+    else
+        snprintf(out, size, snx_tr("%s needs the driver %s, which this app does not include."), load, name);
 }
 void gui_confirm_open(GuiConfirm* confirm, GuiAsk ask, bool twice) {
     confirm->shown = true;
@@ -84,6 +132,7 @@ GuiAppearanceDo gui_appearance_key(int* row, GuiKey key, int* step) {
             return GUI_APPEARANCE_CHANGE;
         case GUI_SELECT:
             if (*row == GUI_APPEARANCE_TEXT) return GUI_APPEARANCE_SIZES;
+            if (*row == GUI_APPEARANCE_THEME) return GUI_APPEARANCE_THEMES;
             if (*row == GUI_APPEARANCE_NEXT) return GUI_APPEARANCE_ON;
             *step = 1;
             return GUI_APPEARANCE_CHANGE;
@@ -275,16 +324,15 @@ GuiBrowserAction gui_browser_key_skip(GuiBrowser* browser, GuiKey key, bool (*sk
     }
     return GUI_BROWSER_NONE;
 }
-static int clamp(int n, int maximum) { return n < 1 ? 1 : n > maximum ? maximum : n; }
 void gui_console_init(GuiConsole* console, int cols, int rows) {
     memset(console, 0, sizeof(*console));
     memset(console->cells, ' ', sizeof(console->cells));
-    console->cols = clamp(cols, GUI_MAX_COLS);
-    console->rows = clamp(rows, GUI_MAX_ROWS);
+    console->cols = snx_clamp_int(cols, 1, GUI_MAX_COLS);
+    console->rows = snx_clamp_int(rows, 1, GUI_MAX_ROWS);
 }
 void gui_console_resize(GuiConsole* console, int cols, int rows) {
-    cols = clamp(cols, GUI_MAX_COLS);
-    rows = clamp(rows, GUI_MAX_ROWS);
+    cols = snx_clamp_int(cols, 1, GUI_MAX_COLS);
+    rows = snx_clamp_int(rows, 1, GUI_MAX_ROWS);
     /* Only the visible screen is retained. Resizing is not a scrollback buffer. */
     if (console->row >= rows) {
         int drop = console->row - rows + 1;
@@ -360,13 +408,7 @@ static void feed_byte(GuiConsole* console, unsigned char c) {
 void gui_console_feed(GuiConsole* console, const char* data, size_t size) {
     for (size_t i = 0; i < size; ++i) feed_byte(console, (unsigned char)data[i]);
 }
-static int hex(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-/* size bytes of at, percent-decoded when uri; NULL when a % is not two hex digits, or makes a NUL */
+/* size bytes of at, percent-decoded when uri; NULL when a % is not two snx_hex_value digits, or makes a NUL */
 static char* decoded(const char* at, size_t size, bool uri) {
     const char* end = at + size;
     size_t n = 0;
@@ -374,8 +416,8 @@ static char* decoded(const char* at, size_t size, bool uri) {
     while (out && at < end) {
         unsigned char c = (unsigned char)*at++;
         if (uri && c == '%') {
-            if (end - at < 2 || hex(at[0]) < 0 || hex(at[1]) < 0 ||
-                !(c = (unsigned char)(hex(at[0]) << 4 | hex(at[1])))) {
+            if (end - at < 2 || snx_hex_value(at[0]) < 0 || snx_hex_value(at[1]) < 0 ||
+                !(c = (unsigned char)(snx_hex_value(at[0]) << 4 | snx_hex_value(at[1])))) {
                 free(out);
                 return NULL;
             }

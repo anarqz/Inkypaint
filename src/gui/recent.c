@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 #include "gui/recent.h"
 #include "common/utilities/common.h"
+#include "common/platform/file.h"
 #include "gui/model.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,13 +11,8 @@
 /* fits its field, and one field of a line: no tab or line break */
 static int fits(const char* text, size_t size) { return strlen(text) < size && !strpbrk(text, "\t\r\n"); }
 static void name_of(const char* path, char* out, size_t size) {
-    const char *base, *p, *dot;
-    size_t n;
-    base = path;
-    for (p = path; *p; ++p)
-        if (*p == '/' || *p == '\\') base = p + 1;
-    dot = strrchr(base, '.');
-    n = dot && dot != base ? (size_t)(dot - base) : strlen(base);
+    const char *base = snx_path_leaf(path), *dot = strrchr(base, '.');
+    size_t n = dot && dot != base ? (size_t)(dot - base) : strlen(base);
     if (n >= size) n = size - 1;
     memcpy(out, base, n);
     out[n] = 0;
@@ -24,7 +20,8 @@ static void name_of(const char* path, char* out, size_t size) {
 int gui_recent_add(GuiRecent* recent, const char* path, int driver, int prepared) {
     GuiRecentGame game;
     int i;
-    if ((driver != GUI_SWITCH && driver != GUI_LINUX && driver != GUI_3DS && driver != GUI_VITA && driver != GUI_GBA) ||
+    if ((driver != GUI_SWITCH && driver != GUI_LINUX && driver != GUI_3DS && driver != GUI_VITA && driver != GUI_GBA &&
+         driver != GUI_ANDROID) ||
         !fits(path, sizeof game.path))
         return 1;
     memset(&game, 0, sizeof game);
@@ -89,7 +86,7 @@ void gui_recent_load(GuiRecent* recent, const char* file) {
         for (n = 1; n < 4 && (field[n] = strchr(field[n - 1], '\t')) != NULL; ++n) *field[n]++ = 0;
         if (n < 4 || strchr(field[3], '\t') ||
             (strcmp(field[0], "switch") && strcmp(field[0], "linux") && strcmp(field[0], "3ds") &&
-             strcmp(field[0], "vita") && strcmp(field[0], "gba")) ||
+             strcmp(field[0], "vita") && strcmp(field[0], "gba") && strcmp(field[0], "android")) ||
             (strcmp(field[1], "file") && strcmp(field[1], "games")))
             continue;
         game = &recent->game[recent->count];
@@ -107,6 +104,7 @@ void gui_recent_load(GuiRecent* recent, const char* file) {
                        : field[0][0] == '3' ? GUI_3DS
                        : field[0][0] == 'v' ? GUI_VITA
                        : field[0][0] == 'g' ? GUI_GBA
+                       : field[0][0] == 'a' ? GUI_ANDROID
                                             : GUI_LINUX;
         game->prepared = field[1][0] == 'g';
         recent->count++;
@@ -127,12 +125,13 @@ int gui_recent_save(const GuiRecent* recent, const char* file) {
                               : recent->game[i].driver == GUI_3DS  ? "3ds"
                               : recent->game[i].driver == GUI_VITA ? "vita"
                               : recent->game[i].driver == GUI_GBA  ? "gba"
+                              : recent->game[i].driver == GUI_ANDROID ? "android"
                                                                    : "linux",
                               recent->game[i].prepared ? "games" : "file", recent->game[i].path, recent->game[i].name);
     /* staged beside it, then put in place: a crash mid-write leaves the old list */
     directory = snx_dirname(file);
     staged = snx_format("%s.new", file);
-    failed = !directory || snx_mkdirs(directory) || snx_write_file(staged, text, at) || snx_replace(staged, file);
+    failed = !directory || snx_mkdirs(directory) || snx_write_file(staged, text, at) || plat_replace_file(staged, file);
     if (failed) remove(staged);
     free(directory);
     free(staged);

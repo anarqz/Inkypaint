@@ -21,6 +21,8 @@
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/nvn/nvn_tex.h"
 #include "nx/gpu/nvn/nvn_tic.h"
+#include "nx/gpu/nvn/nvn_blend.h"
+#include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/shader/shader.h"
@@ -51,7 +53,8 @@ enum {
     D_VIEWPORTS = 1u << DS_VIEWPORTS,
     D_VBUF = 1u << DS_VBUF,
     D_BIND = 1u << DS_BIND,
-    D_INLINE = 1u << DS_INLINE
+    D_INLINE = 1u << DS_INLINE,
+    D_CHANNEL_MASK = 1u << 30
 };
 
 void nvn_draw_device(u32 origin, u32 depth_mode) {
@@ -67,17 +70,39 @@ static void keep(void* kept, const void* made, size_t n, u64* gen) {
     memcpy(kept, made, n);
     new_gen(gen);
 }
+/* Recorded state has no side effects until the next draw. Equal bytes need no conversion, and a later equal
+   record must retain the dirty work of an earlier changed one. Compare floats as bytes, including NaNs and -0. */
+static int replace_bytes(void* kept, const void* made, size_t n) {
+    if (!memcmp(kept, made, n)) return 0;
+    memcpy(kept, made, n);
+    return 1;
+}
+static void viewports_dirty(NvnDraw* d, u32 first, u32 count) {
+    d->vp_dirty |= ((1u << count) - 1) << first;
+    d->dirty |= D_VIEWPORTS;
+}
 
-/* bytes [p, p + n) of inl written: the renderer's copy takes that span at the next draw. One draw after another
-   with only its base vertex changed compared and copied all 20 KB of the five stages' blocks: a twentieth of one
-   game's GPU thread */
+/* Bytes [p, p + n) within one inline bank written: the renderer's copy takes that bank's dirty span at the next
+   draw. A base vertex change touches four bytes in each stage's bank 0, not the unchanged bytes between stages. The
+   root tables follow the banks and have a span of their own */
 static void inl_wrote(NvnDraw* d, const u8* p, u32 n) {
-    const u8* base = (const u8*)&d->inl;
+    uintptr_t at = (uintptr_t)p, base = (uintptr_t)&d->inl;
+    if (at < base || at - base >= sizeof d->inl) return; /* compute's blocks */
+    u32 off = (u32)(at - base);
+    if (off >= offsetof(DsInline, root)) {
+        u32 first = off - (u32)offsetof(DsInline, root);
+        d->dirty |= D_INLINE;
+        if (first < d->root_lo) d->root_lo = (u16)first;
+        if (first + n > d->root_hi) d->root_hi = (u16)(first + n);
+        return;
+    }
+    u32 bank = off >= offsetof(DsInline, bank2);
+    u32 bytes = bank ? DS_INLINE_BANK2 : DS_INLINE_BANK0;
+    if (bank) off -= offsetof(DsInline, bank2);
+    u32 stage = off / bytes, lo = off % bytes, hi = lo + n;
     d->dirty |= D_INLINE;
-    if (p < base || p >= base + sizeof d->inl) return; /* compute's blocks */
-    u32 lo = (u32)(p - base), hi = lo + n;
-    if (lo < d->inl_lo) d->inl_lo = lo;
-    if (hi > d->inl_hi) d->inl_hi = hi;
+    if (lo < d->inl_lo[bank][stage]) d->inl_lo[bank][stage] = (u16)lo;
+    if (hi > d->inl_hi[bank][stage]) d->inl_hi[bank][stage] = (u16)hi;
 }
 
 void nvn_draw_free(NvnDraw* d) {
@@ -116,11 +141,16 @@ void nvn_draw_init(NvnDraw* d, u32 owner) {
     d->dss =
         nvn_set_field(nvn_set_field(nvn_set_field(d->dss, NVN_DS_FAIL_B, 1), NVN_DS_ZFAIL_B, 1), NVN_DS_ZPASS_B, 1);
     d->svalue[0] = d->svalue[1] = d->smask[0] = d->smask[1] = 0xff;
+    d->ms = nvn_multisample_defaults();
     d->provoking_last = 1; /* NVN's default, as GL's */
     d->line_width = 1.0f;
     d->point_size = 1.0f;
-    d->depth[1] = 1.0f;
-    d->scissor[2] = d->scissor[3] = 0x10000;
+    d->depth_bounds[1] = 1.0f;
+    for (u32 j = 0; j < 6; j++) d->tess_levels[j] = 1.0f;
+    for (u32 j = 0; j < DS_VIEWPORTS_MAX; j++) {
+        d->depth[j][1] = 1.0f;
+        d->scissor[j][2] = d->scissor[j][3] = 0x10000;
+    }
     d->bind.tex_bank = 2;
     for (s = 0; s < DS_GFX_STAGES; s++) {
         /* Maxwell's largest point size (11.4 fixed point), which GLSLC clamps a written size to: the game's driver
@@ -139,12 +169,22 @@ void nvn_draw_init(NvnDraw* d, u32 owner) {
     d->dx.tex_bank = 2;
     for (s = 0; s < 8; s++) snx_st_le32(d->dx.bank2 + 4 * (u32)s, (u32)s);
     d->dirty = ~0u;
-    d->inl_lo = 0;
-    d->inl_hi = sizeof d->inl;
+    d->vp_dirty = (1u << DS_VIEWPORTS_MAX) - 1;
+    d->viewport_upper_left =
+        __atomic_load_n(&g_nvn.draw.origin, __ATOMIC_RELAXED) == NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT;
+    for (s = 0; s < DS_GFX_STAGES; s++) {
+        d->inl_lo[0][s] = d->inl_lo[1][s] = 0;
+        d->inl_hi[0][s] = DS_INLINE_BANK0;
+        d->inl_hi[1][s] = DS_INLINE_BANK2;
+    }
+    d->root_lo = 0;
+    d->root_hi = DS_ROOT_BYTES;
 }
 
 /* ---- conversions of NVN's enumerants */
-/* an NVN shader stage's graphics stage (DS_GFX_STAGES' order: VS, TCS, TES, GS, FS), -1 for compute */
+/* an NVN shader stage's graphics stage (DS_GFX_STAGES' order: VS, TCS, TES, GS, FS, task, mesh), -1 for compute. The
+   game's driver binds the task and mesh stages' buffers and handles apart from the others' (constant buffer groups
+   9 and 0xb, and their own handle banks), so they have bindings of their own */
 static int gfx_stage(i32 nvn) {
     switch (nvn) {
         case NVN_SHADER_STAGE_VERTEX: return 0;
@@ -152,6 +192,8 @@ static int gfx_stage(i32 nvn) {
         case NVN_SHADER_STAGE_TESS_EVALUATION: return 2;
         case NVN_SHADER_STAGE_GEOMETRY: return 3;
         case NVN_SHADER_STAGE_FRAGMENT: return 4;
+        case NVN_SHADER_STAGE_TASK: return DS_TASK;
+        case NVN_SHADER_STAGE_MESH: return DS_MESH;
     }
     return -1;
 }
@@ -233,22 +275,41 @@ static int attr_format(u32 f, u8* size, u8* type) {
 /* whether the targets t and u differ in what DS_TARGET_FORMATS covers */
 static int target_formats_differ(const DsTargets* t, const DsTargets* u) {
     u32 i;
-    if (t->count != u->count || t->srgb_write != u->srgb_write || t->msaa != u->msaa) return 1;
+    if (t->count != u->count || t->srgb_write != u->srgb_write || t->msaa != u->msaa ||
+        t->depth_msaa != u->depth_msaa) return 1;
     for (i = 0; i < DS_TARGETS_MAX; i++)
         if (t->color[i].format != u->color[i].format) return 1;
     return 0;
 }
 /* a render target from a texture snapshot and its view, as the 3D engine's registers describe one: a multisampled
    texture's size in samples, its sample layout in *msaa (the texture header's, nvn_tic.c) */
-static int target(u64 snapshot, const NvnView* v, int has_view, DsSurf* s, int* depth, u32* msaa) {
+static int target(u64 snapshot, const NvnView* v, int has_view, DsSurf* s, int* depth, u32* msaa, u32* discard_width) {
     memset(s, 0, sizeof *s); /* every byte: the targets are compared as bytes (keep) */
     *msaa = DS_MSAA_1X1;
+    if (discard_width) *discard_width = 0;
     if (!snapshot) return 0;
     NvnTexture t = {0}; /* past the snapshot's bytes */
     memcpy(&t, GP(snapshot), NVN_TEX_SNAP);
     if (t.magic != NVN_MAGIC('T', 'E', 'X', 0) || !t.gpu) return 0;
     u32 format = has_view && (v->set & NVN_VIEW_FORMAT) ? v->format : t.d.format;
     s->format = nvn_rt_format(format, depth);
+    /* A compressed texture as a target: each texel of the target is one of its blocks, which the program writes as
+       integers (an encoder on the GPU: one game encodes the levels of its BC7 textures so). 16-byte blocks are
+       RGBA32UI texels, 8-byte ones RG32UI, the target as many texels across and down as the level has blocks */
+    int bw = 1, bh = 1, bpb = nvn_fmt_bpb((int)format, &bw, &bh);
+    if (!s->format && (bw > 1 || bh > 1) && (bpb == 16 || bpb == 8)) {
+        s->format = bpb == 16 ? 0xC2 : 0xCD; /* RGBA32UI, RG32UI */
+        *depth = 0;
+    } else {
+        bw = bh = 1;
+        /* A view of another format whose texel has the bytes of the compressed texture's block (an encoder that
+           writes a BC5 texture through an RGBA32UI view): the target's texels are the blocks too, as a Vulkan
+           block-texel view's are */
+        if (format != t.d.format) {
+            int tw = 1, th = 1;
+            if (nvn_fmt_bpb((int)t.d.format, &tw, &th) == bpb && (tw > 1 || th > 1)) bw = tw, bh = th;
+        }
+    }
     if (!s->format) {
         LOG_LIMIT(8, "nvn: a render target of format %#x, which no target takes\n", format);
         return 0;
@@ -256,9 +317,12 @@ static int target(u64 snapshot, const NvnView* v, int has_view, DsSurf* s, int* 
     NvnTexLayout l;
     nvn_tex_layout(&t.d, &l);
     u32 level = has_view && (v->set & NVN_VIEW_LEVELS) ? v->base_level : 0, layer = 0, layers = 1;
-    if (t.d.target == NVN_TEXTURE_TARGET_2D_ARRAY || t.d.target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY ||
-        t.d.target == NVN_TEXTURE_TARGET_CUBEMAP || t.d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) {
-        layers = t.d.target == NVN_TEXTURE_TARGET_CUBEMAP ? 6 : t.d.depth;
+    if (t.d.target == NVN_TEXTURE_TARGET_1D_ARRAY || t.d.target == NVN_TEXTURE_TARGET_2D_ARRAY ||
+        t.d.target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY || t.d.target == NVN_TEXTURE_TARGET_CUBEMAP ||
+        t.d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) {
+        layers = t.d.target == NVN_TEXTURE_TARGET_1D_ARRAY  ? t.d.height
+                 : t.d.target == NVN_TEXTURE_TARGET_CUBEMAP ? 6
+                                                            : t.d.depth;
         if (has_view && (v->set & NVN_VIEW_LAYERS)) {
             layer = v->min_layer;
             layers = v->layers ? v->layers : layers - layer;
@@ -267,21 +331,23 @@ static int target(u64 snapshot, const NvnView* v, int has_view, DsSurf* s, int* 
     s->gva = t.gpu + nvn_tex_level_offset(&t.d, level) + (u64)layer * l.layer_size;
     u32 mode = nvn_tex_msaa(t.d.samples);
     *msaa = mode;
-    s->width = (t.d.width >> level ? t.d.width >> level : 1) << ds_msaa_log2_x(mode);
-    s->height = (t.d.height >> level ? t.d.height >> level : 1) << ds_msaa_log2_y(mode);
-    nvn_tex_view_extent(&t.d, format, &s->width, &s->height);
+    s->width = (((t.d.width >> level ? t.d.width >> level : 1) + (u32)bw - 1) / (u32)bw) << ds_msaa_log2_x(mode);
+    s->height = (t.d.target == NVN_TEXTURE_TARGET_1D_ARRAY
+                     ? 1
+                     : ((t.d.height >> level ? t.d.height >> level : 1) + (u32)bh - 1) / (u32)bh)
+                << ds_msaa_log2_y(mode);
     s->layers = layers;
     s->layer_stride = l.layer_size;
+    u32 view_width = s->width;
     if (t.d.flags & NVN_TEX_LINEAR) {
-        int bw, bh, bpb = nvn_fmt_bpb((int)t.d.format, &bw, &bh);
+        bpb = nvn_fmt_bpb((int)t.d.format, NULL, NULL);
         u32 align = (t.d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) ? 128 : 32;
         s->mem = 1u << 12;
         s->width = t.d.stride ? t.d.stride : ((u32)bpb * s->width + align - 1) & ~(align - 1);
     } else {
         /* the width a whole number of GOBs (64 bytes) across, as the game's driver gives a block-linear target: a
            sparse texture's level as many as its rows of whole tiles have */
-        int bw, bh, bpb = nvn_fmt_bpb((int)format, &bw, &bh);
-        if (bpb > 0 && bw == 1)
+        if (bpb > 0)
             s->width =
                 (l.tile_w ? nvn_tex_level_gobs(&t.d, level) * 64 : ((u32)bpb * s->width + 63) / 64 * 64) / (u32)bpb;
         unsigned th, td;
@@ -299,10 +365,16 @@ static int target(u64 snapshot, const NvnView* v, int has_view, DsSurf* s, int* 
         }
         s->mem |= th << 4 | td << 8;
     }
+    /* A renderer discard covers row padding and all layers too. Admit only an exact, single-layer, non-volume
+       view. Retaining any other view's contents is valid. Keep pixels separately from a linear surface's byte pitch. */
+    if (discard_width && s->layers == 1 && t.d.target != NVN_TEXTURE_TARGET_3D && bw == 1 && bh == 1 && bpb > 0) {
+        u64 exact_width = (t.d.flags & NVN_TEX_LINEAR) ? (u64)view_width * (u32)bpb : view_width;
+        if (s->width == exact_width && format == t.d.format) *discard_width = view_width >> ds_msaa_log2_x(mode);
+    }
     return 1;
 }
 int nvn_draw_surface(u64 snapshot, const NvnView* v, DsSurf* s, int* depth, u32* msaa) {
-    return target(snapshot, v, v != NULL, s, depth, msaa);
+    return target(snapshot, v, v != NULL, s, depth, msaa, NULL);
 }
 static void set_targets(NvnDraw* d, u64 payload) {
     NvnPSetRT r;
@@ -311,16 +383,17 @@ static void set_targets(NvnDraw* d, u64 payload) {
     memset(&t, 0, sizeof t); /* every byte: keep compares the bytes */
     t.count = r.count > 0 && r.count <= DS_TARGETS_MAX ? (u32)r.count : 0;
     t.srgb_write = 1; /* NVN writes sRGB targets as sRGB */
-    /* NVN requires every target of a draw to have the same samples: the first one bound gives the layout, and one
-       with other samples isn't bound */
+    /* Color targets share one layout. Depth/stencil can store the higher raster sample count independently. */
     int have = 0;
+    for (u32 i = 0; i < 9; i++) d->discard_width[i] = 0;
     for (i32 i = 0; i <= (i32)t.count; i++) {
         DsSurf* s = i < (i32)t.count ? &t.color[i] : &t.depth;
         int depth;
         u32 msaa;
-        int ok = i < (i32)t.count ? target(r.color[i], &r.cview[i], r.has_cview[i], s, &depth, &msaa) && !depth
-                                  : target(r.depth, &r.dview, r.has_dview, s, &depth, &msaa) && depth;
-        if (ok && have && msaa != t.msaa) {
+        u32 width = 0;
+        int ok = i < (i32)t.count ? target(r.color[i], &r.cview[i], r.has_cview[i], s, &depth, &msaa, &width) && !depth
+                                  : target(r.depth, &r.dview, r.has_dview, s, &depth, &msaa, &width) && depth;
+        if (ok && i < (i32)t.count && have && msaa != t.msaa) {
             LOG_LIMIT(4, "nvn: render targets of sample layouts %u and %u bound together: the second isn't bound\n",
                       (unsigned)t.msaa, (unsigned)msaa);
             ok = 0;
@@ -329,12 +402,17 @@ static void set_targets(NvnDraw* d, u64 payload) {
             memset(s, 0, sizeof *s); /* every byte: the targets are compared as bytes (keep) */
             continue;
         }
-        t.msaa = (u8)msaa;
-        have = 1;
+        if (i == (i32)t.count && have) {
+            if (msaa != t.msaa) t.depth_msaa = (u8)(msaa + 1);
+        } else {
+            t.msaa = (u8)msaa;
+            have = 1;
+        }
+        d->discard_width[i < (i32)t.count ? (u32)i : 8u] = width;
     }
     if (target_formats_differ(&t, &d->ds.tgt)) new_gen(&d->ds.gen[DS_TARGET_FORMATS]);
     keep(&d->ds.tgt, &t, sizeof t, &d->ds.gen[DS_TARGETS]);
-    d->dirty |= D_DYNAMIC | D_VIEWPORTS; /* the surface's height, which a lower-left origin measures from */
+    d->dirty |= D_DYNAMIC; /* the surface's height, which a lower-left origin measures from */
 }
 
 /* ---- the groups, made of the NVN state at a draw */
@@ -343,9 +421,12 @@ static void make_programs(NvnDraw* d) {
     memset(&p, 0, sizeof p); /* every byte: keep compares the bytes */
     memcpy(p.code, d->code, sizeof p.code);
     p.on = d->prog_on;
-    p.ampere = (u8)d->ampere_on;
+    p.tess_params = d->tess_params;
     p.clip_enable = 0xff; /* NVN has no clip distance enables: those the program writes clip */
     p.xfb_on = d->tf_on;
+    p.task = d->task;
+    p.mesh = d->mesh;
+    p.mesh_key = d->mesh_key;
     keep(&d->ds.prog, &p, sizeof p, &d->ds.gen[DS_PROGRAMS]);
     keep(&d->ds.xfb, &d->xfb, sizeof d->xfb, &d->ds.gen[DS_XFB]);
 }
@@ -391,13 +472,17 @@ static void make_blend(NvnDraw* d) {
         b.sa[i] = blend_factor((u32)nvn_field(w, NVN_BLEND_SRC_A));
         b.da[i] = blend_factor((u32)nvn_field(w, NVN_BLEND_DST_A));
         b.mask[i] = (u8)((d->chmask >> (4 * i)) & 15); /* r 1, g 2, b 4, a 8, as Vulkan's */
-        if (b.en[i] && nvn_field(w, NVN_BLEND_ADV))
-            LOG_LIMIT(1, "nvn: advanced blend mode %u is drawn as plain blending\n",
-                      (unsigned)nvn_field(w, NVN_BLEND_ADV));
+        if (b.en[i] && nvn_field(w, NVN_BLEND_ADV)) nvn_blend_advanced(&b, i, w);
     }
     /* NVN's logic operations are Vulkan's; COPY is NVN's default, writing what the shader made */
     if (logic != NVN_LOGIC_OP_COPY) b.logic_op = (u8)(logic + 1);
     keep(&d->ds.blend, &b, sizeof b, &d->ds.gen[DS_BLEND]);
+}
+/* A channel-mask bind changes eight bytes, without changing the blend factors, equations or logic operation. */
+static void make_channel_mask(NvnDraw* d) {
+    u8 mask[DS_TARGETS_MAX];
+    for (u32 i = 0; i < DS_TARGETS_MAX; i++) mask[i] = (u8)((d->chmask >> (4 * i)) & 15);
+    keep(d->ds.blend.mask, mask, sizeof mask, &d->ds.gen[DS_BLEND]);
 }
 static void make_raster_key(NvnDraw* d) {
     u32 mode = (u32)nvn_field(d->poly, NVN_POLY_MODE);
@@ -410,6 +495,7 @@ static void make_raster_key(NvnDraw* d) {
     k.depth_clamp = d->depth_clamp;
     k.conservative = d->conservative ? (u8)(1 + d->dilate) : 0;
     k.sample_shading = d->sample_shading == 1; /* NVN_SAMPLE_SHADING_ENABLE: every sample */
+    k.patch_vertices = d->patch_size;
     k.alpha_to_coverage = d->ms.alpha_to_coverage;
     k.sample_mask = ~d->sample_off;
     keep(&d->ds.rkey, &k, sizeof k, &d->ds.gen[DS_RASTER_KEY]);
@@ -418,8 +504,29 @@ static void make_raster_key(NvnDraw* d) {
 static u32 surface_height(const DsTargets* t) {
     u32 i;
     for (i = 0; i < t->count; i++)
-        if (t->color[i].gva) return t->color[i].height;
-    return t->depth.gva ? t->depth.height : 0;
+        if (t->color[i].gva) return t->color[i].height >> ds_msaa_log2_y(t->msaa);
+    return t->depth.gva ? t->depth.height >> ds_msaa_log2_y(ds_depth_msaa(t)) : 0;
+}
+/* A discard may preserve contents. Forward a whole-surface hint only when every scissor covers the view, including
+   under a window-origin flip. Partial scissors, other layers and row padding retain their valid contents. */
+static void discard_targets(NvnDraw* d, u32 mask) {
+    if (!g_renderer->discard || d->render_off || d->own.pred) return;
+    u32 targets = 0, clip_height = surface_height(&d->ds.tgt);
+    for (u32 i = 0; i < 9; i++) {
+        if (!(mask >> i & 1)) continue;
+        const DsSurf* s = i < 8 ? &d->ds.tgt.color[i] : &d->ds.tgt.depth;
+        u32 mode = i < 8 ? d->ds.tgt.msaa : ds_depth_msaa(&d->ds.tgt);
+        u32 width = d->discard_width[i], height = s->height >> ds_msaa_log2_y(mode);
+        if (!s->gva || !width || !height || width > 0xffff || height != clip_height || height > 0xffff) continue;
+        u32 j = 0;
+        for (; j < DS_VIEWPORTS_MAX; j++) {
+            const i32* r = d->scissor[j];
+            if (r[0] > 0 || r[1] > 0 || r[2] <= 0 || r[3] <= 0 || (i64)r[0] + r[2] < width ||
+                (i64)r[1] + r[3] < height) break;
+        }
+        if (j == DS_VIEWPORTS_MAX) targets |= 1u << i;
+    }
+    if (targets) g_renderer->discard(&d->ds, targets);
 }
 static void make_dynamic(NvnDraw* d, u32 base_instance) {
     u64 s = d->dss;
@@ -436,13 +543,14 @@ static void make_dynamic(NvnDraw* d, u32 base_instance) {
     y.stencil_test = (u8)nvn_field(s, NVN_DS_STENCIL);
     y.alpha_test = alpha != NVN_ALPHA_FUNC_ALWAYS;
     y.alpha_func = from1(alpha, DS_CMP_ALWAYS, DS_CMP_ALWAYS);
+    y.alpha_ref = d->alpha_ref;
     /* the window origin register as the game's driver writes it: the flip the queue took when it was initialized
        (nvn_draw_init), and never the lower left bit, so y counts from the top of the targets as on the driver's */
     u32 depth_mode = __atomic_load_n(&g_nvn.draw.depth_mode, __ATOMIC_RELAXED);
     y.window_origin = d->flip ? DS_ORIGIN_FLIP_Y : 0;
     y.depth_mode = depth_mode == NVN_DEPTH_MODE_NEAR_IS_ZERO;
     y.sprite_origin = 1; /* the game's driver's sprite origin bit, set whatever the window origin */
-    y.point_nudge = 1; /* the game's driver leaves the OpenGL point center and half-integer pixel centers on (0x597
+    y.point_nudge = 1;   /* the game's driver leaves the OpenGL point center and half-integer pixel centers on (0x597
                           and 0x649 zero) */
     for (int f = 0; f < 2; f++) {
         /* a field macro is two arguments: chosen by ?: inside nvn_field, the comma operator made them `f ? 4 : 15`
@@ -460,7 +568,6 @@ static void make_dynamic(NvnDraw* d, u32 base_instance) {
         y.face[f].wmask = d->smask[f];
     }
     y.line_width = d->line_width;
-    y.point_size = d->point_size;
     y.bias_slope = d->bias[0];
     /* the 3D engine's units register holds twice NVN's units: the game's driver writes -11.32 for a game's -5.66 */
     y.bias_units = d->bias[1] * 2.0f;
@@ -477,33 +584,49 @@ static void make_dynamic(NvnDraw* d, u32 base_instance) {
 }
 /* clamped to the 3D engine's 16-bit window coordinates */
 static u32 clamp16(i64 v) { return v < 0 ? 0 : v > 0xffff ? 0xffff : (u32)v; }
+/* Intersect the integer envelope with the hardware window before packing its origin and extent. Bound the doubles
+   before converting, so extreme or non-finite guest coordinates never produce an undefined integer conversion. */
+static u32 viewport_clip(float origin, float extent) {
+    double lo = floor((double)origin), hi = ceil((double)(origin + extent));
+    if (!isfinite(lo) || !isfinite(hi) || hi <= 0 || lo >= 65535 || hi <= lo) return 0;
+    u32 start = lo < 0 ? 0 : (u32)lo, end = hi > 65535 ? 65535 : (u32)hi;
+    return start | (end - start) << 16;
+}
+static u32 scissor_clip(i32 origin, i32 extent) {
+    u32 start = clamp16(origin), end = clamp16((i64)origin + extent);
+    return end > start ? start | end << 16 : 0;
+}
 static void make_viewports(NvnDraw* d) {
     int near_zero = __atomic_load_n(&g_nvn.draw.depth_mode, __ATOMIC_RELAXED) == NVN_DEPTH_MODE_NEAR_IS_ZERO;
     /* clip space's y points up in both origins: an upper-left window's rows count down, so its scale is negative */
     int upper_left = __atomic_load_n(&g_nvn.draw.origin, __ATOMIC_RELAXED) == NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT;
     DsViewports v;
-    memset(&v, 0, sizeof v); /* every byte: keep compares the bytes */
+    memcpy(&v, &d->ds.vp, sizeof v); /* retain unchanged viewports and their padding for keep */
     /* NVN has no call that turns the viewport transform off */
     v.transform_on = 1;
-    v.scissor_on = 1; /* scissor 0, the only one recorded: NVN's covers everything until it is set */
+    v.scissor_on = (1u << DS_VIEWPORTS_MAX) - 1; /* NVN enables all scissors; untouched ones cover the window. */
     for (u32 j = 0; j < DS_VIEWPORTS_MAX; j++) {
+        if (!(d->vp_dirty & (1u << j))) continue;
         float x = d->vp[j][0], y = d->vp[j][1], w = d->vp[j][2], h = d->vp[j][3];
-        float n = j ? 0.0f : d->depth[0], f = j ? 1.0f : d->depth[1];
+        float n = d->depth[j][0], f = d->depth[j][1];
         v.scale[j][0] = w * 0.5f;
         v.scale[j][1] = upper_left ? -h * 0.5f : h * 0.5f;
         v.translate[j][0] = x + w * 0.5f;
         v.translate[j][1] = y + h * 0.5f;
         v.scale[j][2] = near_zero ? f - n : (f - n) * 0.5f;
         v.translate[j][2] = near_zero ? n : (n + f) * 0.5f;
+        v.swizzle[j] = 0;
         for (u32 k = 0; k < 4; k++) v.swizzle[j] |= (u32)((d->swizzle[j][k] ^ (2 * k)) & 7) << (4 * k);
-        v.clip_x[j] = clamp16((i64)x) | clamp16((i64)w) << 16;
-        v.clip_y[j] = clamp16((i64)y) | clamp16((i64)h) << 16;
+        v.clip_x[j] = viewport_clip(x, w);
+        v.clip_y[j] = viewport_clip(y, h);
         v.z_near[j] = n;
         v.z_far[j] = f;
+        v.scissor_x[j] = scissor_clip(d->scissor[j][0], d->scissor[j][2]);
+        v.scissor_y[j] = scissor_clip(d->scissor[j][1], d->scissor[j][3]);
     }
-    v.scissor_x[0] = clamp16(d->scissor[0]) | clamp16((i64)d->scissor[0] + d->scissor[2]) << 16;
-    v.scissor_y[0] = clamp16(d->scissor[1]) | clamp16((i64)d->scissor[1] + d->scissor[3]) << 16;
     keep(&d->ds.vp, &v, sizeof v, &d->ds.gen[DS_VIEWPORTS]);
+    d->vp_dirty = 0;
+    d->viewport_upper_left = (u8)upper_left;
 }
 static void make_vertex_buffers(NvnDraw* d) {
     DsVertexBuffers b;
@@ -531,23 +654,57 @@ static void sync(NvnDraw* d, i32 base_vertex, u32 base_instance) {
         }
     }
     if (d->ds.dyn.depth_word != base_instance) d->dirty |= D_DYNAMIC;
+    /* Device state can change without changing a packed depth/stencil object. Equal binds no longer rebuild
+       dynamic state incidentally, so refresh the depth convention at the draw that observes it. */
+    u32 near_zero = __atomic_load_n(&g_nvn.draw.depth_mode, __ATOMIC_RELAXED) == NVN_DEPTH_MODE_NEAR_IS_ZERO;
+    if (d->ds.dyn.depth_mode != near_zero) {
+        d->dirty |= D_DYNAMIC;
+        viewports_dirty(d, 0, DS_VIEWPORTS_MAX);
+    }
+    u32 upper_left = __atomic_load_n(&g_nvn.draw.origin, __ATOMIC_RELAXED) == NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT;
+    if (d->viewport_upper_left != upper_left) viewports_dirty(d, 0, DS_VIEWPORTS_MAX);
+    if (!d->dirty) return;
     if (d->dirty & D_PROGRAMS) make_programs(d);
     if (d->dirty & D_VFORMAT) make_vertex_format(d);
-    if (d->dirty & D_BLEND) make_blend(d);
+    if (d->dirty & D_BLEND)
+        make_blend(d);
+    else if (d->dirty & D_CHANNEL_MASK)
+        make_channel_mask(d);
     if (d->dirty & D_RASTER) make_raster_key(d);
     if (d->dirty & D_DYNAMIC) make_dynamic(d, base_instance);
     if (d->dirty & D_VIEWPORTS) make_viewports(d);
     if (d->dirty & D_VBUF) make_vertex_buffers(d);
     if (d->dirty & D_BIND) keep(&d->ds.bind, &d->bind, sizeof d->bind, &d->ds.gen[DS_BIND]);
-    if ((d->dirty & D_INLINE) && d->inl_lo < d->inl_hi) {
-        u8 *kept = (u8*)&d->ds.inl + d->inl_lo, *made = (u8*)&d->inl + d->inl_lo;
-        if (memcmp(kept, made, d->inl_hi - d->inl_lo)) {
-            memcpy(kept, made, d->inl_hi - d->inl_lo);
-            new_gen(&d->ds.gen[DS_INLINE]);
+    if (d->dirty & D_INLINE) {
+        int changed = 0;
+        for (u32 bank = 0; bank < 2; bank++) {
+            u32 bytes = bank ? DS_INLINE_BANK2 : DS_INLINE_BANK0;
+            for (s = 0; s < DS_GFX_STAGES; s++) {
+                u32 lo = d->inl_lo[bank][s], hi = d->inl_hi[bank][s];
+                if (lo < hi) {
+                    u8* kept = (bank ? d->ds.inl.bank2[s] : d->ds.inl.bank0[s]) + lo;
+                    const u8* made = (bank ? d->inl.bank2[s] : d->inl.bank0[s]) + lo;
+                    if (memcmp(kept, made, hi - lo)) {
+                        memcpy(kept, made, hi - lo);
+                        changed = 1;
+                    }
+                }
+                d->inl_lo[bank][s] = (u16)bytes;
+                d->inl_hi[bank][s] = 0;
+            }
         }
+        if (d->root_lo < d->root_hi) {
+            u8* kept = d->ds.inl.root + d->root_lo;
+            const u8* made = d->inl.root + d->root_lo;
+            if (memcmp(kept, made, (u32)(d->root_hi - d->root_lo))) {
+                memcpy(kept, made, (u32)(d->root_hi - d->root_lo));
+                changed = 1;
+            }
+        }
+        d->root_lo = DS_ROOT_BYTES;
+        d->root_hi = 0;
+        if (changed) new_gen(&d->ds.gen[DS_INLINE]);
     }
-    d->inl_lo = sizeof d->inl;
-    d->inl_hi = 0;
     d->dirty = 0;
 }
 /* An indirect draw's arguments stay in guest memory, which the GPU reads when it draws (DrawCall.indirect): NVN's
@@ -565,6 +722,34 @@ static void indirect(DrawCall* dc, u64 ind, u64 count, i32 max, i32 stride, u32 
     dc->stride = count && stride > 0 ? (u32)stride : record;
     dc->count = dc->instances = 1; /* the GPU's: these only say there is a draw */
 }
+static void draw_fixed_state(const NvnDraw* d, DrawCall* call) {
+    call->state_flags = d->fixed_flags;
+    for (u32 i = 0; i < DS_TARGETS_MAX; i++)
+        call->advanced_blend[i] = ((d->color >> i) & 1) && nvn_field(d->blend[i], NVN_BLEND_ADV) ? d->blend[i] : 0;
+    if (d->fixed_flags & DS_DRAW_POINT_SIZE) call->point_size = d->point_size;
+    if (d->fixed_flags & DS_DRAW_DEPTH_BOUNDS) memcpy(call->depth_bounds, d->depth_bounds, sizeof call->depth_bounds);
+    if (d->fixed_flags & DS_DRAW_TESS_LEVELS) memcpy(call->tess_levels, d->tess_levels, sizeof call->tess_levels);
+    if (d->ms.flags & NVN_MS_A2C_DITHER) call->multisample_flags |= DS_MS_A2C_DITHER;
+    if (d->ms.flags & NVN_MS_COV_TO_COLOR) {
+        call->multisample_flags |= DS_MS_COVERAGE_TO_COLOR;
+        call->coverage_to_color_output = d->ms.cov_to_color_out;
+    }
+    if (d->ms.flags & NVN_MS_LOCATIONS) {
+        call->multisample_flags |= DS_MS_SAMPLE_LOCATIONS;
+        if (d->ms.flags & NVN_MS_GRID) call->multisample_flags |= DS_MS_SAMPLE_GRID;
+        memcpy(call->sample_locations, d->ms.location, sizeof call->sample_locations);
+    }
+    if (d->conservative) {
+        call->subpixel_bias_x = d->subpixel_bias_x;
+        call->subpixel_bias_y = d->subpixel_bias_y;
+    }
+    if (d->ms.raster_samples) {
+        call->raster_samples = d->ms.raster_samples;
+        call->coverage_mode = d->ms.coverage_mod;
+        call->coverage_table_enable = d->coverage_table_enable;
+        if (d->coverage_table_enable) memcpy(call->coverage_table, d->coverage_table, sizeof call->coverage_table);
+    }
+}
 static void draw_arrays(NvnDraw* d, u64 payload, u32 size) {
     NvnPDraw r = {0}; /* past the record's bytes */
     memcpy(&r, GP(payload), size < sizeof r ? size : sizeof r);
@@ -573,14 +758,37 @@ static void draw_arrays(NvnDraw* d, u64 payload, u32 size) {
     if (r.ind)
         indirect(&dc, r.ind, r.mdi_count, r.mdi_max, r.mdi_stride, 16);
     else {
-        if (r.count <= 0) return;
+        if (r.count <= 0 || r.instances <= 0) return;
         dc.first = (u32)r.first;
         dc.count = (u32)r.count;
         dc.base_instance = (u32)r.base_instance;
-        dc.instances = r.instances > 0 ? (u32)r.instances : 1;
+        dc.instances = (u32)r.instances;
     }
     if (d->render_off) return;
+    draw_fixed_state(d, &dc);
     sync(d, 0, dc.base_instance);
+    if (g_renderer->draw) g_renderer->draw(&d->ds, &dc, &d->own);
+}
+/* An Ounce's mesh draw (OP_DRAW_MESH): the renderer draws it with the task, mesh and fragment programs. An indirect
+   one's records stay where the GPU reads them, as an indirect draw's do */
+static void draw_mesh(NvnDraw* d, u64 payload, u32 size) {
+    NvnPDrawMesh r = {0}; /* past the record's bytes */
+    memcpy(&r, GP(payload), size < sizeof r ? size : sizeof r);
+    DrawCall dc = {0};
+    if (r.ind)
+        indirect(&dc, r.ind, r.mdi_count, r.mdi_max, r.mdi_stride, r.form & NVN_MESH_3D ? 12 : 8);
+    else {
+        if (r.count <= 0 || r.first < 0) return;
+        dc.first = (u32)r.first;
+        dc.count = (u32)r.count;
+        dc.instances = 1;
+    }
+    dc.mesh = 1;
+    dc.params = 0;
+    dc.topology = 4; /* the triangles of a mesh program (ShMesh.primitive_vertices) */
+    if (d->render_off) return;
+    draw_fixed_state(d, &dc);
+    sync(d, 0, 0);
     if (g_renderer->draw) g_renderer->draw(&d->ds, &dc, &d->own);
 }
 /* how far an indirect draw's indices may reach, which NVN doesn't say (DrawElementsIndirect takes the index buffer's
@@ -590,7 +798,7 @@ static void draw_elements(NvnDraw* d, u64 payload, u32 size) {
     NvnPDrawIdx r = {0}; /* past the record's bytes */
     memcpy(&r, GP(payload), size < sizeof r ? size : sizeof r);
     DrawCall dc = {0};
-    if ((u32)r.index_type > NVN_INDEX_TYPE_UNSIGNED_INT || (!r.ind && r.count <= 0)) return;
+    if ((u32)r.index_type > NVN_INDEX_TYPE_UNSIGNED_INT || (!r.ind && (r.count <= 0 || r.instances <= 0))) return;
     u32 isz = 1u << r.index_type;
     DsIndex x;
     memset(&x, 0, sizeof x); /* every byte: keep compares the bytes */
@@ -617,9 +825,10 @@ static void draw_elements(NvnDraw* d, u64 payload, u32 size) {
         dc.count = (u32)r.count;
         dc.base_vertex = (u32)r.base_vertex;
         dc.base_instance = (u32)r.base_instance;
-        dc.instances = r.instances > 0 ? (u32)r.instances : 1;
+        dc.instances = (u32)r.instances;
     }
     if (d->render_off) return;
+    draw_fixed_state(d, &dc);
     sync(d, (i32)dc.base_vertex, dc.base_instance);
     if (g_renderer->draw) g_renderer->draw(&d->ds, &dc, &d->own);
 }
@@ -631,50 +840,9 @@ static void put64(NvnDraw* d, u8* block, u32 size, u32 off, u64 v) {
         LOG_LIMIT(1, "nvn: a handle at %#x of a driver constant buffer, past its %#x bytes\n", off, size);
         return;
     }
+    if (snx_ld_le64(block + off) == v) return;
     snx_st_le64(block + off, v);
     inl_wrote(d, block + off, 8);
-}
-/* Bank 24 is root table 0, which every graphics stage's shaders read: Raiders pushes only the vertex stage's table
-   and its fragment shaders read bank 24 too. It is read as bank 17 (the Ampere lowering: Maxwell has 18 banks), which
-   is also uniform buffer 14. A buffer bound there wins, as in GRID0 Eglantine's buffer_cache.h (Copyright 2026 Eden
-   Emulator Project, GPL-3.0-or-later); the root table comes back when it is unbound */
-#define ROOT_SLOT 17
-static void root_slot(NvnDraw* d, int s) {
-    u8 kind = d->bind.cb_addr[s][ROOT_SLOT] || !d->root_on ? DS_CB_MEMORY : DS_CB_ROOT;
-    if (d->bind.cb_addr[s][ROOT_SLOT] && d->root_on)
-        LOG_LIMIT(1, "nvn: uniform buffer 14 bound with push constants: its shaders read the buffer as bank 24\n");
-    if (d->bind.cb_inline[s][ROOT_SLOT] != kind) d->bind.cb_inline[s][ROOT_SLOT] = kind, d->dirty |= D_BIND;
-}
-/* Push constants into the root table stage & 7 names. The 3D engine's method 0x504 takes the table in bits 0-2 and a
-   byte offset in bits 8-15, and each word written to 0x508 goes to the next 4 bytes; a word past the 256 bytes or at an
-   offset not a multiple of 4 is dropped. Tables 1 to 7 are banks 25 to 31, which no lowered shader reads. A deferred
-   push's bytes are read where they are now, as the GPU reads them when it runs the command. The tables' layout and
-   the method's fields are ported from Eglantine's maxwell_3d.cpp (Copyright 2026 Eden Emulator Project,
-   GPL-3.0-or-later) */
-static void push_const(NvnDraw* d, u64 payload, u32 size) {
-    const NvnPPushConst* r = NVN_OBJ(const NvnPPushConst, payload);
-    u32 n = r->defer ? (r->size < DS_INLINE_ROOT ? r->size : DS_INLINE_ROOT) & ~3u : r->size;
-    if (!r->defer && (size < sizeof *r || n > DS_INLINE_ROOT || n > size - sizeof *r)) return;
-    if (r->compute || (r->stage & 7)) {
-        LOG_LIMIT(1, "nvn: %s push constants for root table %d: not given to shaders\n",
-                  r->compute ? "compute" : "graphics", r->stage & 7);
-        return;
-    }
-    if (r->offset & 3) {
-        LOG_LIMIT(1, "nvn: push constants at offset %#x, not a multiple of 4: dropped\n", r->offset);
-        return;
-    }
-    if (r->offset >= DS_INLINE_ROOT || !n) return;
-    if (n > DS_INLINE_ROOT - r->offset) n = DS_INLINE_ROOT - r->offset;
-    if (r->defer)
-        gmem_read(r->src, d->inl.root + r->offset, n);
-    else
-        memcpy(d->inl.root + r->offset, GP(payload + sizeof *r), n);
-    inl_wrote(d, d->inl.root + r->offset, n);
-    if (!d->root_on) {
-        d->root_on = 1;
-        for (int s = 0; s < DS_GFX_STAGES; s++) root_slot(d, s);
-    }
 }
 static void bind_buffer(NvnDraw* d, u32 op, const NvnPBindBuf* r) {
     int s = gfx_stage(r->stage);
@@ -688,7 +856,10 @@ static void bind_buffer(NvnDraw* d, u32 op, const NvnPBindBuf* r) {
         if (op == OP_BIND_UBO && 3 + r->index < DX_CBUFS) {
             u32 slot = 3 + (u32)r->index;
             d->dx.cb_addr[slot] = r->address;
-            d->dx.cb_size[slot] = r->size >= 0x10000 ? 0 : (u32)r->size;
+            /* The VPC descriptor above keeps the requested byte count. Direct QMD constant-buffer bindings round
+               it to 256 bytes, just as graphics bindings do; a zero size leaves the direct slot disabled. */
+            u64 rounded = r->size >= 0x10000 ? 0x10000 : snx_align_up(r->size, 256);
+            d->dx.cb_size[slot] = rounded >= 0x10000 ? 0 : (u32)rounded;
             d->dx.cb_on = r->size ? d->dx.cb_on | 1u << slot : d->dx.cb_on & ~(1u << slot);
         }
         return;
@@ -700,27 +871,25 @@ static void bind_buffer(NvnDraw* d, u32 op, const NvnPBindBuf* r) {
            (CB_BIND with its valid bit clear; BindUniformBuffer of NVN 55.15). A shader reads zeros only past the
            rounded size, as on the console */
         u64 size = r->size >= 0x10000 ? 0x10000 : snx_align_up(r->size, 256);
-        d->bind.cb_addr[s][3 + r->index] = size ? r->address : 0;
-        d->bind.cb_size[s][3 + r->index] = size >= 0x10000 ? 0 : (u32)size;
+        u64 address = size ? r->address : 0;
+        u32 encoded_size = size >= 0x10000 ? 0 : (u32)size;
+        if (d->bind.cb_addr[s][3 + r->index] == address && d->bind.cb_size[s][3 + r->index] == encoded_size) return;
+        d->bind.cb_addr[s][3 + r->index] = address;
+        d->bind.cb_size[s][3 + r->index] = encoded_size;
         d->dirty |= D_BIND;
-        if (3 + r->index == ROOT_SLOT) root_slot(d, s);
     } else {
-        /* the storage buffer table's base in bank 0 by graphics stage; no game's tessellation programs were seen
-           reading one */
-        static const u32 table[DS_GFX_STAGES] = {0x110, 0, 0, 0x410, 0x510};
-        static const char* const name[DS_GFX_STAGES] = {"vertex", "tessellation control", "tessellation evaluation",
-                                                        "geometry", "fragment"};
+        /* Each graphics stage has sixteen 16-byte storage descriptors in bank 0. The tessellation stages use the
+           two tables between vertex and geometry, even when no game in the original trace used them. An Ounce's
+           task and mesh stages have theirs at 0x670 and 0x770, where its driver writes them (BindStorageBuffer's
+           table, and the programs' reads) */
+        static const u32 table[DS_GFX_STAGES] = {0x110, 0x210, 0x310, 0x410, 0x510, 0x670, 0x770};
         u32 base = table[s];
-        if (!base) {
-            LOG_LIMIT(4,
-                      "nvn: storage buffer %d of the %s stage (%#llx, %llu bytes) is not bound: that stage's table "
-                      "in bank 0 was never measured, so its programs read address 0\n",
-                      r->index, name[s], (unsigned long long)r->address, (unsigned long long)r->size);
-            return;
+        u32 at = base + 16 * (u32)r->index;
+        put64(d, d->inl.bank0[s], DS_INLINE_BANK0, at, r->address);
+        if (snx_ld_le32(d->inl.bank0[s] + at + 8) != (u32)r->size) {
+            snx_st_le32(d->inl.bank0[s] + at + 8, (u32)r->size);
+            inl_wrote(d, d->inl.bank0[s] + at + 8, 4);
         }
-        put64(d, d->inl.bank0[s], DS_INLINE_BANK0, base + 16 * (u32)r->index, r->address);
-        snx_st_le32(d->inl.bank0[s] + base + 16 * (u32)r->index + 8, (u32)r->size);
-        inl_wrote(d, d->inl.bank0[s] + base + 16 * (u32)r->index + 8, 4);
     }
 }
 static void bind_handles(NvnDraw* d, u32 op, u64 payload) {
@@ -752,21 +921,21 @@ static void tf_buffers(NvnDraw* d) {
     }
     d->dirty |= D_BIND;
 }
-static void bind_program(NvnDraw* d, u64 payload) {
-    NvnPBindProgram r;
+/* size: the record's payload bytes, which stop after the first six stages for a game other than an Ounce one
+   (nvn_cmd.c) */
+static void bind_program(NvnDraw* d, u64 payload, u32 size) {
+    NvnPBindProgram r = {0};
     static const i32 nvn_stage[DS_PROGRAM_SLOTS] = {NVN_SHADER_STAGE_VERTEX,       NVN_SHADER_STAGE_VERTEX,
                                                     NVN_SHADER_STAGE_TESS_CONTROL, NVN_SHADER_STAGE_TESS_EVALUATION,
                                                     NVN_SHADER_STAGE_GEOMETRY,     NVN_SHADER_STAGE_FRAGMENT};
     u32 j;
-    memcpy(&r, GP(payload), sizeof r);
-    int ampere = ((u32)r.stages & NVN_BIND_PROGRAM_AMPERE) != 0;
+    memcpy(&r, GP(payload), size < sizeof r ? size : sizeof r);
     for (j = 0; j < DS_PROGRAM_SLOTS; j++) {
         i32 n = nvn_stage[j];
         const NvnStage* st = &r.st[n];
         int s = gfx_stage(n);
         if (!((u32)r.stages >> n & 1)) continue; /* a later bind replaces only its stages */
         d->code[j] = 0;
-        d->ampere_on = (d->ampere_on & ~(1u << j)) | (ampere ? 1u << j : 0);
         d->prog_on &= ~(1u << j);
         if (st->data && (j || r.off_a)) {
             d->code[j] = st->data + (j ? st->off : r.off_a);
@@ -778,19 +947,60 @@ static void bind_program(NvnDraw* d, u64 payload) {
         d->bind.cb_addr[s][1] = st->data ? st->data + 256 * (u64)st->cb : 0;
         d->bind.cb_size[s][1] = st->data ? 0x10000 : 0;
     }
+    if ((u32)r.stages & (NVN_SHADER_STAGE_TESS_CONTROL_BIT | NVN_SHADER_STAGE_TESS_EVALUATION_BIT)) {
+        NvnTessStage stages[2] = {{0}};
+        if (r.serial) nvn_program_tess(r.serial, stages);
+        const u32 stage_id[2] = {NVN_SHADER_STAGE_TESS_CONTROL, NVN_SHADER_STAGE_TESS_EVALUATION};
+        for (u32 i = 0; i < 2; i++)
+            if ((u32)r.stages & (1u << stage_id[i]))
+                d->tess_stage[i] = r.st[stage_id[i]].data ? stages[i] : (NvnTessStage){0};
+        if (((d->tess_stage[0].declared | d->tess_stage[1].declared) & 1) || (d->prog_on & 12) == 12) {
+            u32 combined = 0x2001; /* triangle, equal spacing, filled counterclockwise source winding */
+            static const u32 mask[4] = {3, 0x30, 0x100, 0x3000};
+            for (u32 field = 0; field < 4; field++) {
+                const NvnTessStage* selected = (d->tess_stage[1].declared & (1u << field))   ? &d->tess_stage[1]
+                                               : (d->tess_stage[0].declared & (1u << field)) ? &d->tess_stage[0]
+                                                                                             : NULL;
+                if (selected) combined = (combined & ~mask[field]) | (selected->value & mask[field]);
+            }
+            u32 output = (combined & 0x100) ? 0 : (combined & 3) ? (combined >> 12) & 3 : 1;
+            d->tess_params = (combined & 0x33) | output << 8;
+        }
+    }
+    /* an Ounce's task and mesh stages (bits 6 and 7, as the driver's BindProgram reads them): the programs, their
+       constants (bank 1, as the other stages') and their fields. A record of another game has neither stage */
+    for (i32 n = NVN_SHADER_STAGE_TASK; n <= NVN_SHADER_STAGE_MESH; n++) {
+        const NvnStage* st = &r.st[n];
+        int s = gfx_stage(n);
+        if (!((u32)r.stages >> n & 1)) continue;
+        /* the program's, of which each stage takes its own fields */
+        DsMeshKey k = st->data ? nvn_program_mesh(r.serial) : (DsMeshKey){0};
+        if (n == NVN_SHADER_STAGE_TASK) {
+            d->task = st->data ? st->data + st->off : 0;
+            d->mesh_key.task_threads = k.task_threads;
+            d->mesh_key.task_payload = k.task_payload;
+        } else {
+            d->mesh = st->data ? st->data + st->off : 0;
+            k.task_threads = d->mesh_key.task_threads;
+            k.task_payload = d->mesh_key.task_payload;
+            d->mesh_key = k;
+        }
+        d->bind.cb_addr[s][1] = st->data ? st->data + 256 * (u64)st->cb : 0;
+        d->bind.cb_size[s][1] = st->data ? 0x10000 : 0;
+    }
     if ((u32)r.stages & NVN_SHADER_STAGE_FRAGMENT_BIT) {
         d->sample_shading = (u8)(r.sample_shading >> 8); /* as its SetShaders applied it */
         d->dirty |= D_RASTER;
     }
     if ((u32)r.stages & NVN_SHADER_STAGE_COMPUTE_BIT) {
         const NvnStage* st = &r.st[NVN_SHADER_STAGE_COMPUTE];
-        d->dx.code = st->data ? st->data + (ampere ? 0 : st->off) : 0;
-        d->dx.ampere = (u32)ampere;
-        /* an NVN2 program reads its texture and image handles in bank 0, where dispatch puts them */
-        d->cs_layout = ampere && st->data ? st->off : 0;
-        d->dx.tex_bank = d->cs_layout ? 0 : 2;
+        d->dx.code = st->data ? st->data + st->off : 0;
+        /* an Ounce program has no NVN header with its size before its code: its constants' offset in the code area,
+           the code's bytes rounded up to 256, bounds it (a Switch program's header does, compute.c's cs_read_code) */
+        d->dx.code_bytes = g_ounce && st->data ? 256u * st->cb : 0;
         d->dx.block[0] = r.block[0], d->dx.block[1] = r.block[1], d->dx.block[2] = r.block[2];
         d->dx.shared = r.off_a;
+        nvn_program_c0(r.serial, d->c0rec);
         /* bank 1: the program's constants, after its code */
         d->dx.cb_addr[1] = st->data && st->cb_size ? st->data + 256 * (u64)st->cb : 0;
         d->dx.cb_size[1] = 256 * (u32)st->cb_size;
@@ -805,6 +1015,8 @@ static void bind_program(NvnDraw* d, u64 payload) {
     }
     d->dirty |= D_PROGRAMS | D_BIND;
 }
+/* Binding the same packed bytes leaves every renderer group unchanged. Check before marking dirty: rebuilding
+   blend, raster and dynamic groups after each repeated bind costs more than checking these small state objects. */
 static void bind_state(NvnDraw* d, u64 payload) {
     const NvnPBindState* r = NVN_OBJ(const NvnPBindState, payload);
     u64 w;
@@ -812,12 +1024,38 @@ static void bind_state(NvnDraw* d, u64 payload) {
     memcpy(&w, r->bytes, 8);
     memcpy(&v, r->bytes, 4);
     switch (r->kind) {
-        case 0: d->blend[nvn_field(w, NVN_BLEND_TARGET)] = w, d->dirty |= D_BLEND; break;
-        case 1: d->color = v, d->dirty |= D_BLEND | D_DYNAMIC; break;
-        case 2: d->chmask = v, d->dirty |= D_BLEND; break;
-        case 3: memcpy(&d->ms, r->bytes, sizeof d->ms), d->dirty |= D_DYNAMIC | D_RASTER; break;
-        case 4: d->poly = v, d->dirty |= D_DYNAMIC | D_RASTER; break;
-        case 5: d->dss = w, d->dirty |= D_DYNAMIC; break;
+        case 0: {
+            u32 target = (u32)nvn_field(w, NVN_BLEND_TARGET);
+            if (d->blend[target] == w) return;
+            d->blend[target] = w;
+            d->dirty |= D_BLEND;
+            break;
+        }
+        case 1:
+            if (d->color == v) return;
+            d->color = v;
+            d->dirty |= D_BLEND | D_DYNAMIC;
+            break;
+        case 2:
+            if (d->chmask == v) return;
+            d->chmask = v;
+            d->dirty |= D_CHANNEL_MASK;
+            break;
+        case 3:
+            if (!memcmp(&d->ms, r->bytes, sizeof d->ms)) return;
+            memcpy(&d->ms, r->bytes, sizeof d->ms);
+            d->dirty |= D_DYNAMIC | D_RASTER;
+            break;
+        case 4:
+            if (d->poly == v) return;
+            d->poly = v;
+            d->dirty |= D_DYNAMIC | D_RASTER;
+            break;
+        case 5:
+            if (d->dss == w) return;
+            d->dss = w;
+            d->dirty |= D_DYNAMIC;
+            break;
     }
 }
 
@@ -854,6 +1092,13 @@ static void render_enable(NvnDraw* d, const NvnPRenderCond* r) {
     }
 }
 int nvn_draw_samples(NvnDraw* d, u64 address, u64 ticks) {
+    /* The console's counter always runs, so a report needs no reset first. One game reports at an address and 16 bytes
+       on, around a depth pass, then draws its colour only when the two differ: it never resets */
+    if (!d->samples && g_renderer->samples_enable && g_renderer->samples_reset) {
+        g_renderer->samples_enable(d->ds.owner, 1);
+        g_renderer->samples_reset(d->ds.owner);
+        d->samples = 1;
+    }
     return d->samples && g_renderer->samples_report && g_renderer->samples_report(d->ds.owner, address, 16, ticks);
 }
 
@@ -870,7 +1115,7 @@ static void clear_texture(NvnDraw* d, u64 payload) {
     t.srgb_write = 1;
     int is_depth;
     u32 msaa;
-    int ok = target(r.texture, &r.view, r.has_view, &t.color[0], &is_depth, &msaa);
+    int ok = target(r.texture, &r.view, r.has_view, &t.color[0], &is_depth, &msaa, NULL);
     t.msaa = (u8)msaa; /* a multisampled texture's every sample, in a region of its pixels */
     if (!ok || is_depth) {
         if (is_depth) LOG_LIMIT(1, "nvn: a ClearTexture of a depth texture isn't replayed yet\n");
@@ -898,25 +1143,35 @@ static void clear_texture(NvnDraw* d, u64 payload) {
     }
 }
 
-/* An NVN2 compute program's bank 0 from 0x10, as its layout orders it: the uniform buffers' and then the storage
-   buffers' {address, size} (from the tables at 0x210 and 0x310), then the handles of its textures and images (from
-   bank 2), each in binding order. The 16-byte header before them stays zero: no program was seen reading it. A
-   layout whose buffers' places aren't known gets only its handles, and the renderer runs none of it
-   (DispatchState.bank0_partial) */
-static void nvn2_bank0(DispatchState* x, u32 layout) {
-    u32 at = 0x10, i;
-    x->bank0_partial = !NVN2_LAYOUT_BUFFERS(layout);
-    if (!x->bank0_partial) {
-        for (i = 0; i < NVN2_LAYOUT_UBO(layout); i++, at += 16) memcpy(x->bank0 + at, x->bank0 + 0x210 + 16 * i, 16);
-        for (i = 0; i < NVN2_LAYOUT_SSBO(layout); i++, at += 16)
-            memcpy(x->bank0 + at, x->bank0 + 0x310 + 16 * i, 16);
-    }
-    at = NVN2_LAYOUT_HANDLES(layout);
-    for (i = 0; i < NVN2_LAYOUT_TEX(layout); i++, at += 8) memcpy(x->bank0 + at, x->bank2 + C2_TEX + 8 * i, 8);
-    for (i = 0; i < NVN2_LAYOUT_IMG(layout); i++, at += 8) memcpy(x->bank0 + at, x->bank2 + C2_IMG + 8 * i, 8);
-}
-
 /* a compute dispatch: its grid (or the GPU's words at ind) in bank 0 at 0x200, and the compute stage's state */
+/* An Ounce compute program's packed c[0] (nvn_program_c0), as the driver's macro 0xeac writes it into x's bank 0 from
+   the tables the binds keep: the buffers in bank 0 from 0x210 and 0x310, the handles in bank 2. A grid the GPU reads
+   (indirect) is not in it yet */
+static void c0_packed(const NvnDraw* d, DispatchState* x) {
+    static const u16 handles[5] = {C2_TEX, C2_SEPTEX, C2_SAMP, C2_IMG, 0}; /* records 11-15; addresses have none */
+    const u8* rec = d->c0rec;
+    u8 c0[DS_INLINE_BANK0] = {0};
+    u32 at = 0x10, size = (u32)rec[18] | (u32)rec[19] << 8;
+    snx_st_le32(c0, (size + 15) & ~15u);
+    for (u32 k = 0; k < 3; k++) snx_st_le32(c0 + 4 + 4 * k, x->grid[k]);
+    for (u32 k = 0; k < NVN_ROOT_TABLES; k++) {
+        u32 n = rec[1 + k]; /* a byte: words of the table, within NVN_ROOT_WORDS */
+        for (u32 w = 0; w < n && w < NVN_ROOT_WORDS && at + 4 * w + 4 <= sizeof c0; w++)
+            memcpy(c0 + at + 4 * w, d->dx.root + 4 * NVN_ROOT_WORDS * k + 4 * w, 4);
+        at += (4 * n + 15) & ~15u;
+    }
+    for (u32 kind = 0; kind < 2; kind++) /* uniform, then storage buffers: {low, high, size, 0} */
+        for (u32 i = 0; i < (rec[9 + kind] & 0x3fu) && i < 16 && at + 16 <= sizeof c0; i++, at += 16)
+            memcpy(c0 + at, d->dx.bank0 + (kind ? 0x310 : 0x210) + 16 * i, 12);
+    for (u32 l = 0; l < 5; l++) {
+        u32 n = rec[11 + l];
+        if (l == 4 && n) LOG_LIMIT(1, "nvn: a compute program's c[0] has %u addresses, which the runtime gives as 0\n", n);
+        for (u32 i = 0; i < n && at + 8 <= sizeof c0; i++, at += 8)
+            if (handles[l] && handles[l] + 8 * i + 4 <= DS_INLINE_BANK2)
+                memcpy(c0 + at, d->dx.bank2 + handles[l] + 8 * i, 4);
+    }
+    memcpy(x->bank0, c0, sizeof c0);
+}
 static void dispatch(NvnDraw* d, u64 payload) {
     const NvnPDispatch* r = NVN_OBJ(const NvnPDispatch, payload);
     u32 g[3];
@@ -930,8 +1185,12 @@ static void dispatch(NvnDraw* d, u64 payload) {
         snx_st_le32(d->dx.bank0 + 0x204, g[1]);
         snx_st_le32(d->dx.bank0 + 0x208, g[2]);
     }
-    d->dx.bank0_partial = 0;
-    if (d->cs_layout) nvn2_bank0(&d->dx, d->cs_layout);
+    if (g_shader_sm86 && d->c0rec[0] == 1) {
+        DispatchState x = d->dx;
+        c0_packed(d, &x);
+        g_renderer->dispatch(&x);
+        return;
+    }
     g_renderer->dispatch(&d->dx);
 }
 
@@ -955,12 +1214,19 @@ static void draw_texture(NvnDraw* d, u64 payload) {
     t.dv = floor((double)(r.src[3] - r.src[1]) / (y1 - y0) * 4294967296.0 + 0.5) / 4294967296.0;
     t.sx0 = (float)draw_texture_fixed(r.src[0]);
     t.sy0 = (float)draw_texture_fixed(r.src[1]);
+    draw_fixed_state(d, &t.state);
+    t.state.state_flags = 0;
+    t.state.subpixel_bias_x = t.state.subpixel_bias_y = 0;
+    t.owner.pred = d->own.pred;
     sync(d, 0, 0);
     g_renderer->draw_texture(&d->ds, &t);
 }
 int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
     switch (op) {
         case OP_SET_RT: set_targets(d, payload); return 1;
+        case OP_DISCARD:
+            if (size >= sizeof(NvnPDiscard)) discard_targets(d, NVN_OBJ(const NvnPDiscard, payload)->targets);
+            return 1;
         case OP_CLEAR_COLOR: {
             NvnPClearColor r;
             memcpy(&r, GP(payload), sizeof r);
@@ -975,7 +1241,8 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
             NvnPClearDS r;
             memcpy(&r, GP(payload), sizeof r);
             DrawClear c = {0};
-            c.aspects = (r.depth_mask ? 1u : 0) | (r.stencil_mask ? 2u : 0);
+            c.aspects = (r.depth_mask ? 1u : 0) | ((r.stencil_mask & 0xff) ? 2u : 0);
+            c.stencil_preserve = ~(u32)r.stencil_mask & 0xff;
             c.depth = r.depth;
             c.stencil = (u32)r.stencil;
             if (c.aspects && !d->render_off && g_renderer->clear) g_renderer->clear(&d->ds, &c, &d->own);
@@ -983,19 +1250,40 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
         }
         case OP_VIEWPORTS: {
             i32 first = NVN_OBJ(const NvnPViewports, payload)->first, n = NVN_OBJ(const NvnPViewports, payload)->count;
-            i32 i;
-            for (i = 0; i < n && first + i < 16; i++)
-                memcpy(d->vp[first + i], GP(payload + offsetof(NvnPViewports, v) + 24 * (u64)i), 16);
-            d->dirty |= D_VIEWPORTS;
+            if (first < 0 || first >= DS_VIEWPORTS_MAX || n <= 0 || n > DS_VIEWPORTS_MAX - first) return 1;
+            for (i32 i = 0; i < n; i++)
+                if (replace_bytes(d->vp[first + i], GP(payload + offsetof(NvnPViewports, v) + 24 * (u64)i), 16))
+                    viewports_dirty(d, (u32)(first + i), 1);
             return 1;
         }
-        case OP_SCISSOR: memcpy(d->scissor, GP(payload), 16), d->dirty |= D_VIEWPORTS; return 1;
-        case OP_DEPTH_RANGE: memcpy(d->depth, GP(payload), 8), d->dirty |= D_VIEWPORTS; return 1;
+        case OP_SCISSOR:
+            if (replace_bytes(d->scissor[0], GP(payload), sizeof d->scissor[0])) viewports_dirty(d, 0, 1);
+            return 1;
+        case OP_DEPTH_RANGE:
+            if (replace_bytes(d->depth[0], GP(payload), sizeof d->depth[0])) viewports_dirty(d, 0, 1);
+            return 1;
+        case OP_SCISSORS: {
+            const NvnPScissors* r = NVN_OBJ(const NvnPScissors, payload);
+            if (r->first < 0 || r->first >= DS_VIEWPORTS_MAX || r->count <= 0 || r->count > DS_VIEWPORTS_MAX - r->first)
+                return 1;
+            if (replace_bytes(d->scissor[r->first], r->rect, (size_t)r->count * sizeof r->rect[0]))
+                viewports_dirty(d, (u32)r->first, (u32)r->count);
+            return 1;
+        }
+        case OP_DEPTH_RANGES: {
+            const NvnPDepthRanges* r = NVN_OBJ(const NvnPDepthRanges, payload);
+            if (r->first < 0 || r->first >= DS_VIEWPORTS_MAX || r->count <= 0 || r->count > DS_VIEWPORTS_MAX - r->first)
+                return 1;
+            if (replace_bytes(d->depth[r->first], r->range, (size_t)r->count * sizeof r->range[0]))
+                viewports_dirty(d, (u32)r->first, (u32)r->count);
+            return 1;
+        }
         case OP_VP_SWIZZLE: {
             const NvnPVpSwizzle* r = NVN_OBJ(const NvnPVpSwizzle, payload);
-            i32 i;
-            for (i = 0; i < r->count && r->first + i < 16; i++) memcpy(d->swizzle[r->first + i], r->sw[i], 4);
-            d->dirty |= D_VIEWPORTS;
+            if (r->first < 0 || r->first >= DS_VIEWPORTS_MAX || r->count <= 0 || r->count > DS_VIEWPORTS_MAX - r->first)
+                return 1;
+            if (replace_bytes(d->swizzle[r->first], r->sw, (size_t)r->count * sizeof r->sw[0]))
+                viewports_dirty(d, (u32)r->first, (u32)r->count);
             return 1;
         }
         case OP_STENCIL: {
@@ -1021,34 +1309,79 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
         case OP_SAMPLE_MASK:
             d->sample_off = ~(u32)NVN_OBJ(const NvnPSampleMask, payload)->mask, d->dirty |= D_RASTER;
             return 1;
+        case OP_PATCH_SIZE: d->patch_size = gr32(payload), d->dirty |= D_RASTER; return 1;
+        case OP_SET_STATE: {
+            const NvnPSetState* r = NVN_OBJ(const NvnPSetState, payload);
+            if (size < offsetof(NvnPSetState, value)) return 1;
+            u32 count = r->kind == NVN_SET_COVERAGE_TABLE                                  ? (r->enable ? 16 : 0)
+                        : r->kind == NVN_SET_DEPTH_BOUNDS || r->kind == NVN_SET_TESS_INNER ? 2
+                        : r->kind == NVN_SET_TESS_OUTER                                    ? 4
+                                                                                           : 1;
+            if (size < offsetof(NvnPSetState, value) + count * sizeof r->value[0]) return 1;
+            switch (r->kind) {
+                case NVN_SET_ALPHA_REF:
+                    if (memcmp(&d->alpha_ref, r->value, sizeof d->alpha_ref)) {
+                        memcpy(&d->alpha_ref, r->value, sizeof d->alpha_ref);
+                        d->dirty |= D_DYNAMIC;
+                    }
+                    break;
+                case NVN_SET_DEPTH_BOUNDS:
+                    if (r->enable) {
+                        memcpy(d->depth_bounds, r->value, sizeof d->depth_bounds);
+                        d->fixed_flags |= DS_DRAW_DEPTH_BOUNDS;
+                    } else
+                        d->fixed_flags &= ~DS_DRAW_DEPTH_BOUNDS;
+                    break;
+                case NVN_SET_POINT_SIZE:
+                    d->point_size = r->value[0];
+                    d->fixed_flags |= DS_DRAW_POINT_SIZE;
+                    break;
+                case NVN_SET_TESS_INNER:
+                    memcpy(d->tess_levels + 4, r->value, 2 * sizeof r->value[0]);
+                    d->fixed_flags |= DS_DRAW_TESS_LEVELS;
+                    break;
+                case NVN_SET_TESS_OUTER:
+                    memcpy(d->tess_levels, r->value, 4 * sizeof r->value[0]);
+                    d->fixed_flags |= DS_DRAW_TESS_LEVELS;
+                    break;
+                case NVN_SET_COVERAGE_TABLE:
+                    d->coverage_table_enable = r->enable != 0;
+                    if (r->enable)
+                        for (u32 i = 0; i < 16; i++) {
+                            float value = r->value[i];
+                            d->coverage_table[i] = !(value > 0) ? 0 : value >= 1 ? 16 : (u8)(value * 16 + 0.5f);
+                        }
+                    break;
+            }
+            return 1;
+        }
         case OP_PRIM_RESTART:
             d->restart = NVN_OBJ(const NvnPPrimRestart, payload)->on != 0;
             d->restart_index = NVN_OBJ(const NvnPPrimRestart, payload)->index;
             return 1;
-        case OP_BIND_PROGRAM: bind_program(d, payload); return 1;
+        case OP_BIND_PROGRAM: bind_program(d, payload, size); return 1;
         case OP_BIND_STATE: bind_state(d, payload); return 1;
         case OP_BIND_VATTR: {
             const NvnPBindVAttr* r = NVN_OBJ(const NvnPBindVAttr, payload);
-            d->nattr = r->count > 0 && r->count <= 16 ? (u32)r->count : 0;
-            memcpy(d->attr, r->st, 4 * (size_t)d->nattr);
-            d->dirty |= D_VFORMAT;
+            u32 count = r->count > 0 && r->count <= 16 ? (u32)r->count : 0;
+            int changed = replace_bytes(d->attr, r->st, sizeof d->attr[0] * count);
+            if (d->nattr != count || changed) d->dirty |= D_VFORMAT;
+            d->nattr = count;
             return 1;
         }
         case OP_BIND_VSTREAM: {
             const NvnPBindVStream* r = NVN_OBJ(const NvnPBindVStream, payload);
-            d->nstream = r->count > 0 && r->count <= 16 ? (u32)r->count : 0;
-            memcpy(d->stream, r->st, sizeof d->stream[0] * d->nstream);
-            d->dirty |= D_VFORMAT;
+            u32 count = r->count > 0 && r->count <= 16 ? (u32)r->count : 0;
+            int changed = replace_bytes(d->stream, r->st, sizeof d->stream[0] * count);
+            if (d->nstream != count || changed) d->dirty |= D_VFORMAT;
+            d->nstream = count;
             return 1;
         }
         case OP_BIND_VBUF: {
             const NvnPBindVBuf* r = NVN_OBJ(const NvnPBindVBuf, payload);
-            i32 i;
-            for (i = 0; i < r->count && r->first + i < 16; i++)
-                memcpy(&d->vbuf[r->first + i],
-                       GP(payload + offsetof(NvnPBindVBuf, r) + sizeof(NVNbufferRange) * (u64)i),
-                       sizeof(NVNbufferRange));
-            d->dirty |= D_VBUF;
+            if (r->first < 0 || r->first >= 16 || r->count <= 0) return 1;
+            u32 count = r->count > 16 - r->first ? (u32)(16 - r->first) : (u32)r->count;
+            if (replace_bytes(&d->vbuf[r->first], r->r, sizeof r->r[0] * count)) d->dirty |= D_VBUF;
             return 1;
         }
         case OP_BIND_UBO:
@@ -1066,18 +1399,25 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
             }
             return 1;
         }
-        case OP_PUSH_CONST: push_const(d, payload, size); return 1;
         case OP_LINE_WIDTH: memcpy(&d->line_width, GP(payload), 4), d->dirty |= D_DYNAMIC; return 1;
-        case OP_POINT_SIZE: memcpy(&d->point_size, GP(payload), 4), d->dirty |= D_DYNAMIC; return 1;
         case OP_PROVOKING:
             d->provoking_last = NVN_OBJ(const NvnPProvoking, payload)->mode == 1, d->dirty |= D_RASTER;
             return 1;
         case OP_CONSERVATIVE: {
             const NvnPConservative* r = NVN_OBJ(const NvnPConservative, payload);
-            if (r->which)
+            if (size < sizeof *r) return 1;
+            if (r->which == 2) {
+                if ((u32)r->on <= 8 && (u32)r->dilate <= 8) {
+                    d->subpixel_bias_x = (u8)r->on;
+                    d->subpixel_bias_y = (u8)r->dilate;
+                }
+                return 1;
+            }
+            if (r->which == 1)
                 d->dilate = (u8)r->dilate;
-            else
+            else if (!r->which)
                 d->conservative = r->on != 0;
+            else return 1;
             d->dirty |= D_RASTER;
             return 1;
         }
@@ -1103,10 +1443,27 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
             d->dirty |= D_BIND;
             return 1;
         }
+        case OP_SUBROUTINES: {
+            const NvnPSubroutines* r = NVN_OBJ(const NvnPSubroutines, payload);
+            if (size >= offsetof(NvnPSubroutines, values) && r->count >= 0 &&
+                (u32)r->count <= (size - offsetof(NvnPSubroutines, values)) / sizeof *r->values &&
+                !nvn_subroutine_apply(r->linkage, r->first, r->count, r->values))
+                LOG_LIMIT(4, "nvn: invalid subroutine uniform update\n");
+            return 1;
+        }
         case OP_UPDATE_UB: { /* the bytes land in the buffer in order with the draws around them: the command's own
                                 bytes, written into guest memory as the 3D engine's LOAD_CONSTANT_BUFFER writes them */
             const NvnPUpdateUB* r = NVN_OBJ(const NvnPUpdateUB, payload);
             if (r->size && r->size <= (u64)size - sizeof *r) gmem_write(r->dst, GP(payload + sizeof *r), r->size);
+            return 1;
+        }
+        case OP_PUSH_CONSTANTS: { /* into the root table, cut at its end */
+            const NvnPPush* r = NVN_OBJ(const NvnPPush, payload);
+            u32 bytes = 4 * (r->words + 1u), at = r->offset & ~3u, room = 4 * NVN_ROOT_WORDS - at;
+            if (sizeof *r + (u64)bytes > (u64)size) return 1;
+            u8* to = (r->compute ? d->dx.root : d->inl.root) + 4 * NVN_ROOT_WORDS * r->table + at;
+            memcpy(to, GP(payload + sizeof *r), bytes < room ? bytes : room);
+            if (!r->compute) inl_wrote(d, to, bytes < room ? bytes : room);
             return 1;
         }
         case OP_BARRIER: {
@@ -1136,11 +1493,20 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
             return 1;
         }
         case OP_TF_STATE: {
-            /* Begin: the capture starts over at each buffer's start (the driver's macro resets the counters); End and
-               Pause stop it, their counters kept where the renderer keeps them; Resume goes on from them. The driver
-               also writes the counters into the control memory at End and Pause (4 bytes each from + 4), which only
-               a DrawTransformFeedback reads, and the replay doesn't draw those yet */
-            i32 what = NVN_OBJ(const NvnPTfState, payload)->what;
+            const NvnPTfState* r = NVN_OBJ(const NvnPTfState, payload);
+            i32 what = r->what;
+            if (what == 4) {
+                if (!r->control || d->render_off) return 1;
+                DrawCall dc = {.topology = (u32)r->prim, .count = 1, .instances = 1, .xfb_control = r->control};
+                draw_fixed_state(d, &dc);
+                sync(d, 0, 0);
+                if (g_renderer->draw) g_renderer->draw(&d->ds, &dc, &d->own);
+                return 1;
+            }
+            if (what < 0 || what > 3) return 1;
+            if (g_renderer->xfb_control &&
+                !g_renderer->xfb_control(d->ds.owner, r->control, (u32)what, d->xfb.stride[0], &d->own))
+                LOG_LIMIT(4, "nvn: transform-feedback control operation %d could not run\n", what);
             d->tf_on = what == 0 || what == 3;
             if (what == 0) d->own.xfb_reload = 15;
             d->dirty |= D_PROGRAMS;
@@ -1157,6 +1523,7 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
         case OP_DISPATCH: dispatch(d, payload); return 1;
         case OP_DRAW: draw_arrays(d, payload, size); return 1;
         case OP_DRAW_IDX: draw_elements(d, payload, size); return 1;
+        case OP_DRAW_MESH: draw_mesh(d, payload, size); return 1;
     }
     return 0;
 }

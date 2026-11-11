@@ -21,6 +21,8 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/unattended.h"
 #include "nx/runtime/platform/vpad.h"
+#include "common/utilities/bits.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,19 +40,20 @@ void options_language_set(const IniOpt* o, const char* v) {
 }
 
 /* ---- TV mode ---- */
-/* docked's choice, which the .ini keeps: 0 Off, 1 On, 2 Auto. g_settings.tv_mode holds the mode in effect, 0 or 1,
-   so every service reads it as it always has */
-static int g_tv_mode_choice = 1;
-static int g_tv_on_charger; /* the host's state at the last update: 1, 0 or -1 */
-static int g_tv_power_logged;
-static int g_tv_watch; /* 1 when the platform watches the power source, 0 when the fallback polls it */
-static int g_tv_first = 1;
-static u64 g_tv_poll_next; /* the fallback's next query, in plat_ns */
+/* the choice in effect, docked's (0 Off, 1 On, 2 Auto) until a step changes it for the run, and Auto's view of the
+   host. g_settings.tv_mode holds the mode in effect, 0 or 1, so every service reads it as it always has */
+static struct {
+    int choice;     /* atomic: the game's menu shows it from the renderer's thread */
+    int told;       /* the mode the services last heard of: a step there and back is no change */
+    int on_charger; /* the host's state at Auto's last read: 1, 0 or -1 */
+    int watch;      /* 1 when the platform watches the power source, 0 when Auto polls it */
+    u64 poll_next;  /* with no watcher, Auto's next read, in plat_ns */
+} g_tv = {.choice = 1, .told = 1};
 /* a host with no watcher: rarely, since a charger is not a thing that changes every second */
 #define TV_POLL_NS (15ull * 1000000000ull)
 /* Auto picks TV mode unless the host runs on its battery. A host whose state cannot be read is on TV mode */
 static int tv_mode_now(void) {
-    if (g_tv_mode_choice != 2) return g_tv_mode_choice;
+    if (g_tv.choice != 2) return g_tv.choice;
     return plat_power_on_charger() != 0;
 }
 void options_tv_mode_set(const IniOpt* o, const char* v) {
@@ -58,49 +61,68 @@ void options_tv_mode_set(const IniOpt* o, const char* v) {
     long n = strtol(v, &end, 10);
     (void)o;
     if (end == v) return;
-    g_tv_mode_choice = n < 0 ? 0 : n > 2 ? 2 : (int)n;
-    __atomic_store_n(&g_settings.tv_mode, tv_mode_now(), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tv.choice, n < 0 ? 0 : n > 2 ? 2 : (int)n, __ATOMIC_RELAXED);
+    g_tv.told = tv_mode_now(); /* the mode the game starts in is no change */
+    __atomic_store_n(&g_settings.tv_mode, g_tv.told, __ATOMIC_RELAXED);
 }
-void options_tv_mode_start(void) {
-    if (g_tv_mode_choice != 2) return; /* fixed On and Off need no watcher */
-    g_tv_watch = plat_power_watch() == 0;
-    g_tv_first = 1;
-    options_tv_mode_update();
-}
-void options_tv_mode_update(void) {
-    int mode, on, was;
-    if (g_tv_mode_choice != 2) return;
-    if (!g_tv_first) {
-        if (g_tv_watch) {
-            if (!plat_power_take_change()) return;
-        } else {
-            /* no watcher on this host: ask rarely, and nowhere else */
-            u64 now = plat_ns();
-            if (now < g_tv_poll_next) return;
-            g_tv_poll_next = now + TV_POLL_NS;
-        }
-    } else if (g_tv_watch) {
-        (void)plat_power_take_change(); /* the watcher's first event, already in the state below */
-    }
-    on = plat_power_on_charger();
-    mode = on != 0;
-    was = __atomic_load_n(&g_settings.tv_mode, __ATOMIC_RELAXED);
-    if (!g_tv_power_logged || on != g_tv_on_charger || mode != was) {
+/* Auto's read of the host's power state: the mode it picks in effect, and its line in the log when say asks for it or
+   the state or the mode changed since the last read */
+static void tv_auto_read(int say) {
+    int on = plat_power_on_charger(), mode = on != 0;
+    if (say || on != g_tv.on_charger || mode != snx_tv_mode()) {
         if (on > 0)
             LOG("power: the host is on its charger: TV mode Auto picks %s\n", mode ? "TV mode" : "handheld mode");
         else if (on == 0)
             LOG("power: the host is on its battery: TV mode Auto picks %s\n", mode ? "TV mode" : "handheld mode");
         else
             LOG("power: the host's power state cannot be read: TV mode Auto picks TV mode\n");
-        g_tv_power_logged = 1;
     }
-    g_tv_on_charger = on;
-    g_tv_first = 0;
-    if (!g_tv_watch) g_tv_poll_next = plat_ns() + TV_POLL_NS;
-    if (mode == was) return;
+    g_tv.on_charger = on;
+    if (!g_tv.watch) g_tv.poll_next = plat_ns() + TV_POLL_NS;
     __atomic_store_n(&g_settings.tv_mode, mode, __ATOMIC_RELAXED);
+}
+/* Auto's read now, said in the log, with a change the watcher marked before it */
+static void tv_auto_now(void) {
+    if (g_tv.watch) (void)plat_power_take_change();
+    tv_auto_read(1);
+}
+/* the services told of the mode in effect when it is not the one they last heard of, as a console put in its dock or
+   taken out: am's message and event, hid's handheld Npad */
+static void tv_mode_tell(void) {
+    int mode = snx_tv_mode();
+    if (mode == g_tv.told) return;
+    g_tv.told = mode;
     am_display_mode_changed();
     hid_mode_changed();
+}
+void options_tv_mode_start(void) {
+    if (g_tv.choice != 2) return; /* fixed On and Off need no watcher */
+    g_tv.watch = plat_power_watch() == 0;
+    tv_auto_now();
+    tv_mode_tell();
+}
+void options_tv_mode_update(void) {
+    /* the host read again when its watcher marked a change, or with none every TV_POLL_NS, and nowhere else */
+    if (g_tv.choice == 2 && (g_tv.watch ? plat_power_take_change() : plat_ns() >= g_tv.poll_next)) tv_auto_read(0);
+    /* a step's mode too: told here, out of the input's lock the menu's pads step under, which hid's change takes */
+    tv_mode_tell();
+}
+int options_tv_mode_choice(void) { return __atomic_load_n(&g_tv.choice, __ATOMIC_RELAXED); }
+int options_tv_mode_step(int step, char* text, size_t size) {
+    /* round On (1), Off (0) and Auto (2): forward a value down, from Off round to Auto */
+    int choice = (g_tv.choice + (step < 0 ? 1 : 2)) % 3;
+    char word[16], line[64];
+    __atomic_store_n(&g_tv.choice, choice, __ATOMIC_RELAXED);
+    if (choice == 2) {
+        if (!g_tv.watch) g_tv.watch = plat_power_watch() == 0; /* once: on macOS each call starts a thread */
+        tv_auto_now();
+    } else
+        __atomic_store_n(&g_settings.tv_mode, choice, __ATOMIC_RELAXED);
+    ini_word(ini_find(g_display_ini, "docked"), choice, word, sizeof word);
+    snprintf(line, sizeof line, "TV mode: %s (%s)", word, snx_tv_mode() ? "TV mode" : "handheld mode");
+    LOG("%s\n", line);
+    if (size) snprintf(text, size, "%s", line);
+    return choice;
 }
 
 /* "game" in any case, or a number: 0 and below 1 unlimited, 10 to 1000 frames a second (clamped), and the values an
@@ -220,13 +242,6 @@ static char g_path[1400];
 static int g_started; /* ini_open is done: the startup settings are kept from now on */
 static u64 g_hash;    /* the file as this run last read or wrote it */
 static u64 g_seen;    /* a changed file seen by the last poll, read once a second poll sees it unchanged */
-
-static u64 fnv1a(const unsigned char* p, size_t n) {
-    u64 h = 0xCBF29CE484222325ull;
-    size_t i;
-    for (i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
-    return h;
-}
 
 static const char* override_of(const char* key) {
     int i;
@@ -483,7 +498,7 @@ static int write_file(void) {
         return -1;
     }
     text = snx_read_file(g_path, &size);
-    g_hash = g_seen = text ? fnv1a(text, size) : 0;
+    g_hash = g_seen = text ? snx_fnv1a(SNX_FNV_BASIS, text, size) : 0;
     free(text);
     return 0;
 }
@@ -513,12 +528,126 @@ static void memory_fit_old(void) {
     else if (now == -1)
         WARN(
             "settings: memory_fit=%s, deprecated, was its default: memory_fit_mode takes its own, 0 (Auto), which fits "
-            "the game to the device (docs/DEPRECATIONS.md)\n",
+            "the game to the device (docs/user/deprecations.md)\n",
             old);
     else {
         store_put("memory_fit_mode", now ? "1" : "0");
-        WARN("settings: memory_fit=%s, deprecated, is memory_fit_mode=%d (%s) now (docs/DEPRECATIONS.md)\n", old, now,
+        WARN("settings: memory_fit=%s, deprecated, is memory_fit_mode=%d (%s) now (docs/user/deprecations.md)\n", old, now,
              now ? "Off" : "Auto");
+    }
+}
+
+int options_astc_bc_old(const char* old) {
+    if (!strcmp(old, "1")) return 0;
+    if (!strcmp(old, "0")) return -1;
+    return -2;
+}
+/* astc_bc, deprecated for astc_mode, read while the file and the command line give astc_mode no value, as memory_fit
+   is */
+static void astc_bc_old(void) {
+    const char* old = ini_deprecated_value("astc_bc");
+    int now;
+    if (!old || override_of("astc_mode") || store_find("astc_mode")) return;
+    now = options_astc_bc_old(old);
+    if (now == -2)
+        WARN("settings: astc_bc=%s, deprecated, is neither 0 nor 1: astc_mode takes its default, 0 (Auto)\n", old);
+    else if (now == -1)
+        WARN("settings: astc_bc=%s, deprecated, was its default: astc_mode takes its own, 0 (Auto), which holds ASTC "
+             "textures as RGBA8 or BC7 by the GPU's memory where the GPU samples BCn but not ASTC "
+             "(docs/user/deprecations.md)\n",
+             old);
+    else {
+        store_put("astc_mode", "0");
+        WARN("settings: astc_bc=%s, deprecated, is astc_mode=0 (Auto) now (docs/user/deprecations.md)\n", old);
+    }
+}
+
+int options_controls_opacity_old(const char* old) {
+    char* end;
+    long v = strtol(old, &end, 10);
+    if (end == old || *end) return -2;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    return v == 50 ? -1 : (int)(100 * pow(0.006 * (double)v, 1 / SNX_VPAD_BUILTIN_CURVE) + 0.5);
+}
+static void controls_opacity_old(void) {
+    const char* old = ini_deprecated_value("controls_opacity");
+    const IniOpt* o = find_row("controls_alpha", NULL);
+    char now[16];
+    int v;
+    if (!old || !o || override_of("controls_alpha") || store_find("controls_alpha")) return;
+    v = options_controls_opacity_old(old);
+    if (v == -2) {
+        WARN("settings: controls_opacity=%s, deprecated, is not a whole number: controls_alpha takes its default, %s "
+             "(docs/user/deprecations.md)\n",
+             old, o->def);
+        return;
+    }
+    if (v == -1) {
+        WARN("settings: controls_opacity=%s, deprecated, was its default: controls_alpha takes its own, %s "
+             "(docs/user/deprecations.md)\n",
+             old, o->def);
+        return;
+    }
+    snprintf(now, sizeof now, "%d", v);
+    store_put("controls_alpha", now);
+    WARN(
+        "settings: controls_opacity=%s, deprecated, is controls_alpha=%d now, the same look: the built-in controls' art "
+        "is opaque (docs/user/deprecations.md)\n",
+        old, v);
+}
+
+int options_vk_descriptors_old(const char* old, int given) {
+    char* end;
+    long v = strtol(old, &end, 10);
+    if (end == old || *end || v < 0 || v > 3) return -2;
+    return !given && (v == 0 || v == 3) ? -1 : (int)v;
+}
+/* vk_descriptors, deprecated for vk_descriptors_mode: the file's read while the file gives vk_descriptors_mode no
+   value, into the store, which the file is written with, so the next run reads vk_descriptors_mode; the command line's
+   this run's vk_descriptors_mode while the command line gives that one none */
+static void vk_descriptors_old(void) {
+    static const char* const values[] = {"0", "1", "2", "3"};
+    static const char* const words[] = {"Sets", "Buffers", "Heaps", "Automatic"};
+    const Entry* file = store_find("vk_descriptors");
+    const char *given = override_of("vk_descriptors"), *first = override_of("vk_descriptors_mode");
+    int now;
+    if (file && !store_find("vk_descriptors_mode")) {
+        now = options_vk_descriptors_old(file->value, 0);
+        if (now == -2)
+            WARN(
+                "settings: vk_descriptors=%s, deprecated, is not a whole number from 0 to 3: vk_descriptors_mode takes "
+                "its default, 3 (Automatic) (docs/user/deprecations.md)\n",
+                file->value);
+        else if (now == -1)
+            WARN("settings: vk_descriptors=%s, deprecated, was its default: vk_descriptors_mode takes its own, 3 "
+                 "(Automatic), sets on a GPU with memory of its own and heaps on one that shares the system's "
+                 "(docs/user/deprecations.md)\n",
+                 file->value);
+        else {
+            store_put("vk_descriptors_mode", values[now]);
+            WARN("settings: vk_descriptors=%s, deprecated, is vk_descriptors_mode=%d (%s) now (docs/user/deprecations.md)\n",
+                 file->value, now, words[now]);
+        }
+    }
+    if (!given) return;
+    if (first) {
+        WARN("settings: --vk_descriptors=%s is deprecated, and the command line gives --vk_descriptors_mode=%s too: "
+             "vk_descriptors_mode=%s this run (docs/user/deprecations.md)\n",
+             given, first, first);
+        return;
+    }
+    now = options_vk_descriptors_old(given, 1);
+    if (now >= 0) {
+        ini_override("vk_descriptors_mode", values[now]);
+        WARN("settings: --vk_descriptors=%s is deprecated: this run reads it as --vk_descriptors_mode=%d (%s) "
+             "(docs/user/deprecations.md)\n",
+             given, now, words[now]);
+    } else {
+        file = store_find("vk_descriptors_mode");
+        WARN("settings: --vk_descriptors=%s, deprecated, is not a whole number from 0 to 3: vk_descriptors_mode=%s "
+             "this run, %s (docs/user/deprecations.md)\n",
+             given, file ? file->value : "3", file ? "the .ini's" : "its default (Automatic)");
     }
 }
 
@@ -582,14 +711,16 @@ void ini_open(const char* path) {
     char why[256];
     snprintf(g_path, sizeof g_path, "%s", path);
     ini_set_say(say_setting);
-    for (i = 0; i < g_nover; i++)
-        if (!snx_setting_known(g_over[i].key)) WARN("--%s is not a setting, so it does nothing\n", g_over[i].key);
+    for (i = 0; i < g_nover; i++) /* --vk_descriptors is read as vk_descriptors_mode, said there */
+        if (!snx_setting_known(g_over[i].key) && strcmp(g_over[i].key, "vk_descriptors"))
+            WARN("--%s is not a setting, so it does nothing\n", g_over[i].key);
     options_old_environment();
     text = snx_read_file(g_path, &size);
     if (!text) snx_os_error(why, sizeof why);
     if (!text && snx_path_exists(g_path)) {
         WARN("settings: cannot read %s (%s): every setting takes its default, and the file is not written over\n",
              g_path, why);
+        vk_descriptors_old(); /* the command line's */
         apply_all();
         options_old_environment_say();
         debug_shown(0);
@@ -599,10 +730,13 @@ void ini_open(const char* path) {
     }
     if (text) {
         store_parse((char*)text);
-        g_hash = g_seen = fnv1a(text, size);
+        g_hash = g_seen = snx_fnv1a(SNX_FNV_BASIS, text, size);
         free(text);
     }
     memory_fit_old();
+    astc_bc_old();
+    controls_opacity_old();
+    vk_descriptors_old();
     n = pending_take(taken);
     say_deprecated();
     apply_all();
@@ -636,7 +770,7 @@ void ini_poll(int final) {
         pm_unlock(&g_poll_lock);
         return;
     }
-    h = fnv1a(text, size);
+    h = snx_fnv1a(SNX_FNV_BASIS, text, size);
     if (h != g_hash && (final ? pending : h == g_seen)) {
         /* changed, and settled (seen the same a second before), or the menu's changes are to be saved at exit */
         store_parse((char*)text);

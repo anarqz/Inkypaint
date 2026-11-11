@@ -3,7 +3,9 @@
 #include "nx/runtime/driver/container.h"
 #include "nx/runtime/driver/driver.h"
 #include "common/utilities/codegen_rev.h"
+#include "common/utilities/cli.h"
 #include "common/utilities/common.h"
+#include "common/platform/file.h"
 #include "common/utilities/demangle.h"
 #include "common/utilities/logscan.h"
 #include "nx/runtime/driver/extract.h"
@@ -26,7 +28,7 @@
 #define PLAY_PREPARE 0x10000u
 #define INSTALL_DLC 0x20000u
 /* An app's child process has no window to play in: the driver names the game it made ready, which the app plays
-   (docs/ANDROID.md). The Android and iOS builds; a test of that line sets it elsewhere */
+   (docs/hosts/android-app.md). The Android and iOS builds; a test of that line sets it elsewhere */
 #ifndef SNX_DRIVER_READY
 #if defined(__ANDROID__) || defined(SNX_IOS)
 #define SNX_DRIVER_READY 1
@@ -45,45 +47,40 @@ static struct {
 #define PROGRAM_SUFFIX ""
 #endif
 
+/* the common options (common/utilities/cli.h) the driver takes: all but --output, as the game's folder is
+   <outdir>/<title ID> and --out names the dump's extraction. --seconds, --frames, --shot and --script are settings of
+   the game's run, which the runtime reads as --key=value, as it reads --game */
+static const unsigned nx_cli_joined = SNX_CLI_BIT(SNX_CLI_GAME) | SNX_CLI_BIT(SNX_CLI_SECONDS) |
+                                      SNX_CLI_BIT(SNX_CLI_FRAMES) | SNX_CLI_BIT(SNX_CLI_SHOT) |
+                                      SNX_CLI_BIT(SNX_CLI_SCRIPT);
+static const unsigned nx_cli =
+    SNX_CLI_BIT(SNX_CLI_GAME) | SNX_CLI_BIT(SNX_CLI_SECONDS) | SNX_CLI_BIT(SNX_CLI_FRAMES) | SNX_CLI_BIT(SNX_CLI_SHOT) |
+    SNX_CLI_BIT(SNX_CLI_SCRIPT) | SNX_CLI_BIT(SNX_CLI_EXTRACT) | SNX_CLI_BIT(SNX_CLI_EXTRACT_CONTAINER) |
+    SNX_CLI_BIT(SNX_CLI_RECOMPILE) | SNX_CLI_BIT(SNX_CLI_UPDATE) | SNX_CLI_BIT(SNX_CLI_DATA) |
+    SNX_CLI_BIT(SNX_CLI_OUTDIR) | SNX_CLI_BIT(SNX_CLI_KEYS) | SNX_CLI_BIT(SNX_CLI_FULLSCREEN) |
+    SNX_CLI_BIT(SNX_CLI_HEADLESS) | SNX_CLI_BIT(SNX_CLI_HELP);
 static void usage(void) {
     puts("Usage: scarletnx [OPTIONS] INPUT [-- GAME_ARGUMENTS...]\n"
          "  INPUT                  Extract, recompile if needed, then play XCI/NSP/DXCI/DNSP/NRO\n"
-         "  -x, --extract          Extract XCI/NSP/DXCI/DNSP\n"
-         "  -r, --recompile        Recompile ExeFS/NRO, or prepare a dump, without playing\n"
-         "  -H, --headless         Run without a window or swapchain");
-    puts("  --tracy                Start the Tracy client for a GUI connection (SNX_TRACY builds)\n"
+         "  -- GAME_ARGUMENTS...   Everything after the -- goes to the game as given. The options here go\n"
+         "                         before it");
+    snx_cli_help(stdout, nx_cli);
+    puts("Switch options:\n"
+         "  --tracy                Start the Tracy client for a GUI connection (SNX_TRACY builds)\n"
          "  --tracy-capture        Record the run with tracy-capture, from Tracy 0.14.1 on PATH (SNX_TRACY builds)");
-    puts(
-        "  -f, --fullscreen       Start fullscreen for this run (--fullscreen=0: windowed); else the game's .ini decides\n"
-        "  --touch=0|1|2          The game's touch screen: off, fingers, or fingers and the mouse\n"
-        "  --controls=0|1         The on-screen controls: hidden or shown\n"
-        "  --KEY=VALUE            Any setting of the game's .ini, for this run\n"
-        "  --settings[=recompile] List the settings, tab-separated");
+    puts("  --touch=0|1|2          The game's touch screen: off, fingers, or fingers and the mouse\n"
+         "  --controls=0|1         The on-screen controls: hidden or shown\n"
+         "  --KEY=VALUE            Any setting of the game's .ini, for this run\n"
+         "  --settings[=recompile] List the settings, tab-separated");
     puts("  --program N            The program of a collection's application to play (default: 0, its own, the\n"
-         "                         collection's menu); one that is not made plays program 0, said\n"
+         "                         collection's menu). One that is not made plays program 0, said\n"
          "  --install-dlc FILE     Install optional DLC for an already prepared game\n"
-         "  --update FILE          An update's or a DLC's dump, played or prepared with the game; once each\n"
-         "  -x -h / -r -h          Extraction / recompilation options\n"
-         "  --game=DIR             Play the recompiled game in DIR (recompiled/<title ID>)");
-    puts("  --extract-container    Extract the dump into the game's data folder; without it the game reads the dump\n"
-         "                         in place\n"
-         "  --tmpfs                Extract to tmpfs, <temp>/scarletnx/work/<title ID> (implies --extract-container)\n"
-         "  -O LEVEL               The recompile's optimization: 0, 1, 2, 3, s or z (default: 2); a game made\n"
+         "  -x -h / -r -h          Extraction / recompilation options");
+    puts("  --tmpfs                Extract to tmpfs, <temp>/scarletnx/work/<title ID> (implies --extract-container)\n"
+         "  -O LEVEL               The recompile's optimization: 0, 1, 2, 3, s or z (default: 2). A game made\n"
          "                         already keeps its code until -r");
-    puts("  --outdir DIR           Where the game's folder goes (default: recompiled/)\n"
-         "  --out DIR              The dump's extraction (default: work/<its name>)\n"
-         "  --data DIR             The data folder: recompiled/, work/ and the keys (default: a\n"
-         "                         .scarletnx folder beside the AppImage or the program,\n"
-         "                         else the user's data folder,\n"
-#ifdef _WIN32
-         "                         %APPDATA%\\scarletnx)");
-#elif defined(__APPLE__)
-         "                         ~/Library/Application Support/scarletnx)");
-#else
-         "                         ~/.local/share/scarletnx)");
-#endif
-    puts("  --keys FILE            prod.keys for this run (default: the data folder, then ~/.switch)\n"
-         "  --title-keys FILE      title.keys for this run, found the same way (optional)");
+    puts("  --out DIR              The dump's extraction (default: work/<its name>)\n"
+         "  --title-keys FILE      title.keys for this run, found as --keys's prod.keys is (optional)");
     puts("  --setup                Go through the setup in the terminal: the language, the install, the\n"
          "                         folders, the keys and the first user (asked by itself the first time\n"
          "                         a terminal runs a dump, or after an update says what changed)\n"
@@ -99,6 +96,19 @@ static void usage(void) {
     puts("  -S                     Enable the native GDB stub on localhost:1234\n"
          "  -s                     Enable the stub and stop at startup\n"
          "Short options may be combined, for example -rx or -Hs.");
+#endif
+    puts("\nOn the Switch, INPUT and --update take dumps (XCI, NSP, DXCI, DNSP), and the game's folder is\n"
+         "<outdir>/<title ID>. --keys takes prod.keys (default: the data folder, then ~/.switch). Without -f or\n"
+         "--fullscreen=0 the game's .ini decides. --headless runs without a window or swapchain. --seconds,\n"
+         "--frames, --shot and --script are settings of the game's run, which reach it as --key=value. The data\n"
+         "folder holds recompiled/, work/ and the keys. Its default is a .scarletnx folder beside the AppImage or\n"
+         "the program, else the user's data folder,"
+#ifdef _WIN32
+         " %APPDATA%\\scarletnx.");
+#elif defined(__APPLE__)
+         " ~/Library/Application Support/scarletnx.");
+#else
+         " ~/.local/share/scarletnx.");
 #endif
 }
 static int is_nro_path(const char* path) {
@@ -174,15 +184,19 @@ static int same_bytes(const char* a, const char* b) {
     if (y) fclose(y);
     return same;
 }
-/* 1 when the runtime a game runs carries a Vulkan driver its folder has not (snx_vulkan_driver): the deploy puts it
-   there, and a folder that lost it gets it again (docs/APPLE.md) */
+/* 1 when the runtime a game runs carries a Vulkan driver its folder has not (snx_vulkan_driver, and KosmicKrisp's
+   ICD): the deploy puts them there, and a folder that lost one gets it again (docs/hosts/apple.md) */
 static int driver_missing(const char* run, const char* game) {
 #if defined(__APPLE__) && !defined(SNX_IOS)
     char* carried = snx_vulkan_driver(run);
     char* there = carried ? snx_vulkan_driver(game) : NULL;
-    int missing = carried && !there;
+    char* kosmic = snx_vulkan_kosmickrisp_icd(run);
+    char* kosmic_there = kosmic ? snx_vulkan_kosmickrisp_icd(game) : NULL;
+    int missing = (carried && !there) || (kosmic && !kosmic_there);
     free(carried);
     free(there);
+    free(kosmic);
+    free(kosmic_there);
     return missing;
 #else
     (void)run;
@@ -413,6 +427,8 @@ static int extract_game(const char** command, const char* dump, const char* upda
     if (failed) return snx_error("extraction finished without creating %s/%s", target, made);
     return snx_remove_tree(marker) ? snx_error("cannot remove %s", marker) : 0;
 }
+/* the source a game is made from there to read or extract: its dump, or the extracted game's folder */
+static int source_there(const char* source) { return source && (snx_is_file(source) || snx_extracted_game(source)); }
 /* Extract dump off: a game read from its dump in place, source (recorded: 1 when its .ini or its old link
    names one, snx_game_source), takes away what an extraction left in its data folder, and in tmpfs (by the title ID of
    its ExeFS's npdm, its marker said so). A game whose dump is not there keeps its extraction, a line saying so, and
@@ -425,16 +441,16 @@ static int drop_extraction(const char* data, const char* source, int recorded, c
     size_t i, size;
     int rc = 0, extracted;
     if (!recorded) return 0; /* made from no dump: an NRO, an ExeFS folder */
-    if (!snx_is_file(source)) {
+    if (!source_there(source)) {
         exefs = snx_path_join(data, "exefs");
         extracted = snx_is_dir(exefs);
         free(exefs);
         if (extracted)
-            printf("Runs from its extraction: its dump %s is not there\n", source);
+            printf("Runs from its extraction: its %s %s is not there\n", snx_source_kind(source), source);
         else
-            rc = snx_error("cannot read the game from its dump: %s is not there. Put it back, or play it with "
+            rc = snx_error("cannot read the game from its %s: %s is not there. Put it back, or play it with "
                            "--extract-container",
-                           source);
+                           snx_source_kind(source), source);
         return rc;
     }
     text = snx_is_file(marker) ? snx_read_file(npdm, &size) : NULL;
@@ -445,7 +461,7 @@ static int drop_extraction(const char* data, const char* source, int recorded, c
     for (i = 0; !rc && i < sizeof parts / sizeof *parts; ++i) {
         part = snx_path_join(data, parts[i]);
         if (snx_path_exists(part) || snx_is_link(part)) {
-            printf("Removing %s: the game reads it from its dump\n", part);
+            printf("Removing %s: the game reads it from its %s\n", part, snx_source_kind(source));
             rc = snx_remove_tree(part);
         }
         free(part);
@@ -476,7 +492,7 @@ static int ensure_romfs(const char** command, const char* folder, const char* na
         goto done;
     }
     exefs = snx_path_join(data, "exefs");
-    if (!snx_is_dir(exefs) && snx_is_file(source)) { /* made from its dump in place: extracted now */
+    if (!snx_is_dir(exefs) && source_there(source)) { /* made from its dump in place: extracted now */
         rc = extract_game(command, source, NULL, data, "exefs", extracting, paths, 0);
         if (rc) goto done;
     }
@@ -498,14 +514,14 @@ static int ensure_romfs(const char** command, const char* folder, const char* na
     if (!tmpfs && snx_is_dir(ram)) { /* tmpfs's copied into its data folder */
         staged = snx_format("%s.copying", disk);
         rc = (snx_path_exists(staged) && snx_remove_tree(staged)) || snx_copy_tree(ram, staged) ||
-             snx_replace(staged, disk) || snx_remove_tree(work) || snx_remove_tree(marker);
+             plat_replace_file(staged, disk) || snx_remove_tree(work) || snx_remove_tree(marker);
         if (rc) snx_error("cannot copy the RomFS in %s into %s", ram, data);
         goto done;
     }
-    if (!snx_is_file(source)) {
+    if (!source_there(source)) {
         if (recorded)
-            printf("The game cannot be extracted %s: its dump %s is not there\n",
-                   tmpfs ? "to tmpfs" : "again from tmpfs's emptied copy", source);
+            printf("The game cannot be extracted %s: its %s %s is not there\n",
+                   tmpfs ? "to tmpfs" : "again from tmpfs's emptied copy", snx_source_kind(source), source);
         else
             printf(
                 "The game cannot be extracted %s: its .ini names no dump (source=). Play the dump once to record it\n",
@@ -597,26 +613,9 @@ static SnxAddon* checked_addons(const char* folder, const char* name, size_t* co
     free(ini);
     return list;
 }
-/* the add-on of entry checked in the game's addons=, what else is checked kept: an update in place of the one
-   checked, of whichever version (every version of it has the same title ID), so the update installed last is the
-   one played, older or newer. 0, or nonzero with a line saying why */
+/* the add-on of entry checked in the game's addons= (snx_addon_check) */
 static int check_addon(const char* folder, const char* name, const char* entry) {
-    size_t count, i;
-    SnxAddon* list = checked_addons(folder, name, &count);
-    char *ini, *text;
-    SnxU64 id = 0;
-    int rc;
-    snx_addon_entry_id(game_id(name), entry, &id);
-    for (i = 0; i < count && list[i].id != id; i++) continue;
-    if (i == count && count < SNX_ADDONS_MAX) list[count++].id = id;
-    if (i < count && strlen(entry) < sizeof list[i].entry) strcpy(list[i].entry, entry);
-    ini = snx_game_ini(folder, name);
-    text = snx_addons_text(list, count);
-    rc = snx_ini_record(ini, "addons", text);
-    free(text);
-    free(ini);
-    free(list);
-    return rc;
+    return snx_addon_check(folder, name, entry);
 }
 /* the program that plays the game named name in folder: its checked update's, when it has one made, else its own.
    Owned */
@@ -999,6 +998,12 @@ static int play_dump_at(const char* input, const SnxPaths* paths, unsigned flags
         free(program);
         goto done;
     }
+    if (!prepared && !nro && out && dump && snx_extracted_game(dump)) {
+        snx_error("--out names where a dump is extracted, and %s is an extracted game: it is played where it is, or "
+                  "copied into its game's folder with --extract-container",
+                  input);
+        goto done;
+    }
     if (!prepared && !nro && out && dump && snx_is_file(dump)) { /* an update's or a DLC's goes into its own data folder */
         SnxU64 title, of_game;
         if (snx_extract_title(dump, paths, &title, &of_game, NULL, NULL)) goto done;
@@ -1017,13 +1022,26 @@ static int play_dump_at(const char* input, const SnxPaths* paths, unsigned flags
     if (!prepared && !nro && !out) {
         SnxU64 title, version;
         char text[17], *data, *extracting, *exefs;
-        int fresh;
-        if (!dump || !snx_is_file(dump)) {
-            snx_error("%s is not a file", input);
+        int fresh, extracted_game = dump && snx_extracted_game(dump);
+        if (!dump || (!extracted_game && !snx_is_file(dump))) {
+            if (dump && snx_is_dir(dump))
+                snx_error("%s is a folder whose exefs/ holds no main: neither a dump nor an extracted game", input);
+            else
+                snx_error("%s is not a file", input);
             goto done;
         }
         games = outdir ? snx_absolute(outdir) : snx_recompiled_dir(paths->repo);
-        if (!games || snx_extract_title(dump, paths, &title, &owner, &version, &programs)) goto done;
+        if (!games) goto done;
+        if (extracted_game) { /* a game, by the title ID of its ExeFS's NPDM: no update or DLC is one */
+            if (snx_load_npdm(dump, &npdm, error, sizeof error)) {
+                rc = snx_error("%s", error);
+                goto done;
+            }
+            title = owner = npdm.title_id;
+            version = SNX_NO_VERSION;
+            programs = 1;
+        } else if (snx_extract_title(dump, paths, &title, &owner, &version, &programs))
+            goto done;
         if (snx_addon_kind(owner, title) != SNX_ADDON_NONE) { /* recompiled/<game>/<game>_<its entry> */
             char of[17], own[32];
             snx_title_text(owner, of);
@@ -1082,7 +1100,7 @@ static int play_dump_at(const char* input, const SnxPaths* paths, unsigned flags
             free(source);
             /* made from its dump read in place, else from what its _data keeps */
             source = snx_is_dir(exefs) ? NULL : snx_game_source(folder, name, NULL);
-            if (source && !snx_is_file(source)) {
+            if (source && !source_there(source)) {
                 free(source);
                 source = NULL;
             }
@@ -1140,7 +1158,7 @@ static int play_dump_at(const char* input, const SnxPaths* paths, unsigned flags
             rc = snx_error("extraction finished without creating %s", pending);
             goto done;
         }
-        if (snx_replace(pending, extracted)) {
+        if (plat_replace_file(pending, extracted)) {
             perror("scarletnx: publishing extraction directory");
             rc = 1;
             goto done;
@@ -1339,12 +1357,9 @@ done:
 static char* dump_into_dumps(const char* input, const SnxPaths* paths, int* failed) {
     char *dumps = snx_path_join(paths->repo, "dumps"), *from = snx_absolute(input), *to = NULL, *part = NULL;
     char* copy = NULL;
-    const char* leaf = input;
-    const char* s;
     *failed = 0;
     if (!dumps || !from || !snx_is_file(from) || !snx_is_dump(from) || snx_path_within(from, dumps)) goto done;
-    for (s = input; *s; ++s)
-        if (*s == '/' || *s == '\\') leaf = s + 1;
+    const char* leaf = snx_path_leaf(input);
     to = snx_path_join(dumps, leaf);
     if (!to || snx_mkdirs(dumps)) {
         snx_error("cannot make %s", dumps);
@@ -1355,7 +1370,7 @@ static char* dump_into_dumps(const char* input, const SnxPaths* paths, int* fail
         printf("Copying %s into dumps/ (%llu MB)\n", leaf, (unsigned long long)(snx_file_size(from) >> 20));
         fflush(stdout);
         part = snx_format("%s.part", to);
-        if (!part || snx_copy_file(from, part) || snx_replace(part, to)) {
+        if (!part || snx_copy_file(from, part) || plat_replace_file(part, to)) {
             snx_error("cannot copy %s into %s", leaf, dumps);
             if (part) snx_remove_tree(part);
             *failed = 1;
@@ -1455,7 +1470,10 @@ int snx_driver(int argc, char** argv) {
     const char *prod_keys_flag = NULL, *title_keys_flag = NULL;
     unsigned flags = 0;
     int i, j, n = 0, separator = argc, result = -1, tool_paths = 0, help = 0, parsed, automatic, tmpfs_args = 0;
-    int repo_given = 0, settings = 0, recompiling = 0, taken = 0;
+    int repo_given = 0, settings = 0, recompiling = 0, taken = 0, common;
+    char** joined = NULL;
+    SnxCliArg arg;
+    char error[256];
     previous_keys_override = snx_setup_keys_override_get();
     snx_setup_keys_override_set(NULL, NULL);
 #ifdef SNX_IOS
@@ -1477,6 +1495,9 @@ int snx_driver(int argc, char** argv) {
         result = snx_logscan_main(argc - 1, argv + 1, snx_demangle);
         goto done;
     }
+    /* --game DIR and the run's settings given apart are joined into the --key=value the runtime reads */
+    joined = snx_cli_joined(argc, argv, nx_cli_joined, &argc);
+    argv = joined;
     rest = (char**)snx_alloc((size_t)(3 * argc + 1) * sizeof(*rest));
     setting = rest + argc + 1;
     recompile = setting + argc;
@@ -1485,23 +1506,55 @@ int snx_driver(int argc, char** argv) {
             separator = i;
             break;
         }
-        if (!strcmp(argv[i], "--repo")) snx_option_renamed("--repo", "--data");
-        if (!strcmp(argv[i], "--data") || !strcmp(argv[i], "--repo") || !strcmp(argv[i], "--build-dir")) {
-            int is_repo = strcmp(argv[i], "--build-dir") != 0;
+        /* the common options (common/utilities/cli.h), in the forms the stages after take them: --data here,
+           --update, --outdir and --keys as the option and its value, --game and the run's settings as --key=value
+           (joined above), and the flags */
+        common = snx_cli_match(argc, argv, &i, nx_cli, "scarletnx", &arg, error, sizeof error);
+        if (common < 0) {
+            fprintf(stderr, "%s\n", error);
+            result = 1;
+            goto done;
+        }
+        switch (common) {
+            case 0: break;
+            case SNX_CLI_DATA:
+                tool_paths = 1;
+                repo = arg.value;
+                repo_given = 1;
+                break;
+            case SNX_CLI_UPDATE:
+            case SNX_CLI_OUTDIR:
+            case SNX_CLI_KEYS:
+                rest[n++] = common == SNX_CLI_UPDATE ? "--update" : common == SNX_CLI_OUTDIR ? "--outdir" : "--keys";
+                rest[n++] = (char*)arg.value;
+                break;
+            case SNX_CLI_GAME:
+            case SNX_CLI_SECONDS:
+            case SNX_CLI_FRAMES:
+            case SNX_CLI_SHOT:
+            case SNX_CLI_SCRIPT: rest[n++] = argv[i]; break;
+            case SNX_CLI_HELP:
+                help = 1;
+                rest[n++] = argv[i]; /* -x's and -r's own help */
+                break;
+            case SNX_CLI_FULLSCREEN:
+                flags &= ~(unsigned)(SNX_FULLSCREEN | SNX_WINDOWED); /* the last given wins */
+                flags |= arg.value[0] == '1' ? SNX_FULLSCREEN : SNX_WINDOWED;
+                break;
+            default:
+                flags |= common == SNX_CLI_EXTRACT             ? SNX_EXTRACT
+                         : common == SNX_CLI_RECOMPILE         ? SNX_RECOMP
+                         : common == SNX_CLI_HEADLESS          ? SNX_HEADLESS
+                                                               : SNX_EXTRACT_CONTAINER;
+        }
+        if (common) continue;
+        if (!strcmp(argv[i], "--build-dir")) {
             tool_paths = 1;
             if (++i == argc) {
                 result = snx_error("%s requires a folder", argv[i - 1]);
                 goto done;
             }
-            if (is_repo) {
-                repo = argv[i];
-                repo_given = 1;
-            } else
-                build = argv[i];
-            continue;
-        }
-        if (!strcmp(argv[i], "--extract-container")) {
-            flags |= SNX_EXTRACT_CONTAINER;
+            build = argv[i];
             continue;
         }
         if (!strcmp(argv[i], "--install-dlc")) {
@@ -1567,11 +1620,11 @@ int snx_driver(int argc, char** argv) {
     /* a game made already is played or, with -r, recompiled where it is */
     automatic = input && ((flags & INSTALL_DLC) || !(flags & (SNX_EXTRACT | SNX_RECOMP)) ||
                           ((flags & SNX_RECOMP) &&
-                           (container_path(input) ||
+                           (container_path(input) || snx_extracted_game(input) ||
                             (!(flags & SNX_EXTRACT) && (prepared_game(input, NULL, NULL) || addon_program(input))))));
     if (input && (automatic || (flags & SNX_RECOMP)) && left_beside(input)) {
         result =
-            snx_error("%s was laid out by an older version: move its files as docs/DEPRECATIONS.md says, or run it "
+            snx_error("%s was laid out by an older version: move its files as docs/user/deprecations.md says, or run it "
                       "as it is with --game=%s",
                       input, input);
         goto done;
@@ -1789,6 +1842,7 @@ int snx_driver(int argc, char** argv) {
 done:
     free((void*)updates);
     free(rest);
+    free(joined);
     free(r);
     free(b);
     free(exe);

@@ -27,6 +27,7 @@
 #include "common/utilities/build_info.h"
 #include "common/utilities/mods.h"
 #include "common/utilities/patches.h"
+#include "common/platform/file.h"
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -57,8 +58,8 @@ static void usage(void) {
            "                         unit_instructions\n",
            g_settings.unit_size);
     puts("  --target auto|linux|win64  The host only: modules are built for the machine that builds them\n"
-         "  --target ios-aot       A native iOS library, bundled and signed in the app; no executable-memory loader\n"
-         "  --target ios           A pack of objects for the iOS app, which loads them into JIT memory (docs/APPLE.md)\n"
+           "  --target ios-aot       A native iOS library, bundled and signed in the app; no executable-memory loader\n"
+           "  --target ios           A pack of objects for the iOS app, which loads them into JIT memory (docs/hosts/apple.md)\n"
          "  --no-build             Stage data/INI only, generate no code\n"
          "  --tmpfs                Leave the RomFS in the extraction (in tmpfs), which the game reads it from");
     puts("  --jit-only             Generate no code: the runtime JIT compiles all of it\n"
@@ -73,7 +74,7 @@ static void usage(void) {
          "code and data folder, run on the game's runtime with its settings and saves.\n"
          "Hints: <outdir>/<NAME>/<NAME>.hints (hex PCs, one per line).");
 }
-/* SNX_LLVM_BRANCH_PROFILE, which an older version read (docs/DEPRECATIONS.md): for this version still the value of
+/* SNX_LLVM_BRANCH_PROFILE, which an older version read (docs/user/deprecations.md): for this version still the value of
    ir_branch_profile when the recompile is given none, and said either way. Removed with tests/architecture.py's
    ENV_DEPRECATED row */
 static void old_branch_profile(void) {
@@ -81,16 +82,16 @@ static void old_branch_profile(void) {
     if (!old) return;
     if (g_settings.ir_branch_profile[0])
         snx_error("SNX_LLVM_BRANCH_PROFILE=%s is deprecated, and the recompile gives ir_branch_profile first: "
-                  "ir_branch_profile=%s (docs/DEPRECATIONS.md)",
+                  "ir_branch_profile=%s (docs/user/deprecations.md)",
                   old, g_settings.ir_branch_profile);
     else if (strlen(old) < sizeof g_settings.ir_branch_profile) {
         memcpy(g_settings.ir_branch_profile, old, strlen(old) + 1);
         snx_error("SNX_LLVM_BRANCH_PROFILE=%s is deprecated: this recompile reads it as --ir_branch_profile=%s "
-                  "(docs/DEPRECATIONS.md)",
+                  "(docs/user/deprecations.md)",
                   old, old);
     } else
         snx_error("SNX_LLVM_BRANCH_PROFILE=%s is deprecated, and longer than ir_branch_profile's %u bytes: "
-                  "ir_branch_profile is empty, no branch weights (docs/DEPRECATIONS.md)",
+                  "ir_branch_profile is empty, no branch weights (docs/user/deprecations.md)",
                   old, (unsigned)sizeof g_settings.ir_branch_profile - 1);
 }
 static unsigned number(const char* text, unsigned max) {
@@ -160,7 +161,7 @@ int snx_deploy_runtime(const char* run, const char* exe) {
 #endif
 #if defined(__APPLE__) && !defined(SNX_IOS)
     /* MoltenVK, the Vulkan driver the app carries in its Frameworks: a game's copy of the runtime plays outside the
-       bundle, where SDL finds neither the app's Frameworks nor a system loader (docs/APPLE.md). A copy the disk refuses
+       bundle, where SDL finds neither the app's Frameworks nor a system loader (docs/hosts/apple.md). A copy the disk refuses
        (a game folder on a read-only image) is said, and no reason to refuse the run: the system's loader may serve it */
     if (folder) snx_deploy_vulkan_driver(run, folder);
 #endif
@@ -170,9 +171,9 @@ int snx_deploy_runtime(const char* run, const char* exe) {
 #ifdef __ANDROID__
     /* the shared storage runs nothing (the game runs on the app's own runtime), and before Android 11 it refuses a
        mode change: there the copy only marks the recompile done */
-    rc = snx_copy_file(run, tmp) || snx_replace(tmp, exe);
+    rc = snx_copy_file(run, tmp) || plat_replace_file(tmp, exe);
 #else
-    rc = snx_copy_file(run, tmp) || snx_make_executable(tmp) || snx_replace(tmp, exe);
+    rc = snx_copy_file(run, tmp) || snx_make_executable(tmp) || plat_replace_file(tmp, exe);
 #endif
     if (rc) {
         snx_error("cannot deploy the runtime %s to %s", run, exe);
@@ -192,7 +193,7 @@ static char* settings_path(const char* out, const char* title) {
         free(base);
         if (snx_left_behind(old, path))
             fprintf(stderr,
-                    "scarletnx: %s was left by an older version: this one keeps it in %s (docs/DEPRECATIONS.md)\n", old,
+                    "scarletnx: %s was left by an older version: this one keeps it in %s (docs/user/deprecations.md)\n", old,
                     path);
         free(old);
     }
@@ -287,9 +288,9 @@ static int load_dump(const char* dump, const char* update, int index, const SnxP
     snx_dump_close(&opened);
     return rc;
 }
-/* a game made from its dump read in place: what an extraction left in its data folder taken away, as the runtime would
-   read it over the dump */
-static int drop_extraction(const char* dir, int quiet) {
+/* a game made from its dump, or an extracted game's folder (kind "dump" or "folder"), read in place: what an
+   extraction left in its data folder taken away, as the runtime would read it over the source */
+static int drop_extraction(const char* dir, const char* kind, int quiet) {
     static const char* const parts[] = {"exefs", "romfs", "romfs.bin", "romfs.copying"};
     char* part;
     size_t i;
@@ -297,12 +298,20 @@ static int drop_extraction(const char* dir, int quiet) {
     for (i = 0; !rc && i < sizeof parts / sizeof *parts; ++i) {
         part = snx_path_join(dir, parts[i]);
         if (snx_path_exists(part) || snx_is_link(part)) {
-            if (!quiet) printf("Removing %s: the game reads it from its dump\n", part);
+            if (!quiet) printf("Removing %s: the game reads it from its %s\n", part, kind);
             rc = snx_remove_tree(part);
         }
         free(part);
     }
     return rc || snx_mkdirs(dir);
+}
+/* 1 when input is the extracted game the game's .ini names as its source= (snx_extracted_game), which it reads in
+   place */
+static int recorded_source(const char* folder, const char* game, const char* input) {
+    char* source = snx_extracted_game(input) ? snx_game_source(folder, game, NULL) : NULL;
+    int same = source && snx_same_file(source, input);
+    free(source);
+    return same;
 }
 /* the game's data folder: its ExeFS (or NRO) and RomFS, the RomFS left where it is with tmpfs */
 static int copy_data(const SnxProgram* p, const char* dir, int quiet, int tmpfs) {
@@ -369,7 +378,7 @@ static int copy_data(const SnxProgram* p, const char* dir, int quiet, int tmpfs)
                 if (!quiet) puts("Copying RomFS (linked where the disk allows)...");
                 rc = ((snx_is_dir(pending) || snx_is_file(pending) || snx_is_link(pending)) &&
                       snx_remove_tree(pending)) ||
-                     snx_link_tree(p->romfs_path, pending) || snx_replace(pending, dst);
+                     snx_link_tree(p->romfs_path, pending) || plat_replace_file(pending, dst);
                 free(pending);
             }
             free(dst);
@@ -406,7 +415,9 @@ static int nce_prepare(SnxProgram* p, const char* base, int quiet) {
         free(path);
         return snx_error("NCE: the program has no modules");
     }
-    if (snx_nx_codegen_analyze(&cg, p, NULL, 0, quiet)) {
+    /* the instructions the recompile decodes: an Ounce game's too, as module_llvm.c's analysis does */
+    SnxU64 features = snx_nx_cpu_features(p->npdm.title_id, g_settings.cpu_extensions || p->npdm.ounce);
+    if (snx_nx_codegen_analyze(&cg, p, NULL, 0, quiet, features)) {
         free(path);
         return snx_error("NCE: the analysis of the game's code failed");
     }
@@ -568,7 +579,7 @@ static int make_program(const MakeArgs* a, int index) {
         folder = snx_path_join(out, game);
     if (snx_is_link(folder) || (snx_path_exists(folder) && !snx_is_dir(folder))) {
         snx_error("%s is a file where this game's folder goes: a game an older version made there, named %s; move "
-                  "its files as docs/DEPRECATIONS.md says",
+                  "its files as docs/user/deprecations.md says",
                   folder, game);
         goto done;
     }
@@ -625,9 +636,12 @@ static int make_program(const MakeArgs* a, int index) {
         printf("Recompiling %s, program %d of %d (%zu modules)\n", title, index, a->programs, program.module_count);
     else if (!compile.quiet)
         printf("Recompiling %s (%zu modules)\n", title, program.module_count);
-    /* an add-on's files: its dump, read in place, or what the driver extracts into its data folder */
+    /* an add-on's files: its dump, read in place, or what the driver extracts into its data folder. An extracted game
+       the game's .ini names as its source= is read in place as a dump is: nothing of it copied */
     if (addon ? snx_mkdirs(data)
-              : dump ? drop_extraction(data, compile.quiet) : copy_data(&program, data, compile.quiet, tmpfs)) {
+        : dump || (!tmpfs && !index && recorded_source(folder, game, input))
+            ? drop_extraction(data, dump ? "dump" : "folder", compile.quiet)
+            : copy_data(&program, data, compile.quiet, tmpfs)) {
         snx_error("cannot stage game data in %s", data);
         goto done;
     }
@@ -685,7 +699,7 @@ static int make_program(const MakeArgs* a, int index) {
         char* stale = snx_format("%s.nce", base);
         int nce = 0;
 #if SNX_NCE_HOST /* where the runtime runs it: else its JIT would compile all of the code */
-        nce = !coxx_ready && !ios && program.npdm.is64 && g_settings.nce;
+        nce = !coxx_ready && !ios && g_settings.nce;
         if (nce) {
             char why[240];
 #if defined(__ANDROID__)
@@ -693,7 +707,7 @@ static int make_program(const MakeArgs* a, int index) {
 #else
             int android = 0, api = 0;
 #endif
-            if (nce_refused(why, sizeof why, program.npdm.aspace, android, api)) {
+            if (nce_refused(why, sizeof why, program.npdm.is64, program.npdm.aspace, android, api)) {
                 printf("NCE: nce=1, but %s: this recompile makes the code ahead of time (nce=0)\n", why);
                 nce = 0;
             }
@@ -717,6 +731,7 @@ static int make_program(const MakeArgs* a, int index) {
         snx_ir_slp_vectorizer(g_settings.slp_vectorizer);
         snx_ir_fpsr_flags(g_settings.fpsr_flags);
         snx_ir_volatile_memory(g_settings.volatile_load_stores);
+        snx_ir_abi_contract(g_settings.abi_contract);
         snx_ir_diagnostics(g_settings.ir_stats, g_settings.ir_dump_pc);
         old_branch_profile();
         snx_ir_branch_profile(g_settings.ir_branch_profile);
@@ -878,7 +893,7 @@ int snx_recompile_game(int argc, char** argv, const SnxPaths* paths) {
             gen.hook_direct_calls = 1;
         else if (!strcmp(arg, "--keep-ir") || !strcmp(arg, "--keep-c")) {
             if (!strcmp(arg, "--keep-c"))
-                fprintf(stderr, "scarletnx: --keep-c is deprecated: use --keep-ir (docs/DEPRECATIONS.md)\n");
+                fprintf(stderr, "scarletnx: --keep-c is deprecated: use --keep-ir (docs/user/deprecations.md)\n");
             keep_c = 1;
         } else if (!strcmp(arg, "--quiet") || !strcmp(arg, "-q"))
             compile.quiet = gen.quiet = 1;

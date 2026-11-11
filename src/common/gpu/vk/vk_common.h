@@ -18,14 +18,16 @@ const char* snx_vk_result_str(VkResult r);
 bool snx_vk_has_layer(const char* name);
 bool snx_vk_has_instance_extension(const char* name);
 
-/* An instance of Vulkan 1.3, volk loaded for it. extensions are the window's (SDL's or a backend's). validation adds
-   VK_LAYER_KHRONOS_validation with VK_EXT_debug_utils when it is installed, and a messenger of warnings and errors
-   to debug when that is given; portability enumerates portability drivers (MoltenVK) when the loader can */
+/* An instance of Vulkan 1.3, or of api_version when it is given, volk loaded for it. extensions are the window's
+   (SDL's or a backend's). validation adds VK_LAYER_KHRONOS_validation with VK_EXT_debug_utils when it is installed,
+   and a messenger of warnings and errors to debug when that is given, and gpu_assisted asks it for GPU-assisted
+   validation too; portability enumerates portability drivers (MoltenVK) when the loader can */
 typedef struct {
     const char* app_name;
     const char* const* extensions;
     uint32_t extension_count;
-    bool validation, portability;
+    uint32_t api_version; /* the most Vulkan version the application uses, 0 for 1.3 */
+    bool validation, gpu_assisted, portability;
     PFN_vkDebugUtilsMessengerCallbackEXT debug;
 } SnxVkInstanceInfo;
 typedef struct {
@@ -73,4 +75,43 @@ void* snx_vk_chain(void* const* links, size_t count);
 /* a memory type of the bits with the properties, UINT32_MAX for none */
 uint32_t snx_vk_memory_type(const VkPhysicalDeviceMemoryProperties* memory, uint32_t bits,
                             VkMemoryPropertyFlags properties);
+/* Where a device's memory is, which decides whether the GPU reads and writes guest memory in place or copies it:
+   - UMA, the system's memory: an integrated GPU, a CPU's, or a GPU neither discrete nor integrated whose biggest
+     device-local heap the CPU maps and holds most of the memory;
+   - REBAR, a discrete GPU's own, which the CPU maps all of (resizable BAR): device-local, host-visible memory is at
+     least half of its biggest device-local heap;
+   - SMALL_BAR, a discrete GPU's own, which the CPU maps a small window of (256 MiB without resizable BAR) */
+typedef enum { SNX_VK_SMALL_BAR, SNX_VK_REBAR, SNX_VK_UMA } SnxVkMemoryModel;
+SnxVkMemoryModel snx_vk_memory_model(VkPhysicalDeviceType type, const VkPhysicalDeviceMemoryProperties* memory);
+
+/* The threads that make new pipelines (pipeline_threads): setting when it is one or more, else all of cpus but two,
+   two to twelve */
+int snx_vk_pipeline_workers(int setting, int cpus);
+/* Of that many pipeline workers, the ones past the first two, which run at the system's low priority
+   (snx_thread_priority_low) */
+int snx_vk_pipeline_low_workers(int workers);
+
+/* a shader module of size bytes of SPIR-V */
+VkResult snx_vk_shader_module(VkDevice dev, const uint32_t* words, size_t size, VkShaderModule* out);
+/* a compute pipeline of module's "main" in layout, spec (NULL for none) giving its specialization constants */
+VkResult snx_vk_module_pipeline(VkDevice dev, VkPipelineCache cache, VkPipelineLayout layout, VkShaderModule module,
+                                const VkSpecializationInfo* spec, VkPipeline* out);
+/* a compute pipeline of size bytes of SPIR-V's "main" in layout, through a module that it frees again */
+VkResult snx_vk_compute_pipeline(VkDevice dev, VkPipelineCache cache, VkPipelineLayout layout, const uint32_t* words,
+                                 size_t size, VkPipeline* out);
+/* the same with subgroups of subgroup lanes (0: the driver's choice), and every one of them whole when full: a program
+   whose lanes are a warp's needs 32 of them in one subgroup. The device must have subgroupSizeControl, subgroup within
+   its sizes for compute, and computeFullSubgroups for full */
+VkResult snx_vk_compute_pipeline_subgroups(VkDevice dev, VkPipelineCache cache, VkPipelineLayout layout,
+                                           const uint32_t* words, size_t size, uint32_t subgroup, bool full,
+                                           VkPipeline* out);
+/* A compute program's layouts: a descriptor set layout of buffers storage buffers at bindings 0 on, then images storage
+   images, the compute stage's, and a pipeline layout of that one set with push bytes of push constants (0: none).
+   Neither is left when one cannot be made, nor with more than SNX_VK_COMPUTE_BINDINGS bindings, which gives
+   VK_ERROR_TOO_MANY_OBJECTS */
+#define SNX_VK_COMPUTE_BINDINGS 16
+VkResult snx_vk_compute_layouts(VkDevice dev, uint32_t buffers, uint32_t images, uint32_t push,
+                                VkDescriptorSetLayout* set, VkPipelineLayout* layout);
+/* count storage buffers written to set's bindings 0 on, in infos' order */
+void snx_vk_storage_buffers(VkDevice dev, VkDescriptorSet set, const VkDescriptorBufferInfo* infos, uint32_t count);
 #endif

@@ -9,15 +9,12 @@
 /* the SVC dispatch: each SVC's registers in the 64-bit ABI (and the 32-bit one's, through snx_svc32), the thread's
    entry and exit (its core, pausing), and the SVCs that aren't memory or synchronization */
 #include "nx/hle/kernel/kernel_int.h"
+#include "nx/hle/services/nvdrv.h"
 #include "nx/hle/hle.h"
 #include "nx/runtime/arm.h"
 #include "nx/runtime/clock.h"
 #include "nx/runtime/guest_stats.h"
 #include "nx/runtime/platform/tracy.h"
-
-#define R_BADPERM      0xD801 /* InvalidNewMemoryPermission */
-#define R_OUTOFHANDLES 0xD201 /* OutOfHandles */
-#define R_BADPOINTER   0xE601 /* InvalidPointer */
 
 /* ============================================================ objects only the SVCs make */
 /* svcCreateEvent's writable end (KWEvent), from g_hle.svc.wevents (KHANDLED_MAX). The process's resource limit, for
@@ -34,7 +31,7 @@ static u32 give_handle(KObj* o, u32* out) {
     u32 h = h_new(o);
     if (!h) {
         kobj_destroy(o);
-        R_THROW(R_OUTOFHANDLES);
+        R_THROW(SNX_RC_SVC_OUT_OF_HANDLES);
     }
     *out = h;
     R_SUCCEED();
@@ -109,6 +106,7 @@ static void svc_leave(KThread* t) {
     core_enter(t);
     core_preempt(t);
     sync_owner_runs(t);
+    __atomic_store_n(&g_host.thread.svc_ns[kt_ix(t) - 1], plat_ns(), __ATOMIC_RELAXED);
     __atomic_store_n(&t->in_svc, 0, __ATOMIC_SEQ_CST);
     if (pause_point(t, 2)) core_enter(t);
     if (kthread_hold_point(t, PARK_RUN)) core_enter(t);
@@ -150,22 +148,31 @@ void svc_service_retry(KThread* t) {
 static u32 create_thread(u64 entry, u64 arg, u64 stack_top, i32 prio, i32 core, u32* out) {
     KThread* t;
     if (core == -2) core = g_hle.thread.default_core;
-    R_UNLESS(core >= 0 && core < NCORES && ((g_hle.svcmem.core_mask >> core) & 1), R_BADCORE);
-    R_UNLESS(valid_prio(prio), R_BADPRIO);
-    t = kthread_create(entry, arg, stack_top, prio, core);
-    return give_handle(&t->o, out);
+    R_UNLESS(core >= 0 && core < NCORES && ((g_hle.svcmem.core_mask >> core) & 1), SNX_RC_SVC_INVALID_CORE_ID);
+    R_UNLESS(valid_prio(prio), SNX_RC_SVC_INVALID_PRIORITY);
+    u32 rc = kthread_create(entry, arg, stack_top, prio, core, &t);
+    if (rc == SNX_RC_SVC_LIMIT_REACHED)
+        WARN_LIMIT(4,
+                   "svcCreateThread: the process has %d threads that have not exited, the most a console application "
+                   "may, the game gets LimitReached (%#x)\n",
+                   THREAD_MAX, rc);
+    else if (rc)
+        WARN_LIMIT(4,
+                   "svcCreateThread: all %d thread slots are in use (exited threads keep theirs while a handle to "
+                   "them is open), the game gets OutOfResource (%#x)\n",
+                   KTHREAD_MAX, rc);
+    R_TRY(rc);
+    rc = give_handle(&t->o, out);
+    if (!rc) kthread_set_own_handle(t, *out);
+    return rc;
 }
 static u32 start_thread(u32 h) {
     KThread* t = thread_of(h);
-    int st;
-    R_UNLESS(t, R_BADHANDLE);
-    pm_lock(&g_host.kernel.klock);
-    st = t->state;
-    klock_unlock();
-    if (st == 0) kthread_start(t);
+    u32 rc;
+    R_UNLESS(t, SNX_RC_SVC_INVALID_HANDLE);
+    rc = kthread_start(t);
     thread_put(t);
-    R_UNLESS(st == 0, R_BADSTATE);
-    R_SUCCEED();
+    return rc;
 }
 /* svcSleepThread: a sleep off the core, or one of the three yields (0 on its core, -1 and -2 to any core) */
 static void sleep_thread(KThread* t, i64 ns) {
@@ -194,9 +201,9 @@ static void sleep_thread(KThread* t, i64 ns) {
 }
 static u32 set_thread_priority(u32 h, i32 prio) {
     KThread* t;
-    R_UNLESS(valid_prio(prio), R_BADPRIO);
+    R_UNLESS(valid_prio(prio), SNX_RC_SVC_INVALID_PRIORITY);
     t = thread_of(h);
-    R_UNLESS(t, R_BADHANDLE);
+    R_UNLESS(t, SNX_RC_SVC_INVALID_HANDLE);
     pm_lock(&g_host.kernel.klock);
     prio_set_base_nl(t, prio);
     klock_unlock();
@@ -211,22 +218,22 @@ static u32 set_thread_core_mask(KThread* cur, u32 h, i32 core, u64 mask) {
         core = g_hle.thread.default_core;
         mask = 1ull << core;
     } else {
-        R_UNLESS((mask | g_hle.svcmem.core_mask) == g_hle.svcmem.core_mask, R_BADCORE);
-        R_UNLESS(mask, R_BADCOMBO);
+        R_UNLESS((mask | g_hle.svcmem.core_mask) == g_hle.svcmem.core_mask, SNX_RC_SVC_INVALID_CORE_ID);
+        R_UNLESS(mask, SNX_RC_SVC_INVALID_COMBINATION);
         if (core >= 0 && core < NCORES) {
-            if (!((mask >> core) & 1)) R_THROW(R_BADCOMBO);
+            if (!((mask >> core) & 1)) R_THROW(SNX_RC_SVC_INVALID_COMBINATION);
         } else if (core != -3 && core != -1)
-            R_THROW(R_BADCORE);
+            R_THROW(SNX_RC_SVC_INVALID_CORE_ID);
     }
     t = thread_of(h);
-    R_UNLESS(t, R_BADHANDLE);
+    R_UNLESS(t, SNX_RC_SVC_INVALID_HANDLE);
     pm_lock(&g_host.kernel.klock);
     if (core == -3) {
         core = t->ideal_core;
         if (core >= 0 && !((mask >> core) & 1)) {
             klock_unlock();
             thread_put(t);
-            R_THROW(R_BADCOMBO);
+            R_THROW(SNX_RC_SVC_INVALID_COMBINATION);
         }
     }
     __atomic_store_n(&t->ideal_core, core, __ATOMIC_RELAXED);
@@ -249,16 +256,16 @@ static u32 set_thread_core_mask(KThread* cur, u32 h, i32 core, u64 mask) {
 static u32 set_thread_activity(KThread* cur, u32 h, u32 act) {
     KThread* t;
     u32 r = 0;
-    R_UNLESS(act <= 1, R_BADENUM);
+    R_UNLESS(act <= 1, SNX_RC_SVC_INVALID_ENUM_VALUE);
     t = thread_of(h);
-    R_UNLESS(t, R_BADHANDLE);
+    R_UNLESS(t, SNX_RC_SVC_INVALID_HANDLE);
     if (t == cur) {
         thread_put(t);
-        R_THROW(R_BUSY);
+        R_THROW(SNX_RC_SVC_BUSY);
     }
     pm_lock(&g_host.kernel.klock);
     if (t->state != 1 || t->suspended == (int)act)
-        r = R_BADSTATE;
+        r = SNX_RC_SVC_INVALID_STATE;
     else {
         __atomic_store_n(&t->suspended, (int)act, __ATOMIC_SEQ_CST);
         if (!act) {
@@ -285,11 +292,11 @@ static u32 get_thread_context(KThread* cur, u64 out, u32 h) {
     u8 ctx[0x320];
     int i, inside, at_svc;
     u32 r = 0;
-    R_UNLESS(t, R_BADHANDLE);
+    R_UNLESS(t, SNX_RC_SVC_INVALID_HANDLE);
     if (t == cur)
-        r = R_BUSY;
+        r = SNX_RC_SVC_BUSY;
     else if (!(out < AS_END && sizeof ctx <= AS_END - out))
-        r = R_BADPOINTER;
+        r = SNX_RC_SVC_INVALID_POINTER;
     if (r) {
         thread_put(t);
         return r;
@@ -299,7 +306,7 @@ static u32 get_thread_context(KThread* cur, u64 out, u32 h) {
     if (t->state != 2 && (t->state != 1 || !t->suspended)) {
         klock_unlock();
         thread_put(t);
-        R_THROW(R_BADSTATE);
+        R_THROW(SNX_RC_SVC_INVALID_STATE);
     }
     memset(ctx, 0, sizeof ctx);
     inside = !t->pause_at;
@@ -354,10 +361,10 @@ static u32 get_thread_context(KThread* cur, u64 out, u32 h) {
 /* svcCancelSynchronization: ends the thread's WaitSynchronization with Cancelled, or the next one it makes */
 static u32 cancel_sync(u32 h) {
     KThread* t = thread_of(h);
-    R_UNLESS(t, R_BADHANDLE);
+    R_UNLESS(t, SNX_RC_SVC_INVALID_HANDLE);
     pm_lock(&g_host.kernel.klock);
     if (t->wait_kind == 1 && !t->woken)
-        wake(t, R_CANCELLED);
+        wake(t, SNX_RC_SVC_CANCELLED);
     else
         t->cancel = 1;
     klock_unlock();
@@ -367,12 +374,20 @@ static u32 cancel_sync(u32 h) {
 
 /* ============================================================ events */
 static u32 create_event(u32* wh, u32* rh) {
-    KEvent* r = kevent_new("event");
-    KWEvent* w;
-    pm_lock(&g_host.kernel.pool_lk);
-    w = (KWEvent*)POOL_TAKE(g_hle.svc.wevents, g_hle.svc.wevent_next, "writable events");
-    w->o.type = KO_WEVENT;
-    pm_unlock(&g_host.kernel.pool_lk);
+    KEvent* r = kevent_try_new("event");
+    KWEvent* w = NULL;
+    if (r) {
+        pm_lock(&g_host.kernel.pool_lk);
+        w = (KWEvent*)POOL_TRY(g_hle.svc.wevents, g_hle.svc.wevent_next);
+        if (w) w->o.type = KO_WEVENT;
+        pm_unlock(&g_host.kernel.pool_lk);
+    }
+    if (!w) {
+        WARN_LIMIT(4, "svcCreateEvent: all %d %s are in use, the game gets OutOfResource (%#x)\n",
+                   r ? KHANDLED_MAX : KEVENT_MAX, r ? "writable events" : "events", SNX_RC_SVC_OUT_OF_RESOURCE);
+        if (r) kobj_destroy(&r->o); /* no reference yet */
+        R_THROW(SNX_RC_SVC_OUT_OF_RESOURCE);
+    }
     kobj_set_name(&w->o, "writable event");
     w->r = kobj_id(&r->o);
     kobj_ref(&r->o);
@@ -380,33 +395,38 @@ static u32 create_event(u32* wh, u32* rh) {
     *rh = h_new(&r->o);
     if (!*rh) {
         h_close(*wh);
-        R_THROW(R_OUTOFHANDLES);
+        R_THROW(SNX_RC_SVC_OUT_OF_HANDLES);
     }
     R_SUCCEED();
 }
 static u32 signal_event(u32 h) {
-    KWEvent* w = (KWEvent*)h_get_ref(h, KO_WEVENT);
-    R_UNLESS(w, R_BADHANDLE);
-    kevent_signal((KEvent*)kobj_at(w->r));
-    kobj_unref(&w->o);
-    R_SUCCEED();
+    KObj* o = h_get_ref(h, 0);
+    u32 r = SNX_RC_SVC_INVALID_HANDLE;
+    if (o && o->type == KO_WEVENT) {
+        kevent_signal((KEvent*)kobj_at(((KWEvent*)o)->r));
+        r = 0;
+    } else if (o && o->type == KO_EVENT && gsv_syncpoint_request(kobj_id(o))) {
+        r = 0; /* the end a service gave the game to signal it with: the service's work is done by then */
+    }
+    kobj_unref(o);
+    return r;
 }
 /* ClearEvent takes either end; ResetSignal the readable end (or the process), and fails on one that isn't signaled */
 static u32 clear_event(u32 h, int reset) {
     KObj* o = h_get_ref(h, 0);
     KEvent* e = NULL;
     u32 r = 0;
-    R_UNLESS(o, R_BADHANDLE);
+    R_UNLESS(o, SNX_RC_SVC_INVALID_HANDLE);
     if (o->type == KO_WEVENT && !reset)
         e = (KEvent*)kobj_at(((KWEvent*)o)->r);
     else if (o->type == KO_EVENT)
         e = (KEvent*)o;
     else if (o->type != KO_PROCESS || !reset)
-        r = R_BADHANDLE;
+        r = SNX_RC_SVC_INVALID_HANDLE;
     if (R_SUCCEEDED(r)) {
         pm_lock(&g_host.kernel.klock);
         if (reset && (!e || !e->signaled))
-            r = R_BADSTATE;
+            r = SNX_RC_SVC_INVALID_STATE;
         else
             e->signaled = 0;
         klock_unlock();
@@ -421,13 +441,13 @@ static u32 clear_event(u32 h, int reset) {
 static u32 connect_port(u64 name_addr, u32* out) {
     char name[12];
     SvcObj* s;
-    R_UNLESS(name_addr < AS_END && sizeof name <= AS_END - name_addr, R_BADPOINTER);
+    R_UNLESS(name_addr < AS_END && sizeof name <= AS_END - name_addr, SNX_RC_SVC_INVALID_POINTER);
     memcpy(name, GP(name_addr), sizeof name);
-    R_UNLESS(memchr(name, 0, sizeof name) != NULL, R_OUTOFRANGE);
+    R_UNLESS(memchr(name, 0, sizeof name) != NULL, SNX_RC_SVC_OUT_OF_RANGE);
     s = svc_open(name);
-    R_UNLESS(s, R_NOTFOUND);
+    R_UNLESS(s, SNX_RC_SVC_NOT_FOUND);
     *out = session_new(s);
-    return *out ? 0 : R_OUTOFHANDLES;
+    return *out ? 0 : SNX_RC_SVC_OUT_OF_HANDLES;
 }
 /* the request is served on the calling thread, which lets go of its core meanwhile, as it would wait for the server */
 static u32 send_request(KThread* t, u32 h, u64 msg, u64 size) {
@@ -438,7 +458,7 @@ static u32 get_process_id(u32 h, u64* out) {
     KObj* o = h_get_ref(h, 0);
     int ok = o && (o->type == KO_PROCESS || o->type == KO_THREAD);
     kobj_unref(o);
-    R_UNLESS(ok, R_BADHANDLE);
+    R_UNLESS(ok, SNX_RC_SVC_INVALID_HANDLE);
     *out = K_PROCESS_ID;
     R_SUCCEED();
 }
@@ -490,8 +510,8 @@ static void svc_break(CPU* c, u32 reason, u64 info, u64 size) {
    peak reads as the limit; the counts the runtime doesn't keep are 0 */
 static u32 resource_limit(u32 h, u32 which, int kind, u64* out) {
     static const u64 limit[5] = {0, THREAD_MAX, 800, 256, 64};
-    R_UNLESS(which <= 4, R_BADENUM);
-    R_UNLESS(h_get_type(h, KO_RESLIMIT), R_BADHANDLE);
+    R_UNLESS(which <= 4, SNX_RC_SVC_INVALID_ENUM_VALUE);
+    R_UNLESS(h_get_type(h, KO_RESLIMIT), SNX_RC_SVC_INVALID_HANDLE);
     if (kind == 0)
         *out = which ? limit[which] : mem_total();
     else if (which == 0)
@@ -505,17 +525,19 @@ static u32 resource_limit(u32 h, u32 which, int kind, u64* out) {
 #define INFO_CURRENT_PROCESS 65001u
 static u32 get_info(u32 id0, u32 h, u64 id1, u64* out) {
     if (id0 == INFO_CURRENT_PROCESS) {
-        R_UNLESS(!h, R_BADHANDLE);
-        R_UNLESS(!id1, R_BADCOMBO);
+        R_UNLESS(!h, SNX_RC_SVC_INVALID_HANDLE);
+        R_UNLESS(!id1, SNX_RC_SVC_INVALID_COMBINATION);
         u32 ph = h_new(&g_hle.kernel.process); /* the handle's own reference */
-        R_UNLESS(ph, R_OUTOFHANDLES);
+        R_UNLESS(ph, SNX_RC_SVC_OUT_OF_HANDLES);
         *out = ph;
         R_SUCCEED();
     }
     if (id0 != 9) return svc_get_info(id0, h, id1, out);
-    R_UNLESS(!h, R_BADHANDLE); /* ResourceLimit: always succeeds after its checks */
-    R_UNLESS(!id1, R_BADCOMBO);
-    *out = h_new(&g_hle.svc.reslimit);
+    R_UNLESS(!h, SNX_RC_SVC_INVALID_HANDLE); /* ResourceLimit */
+    R_UNLESS(!id1, SNX_RC_SVC_INVALID_COMBINATION);
+    u32 rh = h_new(&g_hle.svc.reslimit);
+    R_UNLESS(rh, SNX_RC_SVC_OUT_OF_HANDLES);
+    *out = rh;
     R_SUCCEED();
 }
 
@@ -554,7 +576,7 @@ static u32 svc_begin32(KThread* t, SvcRec* in, u32 imm, const SnxArmCPU* a, int 
 /* the SVC's exit, with its first two output registers: the invalid-handle warning, and the result in its record */
 static void svc_end(KThread* t, const SvcRec* in, u32 n, int flags, u64 res, u64 o1) {
     svc_leave(t);
-    if (!(flags & SVC_NOWARN) && (u32)res == R_BADHANDLE)
+    if (!(flags & SVC_NOWARN) && (u32)res == SNX_RC_SVC_INVALID_HANDLE)
         WARN_LIMIT(20, "svc %02x with an invalid handle (x0=%llx x1=%llx x2=%llx x3=%llx), lr %llx\n", in->imm,
                    (unsigned long long)in->a[0], (unsigned long long)in->a[1], (unsigned long long)in->a[2],
                    (unsigned long long)in->a[3], (unsigned long long)in->lr);
@@ -578,7 +600,7 @@ static void svc64_unknown(CPU* c, u32 imm) {
     u32 n = svc_begin64(t, &in, imm, c, 0);
     SNX_ZONE(svc_zone, "unknown");
     not_implemented(imm, c->x[0], c->x[1], c->x[2]);
-    c->x[0] = R_NOTIMPL;
+    c->x[0] = SNX_RC_SVC_NOT_IMPLEMENTED;
     SNX_ZONE_END(svc_zone);
     svc_end(t, &in, n, 0, c->x[0], c->x[1]);
 }
@@ -588,7 +610,7 @@ static void svc32_unknown(SnxArmCPU* a, u32 imm) {
     u32 n = svc_begin32(t, &in, imm, a, 0);
     SNX_ZONE(svc_zone, "unknown");
     not_implemented(imm, a->r[0], a->r[1], a->r[2]);
-    a->r[0] = R_NOTIMPL;
+    a->r[0] = SNX_RC_SVC_NOT_IMPLEMENTED;
     SNX_ZONE_END(svc_zone);
     svc_end(t, &in, n, 0, a->r[0], a->r[1]);
 }
@@ -598,7 +620,13 @@ void snx_svc(CPU* c, u32 imm) { (imm < SNX_SVC_COUNT ? g_svc64[imm] : svc64_unkn
 void snx_svc32(SnxArmCPU* a, u32 imm) { (imm < SNX_SVC_COUNT ? g_svc32[imm] : svc32_unknown)(a, imm); }
 
 /* ============================================================ the handlers, in hos.svc's order */
+/* An SVC that changes guest memory lets go of its core first, as the console's kernel lets the core's other threads
+   run while it works. The change waits for the renderer's lock (vkr_mapping_begin), which the GPU thread holds while
+   it records and submits: one game's memory thread waited for it with its core held, for seconds, and every thread of
+   that core waited behind it. svc_leave takes the core back */
+static void mem_change_off_core(void) { core_leave(kthread_cur()); }
 static u32 svc_SetHeapSize(u64* out_address, u64 size) {
+    mem_change_off_core();
     u32 r = svc_set_heap_size(size);
     if (!r) *out_address = HEAP_BASE;
     return r;
@@ -607,16 +635,23 @@ static u32 svc_SetMemoryPermission(u64 address, u64 size, u32 perm) { return svc
 static u32 svc_SetMemoryAttribute(u64 address, u64 size, u32 mask, u32 attr) {
     return svc_set_mem_attr(address, size, mask, attr);
 }
+static u32 svc_SetGpuMemoryAttribute(u64 address, u64 size, u32 mask, u32 attr) {
+    return svc_set_gpu_mem_attr(address, size, mask, attr);
+}
 static u32 svc_MapMemory(u64 dst_address, u64 src_address, u64 size) {
+    mem_change_off_core();
     return svc_map_memory(dst_address, src_address, size);
 }
 static u32 svc_UnmapMemory(u64 dst_address, u64 src_address, u64 size) {
+    mem_change_off_core();
     return svc_unmap_memory(dst_address, src_address, size);
 }
 static u32 svc_MapProcessMemory(u64 dst_address, u32 process_handle, u64 src_address, u64 size) {
+    mem_change_off_core();
     return svc_map_process_memory(dst_address, process_handle, src_address, size);
 }
 static u32 svc_UnmapProcessMemory(u64 dst_address, u32 process_handle, u64 src_address, u64 size) {
+    mem_change_off_core();
     return svc_unmap_process_memory(dst_address, process_handle, src_address, size);
 }
 static u32 svc_QueryMemory(u64 out_memory_info, u32* out_page_info, u64 address) {
@@ -632,7 +667,7 @@ static void svc_ExitThread(void) { svc_exit_thread(kthread_cur()); }
 static void svc_SleepThread(i64 ns) { sleep_thread(kthread_cur(), ns); }
 static u32 svc_GetThreadPriority(i32* out_priority, u32 thread_handle) {
     KThread* o = thread_of(thread_handle);
-    R_UNLESS(o, R_BADHANDLE);
+    R_UNLESS(o, SNX_RC_SVC_INVALID_HANDLE);
     *out_priority = o->prio;
     thread_put(o);
     R_SUCCEED();
@@ -642,7 +677,7 @@ static u32 svc_SetThreadPriority(u32 thread_handle, i32 priority) {
 }
 static u32 svc_GetThreadCoreMask(i32* out_core_id, u64* out_affinity_mask, u32 thread_handle) {
     KThread* o = thread_of(thread_handle);
-    R_UNLESS(o, R_BADHANDLE);
+    R_UNLESS(o, SNX_RC_SVC_INVALID_HANDLE);
     *out_core_id = o->ideal_core;
     *out_affinity_mask = o->affinity;
     thread_put(o);
@@ -655,9 +690,11 @@ static i32 svc_GetCurrentProcessorNumber(void) { return kthread_cur()->core; }
 static u32 svc_SignalEvent(u32 event_handle) { return signal_event(event_handle); }
 static u32 svc_ClearEvent(u32 event_handle) { return clear_event(event_handle, 0); }
 static u32 svc_MapSharedMemory(u32 shmem_handle, u64 address, u64 size, u32 map_perm) {
+    mem_change_off_core();
     return svc_map_shm(shmem_handle, address, size, map_perm);
 }
 static u32 svc_UnmapSharedMemory(u32 shmem_handle, u64 address, u64 size) {
+    mem_change_off_core();
     return svc_unmap_shm(shmem_handle, address, size);
 }
 static u32 svc_CreateTransferMemory(u32* out_handle, u64 address, u64 size, u32 map_perm) {
@@ -697,7 +734,7 @@ static u32 svc_GetProcessId(u64* out_process_id, u32 process_handle) {
 }
 static u32 svc_GetThreadId(u64* out_thread_id, u32 thread_handle) {
     KThread* o = thread_of(thread_handle);
-    R_UNLESS(o, R_BADHANDLE);
+    R_UNLESS(o, SNX_RC_SVC_INVALID_HANDLE);
     *out_thread_id = o->id;
     thread_put(o);
     R_SUCCEED();
@@ -724,8 +761,14 @@ static u32 svc_FlushDataCache(u64 address, u64 size) {
     (void)size;
     R_SUCCEED();
 }
-static u32 svc_MapPhysicalMemory(u64 address, u64 size) { return svc_map_physical(address, size); }
-static u32 svc_UnmapPhysicalMemory(u64 address, u64 size) { return svc_unmap_physical(address, size); }
+static u32 svc_MapPhysicalMemory(u64 address, u64 size) {
+    mem_change_off_core();
+    return svc_map_physical(address, size);
+}
+static u32 svc_UnmapPhysicalMemory(u64 address, u64 size) {
+    mem_change_off_core();
+    return svc_unmap_physical(address, size);
+}
 static u32 svc_GetResourceLimitLimitValue(i64* out_limit_value, u32 resource_limit_handle, u32 which) {
     return resource_limit(resource_limit_handle, which, 0, (u64*)out_limit_value);
 }
@@ -748,7 +791,7 @@ static u32 svc_WaitForAddress(u64 address, u32 arb_type, i32 value, i64 timeout_
 static u32 svc_SignalToAddress(u64 address, u32 signal_type, i32 value, i32 count) {
     return svc_signal_addr(address, signal_type, value, count);
 }
-static void svc_SynchronizePreemptionState(void) {}
+static void svc_SynchronizePreemptionState(void) { core_synchronize(kthread_cur()); }
 static u32 svc_GetResourceLimitPeakValue(i64* out_peak_value, u32 resource_limit_handle, u32 which) {
     return resource_limit(resource_limit_handle, which, 2, (u64*)out_peak_value);
 }
@@ -769,7 +812,8 @@ static u32 svc_CreateCodeMemory(u32* out_handle, u64 address, u64 size) {
 }
 static u32 svc_ControlCodeMemory(u32 code_memory_handle, u32 operation, u64 address, u64 size, u32 perm) {
     KObj* o = h_get_ref(code_memory_handle, KO_CODEMEM);
-    u32 r = o ? svc_codemem_control(o, operation, address, size, perm) : R_BADHANDLE;
+    mem_change_off_core();
+    u32 r = o ? svc_codemem_control(o, operation, address, size, perm) : SNX_RC_SVC_INVALID_HANDLE;
     kobj_unref(o);
     return r;
 }

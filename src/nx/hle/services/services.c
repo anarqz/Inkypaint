@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* the services sm hands out, registered under their names, and the events the service files give the game */
 #include "nx/hle/services/services_int.h"
+#include "nx/hle/kernel/kernel_int.h"
 #include "nx/hle/services/network/network.h"
 #include "nx/hle/services/network/grid0.h"
 #include "hle/services/sm.swipc.h"
@@ -26,13 +27,19 @@ u32 ev_handle(u32 ev) {
 }
 
 int new_event(u32* event, const char* name, int signaled) {
-    KEvent* e = kevent_new(name);
+    KEvent* e = kevent_try_new(name);
+    if (!e) {
+        WARN_LIMIT(4, "%s: all %d events are in use, the game gets OutOfResource (%#x)\n", name, KEVENT_MAX,
+                   SNX_RC_SVC_OUT_OF_RESOURCE);
+        R_THROW(SNX_RC_SVC_OUT_OF_RESOURCE);
+    }
     e->signaled = signaled;
     /* the reference held here keeps the event alive while the handle is made, and goes with it: the game's handle
        is the only one left, or none when the table is full */
     kobj_ref(&e->o);
     *event = h_new(&e->o);
     kobj_unref(&e->o);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 
@@ -73,6 +80,7 @@ void svc_core_init(void) {
     nn_audio_detail_IAudioRendererManager_register(new_audren);
     nn_audio_detail_IAudioUserClient_register(new_aud_u);
     nn_audio_detail_IAudioOutManager_register(new_audout);
+    nn_audio_detail_INativeAudioManager_register(new_aud);
     nn_codec_detail_IHardwareOpusDecoderManager_register(new_hwopus);
 
     /* bsd:u and bsd:a are the application's and the applets' sessions, bsd:s the system's (bsd.c) */
@@ -84,14 +92,19 @@ void svc_core_init(void) {
     nn_nsd_detail_IManager_register(new_nsd);
     nn_nifm_detail_IStaticService_register(new_nifm);
     nn_ssl_sf_ISslService_register(new_ssl);
+    nn_ssl_sf_ISslServiceForSystem_register(new_ssl_system);
 
     nn_apm_IManager_register(new_apm);
     nn_lm_ILogService_register(new_lm);
     nn_pctl_detail_ipc_IParentalControlServiceFactory_register(new_pctl);
     nn_friends_detail_ipc_IServiceCreator_register(new_friend);
+    nn_chat_IUserService_register(new_chat);
+    nn_ntc_detail_service_IStaticService_register(new_ntc);
+    nn_streamplay_IUserService_register(new_stpl);
     nn_ns_detail_IServiceGetterInterface_register(new_ns);
     nn_prepo_detail_ipc_IPrepoService_register(new_prepo);
     nn_capsrv_sf_IAlbumApplicationService_register(new_caps);
+    nn_capsrv_sf_IScreenShotApplicationService_register(new_capssu);
     nn_err_context_IWriterForApplication_register(new_ectx);
     nn_psm_IPsmServer_register(new_psm);
     nn_fatalsrv_IService_register(new_fatal);
@@ -110,6 +123,7 @@ void svc_core_init(void) {
     nn_audio_detail_IAudioInManager_register(new_audin);
     nn_ngc_detail_IService_register(new_ngc);
     nn_ngct_detail_IService_register(new_ngct);
+    nn_olsc_srv_IOlscServiceForApplication_register(new_olsc);
 
     /* the audio renderer's 5 ms frames and the audio outs' buffers (audio.c), from the start as on the console */
     if (plat_thread(audio_clock, NULL, (size_t)8 << 20)) fatal("Could not start the audio clock's thread");

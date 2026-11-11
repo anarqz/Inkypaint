@@ -261,7 +261,9 @@ msgstr ""
 msgid "Text, up to %u bytes"
 msgstr ""
 
-#: src/gui/editor.c
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/editor.c src/gui/main.c
+#, snx-key
 msgid "Folder"
 msgstr ""
 
@@ -779,13 +781,13 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Up/Down: select. Enter/Space: open. Left/Right/PgUp/PgDown: scroll. F5: refresh."
+msgid "Up/Down: move. Enter/Space: open. Left/Right/PgUp/PgDn: scroll. F5: refresh."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "Arrows: select. Enter/Space: open. PgUp/PgDown: scroll. F5: refresh."
+msgid "Arrows: move. Enter/Space: open. PgUp/PgDn: scroll. F5: refresh."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -1003,13 +1005,13 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "D-pad: move. A: select. Start: refresh. B: back."
+msgid "D-pad: move. A: select. Start: refresh. B: exit."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
-msgid "D-pad: select. A: open. LT/RT: scroll. Start: refresh. B: back."
+msgid "D-pad: move. A: open. LT/RT: scroll. Start: refresh. B: back."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -1342,6 +1344,11 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid "%s: recompile_background = %s is now background_recompile = %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "Recent Games not kept: %s could not be written."
 msgstr ""
 
@@ -1373,6 +1380,24 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "V: view."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Folder."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "P: pick a folder."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Y: pick a folder."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -1560,6 +1585,10 @@ msgstr ""
 msgid "Recompile"
 msgstr ""
 
+#: src/gui/main.c
+msgid "Clear"
+msgstr ""
+
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
@@ -1608,11 +1637,6 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "the driver ended without one"
-msgstr ""
-
-#: src/gui/main.c
-#, c-format
-msgid "Cannot find %s beside ScarletNX or on PATH."
 msgstr ""
 
 #: src/gui/main.c
@@ -2119,6 +2143,10 @@ msgid "Runs a GBA ROM on the emulated AGB board"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Runs an Android app's .apk, .xapk or .apks"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Installs prod.keys, which games are extracted with"
 msgstr ""
 
@@ -2175,6 +2203,10 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "GBA ROM, played with scarletnx-agb"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Android app, run with scarletnx-android"
 msgstr ""
 
 #: src/gui/main.c
@@ -2362,6 +2394,15 @@ msgid "Queue"
 msgstr ""
 
 #: src/gui/main.c
+#, c-format
+msgid "Cannot find %s beside ScarletNX or on PATH."
+msgstr ""
+
+#: src/gui/main.c
+msgid "the selected driver"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Theme"
 msgstr ""
 
@@ -2402,7 +2443,7 @@ msgid "Background recompile"
 msgstr ""
 
 #: src/gui/main.c
-msgid "The Compile tab's: R's, B's and a game's first. Full: every core. Gentle: half of them, at a low priority. Either goes gently while a game plays"
+msgid "The Compile tab's: R's, B's and a game's first. Auto: Gentle on battery, Full on the charger. Full: every core. Gentle: half of them, at a low priority. Each goes gently while a game plays"
 msgstr ""
 
 #: src/gui/main.c
@@ -2422,7 +2463,7 @@ msgid "GPU Drivers"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Vulkan drivers for Adreno GPUs on Android, Turnip among them: add, remove, and the one games use"
+msgid "Vulkan drivers for Adreno and Xclipse GPUs on Android (Turnip, RADV): add, remove, and the one games use"
 msgstr ""
 
 #: src/gui/main.c
@@ -2461,6 +2502,10 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "Auto: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Gentle, on battery"
 msgstr ""
 
 #: src/gui/main.c
@@ -2889,6 +2934,30 @@ msgid "System driver"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Android only"
+msgstr ""
+
+#: src/gui/main.c
+msgid "arm64 only"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Unsupported GPU"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Needs Android 9"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Not in this build"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Adreno only"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "No Vulkan loader: %s"
 msgstr ""
@@ -2909,6 +2978,11 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "This build of the launcher reads no Vulkan driver"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Goes on with the run of edenprobe %s that ended before its summary, from its journal: cases so far %d, on its crash list %d"
 msgstr ""
 
 #: src/gui/main.c
@@ -2943,6 +3017,10 @@ msgid "Download Driver"
 msgstr ""
 
 #: src/gui/main.c
+msgid "The driver repositories Eden lists hold drivers for Adreno GPUs. An Xclipse GPU's driver, RADV, is added from its zip with Add Driver"
+msgstr ""
+
+#: src/gui/main.c
 msgid "The releases of the driver repositories Eden lists, from GitHub: one picked is downloaded and added as Add Driver adds a zip. A GPU maker's own drivers are marked proprietary, no license"
 msgstr ""
 
@@ -2952,6 +3030,36 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "A driver package's zip, a meta.json and the driver's libraries at its top as Turnip's releases are: unpacked into gpu_drivers/ of the user's data folder"
+msgstr ""
+
+#: src/gui/main.c
+msgid "edenprobe Mode"
+msgstr ""
+
+#: src/gui/main.c
+msgid "What Run edenprobe runs. Quick: processor and graphics. Full: also fs (64 MiB written once), video, audio, kernel and display"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Quick"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Run edenprobe"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "edenprobe's hardware probes played as a game with this GPU driver, in a data folder of their own with the default settings, %s; then their counts"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Clear Crash List"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Cases on the crash list, which a run skips as crashed: %d. Cleared, the next run asks them again"
 msgstr ""
 
 #: src/gui/main.c
@@ -3024,6 +3132,20 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "Not added: %s does not read: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "edenprobe Mode: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Clear Crash List? Its case runs again in the next run."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Clear Crash List? Its %d cases run again in the next run."
 msgstr ""
 
 #: src/gui/main.c
@@ -3685,7 +3807,7 @@ msgid "now"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Not moved. See docs/DEPRECATIONS.md"
+msgid "Not moved. See docs/user/deprecations.md"
 msgstr ""
 
 #: src/gui/main.c
@@ -3825,6 +3947,14 @@ msgid "Nothing to keep: no file of the menu's"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Every screen"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Shortcuts"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "The game starts its program %d, %s, which is not made: Recompile the game to make its programs"
 msgstr ""
@@ -3855,7 +3985,7 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "Not moved: run it from its dump once, which makes %s, then move its saves (docs/DEPRECATIONS.md)"
+msgid "Not moved: run it from its dump once, which makes %s, then move its saves (docs/user/deprecations.md)"
 msgstr ""
 
 #: src/gui/main.c
@@ -4020,6 +4150,11 @@ msgid "Use"
 msgstr ""
 
 #: src/gui/main.c
+#, c-format
+msgid "Each theme shows as the focus reaches it: Enter keeps it, ESC goes back to %s"
+msgstr ""
+
+#: src/gui/main.c
 msgid "How to share the logs?"
 msgstr ""
 
@@ -4031,6 +4166,16 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "%s: its own games alone are listed, not its subfolders'"
+msgstr ""
+
+#: src/gui/main.c
+msgid "View Progress"
+msgstr ""
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "Mods"
 msgstr ""
 
 #: src/gui/main.c
@@ -4053,11 +4198,55 @@ msgid "%s is compiling (%d%%): the game plays once the queue ends"
 msgstr ""
 
 #: src/gui/main.c
-msgid "the selected driver"
+msgid "The Recompiled Library's Main is off and no Extra of it can take a game: Add to Library on its Main, or add a folder to it, in Settings > App > Folders"
 msgstr ""
 
 #: src/gui/main.c
-msgid "The Recompiled Library's Main is off and no Extra of it can take a game: Add to Library on its Main, or add a folder to it, in Settings > App > Folders"
+msgid "Run edenprobe: no state folder to run in"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Run edenprobe: a compile goes; the probes run once the queue ends"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Run edenprobe needs %s: edenprobe.nro from github.com/scarletnx/edenprobe/releases"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Run edenprobe: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Clear Crash List: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Crash list cleared, cases: %d"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "edenprobe left no report in %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s. The report: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s after %d launches, the most it takes. The report: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s after %d launches, the last adding no case. The report: %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -4193,6 +4382,10 @@ msgid "R recompiles games: a Linux program runs as it is."
 msgstr ""
 
 #: src/gui/main.c
+msgid "R recompiles games: an Android app runs as it is."
+msgstr ""
+
+#: src/gui/main.c
 msgid "No game in focus to play."
 msgstr ""
 
@@ -4274,12 +4467,12 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "%s opens with %s: cannot find %s beside ScarletNX or on PATH."
+msgid "%s opens with %s, not %s."
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "%s opens with %s, not %s."
+msgid "%s opens with %s: cannot find %s beside ScarletNX or on PATH."
 msgstr ""
 
 #: src/gui/main.c
@@ -4312,6 +4505,10 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "The log could not be saved to %s: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "the share sheet did not open"
 msgstr ""
 
 #: src/gui/main.c
@@ -4517,12 +4714,6 @@ msgstr ""
 #. A key of the foot's sentences, which a click finds by this word
 #: src/gui/main.c
 #, snx-key
-msgid "PgDown"
-msgstr ""
-
-#. A key of the foot's sentences, which a click finds by this word
-#: src/gui/main.c
-#, snx-key
 msgid "Del"
 msgstr ""
 
@@ -4554,12 +4745,6 @@ msgstr ""
 #: src/gui/main.c
 #, snx-key
 msgid "M"
-msgstr ""
-
-#. A key of the foot's sentences, which a click finds by this word
-#: src/gui/main.c
-#, snx-key
-msgid "Mods"
 msgstr ""
 
 #. A key of the foot's sentences, which a click finds by this word
@@ -4684,6 +4869,16 @@ msgid "%d to move, %d staying: --migrate=yes moves them"
 msgstr ""
 
 #: src/gui/model.c
+#, c-format
+msgid "%s opens with %s, whose driver %s this app does not include."
+msgstr ""
+
+#: src/gui/model.c
+#, c-format
+msgid "%s needs the driver %s, which this app does not include."
+msgstr ""
+
+#: src/gui/model.c
 msgid "RAM and CPU: unavailable"
 msgstr ""
 
@@ -4776,6 +4971,16 @@ msgstr ""
 #: src/gui/settings.c
 #, c-format
 msgid "%s=%s is the default of %s: no run is given it over the game's .ini"
+msgstr ""
+
+#: src/gui/settings.c
+#, c-format
+msgid "%s=%s is deprecated: %s is %s=%s now"
+msgstr ""
+
+#: src/gui/settings.c
+#, c-format
+msgid "%s=%s is deprecated and no value of %s: %s=%s now"
 msgstr ""
 
 #: src/gui/settings.c
@@ -5119,7 +5324,7 @@ msgstr ""
 
 #: src/gui/theme.c
 #, c-format
-msgid "[theme] base = %s is not a built-in theme (default or yorha): it starts from %s"
+msgid "[theme] base = %s is not a built-in theme (%s): it starts from %s"
 msgstr ""
 
 #: src/gui/theme.c
@@ -5170,6 +5375,10 @@ msgstr ""
 
 #: src/gui/ui.txt
 msgid "Load GBA ROM"
+msgstr ""
+
+#: src/gui/ui.txt
+msgid "Load Android APK/XAPK"
 msgstr ""
 
 #: src/gui/ui.txt
@@ -5388,6 +5597,30 @@ msgstr ""
 msgid "[default] on that value, which no run is given: the game's .ini keeps it"
 msgstr ""
 
+#: src/common/utilities/setup.c
+msgid "Shader caches"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "shader_cache/<id>.vkshaders, <id>.vkshipped, vk_pipelines.bin, every driver's"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "<id>.<driver>.vkshaders, .vkshipped and vk_pipelines.<driver>.bin, started from those"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "The launcher's Background recompile"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "recompile_background = in app.ini, full or gentle"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "background_recompile =, Auto by default: Gentle on battery, Full on the charger"
+msgstr ""
+
 #: src/nx/runtime/settings.txt
 msgid "gdbstub"
 msgstr ""
@@ -5418,6 +5651,14 @@ msgstr ""
 
 #: src/nx/runtime/settings.txt
 msgid "Extract a dump's ExeFS and RomFS into its game's folder. Off, the game reads them from the dump"
+msgstr ""
+
+#: src/nx/runtime/settings.txt
+msgid "Java home"
+msgstr ""
+
+#: src/nx/runtime/settings.txt
+msgid "The JDK, 21 or later, that Android apps run on: the folder that holds its lib/server (bin/server on Windows). Empty = the one the build found. Set, the launcher gives it to scarletnx-android as --java-home"
 msgstr ""
 
 #: src/nx/runtime/settings.txt

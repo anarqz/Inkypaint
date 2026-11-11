@@ -42,9 +42,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CB(a) NVN_OBJ(NvnCmdBuf, a)
+#define CB(a)                   NVN_OBJ(NvnCmdBuf, a)
 /* room a piece of the runtime's memory keeps after every record: one JUMP to the next piece */
-#define OP_RESERVE 16
+#define OP_RESERVE              16
 /* the driver's bytes of a command nobody measured: its record's size */
 #define COST_RECORD             0xFFFFFFFFu
 /* the driver's bytes of a bind to the compute stage: the driver keeps compute binds in control memory (measured for
@@ -130,7 +130,7 @@ static void spill_census(const NvnCmdState* st) {
     enum { SHOWN = 4 };
     typedef struct {
         u64 lo, hi, clo, chi;
-        u32 n, no_command, oldest;
+        u32 n, no_command, marked, in_segments, oldest;
     } Tally;
     Tally* t = calloc(NVN_CTL_SLOTS + 1, sizeof *t);
     u32 live_segs = 0, top[SHOWN] = {0};
@@ -151,6 +151,8 @@ static void spill_census(const NvnCmdState* st) {
         a->chi = q->canchor > a->chi ? q->canchor : a->chi;
         a->oldest = q->serial < a->oldest ? q->serial : a->oldest;
         a->no_command += (q->flags & NVN_PIECE_NO_COMMAND) != 0;
+        a->marked += q->mark != 0;
+        a->in_segments += q->seg < NVN_SPILL_SMALL;
     }
     for (u32 k = 0; k <= NVN_CTL_SLOTS; k++) /* the slots with the most pieces, top[0] first (slot k is k + 1) */
         for (int j = 0; j < SHOWN; j++)
@@ -181,9 +183,9 @@ static void spill_census(const NvnCmdState* st) {
                      (unsigned long long)(o->game_end - o->origin), (unsigned long long)st->ctl[k - 1].start);
         }
         LOG("nvn:   %u pieces of %s: anchors %llx to %llx, control anchors %llx to %llx, the oldest cut %u, %u with "
-            "no command bytes%s\n",
+            "no command bytes, %u with a JUMP, %u in segments%s\n",
             a->n, who, (unsigned long long)a->lo, (unsigned long long)a->hi, (unsigned long long)a->clo,
-            (unsigned long long)a->chi, a->oldest, a->no_command, now);
+            (unsigned long long)a->chi, a->oldest, a->no_command, a->marked, a->in_segments, now);
     }
     free(t);
 }
@@ -193,11 +195,17 @@ static void spill_sweep(NvnCmdState* st);
 static u32 spill_cut(u64 cb, u64 anchor, u32 need, u64* at, u32* piece) {
     NvnCmdState* st = &g_nvn.cmd;
     u64 want = (u64)need + OP_RESERVE, canchor = ctl_anchor(cb);
-    u32 k, i, slot, b;
+    NvnCtl* own = ctl_of(cb);
+    u32 who = CB(cb)->ctl, k, i, slot, b, any;
     if (__atomic_load_n(&st->np, __ATOMIC_RELAXED) >= st->sweep) spill_sweep(st);
     pm_lock(&st->lock);
-    for (i = 0, k = st->ns; i < st->ns; i++) { /* from the segment the last piece came from */
-        u32 t = (st->hint + i) % st->ns;
+    /* From the segment its last piece came from, and only one that holds no other command buffer's pieces: a segment
+       comes back when all of its pieces do, and they do when the ring they are anchored in passes them. One game has a ring
+       that takes 16000 frames to go round beside one that takes far fewer: mixed, a piece of the slow one in nearly
+       every segment held all 4096 of them, with the records of a few MiB in use. Past the last segment, any with room */
+    u32 from = own ? own->seg_hint : st->hint;
+    for (i = 0, k = any = st->ns; i < st->ns; i++) {
+        u32 t = (from + i) % st->ns;
         NvnSpillSeg* q = &st->s[t];
         /* A segment whose pieces all came back is cut from its start again once the GPU thread has read every
            submission made by then: the game may give the memory a recording is anchored in to another command buffer
@@ -206,25 +214,32 @@ static u32 spill_cut(u64 cb, u64 anchor, u32 need, u64* at, u32* piece) {
             q->top = 0;
             q->reset = st->serial;
         }
-        if (!st->s[t].owner && st->s[t].size - st->s[t].top >= want) {
+        if (q->owner || q->size - q->top < want) continue;
+        if (!q->live || q->cutter == who) {
             k = t;
             break;
         }
+        if (any == st->ns) any = t;
     }
+    if (k == st->ns && st->ns == NVN_SPILL_SEGS) k = any;
     if (k == st->ns) {
         u64 size = want > SPILL_SEGMENT / 2 ? (want * 2 + 0xffff) & ~0xffffull : SPILL_SEGMENT, was = st->total;
-        if (st->ns == NVN_SPILL_SEGS)
+        if (st->ns == NVN_SPILL_SEGS) {
+            spill_census(st);
             fatal("nvn: command records past the game's command memory need more than the %u segments of the "
                   "runtime's own memory nvn holds (%llu KiB)",
                   NVN_SPILL_SEGS, (unsigned long long)(st->total >> 10));
+        }
         st->s[k].at = kmem_alloc(size, MS_KERNEL, PERM_RW);
         st->s[k].size = size;
         st->s[k].top = 0;
         st->ns++;
         st->total += size;
-        if ((st->total ^ was) > was) /* a new power of two of the total */
+        if ((st->total ^ was) > was) { /* a new power of two of the total */
             LOG("nvn: %llu KiB of the runtime's memory carry command records past the game's command memory\n",
                 (unsigned long long)(st->total >> 10));
+            if (st->total >> 20 >= 32) spill_census(st);
+        }
     }
     if (st->free)
         st->free = st->p[slot = st->free].next;
@@ -235,7 +250,7 @@ static u32 spill_cut(u64 cb, u64 anchor, u32 need, u64* at, u32* piece) {
         fatal("nvn: more than %u pieces of the runtime's memory carry command records at once, which nvn holds",
               NVN_SPILL_PIECES);
     }
-    b = (u32)(anchor >> 12) % NVN_SPILL_BUCKETS;
+    b = NVN_SPILL_BUCKET(anchor);
     st->p[slot].anchor = anchor;
     st->p[slot].canchor = canchor;
     st->p[slot].mark = 0;
@@ -243,7 +258,7 @@ static u32 spill_cut(u64 cb, u64 anchor, u32 need, u64* at, u32* piece) {
     st->p[slot].cnext = 0;
     st->p[slot].ctl = CB(cb)->ctl;
     if (canchor) {
-        u32 cb2 = (u32)(canchor >> 12) % NVN_SPILL_BUCKETS;
+        u32 cb2 = NVN_SPILL_BUCKET(canchor);
         st->p[slot].cnext = st->cbucket[cb2];
         st->cbucket[cb2] = slot;
     }
@@ -257,6 +272,8 @@ static u32 spill_cut(u64 cb, u64 anchor, u32 need, u64* at, u32* piece) {
         spill_census(st);
     }
     st->hint = k;
+    if (own) own->seg_hint = k;
+    st->s[k].cutter = who;
     st->s[k].owner = cb;
     st->s[k].live++;
     *at = st->s[k].at + st->s[k].top;
@@ -317,8 +334,8 @@ static void small_give(NvnCmdState* st, u32 k, u64 at) {
 /* piece slot, out of its chain by canchor (control) or by anchor, comes back */
 static void piece_free(NvnCmdState* st, u32 slot, int control) {
     NvnSpillPiece* q = &st->p[slot];
-    u32* at = control ? &st->bucket[(u32)(q->anchor >> 12) % NVN_SPILL_BUCKETS]
-                      : &st->cbucket[(u32)(q->canchor >> 12) % NVN_SPILL_BUCKETS];
+    u32* at = control ? &st->bucket[NVN_SPILL_BUCKET(q->anchor)]
+                      : &st->cbucket[NVN_SPILL_BUCKET(q->canchor)];
     if (control || q->canchor) { /* out of its other chain */
         while (*at && *at != slot) at = control ? &st->p[*at].next : &st->p[*at].cnext;
         if (*at) *at = control ? q->next : q->cnext;
@@ -338,7 +355,7 @@ static void piece_free(NvnCmdState* st, u32 slot, int control) {
 static void piece_drop(NvnCmdState* st, u32 slot) {
     NvnSpillPiece* q = &st->p[slot];
     if (q->canchor) {
-        u32* at = &st->cbucket[(u32)(q->canchor >> 12) % NVN_SPILL_BUCKETS];
+        u32* at = &st->cbucket[NVN_SPILL_BUCKET(q->canchor)];
         while (*at && *at != slot) at = &st->p[*at].cnext;
         if (*at) *at = q->cnext;
         q->canchor = 0;
@@ -349,30 +366,32 @@ static void piece_drop(NvnCmdState* st, u32 slot) {
    serial before come back: the driver would have written over their recordings. A recording that counted no command
    bytes isn't in command memory: only its control memory gives it back. A recording whose handle is a JUMP in its
    command bytes (spill_link) stays while the JUMP reaches it, as a recording counted over doesn't write all of the
-   bytes it counted, and the game may still call the last: only spill_sweep and a pool's end (before ~0) give it back.
-   Its block would otherwise be taken again at once, where a segment waits for all of its pieces.
+   bytes it counted, and the game may still call the last: only spill_sweep, ring_look and a pool's end (marked) give it
+   back. Its block would otherwise be taken again at once, where a segment waits for all of its pieces.
    The serial of the last piece cut */
-static u32 spill_back(u64 from, u64 to, u32 before, int control) {
+static u32 spill_back(u64 from, u64 to, u32 before, int control, int marked) {
     NvnCmdState* st = &g_nvn.cmd;
-    u64 page, last;
+    u64 part, last;
     u32 serial;
     pm_lock(&st->lock);
     serial = st->serial;
-    page = from >> 12;
-    last = from < to ? (to - 1) >> 12 : 0;
-    if (from < to && last - page >= NVN_SPILL_BUCKETS) { /* every bucket, once */
-        page = 0;
+    part = from >> NVN_SPILL_GRANULE;
+    last = from < to ? (to - 1) >> NVN_SPILL_GRANULE : 0;
+    const int every = from < to && last - part >= NVN_SPILL_BUCKETS;
+    if (every) { /* every bucket, once */
+        part = 0;
         last = NVN_SPILL_BUCKETS - 1;
     }
-    for (; from < to && page <= last; page++) {
-        u32* at = control ? &st->cbucket[page % NVN_SPILL_BUCKETS] : &st->bucket[page % NVN_SPILL_BUCKETS];
+    for (; from < to && part <= last; part++) {
+        u32 b = every ? (u32)part : NVN_SPILL_PART_BUCKET(part);
+        u32* at = control ? &st->cbucket[b] : &st->bucket[b];
         while (*at) {
             NvnSpillPiece* q = &st->p[*at];
             u32 slot = *at;
             u64 a = control ? q->canchor : q->anchor;
             /* not over it, cut since, not in command memory, or reached by its JUMP */
             if (a < from || a >= to || q->serial >= before || (!control && (q->flags & NVN_PIECE_NO_COMMAND)) ||
-                (q->mark && before != ~0u)) {
+                (q->mark && !marked)) {
                 at = control ? &q->cnext : &q->next;
                 continue;
             }
@@ -383,7 +402,7 @@ static u32 spill_back(u64 from, u64 to, u32 before, int control) {
     pm_unlock(&st->lock);
     return serial;
 }
-void nvn_cmd_memory_back(u64 memory, u64 size) { spill_back(memory, memory + size, ~0u, 0); }
+void nvn_cmd_memory_back(u64 memory, u64 size) { spill_back(memory, memory + size, ~0u, 0, 1); }
 int nvn_cmd_unfinished(u64 p) {
     NvnCmdState* st = &g_nvn.cmd;
     u32 k;
@@ -425,8 +444,21 @@ void nvn_cmd_describe(u64 p, char* out, size_t n) {
    from now on are past this look */
 static void written(u64 cb) {
     NvnCmdBuf* o = CB(cb);
-    o->seen_serial = spill_back(o->origin + o->seen, o->origin + o->used, o->seen_serial, 0) + 1;
+    o->seen_serial = spill_back(o->origin + o->seen, o->origin + o->used, o->seen_serial, 0, 0) + 1;
     o->seen = o->used;
+}
+/* A recording ended. Command memory that holds two recordings or more, given again, is a ring: the game is done with what
+   it held, and the bytes counted since reach those recordings. On the console they are gone, but here only a JUMP of 16
+   bytes is written for each recording, at anchors that differ from one turn to the next, so the old JUMPs stay and
+   spill_sweep never gives their pieces back. One game's two rings held every segment there is within five minutes. A
+   range given for one recording isn't looked at: a game that reserves ranges keeps calling the short recordings in them,
+   and bytes counted past the end of one may reach the next, which the driver's own commands wouldn't */
+static void ring_look(u64 cb) {
+    const NvnCmdBuf* o = CB(cb);
+    NvnCtl* t = ctl_of(cb);
+    if (!t || ++t->ring_recordings < 2) return;
+    t->ring_serial = spill_back(o->origin + t->ring_seen, o->origin + o->used, t->ring_serial, 0, 1) + 1;
+    t->ring_seen = o->used;
 }
 /* Control entries of bytes as the driver writes them. When they don't fit in need bytes (the room the driver checks:
    the entry's own bytes, 0x20 for a range entry also when it is 0x18), the game's callback is asked for more first,
@@ -469,7 +501,7 @@ static void ctl_entry(CPU* c, u64 cb, u64 bytes) {
 static void ctl_look(u64 cb) {
     NvnCtl* t = ctl_of(cb);
     if (!t || !t->start) return;
-    t->seen_serial = spill_back(t->seen, t->cursor, t->seen_serial, 1) + 1;
+    t->seen_serial = spill_back(t->seen, t->cursor, t->seen_serial, 1, 0) + 1;
     t->seen = t->cursor;
 }
 
@@ -486,25 +518,6 @@ static u64 empty_recording(void) {
     return at;
 }
 
-/* A record's snapshot pointers (a texture object copied into the record, tex_snap) that point into the record at src,
-   moved to its copy at dst */
-static void relocate(u64 dst, u64 src, u32 op, u32 size) {
-    static const struct {
-        u32 op, off, n;
-    } snaps[] = {
-        {OP_SET_RT, offsetof(NvnPSetRT, color), 8},         {OP_SET_RT, offsetof(NvnPSetRT, depth), 1},
-        {OP_COPY_B2T, offsetof(NvnPCopyB2T, texture), 1},   {OP_COPY_T2B, offsetof(NvnPCopyB2T, texture), 1},
-        {OP_COPY_T2T, offsetof(NvnPCopyT2T, src), 1},       {OP_COPY_T2T, offsetof(NvnPCopyT2T, dst), 1},
-        {OP_CLEAR_TEX, offsetof(NvnPClearTex, texture), 1},
-    };
-    size_t i;
-    u32 k;
-    for (i = 0; i < sizeof snaps / sizeof *snaps; i++)
-        for (k = 0; snaps[i].op == op && k < snaps[i].n; k++) {
-            u64 at = dst + 8 + snaps[i].off + 8 * (u64)k, v = gr64(at);
-            if (v >= src && v < src + size) gw64(at, v - src + dst);
-        }
-}
 /* The recording goes on in a new piece of the runtime's memory, room for need bytes (a record's, and one moved): from
    the game's memory, its records there are linked to it by a JUMP after them, or, with no room for one in the bytes
    counted, the last record moves into the piece and the JUMP takes its place (every record is 16 bytes at least) */
@@ -528,7 +541,7 @@ static void divert(u64 cb, u32 need) {
     o->cur = at;
     if (h.size) {
         memcpy(GP(at), GP(from), h.size);
-        relocate(at, from, NVN_REC_OP(h.op), h.size);
+        nvn_record_relocate(at, from, NVN_REC_OP(h.op), h.size);
         o->last = at;
         o->cur += h.size;
     }
@@ -562,7 +575,7 @@ static void move_records(u64 dst, u64 src, u64 bytes) {
     for (u64 r = 0; r < bytes;) {
         NvnRecHdr h;
         memcpy(&h, GP(dst + r), sizeof h);
-        relocate(dst + r, src + r, NVN_REC_OP(h.op), h.size);
+        nvn_record_relocate(dst + r, src + r, NVN_REC_OP(h.op), h.size);
         r += h.size;
     }
 }
@@ -601,7 +614,7 @@ static u64 spill_compact(u64 cb) {
     int linked = o->anchor >= o->origin && a <= end && end - a >= 16;
     if (!slot || (slot & PIECE_MORE) || !o->lent || k == NVN_SMALL_CLASSES) return o->begin;
     pm_lock(&st->lock);
-    for (u32 i = st->bucket[(u32)(o->anchor >> 12) % NVN_SPILL_BUCKETS]; !linked && i && !at; i = st->p[i].next) {
+    for (u32 i = st->bucket[NVN_SPILL_BUCKET(o->anchor)]; !linked && i && !at; i = st->p[i].next) {
         NvnSpillPiece* q = &st->p[i];
         if (i != slot && q->anchor == o->anchor && q->seg >= NVN_SPILL_SMALL + k && q->at) {
             at = q->at;
@@ -642,11 +655,14 @@ static u64 spill_link(u64 cb, u64 h) {
     if (small) {
         put_jump(a, h);
         st->p[slot].mark = h;
-        for (u32 i = st->bucket[(u32)(o->anchor >> 12) % NVN_SPILL_BUCKETS], next; i; i = next) {
-            next = st->p[i].next;
-            if (i != slot && st->p[i].mark && st->p[i].mark != h && ((st->p[i].anchor + 7) & ~7ull) == a)
-                piece_drop(st, i); /* the sweep's test, for the JUMP just written */
-        }
+        /* the anchors that align to a, which can lie in two buckets */
+        const u32 chain[2] = {NVN_SPILL_BUCKET(a - 7), NVN_SPILL_BUCKET(a)};
+        for (u32 c = 0; c < (chain[0] == chain[1] ? 1u : 2u); c++)
+            for (u32 i = st->bucket[chain[c]], next; i; i = next) {
+                next = st->p[i].next;
+                if (i != slot && st->p[i].mark && st->p[i].mark != h && ((st->p[i].anchor + 7) & ~7ull) == a)
+                    piece_drop(st, i); /* the sweep's test, for the JUMP just written */
+            }
     }
     pm_unlock(&st->lock);
     return small ? a : h;
@@ -698,9 +714,12 @@ static u64 area_end(const NvnCmdBuf* o) {
 static int count(CPU* c, u64 cb, u32 cost) {
     NvnCmdBuf* o = CB(cb);
     if (o->used + cost > o->game_end - o->origin && o->callback) {
-        LOG_LIMIT(4, "nvn: command buffer %llx is out of command memory: the game's callback %llx adds more\n",
-                  (unsigned long long)cb, (unsigned long long)o->callback);
-        guest_call(c, o->callback, cb, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, cost, o->callback_data);
+        const NvnCtl* control = ctl_of(cb);
+        if (!control || control->command_callback) {
+            LOG_LIMIT(4, "nvn: command buffer %llx is out of command memory: the game's callback %llx adds more\n",
+                      (unsigned long long)cb, (unsigned long long)o->callback);
+            guest_call(c, o->callback, cb, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, cost, o->callback_data);
+        }
     }
     if (o->used + cost > o->game_end - o->origin) return 0;
     o->used += cost;
@@ -764,6 +783,7 @@ int nvn_CommandBufferInitialize(CPU* c, u64 cb, u64 d) {
     g_nvn.cmd.ctl[k] = (NvnCtl){0};
     g_nvn.cmd.ctl[k].cb = cb;
     g_nvn.cmd.ctl[k].grow = 1;
+    g_nvn.cmd.ctl[k].command_callback = 1;
     o->ctl = k + 1;
     pm_unlock(&g_nvn.cmd.lock);
     return 1;
@@ -781,11 +801,11 @@ int nvn_CommandBufferIsRecording(CPU* c, u64 cb) {
     (void)c;
     return CB(cb)->recording != 0;
 }
-/* the driver's switch for its memory callback: the runtime calls it whenever command memory runs out */
+/* The two memory callback switches are independent and enabled when the command buffer is initialized. */
 void nvn_CommandBufferSetCommandMemoryCallbackEnabled(CPU* c, u64 cb, int on) {
+    NvnCtl* control = ctl_of(cb);
     (void)c;
-    (void)cb;
-    (void)on;
+    if (control) control->command_callback = on != 0;
 }
 void nvn_CommandBufferSetMemoryCallback(CPU* c, u64 cb, u64 fn) {
     (void)c;
@@ -807,6 +827,12 @@ void nvn_CommandBufferAddCommandMemory(CPU* c, u64 cb, u64 pool, i64 offset, u64
               (unsigned long long)cb, (unsigned long long)size, (unsigned long long)pool);
     if (o->recording == 1 && !o->lent) divert(cb, 0);
     written(cb);
+    NvnCtl* t = ctl_of(cb);
+    if (t) {
+        t->ring_recordings = 0;
+        t->ring_seen = 0;
+        t->ring_serial = o->seen_serial; /* the pieces cut from now on are this turn's */
+    }
     o->origin = memory + (u64)offset;
     o->game_end = o->origin + size;
     o->used = 0;
@@ -857,6 +883,87 @@ void nvn_CommandBufferSetControlMemoryCallbackEnabled(CPU* c, u64 cb, int on) {
     (void)c;
     if (t) t->grow = on != 0;
 }
+/* the Ounce's recording mode (graphics/compute/copy/device): the runtime's records carry their own kind, so the
+   mode is not stored (the game's inlined NVN code, which would read it, stays off) */
+void nvn_CommandBufferSetRecordingMode(CPU* c, u64 cb, i32 mode) {
+    (void)c;
+    (void)cb;
+    (void)mode;
+}
+/* the Ounce's compute/copy overlap mode: same as SetRecordingMode, the runtime's records carry their own kind */
+void nvn_CommandBufferSetComputeOverlapMode(CPU* c, u64 cb, i32 mode) {
+    (void)c;
+    (void)cb;
+    (void)mode;
+}
+/* the Ounce's shading rate image, which lowers the fragment rate where it says. The runtime shades each pixel,
+   which gives the image of the full rate. A null texture unbinds it (the game's driver skips its methods) */
+void nvn_CommandBufferBindShadingRateImage(CPU* c, u64 cb, u64 t, u64 v) {
+    (void)c;
+    (void)cb;
+    (void)v;
+    if (t) LOG_LIMIT(1, "nvn: a shading rate image is shaded at the full rate\n");
+}
+/* the shading rates of a viewport's palette, and how the palette is read: the runtime shades at the full rate */
+void nvn_CommandBufferShadingRateImagePalette(CPU* c, u64 cb, i32 viewport, i32 n, u64 rates) {
+    (void)c;
+    (void)cb;
+    (void)viewport;
+    (void)n;
+    (void)rates;
+}
+void nvn_CommandBufferSetShadingRatePaletteMode(CPU* c, u64 cb, i32 mode) {
+    (void)c;
+    (void)cb;
+    (void)mode;
+}
+/* the Ounce's geometry processing mode, which the game's driver writes to method 0xe26 of the 3D engine (and 0 to
+   0xe3e). The game sets mode 2 before its mesh draws, which take the mesh pipeline whatever the mode says
+   (DrawMeshTasks*) */
+void nvn_CommandBufferSetGeometryProcessingMode(CPU* c, u64 cb, i32 mode) {
+    (void)c;
+    (void)cb;
+    if (mode) LOG_LIMIT(1, "nvn: geometry processing mode %d\n", mode);
+}
+/* The Ounce's mesh draws (OP_DRAW_MESH). cost: the bytes of the driver's macro call (docs/platforms/nx/ounce.md) */
+static void draw_mesh(CPU* c, u64 cb, i32 first, i32 count, u32 cost) {
+    NvnPDrawMesh d = {0};
+    d.first = first;
+    d.count = count;
+    memcpy(GP(rec(c, cb, OP_DRAW_MESH, offsetof(NvnPDrawMesh, ind), cost)), &d, offsetof(NvnPDrawMesh, ind));
+}
+static void draw_mesh_indirect(CPU* c, u64 cb, u32 form, u64 ind, u64 count, i32 max, i64 stride, u32 cost) {
+    NvnPDrawMesh d = {0};
+    LOG_LIMIT(1, "nvn: the game records indirect mesh draws\n");
+    d.form = form;
+    d.ind = ind;
+    d.mdi_count = count;
+    d.mdi_max = max;
+    d.mdi_stride = stride > 0 && stride <= 0x7fffffff ? (i32)stride : 0;
+    memcpy(GP(rec(c, cb, OP_DRAW_MESH, sizeof d, cost)), &d, sizeof d);
+}
+void nvn_CommandBufferDrawMeshTasks(CPU* c, u64 cb, i32 first, i32 count) { draw_mesh(c, cb, first, count, 12); }
+/* the hardware draws x y z groups in a row, and the program finds its own index in them */
+void nvn_CommandBufferDrawMeshTasks3D(CPU* c, u64 cb, i32 x, i32 y, i32 z) {
+    u64 n = x > 0 && y > 0 && z > 0 ? (u64)x * (u64)y * (u64)z : 0;
+    draw_mesh(c, cb, 0, n > 0x7fffffffu ? 0x7fffffff : (i32)n, 16);
+}
+void nvn_CommandBufferDrawMeshTasksIndirect(CPU* c, u64 cb, u64 ind) { draw_mesh_indirect(c, cb, 0, ind, 0, 1, 8, 12); }
+void nvn_CommandBufferDrawMeshTasks3DIndirect(CPU* c, u64 cb, u64 ind) {
+    draw_mesh_indirect(c, cb, NVN_MESH_3D, ind, 0, 1, 12, 12);
+}
+void nvn_CommandBufferMultiDrawMeshTasksIndirect(CPU* c, u64 cb, u64 ind, i32 n, i64 stride) {
+    draw_mesh_indirect(c, cb, 0, ind, 0, n, stride, COST_RECORD);
+}
+void nvn_CommandBufferMultiDrawMeshTasks3DIndirect(CPU* c, u64 cb, u64 ind, i32 n, i64 stride) {
+    draw_mesh_indirect(c, cb, NVN_MESH_3D, ind, 0, n, stride, COST_RECORD);
+}
+void nvn_CommandBufferMultiDrawMeshTasksIndirectCount(CPU* c, u64 cb, u64 ind, u64 count, i32 max, i64 stride) {
+    draw_mesh_indirect(c, cb, 0, ind, count, max, stride, COST_RECORD);
+}
+void nvn_CommandBufferMultiDrawMeshTasks3DIndirectCount(CPU* c, u64 cb, u64 ind, u64 count, i32 max, i64 stride) {
+    draw_mesh_indirect(c, cb, NVN_MESH_3D, ind, count, max, stride, COST_RECORD);
+}
 /* a recording starts with its first command, as in NVN */
 void nvn_CommandBufferBeginRecording(CPU* c, u64 cb) {
     NvnCmdBuf* o = CB(cb);
@@ -896,12 +1003,13 @@ u64 nvn_CommandBufferEndRecording(CPU* c, u64 cb) {
     if (t && t->start && no_command) {
         pm_lock(&g_nvn.cmd.lock);
         /* only its control memory gives its pieces back */
-        for (u32 i = g_nvn.cmd.cbucket[(u32)(t->rec >> 12) % NVN_SPILL_BUCKETS]; i; i = g_nvn.cmd.p[i].cnext)
+        for (u32 i = g_nvn.cmd.cbucket[NVN_SPILL_BUCKET(t->rec)]; i; i = g_nvn.cmd.p[i].cnext)
             if (g_nvn.cmd.p[i].canchor == t->rec) g_nvn.cmd.p[i].flags |= NVN_PIECE_NO_COMMAND;
         pm_unlock(&g_nvn.cmd.lock);
     }
     spill_end(cb);
     written(cb);
+    ring_look(cb);
     ctl_look(cb);
     o->recording = 0;
     o->last = 0;
@@ -943,7 +1051,7 @@ void nvn_CommandBufferCopyCommands(CPU* c, u64 cb, i32 n, u64 handles) {
             }
             at = alloc_rec(c, cb, op, h.size, NVN_REC_COST(h.op)); /* may run the game's memory callback */
             memcpy(GP(at + 8), GP(p + 8), h.size - 8);
-            relocate(at, p, op, h.size);
+            nvn_record_relocate(at, p, op, h.size);
             if (h.op & NVN_REC_LAST) break;
             p += h.size;
         }
@@ -1010,8 +1118,7 @@ void nvn_CommandBufferCopyBufferToBuffer(CPU* c, u64 cb, u64 src, u64 dst, u64 s
 }
 /* the bytes are copied into the record (the caller may change its own afterwards), and written when the GPU reaches
    them. The driver writes 36 bytes and the data's words */
-void nvn_CommandBufferUpdateUniformBuffer(CPU* c, u64 cb, u64 buffer, u64 buffer_size, i64 offset, u64 size,
-                                          u64 data) {
+void nvn_CommandBufferUpdateUniformBuffer(CPU* c, u64 cb, u64 buffer, u64 buffer_size, i64 offset, u64 size, u64 data) {
     u64 payload = rec(c, cb, OP_UPDATE_UB, sizeof(NvnPUpdateUB) + (size_t)size, (u32)(36 + ((size + 3) & ~3ull)));
     NvnPUpdateUB* r = (NvnPUpdateUB*)(void*)GP(payload);
     (void)buffer_size;
@@ -1019,52 +1126,22 @@ void nvn_CommandBufferUpdateUniformBuffer(CPU* c, u64 cb, u64 buffer, u64 buffer
     r->size = size;
     memcpy(GP(payload + sizeof *r), GP(data), (size_t)size);
 }
-
-/* Push constants (NVN2, SDK 21.4.4): bytes for the root table a stage's shaders read as constant bank 24.
-   PushGraphicsConstants writes the 3D engine's method 0x504 increment-once, 8 + 4 n bytes: the header 0xa0010141 plus
-   (n << 16), the word stage & 7 | offset << 8 (an 8-bit byte offset), then the n = min(size, 256) / 4 data words.
-   Below 4 bytes it writes nothing */
-static void push_const(CPU* c, u64 cb, int compute, i32 stage, u32 offset, u32 size, u64 data, u32 cost) {
-    u32 n = (size < 0x100 ? size : 0x100) / 4;
-    u64 payload = rec(c, cb, OP_PUSH_CONST, sizeof(NvnPPushConst) + 4 * (size_t)n, cost);
-    NvnPPushConst* r = (NvnPPushConst*)(void*)GP(payload);
-    r->stage = stage;
-    r->offset = offset;
-    r->size = 4 * n;
-    r->compute = (u8)compute;
-    memcpy(GP(payload + sizeof *r), GP(data), 4 * (size_t)n);
+/* An Ounce game's push constants: bytes (at most 256, in words) of a root table from byte offset on, copied into the
+   record. The game's driver writes table | offset << 8 to method 0x141 of the 3D or compute engine
+   (SET_ROOT_TABLE_SELECTOR), then the words to 0x142 (LOAD_ROOT_TABLE), and nothing for fewer than 4 bytes. It passes
+   the API's offset, in bytes as NVN's offsets are, and it cuts a push at 256 bytes, a table's size */
+static void push_constants(CPU* c, u64 cb, int compute, i32 table, i32 offset, i32 bytes, u64 data) {
+    u32 words = (u32)(bytes < 0 ? 0 : bytes > 0x100 ? 0x100 : bytes) / 4;
+    if (!words) return;
+    u64 payload = rec(c, cb, OP_PUSH_CONSTANTS, sizeof(NvnPPush) + 4 * (size_t)words, 4 * (words + 2));
+    *NVN_OBJ(NvnPPush, payload) = (NvnPPush){(u8)compute, (u8)(table & 7), (u8)offset, (u8)(words - 1)};
+    memcpy(GP(payload + sizeof(NvnPPush)), GP(data), 4 * (size_t)words);
 }
-void nvn_CommandBufferPushGraphicsConstants(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
-    if (size < 4) return;
-    push_const(c, cb, 0, stage & 7, offset & 0xff, size, data, 8 + 4 * ((size < 0x100 ? size : 0x100) / 4));
+void nvn_CommandBufferPushGraphicsConstants(CPU* c, u64 cb, i32 table, i32 offset, i32 bytes, u64 data) {
+    push_constants(c, cb, 0, table, offset, bytes, data);
 }
-/* The Deferred calls write a control entry of 0x10 bytes (opcode 0x1e graphics, 0x1f compute; the stage and offset
-   bytes, the size and the data's address), and the GPU reads the data as it runs it. No command words, no size check */
-static void push_const_deferred(CPU* c, u64 cb, int compute, i32 stage, u32 offset, u32 size, u64 data) {
-    NvnPPushConst* r;
-    ctl_entry(c, cb, 0x10);
-    r = REC(c, cb, OP_PUSH_CONST, NvnPPushConst, 0);
-    r->stage = stage & 0xff;
-    r->offset = offset & 0xff;
-    r->size = size;
-    r->defer = 1;
-    r->compute = (u8)compute;
-    r->src = data;
-}
-void nvn_CommandBufferPushGraphicsConstantsDeferred(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
-    push_const_deferred(c, cb, 0, stage, offset, size, data);
-}
-/* PushComputeConstants takes one of two paths by a byte of the driver's command buffer, set from a word of its device
-   at initialization: the compute engine's method 0xea6 inline (the word stage * 64 + offset / 4 + 0x4c | n << 16, then
-   the data), or a control entry of (min(size, 256) & 0x1f8) + 8 bytes (opcode 0x24: stage, offset / 4 and n as bytes,
-   then the data). The control entry is taken here (docs/RAIDERS_BOOT_COMPATIBILITY.md). Below 4 bytes nothing */
-void nvn_CommandBufferPushComputeConstants(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
-    if (size < 4) return;
-    ctl_entry(c, cb, ((size < 0x100 ? size : 0x100) & 0x1f8) + 8);
-    push_const(c, cb, 1, stage & 0xff, offset & 0x3fc, size, data, 0);
-}
-void nvn_CommandBufferPushComputeConstantsDeferred(CPU* c, u64 cb, i32 stage, u32 offset, u32 size, u64 data) {
-    push_const_deferred(c, cb, 1, stage, offset, size, data);
+void nvn_CommandBufferPushComputeConstants(CPU* c, u64 cb, i32 table, i32 offset, i32 bytes, u64 data) {
+    push_constants(c, cb, 1, table, offset, bytes, data);
 }
 
 /* ============================================================ render targets, clears and fixed state */
@@ -1140,6 +1217,33 @@ void nvn_CommandBufferCopyTextureToTexture(CPU* c, u64 cb, u64 s, u64 sv, u64 sr
     memcpy(&r->sr, GP(sr), sizeof r->sr);
     memcpy(&r->dr, GP(dr), sizeof r->dr);
     r->flags = flags;
+}
+/* nvnCommandBufferEvaluateDlss with no upscaler (nvn_dlss.c): the input color's subrectangle copied onto the output's
+   with a linear filter, as CopyTextureToTexture scales. The input's size is the parameters' subrectangle size, else
+   the network's render size; the output's is the network's output size, else the output texture's. Depth, motion
+   vectors, jitter and exposure go unused */
+void nvn_CommandBufferEvaluateDlss(CPU* c, u64 cb, u64 n, u64 p) {
+    const NvnDlssParameters q = *NVN_OBJ(const NvnDlssParameters, p);
+    const NvnDlssNetwork* o = NVN_OBJ(const NvnDlssNetwork, n);
+    i32 in_w = q.input_size[0] > 0 ? q.input_size[0] : o->render[0];
+    i32 in_h = q.input_size[1] > 0 ? q.input_size[1] : o->render[1];
+    i32 out_w = o->output[0], out_h = o->output[1];
+    NvnPCopyT2T* r;
+    if (!q.input.texture || !q.output.texture) {
+        LOG_LIMIT(4, "nvn: DLSS evaluation without an input or output texture: nothing copied\n");
+        return;
+    }
+    if (out_w <= 0 || out_h <= 0) {
+        const NvnTexture* t = NVN_OBJ(const NvnTexture, q.output.texture);
+        out_w = (i32)t->d.width;
+        out_h = (i32)t->d.height;
+    }
+    r = copy_t2t(c, cb, q.input.texture, q.input.view, q.output.texture, q.output.view);
+    r->sr = (NVNcopyRegion){q.base[0][0], q.base[0][1], 0, in_w, in_h, 1};
+    r->dr = (NVNcopyRegion){q.base[4][0], q.base[4][1], 0, out_w, out_h, 1};
+    r->flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
+    LOG_LIMIT(4, "nvn: DLSS evaluation copied %dx%d at (%d, %d) to %dx%d at (%d, %d)\n", in_w, in_h, q.base[0][0],
+              q.base[0][1], out_w, out_h, q.base[4][0], q.base[4][1]);
 }
 /* a multisample resolve of the whole texture, recorded as a copy (nxnative's) */
 static void downsample(CPU* c, u64 cb, u64 s, u64 sv, u64 d, u64 dv) {
@@ -1252,7 +1356,7 @@ void nvn_CommandBufferSetViewport(CPU* c, u64 cb, i32 x, i32 y, i32 w, i32 h) {
 void nvn_CommandBufferSetViewports(CPU* c, u64 cb, i32 first, i32 n, u64 v) {
     NvnPViewports* r;
     i32 i;
-    if (n < 0 || first < 0 || first + n > 16) {
+    if (n <= 0 || first < 0 || first >= 16 || n > 16 - first) {
         LOG_LIMIT(4, "nvn: nvnCommandBufferSetViewports %d from %d\n", n, first);
         return;
     }
@@ -1261,21 +1365,20 @@ void nvn_CommandBufferSetViewports(CPU* c, u64 cb, i32 first, i32 n, u64 v) {
     r->count = n;
     for (i = 0; i < n; i++) memcpy(r->v[i], GP(v + 16 * (u64)i), 16);
 }
-/* nxnative keeps scissor and depth range 0 only, as its replay has one each */
+/* Indexed setters update only the selected viewports, including nonzero first indices. */
 void nvn_CommandBufferSetScissors(CPU* c, u64 cb, i32 first, i32 n, u64 rects) {
-    if (first == 0 && n >= 1)
-        nvn_CommandBufferSetScissor(c, cb, (i32)gr32(rects), (i32)gr32(rects + 4), (i32)gr32(rects + 8),
-                                    (i32)gr32(rects + 12));
-    if (first + n > 1) LOG_LIMIT(1, "nvn: scissors %d to %d: only scissor 0 is recorded\n", first, first + n - 1);
+    if (n <= 0 || first < 0 || first >= 16 || n > 16 - first) return;
+    NvnPScissors* r = RECN(c, cb, OP_SCISSORS, NvnPScissors, rect, n, 12u * (u32)n);
+    r->first = first;
+    r->count = n;
+    memcpy(r->rect, GP(rects), (size_t)n * sizeof r->rect[0]);
 }
 void nvn_CommandBufferSetDepthRanges(CPU* c, u64 cb, i32 first, i32 n, u64 ranges) {
-    if (first == 0 && n >= 1) {
-        f32 r[2];
-        memcpy(r, GP(ranges), sizeof r);
-        nvn_CommandBufferSetDepthRange(c, cb, r[0], r[1]);
-    }
-    if (first + n > 1)
-        LOG_LIMIT(1, "nvn: depth ranges %d to %d: only depth range 0 is recorded\n", first, first + n - 1);
+    if (n <= 0 || first < 0 || first >= 16 || n > 16 - first) return;
+    NvnPDepthRanges* r = RECN(c, cb, OP_DEPTH_RANGES, NvnPDepthRanges, range, n, 28u * (u32)n);
+    r->first = first;
+    r->count = n;
+    memcpy(r->range, GP(ranges), (size_t)n * sizeof r->range[0]);
 }
 void nvn_CommandBufferSetViewportSwizzles(CPU* c, u64 cb, i32 first, i32 n, u64 swizzles) {
     NvnPVpSwizzle* r;
@@ -1335,40 +1438,6 @@ void nvn_CommandBufferSetLineWidth(CPU* c, u64 cb, f32 width) {
 void nvn_CommandBufferSetProvokingVertexMode(CPU* c, u64 cb, i32 mode) {
     REC(c, cb, OP_PROVOKING, NvnPProvoking, COST_RECORD)->mode = mode;
 }
-/* The SDK 21.4.4 driver's body is `str w1, [cb, #0x18]; ret`: the mode is a word the driver keeps in the command buffer.
-   The records here do not depend on it, and the object has no spare bytes (NVN_FITS), so the call is only noted */
-void nvn_CommandBufferSetRecordingMode(CPU* c, u64 cb, i32 mode) {
-    (void)c;
-    LOG_LIMIT(4, "nvn: command buffer %llx: recording mode %d\n", (unsigned long long)cb, mode);
-}
-/* SDK 21.4.4 records an 8-byte command (opcode 0x27, the mode at +4) that tells the GPU's queue whether compute may overlap
-   graphics. The host runs them in order, so the hint changes nothing here */
-void nvn_CommandBufferSetComputeOverlapMode(CPU* c, u64 cb, i32 mode) {
-    (void)c;
-    (void)cb;
-    (void)mode;
-}
-/* Variable-rate shading (SDK 21.4.4): a palette of shading rates, the image that picks one per tile and the palette mode.
-   Shading every pixel at the full rate is what a rate of 1x1 gives, so the images come out the same, only slower where
-   the game would have shaded coarser. Ignored */
-void nvn_CommandBufferShadingRateImagePalette(CPU* c, u64 cb, i32 index, i32 n, u64 rates) {
-    (void)c;
-    (void)cb;
-    (void)index;
-    (void)n;
-    (void)rates;
-}
-void nvn_CommandBufferBindShadingRateImage(CPU* c, u64 cb, u64 image, u64 extra) {
-    (void)c;
-    (void)cb;
-    (void)image;
-    (void)extra;
-}
-void nvn_CommandBufferSetShadingRatePaletteMode(CPU* c, u64 cb, i32 mode) {
-    (void)c;
-    (void)cb;
-    (void)mode;
-}
 void nvn_CommandBufferSetSampleMask(CPU* c, u64 cb, i32 mask) {
     REC(c, cb, OP_SAMPLE_MASK, NvnPSampleMask, COST_RECORD)->mask = mask;
 }
@@ -1389,19 +1458,17 @@ void nvn_CommandBufferSetRenderEnableConditional(CPU* c, u64 cb, i32 mode, u64 a
     r->mode = mode & 1;
     r->address = address;
 }
-/* not recorded, as in nxnative: the depth bounds test has no counterpart there, and the point size comes from the
-   shader */
 void nvn_CommandBufferSetDepthBounds(CPU* c, u64 cb, int on, f32 min, f32 max) {
-    (void)c;
-    (void)cb;
-    (void)on;
-    (void)min;
-    (void)max;
+    NvnPSetState* r = RECN(c, cb, OP_SET_STATE, NvnPSetState, value, 2, on ? 16 : 4);
+    r->kind = NVN_SET_DEPTH_BOUNDS;
+    r->enable = on != 0;
+    r->value[0] = min;
+    r->value[1] = max;
 }
-/* the size of a point whose vertex program writes none: the vertex stage's default size, which the game's irradiance
-   pass sets to 4 so that its one point covers the texel the CPU reads back */
 void nvn_CommandBufferSetPointSize(CPU* c, u64 cb, f32 size) {
-    memcpy(GP(rec(c, cb, OP_POINT_SIZE, 4, 12)), &size, 4);
+    NvnPSetState* r = RECN(c, cb, OP_SET_STATE, NvnPSetState, value, 1, 12);
+    r->kind = NVN_SET_POINT_SIZE;
+    r->value[0] = size;
 }
 /* the driver writes 12, 16 or 32 bytes by the bits: the fewest */
 void nvn_CommandBufferBarrier(CPU* c, u64 cb, i32 bits) { *(i32*)(void*)GP(rec(c, cb, OP_BARRIER, 4, 12)) = bits; }
@@ -1424,6 +1491,11 @@ void nvn_CommandBufferSetShaderScratchMemory(CPU* c, u64 cb, u64 pool, i64 offse
     (void)offset;
     (void)size;
 }
+void nvn_CommandBufferSetComputeWorkloadPriority(CPU* c, u64 cb, i32 priority) {
+    (void)c;
+    (void)cb;
+    (void)priority;
+}
 void nvn_CommandBufferSetTiledCacheAction(CPU* c, u64 cb, i32 action) {
     (void)c;
     (void)cb;
@@ -1435,19 +1507,16 @@ void nvn_CommandBufferSetTiledCacheTileSize(CPU* c, u64 cb, i32 w, i32 h) {
     (void)w;
     (void)h;
 }
-/* the work recorded after it waits on the GPU until the event's value meets the condition (gpu/nvn/nvn_replay.c) */
 void nvn_CommandBufferWaitEvent(CPU* c, u64 cb, u64 e, i32 mode, u32 value) {
-    NvnPSignalEvent* r = REC(c, cb, OP_WAIT_EVENT, NvnPSignalEvent, COST_RECORD);
-    r->value = NVN_OBJ(NvnEvent, e)->gpu;
+    NvnPWaitEvent* r = REC(c, cb, OP_WAIT_EVENT, NvnPWaitEvent, COST_RECORD);
+    r->address = NVN_OBJ(const NvnEvent, e)->gpu;
     r->mode = (u32)mode;
-    r->v = value;
+    r->value = value;
 }
-/* hints the replay has no use for, as nxnative: an alpha reference without an alpha test, discards (the contents are
-   undefined after, so keeping them is right), ZCull */
 void nvn_CommandBufferSetAlphaRef(CPU* c, u64 cb, f32 ref) {
-    (void)c;
-    (void)cb;
-    (void)ref;
+    NvnPSetState* r = RECN(c, cb, OP_SET_STATE, NvnPSetState, value, 1, 8);
+    r->kind = NVN_SET_ALPHA_REF;
+    r->value[0] = ref;
 }
 /* Conservative rasterization (CONSERVATIVE_RASTER, 0x452) and its dilation: the game's driver rounds the dilation up
    to quarter pixels, at most 3 (0.75 pixels), and gives it to the hardware through a macro, with the raster bounding
@@ -1467,24 +1536,17 @@ void nvn_CommandBufferSetConservativeRasterDilate(CPU* c, u64 cb, f32 dilate) {
    - color reduction (SET_REDUCE_COLOR_THRESHOLDS_ENABLE, 0x367, and the thresholds of each format class): the ROP's
      shortcut that skips blending where the source alpha is past a threshold, which may change a pixel by little. The
      renderer blends exactly, as with it off;
-   - the subpixel precision bias (NV_conservative_raster's), the rasterizer's extra bits of subpixel precision, which
-     Vulkan has no counterpart of;
    - ZCull's compression of 32-bit float depth, and the tiled cache's subtile size: the renderer has neither;
    - ResolveDepthBuffer, the game's driver's DECOMPRESS_ZETA_SURFACE (0x47F): it writes a compressed depth buffer's
      plane equations out as values, which a depth texture read then sees. The renderer's depth images hold their
      values, so they read the same without it;
-   - the coverage modulation table (NV_framebuffer_mixed_samples): the renderer rasterizes at the targets' samples
-     (gpu/nvn/nvn_draw.c), so its coverage needs no modulation;
-   - the default tessellation levels (TESSELLATION_OUTER 0xC9, INNER 0xCD), which apply only to a program without a
-     tessellation control stage. The renderer's tessellation takes the levels from that stage, which Vulkan requires;
    - checkpoints, which only NVIDIA's tools read (the release driver answers 1 and records nothing) */
 void nvn_CommandBufferSetColorReductionEnable(CPU* c, u64 cb, int on) {
     (void)c;
     (void)cb;
     (void)on;
 }
-void nvn_CommandBufferSetColorReductionThresholds(CPU* c, u64 cb, i32 format_class, i32 conservative,
-                                                  i32 aggressive) {
+void nvn_CommandBufferSetColorReductionThresholds(CPU* c, u64 cb, i32 format_class, i32 conservative, i32 aggressive) {
     (void)c;
     (void)cb;
     (void)format_class;
@@ -1492,10 +1554,11 @@ void nvn_CommandBufferSetColorReductionThresholds(CPU* c, u64 cb, i32 format_cla
     (void)aggressive;
 }
 void nvn_CommandBufferSetSubpixelPrecisionBias(CPU* c, u64 cb, i32 x, i32 y) {
-    (void)c;
-    (void)cb;
-    (void)x;
-    (void)y;
+    if ((u32)x > 8 || (u32)y > 8) return;
+    NvnPConservative* r = REC(c, cb, OP_CONSERVATIVE, NvnPConservative, 128);
+    r->which = 2;
+    r->on = x;
+    r->dilate = y;
 }
 void nvn_CommandBufferSetZCullZF32CompressionEnable(CPU* c, u64 cb, int on) {
     (void)c;
@@ -1513,19 +1576,20 @@ void nvn_CommandBufferResolveDepthBuffer(CPU* c, u64 cb) {
     (void)cb;
 }
 void nvn_CommandBufferBindCoverageModulationTable(CPU* c, u64 cb, u64 entries) {
-    (void)c;
-    (void)cb;
-    (void)entries;
+    NvnPSetState* r = RECN(c, cb, OP_SET_STATE, NvnPSetState, value, entries ? 16 : 0, entries ? 24 : 4);
+    r->kind = NVN_SET_COVERAGE_TABLE;
+    r->enable = entries != 0;
+    if (entries) memcpy(r->value, GP(entries), 16 * sizeof r->value[0]);
 }
 void nvn_CommandBufferSetInnerTessellationLevels(CPU* c, u64 cb, u64 levels) {
-    (void)c;
-    (void)cb;
-    (void)levels;
+    NvnPSetState* r = RECN(c, cb, OP_SET_STATE, NvnPSetState, value, 2, 12);
+    r->kind = NVN_SET_TESS_INNER;
+    memcpy(r->value, GP(levels), 2 * sizeof r->value[0]);
 }
 void nvn_CommandBufferSetOuterTessellationLevels(CPU* c, u64 cb, u64 levels) {
-    (void)c;
-    (void)cb;
-    (void)levels;
+    NvnPSetState* r = RECN(c, cb, OP_SET_STATE, NvnPSetState, value, 4, 20);
+    r->kind = NVN_SET_TESS_OUTER;
+    memcpy(r->value, GP(levels), 4 * sizeof r->value[0]);
 }
 int nvn_CommandBufferInsertCheckpointStatic(CPU* c, u64 cb, u64 label) {
     (void)c;
@@ -1539,24 +1603,29 @@ int nvn_CommandBufferInsertCheckpointDynamic(CPU* c, u64 cb, u64 label) {
     (void)label;
     return 1;
 }
-/* a program's subroutine uniforms: the translator runs no subroutines (nvn_ProgramSetSubroutineLinkage) */
+/* Linkage handles retain the program and map snapshot. Uniform values belong to the recording, not the caller. */
 void nvn_CommandBufferSetProgramSubroutines(CPU* c, u64 cb, u64 program, i32 stage, i32 first, i32 n, u64 values) {
-    (void)c;
-    (void)cb;
-    (void)stage;
-    (void)first;
-    (void)values;
-    LOG_LIMIT(1, "nvn: %d subroutine uniforms of program %llx: the runtime's programs have no subroutines\n", n,
-              (unsigned long long)program);
+    if (first < 0 || n <= 0 || n > 16384 || !values || (u32)n > 0x80000000u - (u32)first) return;
+    u32 linkage = nvn_program_subroutine(program, stage);
+    if (!linkage) {
+        LOG_LIMIT(4, "nvn: no subroutine linkage for program %llx stage %d\n", (unsigned long long)program, stage);
+        return;
+    }
+    NvnPSubroutines* r = RECN(c, cb, OP_SUBROUTINES, NvnPSubroutines, values, (u32)n, COST_RECORD);
+    r->linkage = linkage;
+    r->first = first;
+    r->count = n;
+    memcpy(r->values, GP(values), (size_t)n * sizeof *r->values);
 }
+
 void nvn_CommandBufferDiscardColor(CPU* c, u64 cb, i32 index) {
-    (void)c;
-    (void)cb;
-    (void)index;
+    if (index < 0 || index >= DS_TARGETS_MAX) return;
+    NvnPDiscard* r = REC(c, cb, OP_DISCARD, NvnPDiscard, COST_RECORD);
+    *r = (NvnPDiscard){1u << (u32)index, 0};
 }
 void nvn_CommandBufferDiscardDepthStencil(CPU* c, u64 cb) {
-    (void)c;
-    (void)cb;
+    NvnPDiscard* r = REC(c, cb, OP_DISCARD, NvnPDiscard, COST_RECORD);
+    *r = (NvnPDiscard){1u << 8, 0};
 }
 /* ZCull's stencil criteria: what the hardware's coarse culling may assume of the stencil test, which only speeds it
    up. The renderer has no ZCull, so the draws' tests give the same pixels without it */
@@ -1580,9 +1649,9 @@ void nvn_CommandBufferRestoreZCullData(CPU* c, u64 cb, u64 address, u64 size) {
     (void)size;
 }
 void nvn_CommandBufferSetPatchSize(CPU* c, u64 cb, i32 size) {
-    (void)c;
-    (void)cb;
-    (void)size;
+    if (size <= 0 || size > 32) return;
+    i32* r = REC(c, cb, OP_PATCH_SIZE, i32, 4);
+    *r = size;
 }
 /* debug markers and groups name the work for NVIDIA's tools */
 void nvn_CommandBufferInsertDebugMarker(CPU* c, u64 cb, u64 text) {
@@ -1638,14 +1707,16 @@ void nvn_CommandBufferWaitSync(CPU* c, u64 cb, u64 sync) {
 /* ============================================================ binds */
 /* the program's stages as they are now: the game may set new shaders in it before it submits */
 void nvn_CommandBufferBindProgram(CPU* c, u64 cb, u64 program, i32 stages) {
-    NvnPBindProgram* r = REC(c, cb, OP_BIND_PROGRAM, NvnPBindProgram, 128);
+    /* an Ounce game's record ends with its task and mesh stages. Another's stops before them, in the 128 bytes the
+       driver writes, so that its records stay in the game's command memory */
+    const int ounce = g_nvn.loader.api >= 231u << 16;
+    NvnPBindProgram* r = (NvnPBindProgram*)(void*)GP(
+        rec(c, cb, OP_BIND_PROGRAM, ounce ? sizeof(NvnPBindProgram) : NVN_PBIND_SWITCH_BYTES, 128));
     const NvnProgram* p = program ? NVN_OBJ(const NvnProgram, program) : NULL;
-    r->stages = (i32)((u32)stages & 0x3f);
-    if (p && (p->magic == NVN_PROGRAM_MAGIC || p->magic == NVN_PROGRAM_AMPERE_MAGIC)) {
-        if (p->magic == NVN_PROGRAM_AMPERE_MAGIC)
-            r->stages = (i32)((u32)r->stages | NVN_BIND_PROGRAM_AMPERE);
+    r->stages = stages;
+    if (p && p->magic == NVN_MAGIC('P', 'R', 'O', 'G')) {
         r->off_a = p->off_a;
-        memcpy(r->st, p->st, sizeof r->st);
+        memcpy(r->st, p->st, (ounce ? NVN_STAGES : NVN_SHADER_STAGE_TASK) * sizeof r->st[0]);
         r->serial = p->serial;
         memcpy(r->block, p->block, sizeof r->block);
         r->sample_shading = p->sample_shading;
@@ -1934,8 +2005,7 @@ void nvn_CommandBufferMultiDrawElementsIndirectCount(CPU* c, u64 cb, i32 prim, i
     d.mdi_stride = (i32)stride;
     memcpy(GP(rec(c, cb, OP_DRAW_IDX, sizeof d, COST_RECORD)), &d, sizeof d);
 }
-void nvn_CommandBufferMultiDrawArraysIndirectCount(CPU* c, u64 cb, i32 prim, u64 ind, u64 count, i32 max,
-                                                   i64 stride) {
+void nvn_CommandBufferMultiDrawArraysIndirectCount(CPU* c, u64 cb, i32 prim, u64 ind, u64 count, i32 max, i64 stride) {
     NvnPDraw d = {0};
     LOG_LIMIT(1, "nvn: the game records indirect multi-draws (MultiDrawArraysIndirectCount)\n");
     if (max <= 0) return;
@@ -1963,6 +2033,22 @@ void nvn_CommandBufferDrawElementsInstanced(CPU* c, u64 cb, i32 prim, i32 type, 
 }
 void nvn_CommandBufferDrawElementsBaseVertex(CPU* c, u64 cb, i32 prim, i32 type, i32 count, u64 ib, i32 base_vertex) {
     draw_idx(c, cb, prim, type, count, ib, base_vertex, 0, 1, 48);
+}
+/* No ray tracing yet: what a game records of its acceleration structures does nothing */
+void nvn_CommandBufferBindAccelerationStructure(CPU* c, u64 cb) {
+    (void)c;
+    (void)cb;
+    LOG_LIMIT(1, "nvn: an acceleration structure bound: no ray tracing yet\n");
+}
+void nvn_CommandBufferBuildAccelerationStructures(CPU* c, u64 cb) {
+    (void)c;
+    (void)cb;
+    LOG_LIMIT(1, "nvn: acceleration structures built: no ray tracing yet\n");
+}
+void nvn_CommandBufferCompactAccelerationStructure(CPU* c, u64 cb) {
+    (void)c;
+    (void)cb;
+    LOG_LIMIT(1, "nvn: an acceleration structure compacted: no ray tracing yet\n");
 }
 /* caller: the game's call site, which names the dispatcher */
 void nvn_CommandBufferDispatchCompute(CPU* c, u64 cb, i32 x, i32 y, i32 z) {
@@ -1998,11 +2084,10 @@ void nvn_CommandBufferDrawTexture(CPU* c, u64 cb, u64 handle, u64 dst, u64 src) 
 }
 /* drawing the vertex count transform feedback captured: nxnative records nothing, and neither does this */
 void nvn_CommandBufferDrawTransformFeedback(CPU* c, u64 cb, i32 prim, u64 control) {
-    (void)c;
-    (void)cb;
-    (void)prim;
-    (void)control;
-    LOG_LIMIT(1, "nvn: nvnCommandBufferDrawTransformFeedback isn't recorded\n");
+    NvnPTfState* r = REC(c, cb, OP_TF_STATE, NvnPTfState, COST_RECORD);
+    r->what = 4;
+    r->prim = prim;
+    r->control = control;
 }
 u64 nvn_CommandBufferGetMemoryCallback(CPU* c, u64 cb) {
     (void)c;

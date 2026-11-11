@@ -10,10 +10,8 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipeline_file.h"
-#if defined(_WIN32)
-#include <io.h> /* _chsize_s */
-#else
-#include <unistd.h> /* getpid, ftruncate */
+#if !defined(_WIN32)
+#include <unistd.h> /* getpid */
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/mman.h> /* posix_madvise */
@@ -101,7 +99,7 @@ static void* pf_check_worker(void* arg) {
 /* the threads that check or unpack a file at once: at most two during background preparation, leaving the guest and
    pipeline workers CPU time */
 static int pf_workers(void) {
-    int ids[8], n = plat_cpus(ids, 8);
+    int n = plat_cpu_count();
     if (n > 8) n = 8;
     if (g_settings.prepare_shaders != 2 && n > 2) n = 2;
     return n;
@@ -175,15 +173,6 @@ static u8* pf_header(const char* key, size_t* size) {
     return h;
 }
 
-/* the file cut to size bytes, through f */
-static int pf_cut(FILE* f, u64 size) {
-#if defined(_WIN32)
-    return _chsize_s(_fileno(f), (long long)size) ? -1 : 0;
-#else
-    return ftruncate(fileno(f), (off_t)size) ? -1 : 0;
-#endif
-}
-
 /* The open unit's records (pf->open to the end, whole records), once they reach PF_UNIT_BYTES: read back, checked,
    packed and written over themselves as one PF_UNIT record, the file cut after it, and the next unit opened there.
    Records that can't be read back or don't come out smaller are left unpacked, and the next unit starts after them; a
@@ -238,7 +227,7 @@ static void pf_pack(PFile* pf) {
         memcpy(rec + 8, &h, 8);
     }
     ok = !fseek(rw, (long)pf->open, SEEK_SET) && fwrite(rec, 1, total, rw) == total && !fflush(rw) &&
-         !pf_cut(rw, pf->open + total);
+         !snx_cut(rw, pf->open + total);
     if (!ok) snx_os_error(why, sizeof why);
     if (fclose(rw) && ok) {
         snx_os_error(why, sizeof why);
@@ -401,6 +390,23 @@ void pf_pipe(PFile* pf, const u64 modules[5], const void* key, u32 keylen) {
     pm_unlock(&pf->lock);
 }
 
+/* in one piece padded to 8: pf_mix takes whole words of each piece, and the key and the program are of any size */
+void pf_cspipe(PFile* pf, const PfCsPipe* c, const u32* cbr, const void* key, const u8* code) {
+    size_t at = sizeof *c + (size_t)c->ncbr * 16, n = (at + (c->nkey + 7u) / 8 * 8 + c->ncode + 7u) & ~(size_t)7;
+    u8* payload = calloc(1, n);
+    const void* piece[1] = {payload};
+    size_t len[1] = {n};
+    u64 check;
+    if (!payload) return;
+    memcpy(payload, c, sizeof *c);
+    memcpy(payload + sizeof *c, cbr, (size_t)c->ncbr * 16);
+    memcpy(payload + at, key, c->nkey);
+    memcpy(payload + at + (c->nkey + 7u) / 8 * 8, code, c->ncode);
+    pm_lock(&pf->lock);
+    pf_append(pf, PF_CSPIPE, piece, len, 1, &check);
+    pm_unlock(&pf->lock);
+    free(payload);
+}
 void pf_shipref(PFile* pf, u64 module, u64 at, u64 check) {
     u64 words[2], c;
     const void* piece[1];
@@ -467,6 +473,10 @@ static int pf_rec_room(PfReader* r) {
     }
     return 0;
 }
+/* a stage a shader record can hold: a draw's, the Ounce's task and mesh stages too (compute pipelines have records of
+   their own, PF_CSPIPE). Only up to the fragment stage, the first task or mesh shader of one game's file ended its
+   reading, and every record after it was dropped: each run made most of its pipelines again */
+static int pf_graphics_stage(u32 stage) { return stage <= ST_MS && stage != ST_CS; }
 /* a pipeline record (len bytes at p) to load when its shaders were all made: 0, or -1 when it isn't one */
 static int pf_pipe_rec(const PfReader* r, const u8* p, u32 len, const PfLoad* load, u32 loaded[2]) {
     PfPipe q;
@@ -490,6 +500,19 @@ static int pf_pipe_rec(const PfReader* r, const u8* p, u32 len, const PfLoad* lo
     }
     return 0;
 }
+/* a compute pipeline record (len bytes at p) handed to load: 0, or -1 when it isn't one */
+static int pf_cspipe_rec(const u8* p, u32 len, const PfLoad* load) {
+    PfCsPipe c;
+    u64 need;
+    if (len < sizeof c) return -1;
+    memcpy(&c, p, sizeof c);
+    need = sizeof c + (u64)c.ncbr * 16 + ((u64)c.nkey + 7) / 8 * 8 + c.ncode;
+    if (need > len || len - need >= 8) return -1;
+    if (load->cspipe)
+        load->cspipe(load->ctx, &c, (const u32*)(const void*)(p + sizeof c), p + sizeof c + (size_t)c.ncbr * 16,
+                     p + sizeof c + (size_t)c.ncbr * 16 + (c.nkey + 7) / 8 * 8);
+    return 0;
+}
 /* a record (type, len bytes at p, its check h) of a file read to load: 0, or -1 when it ends the reading. Called with
    pf->lock */
 static int pf_take(PFile* pf, PfReader* r, u32 type, const u8* p, u32 len, u64 h, const PfLoad* load, u32 loaded[2]) {
@@ -501,7 +524,7 @@ static int pf_take(PFile* pf, PfReader* r, u32 type, const u8* p, u32 len, u64 h
             if (len < sizeof s) return -1;
             memcpy(&s, p, sizeof s);
             need = sizeof s + (u64)s.ncbr * 16 + (u64)s.nspv * 4;
-            if (need > len || len - need >= 8 || s.stage > ST_FS || s.nspv < 5) return -1;
+            if (need > len || len - need >= 8 || !pf_graphics_stage(s.stage) || s.nspv < 5) return -1;
         }
         if (pf_rec_room(r)) return -1;
         /* the reads and the words are 8-byte aligned (a mapping, or malloc'd), past the fixed part's multiple of 8. A
@@ -519,6 +542,7 @@ static int pf_take(PFile* pf, PfReader* r, u32 type, const u8* p, u32 len, u64 h
         return 0;
     }
     if (type == PF_PIPE) return pf_pipe_rec(r, p, len, load, loaded);
+    if (type == PF_CSPIPE) return pf_cspipe_rec(p, len, load);
     return type == PF_SOURCE ? 0 : -1; /* a source matters only to a rebuild (pf_retake) */
 }
 /* pf_take's for a file being rebuilt into a new one of another key, which load->source and load->pipe write to: a
@@ -533,7 +557,7 @@ static int pf_retake(PfReader* r, u32 type, const u8* p, u32 len, u64 h, const P
         if (len < sizeof s) return -1;
         memcpy(&s, p, sizeof s);
         need = sizeof s + (u64)s.ncbr * 16 + s.ncode + (s.flags & PF_SRC_XFB ? sizeof xfb : 0);
-        if (need > len || len - need >= 8 || s.stage > ST_FS || s.ncode % 8) return -1;
+        if (need > len || len - need >= 8 || !pf_graphics_stage(s.stage) || s.ncode % 8) return -1;
         if (s.flags & PF_SRC_XFB) memcpy(&xfb, p + sizeof s + (size_t)s.ncbr * 16 + s.ncode, sizeof xfb);
         r->source = load->source(load->ctx, &s, (const u32*)(const void*)(p + sizeof s),
                                  p + sizeof s + (size_t)s.ncbr * 16, s.flags & PF_SRC_XFB ? &xfb : NULL);
@@ -548,6 +572,7 @@ static int pf_retake(PfReader* r, u32 type, const u8* p, u32 len, u64 h, const P
         r->source = 0;
         return 0;
     }
+    if (type == PF_CSPIPE) return pf_cspipe_rec(p, len, load);
     return type == PF_PIPE ? pf_pipe_rec(r, p, len, load, loaded) : -1;
 }
 /* the unit record at s->at unpacked into s->raw and checked whole, on any thread: its check (unless checked), its
@@ -727,12 +752,20 @@ void pf_open(PFile* pf, const char* path, const char* key, size_t guest, PfLoad*
         if (used < size)
             LOG("vulkan: %s: the records past %lu of its %lu bytes were cut short or changed, and are dropped\n", path,
                 (unsigned long)used, (unsigned long)size);
-    } else if (buf && (old_head = pf_same_guest(buf, size, key, guest)) != 0)
-        LOG("vulkan: %s is of another build or driver: its shaders are translated again and its pipelines made "
+    } else if (buf && (old_head = pf_same_guest(buf, size, key, guest)) != 0) {
+        char diff[768];
+        pf_key_diff(diff, sizeof diff, (const char*)buf + 16, pf_get32(buf + 12), key);
+        LOG("vulkan: %s is of another build or driver (%s): its shaders are translated again and its pipelines made "
             "again\n",
-            path);
-    else if (length > 0)
-        LOG("vulkan: %s is of another build, GPU or driver, or unreadable: started over\n", path);
+            path, diff);
+    } else if (length > 0) {
+        char diff[768];
+        if (buf && size >= 16 && !memcmp(buf, PF_MAGIC, 8) && pf_get32(buf + 12) <= size - 16)
+            pf_key_diff(diff, sizeof diff, (const char*)buf + 16, pf_get32(buf + 12), key);
+        else
+            snprintf(diff, sizeof diff, "%ld bytes without this format's header", length);
+        LOG("vulkan: %s started over: its key differs from this GPU's, driver's and build's (%s)\n", path, diff);
+    }
     if (view.data) {
         /* A repair or rebuild must retain its bytes before truncating the file. The warm path needs none afterwards.
            Unmap before opening for writes, also for Windows, whose read-only mapping excludes write handles. */
@@ -784,6 +817,144 @@ void pf_open(PFile* pf, const char* path, const char* key, size_t guest, PfLoad*
     free(owned);
 }
 
+void pf_driver_tag(char* out, size_t n, u32 driver_id, u32 vendor, u32 device, const char* package) {
+    size_t at;
+    int w = snprintf(out, n, "d%u-%04x-%08x", (unsigned)driver_id, (unsigned)vendor, (unsigned)device);
+    if (w < 0 || (size_t)w >= n || !package || !*package) return;
+    at = (size_t)w;
+    out[at++] = '-';
+    /* a package's folder name as a file name keeps it: any other letter is an underscore */
+    for (; *package && at + 1 < n; package++, at++) {
+        char c = *package;
+        out[at] = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                          c == '-'
+                      ? c
+                      : '_';
+    }
+    out[at] = 0;
+}
+void pf_driver_path(char* out, size_t n, const char* dir, const char* name, const char* tag, const char* ext) {
+    snprintf(out, n, "%s/%s.%s%s", dir, name, tag, ext);
+}
+
+int pf_adopt(const char* path, const char* legacy, u64* bytes, char* why, size_t n) {
+    FILE *in, *out, *there = fopen(path, "rb");
+    char* tmp;
+    char block[1 << 16];
+    size_t got;
+    int ok = 1;
+    *bytes = 0;
+    if (n) why[0] = 0;
+    if (there) {
+        fclose(there);
+        return 0;
+    }
+    in = fopen(legacy, "rb");
+    if (!in) return 0;
+    tmp = snx_format("%s.%u.tmp", path, pf_pid());
+    out = tmp ? fopen(tmp, "wb") : NULL;
+    if (!out) {
+        snx_os_error(why, n);
+        fclose(in);
+        free(tmp);
+        return -1;
+    }
+    while (ok && (got = fread(block, 1, sizeof block, in)) > 0) {
+        ok = fwrite(block, 1, got, out) == got;
+        *bytes += got;
+    }
+    if (ok && ferror(in)) ok = 0;
+    if (!ok) snx_os_error(why, n); /* the failure's reason, before the cleanup's calls */
+    fclose(in);
+    if (fclose(out) && ok) {
+        snx_os_error(why, n);
+        ok = 0;
+    }
+    if (ok && plat_replace_file(tmp, path)) {
+        snx_os_error(why, n);
+        ok = 0;
+    }
+    if (!ok) remove(tmp);
+    free(tmp);
+    return ok ? 1 : -1;
+}
+
+/* a key's fields: name=value words, and the words with no = (the build's name) as one field, "build" */
+typedef struct {
+    char name[24], value[160];
+} PfField;
+static int pf_fields(const char* key, size_t len, PfField* f, int max) {
+    int count = 0, build = -1;
+    size_t at = 0;
+    while (at < len) {
+        size_t end = at, eq = 0;
+        while (end < len && key[end] != ' ') {
+            if (key[end] == '=' && !eq) eq = end;
+            end++;
+        }
+        size_t wlen = end - at;
+        if (wlen && key[end - 1] == ';') wlen--; /* the guest part's end */
+        if (wlen) {
+            if (eq && eq < at + wlen && count < max) {
+                size_t nl = eq - at, vl = at + wlen - eq - 1;
+                snprintf(f[count].name, sizeof f[count].name, "%.*s", (int)nl, key + at);
+                snprintf(f[count].value, sizeof f[count].value, "%.*s", (int)vl, key + eq + 1);
+                count++;
+            } else if (!eq) {
+                if (build < 0 && count < max) {
+                    build = count++;
+                    snprintf(f[build].name, sizeof f[build].name, "build");
+                    f[build].value[0] = 0;
+                }
+                if (build >= 0) {
+                    size_t have = strlen(f[build].value);
+                    snprintf(f[build].value + have, sizeof f[build].value - have, "%s%.*s", have ? " " : "", (int)wlen,
+                             key + at);
+                }
+            }
+        }
+        at = end + 1;
+    }
+    return count;
+}
+/* the field of f (count of them) that is the nth (from 0) of that name, NULL for none: a key names "sizes" twice */
+static const PfField* pf_field(const PfField* f, int count, const char* name, int nth) {
+    for (int k = 0; k < count; k++)
+        if (!strcmp(f[k].name, name) && nth-- == 0) return &f[k];
+    return NULL;
+}
+static int pf_nth(const PfField* f, int i) {
+    int nth = 0;
+    for (int k = 0; k < i; k++) nth += !strcmp(f[k].name, f[i].name);
+    return nth;
+}
+int pf_key_diff(char* out, size_t n, const char* key, size_t len, const char* want) {
+    PfField was[32], now[32];
+    int nw = pf_fields(key, len, was, 32), nn = pf_fields(want, strlen(want), now, 32), count = 0;
+    size_t at = 0;
+    if (n) out[0] = 0;
+    for (int i = 0; i < nw + nn; i++) {
+        const PfField* a = i < nw ? &was[i] : NULL;
+        const PfField* b = i < nw ? NULL : &now[i - nw];
+        const char* name = a ? a->name : b->name;
+        const char *in_file = a ? a->value : NULL, *in_now = b ? b->value : NULL;
+        if (a) {
+            const PfField* other = pf_field(now, nn, name, pf_nth(was, i));
+            in_now = other ? other->value : NULL;
+        }
+        if (b && pf_field(was, nw, name, pf_nth(now, i - nw))) continue; /* compared from the file's side */
+        if (in_file && in_now && !strcmp(in_file, in_now)) continue;
+        count++;
+        if (at + 1 < n) {
+            int w = snprintf(out + at, n - at, "%s%s %s in the file, %s now", at ? "; " : "", name,
+                             in_file ? in_file : "none", in_now ? in_now : "none");
+            at = w < 0 ? n : at + (size_t)w;
+            if (at >= n) at = n - 1;
+        }
+    }
+    return count;
+}
+
 unsigned pf_pid(void) {
 #if defined(_WIN32)
     return (unsigned)GetCurrentProcessId();
@@ -825,8 +996,15 @@ void pf_open_mapped(PFile* pf, const char* path, const char* key, PfEach each, v
             each(ctx, type, d + at + PF_REC, len, at);
             at += PF_REC + len;
         }
-    } else if (size)
-        LOG("vulkan: %s is of another build, GPU or driver: started over\n", path);
+    } else if (size) {
+        char diff[768];
+        const u8* d = pf->view.data;
+        if (size >= 16 && !memcmp(d, PF_MAGIC, 8) && pf_get32(d + 12) <= size - 16)
+            pf_key_diff(diff, sizeof diff, (const char*)d + 16, pf_get32(d + 12), key);
+        else
+            snprintf(diff, sizeof diff, "%llu bytes without this format's header", (unsigned long long)size);
+        LOG("vulkan: %s started over: its key differs from this GPU's, driver's and build's (%s)\n", path, diff);
+    }
     if (!at || at < size) {
         /* started over (its header alone), or rewritten without what a crash cut short: written beside it and moved
            over it, so another run that has it mapped keeps reading the old one */

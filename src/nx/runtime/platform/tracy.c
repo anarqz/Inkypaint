@@ -2,7 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* Tracy client lifetime and emission gate; the client is manual-lifetime. */
 #include "nx/runtime/platform/tracy.h"
-#include "common/filesystem/host.h"
+#include "common/platform/thread.h"
 #include "common/utilities/build_info.h"
 #include "common/utilities/common.h"
 #include "nx/runtime/main.h"
@@ -17,14 +17,16 @@
 
 #if defined(SNX_TRACY)
 #include <SDL3/SDL_process.h>
-/* g_tracy_emit gates the emissions, g_tracy_pending counts them in flight. t_tracy is this thread's: the zones
-   it has open, its zone tick, whether it mirrors a connection, and the name it goes by. */
+/* g_tracy_state is the client's, and the emissions' gate is it being SNX_TRACY_ON; g_tracy_pending counts them in
+   flight. t_tracy is this thread's: the zones it has open, its zone tick, whether it mirrors a connection, and the
+   name it goes by. */
 #define SNX_TRACY_ZONE_MAX 64
 #define SNX_TRACY_POLL     4096
-static int g_tracy_emit;
+#define SNX_TRACY_OFF      0 /* not started */
+#define SNX_TRACY_ON       1
+#define SNX_TRACY_STOPPED  2 /* shut down, for good */
+static int g_tracy_state;
 static int g_tracy_pending;
-static int g_tracy_started;
-static int g_tracy_stopped;
 /* zones wanted deeper than SNX_TRACY_ZONE_MAX: dropped rather than leaked, and counted so a hole in a trace
    where the innermost work should be says it was this */
 static uint32_t g_tracy_dropped;
@@ -227,10 +229,9 @@ static const PmTracy g_pm_tracy_snx = {pm_tracy_make, pm_tracy_free,   pm_tracy_
 static void tracy_start_client(void) {
     char info[512];
     int n;
-    if (__atomic_load_n(&g_tracy_started, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&g_tracy_state, __ATOMIC_ACQUIRE) != SNX_TRACY_OFF) return;
     ___tracy_startup_profiler();
-    __atomic_store_n(&g_tracy_started, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_tracy_emit, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_tracy_state, SNX_TRACY_ON, __ATOMIC_RELEASE);
     pm_tracy_register(&g_pm_tracy_snx); /* safe again: each lock keeps its single context */
     n = snprintf(info, sizeof info, "%s\n%s", snx_build_info(), g_tracy_title);
     __atomic_add_fetch(&g_tracy_pending, 1, __ATOMIC_ACQ_REL);
@@ -282,11 +283,11 @@ static void tracy_capture_connected(void) {
 }
 
 void snx_tracy_capture_now(void) {
-    int status = 0;
+    int status = 0, state;
     tracy_capture_lock();
-    if (__atomic_load_n(&g_tracy_started, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_tracy_emit, __ATOMIC_ACQUIRE))
-        goto out;
-    if (!__atomic_load_n(&g_tracy_started, __ATOMIC_ACQUIRE)) {
+    state = __atomic_load_n(&g_tracy_state, __ATOMIC_ACQUIRE);
+    if (state == SNX_TRACY_STOPPED) goto out;
+    if (state == SNX_TRACY_OFF) {
         tracy_port_setup(1); /* before the client reads it, which is when it starts */
         tracy_start_client();
         if (!tracy_capture_start(SNX_TRACY_NOW_SECONDS, 0)) goto out;
@@ -312,14 +313,14 @@ out:
 
 /* 1 while the client's emissions are allowed: closed before it starts and, again, before it shuts down. tracy_conn
    reads it so TracyCIsConnected is never reached while the client has no data to read (an assert). */
-int snx_tracy_gate_open(void) { return __atomic_load_n(&g_tracy_emit, __ATOMIC_ACQUIRE); }
+int snx_tracy_gate_open(void) { return __atomic_load_n(&g_tracy_state, __ATOMIC_ACQUIRE) == SNX_TRACY_ON; }
 
 int snx_tracy_enter(void) {
-    /* The count comes before the second gate read, and both are sequenced with the store shutdown closes with, so a
-       thread that is about to emit is either counted before shutdown looks or sees the gate closed. */
-    if (!__atomic_load_n(&g_tracy_emit, __ATOMIC_ACQUIRE)) return 0;
+    /* The count comes before the second gate read, and both are sequenced with the exchange shutdown closes it with,
+       so a thread that is about to emit is either counted before shutdown looks or sees the gate closed. */
+    if (__atomic_load_n(&g_tracy_state, __ATOMIC_ACQUIRE) != SNX_TRACY_ON) return 0;
     __atomic_add_fetch(&g_tracy_pending, 1, __ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&g_tracy_emit, __ATOMIC_SEQ_CST)) {
+    if (__atomic_load_n(&g_tracy_state, __ATOMIC_SEQ_CST) != SNX_TRACY_ON) {
         snx_tracy_leave();
         return 0;
     }
@@ -347,7 +348,7 @@ static void tracy_announce(void) {
 TracyCZoneCtx snx_tracy_zone_begin(const struct ___tracy_source_location_data* srcloc) {
     TracyCZoneCtx ctx = {0};
     uint64_t conn;
-    if (!__atomic_load_n(&g_tracy_emit, __ATOMIC_ACQUIRE)) return ctx;
+    if (__atomic_load_n(&g_tracy_state, __ATOMIC_ACQUIRE) != SNX_TRACY_ON) return ctx;
     /* No room to track a deeper zone: drop it rather than leak a begin. */
     if (t_tracy.zone_depth >= SNX_TRACY_ZONE_MAX) {
         __atomic_add_fetch(&g_tracy_dropped, 1, __ATOMIC_RELAXED);
@@ -401,20 +402,33 @@ void snx_tracy_zone_end(TracyCZoneCtx ctx) {
 /* Remembers the name for a later attach, and sends it now when a server can see it. */
 void snx_tracy_thread_name(const char* name) {
     if (!name || !*name) return;
+    snx_thread_name(name); /* the system's name too, as the build without Tracy gives it (tracy.h) */
     snprintf(t_tracy.name, sizeof t_tracy.name, "%s", name);
     if (!snx_tracy_enter()) return;
     if (TracyCIsConnected) TracyCSetThreadName(t_tracy.name);
     snx_tracy_leave();
 }
 
-/* The plots' formats: the byte counts as sizes, the idle mark as steps. */
+/* The plots' formats: the byte counts as sizes, the shares as percent, the idle mark as steps. */
 static void tracy_plots_send(void) {
     static const struct {
         const char* name;
         int type, step, fill;
     } cfg[] = {
-        {"gpu memory", 1, 0, 1},   {"gpu memory budget", 1, 0, 1}, {"texture uploads", 0, 0, 1},
-        {"guest memory", 1, 0, 1}, {"compute cpu reads", 0, 0, 1}, {"gpu idle", 0, 1, 0},
+        {"gpu memory", 1, 0, 1},       {"gpu memory budget", 1, 0, 1},  {"texture uploads", 0, 0, 1},
+        {"guest memory", 1, 0, 1},     {"compute cpu reads", 0, 0, 1},  {"gpu thread idle", 0, 1, 0},
+        {"frame ms", 0, 0, 1},         {"draws", 0, 0, 1},              {"dispatches", 0, 0, 1},
+        {"shaders", 0, 0, 1},          {"host heap", 1, 0, 1},          {"host rss", 1, 0, 1},
+        {"host free", 1, 0, 1},        {"guest cpu", 2, 0, 1},          {"process cpu", 2, 0, 1},
+        {"guest threads", 0, 0, 1},    {"svc/s", 0, 0, 1},              {"svc miss/s", 0, 0, 1},
+        {"nce outcalls/s", 0, 0, 1},   {"nce hooks/s", 0, 0, 1},        {"nce kicks/s", 0, 0, 1},
+        {"guest top thread ms", 0, 0, 1}, {"gpu gap: dispatches", 0, 0, 1}, {"gpu gap: copies", 0, 0, 1},
+        {"gpu gap: barriers", 0, 0, 1}, {"gpu gap: nothing", 0, 0, 1},  {"gpu idle: waited", 0, 0, 1},
+        {"gpu idle: frame", 0, 0, 1},  {"gpu idle: recording", 0, 0, 1}, {"gpu idle: queued", 0, 0, 1},
+        {"gpu busy", 2, 0, 1},         {"gpu submissions/frame", 0, 0, 1},
+        {"submits pending", 0, 0, 1},    {"compute pending", 0, 0, 1},    {"pipelines", 0, 0, 1},
+        {"pipeline make ms", 0, 0, 1},   {"pipeline wait ms", 0, 0, 1},   {"pipeline cache hits", 0, 0, 1},
+        {"io read MB/s", 0, 0, 1},       {"io write MB/s", 0, 0, 1},
     };
     if (!snx_tracy_enter()) return;
     if (TracyCIsConnected)
@@ -535,6 +549,39 @@ void snx_tracy_gpu_calibrate(int64_t gpu_time, int64_t cpu_delta, int ctx) {
     snx_tracy_leave();
 }
 
+/* The caller's anchor: the context announcement's own pair, which a new connection replays. The server
+   measures its GPU delta from that pair and takes the CPU delta from the events the caller sends, so both
+   sides must count from the same point after a reconnect. */
+void snx_tracy_gpu_cal_announce(SnxTracyGpuCal* c, int calibrated, int64_t cpu) {
+    c->calibrated = calibrated;
+    c->cpu_anchor = calibrated ? cpu : 0;
+    c->cpu_prev = c->cpu_anchor;
+}
+
+/* A new connection's server re-anchored at the replayed context's original pair, so the CPU delta is measured
+   from the announcement again. The caller asks at each read-back: the compare is the anchor's, and no caller
+   keeps a connection of its own for it. */
+void snx_tracy_gpu_cal_reconnect(SnxTracyGpuCal* c) {
+    uint64_t conn = snx_tracy_connection_id();
+    if (conn == c->conn) return;
+    c->conn = conn;
+    c->cpu_prev = c->cpu_anchor;
+}
+
+int64_t snx_tracy_gpu_cal_delta(SnxTracyGpuCal* c, int64_t cpu) {
+    int64_t d;
+    if (!c->calibrated) return 0;
+    if (!c->cpu_prev) { /* no anchor was taken: the next pair starts one */
+        c->cpu_prev = cpu;
+        return 0;
+    }
+    d = cpu - c->cpu_prev;
+    /* a clock that does not advance sends none, and keeps the anchor the server still has */
+    if (d <= 0) return 0;
+    c->cpu_prev = cpu;
+    return d;
+}
+
 /* The named locks' events: each PMutex that pm_lock_announce named reports its waits, takes and releases here, and
    the pane shows who held it and who waited how long. The announce goes out even before a server attaches (the
    client defers it); the events are single items and drop when nobody is connected. */
@@ -605,10 +652,11 @@ void snx_tracy_log(int lvl, const char* text) {
 
 void snx_tracy_shutdown(void) {
     u64 until;
-    if (!__atomic_load_n(&g_tracy_started, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&g_tracy_stopped, 1, __ATOMIC_ACQ_REL)) return;
-    /* Close the gate; the store is sequenced with the counts, so a thread that passed it is already counted. */
-    __atomic_store_n(&g_tracy_emit, 0, __ATOMIC_SEQ_CST);
+    int on = SNX_TRACY_ON;
+    /* Close the gate, once and only on a running client; the exchange is sequenced with the counts, so a thread that
+       passed it is already counted. */
+    if (!__atomic_compare_exchange_n(&g_tracy_state, &on, SNX_TRACY_STOPPED, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+        return;
     tracy_sampling_stop();
     /* End this thread's nested zones, each releasing its own count. */
     while (t_tracy.zone_depth > 0) snx_tracy_zone_end(t_tracy.zones[t_tracy.zone_depth - 1]);

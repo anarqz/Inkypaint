@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the ScarletNX contributors
-# Builds the ScarletNX runtime for Linux or FreeBSD, for NetBSD (cross-built, docs/NETBSD.md), for Windows with
+# Builds the ScarletNX runtime for Linux or FreeBSD, for NetBSD (cross-built, docs/hosts/netbsd.md), for Windows with
 # llvm-mingw (natively, or cross-built), or for
-# macOS and iOS with Xcode's Clang (the macos and ios presets, docs/APPLE.md). The
+# macOS and iOS with Xcode's Clang (the macos and ios presets, docs/hosts/apple.md). The
 # game module (<Game>_code.so or .dll) comes from `scarletnx -r`. The
 # third-party libraries are fetched and built with the runtime, see cmake/dependencies.cmake.
 #
@@ -28,6 +28,9 @@ if(NOT CMAKE_C_COMPILER_ID MATCHES "^(Apple)?Clang$" OR NOT CMAKE_CXX_COMPILER_I
                         "(${CMAKE_C_COMPILER}). Use a preset, or -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ "
                         "in a new build folder.")
 endif()
+# ccache or sccache, when installed and not named already: optional, and no build depends on either
+# (cmake/compiler_cache.cmake)
+include(cmake/compiler_cache.cmake)
 # The Apple apps are what `cmake --install` makes (cmake/apple_package.cmake): on macOS the prefix is ScarletNX.app's
 # Contents, the programs in its MacOS/ and share/ beside them; on iOS share/ goes in the app the build makes. Over
 # GNUInstallDirs' defaults, which a build folder configured before keeps in its cache
@@ -39,7 +42,7 @@ endif()
 # the CPU baseline (POWER4 on PowerPC64) and a Linux cross build's target and sysroot, for FFmpeg, OpenSSL and the
 # recompiler's runtime library
 include(cmake/cross.cmake)
-# the iOS and macOS apps' frontend (src/gui/apple.m and dist/apple's Swift, docs/APPLE.md), which the runtime links
+# the iOS and macOS apps' frontend (src/gui/apple.m and dist/apple's Swift, docs/hosts/apple.md), which the runtime links
 # with the menu: the languages are enabled where every target that links them is below
 if(APPLE AND (NOT DEFINED SNX_BUILD_GUI OR SNX_BUILD_GUI))
     enable_language(OBJC)
@@ -66,7 +69,7 @@ endif()
 option(SNX_DEPLOY "Copy the runtime next to every recompiled game in SNX_RECOMPILED_DIR after building" ON)
 set(SNX_RECOMPILED_DIR "" CACHE PATH
     "Folder holding the recompiled games (empty: recompiled/ of the drivers' data folder)")
-# SNX_GAMES_DIR, its name before (docs/DEPRECATIONS.md): taken while SNX_RECOMPILED_DIR is empty, and said
+# SNX_GAMES_DIR, its name before (docs/user/deprecations.md): taken while SNX_RECOMPILED_DIR is empty, and said
 if(DEFINED SNX_GAMES_DIR)
     if(NOT SNX_GAMES_DIR STREQUAL "" AND SNX_RECOMPILED_DIR STREQUAL "")
         message(STATUS "SNX_GAMES_DIR=${SNX_GAMES_DIR} is now SNX_RECOMPILED_DIR=${SNX_GAMES_DIR}")
@@ -76,7 +79,7 @@ if(DEFINED SNX_GAMES_DIR)
     endif()
     unset(SNX_GAMES_DIR CACHE)
 endif()
-# the checkout's games/ was the default while the drivers of a build tree worked in it (docs/DEPRECATIONS.md)
+# the checkout's games/ was the default while the drivers of a build tree worked in it (docs/user/deprecations.md)
 if(SNX_RECOMPILED_DIR STREQUAL "${PROJECT_SOURCE_DIR}/games")
     message(STATUS "SNX_RECOMPILED_DIR=${SNX_RECOMPILED_DIR} was the checkout's games/, an older version's default: "
                    "the data folder's recompiled/ from now on")
@@ -161,7 +164,7 @@ add_subdirectory(src/common)
 if(SNX_BUILD_NX)
     add_subdirectory(src/nx/runtime/driver host-tools)
 endif()
-# The recompiler library (docs/LIBRARY.md) is configured by the NX driver's tree or the GNU ABI runtime's. Without
+# The recompiler library (docs/dev/library.md) is configured by the NX driver's tree or the GNU ABI runtime's. Without
 # either, as a project that only wants the library builds ScarletNX, it is configured here, with LLVM alone
 if(NOT SNX_BUILD_NX AND NOT SNX_BUILD_GNUABI)
     include(cmake/llvm.cmake)
@@ -175,7 +178,8 @@ endif()
 # the program, wherever the build has a driver: it links the drivers' libraries by name, the ones configured below too,
 # by the conditions their folders are configured by here (a build of the host tools has no Vita driver, and with the
 # Switch's tools it stops here)
-if(SNX_BUILD_NX OR SNX_BUILD_3DS OR SNX_BUILD_GNUABI OR SNX_BUILD_AGB OR (SNX_BUILD_VITA AND NOT SNX_TOOLS_ONLY))
+if(SNX_BUILD_NX OR SNX_BUILD_3DS OR SNX_BUILD_GNUABI OR SNX_BUILD_AGB OR SNX_BUILD_ANDROID OR
+   (SNX_BUILD_VITA AND NOT SNX_TOOLS_ONLY))
     add_subdirectory(src/multicall)
 endif()
 if(SNX_TOOLS_ONLY AND SNX_BUILD_NX)
@@ -235,6 +239,9 @@ install(FILES LICENSE DESTINATION ${licenses})
 # FFmpeg's with the change made to it (cmake/ffmpeg-vp9-nvdec.patch), which its LGPL wants carried with the binaries
 install(FILES "${FFmpeg_SOURCE_DIR}/COPYING.LGPLv2.1" "${FFmpeg_SOURCE_DIR}/LICENSE.md" cmake/ffmpeg-vp9-nvdec.patch
         DESTINATION ${licenses}/FFmpeg)
+if(TARGET snx_zlib) # in FFmpeg's PNG decoder and encoder
+    install(FILES "${zlib_SOURCE_DIR}/LICENSE" DESTINATION ${licenses}/zlib)
+endif()
 install(FILES dist/licenses/Noto/OFL.txt DESTINATION ${licenses}/Noto) # the shared fonts' stand-ins (pl.c)
 install(FILES dist/licenses/Montserrat/OFL.txt DESTINATION ${licenses}/Montserrat) # the 3DS shared font's stand-in
 install(FILES dist/licenses/Ryujinx/LICENSE.txt DESTINATION ${licenses}/Ryujinx) # the default Miis (misc.c)

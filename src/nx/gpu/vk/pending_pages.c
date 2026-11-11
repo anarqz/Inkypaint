@@ -4,13 +4,25 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
+#include "common/platform/thread.h" /* PMutex */
+
+/* Changes take g_pend_lk as well as the vk_lock their callers hold: a thread without vk_lock (a change of guest memory
+   that skips the renderer, vk_mem_pending) reads the tables with g_pend_lk held. Reentrant on its thread */
+static PMutex g_pend_lk = PMUTEX_INIT;
+static _Thread_local u32 t_pend_depth;
+void pend_lock(void) {
+    if (!t_pend_depth++) pm_lock(&g_pend_lk);
+}
+void pend_unlock(void) {
+    if (!--t_pend_depth) pm_unlock(&g_pend_lk);
+}
 
 PendPages g_pend_any;
 #define LEAF_PAGES  4096u
 #define TABLE_PAGES ((u64)LEAF_PAGES << 16) /* the pages a table's leaves cover: 2^40 bytes, all of the GPU's */
 struct PendLeaf {
     u32 count[LEAF_PAGES];      /* the results covering each page */
-    u16 group[LEAF_PAGES / 64]; /* each group's pages with a count */
+    u64 group[LEAF_PAGES / 64]; /* one bit for each page with a count */
     u32 pages;                  /* the leaf's pages with a count */
 };
 /* the tables that count guest pages, each listed when it first gains one, for pend_remap to redo their GPU pages; and
@@ -38,16 +50,38 @@ static void leaf_set(PendLeaf** leaf, u64 p, u32 v) {
     before = l->count[i];
     l->count[i] = v;
     if (!before != !v) {
-        int d = v ? 1 : -1;
-        l->group[i / 64] = (u16)(l->group[i / 64] + d);
-        l->pages = (u32)((i64)l->pages + d);
+        u64 bit = 1ull << (i & 63u);
+        if (v)
+            l->group[i / 64] |= bit;
+        else
+            l->group[i / 64] &= ~bit;
+        l->pages = (u32)((i64)l->pages + (v ? 1 : -1));
     }
 }
-/* pages [first, last], below TABLE_PAGES, gain delta each */
+/* pages [first, last], below TABLE_PAGES, gain delta each: a leaf at a time, its counts and their bits in one pass
+   (leaf_set's, a page at a time, looked its leaf up twice a page: a tenth of the GPU thread in one game) */
 static void leaves_add(PendLeaf** leaf, u64 first, u64 last, int delta) {
-    for (u64 p = first; p <= last; p++) leaf_set(leaf, p, (u32)((i64)leaf_count(leaf, p) + delta));
+    if (!delta) return;
+    for (u64 p = first; p <= last;) {
+        const u64 li = p / LEAF_PAGES, end = li * LEAF_PAGES + LEAF_PAGES - 1, stop = last < end ? last : end;
+        PendLeaf* l = leaf[li];
+        if (!l && !(l = leaf[li] = calloc(1, sizeof *l))) fatal("vulkan: out of memory for pending result pages");
+        i64 pages = 0;
+        for (u32 i = (u32)(p % LEAF_PAGES), e = (u32)(stop % LEAF_PAGES); i <= e; i++) {
+            const u32 before = l->count[i], v = (u32)((i64)before + delta);
+            l->count[i] = v;
+            if (!before != !v) {
+                l->group[i / 64] ^= 1ull << (i & 63u);
+                pages += v ? 1 : -1;
+            }
+        }
+        l->pages = (u32)((i64)l->pages + pages);
+        p = stop + 1;
+    }
 }
-/* whether a page of [first, last], below TABLE_PAGES, has a count, skipping leaves and groups that have none */
+/* Whether a page of [first, last], below TABLE_PAGES, has a count. The bitmap answers each group with one load,
+   including partial groups: a sparse group used to scan up to 64 individual counters merely to find no overlap.
+   Counts still retain every reference; only transitions between zero and nonzero change a bit. */
 static int leaves_hit(PendLeaf* const* leaf, u64 first, u64 last) {
     for (u64 p = first; p <= last;) {
         u64 li = p / LEAF_PAGES, leaf_end = (li + 1) * LEAF_PAGES - 1, stop = last < leaf_end ? last : leaf_end;
@@ -56,12 +90,9 @@ static int leaves_hit(PendLeaf* const* leaf, u64 first, u64 last) {
             while (p <= stop) {
                 u32 i = (u32)(p % LEAF_PAGES);
                 u64 gstop = p + (63u - (i & 63u)) < stop ? p + (63u - (i & 63u)) : stop;
-                if (!l->group[i / 64]) {
-                    p = gstop + 1;
-                    continue;
-                }
-                for (; p <= gstop; p++)
-                    if (l->count[p % LEAF_PAGES]) return 1;
+                u64 mask = (~0ull << (i & 63u)) & (~0ull >> (63u - (gstop & 63u)));
+                if (l->group[i / 64] & mask) return 1;
+                p = gstop + 1;
             }
         p = stop + 1;
     }
@@ -130,8 +161,10 @@ static void count_add(PendPages* t, int delta) {
     if (t->also) t->also->adds++;
 }
 void pend_add(PendPages* t, u64 gva, u64 size, int delta) {
+    pend_lock();
     count_add(t, delta);
     each_run(gva, size, add_pages, t, delta);
+    pend_unlock();
 }
 /* whether a guest page of [first, last] has a count: pend_hit's answer before the GPU pages, for gpu_page_check */
 static int hit_pages(void* table, u64 first, u64 last, int delta) {
@@ -157,12 +190,15 @@ static int gpu_ranges(u64 gva, u64 size, u64 r[4]) {
     r[3] = last;
     return first <= last ? 1 : 2;
 }
+/* read by threads with vk_lock and by threads with g_pend_lk, so atomic */
 static int alias_check_on(void) {
-    if (g_pending_pages.check < 0) {
-        g_pending_pages.check = g_settings.gpu_page_check != 0;
-        if (g_pending_pages.check) LOG("vulkan: gpu_page_check=1: pending results are checked through the GMMU too\n");
+    int check = __atomic_load_n(&g_pending_pages.check, __ATOMIC_RELAXED);
+    if (check < 0) {
+        check = g_settings.gpu_page_check != 0;
+        if (__atomic_exchange_n(&g_pending_pages.check, check, __ATOMIC_RELAXED) < 0 && check)
+            LOG("vulkan: gpu_page_check=1: pending results are checked through the GMMU too\n");
     }
-    return g_pending_pages.check;
+    return check;
 }
 int pend_hit(const PendPages* t, u64 gva, u64 size) {
     u64 r[4];
@@ -178,6 +214,13 @@ int pend_hit(const PendPages* t, u64 gva, u64 size) {
     }
     return 0;
 }
+int pend_hit_guest(const PendPages* t, u64 a, u64 size) {
+    if (!t->total || !size) return 0;
+    if (t->overflow) return 1;
+    u64 first = a >> 12, last = (a + size - 1 < a ? ~0ull : a + size - 1) >> 12;
+    if (first >= TABLE_PAGES) return 0;
+    return leaves_hit(t->leaf, first, last < TABLE_PAGES ? last : TABLE_PAGES - 1);
+}
 /* GPU pages from gva on show guest pages from cpu on now: each takes their count */
 static void remap_piece(void* ctx, u64 gva, u64 cpu, u64 n) {
     PendPages* t = ctx;
@@ -192,6 +235,7 @@ void pend_remap(u64 gva, u64 size) {
     int n, i;
     if (!size) return;
     n = gpu_ranges(gva, size, r);
+    pend_lock();
     for (u32 k = 0; k < g_pending_pages.n; k++) {
         PendPages* t = g_pending_pages.table[k];
         if (!t->total) continue; /* no guest page counted, so no GPU page either */
@@ -207,16 +251,20 @@ void pend_remap(u64 gva, u64 size) {
             gmmu_pieces(first << 12, (last - first + 1) << 12, remap_piece, t);
         }
     }
+    pend_unlock();
 }
 void pend_add_pages(PendPages* t, u64 first, u64 last, int delta) {
+    pend_lock();
     count_add(t, delta);
     add_pages(t, first, last, delta);
+    pend_unlock();
 }
 void pend_add_va(PendPages* t, u64 gva, u64 size, int delta) {
+    pend_lock();
     count_add(t, delta);
-    if (!size) return;
-    for (PendPages* u = t; u; u = u->also)
+    for (PendPages* u = t; size && u; u = u->also)
         count_pages(u, gva >> 12, (gva + size - 1 < gva ? ~0ull : gva + size - 1) >> 12, delta);
+    pend_unlock();
 }
 int pend_hit_va(const PendPages* t, u64 gva, u64 size) {
     u64 first = gva >> 12, last = (gva + size - 1 < gva ? ~0ull : gva + size - 1) >> 12;

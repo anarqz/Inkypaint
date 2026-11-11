@@ -24,8 +24,27 @@
 
 static u8 memory[1 << 16];
 u8* g_mem = memory; /* guest address a is memory + a */
-u8* gmem_ptr(u64 gva, u64 size) {
-    return gva <= sizeof memory && size <= sizeof memory - gva ? GP(gva) : NULL;
+u64 mem_mapped_run(u64 address, u64 size) {
+    (void)address;
+    (void)size;
+    abort();
+}
+int gmem_write(u64 address, const void* data, u64 size) {
+    (void)address;
+    (void)data;
+    (void)size;
+    abort();
+}
+void gpu_kick(void) { abort(); }
+void gpu_cpu_signal(void) {}
+/* native memory pools (nvn_object.c's): none here */
+int gsv_native_memory_cpu(u32 memory, u64* cpu, u64* size) {
+    (void)memory, (void)cpu, (void)size;
+    return 0;
+}
+u32 native_video_memory_pitch(u32 memory) {
+    (void)memory;
+    return 0;
 }
 
 /* ---- the driver stub: what it was called with, the sync it saw, and what it answers */
@@ -52,15 +71,13 @@ u64 nvn_loader_run_driver(CPU* c, GuestFn fn, u64 at, u64 a0, u64 a1, u64 a2) {
     return drv.ret;
 }
 u32 nvn_replay_shown_syncpt(void) { return 9; }
-void nvn_replay_event_signaled(void) {}
-u32 nvn_replay_block(u32 id, u32 value) {
-    (void)id;
-    (void)value;
-    return NVN_BLOCKED;
-}
-void nvn_replay_unblock(u32 slot) { (void)slot; }
 
 /* ---- what the file needs of the runtime besides: stubs, none reached by the cases below */
+void nvn_replay_finish_all(void) {}
+void gpu_mem_written_cpu(u64 cpu, u64 size) {
+    (void)cpu;
+    (void)size;
+}
 void logf_(int lvl, const char* fmt, ...) {
     (void)lvl;
     (void)fmt;
@@ -84,6 +101,10 @@ void kthread_unblock(KThread* t) { (void)t; }
 void core_enter(KThread* t) { (void)t; }
 void core_leave(KThread* t) { (void)t; }
 u64 guest_ticks(void) { return 0; }
+u64 guest_gpu_ticks(void) { return 0; }
+const char* g_shader_sm86_dump; /* shader.c's: no dumps */
+int g_ounce;                    /* main.c's: not an Ounce program */
+int g_gob_native;               /* blocklinear.c's: the Maxwell GOB */
 void loader_segments(LoaderSegEach each, void* ctx) {
     (void)each;
     (void)ctx;
@@ -109,6 +130,10 @@ u64 gmmu_space_alloc(u64 size, u64 align) {
     (void)size;
     (void)align;
     return 0;
+}
+void gmem_read_code(u64 gva, void* dst, u64 size) {
+    (void)gva;
+    memset(dst, 0, size);
 }
 void gmmu_space_map(u64 gva, u64 cpu, u64 size) {
     (void)gva;

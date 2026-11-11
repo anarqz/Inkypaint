@@ -7,6 +7,7 @@
    come back. Textures and render targets are each in a list from the least recently used to the most, which the
    caches' eviction takes from (vk_surf_reclaim): idle ones, and more when device memory nears its budget
    (vk_mem_trim, with the budget from gpu/vk/memory.c). */
+#include "nx/gpu/vk/descriptor_objects.h"
 #include "common/utilities/bits.h"
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/resource_stats.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/texture/astc_bc.h"
 #include "nx/gpu/texture/blocklinear.h"
@@ -138,6 +140,28 @@ VkImageAspectFlags vk_aspect(const VkFmt* f) {
     return VK_IMAGE_ASPECT_DEPTH_BIT | (f->stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
 }
 
+static void surf_barrier(VkCommandBuffer cb, const Surf* s, VkPipelineStageFlags2 source_stage,
+                          VkAccessFlags2 source_access, VkImageLayout old_layout, VkPipelineStageFlags2 stage,
+                          VkAccessFlags2 access, VkImageLayout layout) {
+    VkSampleLocationEXT positions[16];
+    VkSampleLocationsInfoEXT locations;
+    VkImageMemoryBarrier2 image = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                                    .pNext = s->sample_locations_compatible && old_layout != VK_IMAGE_LAYOUT_UNDEFINED
+                                                 ? vk_sample_locations_barrier(&s->sample_locations,
+                                                                               vk_surf_samples(s), &locations,
+                                                                               positions)
+                                                 : NULL,
+                                    .srcStageMask = source_stage, .srcAccessMask = source_access,
+                                    .dstStageMask = stage, .dstAccessMask = access,
+                                    .oldLayout = old_layout, .newLayout = layout,
+                                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = s->img,
+                                    .subresourceRange = {vk_aspect(&s->f), 0, VK_REMAINING_MIP_LEVELS, 0,
+                                                         VK_REMAINING_ARRAY_LAYERS}};
+    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                    .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &image};
+    rec_CmdPipelineBarrier2(cb, &dependency);
+}
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {
     int writes = (access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
@@ -152,7 +176,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
            extends that visibility to it */
         if (stage & ~s->stage) {
             vk_render_end();
-            vk_barrier(cb, s->img, vk_aspect(&s->f), s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+            surf_barrier(cb, s, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                        layout, stage, access, layout);
         }
         s->stage |= stage;
@@ -160,7 +184,7 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
         return;
     }
     vk_render_end(); /* no barriers on images inside a rendering pass */
-    vk_barrier(cb, s->img, vk_aspect(&s->f), s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s->access,
+    surf_barrier(cb, s, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s->access,
                s->layout, stage, access, layout);
     s->layout = layout;
     s->stage = stage;
@@ -189,7 +213,7 @@ int vk_rt_same_layout(const Surf* s, u32 w, u32 h, int bl, u32 bh, u32 pitch) {
     return (w * s->f.bpp + 63) / 64 == (s->w * s->f.bpp + 63) / 64 && bl_height(h, bh) == bl_height(s->h, s->bh);
 }
 /* a surface of w by h pixels with the samples of the sample layout msaa (render targets only: textures have one) */
-static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 bh, u32 pitch, int is_rt, u32 layers,
+static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 bh, u32 pitch, int is_rt, u32 layers,
                          u32 msaa) {
     Surf* s = calloc(1, sizeof *s);
     if (!s) return NULL;
@@ -216,22 +240,44 @@ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 b
     if (is_rt) usage |= f.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     /* the draws rendering to a color target can sample it, in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL (gpu/vk/render.c) */
     if (is_rt && !f.depth && g_vk.has_feedback) usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    /* sRGB has no storage-image format: the ordered blend shader writes the same bytes through a view of the linear
+       twin, which EXTENDED_USAGE allows on an image that stays sRGB. The image's own format must stay the target's:
+       vkCmdBlitImage converts by it, so a linear image blitted to an sRGB one (the presentation's swapchain) is
+       encoded twice and comes out washed out */
+    VkFormat storage_format = vk_srgb_as(f.vk, 0);
+    VkImageCreateFlags flags = 0;
     VkFormatProperties format_props;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f.vk, &format_props);
-    /* storage images of several samples are an optional feature compute and draws don't use: none */
-    if (!msaa && (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
-        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        s->storage_capable = 1;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, storage_format, &format_props);
+    if ((!msaa || g_vk.feat.shaderStorageImageMultisample) &&
+        (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        VkImageCreateFlags storage_flags =
+            storage_format != f.vk ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0;
+        VkImageFormatProperties image_props;
+        if (vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, f.vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                     usage | VK_IMAGE_USAGE_STORAGE_BIT, storage_flags,
+                                                     &image_props) == VK_SUCCESS) {
+            usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+            flags |= storage_flags;
+            s->storage_capable = 1;
+        }
     }
     /* a multisampled color image's samples move to and from guest memory through views of their raw bytes
        (gpu/vk/msaa.c), when the device renders and samples those with its samples */
     VkFormat raw = VK_FORMAT_UNDEFINED;
-    VkImageCreateFlags flags = 0;
     if (msaa && !f.depth) {
         raw = vk_raw_format(f.bpp);
         VkImageUsageFlags moves = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (raw && !vk_ms_supported(raw, moves, 0, msaa)) raw = VK_FORMAT_UNDEFINED;
-        if (raw && raw != f.vk) flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if (raw && raw != f.vk) flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    }
+    if (f.depth && g_vk.sample_locations.available && g_vk.props.limits.standardSampleLocations &&
+        ds_msaa_samples(msaa) <= 16)
+        flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
+    if (msaa && s->storage_capable && !vk_ms_supported(f.vk, usage, flags, msaa)) {
+        /* Optional storage support must not remove an otherwise supported ordinary render target. */
+        usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+        flags &= ~VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        s->storage_capable = 0;
     }
     if (msaa && !vk_ms_supported(f.vk, usage, flags, msaa)) {
         LOG_LIMIT(4, "vulkan: the GPU makes no %u-sample images of format %d: the target isn't drawn\n",
@@ -243,6 +289,7 @@ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 b
     s->ms_raw = msaa && (raw || f.vk == VK_FORMAT_D32_SFLOAT || f.vk == VK_FORMAT_D16_UNORM);
     s->type = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
     VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .flags = flags,
                             .imageType = VK_IMAGE_TYPE_2D,
                             .format = f.vk,
                             .extent = {s->sw, s->sh, 1},
@@ -254,6 +301,8 @@ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 b
                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VkViewFormats vf; /* sRGB and linear views, and the raw one */
+    s->sample_locations_compatible = (ii.flags & VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT) != 0;
+    if (s->sample_locations_compatible) s->sample_locations = vk_sample_locations_standard(vk_surf_samples(s));
     vk_view_formats(&ii, &vf, raw);
     /* a scaled target can pass the allocation cap (4x of 4K is 506 MiB in RGBA8). Room is made for it under the
        budget: the caller holds only surfaces it used this present, which stay */
@@ -266,12 +315,22 @@ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 b
                                 .viewType = s->type,
                                 .format = f.vk,
                                 .subresourceRange = {vk_aspect(&f), 0, 1, 0, layers}};
-    VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &s->att));
+    VkImageViewUsageCreateInfo view_usage = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+                                            .usage = usage & ~VK_IMAGE_USAGE_STORAGE_BIT};
+    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && storage_format != f.vk) vi.pNext = &view_usage;
+    VK_OK(vk_image_view_create(g_vk.dev, &vi, NULL, &s->att));
     u32 k = hkey(gva);
     s->next = g_surfh[k];
     g_surfh[k] = s;
     surf_changed(gva);
     if (is_rt) lru_add(s, VK_LRU_RT);
+    return s;
+}
+static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 bh, u32 pitch, int is_rt, u32 layers,
+                         u32 msaa) {
+    VkResourceScope scope = vk_resource_begin();
+    Surf* s = surf_create_(gva, w, h, f, fkey, bl, bh, pitch, is_rt, layers, msaa);
+    vk_resource_end(VK_RESOURCE_SURFACE_CREATE, scope);
     return s;
 }
 
@@ -293,7 +352,7 @@ VkImageView vk_rt_attachment(Surf* s, int srgb_write) {
                                     .viewType = s->type,
                                     .format = linear,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, s->layers}};
-        VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &s->att_linear));
+        VK_OK(vk_image_view_create(g_vk.dev, &vi, NULL, &s->att_linear));
     }
     return s->att_linear;
 }
@@ -461,7 +520,7 @@ static void scale_blit(VkCommandBuffer cb, VkImage src, u32 sw, u32 sh, u32 src_
                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, dst_layer, 1},
                      .dstOffsets = {{0, 0, 0}, {(i32)dw, (i32)dh, 1}}};
     rec_CmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
-                   is_int ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+                     is_int ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
 }
 
 /* the guest bytes of a render target: block linear, or pitch linear (its last row ends after the row's bytes, not
@@ -570,6 +629,13 @@ static void run_take(void* user, u64 at, u8* host, u64 n) {
     (void)at;
     if (vk_written_since(host, n, 0) >= 0) *(int*)user = 1;
 }
+/* a run's hot pages protected again, once its writes were taken in (vk_ww_cool): from the baseline after, a page
+   reported written was written */
+static void run_cool(void* user, u64 at, u8* host, u64 n) {
+    (void)user;
+    (void)at;
+    vk_ww_cool(host, n);
+}
 /* s's image and guest memory agree as of now, or the image replaced all of memory: the CPU's writes from now on are
    newer than its pixels (mem_wseen). 0 without write tracking. The writes before now are taken in first, so they
    don't count as later ones */
@@ -577,6 +643,7 @@ static void mem_baseline(Surf* s) {
     u64 size = rt_bytes(s);
     int tracked = 0;
     if (!(s->gva >> 63) && size) span_runs(s->gva, size, run_take, &tracked);
+    if (tracked) span_runs(s->gva, size, run_cool, NULL);
     s->mem_wseen = tracked ? vk_ww_now() : 0;
 }
 static void rt_loaded(Surf* s) {
@@ -597,7 +664,61 @@ static VkBlMove rt_bl_move(const Surf* s, u32 pitch) {
     }
     return m;
 }
-/* a block linear target loaded: its guest bytes staged as they are, from where they are, and deswizzled on the GPU */
+/* a block linear target's load that found no buffer (what) of bytes for its rows from y of a layer: 0 */
+static int load_fail(const Surf* s, u32 layer, u32 y, const char* what, u64 bytes) {
+    LOG_LIMIT(4,
+              "vulkan: a target at %llx found no %s of %llu bytes for its rows from %u of layer %u: memory's pixels "
+              "there don't reach its image\n",
+              (unsigned long long)s->gva, what, (unsigned long long)bytes, y, layer);
+    return 0;
+}
+/* rows [y, y + n) of a layer of an unscaled single-sampled target, in rows of pitch bytes from the start of buf,
+   copied into its image */
+static void rt_load_rows(VkCommandBuffer cb, Surf* s, VkBuffer buf, u32 pitch, u32 layer, u32 y, u32 n) {
+    VkBufferImageCopy c = {.bufferRowLength = pitch / s->f.bpp,
+                           .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1},
+                           .imageOffset = {0, (i32)y, 0},
+                           .imageExtent = {s->w, n, 1}};
+    vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    rec_CmdCopyBufferToImage(cb, buf, s->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+}
+/* s's layers a band of rows at a time, as flush_parts reads them back: whole rows of blocks, VK_PART_SHARE of the cap
+   at most (a row of blocks at least), as the scratch buffer stays as big as the most asked of it. Each band is staged
+   from where it lies and deswizzled into the start of the scratch buffer: the barrier before its move orders the copy
+   of the band before out of there */
+static int load_bands(Surf* s, u32 pitch) {
+    u32 h = guest_h(s), band = 8u << bl_height(h, s->bh);
+    u32 rows = (u32)(g_vk.alloc_cap / VK_PART_SHARE / pitch) / band * band;
+    if (!rows) rows = band;
+    for (u32 l = 0; l < s->layers; l++)
+        for (u32 y = 0; y < h; y += rows) {
+            VkBlMove m = rt_bl_move(s, pitch);
+            VkBuffer staged, scratch;
+            u64 lo, hi, off, cap;
+            m.y0 = y;
+            m.rows = h - y < rows ? h - y : rows;
+            vk_bl_range(&m, &lo, &hi);
+            u64 from = s->gva + (u64)l * s->layer_size + lo;
+            u8* p = vk_stage_guest_input(from, hi - lo, hi - lo, &staged, &off);
+            if (!p) return load_fail(s, l, y, "staging", hi - lo);
+            vk_guest_read(from, hi - lo, p, staged, off);
+            /* after the read, which may land GPU results and submit: the command buffer, and the scratch buffer if
+               they grew it, are the ones from then */
+            VkCommandBuffer cb = vk_cmd();
+            if (!(scratch = vk_bl_scratch((u64)m.rows * pitch, &cap)))
+                return load_fail(s, l, y, "scratch buffer", (u64)m.rows * pitch);
+            vk_bl_barrier(cb, 1);
+            if (!vk_bl_move(cb, &m, 0, staged, off, scratch, 0)) return 0; /* said there */
+            vk_bl_barrier(cb, 0);
+            rt_load_rows(cb, s, scratch, pitch, l, y, m.rows);
+        }
+    return 1;
+}
+/* a block linear target loaded: its guest bytes staged as they are, from where they are, and deswizzled on the GPU.
+   One whose rows need more than VK_PART_SHARE of the cap goes in bands (load_bands); a multisampled one goes whole,
+   its layers drawn from the guest's layout of them (vk_ms_pack), and so do a scaled one, blitted from an unscaled
+   image, and a volume, its slices one move */
 static int surf_load_bl(Surf* s) {
     u64 sz = rt_bytes(s);
     u32 pitch = (guest_w(s) * s->f.bpp + 15) & ~15u, moves = s->volume ? 1 : s->layers, h = guest_h(s);
@@ -606,8 +727,11 @@ static int surf_load_bl(Surf* s) {
     VkBuffer staged, scratch;
     u64 off;
     vk_render_end();
-    u8* p = vk_stage(sz, vk_stage_align(), &staged, &off);
-    if (!p || !(scratch = vk_bl_scratch(lin, &cap))) return 0;
+    if (lin > g_vk.alloc_cap / VK_PART_SHARE && !s->msaa && s->sw == s->w && s->sh == s->h && !surf_volume(s))
+        return load_bands(s, pitch);
+    u8* p = vk_stage_guest_input(s->gva, sz, sz, &staged, &off);
+    if (!p) return load_fail(s, 0, 0, "staging", sz);
+    if (!(scratch = vk_bl_scratch(lin, &cap))) return load_fail(s, 0, 0, "scratch buffer", lin);
     vk_guest_read(s->gva, sz, p, staged, off); /* what the GPU holds of it copied on the GPU */
     VkCommandBuffer cb = vk_cmd();
     vk_bl_barrier(cb, 1);
@@ -652,7 +776,7 @@ static int surf_load_pitch(Surf* s) {
     VkBuffer buf;
     u64 off;
     vk_render_end();
-    u8* p = vk_stage(as_is ? sz : row * gh * s->layers, vk_stage_align(), &buf, &off);
+    u8* p = vk_stage_guest_input(s->gva, sz, as_is ? sz : row * gh * s->layers, &buf, &off);
     if (!p) return 0;
     if (as_is)
         vk_guest_read(s->gva, sz, p, buf, off);
@@ -667,7 +791,7 @@ static int surf_load_pitch(Surf* s) {
 }
 int vk_ms_load(Surf* s) { return vk_ms_moves(s) && (s->bl ? surf_load_bl(s) : surf_load_pitch(s)); }
 
-void vk_rt_reload(u64 gva) {
+static void rt_reload(u64 gva) {
     Surf* s = vk_rt_find(gva);
     if (!s) return;
     vk_surf_wrote(s); /* the copies of it (crops) are out of date */
@@ -682,7 +806,20 @@ void vk_rt_reload(u64 gva) {
         vk_surf_relist(s);
         return;
     }
-    if (s->bl ? surf_load_bl(s) : surf_load_pitch(s)) rt_loaded(s);
+    if (s->bl ? surf_load_bl(s) : surf_load_pitch(s)) {
+        rt_loaded(s);
+        return;
+    }
+    /* a load that failed left the image behind memory (its old pixels, or some bands of the new ones): undefined
+       until it is drawn to again, as above, so it is never written back over memory */
+    s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    s->draw_wseen = 0;
+    vk_surf_relist(s);
+}
+void vk_rt_reload(u64 gva) {
+    VkResourceScope scope = vk_resource_begin();
+    rt_reload(gva);
+    vk_resource_end(VK_RESOURCE_RT_RELOAD, scope);
 }
 
 /* a depth target whose Vulkan format holds the guest's bytes (Z32F as D32_SFLOAT, Z16 as D16_UNORM): its depth
@@ -706,36 +843,46 @@ static u64 flush_bytes(const Surf* s) {
     if (s->mem_wgen == s->wgen || !moves_scaled(s)) return 0;
     return s->bl ? rt_bytes(s) : (u64)guest_w(s) * s->f.bpp * guest_h(s) * s->layers;
 }
-/* s's pixels copied into buf at at, in rows of pitch bytes, a layer (or a 3D image's slice) after another, at the
-   guest's size */
-static void flush_copy(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, u32 pitch) {
-    u64 slice = (u64)pitch * guest_h(s);
+/* What a readback copies: rows [y, y + rows) of layers [layer, layer + layers), at the guest's size. A target over
+   one allocation goes in parts (flush_parts), else all of it in one */
+typedef struct {
+    u32 layer, layers, y, rows;
+} FlushPart;
+static FlushPart flush_whole(const Surf* s) {
+    FlushPart w = {0, s->layers, 0, guest_h(s)};
+    return w;
+}
+/* part's pixels of s copied into buf at at, in rows of pitch bytes, a layer (or a 3D image's slice) after another. A
+   packed depth layer goes whole (flush_parts gives it whole rows) */
+static void flush_copy(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, u32 pitch, const FlushPart* part) {
+    u64 slice = (u64)pitch * part->rows;
     u32 depth = s->type == VK_IMAGE_VIEW_TYPE_3D ? s->depth3d : 1; /* a 3D image's slices in one copy */
-    if (s->msaa) { /* the samples drawn into the guest's layout of them a layer at a time, and copied from there */
-        for (u32 layer = 0; layer < s->layers; layer++) {
-            VkImage grid = vk_ms_unpack(cb, s, layer);
+    if (s->msaa) { /* the part's samples drawn into the guest's layout of them a layer at a time, copied from there */
+        for (u32 layer = part->layer; layer < part->layer + part->layers; layer++) {
+            VkImage grid = vk_ms_unpack(cb, s, layer, part->y, part->rows);
             if (!grid) continue;
             VkBufferImageCopy c = {
-                .bufferOffset = at + (u64)layer * slice,
+                .bufferOffset = at + (u64)(layer - part->layer) * slice,
                 .bufferRowLength = pitch / s->f.bpp,
                 .imageSubresource = {s->f.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                .imageExtent = {guest_w(s), guest_h(s), 1}};
+                .imageExtent = {guest_w(s), part->rows, 1}};
             rec_CmdCopyImageToBuffer(cb, grid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
         }
         return;
     }
     vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    for (u32 layer = 0; layer < s->layers; layer++) {
+    for (u32 layer = part->layer; layer < part->layer + part->layers; layer++) {
         if (depth_packs(s)) { /* flush_bytes took it: it packs */
-            vk_depth_pack(cb, s, layer, buf, at + (u64)layer * slice, pitch);
+            vk_depth_pack(cb, s, layer, buf, at + (u64)(layer - part->layer) * slice, pitch);
             continue;
         }
         VkBufferImageCopy c = {
-            .bufferOffset = at + (u64)layer * slice,
+            .bufferOffset = at + (u64)(layer - part->layer) * slice,
             .bufferRowLength = pitch / s->f.bpp,
             .imageSubresource = {s->f.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1},
-            .imageExtent = {s->w, s->h, depth}};
+            .imageOffset = {0, (i32)part->y, 0},
+            .imageExtent = {s->w, part->rows, depth}};
         VmaAllocation tm;
         VkImage t = s->sw == s->w && s->sh == s->h ? VK_NULL_HANDLE : vk_unscaled_image(s, 1, &tm);
         if (!t)
@@ -754,24 +901,58 @@ static void flush_copy(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, u32 pi
         }
     }
 }
-/* s's pixels into buf at at as flush_bytes says: tightly packed rows, or the guest's block linear layout, the image
-   copied into the scratch buffer and swizzled from there into buf. 0 when that can't be done */
-static int flush_record(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at) {
-    u32 row = guest_w(s) * s->f.bpp, h = guest_h(s);
-    if (!s->bl) {
-        flush_copy(cb, s, buf, at, row);
-        return 1;
-    }
-    u32 pitch = (row + 15) & ~15u, moves = surf_volume(s) ? 1 : s->layers;
-    u64 cap;
+/* part of a block linear target's pixels into buf at at in the guest's layout: the image copied into the scratch
+   buffer and swizzled from there into buf, a layer at layer_size from the last (a band of rows: its rows of blocks,
+   from the first, vk_bl_range). 0 when that can't be done (said) */
+static int flush_swizzle(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, const FlushPart* part) {
+    u32 pitch = (guest_w(s) * s->f.bpp + 15) & ~15u, moves = surf_volume(s) ? 1 : part->layers;
+    u64 cap, need = (u64)pitch * part->rows * (surf_volume(s) ? surf_slices(s) : part->layers);
     VkBlMove m = rt_bl_move(s, pitch);
-    VkBuffer scratch = vk_bl_scratch((u64)pitch * h * surf_slices(s), &cap);
-    if (!scratch) return 0;
-    flush_copy(cb, s, scratch, 0, pitch);
+    m.y0 = part->y;
+    m.rows = part->rows;
+    VkBuffer scratch = vk_bl_scratch(need, &cap);
+    if (!scratch) {
+        LOG_LIMIT(4, "vulkan: a target at %llx found no scratch buffer of %llu bytes for its readback: nothing lands\n",
+                  (unsigned long long)s->gva, (unsigned long long)need);
+        return 0;
+    }
+    flush_copy(cb, s, scratch, 0, pitch, part);
     vk_bl_barrier(cb, 1);
     for (u32 i = 0; i < moves; i++)
-        if (!vk_bl_move(cb, &m, 1, buf, at + (u64)i * s->layer_size, scratch, (u64)i * pitch * h)) return 0;
+        if (!vk_bl_move(cb, &m, 1, buf, at + (u64)i * s->layer_size, scratch, (u64)i * pitch * part->rows)) return 0;
     vk_bl_barrier(cb, 0);
+    return 1;
+}
+/* part of s's pixels into buf at at as flush_bytes says: tightly packed rows, or the guest's block linear layout
+   (flush_swizzle). Rows that need more than VK_PART_SHARE of the cap in scratch go a layer's band at a time, as the
+   scratch buffer stays as big as the most asked of it: whole rows of blocks, each band's bytes where the part's layout
+   has them, the next band's copy into the scratch buffer after the moves out of it (vk_bl_barrier). A volume and a
+   packed depth layer go whole, as flush_parts takes them, and a scaled target too: each band would blit its layer */
+static int flush_record(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, const FlushPart* part) {
+    u32 row = guest_w(s) * s->f.bpp, pitch = (row + 15) & ~15u;
+    u64 limit = g_vk.alloc_cap / VK_PART_SHARE, first, lo, hi;
+    if (!s->bl) {
+        flush_copy(cb, s, buf, at, row, part);
+        return 1;
+    }
+    if ((u64)pitch * part->rows * part->layers <= limit || surf_volume(s) || depth_packs(s) ||
+        (!s->msaa && (s->sw != s->w || s->sh != s->h)))
+        return flush_swizzle(cb, s, buf, at, part);
+    u32 band = 8u << bl_height(guest_h(s), s->bh), rows = (u32)(limit / pitch) / band * band,
+        end = part->y + part->rows;
+    VkBlMove m = rt_bl_move(s, pitch);
+    if (!rows) rows = band;
+    m.y0 = part->y;
+    m.rows = part->rows;
+    vk_bl_range(&m, &first, &hi); /* the part's bytes in buf start at its first row of blocks */
+    for (u32 i = 0; i < part->layers; i++)
+        for (u32 y = part->y; y < end; y += rows) {
+            FlushPart b = {part->layer + i, 1, y, end - y < rows ? end - y : rows};
+            m.y0 = y;
+            m.rows = b.rows;
+            vk_bl_range(&m, &lo, &hi);
+            if (!flush_swizzle(cb, s, buf, at + (u64)i * s->layer_size + (lo - first), &b)) return 0;
+        }
     return 1;
 }
 /* the copies recorded so far done, and their bytes readable by the host */
@@ -840,6 +1021,7 @@ static void flush_rebase(Surf* s, u64 size, int kept, u64 gw0) {
     }
     s->gw = gpu_mem_generation();
     span_runs(s->gva, size, run_take, &tracked);
+    if (tracked) span_runs(s->gva, size, run_cool, NULL);
     if (s->draw_wseen && tracked) s->draw_wseen = vk_ww_now();
     s->mem_wseen = tracked ? vk_ww_now() : 0;
 }
@@ -860,19 +1042,69 @@ static void flush_note_landed(u64 gva, u64 from, u64 to) {
     if (to > from && mirror) span_runs(lo, hi - lo, run_landed, mirror);
 }
 static u32 rt_pending_over(u64 gva, u64 size, Surf** local, u32 nlocal, Surf*** out);
+typedef struct {
+    Surf** surfaces;
+    u32 count, capacity;
+} RtPendingList;
+
+/* Collect under the GMMU alias lock, then flush after it is released. A flush
+   writes guest memory and asks the alias index about those writes itself. */
+static void rt_pending_alias(void* ctx, u64 gva, u64 size) {
+    RtPendingList* pending = ctx;
+    Surf *local[16], **list;
+    u32 count;
+    if (!pend_hit_va(&g_rt_pages, gva, size)) return;
+    count = rt_pending_over(gva, size, local, 16, &list);
+    for (u32 i = 0; i < count; i++) {
+        Surf* s = list[i];
+        u32 at = 0;
+        while (at < pending->count && pending->surfaces[at]->wseq < s->wseq) at++;
+        if (at < pending->count && pending->surfaces[at] == s) continue;
+        if (pending->count == pending->capacity) {
+            u32 capacity = pending->capacity * 2;
+            if (capacity < pending->capacity || (u64)capacity > SIZE_MAX / sizeof *pending->surfaces)
+                fatal("Too many render target aliases");
+            Surf** grown = malloc((size_t)capacity * sizeof *grown);
+            if (!grown) fatal("Out of memory collecting render target aliases");
+            memcpy(grown, pending->surfaces, (size_t)pending->count * sizeof *grown);
+            if (pending->capacity > 16) free(pending->surfaces);
+            pending->surfaces = grown;
+            pending->capacity = capacity;
+        }
+        memmove(pending->surfaces + at + 1, pending->surfaces + at,
+                (size_t)(pending->count - at) * sizeof *pending->surfaces);
+        pending->surfaces[at] = s;
+        pending->count++;
+    }
+    if (list != local) free(list);
+}
 /* The targets over s's bytes whose images are newer than s's and newer than memory, with nothing written under them
    since they last matched it: s's landing goes under them, as rt_flush_older leaves them pending on top, so it is no
-   write of theirs: loading memory there would drop their pixels for bytes that never held them. In local while it
-   holds nlocal, else in a list the caller frees */
+   write of theirs: loading memory there would drop their pixels for bytes that never held them. Those at other GPU
+   addresses showing the same guest memory too: one game maps one physical pool through several virtual pools, and
+   its cutscenes' post-processing draws its targets through one of them over the bytes of the shadow map drawn
+   earlier through another. Landing that shadow map late (under a compute program's result published over the same
+   bytes) left the newer target looking written, and its next use loaded the old bytes over its pixels: a cutscene's
+   whole frame showed pieces of old frames. In local (nlocal of 16) while it holds them, else in a list the caller
+   frees */
 static u32 rt_newer_over(const Surf* s, u64 size, Surf** local, u32 nlocal, Surf*** out) {
-    u32 n, k = 0;
+    RtPendingList pending = {local, 0, nlocal};
+    u32 k = 0;
     *out = local;
-    if ((s->gva >> 63) || !size || !pend_hit_va(&g_rt_pages, s->gva, size)) return 0;
-    n = rt_pending_over(s->gva, size, local, nlocal, out);
-    for (u32 i = 0; i < n; i++) {
-        Surf* t = (*out)[i];
-        if (t != s && t->wseq > s->wseq && !gpu_mem_dirty_since(t->gw, t->gva, rt_bytes(t))) (*out)[k++] = t;
+    if ((s->gva >> 63) || !size) return 0;
+    for (u64 off = 0; off < size;) { /* each run of guest memory s's addresses show, and every address showing it */
+        u64 cpu = 0, n = gmmu_run(s->gva + off, size - off, &cpu);
+        if (n)
+            gmmu_aliases(cpu, n, rt_pending_alias, &pending);
+        else if ((n = 0x1000 - ((s->gva + off) & 0xfff)) > size - off)
+            n = size - off;
+        off += n;
     }
+    for (u32 i = 0; i < pending.count; i++) {
+        Surf* t = pending.surfaces[i];
+        if (t != s && t->wseq > s->wseq && !gpu_mem_dirty_since(t->gw, t->gva, rt_bytes(t))) pending.surfaces[k++] = t;
+    }
+    *out = pending.surfaces;
     return k;
 }
 /* s's pixels, read back to p as of its write generation wgen, into guest memory in its layout (or over original, a
@@ -895,13 +1127,12 @@ static void flush_land(Surf* s, const u8* p, const u8* original, u64 wgen, u8** 
         dst = tmp;
     }
     if (s->bl && surf_volume(s))
-        bl_land(dst, p, (u32)row, gh, surf_slices(s), bl_height(gh, s->bh), s->bd, g_gpu.gob_switch2);
+        bl_land(dst, p, (u32)row, gh, surf_slices(s), bl_height(gh, s->bh), s->bd);
     else
         for (u32 layer = 0; layer < s->layers; layer++) {
             u8* layer_dst = dst + (u64)layer * s->layer_size;
             if (s->bl)
-                bl_land(layer_dst, p + (u64)layer * s->layer_size, (u32)row, gh, 1, bl_height(gh, s->bh), 0,
-                        g_gpu.gob_switch2);
+                bl_land(layer_dst, p + (u64)layer * s->layer_size, (u32)row, gh, 1, bl_height(gh, s->bh), 0);
             else
                 for (u32 y = 0; y < gh; y++)
                     memcpy(layer_dst + (u64)y * s->pitch, p + (u64)layer * slice + y * row, row);
@@ -1013,16 +1244,91 @@ static void rt_flush_older(const Surf* s) {
     for (i = 0; i < n && list[i]->wseq < s->wseq; i++) surf_flush(list[i], NULL);
     if (list != local) free(list);
 }
+/* part of s's pixels read back, bytes of them, to to */
+static int flush_part(Surf* s, const FlushPart* part, u8* to, u64 bytes) {
+    VkBuffer buf;
+    const u8* p = vk_readback_buffer(bytes, &buf);
+    if (!p) {
+        LOG_LIMIT(4, "vulkan: a target at %llx found no readback buffer of %llu bytes: nothing lands\n",
+                  (unsigned long long)s->gva, (unsigned long long)bytes);
+        return 0;
+    }
+    VkCommandBuffer cb = vk_cmd();
+    if (!flush_record(cb, s, buf, 0, part)) return 0;
+    flush_wait(cb);
+    memcpy(to, p, bytes);
+    return 1;
+}
+/* s's pixels, size bytes of them, when they are more than one allocation may be: read back a part at a time into one
+   host buffer, which lands as one. A part is whole layers, or a layer's band of rows (block linear: whole rows of
+   blocks) when one is more than VK_PART_SHARE of the cap. A 3D image goes whole, and a packed depth layer too */
+static void flush_parts(Surf* s, u64 size, const u8* original) {
+    u64 limit = g_vk.alloc_cap / VK_PART_SHARE;
+    u32 h = guest_h(s), row = guest_w(s) * s->f.bpp, pitch = (row + 15) & ~15u;
+    /* a layer's bytes as flush_land takes them: block linear layers layer_size apart, pitch linear rows packed */
+    u64 layer = !s->bl ? (u64)row * h : s->layers > 1 ? s->layer_size : rt_layer_bytes(s);
+    u64 per = layer <= limit ? limit / layer : 0;
+    u32 band = s->bl ? 8u << bl_height(h, s->bh) : 1, rows = (u32)(limit / (s->bl ? pitch : row)) / band * band;
+    if (!rows && (u64)band * pitch <= g_vk.alloc_cap) rows = band; /* a row of blocks is the least a band takes */
+    if (surf_volume(s) || (!per && (depth_packs(s) || !rows))) {
+        LOG_LIMIT(4,
+                  "vulkan: a target at %llx of %llu bytes, %llu a layer, is more than an allocation may be (%llu) and "
+                  "does not go in parts: nothing lands\n",
+                  (unsigned long long)s->gva, (unsigned long long)size, (unsigned long long)layer,
+                  (unsigned long long)g_vk.alloc_cap);
+        return;
+    }
+    u8* all = (u8*)malloc(size);
+    if (!all) {
+        LOG_LIMIT(4, "vulkan: a target at %llx found no %llu bytes of host memory for its readback: nothing lands\n",
+                  (unsigned long long)s->gva, (unsigned long long)size);
+        return;
+    }
+    int ok = 1;
+    for (u32 l = 0; ok && l < s->layers;) {
+        if (per) { /* whole layers */
+            FlushPart part = {l, s->layers - l < per ? s->layers - l : (u32)per, 0, h};
+            u64 at = (u64)l * layer, bytes = (u64)part.layers * layer;
+            ok = flush_part(s, &part, all + at, bytes < size - at ? bytes : size - at);
+            l += part.layers;
+            continue;
+        }
+        for (u32 y = 0; ok && y < h; y += rows) { /* a layer's bands of rows */
+            FlushPart part = {l, 1, y, h - y < rows ? h - y : rows};
+            u64 at = (u64)y * row, bytes = (u64)part.rows * row;
+            if (s->bl) { /* its rows of blocks, from the first */
+                VkBlMove m = rt_bl_move(s, pitch);
+                m.y0 = y;
+                m.rows = part.rows;
+                vk_bl_range(&m, &at, &bytes);
+                bytes -= at;
+            }
+            ok = flush_part(s, &part, all + (u64)l * layer + at, bytes);
+        }
+        l++;
+    }
+    if (ok) flush_land(s, all, original, s->wgen, NULL, NULL);
+    free(all);
+}
 static void surf_flush(Surf* s, const u8* original) {
     u64 size = flush_bytes(s);
     VkBuffer buf;
     if (!size) return;
     rt_flush_older(s);
     vk_render_end();
+    if (size > g_vk.alloc_cap) {
+        flush_parts(s, size, original);
+        return;
+    }
     const u8* p = vk_readback_buffer(size, &buf);
-    if (!p) return;
+    if (!p) {
+        LOG_LIMIT(4, "vulkan: a target at %llx found no readback buffer of %llu bytes: nothing lands\n",
+                  (unsigned long long)s->gva, (unsigned long long)size);
+        return;
+    }
     VkCommandBuffer cb = vk_cmd();
-    if (!flush_record(cb, s, buf, 0)) return;
+    FlushPart whole = flush_whole(s);
+    if (!flush_record(cb, s, buf, 0, &whole)) return;
     flush_wait(cb);
     flush_land(s, p, original, s->wgen, NULL, NULL);
 }
@@ -1031,8 +1337,9 @@ void vk_surf_flush_record(Surf* s, VkBuffer buf, u64 at) {
     VkCommandBuffer cb;
     rt_flush_older(s);
     vk_render_end();
+    FlushPart whole = flush_whole(s);
     cb = vk_cmd();
-    flush_record(cb, s, buf, at);
+    flush_record(cb, s, buf, at, &whole);
     /* the copy's writes made visible to the host reads that land it, once its submit is done */
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -1061,36 +1368,74 @@ void vk_rt_flush(u64 gva) { vk_surf_flush(vk_rt_find(gva), NULL); }
    compute program every frame, four waits and four landings a frame. Their images keep their pixels, older than
    memory's (the publish stamps the bytes written), so they load memory's before they are used again, as after a
    flush */
-static void rt_retire_over(u64 gva, u64 size) {
+static void publish_span(const Surf* s, VkOwnRes* r, u64 at, u64 n);
+/* With r (s's publish), r is published over each one's bytes once all are retired: publishing one flushes the
+   pending targets over it (vk_rt_before_write_cpu) */
+static void rt_retire_over(u64 gva, u64 size, const Surf* s, VkOwnRes* r) {
     Surf *local[16], **list;
     u32 count;
     if (!pend_hit_va(&g_rt_pages, gva, size)) return;
     count = rt_pending_over(gva, size, local, 16, &list);
-    for (u32 i = 0; i < count; i++) {
-        Surf* t = list[i];
-        if (t->gva < gva || t->gva + rt_bytes(t) > gva + size) continue; /* vk_rt_overlay flushed those */
-        t->mem_wgen = t->wgen;
-        vk_surf_relist(t);
-    }
+    for (u32 pass = 0; pass < (r ? 2u : 1u); pass++)
+        for (u32 i = 0; i < count; i++) {
+            Surf* t = list[i];
+            if (t->gva < gva || t->gva + rt_bytes(t) > gva + size) continue; /* vk_rt_overlay flushed those */
+            if (pass) {
+                publish_span(s, r, t->gva - s->gva, rt_bytes(t));
+                continue;
+            }
+            t->mem_wgen = t->wgen;
+            vk_surf_relist(t);
+        }
     if (list != local) free(list);
 }
-/* A storage image's results kept on the GPU (docs/GPU_OWNERSHIP.md), as the DMA engine's destination is: its span
+/* r's bytes [at, at + n) of s's span published over the guest memory there, a run of it at a time (an unmapped page
+   takes no write), and stamped written */
+static void publish_span(const Surf* s, VkOwnRes* r, u64 at, u64 n) {
+    for (u64 off = at, end = at + n; off < end;) {
+        u64 cpu = 0, k = gmmu_run(s->gva + off, end - off, &cpu);
+        if (!k) {
+            k = 0x1000 - ((s->gva + off) & 0xFFF);
+            if (k > end - off) k = end - off;
+        } else
+            vk_own_publish(cpu, k, r, off);
+        off += k;
+    }
+    gpu_mem_written(s->gva + at, n);
+}
+/* r published over s's own bytes: each layer's from where it starts (a volume's span whole). The bytes between its
+   layers aren't s's, and keep their owners: published as the GPU saw them, they changed nothing, but they were stamped
+   written all the same, and all that is built from them was loaded again. One game writes each level of its reflection
+   cubes through a view of that level, whose layers are a whole mip chain apart, so each view's span holds the other
+   views' levels: every view and every cube loaded all its memory again each frame, 30 uploads and 12 MB */
+static void publish_own(const Surf* s, VkOwnRes* r, u64 size) {
+    u64 own = rt_layer_bytes(s);
+    if (surf_volume(s) || s->layers < 2 || own >= s->layer_size) {
+        publish_span(s, r, 0, size);
+        return;
+    }
+    for (u32 i = 0; i < s->layers; i++) publish_span(s, r, (u64)i * s->layer_size, own);
+}
+/* A storage image's results kept on the GPU (docs/layers/gpu/ownership.md), as the DMA engine's destination is: its span
    staged as the GPU sees it into a buffer of its own (the bytes between its texels keep theirs), its texels laid out
-   over that in the guest's layout, and the buffer published over the span run by run of guest memory. Nothing waits:
+   over that in the guest's layout, and the buffer published over its texels and the targets taken in (publish_own,
+   rt_retire_over) run by run of guest memory. Nothing waits:
    the bytes land when the CPU touches them. A 3D volume a game writes twice a frame and only samples took a wait
    each, a fifth of the run. A pitch-linear one's rows go at the guest's pitch, over the bytes between them as the
    guest has them. 0 when it can't be (pitch-linear rows of part texels, or layers not a pitch's rows apart, no room):
    the caller flushes at once */
+static int surf_publishable(const Surf* s) {
+    return s->bl || (!(s->pitch % s->f.bpp) && s->type != VK_IMAGE_VIEW_TYPE_3D &&
+                     (s->layers == 1 || s->layer_size == (u64)s->pitch * guest_h(s)));
+}
 int vk_surf_publish(Surf* s) {
-    u64 size = flush_bytes(s), off = 0;
+    u64 size = flush_bytes(s);
     u32 mem_wgen = s ? s->mem_wgen : 0;
     VkOwnRes* r;
     VkCommandBuffer cb;
     if (!size || (s->gva >> 63)) return 0;
     if (!s->bl) {
-        if (s->pitch % s->f.bpp || s->type == VK_IMAGE_VIEW_TYPE_3D ||
-            (s->layers > 1 && s->layer_size != (u64)s->pitch * guest_h(s)))
-            return 0;
+        if (!surf_publishable(s)) return 0;
         size = rt_bytes(s);
     }
     vk_render_end();
@@ -1129,9 +1474,10 @@ int vk_surf_publish(Surf* s) {
     s->mem_wgen = mem_wgen;
     cb = vk_cmd();
     vk_all_barrier(cb);
+    FlushPart whole = flush_whole(s);
     if (!s->bl)
-        flush_copy(cb, s, r->buf, 0, s->pitch);
-    else if (!flush_record(cb, s, r->buf, 0)) {
+        flush_copy(cb, s, r->buf, 0, s->pitch, &whole);
+    else if (!flush_record(cb, s, r->buf, 0, &whole)) {
         vk_own_res_unref(r);
         return 0;
     }
@@ -1144,23 +1490,100 @@ int vk_surf_publish(Surf* s) {
     if (kept) vk_all_barrier(cb);
     /* The buffer now holds this image, and the targets under it: publishing it must not flush them again */
     s->mem_wgen = s->wgen;
-    rt_retire_over(s->gva, size);
-    while (off < size) {
-        u64 cpu = 0, n = gmmu_run(s->gva + off, size - off, &cpu);
-        if (!n) { /* an unmapped page takes no write */
-            n = 0x1000 - ((s->gva + off) & 0xFFF);
-            if (n > size - off) n = size - off;
-        } else
-            vk_own_publish(cpu, n, r, off);
-        off += n;
-    }
-    gpu_mem_written(s->gva, size);
+    rt_retire_over(s->gva, size, s, r);
+    publish_own(s, r, size);
+    s->pub_serial = __atomic_load_n(&r->serial, __ATOMIC_ACQUIRE);
     vk_own_res_unref(r);
     /* guest memory (its owner) has the image's pixels now: the texture cache finds them current, by their owner */
     flush_rebase(s, size, kept != 0, gw0);
     vk_surf_relist(s);
     if (!s->is_rt) vk_tex_note_writeback(s);
     return 1;
+}
+/* A draw's storage image kept on the GPU until the CPU touches its bytes, where the write-back read all of them on the
+   CPU before the draw, and copied the image back after it, to merge the two with what the CPU wrote between. Here
+   the span is GPU-owned from the bind on: by the owner a release published there before, or by one made now from
+   memory, which holds the image as the texture check before the bind left it. That owner is the span's bytes from
+   before the draw, and the host's trap tells whether the CPU touched them: at the release, a span it still owns whole
+   gets the image published over it, exactly what the merge would give, and one the CPU touched gets the merge, with
+   the owner's bytes read back as the ones from before the draw. It takes the host's traps, a span of whole pages that
+   is one run of guest memory (a page shared with other bytes would trap at each of their writes), and a span the CPU
+   hasn't touched lately: one it reads or writes every frame would trap and wait for the GPU each time, which the
+   write-back's copies never do */
+#define KEEP_CPU_PRESENTS 1200 /* as long as compute.c's storage buffers stay off the GPU once the CPU read them */
+/* the one owner of all of [cpu, cpu + size), the span at *off of it, or NULL (vk_lock) */
+static VkOwnRes* span_owner(u64 cpu, u64 size, u64* off) {
+    OwnRange r[2];
+    if (own_lookup(cpu, size, r, 2) != 1 || r[0].addr != cpu || r[0].size != size) return NULL;
+    *off = r[0].res_off;
+    return (VkOwnRes*)r[0].res;
+}
+int vk_surf_keep_begin(Surf* s, VkImageKeep* k) {
+    u64 size = rt_bytes(s), cpu = 0;
+    VkOwnRes* r;
+    *k = (VkImageKeep){0};
+    if (!own_traps() || !size || (s->gva >> 63) || ((s->gva | size) & 0xFFF) || !surf_publishable(s) ||
+        gmmu_run(s->gva, size, &cpu) != size || vk_own_cpu_read(cpu, size, KEEP_CPU_PRESENTS))
+        return 0;
+    if ((r = span_owner(cpu, size, &k->off)))
+        vk_own_res_ref(r);
+    else { /* memory's bytes, with the targets pending over them, as a release's publish stages them */
+        u32 mem_wgen = s->mem_wgen;
+        if (!(r = vk_own_res_new(size))) return 0;
+        if (!vk_guest_read_device(s->gva, size, r->buf, 0)) {
+            vk_own_res_unref(r);
+            return 0;
+        }
+        s->mem_wgen = s->wgen; /* a target goes over nothing of its own */
+        if (vk_rt_overlay(s->gva, size, r->buf, 0)) vk_all_barrier(vk_cmd());
+        s->mem_wgen = mem_wgen;
+        rt_retire_over(s->gva, size, NULL, NULL);
+        vk_own_publish(cpu, size, r, 0);
+        if (span_owner(cpu, size, &k->off) != r) { /* landed instead (unified memory over it) */
+            vk_own_res_unref(r);
+            return 0;
+        }
+        k->made = 1;
+        if (!s->is_rt) vk_tex_note_writeback(s); /* its image is memory's bytes, by their owner */
+        s->gw = gpu_mem_generation();
+    }
+    k->held = r;
+    mem_baseline(s); /* a write-back's merge (cpu_newer) counts the CPU's writes from the bind on */
+    return 1;
+}
+/* held's bytes from off on, size of them, read back (a wait for the GPU), malloc'd: NULL when they can't be */
+static u8* keep_original(VkOwnRes* held, u64 off, u64 size) {
+    VkBuffer buf;
+    const u8* p = size <= g_vk.alloc_cap ? vk_readback_buffer(size, &buf) : NULL;
+    u8* original = p ? (u8*)malloc(size) : NULL;
+    if (!original) {
+        LOG_LIMIT(4,
+                  "vulkan: a storage image's %llu bytes from before its draw found no room to be read back: the CPU's "
+                  "pages written since keep their bytes over the image's there\n",
+                  (unsigned long long)size);
+        return NULL;
+    }
+    vk_render_end();
+    VkCommandBuffer cb = vk_cmd();
+    vk_all_barrier(cb);
+    VkBufferCopy c = {off, 0, size};
+    rec_CmdCopyBuffer(cb, held->buf, buf, 1, &c);
+    flush_wait(cb);
+    memcpy(original, p, size);
+    return original;
+}
+int vk_surf_keep_end(Surf* s, const VkImageKeep* k, u8** original) {
+    u64 size = rt_bytes(s), cpu = 0, off = 0;
+    int whole = gmmu_run(s->gva, size, &cpu) == size;
+    *original = NULL;
+    if (whole && span_owner(cpu, size, &off) == k->held && off == k->off && vk_surf_publish(s)) {
+        vk_own_res_unref(k->held);
+        return 1;
+    }
+    if (whole) vk_own_cpu_touched(cpu, size); /* its next draws take the write-back */
+    *original = keep_original(k->held, k->off, size);
+    vk_own_res_unref(k->held);
+    return 0;
 }
 
 u64 g_vk_rt_readbacks; /* render targets written back to guest memory because the GPU's copy couldn't take them */
@@ -1173,8 +1596,9 @@ int vk_rt_overlay(u64 gva, u64 size, VkBuffer buf, u64 at) {
     for (i = 0; i < count; i++) {
         Surf* s = list[i];
         if (s->gva >= gva && s->gva + rt_bytes(s) <= gva + size) {
+            FlushPart whole = flush_whole(s);
             vk_render_end();
-            if (flush_record(vk_cmd(), s, buf, at + (s->gva - gva))) {
+            if (flush_record(vk_cmd(), s, buf, at + (s->gva - gva), &whole)) {
                 n++;
                 continue;
             }
@@ -1215,43 +1639,6 @@ void vk_rt_before_write(u64 gva, u64 size) {
     }
     g_rt_flushing = 0;
     vk_unlock();
-}
-
-typedef struct {
-    Surf** surfaces;
-    u32 count, capacity;
-} RtPendingList;
-
-/* Collect under the GMMU alias lock, then flush after it is released. A flush
-   writes guest memory and asks the alias index about those writes itself. */
-static void rt_pending_alias(void* ctx, u64 gva, u64 size) {
-    RtPendingList* pending = ctx;
-    Surf *local[16], **list;
-    u32 count;
-    if (!pend_hit_va(&g_rt_pages, gva, size)) return;
-    count = rt_pending_over(gva, size, local, 16, &list);
-    for (u32 i = 0; i < count; i++) {
-        Surf* s = list[i];
-        u32 at = 0;
-        while (at < pending->count && pending->surfaces[at]->wseq < s->wseq) at++;
-        if (at < pending->count && pending->surfaces[at] == s) continue;
-        if (pending->count == pending->capacity) {
-            u32 capacity = pending->capacity * 2;
-            if (capacity < pending->capacity || (u64)capacity > SIZE_MAX / sizeof *pending->surfaces)
-                fatal("Too many render target aliases");
-            Surf** grown = malloc((size_t)capacity * sizeof *grown);
-            if (!grown) fatal("Out of memory collecting render target aliases");
-            memcpy(grown, pending->surfaces, (size_t)pending->count * sizeof *grown);
-            if (pending->capacity > 16) free(pending->surfaces);
-            pending->surfaces = grown;
-            pending->capacity = capacity;
-        }
-        memmove(pending->surfaces + at + 1, pending->surfaces + at,
-                (size_t)(pending->count - at) * sizeof *pending->surfaces);
-        pending->surfaces[at] = s;
-        pending->count++;
-    }
-    if (list != local) free(list);
 }
 
 /* A producer can replace image memory through another GPU address. Land every
@@ -1519,8 +1906,7 @@ static u64 rt_mem_hash(const Surf* s) {
         while (cpu && o + n < size && gmmu_translate(a + n) == cpu + n) /* the next page follows in host memory */
             n += size - o - n < 0x1000 ? size - o - n : 0x1000;
         /* an unmapped page counts as its length, pages the GPU holds as their owners (they are trapped) */
-        if (!cpu || !own_hash(cpu, n, &h))
-            h = snx_fnv_step(h, cpu ? vk_hash(GP(cpu), n) : n);
+        if (!cpu || !own_hash(cpu, n, &h)) h = snx_fnv_step(h, cpu ? vk_hash(GP(cpu), n) : n);
         o += n;
     }
     return h;
@@ -1595,6 +1981,7 @@ void vk_rt_drawn(Surf* s) {
            that can still be GPU-owned. The hash fallback acquires its own data. */
         s->draw_has_hash = vk_written_since(gmem_host(s->gva, size), size, 0) < 0 && s->feeds_tex;
         if (s->draw_has_hash) s->draw_hash = rt_mem_hash(s);
+        if (!(s->gva >> 63) && size) span_runs(s->gva, size, run_cool, NULL);
         s->draw_wseen = vk_ww_now();
         s->draw_gw = gpu_mem_generation();
     }
@@ -1653,9 +2040,12 @@ int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
     return n;
 }
 
-/* a surface's image and views go when the frame being recorded is done (descriptors in it may name them) */
+/* a surface's image and views go when the frame being recorded is done (descriptors in it may name them), the BC7
+   image being made for it too */
 static void surf_free(Surf* s) {
+    vk_tex_later_forget(s);
     surf_changed(s->gva);
+    vk_astc_forget(s, ~0u); /* the background encodes of its levels stop writing into it */
     if (s->lru) {
         g_held[lru_kind(s)].n--;
         g_held[lru_kind(s)].bytes -= s->bytes;
@@ -1713,7 +2103,7 @@ static u64 surf_evict(Surf* s) {
     vk_defer_bytes(bytes);
     return bytes;
 }
-u64 vk_surf_reclaim(int kind, u32 before, u64 want, int lossy) {
+static u64 surf_reclaim(int kind, u32 before, u64 want, int lossy) {
     /* A render target goes with its contents: guest memory has them as of its last write-back. They aren't written to
        memory as they go: memory is shared by targets the GPU drew over one another, parked and freed ones among them,
        and by textures and buffers that copied from them on the GPU, and the renderer doesn't know them all. Writing an
@@ -1753,9 +2143,15 @@ u64 vk_surf_reclaim(int kind, u32 before, u64 want, int lossy) {
     }
     return freed;
 }
+u64 vk_surf_reclaim(int kind, u32 before, u64 want, int lossy) {
+    VkResourceScope scope = vk_resource_begin();
+    u64 freed = surf_reclaim(kind, before, want, lossy);
+    vk_resource_end(VK_RESOURCE_SURFACE_RECLAIM, scope);
+    return freed;
+}
 /* the render targets last used before `before` that later ones drew all over (rt_superseded), from either list: the
    aged one holds those that went there with pixels memory lacked, which draws since may have made lossless */
-u64 vk_rt_reclaim_superseded(u32 before, u64 want) {
+static u64 rt_reclaim_superseded(u32 before, u64 want) {
     u64 freed = 0;
     for (int lru = VK_LRU_RT + LRU_AGED; lru >= VK_LRU_RT && freed < want; lru -= LRU_AGED)
         for (Surf *s = g_lru[lru].head, *n; s && freed < want; s = n) {
@@ -1766,12 +2162,19 @@ u64 vk_rt_reclaim_superseded(u32 before, u64 want) {
         }
     return freed;
 }
+u64 vk_rt_reclaim_superseded(u32 before, u64 want) {
+    VkResourceScope scope = vk_resource_begin();
+    u64 freed = rt_reclaim_superseded(before, want);
+    vk_resource_end(VK_RESOURCE_SURFACE_RECLAIM, scope);
+    return freed;
+}
 
 /* ------------------------------------------------------------ the budget */
-/* A trim that found the images short of memory, where ASTC textures were decoded to RGBA8 on a GPU that samples BCn
-   but not ASTC: the log suggests astc_bc=1 once a run, with the numbers, and never turns it on (snx_astc_bc_suggest).
+/* A trim that found the images short of memory, where ASTC textures are held as RGBA8 (astc_mode=1, Exact, or Auto with
+   the budget for it at start) on a GPU that samples BCn but not ASTC: the log suggests astc_mode=2 (BC7) once a run,
+   with the numbers (snx_astc_bc_suggest).
    Short: an image allocation found no memory (force), the caches left past their budget once all that could go went,
-   or the working set evicted (what the last two presents used, the trim's second step), which the next frames load
+   or the working set evicted (what the last eight presents used, the trim's second step), which the next frames load
    again: a game held slow by eviction */
 static void astc_bc_suggest(int force, u64 extra, u64 usage, u64 budget, u64 freed, u64 working) {
     u64 left = usage > freed ? usage - freed : 0, astc = vk_astc_rgba8_bytes();
@@ -1780,20 +2183,20 @@ static void astc_bc_suggest(int force, u64 extra, u64 usage, u64 budget, u64 fre
               : working       ? SNX_ASTC_SHORT_WORKING_SET
                               : SNX_ASTC_SHORT_NONE;
     char said[128];
-    if (!snx_astc_bc_suggest(g_settings.astc_bc, g_vk.astc_bc7_could, 0, astc, why)) return;
+    if (!snx_astc_bc_suggest(vk_astc_bc7(), g_vk.astc_bc7_could, 0, astc, why)) return;
     if (why == SNX_ASTC_SHORT_NO_MEMORY)
         snprintf(said, sizeof said, "an image of %llu MB found no memory", (unsigned long long)(extra >> 20));
     else if (why == SNX_ASTC_SHORT_PAST_BUDGET)
         snprintf(said, sizeof said, "the caches stay %llu MB past their budget after a trim",
                  (unsigned long long)((left - budget) >> 20));
     else
-        snprintf(said, sizeof said, "a trim took %llu MB of textures and targets the last two presents used",
+        snprintf(said, sizeof said, "a trim took %llu MB of textures and targets the last eight presents used",
                  (unsigned long long)(working >> 20));
-    LOG_LIMIT(1,
-              "vulkan: %s, %llu of %llu MB budgeted in use: astc_bc=1 (Settings > Graphics) would hold the %llu MB of "
-              "ASTC textures decoded to RGBA8 in a quarter, as BC7\n",
-              said, (unsigned long long)(usage >> 20), (unsigned long long)(budget >> 20),
-              (unsigned long long)(astc >> 20));
+    LOG_LIMIT(
+        1,
+        "vulkan: %s, %llu of %llu MB budgeted in use: astc_mode=2 (BC7, Settings > Graphics) would hold the %llu MB "
+        "of ASTC textures decoded to RGBA8 in a quarter, encoded again as BC7 between frames\n",
+        said, (unsigned long long)(usage >> 20), (unsigned long long)(budget >> 20), (unsigned long long)(astc >> 20));
 }
 static u64 g_trimmed;   /* statistics: bytes freed for the budget */
 static u32 g_trim_dry;  /* the present a trim last found too little to free (+1: 0 is none) */
@@ -1820,9 +2223,11 @@ void vk_mem_trim(u64 extra, int force) {
     SNX_ZONE_V(z, "vk mem trim", force);
     /* What goes first is what can be had again without loss: textures (loaded again from memory), own buffers (copied
        again), then render targets memory holds. Those unused for a second go down to 80% of the budget, room for what
-       comes next. The working set itself (unused for two presents) goes only to stay under 95%: freeing it to 80%
+       comes next. The working set itself (unused for eight presents) goes only to stay under 95%: freeing it to 80%
        when it alone is bigger made one game load hundreds of textures and targets again every 600 presents under a
-       lowered budget, where staying near the budget costs nothing. Render targets whose pixels exist only here
+       lowered budget, where staying near the budget costs nothing. Two presents took textures a game uses every few
+       frames: of 3,000 it evicted in one game's menus, 2,358 had gone unused for three presents, and each came back
+       at once, a BC7 encode each (astc.c). Render targets whose pixels exist only here
        (memory has older ones: draws aren't written back, see vk_surf_reclaim) and textures that took such pixels lose
        them when they go, so they go only when the lossless steps leave the heap past 90%: those unused for five
        seconds, then, past 95%, those unused for a second and eight presents, the youngest a lossy entry can be. Every
@@ -1833,7 +2238,7 @@ void vk_mem_trim(u64 extra, int force) {
         u32 ms, presents;
         int lossy;
         u32 mark; /* percent of the budget the step frees down to */
-    } steps[] = {{1000, 8, 0, 80}, {0, 2, 0, 95}, {5000, 30, 1, 90}, {1000, 8, 1, 95}};
+    } steps[] = {{1000, 8, 0, 80}, {0, 8, 0, 95}, {5000, 30, 1, 90}, {1000, 8, 1, 95}};
     u64 freed = superseded, by[3] = {0, 0, superseded}, working = 0;
     int short_of = 0;
     for (u32 i = 0; i < sizeof steps / sizeof steps[0]; i++) {
@@ -1884,7 +2289,9 @@ int vk_cache_image_create_at(const char* at, const VkImageCreateInfo* ii, VkImag
     VkMemoryRequirements2 req = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
     VkResult res;
     SNX_ZONE(z, "vk image create");
+    VkResourceScope query = vk_resource_begin();
     vkGetDeviceImageMemoryRequirements(g_vk.dev, &q, &req);
+    vk_resource_end(VK_RESOURCE_IMAGE_QUERY, query);
     *bytes = req.memoryRequirements.size;
     SNX_ZONE_VALUE(z, *bytes);
     *img = VK_NULL_HANDLE;
@@ -1912,6 +2319,61 @@ int vk_cache_image_create_at(const char* at, const VkImageCreateInfo* ii, VkImag
     return 0;
 }
 
+/* A nearest depth/stencil transform when the format has no image blit support. Copy each aspect into device rows,
+   gather through one column/row table, then copy the transformed aspect back. This retains D32FS8 values and stencil
+   bits without depending on color reinterpretation, host readback or one operation per pixel. */
+static int blit_depth_gather(Surf* source, Surf* destination, i32 x0, i32 y0, i32 x1, i32 y1, i32 dx, i32 dy, u32 width,
+                             u32 height) {
+    u64 table_size = 4ull * (width + height), cap;
+    VkBuffer table_buffer;
+    u64 table_offset;
+    u32* tables = (u32*)(void*)vk_stage(table_size, vk_stage_align(), &table_buffer, &table_offset);
+    if (!tables) return 0;
+    for (u32 i = 0; i < width; i++) {
+        double x = x0 + ((double)i + 0.5) * ((double)x1 - x0) / width;
+        tables[i] = x <= 0 ? 0 : x >= source->sw ? source->sw - 1 : (u32)x;
+    }
+    for (u32 i = 0; i < height; i++) {
+        double y = y0 + ((double)i + 0.5) * ((double)y1 - y0) / height;
+        tables[width + i] = y <= 0 ? 0 : y >= source->sh ? source->sh - 1 : (u32)y;
+    }
+    snx_le32_array(tables, (size_t)width + height);
+    VkCommandBuffer cb = vk_cmd();
+    vk_surf_use(cb, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT);
+    vk_surf_use(cb, destination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    for (u32 aspect = 0; aspect < (source->f.stencil ? 2u : 1u); aspect++) {
+        u32 bytes = aspect ? 1 : source->f.vk == VK_FORMAT_D16_UNORM ? 2 : 4;
+        u32 input_pitch = (source->sw * bytes + 3) & ~3u, output_pitch = (width * bytes + 3) & ~3u;
+        u64 table_at = ((u64)input_pitch * source->sh + 15) & ~15ull;
+        u64 output_at = (table_at + table_size + 15) & ~15ull;
+        u64 used = output_at + (u64)output_pitch * height;
+        VkBuffer scratch = vk_bl_scratch(used, &cap);
+        if (!scratch) return 0;
+        VkImageAspectFlags bit = aspect ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+        VkBufferImageCopy read = {.bufferRowLength = input_pitch / bytes,
+                                  .imageSubresource = {bit, 0, 0, 1},
+                                  .imageExtent = {source->sw, source->sh, 1}};
+        rec_CmdCopyImageToBuffer(cb, source->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, scratch, 1, &read);
+        VkBufferCopy copy = {table_offset, table_at, table_size};
+        rec_CmdCopyBuffer(cb, table_buffer, scratch, 1, &copy);
+        vk_all_barrier(cb);
+        if (!vk_tc_blit(cb, bytes, 0, width * bytes, height, scratch, used, 0, input_pitch, table_at,
+                        table_at + 4ull * width, scratch, output_at, output_pitch))
+            return 0;
+        vk_all_barrier(cb);
+        VkBufferImageCopy write = {.bufferOffset = output_at,
+                                   .bufferRowLength = output_pitch / bytes,
+                                   .imageSubresource = {bit, 0, 0, 1},
+                                   .imageOffset = {dx, dy, 0},
+                                   .imageExtent = {width, height, 1}};
+        rec_CmdCopyBufferToImage(cb, scratch, destination->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &write);
+        vk_all_barrier(cb);
+    }
+    return 1;
+}
+
 /* A 2D blit whose source is a depth target: the game copies the depth buffer's texels as a color surface of their
    size (Pokemon Legends Z-A blits its D24S8 depth as BGRA8 into another depth buffer, which its lighting tests
    against, and halves it for half-size passes). The texels are copied whole on the console, so here the depth and
@@ -1924,12 +2386,14 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     Surf* dt;
     /* one to one it is a copy, which every depth format takes: RADV blits no D32_SFLOAT_S8_UINT */
     int same = sdx == 1.0 && sdy == 1.0;
-    if (vk_rt_format(s->format).bpp != vk_zt_format(fmt).bpp || s->format != d->format || s->width != st->w ||
-        s->height < st->h ||
-        (!same && !blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)))
+    if (vk_rt_format(s->format).bpp != vk_zt_format(fmt).bpp || s->format != d->format || s->height < st->h ||
+        !vk_rt_same_layout(st, s->width, st->h, !s->linear, s->bh, s->pitch))
         return 0;
     vk_surf_touch(st); /* used now: making the destination may evict what wasn't */
-    dt = vk_zt_array(d->addr, d->width, d->height, fmt, tile, 1, 0, DS_MSAA_1X1);
+    /* NVN copy descriptors keep logical widths. Block-linear attachment widths cover whole GOB rows, exactly as
+       nvn_draw_surface describes the same texture on its later bind. Keep its extra columns out of the copy. */
+    u32 target_width = d->linear ? d->width : ((d->width * st->f.bpp + 63) / 64 * 64) / st->f.bpp;
+    dt = vk_zt_array(d->addr, target_width, d->height, fmt, tile, 1, 0, DS_MSAA_1X1);
     if (!dt || dt == st || dt->f.vk != st->f.vk) return 0;
     float S = g_vk_scale;
     i32 x0 = (i32)(sx * S), y0 = (i32)(sy * S), x1 = (i32)((sx + sdx * dw) * S + 0.5),
@@ -1941,7 +2405,9 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     if (y1 > (i32)st->sh) y1 = (i32)st->sh;
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
     if (Y1 > (i32)dt->sh) Y1 = (i32)dt->sh;
-    if (x1 <= x0 || y1 <= y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || dx < 0 || dy < 0) return 0;
+    if (x1 == x0 || y1 == y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || x1 < 0 || y1 < 0 || x0 > (i32)st->sw ||
+        y0 > (i32)st->sh || dx < 0 || dy < 0)
+        return 0;
     vk_rt_note_read(st);
     VkCommandBuffer cb = vk_cmd();
     vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
@@ -1960,6 +2426,8 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
         X1 = dx + (i32)w;
         Y1 = dy + (i32)h;
+    } else if (!blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+        if (!blit_depth_gather(st, dt, x0, y0, x1, y1, dx, dy, (u32)(X1 - dx), (u32)(Y1 - dy))) return 0;
     } else {
         /* one aspect a region; nearest, as filtering packed depth and stencil bits as color would only mix them */
         VkImageBlit b[2] = {{.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1},
@@ -2028,9 +2496,9 @@ static int resolve_depth(Surf* st, const Surf2D* d, int dx, int dy, int dw, int 
                                 .format = st->f.vk,
                                 .subresourceRange = {aspect, 0, 1, 0, 1}};
     VkImageView sv = VK_NULL_HANDLE, tv = VK_NULL_HANDLE;
-    int ok = VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &sv));
+    int ok = VK_OK(vk_image_view_create(g_vk.dev, &vi, NULL, &sv));
     vi.image = tmp;
-    ok = ok && VK_OK(vkCreateImageView(g_vk.dev, &vi, NULL, &tv));
+    ok = ok && VK_OK(vk_image_view_create(g_vk.dev, &vi, NULL, &tv));
     vk_defer_image(tmp, tm, sv, tv); /* once the frame's commands that use them are done */
     if (!ok) return 0;
     vk_render_end();
@@ -2061,7 +2529,8 @@ static int resolve_depth(Surf* st, const Surf2D* d, int dx, int dy, int dw, int 
                           .pStencilAttachment = st->f.stencil ? &att : NULL};
     rec_CmdBeginRendering(cb, &ri);
     rec_CmdEndRendering(cb);
-    vk_barrier(cb, tmp, aspect, rs, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+    vk_barrier(cb, tmp, aspect, rs,
+               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
                VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
@@ -2091,9 +2560,15 @@ static int resolve_depth(Surf* st, const Surf2D* d, int dx, int dy, int dw, int 
    whole blocks of a pixel's samples, and its pixels are the samples' resolve, vkCmdResolveImage's: their average, or
    one sample's value for an integer format, as Eden resolves such a blit. A resolve of the destination's format and
    size goes straight into it; else into an image of the source's format, which the blit then reads */
-int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
-              double sdy) {
+static int blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
+                  double sdy, int filter) {
     Surf* st = vk_rt_find(s->addr);
+    /* Explicit NVN copies can sample ordinary guest memory as well as a prior render target. Load it through the
+       surface cache, whose GPU upload performs the layout and format conversion once, and reuse it thereafter. */
+    if (!st && filter >= 0) {
+        u32 tile = (s->linear ? 0x1000u : 0) | (s->bh << 4);
+        st = vk_rt(s->addr, s->width, s->height, s->format, tile, 0, s->pitch);
+    }
     if (st && st->msaa) { /* in the source's pixels */
         double bx = (double)(1u << ds_msaa_log2_x(st->msaa)), by = (double)(1u << ds_msaa_log2_y(st->msaa));
         sx /= bx;
@@ -2116,6 +2591,7 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
     if (!dt || dt == st || dt->f.depth || st->f.is_int != dt->f.is_int) return 0;
     if (!blit_ok(st->f.vk, VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !blit_ok(dt->f.vk, VK_FORMAT_FEATURE_BLIT_DST_BIT))
         return 0;
+    if (filter > 0 && !st->f.is_int && !blit_ok(st->f.vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) return 0;
     /* in the images' pixels: targets are scaled */
     float S = g_vk_scale;
     i32 x0 = (i32)(sx * S), y0 = (i32)(sy * S), x1 = (i32)((sx + sdx * dw) * S + 0.5),
@@ -2127,15 +2603,24 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
     if (y1 > (i32)st->sh) y1 = (i32)st->sh;
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
     if (Y1 > (i32)dt->sh) Y1 = (i32)dt->sh;
-    /* a region starting outside either image (the source's corner can be negative): the front end copies it */
-    if (x1 <= x0 || y1 <= y0 || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 || dx < 0 || dy < 0) return 0;
-    int scaled = x1 - x0 != X1 - dx || y1 - y0 != Y1 - dy;
+    /* The explicit NVN path permits reversed source endpoints. Maxwell retains its earlier clipping contract. */
+    if (x1 == x0 || y1 == y0 || (filter < 0 && (x1 < x0 || y1 < y0)) || X1 <= dx || Y1 <= dy || x0 < 0 || y0 < 0 ||
+        x1 < 0 || y1 < 0 || x0 > (i32)st->sw || y0 > (i32)st->sh || dx < 0 || dy < 0)
+        return 0;
+    int scaled = abs(x1 - x0) != X1 - dx || abs(y1 - y0) != Y1 - dy;
+    u32 source_w = vk_sc(s->width >> ds_msaa_log2_x(st->msaa));
+    u32 source_h = vk_sc(s->height >> ds_msaa_log2_y(st->msaa));
+    int crop = filter > 0 && (source_w < st->sw || source_h < st->sh);
+    if (source_w > st->sw) source_w = st->sw;
+    if (source_h > st->sh) source_h = st->sh;
     vk_rt_note_read(st);
     if (st->layout == VK_IMAGE_LAYOUT_UNDEFINED) return 0;
     VkCommandBuffer cb = vk_cmd();
-    VkPipelineStageFlags2 reads = st->msaa ? VK_PIPELINE_STAGE_2_RESOLVE_BIT : VK_PIPELINE_STAGE_2_BLIT_BIT;
+    VkPipelineStageFlags2 reads = st->msaa ? VK_PIPELINE_STAGE_2_RESOLVE_BIT
+                                  : crop   ? VK_PIPELINE_STAGE_2_COPY_BIT
+                                           : VK_PIPELINE_STAGE_2_BLIT_BIT;
     vk_surf_use(cb, st, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, reads, VK_ACCESS_2_TRANSFER_READ_BIT);
-    if (st->msaa && !scaled && dt->f.vk == st->f.vk) {
+    if (st->msaa && !scaled && x1 > x0 && y1 > y0 && dt->f.vk == st->f.vk) {
         vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_RESOLVE_BIT,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VkImageResolve r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -2147,12 +2632,12 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
     } else {
         VkImage src = st->img;
-        if (st->msaa) { /* the rectangle resolved where it is, into an image of the source's size */
+        if (st->msaa || crop) { /* Resolve samples, or isolate logical texels from render-target row padding. */
             VmaAllocation tm;
             VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                                     .imageType = VK_IMAGE_TYPE_2D,
                                     .format = st->f.vk,
-                                    .extent = {st->sw, st->sh, 1},
+                                    .extent = {crop ? source_w : st->sw, crop ? source_h : st->sh, 1},
                                     .mipLevels = 1,
                                     .arrayLayers = 1,
                                     .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -2161,20 +2646,27 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
                                     .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
             if (!vk_image_create(&ii, &src, &tm)) return 0;
             vk_defer_image(src, tm, VK_NULL_HANDLE, VK_NULL_HANDLE);
-            vk_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_RESOLVE_BIT, 0,
-                       VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_RESOLVE_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            VkImageResolve r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                .srcOffset = {x0, y0, 0},
-                                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                                .dstOffset = {x0, y0, 0},
-                                .extent = {(u32)(x1 - x0), (u32)(y1 - y0), 1}};
-            rec_CmdResolveImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src,
-                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
-            vk_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_RESOLVE_BIT,
-                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            vk_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, reads, 0, VK_IMAGE_LAYOUT_UNDEFINED, reads,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            if (st->msaa) {
+                i32 left = x0 < x1 ? x0 : x1, top = y0 < y1 ? y0 : y1;
+                VkImageResolve r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .srcOffset = {left, top, 0},
+                                    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .dstOffset = {left, top, 0},
+                                    .extent = {(u32)abs(x1 - x0), (u32)abs(y1 - y0), 1}};
+                rec_CmdResolveImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            } else {
+                VkImageCopy r = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                 .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                 .extent = {source_w, source_h, 1}};
+                rec_CmdCopyImage(cb, st->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            }
+            vk_barrier(cb, src, VK_IMAGE_ASPECT_COLOR_BIT, reads, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
+                       VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         }
         vk_surf_use(cb, dt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -2182,9 +2674,10 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
                          .srcOffsets = {{x0, y0, 0}, {x1, y1, 1}},
                          .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                          .dstOffsets = {{dx, dy, 0}, {X1, Y1, 1}}};
-        int linear = scaled && !st->f.is_int && blit_ok(st->f.vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
-        rec_CmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                         &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        int linear = (filter < 0 ? scaled : filter != 0) && !st->f.is_int &&
+                     blit_ok(st->f.vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
+        rec_CmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     vk_surf_wrote(dt);
     if (dx == 0 && dy == 0 && X1 == (i32)dt->sw && Y1 == (i32)dt->sh)
@@ -2193,6 +2686,15 @@ int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, 
         vk_rt_drawn(dt);
     vk_surf_touch(dt);
     return 1;
+}
+
+int vk_blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
+              double sdy) {
+    return blit2d(s, d, dx, dy, dw, dh, sx, sy, sdx, sdy, -1);
+}
+int vk_blit2d_filter(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
+                     double sdy, int linear) {
+    return blit2d(s, d, dx, dy, dw, dh, sx, sy, sdx, sdy, linear != 0);
 }
 
 /* a save state's load: every texture and render target goes, as guest memory under them is the state's now */
@@ -2260,10 +2762,10 @@ static void zt_copy(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, int out) 
     u32 layer, a, aspects = zt_stencil(s->f.vk) ? 2 : 1;
     for (a = 0; a < aspects; a++)
         for (layer = 0; layer < s->layers; layer++) {
-            VkBufferImageCopy c = {.bufferOffset = at,
-                                   .imageSubresource = {a ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0,
-                                                        layer, 1},
-                                   .imageExtent = {s->sw, s->sh, 1}};
+            VkBufferImageCopy c = {
+                .bufferOffset = at,
+                .imageSubresource = {a ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, layer, 1},
+                .imageExtent = {s->sw, s->sh, 1}};
             if (out)
                 rec_CmdCopyImageToBuffer(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &c);
             else
@@ -2340,8 +2842,7 @@ int vk_zt_load(StateIo* io) {
         if (io_get64(io, &z->gva) || io_get32(io, &z->w) || io_get32(io, &z->h) || io_get32(io, &z->sw) ||
             io_get32(io, &z->sh) || io_get32(io, &z->fkey) || io_get32(io, &z->vk) || io_get32(io, &z->layers) ||
             io_get64(io, &z->dsize) || io_get64(io, &z->ssize) || z->dsize + z->ssize > (1ull << 32) ||
-            !(z->bytes = (u8*)malloc((size_t)(z->dsize + z->ssize + 1))) ||
-            io_get(io, z->bytes, z->dsize + z->ssize)) {
+            !(z->bytes = (u8*)malloc((size_t)(z->dsize + z->ssize + 1))) || io_get(io, z->bytes, z->dsize + z->ssize)) {
             zt_drop();
             return -1;
         }

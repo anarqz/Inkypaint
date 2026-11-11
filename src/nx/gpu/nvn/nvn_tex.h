@@ -53,18 +53,5 @@ void nvn_tex_storage(const NvnTexDesc* d, NvnTexStorage* s);
 u64 nvn_tex_zcull(const NvnTexDesc* d);
 /* bytes per block (0 for a format it doesn't know), and the block's width and height */
 int nvn_fmt_bpb(int format, int* bw, int* bh);
-/* A format view preserves blocks of storage, not the number of texels. For example a BC4 block is one
-   RGBA16UI texel: its 256x256 level is viewed as 64x64, including a single block in the small mips. */
-static inline void nvn_tex_view_extent(const NvnTexDesc* d, u32 format, u32* w, u32* h) {
-    int bw, bh, vw, vh;
-    if (format == d->format) return;
-    int bytes = nvn_fmt_bpb((int)d->format, &bw, &bh);
-    int view_bytes = nvn_fmt_bpb((int)format, &vw, &vh);
-    if (bytes > 0 && bytes == view_bytes && bw > 0 && bh > 0 && vw > 0 && vh > 0) {
-        *w = (*w + (u32)bw - 1) / (u32)bw * (u32)vw;
-        *h = (*h + (u32)bh - 1) / (u32)bh * (u32)vh;
-    }
-}
-
 
 #endif

@@ -14,6 +14,7 @@
 #include "nx/loader/unit_cache.h"
 #include "common/cpu/recompiler/llvm/rtlib_object.h"
 #include "snx_settings.h"
+#include "common/platform/file.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,7 +139,7 @@ static size_t* callees_first(SnxCodegen* codegen, size_t first, size_t last) {
                 SnxU32 word = 0;
                 SnxA64Insn insn;
                 const SnxFunction* to;
-                if (snx_codegen_word(codegen, address, &word)) continue;
+                if (!snx_codegen_word(codegen, address, &word)) continue;
                 snx_a64_decode_word(word, codegen->features, &insn);
                 if (insn.flow != SNX_A64_FLOW_BL && insn.flow != SNX_A64_FLOW_B) continue;
                 target = snx_a64_branch_target(&insn, address);
@@ -723,9 +724,10 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         snx_error("--jit-cache cannot go with --target %s: a JIT cache is this host's", build->triple);
         goto done;
     }
+    /* an Ounce program's CPU (loader/ounce.h): the runtime JIT takes the same features from the same NPDM */
+    SnxU64 features = snx_nx_cpu_features(loaded->npdm.title_id, g_settings.cpu_extensions || loaded->npdm.ounce);
     if (options->jit_cache) {
-        char* key = snx_jit_cache_key(build->opt, options->hook_direct_calls, 1,
-                                      snx_nx_cpu_features(loaded->npdm.title_id));
+        char* key = snx_jit_cache_key(build->opt, options->hook_direct_calls, 1, features);
         if (!key) {
             snx_error("LLVM backend: cannot make the JIT cache key");
             goto done;
@@ -739,9 +741,10 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         cache_count = snx_jit_cache_count(cache);
     }
     if (!options->interp_only &&
-        snx_nx_codegen_analyze(&codegen, loaded, options->hints, options->hint_count, options->quiet))
+        snx_nx_codegen_analyze(&codegen, loaded, options->hints, options->hint_count, options->quiet, features))
         goto done;
     if (build->found) *build->found = codegen.instruction_count;
+    codegen.features = features;
     codegen.direct_svc = 1; /* the runtime's RtAPI.svcs (svc.c's g_svc64) */
     codegen.hook_direct_calls = options->hook_direct_calls;
     /* chunks of whole functions, as module.c splits the C */
@@ -879,7 +882,7 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
             if (snx_is_file(tmp)) snx_remove_tree(tmp);
             goto done;
         }
-        if (snx_replace(tmp, build->output)) {
+        if (plat_replace_file(tmp, build->output)) {
             snx_error("packing failed: cannot rename %s to %s: %s", tmp, build->output,
                       snx_os_error(reason, sizeof reason));
             snx_remove_tree(tmp);
@@ -890,7 +893,7 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
             snx_error("linking failed: %s", error);
             goto done;
         }
-        if (snx_write_file(tmp, linked.data, linked.size) || snx_replace(tmp, build->output)) {
+        if (snx_write_file(tmp, linked.data, linked.size) || plat_replace_file(tmp, build->output)) {
             snx_error("linking failed: cannot write %s", build->output);
             if (snx_is_file(tmp)) snx_remove_tree(tmp);
             goto done;

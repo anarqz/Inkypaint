@@ -5,7 +5,7 @@
 #ifndef SNX_NVN_CMD_H
 #define SNX_NVN_CMD_H
 #include "common/cpu/aarch64/cpu.h"
-#include "common/filesystem/host.h"
+#include "common/platform/thread.h"
 
 /* A segment of the runtime's own memory for the records the game's command memory has no room for (nvn_cmd.c's
    spill): pieces are cut from it one after another, each for one recording. A segment whose pieces all came back is
@@ -17,6 +17,7 @@ typedef struct {
     u32 reset;         /* the serial of the last piece cut when it was last cut from its start again */
     u64 quiet;         /* the submissions made when its pieces last all came back: it is cut from its start again
                           once the GPU thread has read that many (nvn_replay_walked) */
+    u32 cutter;        /* the control slot + 1 of the command buffer that last cut from it (NvnCmdBuf.ctl) */
 } NvnSpillSeg;
 /* a piece in use: where its recording starts in the game's command memory as the driver counts it (anchor) and in its
    control memory (canchor, 0 none), its segment, the order it was cut in, the next piece of its bucket by anchor (or
@@ -34,17 +35,22 @@ typedef struct {
 /* A command buffer's control memory as the game's driver counts it: the memory last added [start, limit + 0x10), the
    cursor, the cursor at the last look, where the open recording's entries start, the serial at the last look, whether
    a block of command ranges is open, whether commands were counted since the last range entry, and whether the game
-   lets the driver call its callback when the memory is full (SetControlMemoryCallbackEnabled) */
+   lets the driver call its callback when the memory is full (SetControlMemoryCallbackEnabled). The slot also keeps what
+   NvnCmdBuf has no room for, about the command memory last added (nvn_cmd.c's ring_look): the recordings ended in it,
+   the bytes it looked at, and the serial at its last look; and the segment its last piece came from */
 typedef struct {
     u64 cb; /* 0: a free slot */
     u64 start, cursor, limit, seen, rec;
     u32 seen_serial, block, pending, grow;
+    u32 command_callback; /* independent of the control-memory callback switch */
+    u64 ring_seen;
+    u32 ring_recordings, ring_serial, seg_hint;
 } NvnCtl;
 #define NVN_CTL_SLOTS     4096
 #define NVN_SPILL_SEGS    4096   /* 256 MiB: a segment waits for the GPU thread, which runs seconds late at loads */
 #define NVN_SPILL_PIECES  262144 /* one game keeps over 23,000 short recordings in the runtime's memory at once */
 #define NVN_SPILL_SMALL   NVN_SPILL_SEGS /* NvnSpillPiece.seg of a block of the small store's first class */
-#define NVN_SMALL_CLASSES 5              /* blocks of 64 to 1024 bytes */
+#define NVN_SMALL_CLASSES 9              /* blocks of 64 to 16384 bytes */
 /* a block of the small store given back, and the submissions made when it came back (its quiet) */
 typedef struct {
     u64 at, quiet;
@@ -57,7 +63,14 @@ typedef struct {
     NvnSmallFree* given;
     u32 first, n, cap;
 } NvnSmallClass;
-#define NVN_SPILL_BUCKETS 4096 /* the pieces by the 4 KiB page of their anchor */
+/* The pieces by the 256 bytes that hold their anchor, hashed. Short recordings put many pieces on a page of command
+   memory, and the pools lie gigabytes apart: by the page and modulo the table, one game walked 519 of them each time a
+   command buffer looked at what it had written, 13 percent of them in its range */
+#define NVN_SPILL_BUCKETS_LOG2 14
+#define NVN_SPILL_BUCKETS      (1u << NVN_SPILL_BUCKETS_LOG2)
+#define NVN_SPILL_GRANULE      8
+#define NVN_SPILL_PART_BUCKET(part) ((u32)(((u64)(part) * 0x9E3779B97F4A7C15ull) >> (64 - NVN_SPILL_BUCKETS_LOG2)))
+#define NVN_SPILL_BUCKET(a)    NVN_SPILL_PART_BUCKET((u64)(a) >> NVN_SPILL_GRANULE)
 /* the file's state, g_nvn.cmd (gpu/nvn/nvn_state.h), under the lock (the game's threads record into several command
    buffers at once): the segments (append only), the pieces' slots and their buckets, the pieces in use (np), the slots
    ever taken and the first free one, the serial of the last piece cut, the segment the last cut came from, the

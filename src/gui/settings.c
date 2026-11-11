@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "gui/settings.h"
+#include "3ds/runtime/main.h"
 #include "common/utilities/common.h"
+#include "common/platform/file.h"
 #include "common/utilities/ini_lines.h"
 #include "gui/i18n.h"
 #include "snx_settings.h"
@@ -211,6 +213,18 @@ int gui_settings_always(GuiSettings* s, const char* key, const char* value) {
     v->always = 1;
     return 1;
 }
+/* 1 when the file of picks at path gives key a value */
+static int file_gives(const char* path, const char* key) {
+    size_t bytes;
+    char *text = (char*)snx_read_file(path, &bytes), *k, *v;
+    int found = 0;
+    SnxIni ini;
+    if (!text) return 0;
+    snx_ini_start(&ini, text);
+    while (!found && snx_ini_next(&ini, &k, &v)) found = !strcmp(k, key);
+    free(text);
+    return found;
+}
 int gui_settings_load(GuiSettings* s, const char* path, char* old, size_t size) {
     size_t bytes, n = 0;
     char *text = path ? (char*)snx_read_file(path, &bytes) : NULL, *key, *value;
@@ -220,13 +234,21 @@ int gui_settings_load(GuiSettings* s, const char* path, char* old, size_t size) 
     if (!text) return 0;
     snx_ini_start(&ini, text); /* a key names one row whatever its section, as in the game's .ini */
     while (snx_ini_next(&ini, &key, &value)) {
-        int gone, given;
+        int gone, given, moved = 0, taken = 0;
+        const char* to = NULL;
         i = find(s, key);
-        gone = i < s->count && s->values[i].plain && !strcmp(value, ".ini"); /* passed nothing: not a value now */
+        if (i == s->count && (to = ini_renamed(key)) != NULL) { /* a renamed key's pick: its new row's while the file
+                                                                   gives that one none */
+            int row = find(s, to);
+            moved = row < s->count && !file_gives(path, to);
+            if (moved) i = row;
+            taken = moved && set(s, i, value);
+        }
+        gone = !moved && i < s->count && s->values[i].plain && !strcmp(value, ".ini"); /* passed nothing: not a value */
         if (gone) set(s, i, s->values[i].start);
         /* the default picked, which runs were given over the game's .ini: no pick now */
-        given = !gone && gui_settings_set(s, key, value) && s->values[i].plain && !picked(s, i);
-        if ((gone || given) && n < size) n += (size_t)snprintf(old + n, size - n, "%s", count ? "; " : "");
+        given = !moved && !gone && gui_settings_set(s, key, value) && s->values[i].plain && !picked(s, i);
+        if ((gone || given || moved) && n < size) n += (size_t)snprintf(old + n, size - n, "%s", count ? "; " : "");
         if (gone && n < size)
             n += (size_t)snprintf(old + n, size - n, snx_tr("%s=.ini is no longer a value of %s: %s=%s now"), key,
                                   snx_tr(s->keys[i].key), key, s->values[i].start);
@@ -234,7 +256,13 @@ int gui_settings_load(GuiSettings* s, const char* path, char* old, size_t size) 
             n += (size_t)snprintf(old + n, size - n,
                                   snx_tr("%s=%s is the default of %s: no run is given it over the game's .ini"), key,
                                   value, snx_tr(s->keys[i].key));
-        count += gone || given;
+        else if (taken && n < size)
+            n += (size_t)snprintf(old + n, size - n, snx_tr("%s=%s is deprecated: %s is %s=%s now"), key, value,
+                                  snx_tr(s->keys[i].key), to, kept(s, i));
+        else if (moved && n < size)
+            n += (size_t)snprintf(old + n, size - n, snx_tr("%s=%s is deprecated and no value of %s: %s=%s now"), key,
+                                  value, snx_tr(s->keys[i].key), to, kept(s, i));
+        count += gone || given || moved;
     }
     free(text);
     gui_settings_sync(s);
@@ -277,7 +305,7 @@ int gui_settings_save(const GuiSettings* s, const char* path) {
     }
     free(old);
     /* staged beside it, then put in place: a crash mid-write leaves the old picks */
-    failed = !text || snx_mkdirs(folder) || snx_write_file(staged, text, at) || snx_replace(staged, path);
+    failed = !text || snx_mkdirs(folder) || snx_write_file(staged, text, at) || plat_replace_file(staged, path);
     if (failed) remove(staged);
     free(staged);
     free(folder);
@@ -447,19 +475,34 @@ int gui_settings_debug(const GuiSettings* s, const char* ini, int picks, char* o
 }
 const char* gui_settings_tmpfs(const GuiSettings* s) { return own_on(s, "tmpfs") ? "--tmpfs" : NULL; }
 const char* gui_settings_extract(const GuiSettings* s) { return own_on(s, "extract") ? "--extract-container" : NULL; }
-size_t gui_settings_recompile(GuiSettings* s, const char** argv) {
+size_t gui_settings_recompile(GuiSettings* s, int make, const char** argv) {
     size_t n = 0;
     int i;
     for (i = 0; i < s->own; ++i) {
         const char* value = s->values[i].kind ? NULL : picked(s, i);
         const char* key = s->values[i].key;
         if (!value || !strcmp(key, "gdbstub") || !strcmp(key, "tmpfs") || !strcmp(key, "extract") ||
-            !strcmp(key, "tracy_capture"))
+            !strcmp(key, "tracy_capture") || !strcmp(key, "java_home"))
             continue;
         snprintf(s->values[i].option, sizeof s->values[i].option, "--%s=%s", key, value);
         argv[n++] = s->values[i].option;
     }
+    /* -r reads the game's settings it recompiles with from its options alone: a run gets them with the game's */
+    for (i = s->own; make && i < s->count; ++i) {
+        const char* value = s->values[i].kind ? NULL : picked(s, i);
+        if (!value || !ini_find(g_recompile_game_ini, s->values[i].key)) continue;
+        snprintf(s->values[i].option, sizeof s->values[i].option, "--%s=%s", s->values[i].key, value);
+        argv[n++] = s->values[i].option;
+    }
     return n;
+}
+size_t gui_settings_java_home(GuiSettings* s, const char** argv) {
+    int i = find(s, "java_home");
+    const char* value = i < s->own ? picked(s, i) : NULL;
+    if (!value) return 0;
+    snprintf(s->values[i].option, sizeof s->values[i].option, "--java-home=%s", value);
+    argv[0] = s->values[i].option;
+    return 1;
 }
 size_t gui_settings_one(GuiSettings* s, const char* key, const char** argv) {
     int i = find(s, key);
@@ -469,19 +512,22 @@ size_t gui_settings_one(GuiSettings* s, const char* key, const char** argv) {
     return 1;
 }
 /* argv's --key=value for each setting picked whose key starts with prefix (all of them without one) */
-static size_t picked_options(GuiSettings* s, const char** argv, const char* prefix) {
-    size_t n = 0, length = prefix ? strlen(prefix) : 0;
+/* argv's --key=value of each setting picked; with ctr, the 3DS driver's only: its tables' (keys that start with ctr_)
+   and the Switch's it takes too */
+static size_t picked_options(GuiSettings* s, const char** argv, int ctr) {
+    size_t n = 0;
     int i;
     for (i = s->own; i < s->count; ++i) {
         const char* value = picked(s, i);
-        if (!value || !s->values[i].key || (prefix && strncmp(s->values[i].key, prefix, length))) continue;
+        const char* key = s->values[i].key;
+        if (!value || !key || (ctr && strncmp(key, "ctr_", 4) && !snx_ctr_shared_setting(key))) continue;
         snprintf(s->values[i].option, sizeof s->values[i].option, "--%s=%s", s->values[i].key, value);
         argv[n++] = s->values[i].option;
     }
     return n;
 }
 size_t gui_settings_options(GuiSettings* s, int launch, const char** argv) {
-    size_t n = picked_options(s, argv, NULL);
+    size_t n = picked_options(s, argv, 0);
     if (launch && gui_settings_tmpfs(s)) argv[n++] = gui_settings_tmpfs(s);
     if (launch && gui_settings_extract(s)) argv[n++] = gui_settings_extract(s);
     if (launch && own_on(s, "gdbstub")) {
@@ -491,6 +537,4 @@ size_t gui_settings_options(GuiSettings* s, int launch, const char** argv) {
     if (launch && own_on(s, "tracy_capture")) argv[n++] = "--tracy-capture";
     return n;
 }
-size_t gui_settings_ctr_options(GuiSettings* s, const char** argv) {
-    return picked_options(s, argv, "ctr_"); /* the 3DS driver's tables only */
-}
+size_t gui_settings_ctr_options(GuiSettings* s, const char** argv) { return picked_options(s, argv, 1); }

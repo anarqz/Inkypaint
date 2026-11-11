@@ -21,6 +21,8 @@ typedef struct RendererPrepare {
     int scanning;                /* the pass runs */
     int loaded;                  /* the shader files of earlier runs are read */
     int done;
+#define RENDERER_FILE_SIZE 96      /* a name's bytes, as the pass keeps them (shipped_pass.c's Source) */
+    char file[RENDERER_FILE_SIZE]; /* the file or segment the pass looks in now, "" once it has looked in every one */
 #define RENDERER_NOTES     48
 #define RENDERER_NOTE_SIZE 256                     /* a line's bytes: as wide as a wide window's row, which cuts it */
     char note[RENDERER_NOTES][RENDERER_NOTE_SIZE]; /* the pass's latest lines, oldest first (the log has every one) */
@@ -36,10 +38,19 @@ typedef struct Renderer {
        submitting thread), or a stream goes on after a wait (gpu_park, on the GPU thread) that the CPU may have ended
        after writing data. Caches read guest memory again. Any thread */
     void (*mem_may_have_changed)(void);
+    /* a stream goes on after a wait of its own that the GPU's work released, or the CPU through gpu_cpu_signal, which
+       started an epoch of its own (nvn_replay.c): the caches' checks take in what mem_may_have_changed has started so
+       far, which holds the CPU's writes from before every submission and signal, without starting more. Without it,
+       mem_may_have_changed. On the GPU thread */
+    void (*mem_seen)(void);
     /* the GPU thread starts running a job (1) or stops (0): the caches' checks while it runs need the CPU's writes from
        before the submissions and wait ends so far (mem_may_have_changed), and from before those its own waits end,
        but not those a later submission makes meanwhile */
     void (*stream_run)(int on);
+    /* the GPU thread is about to run a call or a job, with no lock held: what its next command waits for anyway (the
+       GPU's work on the frame slot it records in next) is waited for here, not with the renderer's lock held.
+       Optional */
+    void (*ready)(void);
     /* the 3D engine (maxwell3d.c) */
     /* A draw, a clear and a texture draw (DRAW_TEXTURE: a texture's rectangle onto color target 0, NULL: not drawn)
        of the state ds (gpu/draw_state.h): everything they read but their own arguments, the resource bindings
@@ -56,6 +67,8 @@ typedef struct Renderer {
        thread */
     void (*clear)(const DsState* ds, const DrawClear* c, const DrawOwner* o);
     void (*draw)(const DsState* ds, const DrawCall* dc, DrawOwner* o);
+    /* NVN capture control: Begin 0, End 1, Pause 2, Resume 3. Save/import the GPU byte counters without a host read. */
+    int (*xfb_control)(u32 owner, u64 control, u32 what, u32 stride, DrawOwner* o);
     void (*draw_texture)(const DsState* ds, const DrawTexture* t);
     /* the contents of the targets ds names in targets (bit i color slot i, bit 8 depth and stencil) no longer matter
        (NVN's DiscardColor and DiscardDepthStencil): the renderer may leave them undefined, at the latest when they are
@@ -68,7 +81,10 @@ typedef struct Renderer {
     /* the 2D engine: 1 when the renderer did the blit on the GPU, 0 to do it in guest memory */
     int (*blit)(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy, double sdx,
                 double sdy);
-    /* the VIC composition (gpu/video/vic.c), on the GPU, its picture kept there (docs/GPU_OWNERSHIP.md): 0 when
+    /* NVN copies choose their filter explicitly; source steps can be negative to mirror an axis. */
+    int (*blit_filter)(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy,
+                       double sdx, double sdy, int linear);
+    /* the VIC composition (gpu/video/vic.c), on the GPU, its picture kept there (docs/layers/gpu/ownership.md): 0 when
        the job exceeds the device (it is skipped) */
     int (*vic_compose)(const VicJob* j);
     /* an NVDEC picture laid out in its surfaces on the GPU, kept there as VIC's picture is: 0 when it couldn't be */
@@ -121,11 +137,12 @@ typedef struct Renderer {
     int (*release_read)(u64 a, void* dst, u64 n);
     u32 (*release_value)(u32 id); /* completed and queued increments, read consistently */
     /* the render enable (3D 0x556 IF_EQUAL when equal is set, else IF_NOT_EQUAL) compares the count at a with the one
-       at a + 16, one side a samples-passed count not known yet, the other zero: NVN's occlusion test. Values that
-       results the GPU hasn't landed hold (a compute program's) are compared on the GPU as well. -1 when neither is so
-       here (the caller reads both and compares, waiting for what is pending); 0 or 1, the comparison's result when the
-       count is known to be zero or not without the GPU; 2 when the GPU makes it, *pred the predicate the draws and
-       clears under it run on (the channel's render_pred), held until render_predicate_drop */
+       at a + 16, one side a samples-passed count not known yet, the other zero or a count of the same counter not
+       known yet either: NVN's occlusion test. Values that results the GPU hasn't landed hold (a compute program's)
+       are compared on the GPU as well. -1 when neither is so here (the caller reads both and compares, waiting for
+       what is pending); 0 or 1, the comparison's result when it is known without the GPU; 2 when the GPU makes it,
+       *pred the predicate the draws and clears under it run on (the channel's render_pred), held until
+       render_predicate_drop */
     int (*render_predicate)(u64 a, int equal, u32* pred);
     void (*render_predicate_drop)(u32 pred);
     /* the 3D engine's samples-passed counter (occlusion queries), one per draw owner (DsState.owner: a channel's
@@ -140,6 +157,11 @@ typedef struct Renderer {
     void (*stream_end)(void);
     void (*release_retire)(u32 id); /* finish this syncpoint's queued releases before its id is reused */
     void (*report_stall)(void); /* the stall watchdog: what the renderer holds back. Any thread, unlocked */
+    /* what the renderer's memory holds, as text for the line of a low memory warning. Any thread, also one that never
+       calls Vulkan, unlocked */
+    void (*memory_text)(char* out, size_t size);
+    /* the bytes of the renderer's memory blocks in all heaps, 0 before they exist. Any thread, unlocked */
+    u64 (*memory_blocks)(void);
     /* a game pause (gpu_hold): everything recorded is submitted and done on the GPU, its results landed and every queued
        release performed, so nothing of the renderer's writes guest memory until the next job. The GPU thread, between
        jobs. NULL when the renderer has nothing in flight */
@@ -174,6 +196,10 @@ typedef struct Renderer {
        present mode that doesn't show every frame, nothing presented yet). Any thread; NULL for none */
     int (*display_wait)(u64 deadline_ns, u64* refresh_ns);
     u64 (*screenshot)(const char* path); /* the hash of the frame it saved */
+    /* RenderDoc's capture of a frame: whether one can be taken (RenderDoc is in the process), and with ask a frame
+       captured, the capture key's or the menu's: the one after the next present, so the notice that the game stops
+       while it is written shows meanwhile. What it does, or that it can't, said in the log. Any thread */
+    int (*capture)(int ask);
     /* the last presented frame scaled to w x h RGBA8 (a save state's thumbnail): 0, or -1 when there is none */
     int (*thumbnail)(u8* rgba, u32 w, u32 h);
     /* the window again, its last frame (or black) under the on-screen controls and the game's menu, for when the game
@@ -183,7 +209,7 @@ typedef struct Renderer {
        wait for a quiet moment, and before an exit (at_exit), which writes it now. Any thread, while the others still
        run. NULL when the renderer keeps nothing */
     void (*save)(int at_exit);
-    /* the window given up for a fatal error's screen (plat.c's fatal, backend/sdl3.c): the swapchain and the surface go,
+    /* the window given up for a fatal error's screen (log.c's fatal, backend/sdl3.c): the swapchain and the surface go,
        as nothing else can draw in a window something presents to. Called on the failing thread, which never returns to
        its callers, so it keeps no lock. 0 when another thread held the renderer too long. NULL without a window */
     int (*release_window)(void);

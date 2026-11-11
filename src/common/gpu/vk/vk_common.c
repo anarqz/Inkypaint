@@ -53,7 +53,7 @@ bool snx_vk_has_instance_extension(const char* name) {
 VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* out) {
     *out = (SnxVkInstance){0};
     /* the window's, then debug utils and portability enumeration */
-    const char** ext = calloc((size_t)info->extension_count + 2, sizeof *ext);
+    const char** ext = calloc((size_t)info->extension_count + 3, sizeof *ext);
     if (!ext) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t next = 0;
     bool asked = false; /* the window system may ask for portability enumeration itself (SDL does on Apple systems) */
@@ -63,9 +63,14 @@ VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* ou
     }
     const char* layers[1];
     uint32_t nlayers = 0;
+    bool gpu_assisted = false;
     if (info->validation && snx_vk_has_layer("VK_LAYER_KHRONOS_validation")) {
         layers[nlayers++] = "VK_LAYER_KHRONOS_validation";
         ext[next++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        if (info->gpu_assisted && snx_vk_has_instance_extension(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+            ext[next++] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME; /* GPU-assisted validation finds bad accesses */
+            gpu_assisted = true;
+        }
         out->validation = true;
     }
     out->portability = asked;
@@ -76,9 +81,17 @@ VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* ou
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                              .pApplicationName = info->app_name,
                              .pEngineName = "ScarletNX",
-                             .apiVersion = VK_API_VERSION_1_3};
+                             .apiVersion = info->api_version ? info->api_version : VK_API_VERSION_1_3};
+    /* GPU-assisted validation (VK_EXT_validation_features) instruments the shaders to report out-of-bounds and
+       uninitialized descriptor accesses, which the plain layer can't see: the way a GPU fault is pinned to an access.
+       Only when asked: it also logs the settings it changes, and makes each run several times slower */
+    VkValidationFeatureEnableEXT vf_enable = VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT;
+    VkValidationFeaturesEXT vf = {.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
+                                  .enabledValidationFeatureCount = 1,
+                                  .pEnabledValidationFeatures = &vf_enable};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
                                .flags = out->portability ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0,
+                               .pNext = gpu_assisted ? &vf : NULL,
                                .pApplicationInfo = &app,
                                .enabledLayerCount = nlayers,
                                .ppEnabledLayerNames = nlayers ? layers : NULL,
@@ -236,4 +249,132 @@ uint32_t snx_vk_memory_type(const VkPhysicalDeviceMemoryProperties* memory, uint
     for (uint32_t i = 0; i < memory->memoryTypeCount; ++i)
         if ((bits >> i & 1) && (memory->memoryTypes[i].propertyFlags & properties) == properties) return i;
     return UINT32_MAX;
+}
+SnxVkMemoryModel snx_vk_memory_model(VkPhysicalDeviceType type, const VkPhysicalDeviceMemoryProperties* memory) {
+    /* all heaps, the biggest device-local one, the biggest the CPU maps */
+    uint64_t total = 0, local = 0, visible = 0;
+    for (uint32_t h = 0; h < memory->memoryHeapCount; ++h) {
+        total += memory->memoryHeaps[h].size;
+        if ((memory->memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && memory->memoryHeaps[h].size > local)
+            local = memory->memoryHeaps[h].size;
+    }
+    for (uint32_t t = 0; t < memory->memoryTypeCount; ++t) {
+        VkMemoryPropertyFlags f = memory->memoryTypes[t].propertyFlags;
+        uint64_t size = memory->memoryHeaps[memory->memoryTypes[t].heapIndex].size;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && size > visible)
+            visible = size;
+    }
+    if (type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU || type == VK_PHYSICAL_DEVICE_TYPE_CPU) return SNX_VK_UMA;
+    /* not a discrete GPU with resizable BAR and more memory of its own than the system's */
+    if (type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && local && visible == local && local > total / 2)
+        return SNX_VK_UMA;
+    if (local && visible >= local / 2) return SNX_VK_REBAR;
+    return SNX_VK_SMALL_BAR;
+}
+int snx_vk_pipeline_workers(int setting, int cpus) {
+    int n = cpus - 2;
+    if (setting > 0) return setting;
+    /* A first run's burst of new pipelines goes to the workers side by side, and the frame waits for them (or skips
+       their draws), so the game's threads have little to do meanwhile, and an idle worker costs nothing. A quarter of
+       8 CPUs (two workers) froze one game's first scene for 4.6 s with its caches empty, where six took 1.7 s and
+       eight 1.5 s: past six the CPUs the game's own threads use take back what more would give */
+    if (n < 2) n = 2;
+    if (n > 12) n = 12;
+    return n;
+}
+/* Two workers at normal priority, the two every machine had before Auto counted the CPUs, keep the pipelines the
+   frame waits for while the game plays at that pace. The rest take the CPU time the game's threads leave: all of it
+   in a burst, where the frame waits and the game idles, and what the system gives after the game's threads while it
+   plays */
+int snx_vk_pipeline_low_workers(int workers) { return workers > 2 ? workers - 2 : 0; }
+
+VkResult snx_vk_shader_module(VkDevice dev, const uint32_t* words, size_t size, VkShaderModule* out) {
+    VkShaderModuleCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = size, .pCode = words};
+    return vkCreateShaderModule(dev, &info, NULL, out);
+}
+static VkResult module_pipeline(VkDevice dev, VkPipelineCache cache, VkPipelineLayout layout, VkShaderModule module,
+                                const VkSpecializationInfo* spec, uint32_t subgroup, bool full, VkPipeline* out) {
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = subgroup};
+    VkComputePipelineCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                  .pNext = subgroup ? &size : NULL,
+                  .flags = full ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                  .module = module,
+                  .pName = "main",
+                  .pSpecializationInfo = spec},
+        .layout = layout};
+    return vkCreateComputePipelines(dev, cache, 1, &info, NULL, out);
+}
+VkResult snx_vk_module_pipeline(VkDevice dev, VkPipelineCache cache, VkPipelineLayout layout, VkShaderModule module,
+                                const VkSpecializationInfo* spec, VkPipeline* out) {
+    return module_pipeline(dev, cache, layout, module, spec, 0, false, out);
+}
+VkResult snx_vk_compute_pipeline_subgroups(VkDevice dev, VkPipelineCache cache, VkPipelineLayout layout,
+                                           const uint32_t* words, size_t size, uint32_t subgroup, bool full,
+                                           VkPipeline* out) {
+    VkShaderModule module;
+    VkResult r = snx_vk_shader_module(dev, words, size, &module);
+    if (r != VK_SUCCESS) return r;
+    r = module_pipeline(dev, cache, layout, module, NULL, subgroup, full, out);
+    vkDestroyShaderModule(dev, module, NULL);
+    return r;
+}
+VkResult snx_vk_compute_pipeline(VkDevice dev, VkPipelineCache cache, VkPipelineLayout layout, const uint32_t* words,
+                                 size_t size, VkPipeline* out) {
+    return snx_vk_compute_pipeline_subgroups(dev, cache, layout, words, size, 0, false, out);
+}
+VkResult snx_vk_compute_layouts(VkDevice dev, uint32_t buffers, uint32_t images, uint32_t push,
+                                VkDescriptorSetLayout* set, VkPipelineLayout* layout) {
+    VkDescriptorSetLayoutBinding bindings[SNX_VK_COMPUTE_BINDINGS];
+    *set = VK_NULL_HANDLE;
+    *layout = VK_NULL_HANDLE;
+    if (buffers > SNX_VK_COMPUTE_BINDINGS || images > SNX_VK_COMPUTE_BINDINGS - buffers)
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    for (uint32_t i = 0; i < buffers + images; ++i)
+        bindings[i] = (VkDescriptorSetLayoutBinding){.binding = i,
+                                                     .descriptorType = i < buffers ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                                                                                   : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                     .descriptorCount = 1,
+                                                     .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayoutCreateInfo si = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                          .bindingCount = buffers + images,
+                                          .pBindings = bindings};
+    VkResult r = vkCreateDescriptorSetLayout(dev, &si, NULL, set);
+    if (r != VK_SUCCESS) {
+        *set = VK_NULL_HANDLE;
+        return r;
+    }
+    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
+    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                     .setLayoutCount = 1,
+                                     .pSetLayouts = set,
+                                     .pushConstantRangeCount = push ? 1 : 0,
+                                     .pPushConstantRanges = push ? &range : NULL};
+    r = vkCreatePipelineLayout(dev, &li, NULL, layout);
+    if (r != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(dev, *set, NULL);
+        *set = VK_NULL_HANDLE;
+        *layout = VK_NULL_HANDLE;
+    }
+    return r;
+}
+void snx_vk_storage_buffers(VkDevice dev, VkDescriptorSet set, const VkDescriptorBufferInfo* infos, uint32_t count) {
+    VkWriteDescriptorSet writes[16];
+    for (uint32_t first = 0; first < count;) { /* sixteen at a time: no program here binds more, and none is refused */
+        uint32_t n = count - first < 16 ? count - first : 16;
+        for (uint32_t i = 0; i < n; ++i)
+            writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                               .dstSet = set,
+                                               .dstBinding = first + i,
+                                               .descriptorCount = 1,
+                                               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                               .pBufferInfo = &infos[first + i]};
+        vkUpdateDescriptorSets(dev, n, writes, 0, NULL);
+        first += n;
+    }
 }

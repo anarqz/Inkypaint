@@ -10,17 +10,18 @@
    stores while it runs and a later CPU write wins.
 
    A queue of its own only waits for compute, so holding signals until results land costs a dispatch's run time,
-   not the rendering backlog's (which made that ordering too slow under the old OpenGL renderer, ROADMAP.md Phase 2).
+   not the rendering backlog's (which made that ordering too slow under the old OpenGL renderer, an old roadmap phase).
    Dispatches that read textures run on the graphics queue, after everything recorded before them. */
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/shader/shader.h"
-#include "nx/gpu/shader/ampere.h"
 #include "nx/gpu/texture/descriptor.h"
+#include "nx/gpu/shader/sm86.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/gpu/vk/lookup_ways.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/renderer.h"
@@ -50,6 +51,8 @@ typedef struct {
     u64 addr;
     u64 off;
     u32 size;
+    VkWriteLog* log; /* the write log whose part gives the bytes its dispatch wrote, with a reference; NULL: compared */
+    u32 part, wseen; /* and the write tracking clock before its input was read */
 } CsOut;
 static CsOut g_out[256];
 static int g_nout;
@@ -80,6 +83,8 @@ typedef struct {
     u64 ar_cap, org_cap, cval;
     CsOut out[256];
     int nout, gfx;
+    VkWriteLog** logs; /* its dispatches' own references to their logs, dropped once it is done */
+    u32 nlogs, caplogs;
 #if defined(SNX_TRACY)
     VkQueryPool qpool; /* the batch's span on the GPU track, its two timestamps read back when it lands */
     u16 q0, q1;
@@ -89,6 +94,24 @@ typedef struct {
 #define CS_PENDING 3
 static CsBatch g_pend[CS_PENDING];
 static u32 g_phead, g_ptail; /* batches put aside, landed */
+/* the current batch's dispatches' references to their logs (CsBatch.logs) */
+static VkWriteLog** g_logs;
+static u32 g_nlogs, g_caplogs;
+static VkWriteLog* g_cs_spare; /* a log taken for a dispatch whose setup was abandoned: the next dispatch reuses it */
+/* the spare made a log of parts parts, in the GPU's memory (gpu) or in host memory: NULL when none can be made */
+static VkWriteLog* cs_log(u32 parts, int gpu) {
+    if (g_cs_spare &&
+        (vk_wlog_size(g_cs_spare) != (u64)parts * SH_WLOG_PART * 4 || vk_wlog_on_gpu(g_cs_spare) != !!gpu)) {
+        vk_wlog_put(g_cs_spare);
+        g_cs_spare = NULL;
+    }
+    if (!g_cs_spare) g_cs_spare = gpu ? vk_wlog_get_gpu(parts) : vk_wlog_get(parts);
+    return g_cs_spare;
+}
+static void logs_unref(VkWriteLog** logs, u32* n) {
+    for (u32 i = 0; i < *n; i++) vk_wlog_unref(logs[i]);
+    *n = 0;
+}
 /* draws can read results on the GPU before they land (vk_compute_gpu_src): the batch signals g_vk_csem, the next
    graphics submit waits for g_vk_cs_wait_value, and the arena they read stays alive until that frame is done */
 VkSemaphore g_vk_csem;
@@ -97,6 +120,12 @@ static u64 g_cval;
 static int g_ar_gfx;
 static u64 g_org_cap;
 u64 g_vk_dispatches, g_vk_cs_batches, g_vk_cs_wait_ns;
+/* A program's window: 80 zero bytes in place of a header, then the bytes of its code that cs_read_code reads, and zeros
+   after them. It takes as much code as a graphics program's window (pipeline.c's SH_CODE): an Ounce game has a
+   compute program of 256,160 bytes. In a window of 64 KiB that program had no end, and each of its dispatches was
+   skipped as not translated */
+#define CS_CODE   0x80000u
+#define CS_WINDOW (CS_CODE + 80u)
 #if defined(SNX_TRACY)
 u64 g_vk_cs_cpu_reads; /* dispatches kept on the compute queue because the CPU reads what they write */
 #endif
@@ -145,17 +174,32 @@ u64 vk_cs_skipped(char* why, size_t size) {
 
 static u8 g_cb[QMD_NUM_CONST_BUFFERS][MAX_CONST_BUFFER_BYTES];
 static u32 g_cbn[QMD_NUM_CONST_BUFFERS];
+/* The constant buffers a pending write in place covers: g_cb doesn't hold them. The GPU copies them for the dispatch,
+   after the write, and the CPU reads them, waiting for the submit, only for words a translation depends on. One game's
+   dispatches bound 256 bytes of constants such a write covered once a frame, and the wait held the GPU thread for about
+   18 ms of each frame with the GPU idle behind it */
+static u32 g_cb_later;
+static u64 g_cb_at[QMD_NUM_CONST_BUFFERS];
 static int cs_cb_read(u32 idx, u32 off, u32* out) {
     if (idx < QMD_NUM_CONST_BUFFERS && off + 4 <= g_cbn[idx]) {
+        if (g_cb_later >> idx & 1) {
+            g_cb_later &= ~(1u << idx);
+            gmem_read(g_cb_at[idx], g_cb[idx], g_cbn[idx]);
+        }
         *out = snx_ld_le32(g_cb[idx] + off); /* g_cb keeps the guest's bytes, for the uniform buffers */
         return 1;
     }
     return 0;
 }
+/* a constant buffer word for the handles a program loads from memory (vk_memory_handles) */
+static u32 cs_memh_cbuf(void* user, u32 bank, u32 off) {
+    (void)user;
+    u32 v = 0;
+    cs_cb_read(bank, off, &v);
+    return v;
+}
 
 static void cs_init(void) {
-    VkDescriptorPoolSize sz[VK_POOL_TYPES];
-    VkDescriptorPoolCreateInfo dci = {0};
     if (g_cpool) return;
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                    .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
@@ -170,13 +214,9 @@ static void cs_init(void) {
                                     .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
     VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};
     VK_OK(vkCreateSemaphore(g_vk.dev, &sci, NULL, &g_vk_csem));
-    /* the dispatches of a batch: a batch that runs out lands, which resets the pool */
-    vk_pool_sizes(sz, 1024);
-    dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dci.maxSets = 1024;
-    dci.poolSizeCount = VK_POOL_TYPES;
-    dci.pPoolSizes = sz;
-    VK_OK(vkCreateDescriptorPool(g_vk.dev, &dci, NULL, &g_dpool));
+    /* the dispatches of a batch: a batch that runs out lands, which resets the pool. Its sets are the compute
+       layout's, which has no texture arrays */
+    g_dpool = vk_desc_pool_new(0);
 }
 
 /* a bigger arena; only between batches, nothing points into it then */
@@ -259,10 +299,8 @@ static u64 arena_alloc(u64 size) {
    own two-query pool, so a landed batch's results survive the batches recorded after it */
 static VkQueryPool g_cqpool;
 static u16 g_cq0, g_cq1;
-static u64 g_cq_ep;       /* the connection the batch's begin went out on */
-static i64 g_cs_cal_prev; /* the client's clock at the track's last calibration pair */
-static u64 g_cs_cal_conn; /* the connection that baseline was taken on */
-static int g_cs_cal_ok;   /* the context was announced calibrated, so calibration events are for it */
+static u64 g_cq_ep;             /* the connection the batch's begin went out on */
+static SnxTracyGpuCal g_cs_cal; /* the announcement's anchor, and the connection it belongs to */
 /* the landed batch's timestamps onto the track: the context announced at its first read-back (with the calibration
    clock's pair for its anchor when it has one), then calibrated or anchored, then the pair of timestamps its zone
    went out with */
@@ -274,27 +312,18 @@ static void cs_times(VkQueryPool pool, u16 q0, u16 q1, u64 ep) {
     int cal = vk_gpuprof_calibrated();
     i64 cpu = 0, gpu = 0;
     int have = cal && vk_gpuprof_clock(&cpu, &gpu);
-    u64 conn = snx_tracy_connection_id();
-    if (conn != g_cs_cal_conn) { /* a new connection's server re-anchored at the replayed context */
-        g_cs_cal_conn = conn;
-        g_cs_cal_prev = 0;
-        g_cs_cal_ok = 0; /* its announcement sets this again, as the client replays the context */
-    }
+    snx_tracy_gpu_cal_reconnect(&g_cs_cal);
     /* A context is announced calibrated only with a pair in hand: without one the server has no anchor and
        applies no calibration to the times sent after it, which shows as times far from the CPU's. The flag
        latches at the announcement, so a context announced without one is never sent calibration events: the
        server would assert on a context it was told is uncalibrated. */
     if (snx_tracy_gpu_context(VK_GPU_CTX_COMPUTE, have ? gpu : ts2[1], g_vk.props.limits.timestampPeriod, have,
                               "compute")) {
-        g_cs_cal_prev = have ? cpu : 0; /* the anchor is the announcement's own pair */
-        g_cs_cal_ok = have;
+        snx_tracy_gpu_cal_announce(&g_cs_cal, have, have ? cpu : 0); /* the anchor is the announcement's pair */
     }
     if (have) {
-        if (g_cs_cal_ok && g_cs_cal_prev) {
-            i64 delta = cpu - g_cs_cal_prev;
-            if (delta > 0) snx_tracy_gpu_calibrate(gpu, delta, VK_GPU_CTX_COMPUTE);
-        }
-        g_cs_cal_prev = cpu;
+        i64 delta = snx_tracy_gpu_cal_delta(&g_cs_cal, cpu);
+        if (delta > 0) snx_tracy_gpu_calibrate(gpu, delta, VK_GPU_CTX_COMPUTE);
     } else
         snx_tracy_gpu_sync(ts2[1], VK_GPU_CTX_COMPUTE);
     if (q0 && q1) {
@@ -332,6 +361,7 @@ static void cs_submit(void) {
     vk_queue_unlock(g_vk.compute);
     if (r == VK_ERROR_DEVICE_LOST) {
         vk_ok_(r, "vkQueueSubmit2 (compute)", __FILE__, __LINE__);
+        vk_ck_report();
         fatal("vulkan: the GPU device was lost (driver reset or crash)");
     }
     g_recording = 0;
@@ -343,22 +373,41 @@ static void cs_submit(void) {
     }
 }
 static void cs_wait(u64 value) {
-    VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-                              .semaphoreCount = 1,
-                              .pSemaphores = &g_vk_csem,
-                              .pValues = &value};
     u64 t0 = plat_ns();
     SNX_ZONE_C(z, "vk compute wait", 0xb05252);
     SNX_ZONE_VALUE(z, value);
     gpu_wait_note("a compute batch", value);
-    VK_OK(vkWaitSemaphores(g_vk.dev, &wi, UINT64_MAX));
+    vk_wait_semaphore(g_vk_csem, value);
     gpu_wait_note(NULL, 0);
     __atomic_add_fetch(&g_vk_cs_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
 }
-/* the arena's results that changed, into guest memory, after its batch is done */
+/* the arena's results into guest memory, after its batch is done: of a logged one the bytes its dispatch wrote, each
+   of them and no other, its reference to the log dropped then; of another, the bytes that changed */
+static VkRun* g_runs;
+static u32 g_nruns, g_capruns;
+static void run_add(void* user, u32 from, u32 to) {
+    (void)user;
+    if (g_nruns == g_capruns) {
+        u32 cap = g_capruns ? g_capruns * 2 : 256;
+        VkRun* grown = realloc(g_runs, (size_t)cap * sizeof *grown);
+        if (!grown) fatal("Out of memory landing a compute result");
+        g_runs = grown;
+        g_capruns = cap;
+    }
+    g_runs[g_nruns++] = (VkRun){from, to};
+}
 static void cs_write_back(VmaAllocation mem, const u8* ar, const u8* org, const CsOut* out, int nout) {
     vmaInvalidateAllocation(g_vk.vma, mem, 0, VK_WHOLE_SIZE);
-    for (int i = 0; i < nout; i++) vk_write_changed(out[i].addr, ar + out[i].off, org + out[i].off, out[i].size);
+    for (int i = 0; i < nout; i++) {
+        if (!out[i].log) {
+            vk_write_changed(out[i].addr, ar + out[i].off, org + out[i].off, out[i].size);
+            continue;
+        }
+        g_nruns = 0;
+        vk_wlog_runs(out[i].log, out[i].part, out[i].size, run_add, NULL);
+        vk_write_runs(out[i].addr, ar + out[i].off, g_runs, g_nruns, out[i].wseen);
+        vk_wlog_unref(out[i].log);
+    }
 }
 /* an arena whose batch has landed: draws that read it may still run (gfx), so it waits for their frame like the
    arenas draws read; one they didn't read is free now */
@@ -388,6 +437,7 @@ static void cs_land_oldest(void) {
     cs_times(b->qpool, b->q0, b->q1, b->ep);
 #endif
     cs_write_back(b->ar_mem, b->ar_ptr, b->org, b->out, b->nout);
+    logs_unref(b->logs, &b->nlogs);
     g_landing = was;
     outs_pages(b->out, b->nout, -1);
     vkResetDescriptorPool(g_vk.dev, b->dpool, 0);
@@ -419,20 +469,13 @@ static void cs_put_aside(void) {
                                           .commandPool = g_cpool,
                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
                                           .commandBufferCount = 1};
-        VkDescriptorPoolSize sz[VK_POOL_TYPES];
-        VkDescriptorPoolCreateInfo dci = {0};
         VK_OK(vkAllocateCommandBuffers(g_vk.dev, &ai, &b->cb));
 #if defined(SNX_TRACY)
         VkQueryPoolCreateInfo qi = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
         VK_OK(vkCreateQueryPool(g_vk.dev, &qi, NULL, &b->qpool));
 #endif
-        vk_pool_sizes(sz, 1024);
-        dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dci.maxSets = 1024;
-        dci.poolSizeCount = VK_POOL_TYPES;
-        dci.pPoolSizes = sz;
-        VK_OK(vkCreateDescriptorPool(g_vk.dev, &dci, NULL, &b->dpool));
+        b->dpool = vk_desc_pool_new(0);
     }
     cb = b->cb;
     dp = b->dpool;
@@ -462,6 +505,16 @@ static void cs_put_aside(void) {
 #endif
     memcpy(b->out, g_out, (size_t)g_nout * sizeof g_out[0]);
     b->nout = g_nout;
+    { /* the logs' references swap lists too: the batch's, empty since it landed, is the next one's */
+        VkWriteLog** l = b->logs;
+        u32 cap = b->caplogs;
+        b->logs = g_logs;
+        b->nlogs = g_nlogs;
+        b->caplogs = g_caplogs;
+        g_logs = l;
+        g_nlogs = 0;
+        g_caplogs = cap;
+    }
     g_phead++;
     g_ccb = cb;
     g_dpool = dp;
@@ -489,6 +542,7 @@ static void cs_land(void) {
     g_cq0 = g_cq1 = 0;
 #endif
     cs_write_back(g_ar_mem, g_ar_ptr, g_org, g_out, g_nout);
+    logs_unref(g_logs, &g_nlogs);
     outs_pages(g_out, g_nout, -1);
     /* only now: until the results are in memory, readers on other threads wait for this landing in
        vk_compute_mem_need */
@@ -504,6 +558,61 @@ static void cs_land(void) {
     cs_any_update();
 }
 
+/* Window w of the windows a dispatch binds for a pointer table in constant buffer bank (SH_GBUF_TABLE): the bank's
+   64-bit words that map are its pointers, and each run of memory mapped from the lowest pointer not in an earlier run
+   (at most 16 MiB, as vk_gbuf_desc binds a bare address) holds those below its end. With more runs than windows, the
+   two runs closest together are bound as one, the memory between them too, until they fit: copy_runs reads what
+   isn't mapped as zero. *base 0 for a window the table has no run for, with the 16 bytes an unbound buffer gets. One
+   game's culling programs keep 20 pointers in cbuf 4, in 11 runs over two stretches of about 2 MiB, and one of them
+   has 9 buffer slots left for them */
+static int u64_order(const void* a, const void* b) {
+    u64 x = *(const u64*)a, y = *(const u64*)b;
+    return x < y ? -1 : x > y;
+}
+static void table_window(u32 bank, u32 w, u32 windows, u64* base, u32* len) {
+    u64 v[512], from[64], to[64];
+    u32 n = 0, runs = 0, unused;
+    *base = 0;
+    *len = 16;
+    if (bank >= QMD_NUM_CONST_BUFFERS) return;
+    /* a bank a pending write in place covers isn't in g_cb yet (g_cb_later): the windows are made of its words, so it
+       is read now, after the write, or they would be the table an earlier dispatch left there */
+    cs_cb_read(bank, 0, &unused);
+    for (u32 o = 0; o + 8 <= g_cbn[bank] && n < 512; o += 8) {
+        u64 x = snx_ld_le32(g_cb[bank] + o) | (u64)snx_ld_le32(g_cb[bank] + o + 4) << 32;
+        if (x && !(x & 3) && !(x >> 40)) v[n++] = x; /* the GPU's addresses have 40 bits */
+    }
+    qsort(v, n, sizeof *v, u64_order);
+    for (u32 i = 0; i < n && runs < 64;) {
+        u64 cpu = 0, run = gmmu_run(v[i], 16u << 20, &cpu) & ~3ull;
+        if (!run) { /* no memory there: a word that is no pointer */
+            i++;
+            continue;
+        }
+        from[runs] = v[i];
+        to[runs++] = v[i] + run;
+        while (i < n && v[i] < to[runs - 1]) i++;
+    }
+    while (runs > windows) { /* the two runs closest together, as one window of at most 16 MiB */
+        u32 best = runs;
+        for (u32 k = 0; k + 1 < runs; k++)
+            if (to[k + 1] - from[k] <= (16u << 20) && (best == runs || from[k + 1] - to[k] < from[best + 1] - to[best]))
+                best = k;
+        if (best == runs) break;
+        to[best] = to[best + 1] > to[best] ? to[best + 1] : to[best];
+        for (u32 k = best + 1; k + 1 < runs; k++) from[k] = from[k + 1], to[k] = to[k + 1];
+        runs--;
+    }
+    if (runs > windows && !w)
+        LOG_LIMIT(1,
+                  "vulkan: a compute program's pointer table in constant buffer %u has %u runs of mapped memory "
+                  "that its %u windows can't hold: the pointers in the others read 0\n",
+                  bank, runs, windows);
+    if (w < runs) {
+        *base = from[w];
+        *len = (u32)(to[w] - from[w]);
+    }
+}
 /* A descriptor can fail after its inputs were copied into the arena. No command references those inputs yet. */
 static void cs_abandon_binding(u8* originals[8]) {
     vk_buf_writable_abort(); /* a deferred dispatch's outputs, not recorded */
@@ -644,40 +753,105 @@ void vk_compute_mem_need_map(u64 a, u64 n) {
 
 /* the pipeline of a program (80 zero bytes, then the code), by its code and launch parameters, and by the constant
    buffer words its translation read */
-/* A program is translated for the numeric types of its sampled and storage images. Storage stores use
-   rt_int_mask bits 8 and up to switch the bound/bindless default between float and integer, and rt_sint_mask's
-   corresponding bits to select signed stores. Atomics retain their R32ui declaration. */
+/* A program is translated for the numeric types of its sampled and storage images. Image masks select float,
+   unsigned or signed stores independently of the graphics stage's parameters. Atomics retain R32ui declarations. */
 typedef struct {
     u64 tex_int, tex_sint, tex_rect;
     u32 image, image_sint;
     u8 query[SH_MAXTEX]; /* the dimension of each texture only a TXQ names (ShaderInfo.tex_query_hint) */
 } CsKey;
 static CsPipe g_cs_alloc_failed = {.failed = 1}; /* out of memory: not cached, retried */
-static CsPipe* cs_pipe(const u8* code, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k) {
+/* the key of a program (code, its window as cs_read_code makes it), its launch parameters and its variant, its BRX
+   tables read through read; *blen: the bytes of the window the program takes */
+static u64 cs_key(const u8* code, u32 flow_base, u32 lx, u32 ly, u32 lz, u32 shm, const CsKey* k, VkCbReader read,
+                  u32* blen) {
+    u64 key = vk_shader_hash(code, CS_WINDOW, blen, read) ^ ((u64)lx << 40) ^ ((u64)ly << 48) ^ ((u64)lz << 56) ^
+              ((u64)shm << 20) ^ ((u64)k->image << 32) ^ (u64)k->tex_int * 0x9E3779B97F4A7C15ull ^
+              (u64)k->tex_sint * 0xC2B2AE3D27D4EB4Full ^ (u64)k->image_sint * 0xA24BAED4963EE407ull ^
+              (u64)k->tex_rect * 0x165667B19E3779F9ull;
+    if (shader_absolute_flow(code, CS_WINDOW)) key ^= (u64)flow_base * 0xD6E8FEB86659FD93ull;
+    for (u32 q = 0; q < SH_MAXTEX; q++) key ^= (u64)k->query[q] * (0x9E3779B97F4A7C15ull + 2 * q + 1) << (q & 15);
+    return key;
+}
+static CsPipe* cs_make(const u8* code, u32 blen, u64 key, u32 flow_base, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k,
+                       VkCbReader read);
+static int cs_replay_read(u32 idx, u32 off, u32* out);
+/* Whether a translation reads other lanes: a GroupNonUniform capability (61 to 68), or CooperativeMatrixKHR (6022:
+   sm86_translate.c's hmma_coop, whose 16x16 matrices take a subgroup of 32 lanes), among those the module starts
+   with. Its lanes are a warp's 32, which the translation finds as its own 32 of a subgroup of 32 or 64; in a
+   subgroup of 64 a lane's read of another is a full-wave permute, which RADV makes of two LDS permutes, a permlane64
+   and a save and restore of exec for each (GFX10 to 11.5), where a subgroup of 32 takes one. One game's video
+   upscaler, whose matrix multiplies (HMMA) gather 16 words a lane each, has blocks of 32x2 and 32x4 that RADV ran in
+   wave64 */
+static int cs_reads_lanes(const u32* spv, size_t words) {
+    for (size_t at = 5; at < words;) {
+        u32 width = spv[at] >> 16;
+        if (!width || at + width > words || (spv[at] & 0xffffu) != 17) break; /* past the OpCapability ones */
+        if (width == 2 && ((spv[at + 1] >= 61 && spv[at + 1] <= 68) || spv[at + 1] == 6022)) return 1;
+        at += width;
+    }
+    return 0;
+}
+/* whether a translation has shared memory: an OpVariable (59) of the Workgroup storage class (4), which the
+   translation declares when the program addresses shared memory (sm86_translate.c's shared_var) */
+static int cs_uses_shared(const u32* spv, size_t words) {
+    for (size_t at = 5; at < words;) {
+        u32 width = spv[at] >> 16;
+        if (!width || at + width > words) break;
+        if ((spv[at] & 0xffffu) == 59 && width >= 4 && spv[at + 3] == 4) return 1;
+        if ((spv[at] & 0xffffu) == 54) break; /* OpFunction: the variables of the module come before */
+        at += width;
+    }
+    return 0;
+}
+/* p, made from code (blen bytes of its window), kept in the pipeline file for the next run, which makes it before the
+   game asks (vk_cs_pipe_load): the window's bytes the translation reads, with the words after them that a lookahead
+   past its last instruction would read, as a graphics shader's source is kept (pipeline.c) */
+static void cs_keep(const CsPipe* p, const u8* code, u32 blen, u32 flow_base, u32 lx, u32 ly, u32 lz, u32 shm,
+                    const CsKey* k) {
+    const u32 launch[5] = {lx, ly, lz, shm, flow_base};
+    u32 n = ((blen + 7u) & ~7u) + 64u;
+    if (n > CS_WINDOW) n = CS_WINDOW;
+    vk_pf_cspipe(p->key, launch, &p->cbr, k, sizeof *k, code, n);
+}
+static CsPipe* cs_pipe(const u8* code, u32 flow_base, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k) {
     u32 blen;
-    u64 key = vk_shader_hash(code, 0x10000 + 80, &blen, cs_cb_read) ^ ((u64)lx << 40) ^ ((u64)ly << 48) ^
-              ((u64)lz << 56) ^ ((u64)shm << 20) ^ ((u64)k.image << 32) ^ (u64)k.tex_int * 0x9E3779B97F4A7C15ull ^
-              (u64)k.tex_sint * 0xC2B2AE3D27D4EB4Full ^ (u64)k.image_sint * 0xA24BAED4963EE407ull ^
-              (u64)k.tex_rect * 0x165667B19E3779F9ull;
-    for (u32 q = 0; q < SH_MAXTEX; q++) key ^= (u64)k.query[q] * (0x9E3779B97F4A7C15ull + 2 * q + 1) << (q & 15);
+    u64 key = cs_key(code, flow_base, lx, ly, lz, shm, &k, cs_cb_read, &blen);
     CsPipe* p = g_csp[key & 255];
     while (p && (p->key != key || !vk_cb_reads_hold(&p->cbr, cs_cb_read))) p = p->next;
     if (p) return p;
-    p = calloc(1, sizeof *p);
+    p = cs_make(code, blen, key, flow_base, lx, ly, lz, shm, k, cs_cb_read);
     if (!p) return &g_cs_alloc_failed;
-    p->key = key;
     p->next = g_csp[key & 255];
     g_csp[key & 255] = p;
+    if (!p->failed) cs_keep(p, code, blen, flow_base, lx, ly, lz, shm, &k);
+    return p;
+}
+/* the pipeline of a program, made but not in the table: NULL when out of memory */
+static CsPipe* cs_make(const u8* code, u32 blen, u64 key, u32 flow_base, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k,
+                       VkCbReader read) {
+    CsPipe* p = calloc(1, sizeof *p);
+    if (!p) return NULL;
+    p->key = key;
+    p->si.flow_base = flow_base;
     p->si.cs_local[0] = lx;
     p->si.cs_local[1] = ly;
     p->si.cs_local[2] = lz;
+    /* An Ounce program's shared memory is the size its control section declares (nvn_section.h's 0x64), as the
+       console's driver puts it in the QMD, rounded up to the 256 bytes the console allocates in: an access past the
+       declared size would still land in the block's own allocation there. The translation clamps an access past the
+       array to its last word (sm86_translate.c's mem_ptr). One game's video upscaler declares 0x5460 bytes and
+       addresses exactly that; with the 16 KiB a program without a size got before, its tiles folded onto that last
+       word and raced there, and its frames came out as strips of other tiles' bytes. A program that declares 0 and
+       still addresses shared memory gets the translation's 16 KiB, and a log line below says so */
+    if (shm && g_shader_sm86) shm = (shm + 255u) & ~255u;
     p->si.shared_size = (int)shm;
     /* A block may ask for more shared memory than the device gives (48 KiB on the console, 32 KiB on Adreno 6xx to
        8xx). The program then gets the device's size when no access of it can reach past that, and is skipped
        otherwise: an access past the array would read and write another word */
     u32 shared_max = g_vk.props.limits.maxComputeSharedMemorySize, shared, reach;
     if (shm > shared_max) {
-        if (!shader_shared_fit(code, 0x10000 + 80, p->si.cs_local, shm, shared_max, &shared, &reach)) {
+        if (!shader_shared_fit(code, CS_WINDOW, p->si.cs_local, shm, shared_max, &shared, &reach)) {
             char upto[48];
             if (reach == SH_SHARED_ANY)
                 snprintf(upto, sizeof upto, "an address it can't bound");
@@ -695,22 +869,28 @@ static CsPipe* cs_pipe(const u8* code, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k)
             (unsigned long long)key, shm, shared_max, reach, shared);
         p->si.shared_size = (int)shared;
     }
-    p->si.rt_int_mask = k.image << 8;
-    p->si.rt_sint_mask = k.image_sint << 8;
+    p->si.img_int_mask = k.image;
+    p->si.img_sint_mask = k.image_sint;
     p->si.tex_int_mask = k.tex_int;
     p->si.tex_sint_mask = k.tex_sint;
     p->si.tex_rect_mask = k.tex_rect;
     memcpy(p->si.tex_query_hint, k.query, sizeof p->si.tex_query_hint);
     const char* corpus = vk_corpus_dir();
-    if (corpus) shader_corpus_save(corpus, code, blen, 0x10000 + 80, ST_CS, &p->si, key);
+    if (corpus) shader_corpus_save(corpus, code, blen, CS_WINDOW, ST_CS, &p->si, key);
     size_t nw = 0;
-    u32* spv = vk_translate_spirv(code, 0x10000 + 80, ST_CS, &p->si, &nw, cs_cb_read, &p->cbr);
+    u32* spv = vk_translate_spirv(code, CS_WINDOW, ST_CS, &p->si, &nw, read, &p->cbr);
     if (!spv || p->si.unsupported) {
         p->failed = 1;
         LOG("vulkan: compute %016llx not translated: %s\n", (unsigned long long)key,
             p->si.first_unsupported[0] ? p->si.first_unsupported : "unsupported feature or shader");
         return p;
     }
+    /* not for a pipeline of an earlier run (vk_cs_pipe_load): one saved before the size was read has 0 in its key */
+    if (!shm && g_shader_sm86 && read != cs_replay_read && cs_uses_shared(spv, nw))
+        LOG_LIMIT(8,
+                  "vulkan: compute %016llx declares no shared memory and addresses it: it gets the translation's 16 "
+                  "KiB\n",
+                  (unsigned long long)key);
     u32 image_slots = g_vk.props.limits.maxPerStageDescriptorStorageImages;
     if (image_slots > g_vk.props.limits.maxDescriptorSetStorageImages)
         image_slots = g_vk.props.limits.maxDescriptorSetStorageImages;
@@ -721,32 +901,105 @@ static CsPipe* cs_pipe(const u8* code, u32 lx, u32 ly, u32 lz, u32 shm, CsKey k)
         p->failed = 1;
         return p;
     }
-    VkShaderModuleCreateInfo mi = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = spv};
-    VkShaderModule m;
-    int ok = VK_OK(vkCreateShaderModule(g_vk.dev, &mi, NULL, &m));
-    free(spv);
-    if (!ok) {
+    /* subgroups of 32 for one that reads other lanes (cs_reads_lanes), whole where the block's x is whole subgroups (as
+       Vulkan asks of the flag) */
+    int warp = g_vk.has_cs_warp32 && cs_reads_lanes(spv, nw);
+    if (!VK_OK(snx_vk_compute_pipeline_subgroups(g_vk.dev, vk_pipeline_cache(), g_vk.cs_playout, spv, (size_t)nw * 4,
+                                                 warp ? 32 : 0, warp && lx % 32 == 0, &p->p)))
         p->failed = 1;
-        return p;
-    }
-    /* the console's warp of 32 lanes, where the GPU would run more in a subgroup (device.c) */
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo warp = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
-    int warp32 = g_vk.cs_warp32_max && (u64)lx * ly * lz <= g_vk.cs_warp32_max;
-    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                                .pNext = warp32 ? &warp : NULL,
-                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                                                .module = m,
-                                                .pName = "main"},
-                                      .layout = g_vk.cs_playout};
-    if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &p->p))) p->failed = 1;
-    vkDestroyShaderModule(g_vk.dev, m, NULL);
+    free(spv);
     if (!p->failed)
         LOG_LIMIT(12, "vulkan: compute %016llx ready: block %ux%ux%u, %d global buffers, %d textures, %d images\n",
                   (unsigned long long)key, lx, ly, lz, p->si.ngbuf, p->si.ntex, p->si.nimg);
     return p;
+}
+
+/* a pipeline that isn't in the table, gone */
+static void cs_free(CsPipe* p) {
+    if (p->p) vkDestroyPipeline(g_vk.dev, p->p, NULL);
+    free(p->cbr.r);
+    free(p);
+}
+static int cs_reads_same(const VkCbReads* a, const VkCbReads* b);
+/* the compute pipelines of the pipeline file, made on its reading thread (vk_cs_pipe_load) */
+static struct {
+    PMutex lock;             /* list's */
+    CsPipe* list;            /* made, for the next dispatch to put in the table (cs_take_loaded) */
+    int any;                 /* list holds one: read by every dispatch without the lock, written rarely */
+    const VkCbReads* replay; /* the reads of the one being made, which translating it again answers from */
+} g_cs_load = {.lock = PMUTEX_INIT};
+/* vk_lock held: the loaded pipelines in the table, but those a dispatch made meanwhile (a game started without waiting
+   for the shaders) */
+static void cs_take_loaded(void) {
+    if (!__atomic_load_n(&g_cs_load.any, __ATOMIC_ACQUIRE)) return;
+    pm_lock(&g_cs_load.lock);
+    CsPipe* list = g_cs_load.list;
+    g_cs_load.list = NULL;
+    __atomic_store_n(&g_cs_load.any, 0, __ATOMIC_RELAXED);
+    pm_unlock(&g_cs_load.lock);
+    while (list) {
+        CsPipe *p = list, *q;
+        list = p->next;
+        for (q = g_csp[p->key & 255]; q && (q->key != p->key || !cs_reads_same(&q->cbr, &p->cbr)); q = q->next) {}
+        if (q) {
+            cs_free(p);
+            continue;
+        }
+        p->next = g_csp[p->key & 255];
+        g_csp[p->key & 255] = p;
+    }
+}
+/* a read of a kept pipeline's translation, answered from the reads it was translated with (vk_cs_pipe_load's thread
+   alone). A read it didn't make answers that the buffer isn't bound; a dispatch whose buffers hold more then makes its
+   own (cs_pipe checks every read) */
+static int cs_replay_read(u32 idx, u32 off, u32* out) {
+    const VkCbReads* r = g_cs_load.replay;
+    for (u32 i = 0; i < r->n; i++)
+        if (r->r[i].idx == idx && r->r[i].off == off) {
+            *out = r->r[i].v;
+            return (int)r->r[i].ok;
+        }
+    return 0;
+}
+static int cs_reads_same(const VkCbReads* a, const VkCbReads* b) {
+    return a->n == b->n && (!a->n || !memcmp(a->r, b->r, a->n * sizeof *a->r));
+}
+int vk_cs_pipe_load(const u32 launch[5], const u32* cbr, u32 ncbr, const u8* vkey, u32 nkey, const u8* code, u32 ncode,
+                    int record) {
+    CsKey k;
+    if (nkey != sizeof k || ncode > CS_WINDOW) return 0;
+    memcpy(&k, vkey, sizeof k);
+    u8* window = calloc(1, CS_WINDOW);
+    VkCbRead* reads = ncbr ? malloc(ncbr * sizeof *reads) : NULL;
+    if (!window || (ncbr && !reads)) {
+        free(window);
+        free(reads);
+        return 0;
+    }
+    memcpy(window, code, ncode);
+    if (ncbr) memcpy(reads, cbr, ncbr * sizeof *reads);
+    VkCbReads replay = {reads, ncbr};
+    u32 blen;
+    g_cs_load.replay = &replay;
+    u64 key = cs_key(window, launch[4], launch[0], launch[1], launch[2], launch[3], &k, cs_replay_read, &blen);
+    CsPipe* p = cs_make(window, blen, key, launch[4], launch[0], launch[1], launch[2], launch[3], k, cs_replay_read);
+    g_cs_load.replay = NULL;
+    int made = p && !p->failed;
+    if (made) {
+        if (record) cs_keep(p, window, blen, launch[4], launch[0], launch[1], launch[2], launch[3], &k);
+        /* queued for the next dispatch to put in the table (cs_take_loaded): this thread holds the file's lock, which
+           a dispatch recording a pipeline takes under vk_lock, so it can't take vk_lock itself */
+        pm_lock(&g_cs_load.lock);
+        p->next = g_cs_load.list;
+        g_cs_load.list = p;
+        __atomic_store_n(&g_cs_load.any, 1, __ATOMIC_RELEASE);
+        pm_unlock(&g_cs_load.lock);
+        p = NULL;
+    }
+    if (p) cs_free(p);
+    free(window);
+    free(reads);
+    return made;
 }
 
 int vk_buffer_image(const u32* tic, int kind, VkBufImg* out) {
@@ -812,45 +1065,32 @@ static int cs_code_unchanged(u64 pa, u32 len, u64 gw, u32 wseen) {
     }
     return 1;
 }
-/* Both the initial translation and format specialization use the same bounded program. Returns the bytes of guest
-   memory it read from pa */
-static u32 cs_read_code(u64 pa, u8* dst, int ampere, u32 texture_bank, int* tensor) {
-    if (tensor) *tensor = 0;
-    if (ampere) {
-        u8* native = malloc(0x10000);
-        if (!native) return 0;
-        gmem_read_code(pa, native, 0x10000);
-        ShAmpereInfo info;
-        int ok = shader_ampere_lower(native, 0x10000, 0, dst, 0x10000 + 80, &info);
-        if (!ok && tensor) *tensor = (int)info.tensor;
-        if (ok && info.texture_buffer != ~0u && info.texture_buffer != texture_bank) {
-            snprintf(info.error, sizeof info.error, "native bound texture bank %u differs from supplied bank %u",
-                     info.texture_buffer, texture_bank);
-            ok = 0;
-        }
-        if (ok) memset(dst + info.bytes, 0, 0x10000 + 80 - info.bytes);
-        else WARN_LIMIT(16, "vulkan: Ampere compute %llx +%x: %s\n",
-                        (unsigned long long)pa, info.error_offset, info.error);
-        free(native);
-        return ok ? info.source_bytes : 0;
-    }
-    u32 code_size = 0x10000;
+/* Both the initial translation and format specialization use the same bounded program, in the window dst (CS_WINDOW
+   bytes). bytes: the program's code bytes as its front end knows them (DispatchState.code_bytes), 0 when it doesn't.
+   *used: how far dst held bytes other than zero after the last read into it, which only this function sets. Returns
+   the bytes of guest memory it read from pa */
+static u32 cs_read_code(u64 pa, u32 bytes, u8* dst, u32* used) {
     /* NVN puts a header with its program size 0x100 bytes before compute code. Bounded by it, a BRX whose
-       targets aren't resolved can't scan into the unrelated programs that follow in the same window. Other
-       clients keep the whole window. */
+       targets aren't resolved can't scan into the unrelated programs that follow in the same window. An Ounce
+       program has no header: its control section gives its size (bytes). Other clients keep 64 KiB. A program
+       longer than CS_CODE stays cut, and is not translated */
+    u32 code_size = !bytes ? 0x10000 : bytes < CS_CODE ? bytes : CS_CODE;
     u8 header[8];
     if (pa >= 0x100 && gmem_read_code_cpu(pa - 0x100, header, 8) == 8) {
         u32 magic = snx_ld_le32(header), declared = snx_ld_le32(header + 4);
-        if (magic == 0x12345679 && declared >= 0x80 && declared <= 0x10000 && !(declared & 7) &&
+        if (magic == 0x12345679 && declared >= 0x80 && declared <= CS_CODE && !(declared & 7) &&
             gmem_host(pa, declared))
             code_size = declared;
     }
-    memset(dst, 0, 0x10000 + 80);
+    /* the reads below write all of [80, 80 + code_size), zeros past what they find: only what an earlier, longer
+       program left past that is cleared, not the whole window (8 times the old 64 KiB) at every read */
+    if (*used > 80 + code_size) memset(dst + 80 + code_size, 0, *used - (80 + code_size));
+    *used = 80 + code_size;
     /* what the GPU holds in the window lands only when the program may reach it (gmem_code_cut) */
     u64 cpu = gmem_read_code_cpu(pa, dst + 80, code_size);
     if (cpu < code_size) {
         u32 len;
-        vk_shader_hash(dst, 0x10000 + 80, &len, cs_cb_read);
+        vk_shader_hash(dst, CS_WINDOW, &len, cs_cb_read);
         if (gmem_code_cut(len, 80 + cpu, 80 + code_size)) gmem_read_code(pa, dst + 80, code_size);
     }
     return code_size;
@@ -858,7 +1098,7 @@ static u32 cs_read_code(u64 pa, u8* dst, int ampere, u32 texture_bank, int* tens
 
 /* Storage buffers kept on the GPU (the model of Citron Neo's buffer cache, buffer_cache.h's
    BindHostComputeStorageBuffers and MarkWrittenBuffer, Copyright 2022 yuzu Emulator Project and 2025 citron Emulator
-   Project, GPL-3.0-or-later), on the ownership ScarletNX's engines already use (docs/GPU_OWNERSHIP.md), so that the
+   Project, GPL-3.0-or-later), on the ownership ScarletNX's engines already use (docs/layers/gpu/ownership.md), so that the
    guest's own pages are trapped and land only when the CPU touches them, not at a sync point. A range one resource
    holds whole is bound where it is. Any other is copied, the CPU's bytes by the CPU and the GPU's by the GPU
    (vk_guest_read_device): into staging when it is only read, into a resource of its own when it is written, which then
@@ -930,77 +1170,37 @@ static void res_unref_all(VkOwnRes** made, int n) {
         }
 }
 
-/* A stand-in for a tensor-core upscaler the lowering refuses (its HMMA matrix multiplies): the frame it reads
-   blitted into the image it writes, bilinear, on the GPU. It is not the game's upscaler, only a plain scale of its
-   input, so the output has no reconstruction or sharpening. The pair is the texture handle at bank 0 + 0x90 and
-   the image handle at + 0xa0 (one game's), else the first two handles from 0x80 to 0x11c that form one
-   (tic_upscale_pair): GRID0 Eglantine's KeplerCompute::UpscaleInsteadOfNativeProgram, Copyright 2026 Eden Emulator
-   Project, GPL-3.0-or-later. 0 when none does or the blit can't be done: the dispatch is skipped, writing nothing */
-/* whether the native program at pa ends by decoding sRGB to linear, as one game's upscaler does: its threshold
-   (0.04045) and exponent (2.4) as half-precision pairs, the immediates of an HSETP2 (opcode 0x434) and an HMUL2
-   (0x832). A copy of its sRGB input left the frame encoded twice, washed out (GRID0 Eglantine's detection). Kept by
-   program, as the scan reads 64 KiB */
-static int cs_decodes_srgb(u64 pa) {
-    static struct {
-        u64 pa;
-        int decodes;
-    } seen[16];
-    static u32 next;
-    for (u32 i = 0; i < 16; i++)
-        if (seen[i].pa == pa) return seen[i].decodes;
-    u32* code = malloc(0x10000);
-    int threshold = 0, exponent = 0;
-    if (code) {
-        gmem_read_code(pa, code, 0x10000);
-        for (u32 w = 0; w + 1 < 0x10000 / 4; w += 4) {
-            u32 op = snx_ld_le32((const u8*)&code[w]) & 0xfff, imm = snx_ld_le32((const u8*)&code[w + 1]);
-            threshold |= op == 0x434 && imm == 0x292d292du;
-            exponent |= op == 0x832 && imm == 0x40cc40ccu;
-        }
-        free(code);
+/* Whether a program that logs its writes reads and writes its storage buffers in the GPU mirror (mirror.c): each one
+   run of guest memory, at an offset the device binds a storage buffer at. cpu[i]: each buffer's guest address. An
+   Ounce program's buffer is all of the memory mapped from its address, up to 16 MiB (vk_gbuf_desc): made anew for each
+   dispatch, with its input copied in on the CPU and composed over the results before it, the copies took most of one
+   game's GPU thread (hundreds of 16 MiB bindings a frame, at addresses a few KiB apart).
+   A Switch program logs its writes too (shader/write_log.c), but its buffers have the size the game binds, and it
+   doesn't take the mirror: with it, one Switch game's props (a table's umbrella, plants, a wall's glow) vanished for
+   one frame in 3 to 9 of 250 shots in each of three runs, and in none of 250 without it (two runs) or with it where the
+   host doesn't trap guest memory (memory_traps=2). What of the mirror's GPU-owned pages (vk_mirror_publish) loses
+   them is not found yet */
+static int mirror_plan(const CsPipe* p, int ng, const u64* sa, const u32* ss, u64* cpu) {
+    u64 align = g_vk.props.limits.minStorageBufferOffsetAlignment;
+    int marked = 0;
+    if (!p->si.nmarks || !g_shader_sm86 || !vk_mirror_on()) return 0;
+    for (int i = 0; i < ng; i++) {
+        cpu[i] = 0;
+        if (!sa[i]) continue;
+        if (gmmu_run(sa[i], ss[i], &cpu[i]) != ss[i] || (cpu[i] & (align - 1))) return 0;
+        /* a buffer written without a log would never land from the mirror: the harvest lands only the bytes logged */
+        if ((p->si.gbuf_wmask >> i & 1) && !p->si.gbuf_mark[i]) return 0;
+        marked |= p->si.gbuf_mark[i] != 0;
     }
-    seen[next].pa = pa;
-    seen[next].decodes = threshold && exponent;
-    next = (next + 1) % 16;
-    return threshold && exponent;
+    return marked;
 }
-static int cs_upscale_stand_in(const DispatchState* d) {
-    u32 tic_in[8], tic_out[8], from = 0, to = 0;
-    if (d->cb_inline[0] != DS_CB_BANK0 || !d->tex_pool) return 0;
-    const u8* b0 = d->bank0;
-    /* the TIC entry a handle at off names, when it is in the pool */
-    #define CS_HANDLE_TIC(off, tic)                                                                                  \
-        (snx_ld_le32(b0 + (off)) && (snx_ld_le32(b0 + (off)) & 0xFFFFF) <= d->tex_max &&                             \
-         (vk_gmem_words(d->tex_pool + (snx_ld_le32(b0 + (off)) & 0xFFFFF) * 32ull, (tic), 8), 1))
-    if (CS_HANDLE_TIC(0x90, tic_in) && CS_HANDLE_TIC(0xa0, tic_out) && tic_upscale_pair(tic_in, tic_out))
-        from = 0x90, to = 0xa0;
-    for (u32 a = 0x80; a < 0x120 && !from; a += 4) {
-        if (!CS_HANDLE_TIC(a, tic_in)) continue;
-        for (u32 b = a + 4; b < 0x120; b += 4)
-            if (CS_HANDLE_TIC(b, tic_out) && tic_upscale_pair(tic_in, tic_out)) {
-                from = a, to = b;
-                break;
-            }
-    }
-    #undef CS_HANDLE_TIC
-    if (!from) {
-        LOG_LIMIT(4, "vulkan: Ampere compute %llx: a tensor-core program with no frame and upscale in its handles "
-                     "(skipped)\n", (unsigned long long)d->code);
-        return 0;
-    }
-    Surf* src = vk_tex_from_tic(tic_in);
-    Surf* dst = src ? vk_tex_from_tic_storage(tic_out) : NULL;
-    int decode = cs_decodes_srgb(d->code);
-    if (!vk_surf_upscale(src, dst, decode)) {
-        LOG_LIMIT(4, "vulkan: Ampere compute %llx: the upscale stand-in's blit of formats %08x to %08x can't be done "
-                     "(skipped)\n", (unsigned long long)d->code, tic_in[0], tic_out[0]);
-        return 0;
-    }
-    LOG_LIMIT(1, "vulkan: Ampere compute %llx: a tensor-core upscaler, stood in for by a bilinear scale of bank 0 "
-                 "+%#x (%ux%u) into +%#x (%ux%u)%s, not the game's upscaler\n", (unsigned long long)d->code, from,
-              src->w, src->h, to, dst->w, dst->h, decode ? " decoded from sRGB as the program does" : "");
-    g_vk_dispatches++;
-    return 1;
+/* the results other than the mirror's pending over [gva, gva + len) land, as a read of guest memory has them: the
+   mirror's own are where it reads them */
+static void mirror_need_others(u64 gva, u64 len) {
+    if (g_cs_any) vk_compute_mem_need(gva, len);
+    vk_buf_mem_need(gva, len);
+    vk_gfx_image_mem_need(gva, len);
+    vk_release_need(gva, len);
 }
 
 void vk_dispatch(const DispatchState* d) {
@@ -1034,7 +1234,9 @@ void vk_dispatch(const DispatchState* d) {
         }
     }
     cs_init();
+    cs_take_loaded();
     /* the constant buffers bound (reading them lands results they overlap), or the dispatch's inline blocks */
+    g_cb_later = 0;
     for (u32 i = 0; i < QMD_NUM_CONST_BUFFERS; i++) {
         g_cbn[i] = 0;
         if (!(d->cb_on >> i & 1)) continue;
@@ -1047,6 +1249,11 @@ void vk_dispatch(const DispatchState* d) {
         u32 sz = d->cb_size[i];
         if (!sz || sz > sizeof g_cb[i]) sz = sizeof g_cb[i];
         g_cbn[i] = sz;
+        if (vk_uma_pending(d->cb_addr[i], sz)) {
+            g_cb_later |= 1u << i;
+            g_cb_at[i] = d->cb_addr[i];
+            continue;
+        }
         gmem_read(d->cb_addr[i], g_cb[i], sz);
     }
     /* Recheck code at a new submit or instruction invalidation, as vk_shader_get does: unchanged by write tracking
@@ -1058,17 +1265,28 @@ void vk_dispatch(const DispatchState* d) {
         u64 shader_generation;
         u64 code_hash; /* of the code window cs_pipe translated */
         u64 gw;        /* gpu_mem_generation() when the window was read */
-        u32 epoch, lx, ly, lz, shm, ampere;
+        u32 epoch, lx, ly, lz, shm;
         u32 wseen, code_len; /* vk_ww_now() then, and the bytes of the window */
         CsPipe* p;
     };
-    static struct cs_fast fc[64];
+    /* by the program's address (lookup_ways.h). An Ounce game dispatches a few hundred programs a frame: in 64 entries
+       they put each other out, and almost every dispatch read, hashed and walked its program again (up to 512 KiB,
+       CS_WINDOW) */
+    static struct cs_fast fc[VK_CSF_SETS * VK_CSF_WAYS];
     u64 pa = d->code;
     u32 epoch = vk_ww_epoch(); /* before the code is checked or read */
-    struct cs_fast* fe = &fc[((pa >> 8) ^ (pa >> 16)) & 63];
+    struct cs_fast *ways = &fc[vk_csf_set(pa) * VK_CSF_WAYS], *fe = NULL;
+    for (u32 w = 0; w < VK_CSF_WAYS && !fe; w++)
+        if (ways[w].p && ways[w].addr == pa && ways[w].lx == lx && ways[w].ly == ly && ways[w].lz == lz &&
+            ways[w].shm == shm)
+            fe = &ways[w];
+    if (!fe) { /* an empty way, else the one used longest ago */
+        fe = &ways[0];
+        for (u32 w = 1; w < VK_CSF_WAYS && fe->p; w++)
+            if (!ways[w].p || (i32)(ways[w].epoch - fe->epoch) < 0) fe = &ways[w];
+    }
     CsPipe* p = fe->p;
     int same = p && fe->addr == pa && fe->lx == lx && fe->ly == ly && fe->lz == lz && fe->shm == shm &&
-               fe->ampere == d->ampere &&
                vk_cb_reads_hold(&p->cbr, cs_cb_read);
     if (same && (fe->shader_generation != g_vk.shader_generation || fe->epoch != epoch)) {
         if (cs_code_unchanged(pa, fe->code_len, fe->gw, fe->wseen)) {
@@ -1079,33 +1297,23 @@ void vk_dispatch(const DispatchState* d) {
         }
     }
     if (!same || fe->shader_generation != g_vk.shader_generation || fe->epoch != epoch) {
-        static u8 code_buf[0x10000 + 80]; /* compute programs have no header: 80 zero bytes stand in for one */
+        static u8 code_buf[CS_WINDOW]; /* compute programs have no header: 80 zero bytes stand in for one */
+        static u32 code_used;
         CsKey unkeyed = {0};
         u32 wseen = vk_ww_now();
         u64 gw = gpu_mem_generation(); /* both before the bytes are read */
-        int tensor;
-        u32 code_len = cs_read_code(pa, code_buf, d->ampere, d->tex_bank, &tensor), reach;
-        if (!code_len) {
-            if (!tensor || !cs_upscale_stand_in(d)) g_cs_skips[CS_SKIP_UNTRANSLATED]++;
-            return;
-        }
-        if (d->bank0_partial) { /* its buffers aren't where its program reads them */
-            LOG_LIMIT(4, "vulkan: Ampere compute %llx: its storage buffers' places in bank 0 are not known (skipped)\n",
-                      (unsigned long long)pa);
-            g_cs_skips[CS_SKIP_UNTRANSLATED]++;
-            return;
-        }
+        u32 code_len = cs_read_code(pa, d->code_bytes, code_buf, &code_used), reach;
+        /* same window and cbuf reads: same program, so skip vk_shader_hash's walk (5% of one game's GPU thread). The
+           window's zeros past what was read are left out */
+        u64 h = vk_hash(code_buf, 80 + (u64)code_len);
         /* the program's own bytes, which its translation reaches: what follows it in the window can change freely */
         vk_shader_hash(code_buf, sizeof code_buf, &reach, cs_cb_read);
-        if (!d->ampere && reach > 80 && reach - 80 < code_len) code_len = reach - 80;
-        /* same window and cbuf reads: same program, so skip vk_shader_hash's walk (5% of one game's GPU thread) */
-        u64 h = vk_hash(code_buf, sizeof code_buf);
+        if (reach > 80 && reach - 80 < code_len) code_len = reach - 80;
         if (!same || h != fe->code_hash) {
-            p = cs_pipe(code_buf, lx, ly, lz, shm, unkeyed);
+            p = cs_pipe(code_buf, (u32)(pa - 80), lx, ly, lz, shm, unkeyed);
             fe->code_hash = h;
         }
         fe->addr = pa;
-        fe->ampere = d->ampere;
         fe->shader_generation = g_vk.shader_generation;
         fe->epoch = epoch;
         fe->wseen = wseen;
@@ -1158,13 +1366,14 @@ void vk_dispatch(const DispatchState* d) {
     int queried = 0;
     for (i = 0; i < SH_MAXTEX; i++) queried |= ck.query[i] != 0;
     if (ck.tex_int || ck.image || ck.image_sint || ck.tex_rect || queried) {
-        if (!p->keyed || (p->keyed->si.rt_int_mask >> 8) != ck.image || p->keyed->si.tex_int_mask != ck.tex_int ||
-            p->keyed->si.tex_sint_mask != ck.tex_sint || (p->keyed->si.rt_sint_mask >> 8) != ck.image_sint ||
+        if (!p->keyed || p->keyed->si.img_int_mask != ck.image || p->keyed->si.tex_int_mask != ck.tex_int ||
+            p->keyed->si.tex_sint_mask != ck.tex_sint || p->keyed->si.img_sint_mask != ck.image_sint ||
             p->keyed->si.tex_rect_mask != ck.tex_rect ||
             memcmp(p->keyed->si.tex_query_hint, ck.query, sizeof ck.query) != 0) {
-            static u8 keyed_code[0x10000 + 80];
-            if (!cs_read_code(pa, keyed_code, d->ampere, d->tex_bank, NULL)) return;
-            p->keyed = cs_pipe(keyed_code, lx, ly, lz, shm, ck);
+            static u8 keyed_code[CS_WINDOW];
+            static u32 keyed_used;
+            cs_read_code(pa, d->code_bytes, keyed_code, &keyed_used);
+            p->keyed = cs_pipe(keyed_code, (u32)(pa - 80), lx, ly, lz, shm, ck);
         }
         p = p->keyed;
     }
@@ -1179,21 +1388,34 @@ void vk_dispatch(const DispatchState* d) {
         g_cs_skips[CS_SKIP_FEATURE]++;
         return;
     }
-    /* storage buffers: {address, size} in constant buffer 0 */
+    /* storage buffers: {address, size} in constant buffer 0, or a bare address in the constant buffer the key names
+       (SH_GBUF_*) */
     u64 sa[16];
     u32 ss[16];
     int ng = p->si.ngbuf > 16 ? 16 : p->si.ngbuf;
     u64 need = 0;
+    int tables = 0;
     for (int i = 0; i < ng; i++) {
-        u32 v[3] = {0, 0, 0};
-        cs_cb_read(0, p->si.gbuf_cbuf_off[i], &v[0]);
-        cs_cb_read(0, p->si.gbuf_cbuf_off[i] + 4, &v[1]);
-        cs_cb_read(0, p->si.gbuf_cbuf_off[i] + 8, &v[2]);
+        if (SH_GBUF_TABLE(p->si.gbuf_cbuf_off[i])) { /* a pointer table's window, whose base the program reads */
+            u32 windows = 0;
+            for (int j = 0; j < ng; j++)
+                windows += SH_GBUF_TABLE(p->si.gbuf_cbuf_off[j]) &&
+                           SH_GBUF_BANK(p->si.gbuf_cbuf_off[j]) == SH_GBUF_BANK(p->si.gbuf_cbuf_off[i]);
+            table_window(SH_GBUF_BANK(p->si.gbuf_cbuf_off[i]), SH_GBUF_TABLE_WINDOW(p->si.gbuf_cbuf_off[i]), windows,
+                         &sa[i], &ss[i]);
+            need += ss[i] + vk_stage_align();
+            tables = 1;
+            continue;
+        }
+        u32 v[3] = {0, 0, 0}, bank = SH_GBUF_BANK(p->si.gbuf_cbuf_off[i]), off = SH_GBUF_OFFSET(p->si.gbuf_cbuf_off[i]);
+        /* the address's words: an indirect buffer's are its parent's, which vk_gbuf_desc follows to the pointer */
+        for (u32 w = 0; w < (bank ? 2u : 3u); w++) cs_cb_read(bank, off + 4 * w, &v[w]);
         ss[i] = vk_gbuf_desc(ST_CS, p->si.gbuf_cbuf_off[i], v, &sa[i]);
         need += ss[i] + vk_stage_align();
     }
     for (int i = 0; i < 8; i++)
         if (p->si.cbuf_mask & (1u << i)) need += g_cbn[i] + vk_stage_align();
+    if (p->si.root_max) need += SH_ROOT_BYTES + vk_stage_align();
     /* buffer images: their headers from the compute engine's texture pool, handles from its texture bank */
     for (i = 0; i < p->si.nimg && i < 8; i++) {
         u64 tic_base;
@@ -1215,6 +1437,7 @@ void vk_dispatch(const DispatchState* d) {
         need += bimg[i].bytes + vk_stage_align();
     }
     need += sizeof(i32) * 320 + vk_stage_align(); /* optional format data */
+    if (tables) need += 16 * 16 + vk_stage_align(); /* the windows' bases (SNX_VKB_MBASE) */
     /* dispatches that read textures run on the graphics queue, after what was recorded before them. Inputs that
        pending compute results overlap land those first, before anything is put in the arena. With unified memory every
        dispatch does: its storage buffers are read and written in place (uma.c), in order with the draws on one queue,
@@ -1222,6 +1445,11 @@ void vk_dispatch(const DispatchState* d) {
     int gfx = vk_uma() || p->si.ntex > 0 || p->si.nimg > 0, overlap = 0, retries = 0;
     /* so does an indirect one: its grid is read where the graphics queue's buffers hold guest memory (vk_buf_get) */
     gfx = gfx || d->indirect != 0;
+    /* and one whose storage buffers are in the GPU mirror, which the graphics queue's submits bring up to date and
+       land (mirror.c, mirror_plan) */
+    u64 mcpu[16];
+    int mir = mirror_plan(p, ng, sa, ss, mcpu);
+    gfx = gfx || mir;
     VkBuffer grid_buf = VK_NULL_HANDLE, cb0_buf = VK_NULL_HANDLE;
     u64 grid_off = 0, cb0_off = 0;
     u32 cb0_range = 0;
@@ -1345,7 +1573,14 @@ rebind:
                 o = arena_alloc(range);
                 dst = g_ar_ptr + o;
             }
-            memcpy(dst, g_cb[i], n);
+            if (g_cb_later >> i & 1 && deferred) {
+                vk_render_end(); /* copies happen outside rendering passes */
+                vk_guest_read(g_cb_at[i], n, dst, cbuf, o);
+            } else {
+                u32 unused;
+                if (g_cb_later >> i & 1) cs_cb_read((u32)i, 0, &unused); /* the arena isn't a copy's target */
+                memcpy(dst, g_cb[i], n);
+            }
             memset(dst + n, 0, range - n);
             if (!i) {
                 cb0_buf = cbuf;
@@ -1357,10 +1592,60 @@ rebind:
                                            .dstSet = set,
                                            .dstBinding = SNX_VKB_CB + i,
                                            .descriptorCount = 1,
-                                           .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                           .descriptorType = vk_cbuf_type((u32)i),
                                            .pBufferInfo = &bi[nw]};
             nw++;
         }
+    if (p->si.root_max) { /* an Ounce program's root tables, the bytes it reads (SNX_VKB_ROOT) */
+        u32 range = (p->si.root_max + 15u) & ~15u;
+        VkBuffer rbuf = g_ar;
+        u64 o;
+        u8* dst;
+        if (deferred) {
+            dst = vk_stage(range, vk_stage_align(), &rbuf, &o);
+            if (!dst) {
+                g_cs_skips[CS_SKIP_RESOURCES]++;
+                return;
+            }
+        } else {
+            o = arena_alloc(range);
+            dst = g_ar_ptr + o;
+        }
+        memcpy(dst, d->root, range);
+        bi[nw] = (VkDescriptorBufferInfo){rbuf, o, range};
+        w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                       .dstSet = set,
+                                       .dstBinding = SNX_VKB_ROOT,
+                                       .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                       .pBufferInfo = &bi[nw]};
+        nw++;
+    }
+    /* the program's write log (ShaderInfo.gbuf_mark): a deferred dispatch's written buffers land only the bytes the
+       log gives, and every dispatch that marks must bind it, or the stores' atomic OR reads an unwritten descriptor
+       (Xid 13). Part p is SH_WLOG_PART words, its flags first, at the program's own place in the log. In the mirror
+       only the GPU reads it (vk_mirror_fold): in the GPU's memory (writelog.c) */
+    VkWriteLog* log = NULL;
+    if (p->si.nmarks && !(log = cs_log(p->si.nmarks, mir))) {
+        g_cs_skips[CS_SKIP_RESOURCES]++;
+        return;
+    }
+    u32 wseen = vk_ww_now(); /* before the inputs are read */
+    /* in the mirror, brought up to date: what other work has pending there lands first. Where it can't be (no memory
+       to bind there), the buffers take the copies, as without the mirror */
+    VkBuffer mbuf[16];
+    u64 moff[16];
+    if (mir) {
+        for (int i = 0; i < ng; i++)
+            if (sa[i]) mirror_need_others(sa[i], ss[i]);
+        for (int i = 0; i < ng && mir; i++)
+            if (sa[i]) mir = vk_mirror_slice(sa[i], ss[i], &mbuf[i], &moff[i]);
+        /* the copies' path reads the log on the CPU (land_logged): one in host memory */
+        if (!mir && log && !(log = cs_log(p->si.nmarks, 0))) {
+            g_cs_skips[CS_SKIP_RESOURCES]++;
+            return;
+        }
+    }
     u64 so[16];
     VkBuffer bi_buf[16];
     int chained = 0;
@@ -1370,7 +1655,17 @@ rebind:
         int alias = -1;
         for (int k = 0; k < i && resident && alias < 0; k++)
             if (sa[k] && sa[k] == sa[i] && ss[k] == ss[i]) alias = k; /* one range bound twice names one buffer */
-        if (resident && alias >= 0) {
+        if (mir) {
+            if (sa[i]) {
+                sbuf = mbuf[i];
+                o = moff[i];
+            } else if (!vk_buf_copy(0, ss[i], &sbuf, &o)) {
+                vk_buf_writable_abort();
+                g_cs_skips[CS_SKIP_STORAGE_BUFFER]++;
+                return;
+            }
+            so[i] = o;
+        } else if (resident && alias >= 0) {
             sbuf = bi_buf[alias];
             o = so[alias];
             so[i] = o;
@@ -1384,9 +1679,13 @@ rebind:
         } else if (deferred) {
             /* written: a pending result of its own, from its original bytes; read: the bytes draws would read,
                which may be an earlier draw's or dispatch's result on the GPU */
-            int ok = (p->si.gbuf_wmask >> i) & 1 ? vk_buf_copy_writable(sa[i], ss[i], &sbuf, &o, 1)
-                     : sa[i]                     ? vk_buf_get_strict(sa[i], ss[i], &sbuf, &o)
-                                                 : vk_buf_copy(0, ss[i], &sbuf, &o);
+            int ok = (p->si.gbuf_wmask >> i) & 1
+                         ? log && p->si.gbuf_mark[i]
+                               ? vk_buf_copy_writable_logged(sa[i], ss[i], &sbuf, &o, 1, log, p->si.gbuf_mark[i] - 1u,
+                                                             !((p->si.gbuf_rmask >> i) & 1))
+                               : vk_buf_copy_writable(sa[i], ss[i], &sbuf, &o, 1)
+                     : sa[i] ? vk_buf_get_strict(sa[i], ss[i], &sbuf, &o)
+                             : vk_buf_copy(0, ss[i], &sbuf, &o);
             if (!ok) {
                 vk_buf_writable_abort();
                 g_cs_skips[CS_SKIP_STORAGE_BUFFER]++;
@@ -1398,10 +1697,14 @@ rebind:
             o = so[i] = chain[i] >= 0 ? (u64)chain[i] : arena_alloc(ss[i]);
             if (chain[i] >= 0)
                 ; /* written by an earlier dispatch of the batch, read in place */
-            else if (sa[i])
+            /* read: its bytes copied in. So are those of one written and not logged: its result is what differs from
+               them after the dispatch, and a store of the bytes zeroed in their place would differ from nothing */
+            else if (sa[i] && (((p->si.gbuf_rmask >> i) & 1) || !(log && p->si.gbuf_mark[i])))
                 gmem_read(sa[i], g_ar_ptr + o, ss[i]);
-            else
+            else {
+                if (sa[i]) gmem_need(sa[i], ss[i]); /* write-only: results pending there land, but nothing is read */
                 memset(g_ar_ptr + o, 0, ss[i]);
+            }
         }
         bi_buf[i] = sbuf;
         bi[nw] = (VkDescriptorBufferInfo){sbuf, o, ss[i]};
@@ -1410,6 +1713,53 @@ rebind:
                                        .dstBinding = SNX_VKB_SSBO + i,
                                        .descriptorCount = 1,
                                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                       .pBufferInfo = &bi[nw]};
+        nw++;
+    }
+    if (log) {
+        /* the write log's buffer: the part each global buffer uses is in the program (gbuf_mark), so only this
+           binding and no MBASE */
+        bi[nw] = (VkDescriptorBufferInfo){vk_wlog_buffer(log), 0, vk_wlog_size(log)};
+        w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                       .dstSet = set,
+                                       .dstBinding = SNX_VKB_WPAGES,
+                                       .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                       .pBufferInfo = &bi[nw]};
+        nw++;
+    }
+    if (tables) {
+        /* each pointer table window's base and length, at its buffer's slot: 16 vec4 of words (SNX_VKB_MBASE) */
+        u32 mb[64] = {0};
+        for (int i = 0; i < ng; i++)
+            if (SH_GBUF_TABLE(p->si.gbuf_cbuf_off[i])) {
+                mb[4 * i] = (u32)sa[i];
+                mb[4 * i + 1] = (u32)(sa[i] >> 32);
+                mb[4 * i + 2] = ss[i];
+            }
+        VkBuffer mbase = g_ar;
+        u64 o = 0;
+        u8* dst;
+        if (deferred)
+            dst = vk_stage(sizeof mb, vk_stage_align(), &mbase, &o);
+        else {
+            o = arena_alloc(sizeof mb);
+            dst = g_ar_ptr + o;
+        }
+        if (!dst) {
+            res_unref_all(made, ng);
+            g_cs_skips[CS_SKIP_RESOURCES]++;
+            cs_abandon_binding(originals);
+            return;
+        }
+        memcpy(dst, mb, sizeof mb);
+        snx_le32_array(dst, sizeof mb / 4); /* the shader reads the words little-endian */
+        bi[nw] = (VkDescriptorBufferInfo){mbase, o, sizeof mb};
+        w[nw] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                       .dstSet = set,
+                                       .dstBinding = SNX_VKB_MBASE,
+                                       .descriptorCount = 1,
+                                       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                                        .pBufferInfo = &bi[nw]};
         nw++;
     }
@@ -1423,24 +1773,37 @@ rebind:
         u32 tcb = d->tex_bank;
         int fmt_used = 0;
         i32 fmt[320] = {0}; /* SNX_FMT, std140: snx_ic[8] snx_tc[32] snx_ib[8] snx_tb[32], 16 bytes each */
+        u32 memh[SH_MAXTEX] = {0}; /* the handles the program loads from memory */
+        for (int i = 0; i < p->si.ntex && i < SH_MAXTEX; i++)
+            if (p->si.tex[i].flags & SNX_TEX_MEMORY) {
+                Sm86EvalIo io = {NULL, cs_memh_cbuf, vk_memh_mem};
+                vk_memory_handles(&p->si, &io, memh);
+                break;
+            }
         for (int i = 0; i < p->si.ntex && i < SH_MAXTEX; i++) {
             ShTex* st = &p->si.tex[i];
             u32 h = 0, h2 = 0;
-            cs_cb_read(st->bindless ? (st->bl_cbuf & 7) : tcb, st->cbuf_off * 4, &h);
-            if (st->bindless && st->bl2 && st->bl2_cbuf == SH_HANDLE_IMM)
-                h |= st->bl2_off;
-            else if (st->bindless && st->bl2 && cs_cb_read(st->bl2_cbuf & 7, st->bl2_off * 4, &h2))
-                h |= h2;
-            u32 tic[8], tsc[8];
-            vk_gmem_words(tic_base + (u64)texture_handle_tic_id(h) * TEXTURE_POOL_ENTRY_BYTES, tic, 8);
-            vk_gmem_words(tsc_base + (u64)texture_handle_tsc_id(h) * TEXTURE_POOL_ENTRY_BYTES, tsc, 8);
+            if (st->flags & SNX_TEX_MEMORY)
+                h = memh[i];
+            else {
+                cs_cb_read(st->bindless ? (st->bl_cbuf & 7) : tcb, st->cbuf_off * 4, &h);
+                if (st->bindless && st->bl2 && st->bl2_cbuf == SH_HANDLE_IMM)
+                    h |= st->bl2_off;
+                else if (st->bindless && st->bl2 && cs_cb_read(st->bl2_cbuf & 7, st->bl2_off * 4, &h2))
+                    h |= h2;
+            }
+            u32 tic[8] = {0}, tsc[8] = {0};
+            /* a handle from memory the program alone makes (SH_PROBE_NONE) names no header: no texture */
+            if (!(st->flags & SNX_TEX_MEMORY) || st->cbuf_off != SH_PROBE_NONE) {
+                vk_gmem_words(tic_base + (u64)texture_handle_tic_id(h) * TEXTURE_POOL_ENTRY_BYTES, tic, 8);
+                vk_gmem_words(tsc_base + (u64)texture_handle_tsc_id(h) * TEXTURE_POOL_ENTRY_BYTES, tsc, 8);
+            }
             VkImageViewType want = vk_tex_view_type(st);
-            Surf* t = st->flags & 1 ? vk_tex_from_tic_raw(tic) : vk_tex_from_tic(tic);
+            Surf* t = vk_tex_from_tic_guest(tic, st->flags & 1);
             /* a program fetching samples (flags bit 1) reads a multisampled image, others a single-sampled one: an
                image of other samples reads zeros, as a missing texture does */
             int ms = (st->flags & 2) != 0;
             if (t && ms != (t->msaa != 0)) t = NULL;
-            t = vk_rt_unscaled(t); /* the program's texel coordinates are the guest's */
             if ((st->flags & 1) && !t) {
                 LOG_LIMIT(4, "vulkan: raw surface load requires a 32-bit color format (skipped)\n");
                 g_cs_skips[CS_SKIP_TEXTURE]++;
@@ -1493,6 +1856,27 @@ rebind:
                 return;
             }
             vk_gmem_words(tic_base + (h & 0xFFFFF) * 32ull, tic, 8);
+            /* a slot with nothing bound (an empty header): an empty image, which nothing writes back. One game's
+               program that makes a texture's levels from its first has seven image slots, one for each level, and
+               the game leaves those past the texture's last level empty (images 4 to 6 of a texture of 4 levels).
+               Skipped whole for them, the dispatch left levels 1 to 3 zero, and the trilinear lookups of the
+               texture drew a dark square under the game's kart */
+            VkImageView null_view = VK_NULL_HANDLE;
+            Surf* null_image = vk_tic_empty(tic)
+                                   ? vk_null_storage(vk_storage_image_type(&p->si, i), p->si.img[i].kind, &null_view)
+                                   : NULL;
+            if (null_image) {
+                vk_surf_use(vk_cmd(), null_image, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_STORAGE_IMAGE_ACCESS);
+                ii[p->si.ntex + i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, null_view, VK_IMAGE_LAYOUT_GENERAL};
+                w[nw++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                 .dstSet = set,
+                                                 .dstBinding = SNX_VKB_IMG + i,
+                                                 .descriptorCount = 1,
+                                                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                 .pImageInfo = &ii[p->si.ntex + i]};
+                continue;
+            }
             Surf* t = vk_tex_from_tic_storage(tic);
             u64 image_bytes;
             VkImageView view = vk_storage_image_view(t, &p->si, i, &image_bytes);
@@ -1632,8 +2016,13 @@ rebind:
     /* the outputs, once every input is read (an input can alias another storage buffer's output) */
     for (int i = 0; i < ng && !deferred; i++)
         if (((p->si.gbuf_wmask >> i) & 1) && sa[i]) {
-            memcpy(g_org + so[i], g_ar_ptr + so[i], ss[i]);
-            g_out[g_nout++] = (CsOut){sa[i], so[i], ss[i]};
+            /* a logged result needs no original bytes: its log gives what its dispatch wrote */
+            VkWriteLog* l = log && p->si.gbuf_mark[i] ? log : NULL;
+            if (l)
+                vk_wlog_ref(l);
+            else
+                memcpy(g_org + so[i], g_ar_ptr + so[i], ss[i]);
+            g_out[g_nout++] = (CsOut){sa[i], so[i], ss[i], l, l ? p->si.gbuf_mark[i] - 1u : 0, wseen};
             pend_add(&g_pages, sa[i], ss[i], 1);
         }
     /* buffer images land like storage buffers: only the bytes the dispatch changed are written back */
@@ -1646,6 +2035,7 @@ rebind:
             g_out[g_nout].addr = bimg[i].gva;
             g_out[g_nout].off = bufimg_off[i];
             g_out[g_nout].size = bimg[i].bytes;
+            g_out[g_nout].log = NULL;
             g_nout++;
             pend_add(&g_pages, bimg[i].gva, bimg[i].bytes, 1);
         }
@@ -1698,12 +2088,48 @@ rebind:
         rec_CmdCopyBuffer(cb, grid_buf, cb0_buf, 1, &gc);
         vk_all_barrier(cb);
     }
+    if (mir) { /* after the earlier programs' writes of the mirror, which it may read or write again */
+        VkMemoryBarrier2 mmb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                .dstAccessMask =
+                                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+        VkDependencyInfo mdi = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mmb};
+        rec_CmdPipelineBarrier2(cb, &mdi);
+    }
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->p);
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.cs_playout, 0, 1, &set, 0, NULL);
-    if (d->indirect)
-        rec_CmdDispatchIndirect(cb, grid_buf, grid_off);
-    else
-        rec_CmdDispatch(cb, gx, gy, gz);
+    if (d->indirect) {
+        rec_CmdDispatchIndirectKey(cb, grid_buf, grid_off, p->key, pa);
+    } else {
+        vk_ck(cb, VK_CK_DISPATCH, gx, gy, gz, 0);
+        rec_CmdDispatchKey(cb, gx, gy, gz, p->key, pa);
+    }
+    if (mir) { /* the bytes its log gives into the mirror's mask, for the submit's harvest to land */
+        VkMirFold f[16];
+        u32 nf = 0;
+        for (int i = 0; i < ng; i++)
+            if (p->si.gbuf_mark[i] && sa[i]) f[nf++] = (VkMirFold){mcpu[i], ss[i], p->si.gbuf_mark[i] - 1u};
+        vk_mirror_fold(cb, vk_wlog_buffer(log), vk_wlog_size(log), f, nf);
+        vk_wlog_clear(cb, log); /* in the GPU's memory (cs_log): the folds were its only readers */
+    }
+    if (log) { /* recorded: the dispatch's reference goes with the work that writes the log */
+        g_cs_spare = NULL;
+        if (gfx || resident)
+            vk_buf_log_retire(log);
+        else {
+            if (g_nlogs == g_caplogs) {
+                u32 cap = g_caplogs ? g_caplogs * 2 : 64;
+                VkWriteLog** grown = realloc(g_logs, (size_t)cap * sizeof *grown);
+                if (!grown) fatal("Out of memory keeping a write log");
+                g_logs = grown;
+                g_caplogs = cap;
+            }
+            g_logs[g_nlogs++] = log;
+        }
+    }
     if (resident) {
         vk_all_barrier(cb); /* its writes before what reads them next */
         for (int i = 0; i < ng; i++) {
@@ -1735,7 +2161,10 @@ rebind:
             if (!vk_surf_publish(images[i])) vk_surf_flush(images[i], NULL);
         }
         g_vk_dispatches++;
-        vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+        /* Not one in the GPU mirror: its results land only where the CPU first touches them, and that read submits
+           what is open (vk_mirror_mem_need's finish). Submitted each, one game's Ounce programs made about 300
+           submissions a present, each with a harvest of the mirror, and the GPU idled between them */
+        if (!mir) vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
         return;
     }
     /* results visible to the host */
@@ -1753,8 +2182,8 @@ rebind:
         vk_finish();
         vmaInvalidateAllocation(g_vk.vma, g_ar_mem, 0, VK_WHOLE_SIZE);
         g_landing = 1;
-        for (int i = 0; i < g_nout; i++)
-            vk_write_changed(g_out[i].addr, g_ar_ptr + g_out[i].off, g_org + g_out[i].off, g_out[i].size);
+        cs_write_back(g_ar_mem, g_ar_ptr, g_org, g_out, g_nout); /* a logged result has no original bytes in g_org */
+        logs_unref(g_logs, &g_nlogs);
         outs_pages(g_out, g_nout, -1);
         for (i = 0; i < p->si.nimg && i < 8; i++)
             if (bufimg_view[i]) vkDestroyBufferView(g_vk.dev, bufimg_view[i], NULL);

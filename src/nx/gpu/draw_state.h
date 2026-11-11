@@ -15,17 +15,17 @@
 #define DS_ATTRS         32
 #define DS_STREAMS       32
 #define DS_TARGETS_MAX   8
-#define DS_GFX_STAGES    5     /* VS, TCS, TES, GS, FS: shader_vk_set's order */
+#define DS_GFX_STAGES    7     /* VS, TCS, TES, GS, FS (shader_vk_set's order), then DS_TASK and DS_MESH */
+#define DS_TASK          5     /* the bindings of an Ounce's task programs, which NVN binds apart from the others */
+#define DS_MESH          6     /* and of its mesh programs */
 #define DS_CBUFS         18    /* constant buffer slots of a stage */
 /* the bytes of the inline constant buffer blocks (DsInline), as NVN's driver lays out its banks: bank 0 holds the
-   storage buffer tables (from 0x110 for the vertex stage, 0x310 compute, 0x510 fragment, 16 bytes an entry), the
-   largest point size at 0x610 and the base instance at 0x644; bank 2 the handles of textures from 0x20, images from
+   storage buffer tables (from 0x110 for the vertex stage, 0x310 compute, 0x510 fragment, 0x670 an Ounce's task stage
+   and 0x770 its mesh stage, 16 bytes an entry), the largest point size at 0x610 and the base instance at 0x644; bank 2 the handles of textures from 0x20, images from
    0x120, separate textures from 0x168 and separate samplers from 0x568 + 8 r, up to 0x968 */
-#define DS_INLINE_BANK0  0x650
+#define DS_INLINE_BANK0  0x870
 #define DS_INLINE_BANK2  0xA00
-/* a root table: 256 bytes the 3D engine's methods 0x504 and 0x508 load inline. Table 0 is what every graphics stage's
-   shaders read as constant bank 24 (NVN2's push constants; the Ampere lowering reads bank 24 as bank 17) */
-#define DS_INLINE_ROOT 0x100
+#define DS_ROOT_BYTES    SH_ROOT_BYTES /* an Ounce engine's root tables, as its programs read them */
 
 /* VkPolygonMode, VkCullModeFlags, VkCompareOp, VkStencilOp, VkBlendOp, VkBlendFactor */
 enum { DS_POLYGON_FILL, DS_POLYGON_LINE, DS_POLYGON_POINT };
@@ -101,14 +101,13 @@ typedef struct {
         u32 ref, cmask, wmask;
     } face[2];        /* front and back: the back is the front when the guest's stencil is one-sided */
     float line_width; /* of the line kind drawn (smooth or aliased) */
-    float point_size; /* of a point whose vertex program writes none: 0 for 1 */
     float bias_units, bias_slope, bias_clamp;
     float blend_const[4];
     float alpha_ref;
     u32 clip_height; /* the surface clip's height, which a lower-left origin measures from */
     /* the rest of the surface clip: the viewport while the viewport transform is off (DsViewports.transform_on) */
     u32 clip_x, clip_y, clip_width;
-    u32 depth_word;  /* the vertex stage's viewport and depth word, pushed as it is */
+    u32 depth_word; /* the vertex stage's viewport and depth word, pushed as it is */
 } DsDynamic;
 
 /* A draw's depth bias as vkCmdSetDepthBias takes it (constant, clamp, slope) for targets scale times the console's
@@ -121,16 +120,33 @@ static inline void ds_depth_bias(const DsDynamic* d, float scale, float out[3]) 
     out[2] = d->bias_slope * scale;
 }
 
+/* DsViewports.swizzle: each of x, y, z and w takes the component its code names, PositiveX 0, NegativeX 1,
+   PositiveY 2 and so on to NegativeW 7 (the 3D engine's ViewportSwizzle) */
+#define DS_SWIZZLE_MASK       0x7777u
+#define DS_SWIZZLE_IDENTITY   0x6420u
+#define DS_SWIZZLE_NEGATIVE_Y 0x6430u /* y negated, the rest as they are */
+
 /* The viewports, struct of arrays (a program that writes the viewport index selects among them) */
 typedef struct {
     u32 transform_on; /* the guest's viewport transform enable: off, positions are pixels of the surface clip */
     u32 scissor_on;   /* bit j: viewport j's scissor */
     float scale[DS_VIEWPORTS_MAX][3], translate[DS_VIEWPORTS_MAX][3];
-    u32 swizzle[DS_VIEWPORTS_MAX]; /* a 3-bit code per component at bits 0, 4, 8, 12 (x, y, z, w): y's 3 negates y */
+    u32 swizzle[DS_VIEWPORTS_MAX]; /* a 3-bit code per component at bits 0, 4, 8, 12 (x, y, z, w): DS_SWIZZLE_ */
     u32 clip_x[DS_VIEWPORTS_MAX], clip_y[DS_VIEWPORTS_MAX]; /* start in bits 0-15, extent in 16-31 */
     float z_near[DS_VIEWPORTS_MAX], z_far[DS_VIEWPORTS_MAX];
     u32 scissor_x[DS_VIEWPORTS_MAX], scissor_y[DS_VIEWPORTS_MAX]; /* min in bits 0-15, max in 16-31 */
 } DsViewports;
+
+/* The fields of an Ounce's task and mesh programs that their NVN control sections give (gpu/nvn/nvn_section.h), and
+   that key their translation (ShaderInfo.mesh): the task program's, and the mesh program's with the offset of its
+   per-primitive SPH from its code, after its own SPH (0 for none). All zero where a program has no such stage */
+typedef struct {
+    u16 task_threads, task_payload;
+    u16 mesh_threads, mesh_payload, max_vertices, max_primitives;
+    u8 has_task, primitive_vertices;
+    u16 pad;
+    u32 prim_sph;
+} DsMeshKey;
 
 /* The programs and what keys their translation */
 typedef struct {
@@ -141,8 +157,12 @@ typedef struct {
     u32 gs_skip[8];             /* the geometry passthrough's skip mask */
     u8 early_z;                 /* fragment tests run before the fragment program */
     u8 xfb_on;                  /* transform feedback asked for (its layout: the front end's) */
-    u8 ampere;                  /* bit per program slot: 128-bit native instructions */
-    u8 pad;
+    u8 pad[2];
+    /* an Ounce's mesh pipeline, which its mesh draws (DrawCall.mesh) take in place of the slots above but the
+       fragment program's: its task and mesh programs' addresses (0 for none) and their translation's key */
+    u64 task, mesh;
+    DsMeshKey mesh_key;
+    u32 pad_mesh;
 } DsPrograms;
 
 /* The vertex attributes and streams, struct of arrays. Formats are the 3D engine's codes (vk/'s attr_format) */
@@ -228,11 +248,15 @@ static inline u32 ds_msaa_canonical(u32 mode) {
 typedef struct {
     u32 count;     /* color slots 0 to count - 1 are bound (some may have no surface) */
     u8 srgb_write; /* sRGB targets are written as sRGB */
-    u8 msaa;       /* DS_MSAA_: every target's sample layout. Its surfaces' widths and heights count samples */
-    u8 pad[2];
+    u8 msaa;       /* DS_MSAA_: color sample layout; surface widths and heights count samples */
+    u8 depth_msaa; /* 0 inherits msaa; otherwise the depth/stencil DS_MSAA_ layout plus one */
+    u8 pad;
     DsSurf color[DS_TARGETS_MAX]; /* by slot, filled up to count */
     DsSurf depth;                 /* gva 0 when no depth target is bound */
 } DsTargets;
+static inline u32 ds_depth_msaa(const DsTargets* targets) {
+    return targets->depth_msaa ? (u32)targets->depth_msaa - 1 : targets->msaa;
+}
 
 /* The vertex streams' memory */
 typedef struct {
@@ -250,6 +274,13 @@ typedef struct {
 } DsIndex;
 
 /* A draw's own arguments */
+enum { DS_DRAW_DEPTH_BOUNDS = 1u << 0, DS_DRAW_POINT_SIZE = 1u << 1, DS_DRAW_TESS_LEVELS = 1u << 2 };
+enum {
+    DS_MS_A2C_DITHER = 1u << 0,
+    DS_MS_COVERAGE_TO_COLOR = 1u << 1,
+    DS_MS_SAMPLE_LOCATIONS = 1u << 2,
+    DS_MS_SAMPLE_GRID = 1u << 3
+};
 typedef struct {
     u32 topology;     /* the 3D engine's primitive numbers (14 a patch list) */
     u32 indexed;      /* 0 not, 1 from the index buffer, 3 the channel's inline indices */
@@ -262,10 +293,26 @@ typedef struct {
        and indices are read from anywhere in the streams and up to the index buffer's end (DsIndex.end). 0: a direct
        draw, which ignores the rest */
     u64 indirect, indirect_count;
+    u64 xfb_control; /* NVN transform-feedback control buffer; the GPU derives the indirect vertex count */
     u32 draw_count, stride;
     /* an indirect draw's record values that the vertex program reads where NVN's driver writes them in constant buffer
        0 (shader.h SH_CB0_): bit 0 the base vertex, bit 1 the base instance (SH_PUSH_GPU_). 0 for none */
     u32 params;
+    /* 1: an Ounce's mesh draw (DrawMeshTasks), count workgroups of DsPrograms' task program (of its mesh program when
+       it has none) from workgroup first, instances 1. No vertex or index is read, and topology is 4, the triangles a
+       mesh program writes */
+    u32 mesh;
+    /* Fixed-function state that accompanies a draw, outside the serialized DsState ABI: the NVN path's, and what the
+       3D engine's path reads from its registers for it (maxwell/draw_state.h mx_draw_fixed). Zero flags draw points 1
+       pixel wide and test no depth bounds. Tessellation levels are outer[4], then inner[2]. */
+    u32 state_flags;
+    float point_size, depth_bounds[2], tess_levels[6];
+    u32 raster_samples, coverage_mode, coverage_table_enable;
+    u8 coverage_table[16];              /* normalized modulation coefficients in units of1/16, inclusive0..16 */
+    u64 advanced_blend[DS_TARGETS_MAX]; /* active packed NVN advanced blend state, outside the serialized state */
+    u32 multisample_flags, coverage_to_color_output; /* DS_MS_ flags and the integer color output to update */
+    u32 subpixel_bias_x, subpixel_bias_y; /* extra conservative snap precision, inclusive0..8 */
+    u8 sample_locations[16];            /* x in low4/y in high4, each in units of1/16 pixel */
 } DrawCall;
 
 /* DsState's groups, in its order */
@@ -288,7 +335,7 @@ enum {
 };
 
 /* Where a constant buffer slot's bytes are (DsBindings.cb_inline) */
-enum { DS_CB_MEMORY, DS_CB_BANK0, DS_CB_BANK2, DS_CB_ROOT };
+enum { DS_CB_MEMORY, DS_CB_BANK0, DS_CB_BANK2 };
 
 /* The resource bindings: what the guest memory a draw reads its constants, textures, images and storage from is.
    Texture handles are the 3D engine's (the header's index in bits 0-19, the sampler's in 20-31), naming entries of
@@ -310,11 +357,11 @@ typedef struct {
     } xfb[4];
 } DsBindings;
 
-/* Constant buffer blocks a front end gives inline (DsBindings.cb_inline): each graphics stage's driver banks, and the
-   root table every stage shares */
+/* Constant buffer blocks a front end gives inline (DsBindings.cb_inline): each graphics stage's two, and the 3D
+   engine's root tables, which every graphics stage reads */
 typedef struct {
     u8 bank0[DS_GFX_STAGES][DS_INLINE_BANK0], bank2[DS_GFX_STAGES][DS_INLINE_BANK2];
-    u8 root[DS_INLINE_ROOT];
+    u8 root[DS_ROOT_BYTES];
 } DsInline;
 
 /* Everything a draw reads but its arguments, written by its owner's front end (a GPU channel's 3D engine registers,
@@ -347,17 +394,16 @@ typedef struct {
     const u8* bytes;
     u32 size;
 } DsCbBlock;
-/* the inline block a slot's DS_CB_ kind names, of the banks bank0 and bank2 and the root table root (NULL: none) */
-static inline DsCbBlock ds_cb_block(u32 kind, const u8* bank0, const u8* bank2, const u8* root) {
+/* the inline block a slot's DS_CB_ kind names, of the banks bank0 and bank2 */
+static inline DsCbBlock ds_cb_block(u32 kind, const u8* bank0, const u8* bank2) {
     if (kind == DS_CB_BANK0) return (DsCbBlock){bank0, DS_INLINE_BANK0};
     if (kind == DS_CB_BANK2) return (DsCbBlock){bank2, DS_INLINE_BANK2};
-    if (kind == DS_CB_ROOT && root) return (DsCbBlock){root, DS_INLINE_ROOT};
     return (DsCbBlock){NULL, 0};
 }
 /* stage's constant buffer bank as an inline block of ds */
 static inline DsCbBlock ds_cb_inline(const DsState* ds, int stage, u32 bank) {
     u32 k = bank < DS_CBUFS ? ds->bind.cb_inline[stage][bank] : DS_CB_MEMORY;
-    return ds_cb_block(k, ds->inl.bank0[stage], ds->inl.bank2[stage], ds->inl.root);
+    return ds_cb_block(k, ds->inl.bank0[stage], ds->inl.bank2[stage]);
 }
 
 /* A compute dispatch, for any front end: everything the renderer reads of it (Renderer.dispatch). Its constant
@@ -367,10 +413,10 @@ static inline DsCbBlock ds_cb_inline(const DsState* ds, int stage, u32 bank) {
 #define DX_CBUFS 8 /* constant buffer slots of a dispatch */
 typedef struct {
     u64 code;               /* the program's GPU VA */
+    u32 code_bytes;         /* its code's bytes as its control section gives them (rounded up), 0 when not known */
     u32 grid[3];            /* blocks, x y z */
     u32 block[3];           /* threads of a block, x y z */
     u32 shared;             /* shared memory bytes */
-    u32 ampere;             /* native instruction source, lowered before translation */
     u32 cb_on;              /* the constant buffer slots bound (bit per slot) */
     u64 cb_addr[DX_CBUFS];  /* each slot's GPU VA */
     u32 cb_size[DX_CBUFS];  /* its bytes, 0 for 64 KiB */
@@ -379,15 +425,15 @@ typedef struct {
     u32 tex_max, smp_max;   /* the highest index of each pool */
     u32 smp_mode;           /* the sampler index mode (0: the handle's sampler index) */
     u32 tex_bank;           /* the constant buffer bound textures' and images' handles are read from */
-    u32 bank0_partial;      /* bank 0 has the program's handles but not its buffers: run no translation of it */
     u8 bank0[DS_INLINE_BANK0], bank2[DS_INLINE_BANK2]; /* the inline blocks, as DsInline's for a stage */
+    u8 root[DS_ROOT_BYTES];                            /* the compute engine's root tables */
     /* an indirect dispatch: the GPU reads the grid, three 32-bit counts, at this GPU address (grid is ignored), and
        puts them in the inline bank 0 at 0x200 too, where NVN's programs read the dispatch size. 0: grid */
     u64 indirect;
 } DispatchState;
 /* slot's constant buffer of the dispatch d as an inline block */
 static inline DsCbBlock dx_cb_inline(const DispatchState* d, u32 slot) {
-    return ds_cb_block(slot < DX_CBUFS ? d->cb_inline[slot] : DS_CB_MEMORY, d->bank0, d->bank2, NULL);
+    return ds_cb_block(slot < DX_CBUFS ? d->cb_inline[slot] : DS_CB_MEMORY, d->bank0, d->bank2);
 }
 /* the word at byte off of an inline block: 0 past its end, as an unbound buffer reads */
 static inline u32 ds_inline_word(DsCbBlock b, u64 off) {
@@ -408,10 +454,11 @@ typedef struct {
     u32 color_mask; /* the color components cleared, R in bit 0 to A in bit 3: 0 clears no color */
     u32 slot;       /* the color slot */
     u32 layer;
-    u32 color[4];  /* the clear color's words: floats, or an integer target's integers */
-    float depth;   /* as given (the renderer clamps it) */
-    u32 stencil;   /* its low 8 bits */
-    u32 scissored; /* limited to viewport 0's scissor */
+    u32 color[4];         /* the clear color's words: floats, or an integer target's integers */
+    float depth;          /* as given (the renderer clamps it) */
+    u32 stencil;          /* its low 8 bits */
+    u32 stencil_preserve; /* stencil bits retained by the clear; zero clears every bit */
+    u32 scissored;        /* limited to viewport 0's scissor */
 } DrawClear;
 
 /* A texture's rectangle drawn onto color target 0 (the 3D engine's DRAW_TEXTURE), in pixels */
@@ -420,6 +467,8 @@ typedef struct {
     float x0, y0, w, h; /* the destination, y measured as the window origin says */
     double du, dv;      /* source texels per destination pixel */
     float sx0, sy0;     /* the source's origin */
+    DrawCall state;     /* per-fragment state, excluding API-disabled depth/conservative state */
+    DrawOwner owner;    /* the conditional-render predicate, with no transform feedback */
 } DrawTexture;
 
 #endif

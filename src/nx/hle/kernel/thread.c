@@ -47,6 +47,10 @@ static void core_flag_nl(int k) {
                 (g_hle.thread.core_wait[k] && core_idle_nl(o) >= 0)
             ? 1u
             : 0u;
+    if (g_hle.thread.core_best[k] < o->prio) {
+        if (!g_host.thread.preempt_since[k]) __atomic_store_n(&g_host.thread.preempt_since[k], plat_ns(), __ATOMIC_RELAXED);
+    } else
+        __atomic_store_n(&g_host.thread.preempt_since[k], 0, __ATOMIC_RELAXED);
     if (__atomic_load_n(&o->cpu.poll, __ATOMIC_RELAXED) == v) return;
     __atomic_store_n(&o->cpu.poll, v, __ATOMIC_RELAXED);
     if (v) nce_kick(o); /* native code reads no poll: it is stopped */
@@ -72,9 +76,17 @@ static int core_before(const KThread* a, const KThread* b) {
 }
 /* t, which held core k since core_give_nl, lets go of it: the time goes to the report at exit (kernel_core_report) */
 static void core_held_nl(int k, KThread* t) {
-    u64 held = plat_ns() - g_host.thread.core_since[k];
+    u64 now = plat_ns(), held = now - g_host.thread.core_since[k], flagged = g_host.thread.preempt_since[k];
     g_host.thread.core_held_ns[k] += held;
     t->core_held_ns += held;
+    if (!flagged) return;
+    /* how late t let go for a waiter of better priority: on the console, at once */
+    if (now - flagged > 10000000u) g_host.thread.preempt_late[k]++;
+    if (now - flagged > g_host.thread.preempt_max_ns[k]) {
+        g_host.thread.preempt_max_ns[k] = now - flagged;
+        g_host.thread.preempt_max_by[k] = kt_ix(t);
+    }
+    __atomic_store_n(&g_host.thread.preempt_since[k], 0, __ATOMIC_RELAXED);
 }
 /* t holds core k from now on. A thread that waited for it in line is woken (its wait is counted for the report), when
    its waker lets go of the lock */
@@ -197,7 +209,7 @@ static void core_pin(KThread* t) {
     if (g_hle.thread.host_ncpu < n || !((g_hle.svcmem.core_mask >> k) & 1)) return;
     for (int i = snx_popcount64(g_hle.svcmem.core_mask & ((1ull << k) - 1)); i < g_hle.thread.host_ncpu; i += n)
         cpus[m++] = g_hle.thread.host_cpu[i];
-    plat_thread_cpus(cpus, m);
+    if (plat_thread_cpus(cpus, m)) WARN_LIMIT(1, "Could not move a game thread to its CPUs: %s\n", strerror(errno));
     if (__atomic_exchange_n(&g_hle.thread.pin_said[k], 1, __ATOMIC_RELAXED)) return;
     for (int i = 0; i < m && len < (int)sizeof list - 8; i++)
         len += snprintf(list + len, sizeof list - len, " %d", cpus[i]);
@@ -209,8 +221,10 @@ static void core_unlock(void) {
     kt_flush();
 }
 /* Only t's own thread lets go of a core t holds (another thread hands one only to a thread lined up for it), so a
-   thread that holds one sees it here without the lock: the path of nearly every SVC's entry and exit. One lined up
-   waits on its word, without the lock, until a holder hands it a core */
+   thread that holds one sees it here without the lock: the path of nearly every SVC's entry and exit. The one
+   exception is a fault on memory the GPU holds (kthread_fault_lend), which only makes on_core -1: a thread that read
+   its core here a moment before takes one again at its next poll. One lined up waits on its word, without the lock,
+   until a holder hands it a core */
 void core_enter(KThread* t) {
     int got = 1;
     if (!t || !g_settings.emulated_cores) return;
@@ -228,11 +242,22 @@ void core_leave(KThread* t) {
     if (t->on_core >= 0) core_release_nl(t);
     core_unlock();
 }
+/* The two words after the IPC buffer in a thread's TLS, which the console's kernel shares with the SDK: the disable
+   count, which the SDK raises around its spinning locks (a busy mutex's, a light message queue's, a light semaphore's),
+   and the interrupt flag, which the kernel sets when it would have taken the thread's core meanwhile */
+#define SNX_TLS_DISABLE_COUNT  0x100
+#define SNX_TLS_INTERRUPT_FLAG 0x102
 /* every waiter that would preempt t has flagged it, so an unflagged holder has nothing to do here: that is the path of
-   every SVC */
-void core_preempt(KThread* t) {
-    int k, j, got = 1;
+   every SVC. stopped: t's game code was stopped where it ran (a poll at a backward branch, NCE's kick), not at an SVC.
+   A thread stopped with its disable count raised keeps its core and runs on, as on the console: it may hold a
+   spinning lock, and the thread that took its core would spin on that lock for good while the holder waits for the
+   core. Its interrupt flag is set instead and its poll stays set: the SDK, its count back at zero, sees the flag and
+   calls svcSynchronizePreemptionState, where the core changes hands (svc_enter) */
+static void core_switch(KThread* t, int stopped) {
+    int k, j, got = 1, kept = 0, best = 64;
+    u16 count = 0;
     if (!t || !__atomic_load_n(&t->cpu.poll, __ATOMIC_RELAXED)) return;
+    if (stopped && t->tls) count = gr16(t->tls + SNX_TLS_DISABLE_COUNT); /* its own TLS: only t's thread is here */
     pm_lock(&g_host.thread.core_lk);
     if (!g_settings.emulated_cores) { /* only a game pause sets poll: kernel_hold, under core_lk */
         if (!__atomic_load_n(&g_hle.thread.hold, __ATOMIC_RELAXED))
@@ -241,7 +266,16 @@ void core_preempt(KThread* t) {
         return;
     }
     k = t->on_core;
-    if (k >= 0 && g_hle.thread.core_best[k] < t->prio) {
+    if (count && (k == -1 || (k >= 0 && g_hle.thread.core_best[k] < t->prio))) {
+        /* either way it would line up for a core here, behind the thread that may want its lock */
+        gw16(t->tls + SNX_TLS_INTERRUPT_FLAG, 1);
+        kept = 1;
+        if (k >= 0) best = g_hle.thread.core_best[k];
+        g_host.thread.kept++;
+    } else if (k == -1) { /* its core was let go while it waited in a fault (kthread_fault_lend): it takes one again */
+        __atomic_store_n(&t->cpu.poll, 0u, __ATOMIC_RELAXED);
+        got = core_take_nl(t);
+    } else if (k >= 0 && g_hle.thread.core_best[k] < t->prio) {
         core_release_nl(t);
         got = core_take_nl(t);
     } else if (k >= 0 && g_hle.thread.core_wait[k] && (j = core_idle_nl(t)) >= 0) {
@@ -250,12 +284,86 @@ void core_preempt(KThread* t) {
     } else
         __atomic_store_n(&t->cpu.poll, 0u, __ATOMIC_RELAXED);
     core_unlock();
+    if (kept) { /* it holds the core it held, or none still: nothing moved */
+        if (k >= 0)
+            LOG_LIMIT(1,
+                      "kernel: thread %llu (prio %d) keeps core %d past a waiter of priority %d: its disable count "
+                      "is %u\n",
+                      (unsigned long long)t->id, t->prio, k, best, (unsigned)count);
+        else
+            LOG_LIMIT(1,
+                      "kernel: thread %llu (prio %d), its core lent in a fault, runs on with none: its disable "
+                      "count is %u\n",
+                      (unsigned long long)t->id, t->prio, (unsigned)count);
+        return;
+    }
     if (!got) core_await(t);
     core_pin(t);
 }
+void core_preempt(KThread* t) { core_switch(t, 0); }
 void core_poll(KThread* t) {
-    core_preempt(t);
+    if (t) { /* for the thread dump: only t's own thread writes its count */
+        u32* polls = &g_host.thread.polls[kt_ix(t) - 1];
+        __atomic_store_n(polls, __atomic_load_n(polls, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    }
+    core_switch(t, 1);
     if (kthread_hold_point(t, PARK_RUN)) core_enter(t);
+}
+/* svcSynchronizePreemptionState: the SDK found the interrupt flag that core_switch set. The flag goes; the core went
+   to its waiter on the way into the SVC */
+void core_synchronize(KThread* t) {
+    if (t && t->tls) gw16(t->tls + SNX_TLS_INTERRUPT_FLAG, 0);
+}
+/* The traps, as they learn that host thread tid waits in a fault on memory the GPU holds (plat_trap_waiting), before
+   its page lands, which can wait for the GPU for seconds: the guest thread blocked in that fault lets go of its core,
+   which goes to the core's next thread, and its poll is set. On the console the access takes no time, so a waiter of
+   better priority runs at once. The fault may be a late one, whose thread runs again already: it then runs without a
+   core only until its next poll, where it takes one again (core_preempt), or its next SVC (core_enter). core_owner
+   and on_core change together, under core_lk, as when a thread leaves its core */
+void kthread_fault_lend(u32 tid) {
+    KThread* t = NULL;
+    if (!g_settings.emulated_cores || !tid) return;
+    /* a slot keeps the host thread of a thread that exited, whose number the system may give another thread: only a
+       live one holds a core */
+    for (int i = 0; i < KTHREAD_MAX && !t; i++)
+        if (__atomic_load_n(&g_host.thread.host_tid[i], __ATOMIC_RELAXED) == tid &&
+            g_hle.thread.threads[i].o.type == KO_THREAD && g_hle.thread.threads[i].state == 1)
+            t = &g_hle.thread.threads[i];
+    if (!t) return; /* a thread of the runtime's own */
+    pm_lock(&g_host.thread.core_lk);
+    int k = t->on_core;
+    if (k >= 0 && g_hle.thread.core_owner[k] == kt_ix(t)) {
+        core_release_nl(t);
+        __atomic_store_n(&t->cpu.poll, 1u, __ATOMIC_RELAXED);
+    }
+    core_unlock();
+}
+/* Read without core_lk, as a thread dump is: a moment stale is all a report needs. The holder's state says where it
+   is: in game code that reaches no poll, or blocked off the CPU (a fault on memory the GPU holds) */
+#define CORE_WATCH_NS 250000000u
+#define CORE_WATCH_LINES 50u
+void kernel_core_watch(void) {
+    if (!g_settings.emulated_cores || g_host.thread.preempt_lines >= CORE_WATCH_LINES) return;
+    u64 now = plat_ns();
+    for (int k = 0; k < NCORES; k++) {
+        u64 since = __atomic_load_n(&g_host.thread.preempt_since[k], __ATOMIC_RELAXED);
+        const KThread* o = kt_at(__atomic_load_n(&g_hle.thread.core_owner[k], __ATOMIC_RELAXED));
+        if (!since || !o || since > now || now - since < CORE_WATCH_NS || g_host.thread.preempt_said[k] == since)
+            continue;
+        g_host.thread.preempt_said[k] = since;
+        g_host.thread.preempt_lines++;
+        u32 ix = kt_ix(o) - 1, tid = __atomic_load_n(&g_host.thread.host_tid[ix], __ATOMIC_RELAXED);
+        u64 left = __atomic_load_n(&g_host.thread.svc_ns[ix], __ATOMIC_RELAXED);
+        char where[96] = "?";
+        if (tid) plat_thread_where(tid, where, sizeof where);
+        LOG("kernel: thread %llu (prio %d) keeps core %d %llu ms after a waiter of priority %d came: %s, host thread %s, "
+            "poll %u, %u polls, out of an SVC for %llu ms, pc %llx lr %llx\n",
+            (unsigned long long)o->id, o->prio, k, (unsigned long long)((now - since) / 1000000u), g_hle.thread.core_best[k],
+            __atomic_load_n(&o->in_svc, __ATOMIC_RELAXED) ? "in an SVC" : "in game code", where,
+            __atomic_load_n(&o->cpu.poll, __ATOMIC_RELAXED), __atomic_load_n(&g_host.thread.polls[ix], __ATOMIC_RELAXED),
+            (unsigned long long)(left && now > left ? (now - left) / 1000000u : 0), (unsigned long long)o->cpu.pc,
+            (unsigned long long)o->cpu.x[30]);
+    }
 }
 /* the thread a yield with core migration moves to core k on the console (Mesosphère's
    KScheduler::YieldWithCoreMigration): one waiting for another core that core k is in the mask of, of the yielding
@@ -408,13 +516,30 @@ void kthread_destroy(KObj* o) {
 }
 
 /* a thread that hasn't started, entering at entry with arg in x0 (r0) and sp at stack_top, its return address 0, from
-   g_hle.thread.threads (KTHREAD_MAX). It stays valid while a reference to it is held */
-KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core) {
-    KThread* t;
+   g_hle.thread.threads (KTHREAD_MAX). It stays valid while a reference to it is held. A process that has THREAD_MAX
+   threads that haven't exited gets LimitReached, counted and taken under g_klock so that two creations can't both
+   take the last one; with every slot in use (exited threads keep theirs while a handle to them is open) it gets
+   OutOfResource. The console counts an exited thread until its last handle closes, and has a creation wait 100 ms
+   for that: here it stops counting as it exits, so no creation the console lets through is refused. An Ounce
+   program's limit isn't known, and none is refused for it */
+u32 kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core, KThread** out) {
+    KThread* t = NULL;
+    int i, live = 0;
+    *out = NULL;
+    pm_lock(&g_host.kernel.klock);
     pm_lock(&g_host.kernel.pool_lk);
-    t = (KThread*)POOL_TAKE(g_hle.thread.threads, g_hle.thread.thread_next, "threads");
-    t->o.type = KO_THREAD;
+    for (i = 0; i < KTHREAD_MAX; i++)
+        if (g_hle.thread.threads[i].o.type == KO_THREAD && g_hle.thread.threads[i].state != 2) live++;
+    if (live < THREAD_MAX || g_ounce) t = (KThread*)POOL_TRY(g_hle.thread.threads, g_hle.thread.thread_next);
+    if (t) t->o.type = KO_THREAD;
     pm_unlock(&g_host.kernel.pool_lk);
+    klock_unlock();
+    if (!t) return live < THREAD_MAX || g_ounce ? SNX_RC_SVC_OUT_OF_RESOURCE : SNX_RC_SVC_LIMIT_REACHED;
+    if (live >= THREAD_MAX)
+        WARN_LIMIT(1,
+                   "kernel: thread %d of an Ounce program, past the %d a console application may have: its own "
+                   "limit isn't known here, so it is made\n",
+                   live + 1, THREAD_MAX);
     /* a slot's earlier thread may have ended inside an SVC, as a save state's load ends them where they stopped */
     __atomic_store_n(&g_host.thread.handed[kt_ix(t) - 1], 0, __ATOMIC_RELAXED);
     kobj_set_name(&t->o, "thread");
@@ -430,8 +555,6 @@ KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core) {
     t->id = g_hle.kernel.next_tid++;
     t->tls = tls_alloc_nl();
     klock_unlock();
-    if (kthread_live_count() > THREAD_MAX)
-        WARN_LIMIT(1, "kernel: more than %d threads, the console's limit\n", THREAD_MAX);
 
     t->cpu.mem = g_mem;
     t->cpu.disp = g_disp;
@@ -454,7 +577,16 @@ KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core) {
         a->tpidruro = (u32)t->tls;
         a->rt = &g_arm_rt;
     }
-    return t;
+    *out = t;
+    R_SUCCEED();
+}
+
+/* An Ounce program's thread finds its own handle at 0x110 of its TLS, where the Ounce's kernel puts it: no code of the
+   program writes it there, and its SDK (22 on) takes a lock's owner from it (InternalCriticalSection::
+   IsLockedByCurrentThread), from the C library's first lock on. Left 0, it reads as the owner of every free lock, and
+   the first pthread_mutex_lock of a normal mutex aborts as a relock */
+void kthread_set_own_handle(KThread* t, u32 h) {
+    if (g_ounce && t && t->tls) gw32(t->tls + 0x110, h);
 }
 
 /* the host thread's stack is thread_stack_mb's: the recompiled code makes each guest call a host call, so it has to
@@ -480,17 +612,22 @@ typedef char snx_check_guest_stats_slots[KTHREAD_MAX < GSTAT_SLOTS ? 1 : -1];
 static void thread_main(void* p) {
     KThread* t = (KThread*)p;
     t_hle.thread.cur = t;
+    __atomic_store_n(&g_host.thread.host_tid[kt_ix(t) - 1], plat_tid(), __ATOMIC_RELAXED);
     guest_stats_thread_start(kt_ix(t));
     SNX_THREAD_NAME(t->name[0] ? t->name : "guest");
     __atomic_add_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
     thread_run(t, t->entry);
 }
-/* the host thread holds a reference from here until svc_exit_thread */
-void kthread_start(KThread* t) {
-    kobj_ref(&t->o);
+/* the host thread holds a reference from here until svc_exit_thread. The state is read and set in one hold of the
+   lock: of two StartThread calls on one handle, the second finds the thread started and gets InvalidState */
+u32 kthread_start(KThread* t) {
+    int state;
     pm_lock(&g_host.kernel.klock);
-    t->state = 1;
+    state = t->state;
+    if (state == 0) t->state = 1;
     klock_unlock();
+    R_UNLESS(state == 0, SNX_RC_SVC_INVALID_STATE);
+    kobj_ref(&t->o);
     LOGV("StartThread %llu entry=%llx prio=%d core=%d\n", (unsigned long long)t->id, (unsigned long long)t->entry,
          t->prio, t->core);
     {
@@ -507,6 +644,7 @@ void kthread_start(KThread* t) {
                   strerror(reason));
         }
     }
+    R_SUCCEED();
 }
 /* svcExitThread: the thread's waiters (joins) are woken, and its core goes to the next thread. Then its host thread
    lets go of it: its last use of the KThread, which may be freed with that reference */
@@ -629,7 +767,9 @@ int kernel_retire(int timeout_ms) {
 static void thread_resume_main(void* p) {
     KThread* t = (KThread*)p;
     int park = t->park;
+    SNX_THREAD_NAME(t->name[0] ? t->name : "guest");
     t_hle.thread.cur = t;
+    __atomic_store_n(&g_host.thread.host_tid[kt_ix(t) - 1], plat_tid(), __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
     kthread_hold_point(t, park);
     if (park == PARK_ENTER || park == PARK_SERVICE) {
@@ -749,15 +889,17 @@ void kernel_run_main(u64 entry, u64 stack_size, int prio, int core) {
         fatal("No room for the main thread's stack (%llu KiB)", (unsigned long long)(stack_size >> 10));
     g_main_stack_size = stack_size;
     g_hle.thread.default_core = core;
-    t = kthread_create(entry, 0, stack + stack_size, prio, core);
+    if (kthread_create(entry, 0, stack + stack_size, prio, core, &t))
+        fatal("No thread slot for the main thread: all %d are in use", KTHREAD_MAX);
     memcpy(t->name, "main", 5);
     g_hle.thread.main_tid = t->id;
     h = h_new(&t->o);
+    kthread_set_own_handle(t, h);
     t->cpu.x[1] = h;
     t->arm.r[1] = h;
     LOG("main thread: entry %llx, stack %llx (%llu KiB), priority %d, core %d\n", (unsigned long long)entry,
         (unsigned long long)stack, (unsigned long long)(stack_size >> 10), prio, core);
-    kthread_start(t);
+    (void)kthread_start(t); /* made above: it has not started */
 }
 
 /* svcExitProcess, and the game's end however it comes: what the runtime keeps across runs is saved first, as the

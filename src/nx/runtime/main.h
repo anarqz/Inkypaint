@@ -27,6 +27,10 @@ extern void (*snx_menu_run_theme)(const char* folder, SnxRunTheme* out);
    the main loop's, the unattended limit's, svcExitProcess. The first caller saves; one that comes while it does waits,
    then does nothing */
 void snx_save_before_exit(void);
+/* the log's "resources: " line, into out: iOS's from the frontend (with Metal and the thermal state), elsewhere the
+   footprint and what the system still gives the process (a ? where it tells none); then the renderer's memory blocks.
+   Any thread */
+void resources_text(char* out, size_t size);
 /* The game's folders, each ending in a separator (g_exedir may be empty), and its name: <g_exedir><g_exename>_code.so
    is its code, <g_exedir><g_exename>_data/ (g_datadir) its files */
 extern char g_datadir[1024], g_exename[256], g_exedir[1024];
@@ -52,6 +56,9 @@ extern volatile int g_quit; /* set to leave the main loop, which saves and exits
 /* the program ends as a quit does, for the one ExecuteProgram asked for (am.c), which its hand-over names, to start */
 void snx_program_end(void);
 extern int g_frames;        /* the frames shown so far, atomic: the presenting thread counts them */
+/* an Ounce game, as its NPDM tells (loader/ounce.h): the one flag of the platform. main.c's npdm_layout sets it once
+   at start, before anything runs, with what follows from it (its comment lists them) */
+extern int g_ounce;
 /* the crash handler's report (plat_posix.c, plat_win32.c): the faulting host pc, the address it touched (NULL when not
    a memory fault) and the signal, or the Windows exception code. Ends the process */
 void crash_report(void* host_pc, void* fault, int sig);
@@ -64,7 +71,7 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
    frame before has been on the display for interval refreshes (its swap interval). slot: the buffer's (vi's) */
 void present_pace(u32 interval, int slot);
 /* A frame period (ns) on the display's clock: the nearest whole number of the display's refreshes (refresh, 0 unknown)
-   where that is within 1/32 of it, so a pace kept to it doesn't drift from the display (a 59.94 Hz one), else period */
+   within 1/512 of it, so near-identical clocks (59.94 Hz) do not drift. Incompatible refresh ratios keep period. */
 u64 present_display_period(u64 period, u64 refresh);
 /* Whether the display (refresh ns, 0 unknown) keeps a frame period: a whole number of its refreshes is within 1/32 of
    it. Only then does the display's clock stand in for the console's vsync in the game's pace */

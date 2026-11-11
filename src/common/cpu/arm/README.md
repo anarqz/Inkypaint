@@ -8,9 +8,13 @@ The NX runtime runs 32-bit programs with it. The recompiler compiles a 32-bit pr
 
 - `arm.h`: separate, versioned `SnxArmCPU` state and exit reasons, the backend's `SnxArmRt`, plus the Thumb decode model.
 - `rt_helpers.c`: the runtime library's calls into the backend (`snx_arm_undefined`, `snx_arm_coproc`), with the defaults for no backend.
-- `a32.c`: validated A32 decoder. No LLVM dependency. With `thumb_decode.c`, `vector_decode.c` and `profile.c` it
-  forms the `snx_arm_decode` target. `snx_arm_llvm` links it, and the 3DS CPU backend links it alone.
-- `thumb_decode.c`: validated Thumb16/Thumb32 decoder to an explicit operand model.
+- `a32.c` and `thumb.c`: the A32 and Thumb decoders. QEMU's `a32.decode`, `a32-uncond.decode`, `t32.decode` and
+  `t16.decode` (`decode/`, LGPL-2.1-or-later) sort a word into its instruction, through the decoders that
+  `tools/decodetree` generates from them (`cmake/decodetree.cmake`). Each instruction's `trans_` function gives its
+  `SnxA32Kind`, or fills the `SnxThumb` operand model, and refuses the encodings the backend does not run.
+  `decodetree.h` has the helpers the generated files need. No LLVM dependency. With `vector_decode.c` and `profile.c`
+  they form the `snx_arm_decode` target. `snx_arm_llvm` links it, and the 3DS CPU backend links it alone.
+  `tests/arm_decode_tree.c` checks them against the hand-written decoders they replaced (`tests/support/`).
 - `llvm.h`, `llvm.c`, `llvm_vector.inc`, `llvm_thumb.inc`: `snx_arm_llvm_block(module, name, words, count, pc, &consumed)` and `snx_thumb_llvm_block(module, name, halfwords, count, pc, &consumed)` emit `void name(SnxArmCPU*)` into a **host-target** LLVM module.
 - `tests/arm_emit.c`, `tests/thumb_emit.c`: object generators demonstrating module creation, verification, optimization and native object emission.
 - `tests/arm_test.py`, `tests/arm_vector_test.py`, `tests/thumb_test.py`: native execution witnesses and optional independent Unicorn comparisons.
@@ -49,8 +53,9 @@ An IT block's conditions are its block's, decided when the block compiles: an in
 
 ## Opt-in ARM11 profile and checked memory
 
-The existing APIs still select **A57 + flat memory**; `SnxArmCPU` (`SNX_ARM_ABI=4`: 3
-added `rt` after the register file, 4 the ARM7TDMI profile's `io` after `mem_size`) and its field offsets are shared by
+The existing APIs still select **A57 + flat memory**; `SnxArmCPU` (`SNX_ARM_ABI=5`: 3
+added `rt` after the register file, 4 the ARM7TDMI profile's `io` after `mem_size`, 5 the stores that keep the
+exclusive monitor) and its field offsets are shared by
 both. No board-specific compile definition
 changes shared code generation. Other boards opt in through the `_ex` APIs:
 
@@ -151,7 +156,7 @@ independent ARM11 MPCore integer comparisons and the existing A57 integer,
 VFP/NEON and Thumb regression suites. ARM11 Thumb BL halves have C golden tests,
 not a claimed independent differential oracle. The CTR pipeline, built with
 `SNX_BUILD_3DS`, supplies process setup, offline conservative CFG discovery/chunking
-and native module loading/dispatch under `src/3ds/`; see `docs/3DS.md`. The pinned
+and native module loading/dispatch under `src/3ds/`; see `docs/platforms/3ds/README.md`. The pinned
 external SuperTux bootstrap retains the first-SVC CPU-only gate, continues through
 real kernel initialization to ConnectToPort and APT lookup, and runs on past main. Differential tests compare GPRs,
 CPSR and RAM at both boundaries. The second CPU reference uses a test-scripted
@@ -223,7 +228,7 @@ those natively inline and calls `snx_arm_fp` only when a condition fails (`fp_ca
 helper takes the same path first (`host_fp` in `fp_helpers.c`). `tests/arm_fp_host.c` holds the helper's two paths
 to the same bits and FPSCR; one game spent most of its CPU time in the software path before.
 
-Thumb16 and Thumb32 are supported (see `thumb_decode.c`, `llvm_thumb.inc`): integer data processing, loads/stores (immediate, literal, register, pre/post-indexed, unprivileged), push/pop, LDM/STM, branches (B/Bcc/BL/BLX/BX, CBZ/CBNZ, TBB/TBH), bitfield (SBFX/UBFX/BFI/BFC), extends, MOVW/MOVT/ADDW/SUBW, MUL/MLA/MLS, wide data-processing with shifted and modified-immediate operands, and IT blocks (conditions applied per instruction against current flags, as ARMv8-A specifies). Thumb32 coprocessor (VFP/NEON) shares the A32 vector emitter.
+Thumb16 and Thumb32 are supported (see `thumb.c`, `llvm_thumb.inc`): integer data processing, loads/stores (immediate, literal, register, pre/post-indexed, unprivileged), push/pop, LDM/STM, branches (B/Bcc/BL/BLX/BX, CBZ/CBNZ, TBB/TBH), bitfield (SBFX/UBFX/BFI/BFC), extends, MOVW/MOVT/ADDW/SUBW, MUL/MLA/MLS, wide data-processing with shifted and modified-immediate operands, and IT blocks (conditions applied per instruction against current flags, as ARMv8-A specifies). Thumb32 coprocessor (VFP/NEON) shares the A32 vector emitter.
 
 ## Limits and memory model
 
@@ -234,7 +239,7 @@ Thumb16 and Thumb32 are supported (see `thumb_decode.c`, `llvm_thumb.inc`): inte
 - Effective addresses wrap at 32 bits before host pointer construction. Transfers outside the supplied flat mapping, or crossing its end, abort. Unaligned ordinary scalar accesses are supported. Multiple transfers, doubleword transfers, PC loads and atomics enforce their alignment constraints.
 - LDM/STM and doubleword bounds are checked as a group before any transfer. This is a deterministic flat-memory fault policy, not emulation of partial transfers on an MMU abort.
 - Acquire/release accesses and exclusives use LLVM sequentially consistent atomics. Barrier scopes are conservatively strengthened to a full fence. Hints may complete without waiting.
-- The exclusive monitor is value-based CAS, like the existing A64 backend. It detects changed values but not ABA writes by another CPU. Local stores may clear it and STREX always clears it after an attempt. A globally invalidated architectural reservation monitor, device memory and concurrent self-modifying code need runtime integration. This is not a claim of complete multicore memory-model fidelity.
+- The exclusive monitor is value-based CAS, like the existing A64 backend. It detects changed values but not ABA writes by another CPU. A local store clears it where it overlaps the reserved bytes, and keeps it elsewhere; STREX always clears it after an attempt. A globally invalidated architectural reservation monitor, device memory and concurrent self-modifying code need runtime integration. This is not a claim of complete multicore memory-model fidelity.
 - Scalar loads/stores use LLVM integer accesses with explicit unaligned alignment, not typed C dereferences or byte-by-byte stores. LLVM arithmetic does not use signed-overflow promises. Dynamic shifts and signed division avoid LLVM poison on architectural edge cases.
 
 ## Tests

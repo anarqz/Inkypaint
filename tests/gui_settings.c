@@ -5,6 +5,7 @@
 #include "common/utilities/common.h"
 #include "gui/editor.h"
 #include "gui/settings.h"
+#include "snx_settings.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -81,9 +82,9 @@ int main(int argc, char** argv) {
     /* the launcher's own and the recompiler's (settings.txt's launcher sections), then a row a setting in the list's
        order, the other line left out; a page's row and its All before its settings */
     int tracy = at(&s, "tracy_capture") >= 0; /* the row a runtime without SNX_TRACY does not list */
-    int opt = 3 + tracy;                      /* the optimization level's row, after it */
+    int opt = 4 + tracy;                      /* the optimization level's row, after it */
     assert(s.own > 5 && s.count == s.own + 16 && !strcmp(s.keys[0].key, "GDB stub"));
-    assert(!tracy || at(&s, "tracy_capture") == 3); /* after Extract dump, before the optimization level */
+    assert(!tracy || at(&s, "tracy_capture") == 4); /* after Java home, before the optimization level */
     assert(!strcmp(s.keys[0].section, "Launch") && !strcmp(s.keys[0].about, "Enables gdbstub on port 1234") &&
            words(&s.keys[0]) == 2 && !strcmp(s.values[0].key, "gdbstub"));
     /* shown by its name, kept by its key */
@@ -91,30 +92,37 @@ int main(int argc, char** argv) {
            !strcmp(s.values[1].key, "tmpfs") && words(&s.keys[1]) == 2 && strstr(s.keys[1].about, "RomFS"));
     assert(!strcmp(s.keys[2].section, "Launch") && !strcmp(s.keys[2].key, "Extract dump") &&
            !strcmp(s.values[2].key, "extract") && words(&s.keys[2]) == 2 && strstr(s.keys[2].about, "dump"));
-    assert(!tracy || (!strcmp(s.keys[3].section, "Launch") && !strcmp(s.values[3].key, "tracy_capture") &&
-                      words(&s.keys[3]) == 2 && strstr(s.keys[3].about, "PATH")));
+    /* Java home, a typed folder: --java-home for the Android driver when set, never a recompile option */
+    assert(!strcmp(s.keys[3].section, "Launch") && !strcmp(s.keys[3].key, "Java home") &&
+           !strcmp(s.values[3].key, "java_home") && strstr(s.keys[3].about, "--java-home") &&
+           !gui_settings_java_home(&s, options));
+    assert(gui_settings_set(&s, "java_home", "/opt/jdk") && gui_settings_java_home(&s, options) == 1 &&
+           !strcmp(options[0], "--java-home=/opt/jdk") && !gui_settings_recompile(&s, 0, options) &&
+           gui_settings_set(&s, "java_home", "") && !gui_settings_java_home(&s, options));
+    assert(!tracy || (!strcmp(s.keys[4].section, "Launch") && !strcmp(s.values[4].key, "tracy_capture") &&
+                      words(&s.keys[4]) == 2 && strstr(s.keys[4].about, "PATH")));
     assert(!gui_settings_extract(&s)); /* off: a dump read in place */
     /* the recompiler's: none passed at its default, then --key=value; the optimization level takes 0 to 3 and z, the
        LLVM batch full or ipo, the AOT threads a number (0 the cores), the unit size a number of instructions, the unit
        cache limit a number of GB (0 none), and LLVM Internals is a page of its own */
     assert(!strcmp(s.keys[opt].section, "Launch") && !strcmp(s.keys[opt].key, "Optimization level") &&
-           !strcmp(s.values[opt].key, "opt") && words(&s.keys[opt]) == 6 && !gui_settings_recompile(&s, options));
-    assert(gui_settings_set(&s, "opt", "2") && !gui_settings_recompile(&s, options)); /* the default: no pick */
-    assert(gui_settings_set(&s, "opt", "z") && gui_settings_recompile(&s, options) == 1 && !strcmp(options[0], "--opt=z"));
+           !strcmp(s.values[opt].key, "opt") && words(&s.keys[opt]) == 6 && !gui_settings_recompile(&s, 0, options));
+    assert(gui_settings_set(&s, "opt", "2") && !gui_settings_recompile(&s, 0, options)); /* the default: no pick */
+    assert(gui_settings_set(&s, "opt", "z") && gui_settings_recompile(&s, 0, options) == 1 && !strcmp(options[0], "--opt=z"));
     assert(!gui_settings_set(&s, "opt", "q") && gui_settings_set(&s, "opt", "s") &&
            gui_settings_set(&s, "aot_threads", "4"));
-    assert(gui_settings_recompile(&s, options) == 2 && !strcmp(options[0], "--opt=s") &&
+    assert(gui_settings_recompile(&s, 0, options) == 2 && !strcmp(options[0], "--opt=s") &&
            !strcmp(options[1], "--aot_threads=4"));
     assert(!strcmp(s.keys[opt + 1].section, "Launch") && !strcmp(s.keys[opt + 1].key, "LLVM batch") &&
            !strcmp(s.values[opt + 1].key, "llvm_batch") && !strcmp(s.values[opt + 1].def, "full") &&
            words(&s.keys[opt + 1]) == 2); /* full, the default, which is not passed, and ipo */
     assert(!gui_settings_set(&s, "llvm_batch", "fast") && gui_settings_set(&s, "llvm_batch", "ipo") &&
-           gui_settings_recompile(&s, options) == 3 && !strcmp(options[1], "--llvm_batch=ipo") &&
+           gui_settings_recompile(&s, 0, options) == 3 && !strcmp(options[1], "--llvm_batch=ipo") &&
            !strcmp(options[2], "--aot_threads=4") && !gui_settings_set(&s, "llvm_batch", ".ini") &&
-           gui_settings_set(&s, "llvm_batch", "full") && gui_settings_recompile(&s, options) == 2);
+           gui_settings_set(&s, "llvm_batch", "full") && gui_settings_recompile(&s, 0, options) == 2);
     assert(!strcmp(s.keys[opt + 3].section, "Launch") && !strcmp(s.keys[opt + 3].key, "Unit size") &&
            !strcmp(s.values[opt + 3].key, "unit_instructions") && !strcmp(s.values[opt + 3].def, "90000"));
-    assert(gui_settings_set(&s, "unit_instructions", "20000") && gui_settings_recompile(&s, options) == 3 &&
+    assert(gui_settings_set(&s, "unit_instructions", "20000") && gui_settings_recompile(&s, 0, options) == 3 &&
            !strcmp(options[2], "--unit_instructions=20000") && gui_settings_set(&s, "unit_instructions", ""));
     /* the -O2 pass list and the size past which a function is optimized at O1 */
     assert(!strcmp(s.keys[opt + 4].key, "Fast pipeline") && !strcmp(s.values[opt + 4].key, "fast_pipeline") &&
@@ -125,18 +133,27 @@ int main(int argc, char** argv) {
            !strcmp(s.values[opt + 6].key, "unit_cache_gb") && strstr(s.keys[opt + 6].about, "0 = no limit"));
     assert(!strcmp(s.values[opt + 6].def, "0") &&
            strstr(s.keys[opt + 6].about, "a tenth of its disk free, at most 10 GB")); /* no limit */
-    assert(gui_settings_set(&s, "unit_cache_gb", "50") && gui_settings_recompile(&s, options) == 3 &&
+    assert(gui_settings_set(&s, "unit_cache_gb", "50") && gui_settings_recompile(&s, 0, options) == 3 &&
            !strcmp(options[2], "--unit_cache_gb=50") && gui_settings_set(&s, "unit_cache_gb", ""));
     assert(!strcmp(s.keys[opt + 7].section, "Launch") && s.values[opt + 7].kind == GUI_SETTING_PAGE &&
            !strcmp(s.keys[opt + 7].key, "LLVM Internals"));
     assert(gui_settings_set(&s, "opt", "2") && gui_settings_set(&s, "aot_threads", "") &&
-           !gui_settings_recompile(&s, options));
-    /* a game's setting alone, as R's recompile takes Debug's SLP vectorizer: once picked, and never a launcher's own */
+           !gui_settings_recompile(&s, 0, options));
+    /* a game's setting alone, as a GBA run takes fullscreen: once picked, and never a launcher's own */
     assert(!gui_settings_one(&s, "slp_vectorizer", options) && gui_settings_set(&s, "slp_vectorizer", "1"));
     assert(gui_settings_one(&s, "slp_vectorizer", options) == 1 && !strcmp(options[0], "--slp_vectorizer=1"));
     assert(gui_settings_set(&s, "opt", "z") && !gui_settings_one(&s, "opt", options) &&
            gui_settings_set(&s, "opt", "2"));
-    assert(gui_settings_set(&s, "slp_vectorizer", "0") && !gui_settings_one(&s, "slp_vectorizer", options));
+    /* a run that makes the game (-r) takes the game's settings the recompile takes too, after the recompiler's: Debug's
+       SLP vectorizer, not a setting of the game alone (docked); a run gets them with the game's options, never twice */
+    assert(gui_settings_set(&s, "opt", "z") && gui_settings_set(&s, "docked", "0"));
+    assert(gui_settings_recompile(&s, 1, options) == 2 && !strcmp(options[0], "--opt=z") &&
+           !strcmp(options[1], "--slp_vectorizer=1"));
+    assert(gui_settings_recompile(&s, 0, options) == 1 && !strcmp(options[0], "--opt=z"));
+    assert(gui_settings_set(&s, "opt", "2") && gui_settings_set(&s, "docked", "1") &&
+           gui_settings_recompile(&s, 1, options) == 1 && !strcmp(options[0], "--slp_vectorizer=1"));
+    assert(gui_settings_set(&s, "slp_vectorizer", "0") && !gui_settings_one(&s, "slp_vectorizer", options) &&
+           !gui_settings_recompile(&s, 1, options));
     assert(!strcmp(s.keys[s.own].section, "Display") && !strcmp(s.keys[s.own].key, "docked"));
     assert(!strcmp(s.keys[s.own].about, "1 = TV mode") && !strcmp(key(&s, "fullscreen")->about, "1 = start in fullscreen"));
     assert(!strcmp(s.keys[s.count - 1].key, "log") && !strcmp(s.keys[s.count - 1].about, "Log detail"));
@@ -399,7 +416,7 @@ int main(int argc, char** argv) {
                     }
     /* the launcher's Tracy capture is passed to a run, never to the recompiler */
     if (tracy) {
-        assert(gui_settings_set(&s, "tracy_capture", "on") && !gui_settings_recompile(&s, options));
+        assert(gui_settings_set(&s, "tracy_capture", "on") && !gui_settings_recompile(&s, 0, options));
         tracy_n = gui_settings_options(&s, 1, options);
         assert(tracy_n && !strcmp(options[tracy_n - 1], "--tracy-capture"));
         assert(gui_settings_set(&s, "tracy_capture", "off"));
@@ -582,6 +599,41 @@ int main(int argc, char** argv) {
         assert(gui_settings_always(&s, "shape", "1") && !gui_settings_set(&s, "shape", "2"));
         assert(!strcmp(gui_settings_value(&s, "shape"), "1"));
         gui_settings_free(&s);
+        /* a renamed key's pick (ini.h's ini_renamed): its new row's, said once, and the file written with that one
+           alone; a value the row has not is said with the row's; the new key given too, the old one is not read */
+        {
+            const char* descriptors = "Debug\tvk_descriptors_mode\t3\tint\t0\t3\tGraphics descriptors\t"
+                                      "Descriptor buffers\t0=Sets|1=Buffers|2=Heaps|3=Automatic\n";
+            const char* picks = "[Debug]\nvk_descriptors=1\n";
+            assert(!snx_write_file(path, picks, strlen(picks)));
+            assert(!gui_settings_read(&s, descriptors));
+            gui_settings_mark(&s);
+            assert(gui_settings_load(&s, path, old, sizeof old) == 1);
+            assert(!strcmp(old, "vk_descriptors=1 is deprecated: Descriptor buffers is vk_descriptors_mode=1 now"));
+            assert(!strcmp(gui_settings_value(&s, "vk_descriptors_mode"), "1") &&
+                   gui_settings_options(&s, 0, options) == 1 && !strcmp(options[0], "--vk_descriptors_mode=1"));
+            assert(!gui_settings_save(&s, path));
+            text = (char*)snx_read_file(path, &size);
+            assert(text && strstr(text, "\n[Debug]\nvk_descriptors_mode=1\n") && !strstr(text, "vk_descriptors="));
+            free(text);
+            assert(!gui_settings_load(&s, path, old, sizeof old) && !old[0]);
+            gui_settings_free(&s);
+            picks = "[Debug]\nvk_descriptors=7\n";
+            assert(!snx_write_file(path, picks, strlen(picks)));
+            assert(!gui_settings_read(&s, descriptors));
+            gui_settings_mark(&s);
+            assert(gui_settings_load(&s, path, old, sizeof old) == 1 && !gui_settings_value(&s, "vk_descriptors_mode"));
+            assert(!strcmp(old, "vk_descriptors=7 is deprecated and no value of Descriptor buffers: "
+                                "vk_descriptors_mode=3 now"));
+            gui_settings_free(&s);
+            picks = "[Debug]\nvk_descriptors=1\nvk_descriptors_mode=2\n";
+            assert(!snx_write_file(path, picks, strlen(picks)));
+            assert(!gui_settings_read(&s, descriptors));
+            gui_settings_mark(&s);
+            assert(!gui_settings_load(&s, path, old, sizeof old) && !old[0]);
+            assert(!strcmp(gui_settings_value(&s, "vk_descriptors_mode"), "2"));
+            gui_settings_free(&s);
+        }
         assert(!snx_remove_tree(dir));
         free(path);
         free(dir);
@@ -719,6 +771,26 @@ int main(int argc, char** argv) {
         assert(key(&s, "resolution")->lo == 0.25 && key(&s, "resolution")->hi == 16.0);
         page = at(&s, "Buttons");
         assert(page > 0 && s.values[page].count == 1 + 17 && !strcmp(s.keys[page + 2].key, "L"));
+        /* each game's setting the recompile takes too is a row, which a run that makes the game (-r) gets picked off its
+           default, NCE Off among them, and a run with the game's options alone */
+        {
+            const IniOpt* o;
+            int nce = 0;
+            for (o = g_recompile_game_ini; o->key; ++o) {
+                char value[32], want[96];
+                if (o->type == INI_TEXT)
+                    snprintf(value, sizeof value, "100000");
+                else
+                    snprintf(value, sizeof value, "%g", atof(o->def) == o->lo ? o->hi : o->lo);
+                snprintf(want, sizeof want, "--%s=%s", o->key, value);
+                assert(at(&s, o->key) >= s.own && gui_settings_set(&s, o->key, value));
+                assert(gui_settings_recompile(&s, 1, options) == 1 && !strcmp(options[0], want));
+                assert(!gui_settings_recompile(&s, 0, options) && gui_settings_set(&s, o->key, o->def) &&
+                       !gui_settings_recompile(&s, 1, options));
+                nce += !strcmp(want, "--nce=0");
+            }
+            assert(nce == 1);
+        }
         gui_settings_free(&s);
         free(output);
     }
@@ -748,16 +820,46 @@ int main(int argc, char** argv) {
         free(ini);
         free(dir);
     }
-    /* a 3DS game's run gets its own table's picks only: a Display setting picked for a Switch game is not one */
+    /* a 3DS game's run gets its own table's picks and the Switch's settings the 3DS takes too (vk_memory,
+       async_pipelines, pipeline_threads, gamepad_swap_ab, gamepad_deadzone, gamepad_map, touch, vsync, fullscreen,
+       anisotropy, fps_limit) only: another Display, Graphics, Debug, Controllers or On-screen controls setting picked for a
+       Switch game is not one */
     {
         static const char ctr[] = "Display\tfullscreen\t0\tint\t0\t1\tWhole screen\tFullscreen\t0=Off|1=On\n"
+                                  "Display\tdocked\t1\tint\t0\t1\tTV\tDocked\t0=Off|1=On\n"
                                   "3DS\tctr_separate_windows\t0\tint\t0\t1\tTwo windows\tSeparate screens\t0=Off|1=On\n"
-                                  "3DS\tctr_top_resolution\t1\tint\t1\t16\tScale\tTop screen resolution\t";
+                                  "3DS\tctr_top_resolution\t1\tint\t1\t16\tScale\tTop screen resolution\t\n"
+                                  "Graphics\tvsync\t1\tint\t0\t1\tNo tearing\tVSync\t0=Off|1=On\n"
+                                  "Graphics\tshadows\t1\tint\t0\t1\tShadow maps\tShadows\t0=Off|1=On\n"
+                                  "Graphics\tanisotropy\t0\tint\t0\t16\tSharper\tAnisotropic filtering\t\n"
+                                  "Performance\tasync_pipelines\t0\tint\t0\t1\tNo pause\tAsync pipelines\t0=Off|1=On\n"
+                                  "Performance\tpipeline_threads\t0\tint\t0\t32\tThreads\tPipeline threads\t\n"
+                                  "Performance\tfps_limit\tgame\ttext\t0\t0\tThe pace\tFPS limit\t\n"
+                                  "Controllers\tgamepad_swap_ab\t0\tint\t0\t1\tA and B\tSwap A/B\t0=Off|1=On\n"
+                                  "Controllers\tgamepad_deadzone\t20\tint\t0\t90\tDead zone\tStick dead zone\t\n"
+                                  "Controllers\tgamepad_rumble\t100\tint\t0\t100\tHow strongly\tVibration\t\n"
+                                  "Controllers\tgamepad_map\t\ttext\t0\t0\tThe buttons sent\tButton map\t\n"
+                                  "On-screen controls\ttouch\t2\tint\t0\t2\tTouch\tTouch screen\t\n"
+                                  "On-screen controls\tcontrols_haptics\t1\tint\t0\t1\tBuzz\tHaptics\t\n"
+                                  "Debug\tvk_memory\t0\tint\t0\t2\tGuest buffers\tGuest memory\t0=Auto|1=Copy|2=UMA\n"
+                                  "Debug\tvk_budget_mb\t0\tint\t0\t65536\tBudget\tVulkan budget\t";
         assert(!gui_settings_read(&s, ctr));
         assert(gui_settings_set(&s, "fullscreen", "1") && gui_settings_set(&s, "ctr_separate_windows", "1") &&
-               gui_settings_set(&s, "ctr_top_resolution", "2"));
-        assert(gui_settings_ctr_options(&s, options) == 2 && !strcmp(options[0], "--ctr_separate_windows=1") &&
-               !strcmp(options[1], "--ctr_top_resolution=2"));
+               gui_settings_set(&s, "ctr_top_resolution", "2") && gui_settings_set(&s, "async_pipelines", "1") &&
+               gui_settings_set(&s, "pipeline_threads", "2") && gui_settings_set(&s, "gamepad_swap_ab", "1") &&
+               gui_settings_set(&s, "gamepad_deadzone", "35") && gui_settings_set(&s, "gamepad_rumble", "50") &&
+               gui_settings_set(&s, "gamepad_map", "south:A east:B") && gui_settings_set(&s, "touch", "1") &&
+               gui_settings_set(&s, "controls_haptics", "0") && gui_settings_set(&s, "vk_memory", "1") &&
+               gui_settings_set(&s, "vk_budget_mb", "512") && gui_settings_set(&s, "vsync", "0") &&
+               gui_settings_set(&s, "shadows", "0") && gui_settings_set(&s, "docked", "0") &&
+               gui_settings_set(&s, "anisotropy", "8") && gui_settings_set(&s, "fps_limit", "120"));
+        assert(gui_settings_ctr_options(&s, options) == 13 && !strcmp(options[0], "--fullscreen=1") &&
+               !strcmp(options[1], "--ctr_separate_windows=1") && !strcmp(options[2], "--ctr_top_resolution=2") &&
+               !strcmp(options[3], "--vsync=0") && !strcmp(options[4], "--anisotropy=8") &&
+               !strcmp(options[5], "--async_pipelines=1") && !strcmp(options[6], "--pipeline_threads=2") &&
+               !strcmp(options[7], "--fps_limit=120") && !strcmp(options[8], "--gamepad_swap_ab=1") &&
+               !strcmp(options[9], "--gamepad_deadzone=35") && !strcmp(options[10], "--gamepad_map=south:A east:B") &&
+               !strcmp(options[11], "--touch=1") && !strcmp(options[12], "--vk_memory=1"));
         gui_settings_free(&s);
     }
     puts("GUI settings: the runtime's list, picks and a run's options passed");

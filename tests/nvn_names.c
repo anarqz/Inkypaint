@@ -19,7 +19,6 @@
 #include "nx/runtime/loader.h"
 #include "gpu/nvn/nvn.hook.h"
 #include <stdarg.h>
-#include "nx/runtime/main.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,28 +29,29 @@ u64 g_code_lo, g_code_hi;
 int g_frames, g_opt_fps;
 
 /* the memory: a pool's storage at POOL_MEM, objects below it */
-#define POOL       0x1000u
-#define POOL_B     0x1100u
-#define POOL_MEM   0x100000u
-#define CMDBUF     0x2000u
-#define TEX        0x3000u
-#define TEX_B      0x3100u
-#define VIEW_A     0x3200u
-#define VIEW_B     0x3210u
-#define SAMPLER    0x3400u
-#define SAMPLER_B  0x3480u
-#define SAMPLER_P  0x3500u
-#define EVENT      0x3600u
-#define EVENT_B    0x3640u
-#define PROGRAM    0x3700u
-#define DEVICE     0x4000u
-#define DEVICE_B   0x7000u
-#define QUEUE_B    0x7100u
-#define WINDOW     0x7200u
-#define WINDOW_B   0x7400u
-#define STATE      0x7500u
-#define SCRATCH    0x8000u
-#define SCRATCH2   0x8100u
+#define POOL      0x1000u
+#define POOL_B    0x1100u
+#define POOL_MEM  0x100000u
+#define CMDBUF    0x2000u
+#define TEX       0x3000u
+#define TEX_B     0x3100u
+#define VIEW_A    0x3200u
+#define VIEW_B    0x3210u
+#define SAMPLER   0x3400u
+#define SAMPLER_B 0x3480u
+#define SAMPLER_P 0x3500u
+#define EVENT     0x3600u
+#define EVENT_B   0x3640u
+#define PROGRAM   0x3700u
+#define DEVICE    0x4000u
+#define DEVICE_B  0x7000u
+#define QUEUE_B   0x7100u
+#define WINDOW    0x7200u
+#define WINDOW_B  0x7400u
+#define STATE     0x7500u
+#define SCRATCH   0x8000u
+#define SCRATCH2  0x8100u
+#define SYNC      0x8200u
 
 /* ---- what the files need of the runtime: guest memory as the GPU's too, and nothing that waits */
 u64 kmem_alloc(u64 size, u32 state, u32 perm) {
@@ -80,6 +80,17 @@ void arm_run(SnxArmCPU* c, SnxArmBlock first, u32 stop_at) {
     (void)first;
     (void)stop_at;
 }
+void gpu_kick(void) {}
+void gpu_cpu_signal(void) {}
+/* native memory pools (nvn_object.c's): none here */
+int gsv_native_memory_cpu(u32 memory, u64* cpu, u64* size) {
+    (void)memory, (void)cpu, (void)size;
+    return 0;
+}
+u32 native_video_memory_pitch(u32 memory) {
+    (void)memory;
+    return 0;
+}
 void pm_init(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
@@ -101,8 +112,10 @@ void kthread_unblock(KThread* t) { (void)t; }
 void core_enter(KThread* t) { (void)t; }
 void core_leave(KThread* t) { (void)t; }
 u64 guest_ticks(void) { return 0; }
+u64 guest_gpu_ticks(void) { return 0; }
 u64 plat_ns(void) { return 1; }
-void plat_sleep_ns(i64 ns) { (void)ns; }
+static i64 g_slept; /* what the runtime asked to sleep, in all */
+void plat_sleep_ns(i64 ns) { g_slept += ns; }
 u64 present_display_period(u64 period, u64 refresh) {
     (void)refresh;
     return period;
@@ -164,13 +177,15 @@ int gmem_read(u64 gva, void* dst, u64 size) {
     memcpy(dst, GP(gva), size);
     return 1;
 }
-u8* gmem_ptr(u64 gva, u64 size) {
-    return gva <= sizeof memory && size <= sizeof memory - gva ? GP(gva) : NULL;
-}
+void gmem_read_code(u64 gva, void* dst, u64 size) { memcpy(dst, GP(gva), size); }
 int gmem_write(u64 gva, const void* src, u64 size) {
     memcpy(GP(gva), src, size);
-    return 1;
+    return 0;
 }
+int g_shader_sm86; /* shader.c's: Maxwell programs */
+int g_ounce;       /* main.c's: not an Ounce program */
+int g_gob_native;  /* blocklinear.c's: the Maxwell GOB */
+const char* g_shader_sm86_dump; /* shader.c's: no dumps */
 u64 ds_generation_next(void) {
     static u64 g;
     return ++g;
@@ -217,14 +232,26 @@ u32 nvn_replay_syncpt(u32 queue) {
     return 0;
 }
 u32 nvn_replay_shown_syncpt(void) { return 0; }
-void nvn_replay_event_signaled(void) {}
-u32 nvn_replay_block(u32 id, u32 value) {
-    (void)id;
-    (void)value;
-    return NVN_BLOCKED;
-}
-void nvn_replay_unblock(u32 slot) { (void)slot; }
 void nvn_replay_finish(u32 queue) { (void)queue; }
+/* the wait for every queue's submitted work: how often it ran, and the descriptor at g_finish_at as it was then */
+static u32 g_finish_all, g_finish_saw[8];
+static u64 g_finish_at;
+void nvn_replay_finish_all(void) {
+    g_finish_all++;
+    if (g_finish_at) memcpy(g_finish_saw, GP(g_finish_at), sizeof g_finish_saw);
+}
+/* the writes recorded for the renderer: how many, and the last one's range */
+static u32 g_written;
+static u64 g_written_at, g_written_size;
+void gpu_mem_written_cpu(u64 cpu, u64 size) {
+    g_written++;
+    g_written_at = cpu;
+    g_written_size = size;
+}
+void nvn_replay_wait(u32 queue, const NvnSync* sync) {
+    (void)queue;
+    (void)sync;
+}
 void nvn_replay_queue_free(u32 queue) { (void)queue; }
 void nvn_replay_fence(u32 queue, u64 sync, u64 ready, u32 shown) {
     (void)queue;
@@ -253,10 +280,11 @@ void nvn_sync_hold(u64* ready, u32* shown, const NvnSync* s) {
 
 /* ---- a renderer that keeps what it was given */
 static DsState g_ds;
+static DrawCall g_call;
 static DrawTexture g_tex;
 static int g_test_draws, g_test_tex_draws;
 static void r_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
-    (void)dc;
+    g_call = *dc;
     (void)o;
     g_ds = *ds;
     g_test_draws++;
@@ -335,13 +363,50 @@ static void test_command_buffer(void) {
        (rounded up to 2 quarters), every sample shaded */
     nvn_CommandBufferSetLineWidth(NULL, CMDBUF, 3.0f);
     nvn_CommandBufferSetProvokingVertexMode(NULL, CMDBUF, 0);
-    nvn_CommandBufferSetRecordingMode(NULL, CMDBUF, 0);
-    nvn_CommandBufferSetComputeOverlapMode(NULL, CMDBUF, 0);
-    nvn_CommandBufferShadingRateImagePalette(NULL, CMDBUF, 0, 0, 0);
-    nvn_CommandBufferBindShadingRateImage(NULL, CMDBUF, 0, 0);
-    nvn_CommandBufferSetShadingRatePaletteMode(NULL, CMDBUF, 0);
+    nvn_CommandBufferSetPatchSize(NULL, CMDBUF, 3);
+    u64 patch_free = nvn_CommandBufferGetCommandMemoryFree(NULL, CMDBUF);
+    nvn_CommandBufferSetPatchSize(NULL, CMDBUF, 0);
+    nvn_CommandBufferSetPatchSize(NULL, CMDBUF, -1);
+    nvn_CommandBufferSetPatchSize(NULL, CMDBUF, 33);
+    check(nvn_CommandBufferGetCommandMemoryFree(NULL, CMDBUF) == patch_free,
+          "patch sizes outside1..32 record nothing");
+    nvn_CommandBufferSetAlphaRef(NULL, CMDBUF, 0.375f);
+    nvn_CommandBufferSetPointSize(NULL, CMDBUF, 3.0f);
+    nvn_CommandBufferSetDepthBounds(NULL, CMDBUF, 1, 0.125f, 0.875f);
+    memcpy(GP(SCRATCH + 0x380), (const f32[2]){2, 3}, 8);
+    memcpy(GP(SCRATCH + 0x3a0), (const f32[4]){4, 5, 6, 7}, 16);
+    nvn_CommandBufferSetInnerTessellationLevels(NULL, CMDBUF, SCRATCH + 0x380);
+    nvn_CommandBufferSetOuterTessellationLevels(NULL, CMDBUF, SCRATCH + 0x3a0);
+    memset(GP(SCRATCH + 0x380), 0, 8);
+    memset(GP(SCRATCH + 0x3a0), 0, 16);
+    for (u32 i = 0; i < 16; i++) wrf(SCRATCH + 0x400 + 4 * i, (f32)i / 16);
+    nvn_CommandBufferBindCoverageModulationTable(NULL, CMDBUF, SCRATCH + 0x400);
+    memset(GP(SCRATCH + 0x400), 0, 64);
+    const i32 scissors[2][4] = {{1, 2, 10, 20}, {4, 5, 6, 7}};
+    const f32 depths[2][2] = {{0.25f, 0.75f}, {0.9f, 0.1f}};
+    memcpy(GP(SCRATCH + 0x300), scissors, sizeof scissors);
+    memcpy(GP(SCRATCH + 0x340), depths, sizeof depths);
+    u64 memory_before = nvn_CommandBufferGetCommandMemoryFree(NULL, CMDBUF);
+    nvn_CommandBufferSetScissors(NULL, CMDBUF, 3, 2, SCRATCH + 0x300);
+    nvn_CommandBufferSetDepthRanges(NULL, CMDBUF, 3, 2, SCRATCH + 0x340);
+    check(memory_before - nvn_CommandBufferGetCommandMemoryFree(NULL, CMDBUF) == 80,
+          "indexed scissor and depth range setters charge all selected viewports");
+    nvn_CommandBufferSetScissors(NULL, CMDBUF, 16, 1, SCRATCH + 0x300);
+    nvn_CommandBufferSetDepthRanges(NULL, CMDBUF, 0, 0, SCRATCH + 0x340);
+    check(memory_before - nvn_CommandBufferGetCommandMemoryFree(NULL, CMDBUF) == 80,
+          "invalid or empty indexed ranges record nothing");
+    memset(GP(SCRATCH + 0x300), 0, sizeof scissors);
+    memset(GP(SCRATCH + 0x340), 0, sizeof depths);
     nvn_CommandBufferSetConservativeRasterEnable(NULL, CMDBUF, 1);
     nvn_CommandBufferSetConservativeRasterDilate(NULL, CMDBUF, 0.3f);
+    memory_before = nvn_CommandBufferGetCommandMemoryFree(NULL, CMDBUF);
+    nvn_CommandBufferSetSubpixelPrecisionBias(NULL, CMDBUF, 3, 8);
+    check(memory_before - nvn_CommandBufferGetCommandMemoryFree(NULL, CMDBUF) == 128,
+          "precision bias accounts for all16 viewport commands");
+    nvn_CommandBufferSetSubpixelPrecisionBias(NULL, CMDBUF, 9, 0);
+    nvn_CommandBufferSetSubpixelPrecisionBias(NULL, CMDBUF, 0, -1);
+    check(memory_before - nvn_CommandBufferGetCommandMemoryFree(NULL, CMDBUF) == 128,
+          "precision bias outside0..8 records nothing");
     check(nvn_ProgramInitialize(NULL, PROGRAM, DEVICE), "a program");
     nvn_ProgramSetSampleShading(NULL, PROGRAM, 1);
     nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM, NVN_SHADER_STAGE_FRAGMENT_BIT);
@@ -362,6 +427,7 @@ static void test_command_buffer(void) {
     gw64(images, 0x33);
     nvn_CommandBufferBindImagesDeferred(NULL, CMDBUF, NVN_SHADER_STAGE_FRAGMENT, 2, 1, images);
     nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    nvn_CommandBufferDrawTransformFeedback(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_TRIANGLES, 0x650000);
     /* a texture's rectangle: 100x50 pixels at (10, 20) from 50x25 texels */
     wrf(SCRATCH + 0x200, 10.0f), wrf(SCRATCH + 0x204, 20.0f), wrf(SCRATCH + 0x208, 110.0f), wrf(SCRATCH + 0x20c, 70.0f);
     wrf(SCRATCH + 0x210, 0.0f), wrf(SCRATCH + 0x214, 0.0f), wrf(SCRATCH + 0x218, 50.0f), wrf(SCRATCH + 0x21c, 25.0f);
@@ -369,7 +435,8 @@ static void test_command_buffer(void) {
     /* an empty destination draws nothing */
     wrf(SCRATCH + 0x220, 5.0f), wrf(SCRATCH + 0x224, 5.0f), wrf(SCRATCH + 0x228, 5.0f), wrf(SCRATCH + 0x22c, 9.0f);
     nvn_CommandBufferDrawTexture(NULL, CMDBUF, 7u | 5u << 20, SCRATCH + 0x220, SCRATCH + 0x210);
-    check(nvn_CommandBufferInsertCheckpointStatic(NULL, CMDBUF, 0) && nvn_CommandBufferInsertCheckpointDynamic(NULL, CMDBUF, 0),
+    check(nvn_CommandBufferInsertCheckpointStatic(NULL, CMDBUF, 0) &&
+              nvn_CommandBufferInsertCheckpointDynamic(NULL, CMDBUF, 0),
           "checkpoints answer 1, as the release driver does");
     /* the hints with nothing to record */
     nvn_CommandBufferSetColorReductionEnable(NULL, CMDBUF, 1);
@@ -377,7 +444,6 @@ static void test_command_buffer(void) {
     nvn_CommandBufferResolveDepthBuffer(NULL, CMDBUF);
     nvn_CommandBufferSetZCullZF32CompressionEnable(NULL, CMDBUF, 1);
     nvn_CommandBufferOverrideSubtileSize(NULL, CMDBUF, 1, 16);
-    nvn_CommandBufferSetSubpixelPrecisionBias(NULL, CMDBUF, 1, 1);
     h = nvn_CommandBufferEndRecording(NULL, CMDBUF);
     /* the deferred binds read what is there at the replay */
     gw64(ranges + 16, 0x444000);
@@ -385,18 +451,33 @@ static void test_command_buffer(void) {
     g_test_renderer.draw = r_draw;
     g_test_renderer.draw_texture = r_draw_texture;
     check(replay(d, h, OP_DRAW) == 2, "the recording replays its two draws");
-    check(g_test_draws == 2, "both draws reach the renderer");
+    check(g_test_draws == 3, "two direct draws and one transform-feedback draw reach the renderer");
     check(g_ds.dyn.line_width == 3.0f, "the line width reaches the draw state");
     check(g_ds.rkey.provoking_last == 0, "the first vertex provokes");
     check(g_ds.rkey.conservative == 3, "conservative rasterization with 2 quarter pixels of dilation");
+    check(g_call.subpixel_bias_x == 3 && g_call.subpixel_bias_y == 8,
+          "recorded conservative precision bias reaches every draw form");
     check(g_ds.rkey.sample_shading == 1, "the program's sample shading, as its SetShaders applied it");
+    check(g_ds.rkey.patch_vertices == 3, "the recorded patch size reaches the renderer key");
+    check(g_ds.dyn.alpha_ref == 0.375f &&
+              g_call.state_flags == (DS_DRAW_DEPTH_BOUNDS | DS_DRAW_POINT_SIZE | DS_DRAW_TESS_LEVELS) &&
+              g_call.point_size == 3.0f && g_call.depth_bounds[0] == 0.125f && g_call.depth_bounds[1] == 0.875f &&
+              !memcmp(g_call.tess_levels, (const f32[6]){4, 5, 6, 7, 2, 3}, sizeof g_call.tess_levels),
+          "fixed-function command records snapshot their values and reach the renderer");
+    check(g_call.xfb_control == 0x650000 && g_call.topology == NVN_DRAW_PRIMITIVE_TRIANGLES,
+          "transform-feedback draw records retain their GPU control address and topology");
+    for (u32 i = 0; i < 16; i++)
+        check(d->coverage_table_enable && d->coverage_table[i] == i,
+              "coverage modulation table records snapshot the caller's immediate coefficients");
+    check(g_ds.vp.scissor_x[3] == (1u | 11u << 16) && g_ds.vp.scissor_y[4] == (5u | 12u << 16) &&
+              g_ds.vp.z_near[3] == 0.25f && g_ds.vp.z_far[4] == 0.1f && g_ds.vp.z_far[0] == 1.0f,
+          "indexed command records snapshot their inputs and preserve other viewports");
     check(g_ds.bind.cb_addr[0][4] == 0x111000 && g_ds.bind.cb_addr[0][5] == 0x444000 &&
               g_ds.bind.cb_size[0][5] == 0x200,
           "deferred uniform buffers: the ranges as the GPU reads them");
     check(g_ds.bind.cb_addr[0][3] == 0x333000 && g_ds.bind.cb_size[0][3] == 0x100,
           "a uniform buffer of 0xA0 bytes binds 0x100, as the driver's CB_SIZE");
-    check(g_ds.bind.cb_addr[0][3 + 6] == 0,
-          "a uniform buffer of size 0 unbinds its slot");
+    check(g_ds.bind.cb_addr[0][3 + 6] == 0, "a uniform buffer of size 0 unbinds its slot");
     check(snx_ld_le64(g_ds.inl.bank2[4] + 0x120 + 16) == 0x55, "deferred images: the handles as the GPU reads them");
     check(g_test_tex_draws == 1, "one texture draw, the empty one skipped");
     check(g_tex.handle == (7u | 5u << 20) && g_tex.x0 == 10.0f && g_tex.y0 == 20.0f && g_tex.w == 100.0f &&
@@ -404,17 +485,305 @@ static void test_command_buffer(void) {
           "the texture draw's rectangle and steps");
 }
 
+/* The real SetShaders -> immutable serial metadata -> BindProgram recording -> replay path. Control memory is
+   reused before replay, so the compiler declarations must have been read during SetShaders. */
+static void tess_control(u64 control, u32 stage, u32 format, const u32 values[4], u32 declared) {
+    memset(GP(control), 0, 0x900);
+    gw32(control, 0x98761234);
+    gw32(control + 4, 1);
+    gw32(control + 8, format);
+    gw32(control + 0x700, 0x200);
+    gw32(control + 0x704, 0x400);
+    gw32(control + 0x708, 0x30);
+    gw32(control + 0x714, stage);
+    u32 base = stage == NVN_SHADER_STAGE_TESS_EVALUATION ? 0x738 : 0x848;
+    u32 flags = stage == NVN_SHADER_STAGE_TESS_EVALUATION ? 0x868 : 0x858;
+    for (u32 i = 0; i < 4; i++) {
+        gw32(control + base + 4 * i, values[i]);
+        gw32(control + flags + 4 * i, (declared >> i) & 1);
+    }
+}
+static void test_tessellation_metadata(void) {
+    static NvnDraw draw;
+    nvn_draw_init(&draw, 0x80000001u);
+    const u64 control = 0xa000, evaluation = 0xb000, pairs = 0xc000;
+    const struct {
+        u32 format, control[4], evaluation[4], control_declared, evaluation_declared, count, expected;
+    } cases[] = {{8, {0}, {7, 0x8e7b, 0, 0x901}, 0, 0, 2, 0x212},
+                 {8, {0}, {4, 0x8e7c, 1, 0x900}, 0, 0, 2, 0x021},
+                 {16, {7, 0x8e7c, 1, 0x900}, {4, 0x8e7b, 0, 0x901}, 15, 15, 2, 0x211},
+                 {16, {7, 0x202, 1, 0x900}, {4, 0x8e7b, 0, 0x901}, 15, 10, 2, 0x012},
+                 {16, {0x8e7a, 0x202, 0, 0x900}, {4, 0x8e7b, 0, 0x901}, 15, 0, 2, 0x100},
+                 {16, {4, 0x202, 0, 0x900}, {4, 0x202, 0, 0x900}, 0, 0, 2, 0x201},
+                 {16, {0}, {4, 0x202, 0, 0x900}, 0, 0, 1, 0x201}};
+    nvn_CommandBufferInitialize(NULL, CMDBUF, DEVICE);
+    nvn_CommandBufferAddCommandMemory(NULL, CMDBUF, POOL, 0x9000, 0x8000);
+    nvn_CommandBufferAddControlMemory(NULL, CMDBUF, SCRATCH + 0x1000, 0x400);
+    check(nvn_ProgramInitialize(NULL, PROGRAM, DEVICE), "a tessellation program");
+    for (u32 i = 0; i < sizeof cases / sizeof *cases; i++) {
+        tess_control(control, NVN_SHADER_STAGE_TESS_CONTROL, cases[i].format, cases[i].control,
+                     cases[i].control_declared);
+        tess_control(evaluation, NVN_SHADER_STAGE_TESS_EVALUATION, cases[i].format, cases[i].evaluation,
+                     cases[i].evaluation_declared);
+        gw64(pairs, 0x900000);
+        gw64(pairs + 8, control);
+        gw64(pairs + 16, 0xa00000);
+        gw64(pairs + 24, evaluation);
+        check(nvn_ProgramSetShaders(NULL, PROGRAM, (i32)cases[i].count, pairs + (cases[i].count == 1 ? 16 : 0)),
+              "tessellation compiler control sections decode");
+        nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+        nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM,
+                                     NVN_SHADER_STAGE_TESS_CONTROL_BIT | NVN_SHADER_STAGE_TESS_EVALUATION_BIT);
+        nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_PATCHES, 0, 3);
+        u64 handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+        memset(GP(control), 0, 0x900);
+        memset(GP(evaluation), 0, 0x900);
+        check(replay(&draw, handle, OP_DRAW) == 1 && g_ds.prog.tess_params == cases[i].expected,
+              "decoded domain, spacing, point and winding declarations survive recording and control reuse");
+    }
+    /* A control-only rebind retains declarations of the previously bound evaluation program. */
+    const u32 eval_values[4] = {7, 0x8e7b, 0, 0x901}, control_values[4] = {4, 0x8e7c, 1, 0x900};
+    tess_control(evaluation, NVN_SHADER_STAGE_TESS_EVALUATION, 16, eval_values, 15);
+    gw64(pairs, 0xa00000);
+    gw64(pairs + 8, evaluation);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs), "an evaluation-only program");
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM, NVN_SHADER_STAGE_TESS_EVALUATION_BIT);
+    nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_PATCHES, 0, 3);
+    check(replay(&draw, nvn_CommandBufferEndRecording(NULL, CMDBUF), OP_DRAW) == 1 && g_ds.prog.tess_params == 0x212,
+          "evaluation declarations take effect without a control stage");
+    tess_control(control, NVN_SHADER_STAGE_TESS_CONTROL, 16, control_values, 15);
+    gw64(pairs, 0x900000);
+    gw64(pairs + 8, control);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs), "a control-only separable program");
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM, NVN_SHADER_STAGE_TESS_CONTROL_BIT);
+    nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_PATCHES, 0, 3);
+    check(replay(&draw, nvn_CommandBufferEndRecording(NULL, CMDBUF), OP_DRAW) == 1 && g_ds.prog.tess_params == 0x212,
+          "a separable control rebind preserves the evaluation stage's independently declared fields");
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindProgram(NULL, CMDBUF, 0, NVN_SHADER_STAGE_TESS_EVALUATION_BIT);
+    nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_PATCHES, 0, 3);
+    u64 handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+    check(replay(&draw, handle, OP_DRAW) == 1 && g_ds.prog.tess_params == 0x021,
+          "unbinding evaluation restores independently declared control-stage state");
+
+    /* Keep one recorded serial across more updates than the old fixed metadata table could hold. SetShaders reuses
+       the same program and compiler-control storage, but the earlier recording still owns its declarations. */
+    tess_control(evaluation, NVN_SHADER_STAGE_TESS_EVALUATION, 16, eval_values, 15);
+    GP(evaluation)[0x6ec] = 1;
+    gw16(evaluation + 0x6dc, 16);
+    GP(evaluation)[0x6e8] = 1;
+    GP(evaluation)[0xdc] = 0x20;
+    GP(evaluation)[0x4dc] = 4;
+    gw64(pairs, 0xa00000);
+    gw64(pairs + 8, evaluation);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs), "an evaluation program before metadata growth");
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM,
+                                 NVN_SHADER_STAGE_TESS_CONTROL_BIT | NVN_SHADER_STAGE_TESS_EVALUATION_BIT);
+    nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_PATCHES, 0, 3);
+    u64 saved_handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+    tess_control(evaluation, NVN_SHADER_STAGE_TESS_EVALUATION, 16, control_values, 15);
+    GP(evaluation)[0x6ec] = 1;
+    gw16(evaluation + 0x6dc, 16);
+    GP(evaluation)[0x6e8] = 1;
+    GP(evaluation)[0xdc] = 0x21;
+    GP(evaluation)[0x4dc] = 4;
+    for (u32 i = 0; i < 1153; i++)
+        check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs), "a program update past the former metadata limit");
+    check(g_nvn.object.ntess > 1024 && g_nvn.object.ntess <= g_nvn.object.tess_capacity,
+          "tessellation metadata grows beyond1024 program updates");
+    check(g_nvn.object.nxfb > 1024 && g_nvn.object.nxfb <= g_nvn.object.xfb_capacity,
+          "transform feedback metadata grows beyond1024 program updates");
+    for (u32 i = 0; i < g_nvn.object.ntess; i++) {
+        NvnTessStage found[2] = {{0}};
+        const NvnTessEntry* entry = &g_nvn.object.tess[i];
+        check((!i || g_nvn.object.tess[i - 1].serial < entry->serial) && nvn_program_tess(entry->serial, found) &&
+                  !memcmp(found, entry->stage, sizeof found),
+              "every sorted tessellation serial resolves through the binary lookup");
+    }
+    NvnTessStage missing[2] = {{0}};
+    check(!nvn_program_tess(0, missing) && !nvn_program_tess(~0ull, missing),
+          "binary lookup rejects serials outside the tessellation table");
+    for (u32 i = 0; i < g_nvn.object.nxfb; i++) {
+        ShXfb found = {0};
+        const NvnXfbEntry* entry = &g_nvn.object.xfb[i];
+        check((!i || g_nvn.object.xfb[i - 1].serial < entry->serial) && nvn_program_xfb(entry->serial, &found) &&
+                  !memcmp(&found, &entry->x, sizeof found),
+              "every sorted transform feedback serial resolves through the binary lookup");
+    }
+    ShXfb missing_xfb = {0};
+    check(!nvn_program_xfb(0, &missing_xfb) && !nvn_program_xfb(~0ull, &missing_xfb),
+          "binary lookup rejects serials outside the transform feedback table");
+    memset(GP(evaluation), 0, 0x900);
+    check(replay(&draw, saved_handle, OP_DRAW) == 1 && g_ds.prog.tess_params == 0x212,
+          "a recorded tessellation serial retains its declarations across metadata growth and control reuse");
+    check(g_ds.xfb.count[0] == 4 && g_ds.xfb.stride[0] == 16 &&
+              !memcmp(g_ds.xfb.layout[0], (const u8[4]){32, 33, 34, 35}, 4),
+          "a recorded transform feedback layout survives metadata growth and compiler-control reuse");
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM,
+                                 NVN_SHADER_STAGE_TESS_CONTROL_BIT | NVN_SHADER_STAGE_TESS_EVALUATION_BIT);
+    nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_PATCHES, 0, 3);
+    check(replay(&draw, nvn_CommandBufferEndRecording(NULL, CMDBUF), OP_DRAW) == 1 && g_ds.prog.tess_params == 0x021,
+          "the newest tessellation declarations remain available after metadata growth");
+    check(g_ds.xfb.count[0] == 4 && g_ds.xfb.stride[0] == 16 &&
+              !memcmp(g_ds.xfb.layout[0], (const u8[4]){36, 37, 38, 39}, 4),
+          "the newest transform feedback layout remains available after metadata growth");
+}
+
+static void test_geometry_stream_metadata(void) {
+    const u64 control = 0xa000, pairs = 0xc000;
+    tess_control(control, NVN_SHADER_STAGE_GEOMETRY, 16, (const u32[4]){0}, 0);
+    GP(control)[0x6ec] = 1;
+    for (u32 i = 0; i < 4; i++) {
+        gw16(control + 0x6dc + 2 * i, 16);
+        GP(control)[0x6e4 + i] = (u8)i;
+        GP(control)[0x6e8 + i] = 1;
+        GP(control)[0xdc + 0x80 * i] = (u8)(0x20 + i);
+        GP(control)[0x4dc + 0x80 * i] = 4;
+    }
+    gw64(pairs, 0x900000);
+    gw64(pairs + 8, control);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs), "a geometry program with four output streams");
+    u64 serial = NVN_OBJ(const NvnProgram, PROGRAM)->serial;
+    ShXfb layout = {0};
+    check(nvn_program_xfb(serial, &layout), "geometry capture metadata exists");
+    nvn_CommandBufferInitialize(NULL, CMDBUF, DEVICE);
+    nvn_CommandBufferAddCommandMemory(NULL, CMDBUF, POOL, 0x9000, 0x8000);
+    nvn_CommandBufferAddControlMemory(NULL, CMDBUF, SCRATCH + 0x1000, 0x400);
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM, NVN_SHADER_STAGE_GEOMETRY_BIT);
+    nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_POINTS, 0, 1);
+    u64 handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+    memset(GP(control), 0, 0x900);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 0, 0), "the program can replace its geometry stage before replay");
+    static NvnDraw draw;
+    nvn_draw_init(&draw, 0x80000001u);
+    check(replay(&draw, handle, OP_DRAW) == 1, "a geometry recording survives program replacement");
+    for (u32 i = 0; i < 4; i++)
+        check(layout.stream[i] == i && g_ds.xfb.stream[i] == i && g_ds.xfb.count[i] == 4 &&
+                  g_ds.xfb.stride[i] == 16 && g_ds.xfb.layout[i][0] == 32 + 4 * i,
+              "each immutable geometry capture buffer retains its own stream and attribute layout");
+    nvn_CommandBufferFinalize(NULL, CMDBUF);
+}
+
+/* A program of a game other than an Ounce one: its object keeps the game's own bytes past NvnProgram's first 0x78
+   (NVN_PROGRAM_SWITCH_BYTES), as one game keeps its code area's GPU address at 0x80 and adds the stages' offsets to
+   it before SetShaders. Zeroed, that address made its SetShaders take programs at their offsets alone */
+static void test_program_object_bytes(void) {
+    const u64 control = 0xa000, pairs = 0xc000;
+    const u32 values[4] = {0};
+    u8 game[0xc0 - 0x78];
+    memset(game, 0xee, sizeof game);
+    memcpy(GP(PROGRAM + 0x78), game, sizeof game);
+    check(nvn_ProgramInitialize(NULL, PROGRAM, DEVICE), "a program of a game before the Ounce");
+    check(!memcmp(GP(PROGRAM + 0x78), game, sizeof game), "Initialize writes nothing past the program's 0x78 bytes");
+    tess_control(control, NVN_SHADER_STAGE_VERTEX, 16, values, 0);
+    gw64(pairs, 0x4da720000ull);
+    gw64(pairs + 8, control);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs), "its vertex program's SetShaders");
+    check(!memcmp(GP(PROGRAM + 0x78), game, sizeof game), "SetShaders writes nothing past the program's 0x78 bytes");
+    check(NVN_OBJ(NvnProgram, PROGRAM)->st[NVN_SHADER_STAGE_VERTEX].data == 0x4da720000ull &&
+              NVN_OBJ(NvnProgram, PROGRAM)->st[NVN_SHADER_STAGE_VERTEX].off == 0x30,
+          "the vertex stage's code area and its program's offset in it");
+}
+
 /* ---- the device and its debug API */
+/* An Ounce compute program's c[0] record (nvn_program_c0): kept for the program's SetShaders, and not in or past its
+   object, which is 0xa0 bytes on the Ounce (the driver's nvnProgramInitialize zeroes that many). A queue that
+   replays a bind of the program takes the record, after the control section went back to the game */
+static void test_ounce_program_records(void) {
+    static NvnDraw draw;
+    const u64 control = 0xa000, pairs = 0xc000;
+    u32 api = g_nvn.loader.api;
+    g_nvn.loader.api = 231u << 16;
+    nvn_draw_init(&draw, 0x80000002u);
+    nvn_CommandBufferInitialize(NULL, CMDBUF, DEVICE);
+    nvn_CommandBufferAddCommandMemory(NULL, CMDBUF, POOL, 0x9000, 0x8000);
+    nvn_CommandBufferAddControlMemory(NULL, CMDBUF, SCRATCH + 0x1000, 0x400);
+    check(nvn_ProgramInitialize(NULL, PROGRAM, DEVICE), "an Ounce program");
+    u8 game[0x20]; /* the game's bytes after the program object */
+    memset(game, 0xee, sizeof game);
+    memcpy(GP(PROGRAM + 0xa0), game, sizeof game);
+    memset(GP(control), 0, 0xd8);
+    gw32(control, 0x98761234);
+    gw32(control + 4, 0xc9);
+    gw32(control + 8, 11);
+    gw32(control + 0x54, (u32)NVN_SHADER_STAGE_COMPUTE << 16); /* the stage, the halfword at 0x56 */
+    gw32(control + 0x58, 64);
+    gw32(control + 0x5c, 1);
+    gw32(control + 0x60, 1);
+    u8 record[NVN_C0_RECORD];
+    for (u32 i = 0; i < NVN_C0_RECORD; i++) record[i] = (u8)(1 + i);
+    memcpy(GP(control + 0xa8), record, sizeof record);
+    gw64(pairs, 0x900000);
+    gw64(pairs + 8, control);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs), "an Ounce compute program's SetShaders");
+    check(!memcmp(GP(PROGRAM + 0xa0), game, sizeof game), "SetShaders writes nothing past the program object");
+    u8 c0[NVN_C0_RECORD];
+    nvn_program_c0(NVN_OBJ(NvnProgram, PROGRAM)->serial, c0);
+    check(!memcmp(c0, record, sizeof c0), "the c[0] record is kept for the program's serial");
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM, NVN_SHADER_STAGE_COMPUTE_BIT);
+    u64 handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+    memset(GP(control), 0, 0xd8);
+    check(replay(&draw, handle, OP_BIND_PROGRAM) == 1 && !memcmp(draw.c0rec, record, sizeof record),
+          "a replayed bind of the program takes its c[0] record");
+    nvn_program_c0(0, c0);
+    check(!memcmp(c0, (u8[NVN_C0_RECORD]){0}, sizeof c0), "a serial without a record has none");
+
+    /* a task program and a mesh program after it (docs/platforms/nx/ounce.md's sections): their fields by the program's
+       serial, and nothing past its object. BindProgram of every stage and DrawMeshTasks record a mesh draw of them */
+    const u64 task = 0xa400;
+    const u32 task_words[] = {(u32)NVN_SHADER_STAGE_TASK << 16, 0x5800020};
+    const u32 mesh_words[] = {(u32)NVN_SHADER_STAGE_MESH << 16, 0x5800008, 0x3010000, 0x100020, 0xd00, 0x80};
+    for (u32 k = 0; k < 2; k++) {
+        u64 at = k ? control : task;
+        memset(GP(at), 0, 0xd8);
+        gw32(at, 0x98761234);
+        gw32(at + 4, 0xc9);
+        gw32(at + 8, 11);
+        for (u32 i = 0; i < (k ? 6u : 2u); i++) gw32(at + 0x54 + 4 * i, k ? mesh_words[i] : task_words[i]);
+    }
+    gw64(pairs, 0x900000);
+    gw64(pairs + 8, task);
+    gw64(pairs + 16, 0x910000);
+    gw64(pairs + 24, control);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 2, pairs), "a task and a mesh program's SetShaders");
+    check(!memcmp(GP(PROGRAM + 0xa0), game, sizeof game), "the mesh fields aren't past the program object");
+    DsMeshKey m = nvn_program_mesh(NVN_OBJ(NvnProgram, PROGRAM)->serial);
+    check(m.task_threads == 32 && m.task_payload == 0x580 && m.mesh_threads == 8 && m.mesh_payload == 0x580 &&
+              m.max_vertices == 32 && m.max_primitives == 16 && m.has_task && m.primitive_vertices == 3 &&
+              m.prim_sph == 0xd00,
+          "the task and mesh programs' fields are kept for the program's serial");
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindProgram(NULL, CMDBUF, PROGRAM, 0xff);
+    nvn_CommandBufferDrawMeshTasks(NULL, CMDBUF, 0, 6);
+    nvn_CommandBufferDrawMeshTasks3D(NULL, CMDBUF, 2, 3, 4);
+    handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+    memset(GP(task), 0, 0xd8);
+    memset(GP(control), 0, 0xd8);
+    g_call = (DrawCall){0};
+    check(replay(&draw, handle, OP_DRAW_MESH) == 2, "the recording replays its two mesh draws");
+    check(g_call.mesh && !g_call.first && g_call.count == 24 && g_ds.prog.task == 0x900000 &&
+              g_ds.prog.mesh == 0x910000 && !memcmp(&g_ds.prog.mesh_key, &m, sizeof m),
+          "a 3D mesh draw's 2 x 3 x 4 workgroups in a row, of the bound task and mesh programs");
+    g_nvn.loader.api = api;
+}
 static void test_device(void) {
     nvn_DeviceBuilderSetDefaults(NULL, DEVICE_B);
     nvn_DeviceBuilderSetFlags(NULL, DEVICE_B, 0x15);
     check(nvn_DeviceBuilderGetFlags(NULL, DEVICE_B) == 0x15, "the device builder's flags");
     check(nvn_DeviceInitialize(NULL, DEVICE, DEVICE_B), "the device");
     check(nvn_device() == DEVICE, "the runtime's device");
-    check(nvn_DeviceGenerateDebugDomainId(NULL, DEVICE, 0) == 0 && nvn_DeviceGenerateDebugDomainId(NULL, DEVICE, 0) == 1,
+    check(nvn_DeviceGenerateDebugDomainId(NULL, DEVICE, 0) == 0 &&
+              nvn_DeviceGenerateDebugDomainId(NULL, DEVICE, 0) == 1,
           "debug domains count from 0");
     check(!nvn_DeviceIsExternalDebuggerAttached(NULL, DEVICE), "no external debugger");
-    check(nvn_DeviceSetAutomaticCheckpointsEnable(NULL, DEVICE, 1) && nvn_DeviceSetCheckpointMaxCallStacksDepth(NULL, DEVICE, 4),
+    check(nvn_DeviceSetAutomaticCheckpointsEnable(NULL, DEVICE, 1) &&
+              nvn_DeviceSetCheckpointMaxCallStacksDepth(NULL, DEVICE, 4),
           "the checkpoint setters answer 1");
     check(nvn_DeviceRegisterFastClearColori(NULL, DEVICE, SCRATCH, NVN_FORMAT_RGBA8I) &&
               nvn_DeviceRegisterFastClearColorui(NULL, DEVICE, SCRATCH, NVN_FORMAT_RGBA8UI),
@@ -447,8 +816,7 @@ static void test_texture(void) {
     check(nvn_TextureBuilderGetPackagedTextureLayout(NULL, TEX_B, s + 8) && gr32(s + 8) == 0x9a3,
           "the packaged layout's getter");
     nvn_TextureBuilderSetPackagedTextureLayout(NULL, TEX_B, 0);
-    check(!nvn_TextureBuilderGetPackagedTextureLayout(NULL, TEX_B, s + 8) && gr32(s + 8) == 0,
-          "no packaged layout");
+    check(!nvn_TextureBuilderGetPackagedTextureLayout(NULL, TEX_B, s + 8) && gr32(s + 8) == 0, "no packaged layout");
     /* the raw storage classes, by the driver's table */
     check(nvn_TextureGetRawStorageClass(NULL, TEX) == 2, "a color texture: color and ZF32");
     nvn_TextureBuilderSetFormat(NULL, TEX_B, NVN_FORMAT_DEPTH16);
@@ -549,11 +917,45 @@ static void test_texture(void) {
     pool_init();
 }
 
+/* 1D array render surfaces keep layer count separate from physical row count, including through a mip/layer view. */
+static void test_array_surface(void) {
+    NvnTexture t = {.magic = NVN_MAGIC('T', 'E', 'X', 0), .gpu = 0x900000};
+    t.d.target = NVN_TEXTURE_TARGET_1D_ARRAY;
+    t.d.format = NVN_FORMAT_RGBA8;
+    t.d.width = 64;
+    t.d.height = 7;
+    t.d.depth = 1;
+    t.d.levels = 3;
+    memcpy(GP(SCRATCH2), &t, NVN_TEX_SNAP);
+    NvnTexLayout layout;
+    nvn_tex_layout(&t.d, &layout);
+    DsSurf surface;
+    int depth;
+    u32 samples;
+    check(nvn_draw_surface(SCRATCH2, NULL, &surface, &depth, &samples) && surface.height == 1 && surface.layers == 7 &&
+              surface.layer_stride == layout.layer_size && surface.gva == t.gpu,
+          "a 1D array render target has one row and all seven layers");
+    NvnView view = {.set = NVN_VIEW_LEVELS | NVN_VIEW_LAYERS, .base_level = 1, .min_layer = 2, .layers = 3};
+    check(nvn_draw_surface(SCRATCH2, &view, &surface, &depth, &samples) && surface.height == 1 && surface.layers == 3 &&
+              surface.gva == t.gpu + nvn_tex_level_offset(&t.d, 1) + 2 * layout.layer_size,
+          "a 1D array render view applies its mip and layer offsets without turning layers into rows");
+}
+
 /* ---- samplers */
 static void test_sampler(void) {
     u64 s = SCRATCH;
     u32 i, tsc_b[8], tsc_s[8];
     nvn_SamplerBuilderSetDefaults(NULL, SAMPLER_B);
+    nvn_SamplerBuilderGetMinMagFilter(NULL, SAMPLER_B, s + 0x20, s + 0x24);
+    nvn_SamplerBuilderGetLodClamp(NULL, SAMPLER_B, s + 0x34, s + 0x38);
+    check(gr32(s + 0x20) == NVN_MIN_FILTER_LINEAR && gr32(s + 0x24) == NVN_MAG_FILTER_LINEAR && rdf(s + 0x34) == 0.0f &&
+              rdf(s + 0x38) == 1000.0f,
+          "NVN sampler defaults use linear filtering without mipmaps and a nonnegative minimum LOD");
+    u32 defaults[8];
+    nvn_tsc_encode(&NVN_OBJ(NvnSamplerBuilder, SAMPLER_B)->p, defaults);
+    check((defaults[1] & 0xff) == (2u | 2u << 4 | 1u << 6) && (defaults[2] & 0xfff) == 0 &&
+              (defaults[2] >> 12 & 0xfff) == 15u * 256,
+          "default sampler filters and LOD clamps reach the hardware descriptor");
     nvn_SamplerBuilderSetMinMagFilter(NULL, SAMPLER_B, NVN_MIN_FILTER_LINEAR, NVN_MAG_FILTER_NEAREST);
     nvn_SamplerBuilderSetWrapMode(NULL, SAMPLER_B, NVN_WRAP_MODE_CLAMP, NVN_WRAP_MODE_REPEAT,
                                   NVN_WRAP_MODE_MIRRORED_REPEAT);
@@ -584,6 +986,9 @@ static void test_sampler(void) {
     check(nvn_SamplerInitialize(NULL, SAMPLER, SAMPLER_B), "a sampler");
     nvn_SamplerGetBorderColori(NULL, SAMPLER, s + 0x60);
     check(!memcmp(GP(s), GP(s + 0x60), 16), "the sampler's integer border color");
+    /* a game's sampler cache compares the objects' bytes: nothing of ours may tell two of one state apart */
+    check(nvn_SamplerInitialize(NULL, SAMPLER + 0x40, SAMPLER_B), "a second sampler from the same builder");
+    check(!memcmp(GP(SAMPLER), GP(SAMPLER + 0x40), sizeof(NvnSampler)), "two samplers of one state are the same bytes");
     /* a pool's descriptor from the builder: the sampler's */
     memset(GP(POOL_MEM + 0x40000), 0, 2 * 32);
     check(nvn_SamplerPoolInitialize(NULL, SAMPLER_P, POOL, 0x40000, 16), "a sampler pool");
@@ -597,11 +1002,32 @@ static void test_sampler(void) {
         check((w1 & 0xff) == (2u | 2u << 4 | 1u << 6) && !(w1 >> 10 & 3), "a reserved sampler's filters");
         check((w2 & 0xfff) == 0 && (w2 >> 12 & 0xfff) == 15u * 256, "a reserved sampler's LOD range");
     }
+    u64 slot = POOL_MEM + 0x40000 + 32 * 3;
+    u32 waits = g_finish_all, written = g_written, tsc_new[8];
     nvn_SamplerPoolRegisterSamplerBuilder(NULL, SAMPLER_P, 3, SAMPLER_B);
     nvn_SamplerPoolRegisterSampler(NULL, SAMPLER_P, 4, SAMPLER);
-    memcpy(tsc_b, GP(POOL_MEM + 0x40000 + 32 * 3), 32);
+    memcpy(tsc_b, GP(slot), 32);
     memcpy(tsc_s, GP(POOL_MEM + 0x40000 + 32 * 4), 32);
     check(!memcmp(tsc_b, tsc_s, 32), "RegisterSamplerBuilder writes the sampler's descriptor");
+    check(g_finish_all == waits + 2 && g_written == written + 2 && g_written_at == slot + 32 && g_written_size == 32,
+          "a descriptor over an empty one waits for the submitted work and is recorded");
+    /* the descriptor a slot already holds: nothing changes for the work in flight, so no wait and no write */
+    nvn_SamplerPoolRegisterSamplerBuilder(NULL, SAMPLER_P, 3, SAMPLER_B);
+    nvn_SamplerPoolRegisterSampler(NULL, SAMPLER_P, 3, SAMPLER);
+    check(g_finish_all == waits + 2 && g_written == written + 2, "the same descriptor again waits for nothing");
+    /* another over it: the submitted work is done while the slot still holds the one it read */
+    nvn_SamplerBuilderSetLodClamp(NULL, SAMPLER_B, 2.0f, 2.0f);
+    g_finish_at = slot;
+    nvn_SamplerPoolRegisterSamplerBuilder(NULL, SAMPLER_P, 3, SAMPLER_B);
+    memcpy(tsc_new, GP(slot), 32);
+    check(g_finish_all == waits + 3 && !memcmp(g_finish_saw, tsc_b, 32) && memcmp(tsc_new, tsc_b, 32) != 0,
+          "a builder's descriptor over another waits before it is written");
+    check(g_written == written + 3 && g_written_at == slot && g_written_size == 32, "and its 32 bytes are recorded");
+    nvn_SamplerPoolRegisterSampler(NULL, SAMPLER_P, 3, SAMPLER);
+    check(g_finish_all == waits + 4 && !memcmp(g_finish_saw, tsc_new, 32) && !memcmp(GP(slot), tsc_b, 32),
+          "a sampler's descriptor over another waits before it is written");
+    check(g_written == written + 4 && g_written_at == slot && g_written_size == 32, "and its 32 bytes are recorded");
+    g_finish_at = 0;
 }
 
 /* ---- events, programs, syncs */
@@ -609,12 +1035,28 @@ static void test_objects(void) {
     u64 s = SCRATCH;
     nvn_EventBuilderSetDefaults(NULL, EVENT_B);
     nvn_EventBuilderSetStorage(NULL, EVENT_B, POOL, 0x60);
-    check(nvn_EventBuilderGetMemoryPool(NULL, EVENT_B) == POOL && nvn_EventBuilderGetMemoryOffset(NULL, EVENT_B) == 0x60,
+    check(nvn_EventBuilderGetMemoryPool(NULL, EVENT_B) == POOL &&
+              nvn_EventBuilderGetMemoryOffset(NULL, EVENT_B) == 0x60,
           "the event builder's storage");
     check(nvn_EventBuilderGetStorage(NULL, EVENT_B, s) == POOL && gr64(s) == 0x60, "GetStorage: the pool and offset");
     check(nvn_EventInitialize(NULL, EVENT, EVENT_B), "an event");
     check(nvn_EventGetMemoryPool(NULL, EVENT) == POOL && nvn_EventGetMemoryOffset(NULL, EVENT) == 0x60,
           "the event's storage");
+    nvn_CommandBufferInitialize(NULL, CMDBUF, DEVICE);
+    nvn_CommandBufferAddCommandMemory(NULL, CMDBUF, POOL, 0x9000, 0x8000);
+    nvn_CommandBufferAddControlMemory(NULL, CMDBUF, SCRATCH + 0x1000, 0x400);
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    u64 event_gpu = NVN_OBJ(const NvnEvent, EVENT)->gpu;
+    nvn_CommandBufferWaitEvent(NULL, CMDBUF, EVENT, NVN_EVENT_WAIT_MODE_GEQUAL_WRAP, 0x11223344);
+    u64 wait_handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+    NVN_OBJ(NvnEvent, EVENT)->gpu += 0x100;
+    const NvnPWaitEvent* waited = NVN_OBJ(const NvnPWaitEvent, wait_handle + 8);
+    check(waited->address == event_gpu && waited->mode == NVN_EVENT_WAIT_MODE_GEQUAL_WRAP &&
+              waited->value == 0x11223344,
+          "event wait records snapshot the GPU address, compare mode and value");
+    NVN_OBJ(NvnEvent, EVENT)->gpu = event_gpu;
+    nvn_CommandBufferFinalize(NULL, CMDBUF);
+
     check(nvn_ProgramInitialize(NULL, PROGRAM, DEVICE), "a program");
     check(nvn_ProgramGetSubtileSize(NULL, PROGRAM) == 0, "no subtile size");
     check(!nvn_ProgramSetSubroutineLinkage(NULL, PROGRAM, 1, s), "no subroutine linkage");
@@ -622,6 +1064,105 @@ static void test_objects(void) {
     check(!nvn_SyncInitializeFromFencedGLSync(NULL, SCRATCH2, DEVICE, 5, s) && gr32(s) == 1,
           "no OpenGL sync: status 1");
     check(nvn_SyncCreateGLSync(NULL, SCRATCH2, s) == 4, "no OpenGL sync to make");
+}
+
+/* A synthetic map has two callsites: uniform3[2] and uniform9, each with two compatible target IDs.
+   Table order differs from uniform order. The replay must update only selected locations and retain snapshots. */
+static void sub_map(u64 map, u32 stage, u32 absolute) {
+    memset(GP(map), 0, 160);
+    const u32 header[20] = {0xfabffabc, stage, 1,  9,  80, 160, 1,   absolute, 0,   4,
+                            2,          80,    88, 96, 2,  104, 136, 144,      152, 3};
+    for (u32 i = 0; i < 20; i++) gw32(map + 4 * i, header[i]);
+    gw32(map + 88, 0x20);
+    gw32(map + 92, 0x48);
+    const u32 calls[8] = {2, 2, 0, 3, 2, 1, 0, 9};
+    for (u32 i = 0; i < 8; i++) gw32(map + 104 + 4 * i, calls[i]);
+    gw32(map + 136, 7);
+    gw32(map + 140, 19);
+    gw32(map + 144, 0);
+    gw32(map + 148, 1);
+}
+static void test_subroutines(void) {
+    static NvnDraw draw;
+    const u64 control = 0xa000, pairs = 0xc000, map = 0xd000, pointers = 0xe000, values = 0xe100;
+    const u64 code = 0x180000, constants = code + 0x200;
+    tess_control(control, NVN_SHADER_STAGE_FRAGMENT, 16, (const u32[4]){0}, 0);
+    GP(control)[0x7c0] = 1;
+    gw64(pairs, code);
+    gw64(pairs + 8, control);
+    nvn_ProgramInitialize(NULL, PROGRAM, DEVICE);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs), "a program with subroutine control metadata");
+    sub_map(map, NVN_SHADER_STAGE_FRAGMENT, 0);
+    gw64(pointers, map);
+    gw32(map + 144, 2);
+    check(!nvn_ProgramSetSubroutineLinkage(NULL, PROGRAM, 1, pointers), "invalid subroutine target label rejected");
+    gw32(map + 144, 0);
+    gw32(map + 60, 0xfffffff0);
+    check(!nvn_ProgramSetSubroutineLinkage(NULL, PROGRAM, 1, pointers), "out-of-range subroutine offset rejected");
+    gw32(map + 60, 104);
+    gw32(map + 88, 0xfffffff8u);
+    check(nvn_ProgramSetSubroutineLinkage(NULL, PROGRAM, 1, pointers), "negative relative function offsets are valid");
+    u32 backwards = nvn_program_subroutine(PROGRAM, NVN_SHADER_STAGE_FRAGMENT);
+    i32 backwards_value;
+    snx_st_le32(&backwards_value, 7);
+    check(nvn_subroutine_apply(backwards, 3, 1, &backwards_value) && gr32(constants + 16) == 0xfffffff8u,
+          "relative backwards calls retain their signed byte offsets");
+    gw32(map + 88, 0x20);
+    check(nvn_ProgramSetSubroutineLinkage(NULL, PROGRAM, 1, pointers), "subroutine maps install for required stages");
+    u32 linkage = nvn_program_subroutine(PROGRAM, NVN_SHADER_STAGE_FRAGMENT);
+    check(linkage && !nvn_program_subroutine(PROGRAM, NVN_SHADER_STAGE_VERTEX),
+          "linkage resolves by program serial and stage");
+    memset(GP(constants), 0x5a, 0x200);
+    i32 select[2], invalid[2];
+    snx_st_le32(select, 19);
+    snx_st_le32(select + 1, 7);
+    snx_st_le32(invalid, 7);
+    snx_st_le32(invalid + 1, 99);
+    check(nvn_subroutine_apply(linkage, 3, 2, select), "compatible function IDs resolve to call table entries");
+    check(gr32(constants + 16) == 0x48 && gr32(constants + 20) == 0x20 && gr32(constants + 24) == 0x5a5a5a5a,
+          "subroutine arrays update contiguous call entries and leave other uniforms alone");
+    check(!nvn_subroutine_apply(linkage, 3, 2, invalid) && gr32(constants + 16) == 0x48,
+          "invalid partial update cannot modify any preceding table entry");
+    check(nvn_subroutine_apply(linkage, 9, 1, select) && gr32(constants + 24) == 0x48,
+          "a later uniform maps by call order instead of uniform location");
+    nvn_CommandBufferInitialize(NULL, CMDBUF, DEVICE);
+    nvn_CommandBufferAddCommandMemory(NULL, CMDBUF, POOL, 0x9000, 0x8000);
+    nvn_CommandBufferAddControlMemory(NULL, CMDBUF, SCRATCH + 0x1000, 0x400);
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    gw32(values, 7);
+    nvn_CommandBufferSetProgramSubroutines(NULL, CMDBUF, PROGRAM, NVN_SHADER_STAGE_FRAGMENT, 3, 1, values);
+    u64 handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+    gw32(values, 99);
+    memset(GP(map), 0, 160);
+    nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs);
+    nvn_draw_init(&draw, 0x80000001u);
+    check(replay(&draw, handle, OP_SUBROUTINES) == 1 && gr32(constants + 16) == 0x20,
+          "recorded selection owns its values and immutable linkage after map and program reuse");
+    sub_map(map, NVN_SHADER_STAGE_FRAGMENT, 1);
+    check(nvn_ProgramSetSubroutineLinkage(NULL, PROGRAM, 1, pointers), "absolute subroutine linkage installs");
+    linkage = nvn_program_subroutine(PROGRAM, NVN_SHADER_STAGE_FRAGMENT);
+    check(nvn_subroutine_apply(linkage, 3, 1, select) && gr32(constants + 16) == code + 0x30 + 80 + 0x48,
+          "absolute call table includes graphics SPH and the program-pool base");
+    nvn_CommandBufferFinalize(NULL, CMDBUF);
+    gw32(map + 136, 19);
+    gw32(map + 140, 7);
+    check(!nvn_ProgramSetSubroutineLinkage(NULL, PROGRAM, 1, pointers),
+          "new-format linkage rejects an unsorted function map before binary search");
+    gw32(map + 12, 8);
+    check(nvn_ProgramSetSubroutineLinkage(NULL, PROGRAM, 1, pointers),
+          "legacy linkage accepts an unsorted function map");
+    linkage = nvn_program_subroutine(PROGRAM, NVN_SHADER_STAGE_FRAGMENT);
+    check(nvn_subroutine_apply(linkage, 3, 1, select) && gr32(constants + 16) == code + 0x30 + 80 + 0x20,
+          "legacy function selection uses its original target order");
+    tess_control(control, NVN_SHADER_STAGE_VERTEX, 16, (const u32[4]){0}, 0);
+    GP(control)[0x7c0] = 1;
+    gw32(control + 0x748, 0x30);
+    gw32(control + 0x74c, 0x20);
+    gw32(control + 0x754, 0x80);
+    gw32(control + 0x758, 0x100);
+    check(nvn_ProgramSetShaders(NULL, PROGRAM, 1, pairs) && NVN_OBJ(NvnProgram, PROGRAM)->off_a == 0 &&
+              NVN_OBJ(NvnProgram, PROGRAM)->st[NVN_SHADER_STAGE_VERTEX].off == 0x80,
+          "subroutine vertex programs use the complete VertexB path without cull-before-fetch");
 }
 
 /* ---- state objects */
@@ -639,6 +1180,9 @@ static void test_state(void) {
               !nvn_BlendStateGetAdvancedPremultipliedSrc(NULL, s) && nvn_BlendStateGetAdvancedNormalizedDst(NULL, s),
           "the advanced blend setters");
     nvn_MultisampleStateSetDefaults(NULL, s);
+    check(nvn_MultisampleStateGetAlphaToCoverageDither(NULL, s), "alpha-to-coverage dither defaults to enabled");
+    for (u32 i = 0; i < 16; i++)
+        check(NVN_OBJ(NvnMultisample, s)->location[i] == 0x88, "all default sample locations use pixel centers");
     nvn_MultisampleStateGetSampleLocationsGrid(NULL, s, xy, xy + 4);
     check(gr32(xy) == 4 && gr32(xy + 4) == 4, "one sample: a 4x4 grid");
     nvn_MultisampleStateSetSamples(NULL, s, 4);
@@ -649,13 +1193,65 @@ static void test_state(void) {
     check(gr32(xy) == 1 && gr32(xy + 4) == 2, "eight raster samples: a 1x2 grid");
     wrf(xy, 0.5f), wrf(xy + 4, 1.0f), wrf(xy + 8, -1.0f), wrf(xy + 12, 0.96f);
     nvn_MultisampleStateSetSampleLocations(NULL, s, 1, 2, xy);
-    check(NVN_OBJ(NvnMultisample, s)->location[1] == (8 | 15 << 4) && NVN_OBJ(NvnMultisample, s)->location[2] == (0 | 15 << 4),
+    check(NVN_OBJ(NvnMultisample, s)->location[1] == (8 | 15 << 4) &&
+              NVN_OBJ(NvnMultisample, s)->location[2] == (0 | 15 << 4),
           "sample locations in sixteenths, rounded and clamped");
     nvn_MultisampleStateSetSampleLocationsEnable(NULL, s, 1);
     nvn_MultisampleStateSetCoverageToColorEnable(NULL, s, 1);
-    check(nvn_MultisampleStateGetSampleLocationsEnable(NULL, s) && nvn_MultisampleStateGetCoverageToColorEnable(NULL, s) &&
-              !nvn_MultisampleStateGetAlphaToCoverageDither(NULL, s),
+    check(nvn_MultisampleStateGetSampleLocationsEnable(NULL, s) &&
+              nvn_MultisampleStateGetCoverageToColorEnable(NULL, s) &&
+              nvn_MultisampleStateGetAlphaToCoverageDither(NULL, s),
           "the multisample state's flags");
+    NvnMultisample saved = *NVN_OBJ(const NvnMultisample, s);
+    nvn_MultisampleStateSetSamples(NULL, s, 3);
+    nvn_MultisampleStateSetRasterSamples(NULL, s, 1);
+    nvn_MultisampleStateSetRasterSamples(NULL, s, 32);
+    nvn_MultisampleStateSetCoverageModulationMode(NULL, s, -1);
+    nvn_MultisampleStateSetCoverageToColorOutput(NULL, s, 8);
+    nvn_MultisampleStateSetCoverageToColorOutput(NULL, s, -1);
+    nvn_MultisampleStateSetSampleLocations(NULL, s, 15, 2, 0);
+    nvn_MultisampleStateSetSampleLocations(NULL, s, 0x7fffffff, 0x7fffffff, 0);
+    nvn_MultisampleStateSetSampleLocations(NULL, s, -1, 2, 0);
+    nvn_MultisampleStateSetSampleLocations(NULL, s, 0, -1, 0);
+    nvn_MultisampleStateSetSampleLocations(NULL, s, 0, 1, 0);
+    check(!memcmp(&saved, GP(s), sizeof saved), "invalid multisample arguments preserve the whole state");
+    nvn_MultisampleStateSetCoverageToColorOutput(NULL, s, 7);
+    nvn_MultisampleStateSetSampleLocationsGridEnable(NULL, s, 1);
+    nvn_MultisampleStateSetAlphaToCoverageEnable(NULL, s, 1);
+    nvn_MultisampleStateSetAlphaToCoverageDither(NULL, s, 0);
+    nvn_MultisampleStateSetCoverageModulationMode(NULL, s, 3);
+    saved = *NVN_OBJ(const NvnMultisample, s);
+    nvn_CommandBufferInitialize(NULL, CMDBUF, DEVICE);
+    nvn_CommandBufferAddCommandMemory(NULL, CMDBUF, POOL, 0x9000, 0x8000);
+    nvn_CommandBufferAddControlMemory(NULL, CMDBUF, SCRATCH + 0x1000, 0x400);
+    nvn_CommandBufferBeginRecording(NULL, CMDBUF);
+    nvn_CommandBufferBindMultisampleState(NULL, CMDBUF, s);
+    nvn_CommandBufferSetConservativeRasterEnable(NULL, CMDBUF, 1);
+    nvn_CommandBufferSetSubpixelPrecisionBias(NULL, CMDBUF, 3, 8);
+    nvn_CommandBufferSetDepthBounds(NULL, CMDBUF, 1, 0.25f, 0.75f);
+    nvn_CommandBufferDrawArrays(NULL, CMDBUF, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+    memcpy(GP(SCRATCH + 0x300), (const float[4]){0, 0, 4, 4}, 16);
+    nvn_CommandBufferDrawTexture(NULL, CMDBUF, 7, SCRATCH + 0x300, SCRATCH + 0x300);
+    u64 handle = nvn_CommandBufferEndRecording(NULL, CMDBUF);
+    memset(GP(s), 0, sizeof saved);
+    static NvnDraw draw;
+    nvn_draw_init(&draw, 0x80000001u);
+    draw.own.pred = 0x4321;
+    g_test_renderer.draw = r_draw;
+    g_test_renderer.draw_texture = r_draw_texture;
+    check(replay(&draw, handle, OP_DRAW) == 1 &&
+              g_call.multisample_flags == (DS_MS_COVERAGE_TO_COLOR | DS_MS_SAMPLE_LOCATIONS | DS_MS_SAMPLE_GRID) &&
+              g_call.coverage_to_color_output == 7 && g_call.raster_samples == 8 && g_call.coverage_mode == 3 &&
+              !memcmp(g_call.sample_locations, saved.location, sizeof saved.location) &&
+              g_ds.rkey.alpha_to_coverage,
+          "multisample recordings retain sample grids, dither selection and coverage output after caller reuse");
+    check(g_tex.state.multisample_flags == g_call.multisample_flags &&
+              g_tex.state.coverage_to_color_output == 7 && g_tex.state.raster_samples == 8 &&
+              !memcmp(g_tex.state.sample_locations, saved.location, sizeof saved.location) &&
+              !g_tex.state.state_flags && !g_tex.state.subpixel_bias_x && !g_tex.state.subpixel_bias_y &&
+              g_tex.owner.pred == 0x4321 && !g_tex.owner.xfb_started,
+          "DrawTexture retains per-fragment state and the predicate while excluding depth and conservative state");
+    nvn_CommandBufferFinalize(NULL, CMDBUF);
 }
 
 /* ---- the queue and the window */
@@ -711,97 +1307,40 @@ static void test_queue_window(void) {
           "all three in turn from then on");
 }
 
-static void test_nvn2_control(void) {
-    CPU cpu = {0};
-    const u64 ctl = 0x8800, data = 0x9000, sd = 0x8700;
-    memset(GP(ctl), 0, 0x68);
-    memset(GP(data), 0, 0x200);
-    gw32(ctl, 0x98761234);
-    gw32(ctl + 4, 201);
-    gw32(ctl + 0x38, 0x90);
-    gw32(ctl + 0x40, 0x100);
-    gw32(ctl + 0x44, 0x200);
-    gw32(data, 0x481); /* SPH v4, vertex */
-    gw64(sd, data); gw64(sd + 8, ctl);
-    check(nvn_ProgramInitialize(&cpu, PROGRAM, DEVICE), "NVN2 program initialized");
-    check(nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "compact NVN2 vertex control accepted");
-    const NvnProgram* p = NVN_OBJ(NvnProgram, PROGRAM);
-    check(p->magic == NVN_PROGRAM_AMPERE_MAGIC &&
-          p->st[NVN_SHADER_STAGE_VERTEX].data == data && p->st[NVN_SHADER_STAGE_VERTEX].off == 0 &&
-          p->st[NVN_SHADER_STAGE_VERTEX].cb == 1 && p->st[NVN_SHADER_STAGE_VERTEX].cb_size == 1,
-          "NVN2 program begins at its SPH and retains its constants");
-    gw32(data, 0x1481); /* fragment */
-    check(nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd) && p->st[NVN_SHADER_STAGE_FRAGMENT].data == data,
-          "NVN2 fragment stage comes from its SPH");
-    GP(ctl)[0x56] = 5;
-    gw32(ctl + 0x38, 0x20);
-    gw32(ctl + 0x44, 0x100);
-    gw32(ctl + 0x58, 32); gw32(ctl + 0x5c, 1); gw32(ctl + 0x60, 1);
-    check(nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "NVN2 compute control accepted");
-    check(p->block[0] == 32 && p->block[1] == 1 && p->block[2] == 1 &&
-          p->st[NVN_SHADER_STAGE_COMPUTE].off == 0 && p->st[NVN_SHADER_STAGE_COMPUTE].cb_size == 0,
-          "NVN2 compute is headerless and carries its workgroup");
-    gw32(ctl + 0x58, 0);
-    check(!nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "zero compute workgroup refused");
-    GP(ctl)[0x56] = 6;
-    check(!nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "task shader explicitly refused");
-    GP(ctl)[0x56] = 5;
-    gw32(ctl + 0x40, 0x10);
-    check(!nvn_ProgramSetShaders(&cpu, PROGRAM, 1, sd), "overlapping NVN2 instructions and constants refused");
-}
-static void test_program_builder(void) {
-    CPU cpu = {0};
-    const u64 b = SCRATCH;
-    memset(GP(b), 0xa5, 0x70);
-    nvn_ProgramBuilderSetDevice(&cpu, b, DEVICE);
-    nvn_ProgramBuilderSetDefaults(&cpu, b);
-    check(nvn_ProgramBuilderGetDevice(&cpu, b) == DEVICE, "program defaults preserve the device");
-    check(gr32(b) == 0xa5a5a5a5 && gr32(b + 0x64) == 0xa5a5a5a5, "program builder stays inside measured fields");
-    check(nvn_ProgramBuilderGetShaderCount(&cpu, b) == 0 && nvn_ProgramBuilderGetShaders(&cpu, b) == 0,
-          "empty program builder");
-    check(nvn_ProgramBuilderGetMaxTraceRecursionDepth(&cpu, b) == 2 &&
-          nvn_ProgramBuilderGetMaxCallableRecursionDepth(&cpu, b) == 2, "program recursion defaults");
-    nvn_ProgramBuilderSetShaders(&cpu, b, 2, SCRATCH2);
-    check(nvn_ProgramBuilderGetShaderCount(&cpu, b) == 2 && nvn_ProgramBuilderGetShaders(&cpu, b) == SCRATCH2,
-          "program builder retains its shader array until initialization");
-    nvn_ProgramBuilderSetDebugDataHashes(&cpu, b, 2, SCRATCH2 + 0x30);
-    check(nvn_ProgramBuilderGetDebugDataHashes(&cpu, b) == SCRATCH2 + 0x30, "program debug hashes round trip");
-    nvn_ProgramBuilderSetShaders(&cpu, b, 0, 0);
-    nvn_ProgramBuilderSetSampleShading(&cpu, b, 2);
-    check(nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "initialize an empty native program from its builder");
-    check(NVN_OBJ(NvnProgram, PROGRAM)->sample_shading == 0x202, "builder sample shading applied to the program");
-    nvn_ProgramBuilderSetShaders(&cpu, b, -1, SCRATCH2);
-    check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "invalid builder shader count refused");
-    nvn_ProgramBuilderSetShaders(&cpu, b, 1, 0);
-    check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "missing builder shader array refused");
-    nvn_ProgramBuilderSetShaders(&cpu, b, 0, 0);
-    nvn_ProgramBuilderSetRayTracingModules(&cpu, b, 1, SCRATCH2);
-    check(nvn_ProgramBuilderGetRayTracingModuleCount(&cpu, b) == 1 &&
-          nvn_ProgramBuilderGetRayTracingModuleData(&cpu, b) == SCRATCH2, "ray-tracing builder metadata retained");
-    check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "ray tracing is explicitly unsupported");
-    nvn_ProgramBuilderSetRayTracingModules(&cpu, b, 0, 0);
-    nvn_ProgramBuilderSetSubroutineLinkage(&cpu, b, 1, SCRATCH2);
-    check(nvn_ProgramBuilderGetSubroutineLinkageCount(&cpu, b) == 1 &&
-          nvn_ProgramBuilderGetSubroutineLinkage(&cpu, b) == SCRATCH2, "subroutine builder metadata retained");
-    check(!nvn_ProgramInitializeFromBuilder(&cpu, PROGRAM, b), "builder subroutine linkage explicitly unsupported");
+/* a sync initialized and never fenced: the game's driver has nothing to wait for and fails the wait at once, whatever
+   the timeout. One game waits on such a sync every frame with a 4.3 s timeout */
+static void test_sync_never_fenced(void) {
+    static CPU c;
+    const u64 timeouts[] = {0, 0xffffffffull, ~0ull};
+    u32 i;
+    check(nvn_SyncInitialize(&c, SYNC, DEVICE), "a sync");
+    for (i = 0; i < 3; i++) {
+        i64 slept = g_slept;
+        check(nvn_SyncWait(&c, SYNC, timeouts[i]) == NVN_SYNC_WAIT_RESULT_FAILED, "a sync never fenced fails its wait");
+        check(g_slept == slept, "a sync never fenced is not waited for");
+    }
 }
 
-int present_display_keeps(u64 period, u64 refresh) {
-    (void)period, (void)refresh;
-    return 0;
-}
+#include "nvn_discard.inc"
+
 int main(void) {
     nvn_init();
     test_device();
     pool_init();
     test_command_buffer();
+    test_tessellation_metadata();
+    test_ounce_program_records();
+    test_geometry_stream_metadata();
+    test_subroutines();
+    test_program_object_bytes();
     test_texture();
+    test_array_surface();
     test_sampler();
     test_objects();
-    test_program_builder();
-    test_nvn2_control();
     test_state();
     test_queue_window();
+    test_sync_never_fenced();
+    test_discard_commands();
     if (failures) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;

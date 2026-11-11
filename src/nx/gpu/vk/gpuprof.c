@@ -11,19 +11,26 @@
 
    The graphics queue's idle time comes with it. Every command buffer gets a timestamp at its start and its end, with
    the CPU's time (CLOCK_MONOTONIC) of its submit and why cmd.c submitted it. The device's clock is put next to the
-   CPU's with VK_EXT_calibrated_timestamps. Then the time between the end of one submission and the start of the next
-   splits into the time before the CPU submitted the next one (the GPU had nothing to do) and the time after it (a
-   semaphore wait, the recording thread). The first part goes by what the CPU did: it waited for the submission that
-   ended (a finish, a readback, a release's gate: a round trip), it was between frames (after the present's
-   submission), or it recorded slower than the GPU ran. */
+   CPU's with VK_EXT_calibrated_timestamps (Windows has no CLOCK_MONOTONIC: the performance counter there, plat_ns's
+   clock). Then the time between the end of one submission and the start of the next splits into the time before the
+   CPU submitted the next one (the GPU had nothing to do) and the time after it (a semaphore wait, the recording
+   thread). The first part goes by what the CPU did: it waited for the submission that ended (a finish, a readback, a
+   release's gate: a round trip), it was between frames (after the present's submission), or it recorded slower than
+   the GPU ran.
+
+   The stats box (settings.txt's stats) takes only the command buffers' timestamps, and their sum: the graphics queue's
+   busy time, from the slot's results read at its reuse like the rest. Off with the profile off too, nothing is written
+   or read. */
 #include <stdlib.h>
 #include <string.h>
+#include "nx/gpu/vk/gpuprof_setting.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 
-#define GP_QUERIES 8192 /* timestamps per frame slot: two per pass */
+#define GP_QUERIES 16384 /* timestamps per frame slot: two per pass, two per dispatch */
+#define GP_DISP    4096  /* dispatches timed per frame slot */
 #define GP_KEYS    1024 /* targets summed over 600 presents */
 
 typedef struct {
@@ -39,17 +46,28 @@ typedef struct {
 #define GP_SUBS 512 /* submissions per frame slot: cmd.c's slots take at most 128 */
 typedef struct {
     u32 q0, q1; /* its begin's and its end's timestamps, q1 0 while it is not submitted */
+    /* what it holds: passes, dispatches and copies recorded into it, the counts at its begin until its end */
+    u32 passes, dispatches;
+    u64 xfers;
     u64 cpu;    /* CLOCK_MONOTONIC at its submit */
     u64 value;  /* its value on the graphics timeline */
     int why;    /* VK_SUB_* */
+    /* the command buffer its begin went in: an end skipped while timing was off (stats turned off and on again
+       within a slot's use) must not close it with a later buffer's end */
+    VkCommandBuffer cb;
 } GpSub;
 typedef struct {
     VkQueryPool pool;
     u32 used; /* timestamps written in this slot since its reset */
     int reset; /* the reset is recorded for this use of the slot */
-    u32 npass, nsub;
+    u32 npass, nsub, ndisp;
     GpPass pass[GP_QUERIES / 2];
     GpSub sub[GP_SUBS];
+    struct {
+        u32 qi;   /* its begin's timestamp, its end's the one after */
+        u32 kind; /* VK_OP_* */
+        u64 key, bytes;
+    } disp[GP_DISP];
 } GpSlot;
 typedef struct {
     u64 gva;
@@ -65,6 +83,9 @@ static u64 g_draws_at_begin;
 /* the gaps between passes by what was recorded in them: dispatches, else copies, else barriers, else nothing (the
    GPU waiting for the next submission or a semaphore) */
 static const char* const g_gap_name[4] = {"with dispatches", "with copies", "with barriers only", "with nothing"};
+/* the same gaps and idle sums as plots, for a --tracy run whose vk_gpu_profile leaves the log lines out */
+static const char* const g_gap_plot[4] = {"gpu gap: dispatches", "gpu gap: copies", "gpu gap: barriers",
+                                          "gpu gap: nothing"};
 static u64 g_gap_ns[4], g_gaps[4];
 static u64 g_x_at_end, g_b_at_end, g_d_at_end, g_k_at_end[3], g_bytes_at_end;
 /* the copy gaps by their mix: buffer copies only, with buffer-image copies, with image copies or blits */
@@ -72,16 +93,42 @@ static const char* const g_mix_name[3] = {"buffer copies only", "with buffer-ima
 static u64 g_mix_ns[3], g_mixes[3], g_mix_bytes[3], g_mix_n[3];
 static int g_in_pass;
 static int g_dead; /* the query pool was refused once: stop asking */
+/* vk_gpuprof_busy_ns's sum, and the device's tick at the latest end counted in it while the slot uses read follow one
+   another (ended) */
+static struct {
+    u64 ns, end;
+    int ended;
+} g_stats_busy;
+u64 g_vk_timestamps;
 /* the graphics queue's idle time between submissions, summed until the report: VK_SUB_* by what the CPU did */
 enum { IDLE_WAITED, IDLE_FRAME, IDLE_RECORDING, IDLE_QUEUED, IDLE_N };
 static const char* const g_idle_name[IDLE_N] = {
     "the CPU waited for the submission that ended (a round trip)", "the CPU between frames (after a present)",
     "the CPU still recording the next one", "submitted, not started (semaphores, the recording thread)"};
+static const char* const g_idle_plot[IDLE_N] = {"gpu idle: waited", "gpu idle: frame", "gpu idle: recording",
+                                                "gpu idle: queued"};
 static u64 g_idle_ns[IDLE_N], g_idles[IDLE_N], g_busy_ns, g_subs, g_sub_why[VK_SUB_N];
 static u64 g_round_ns[VK_WAIT_N]; /* IDLE_WAITED by the kind of the CPU's wait */
+/* The busy time by what the submissions held: rendering passes, else dispatches, else copies, else nothing. Most of
+   one game's submissions held no pass, so the passes' times said nothing of most of the GPU's */
+enum { HOLD_PASSES, HOLD_DISPATCHES, HOLD_COPIES, HOLD_NOTHING, HOLD_N };
+static const char* const g_hold_name[HOLD_N] = {"rendering passes", "dispatches and no pass", "copies only", "nothing"};
+static u64 g_hold_ns[HOLD_N], g_holds[HOLD_N];
+/* The dispatches recorded into the frame's command buffers, timed each, summed by tag (vk_gpuprof_tag) */
+#define GP_DKEYS 512
+typedef struct {
+    u64 key, ns, n, bytes;
+    u32 kind;
+} GpDKey;
+static GpDKey g_dkey[GP_DKEYS];
+static u64 g_disp_ns, g_disps;
+static VkCommandBuffer g_cur_cb;  /* the frame's command buffer being recorded, between cb_begin and cb_end */
+static u64 g_tag, g_dispatched;   /* the next dispatch's tag, and the dispatches recorded into g_cur_cb */
 static u64 g_last_end;            /* CLOCK_MONOTONIC of the last submission's end, 0 none */
 static int g_prev_why, g_prev_kind; /* that submission's VK_SUB_*, and the CPU's wait for it (VK_WAIT_* + 1, 0 none) */
 static u64 g_t0;        /* the report window's start (plat_ns) */
+/* the CPU's clock the idle times are on, CLOCK_MONOTONIC (0 where there is none) or the performance counter's */
+static u64 gp_host_ns(void) { return g_vk.has_calibrated_qpc ? plat_ns() : plat_monotonic_ns(); }
 static u32 g_present0; /* and g_vk_present then */
 /* the timeline values the CPU waited for, with the kind of wait (VK_WAIT_* + 1), by value modulo the ring */
 #define GP_WAITS 1024
@@ -93,11 +140,9 @@ static struct {
 #if defined(SNX_TRACY)
 /* Tracy's GPU track: the passes as zones on the GPU's clock, their timestamps read back with the frame's results,
    the emissions themselves in the platform layer (tracy.c). A profiling run asks for them: the setting, or the
-   client being up. The calibration baseline is reset at a new connection, whose server re-anchored at the replayed
-   context's original pair. */
-static i64 g_cal_cpu_prev; /* the client's clock at the track's last calibration pair */
-static u64 g_cal_conn;     /* the connection that baseline was taken on */
-static int g_cal_ok;       /* the context was announced calibrated, so calibration events are for it */
+   client being up. A new connection's server re-anchors at the replayed context's original pair, so the caller's
+   CPU delta is measured from that pair again (SnxTracyGpuCal). */
+static SnxTracyGpuCal g_cal; /* the announcement's anchor, and the connection it belongs to */
 #endif
 
 int vk_gpuprof_calibrated(void) {
@@ -106,8 +151,10 @@ int vk_gpuprof_calibrated(void) {
 
 static int gp_on(void) {
     if (g_on < 0) {
-        g_on = g_settings.gpu_profile && g_vk.props.limits.timestampComputeAndGraphics;
-        if (g_settings.gpu_profile && !g_on) WARN("vulkan: vk_gpu_profile: the device has no timestamps on its graphics queue\n");
+        char say[640];
+        g_on = vk_gpuprof_setting(g_settings.gpu_profile, g_vk.props.limits.timestampComputeAndGraphics,
+                                  g_vk.has_portability, g_vk.props.deviceName, say, sizeof say);
+        if (say[0]) WARN("%s\n", say);
     }
     if (g_dead) return 0;
 #if defined(SNX_TRACY)
@@ -117,6 +164,17 @@ static int gp_on(void) {
     if (snx_tracy_attached()) return g_vk.props.limits.timestampComputeAndGraphics;
 #endif
     return g_on;
+}
+int vk_gpuprof_timed(void) { return g_vk.gfx_timestamp_bits && !g_dead; }
+u64 vk_gpuprof_busy_ns(void) { return __atomic_load_n(&g_stats_busy.ns, __ATOMIC_RELAXED); }
+/* the frame's command buffers timed: for the profile (gp_on), or for the stats box, which shows */
+static int gp_timed(void) {
+    return gp_on() || (__atomic_load_n(&g_settings.stats, __ATOMIC_RELAXED) && vk_gpuprof_timed());
+}
+/* a timestamp into the slot's pool, counted */
+static void gp_stamp(VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkQueryPool pool, u32 query) {
+    rec_CmdWriteTimestamp2(cb, stage, pool, query);
+    g_vk_timestamps++;
 }
 static GpSlot* gp_slot(void) {
     u32 s = vk_frame_slot();
@@ -133,44 +191,93 @@ static GpSlot* gp_slot(void) {
     }
     return g_slot[s];
 }
-/* the slot's pool, reset by cb if this is its first use since the slot was recycled: outside any pass */
-static GpSlot* gp_slot_reset(VkCommandBuffer cb) {
+/* the slot's pool while on, reset by cb if this is its first use since the slot was recycled: outside any pass */
+static GpSlot* gp_slot_reset(VkCommandBuffer cb, int on) {
     GpSlot* g;
-    if (!gp_on() || !(g = gp_slot())) return NULL;
+    if (!on || !(g = gp_slot())) return NULL;
     if (!g->reset) {
         rec_CmdResetQueryPool(cb, g->pool, 0, GP_QUERIES);
         g->reset = 1;
-        g->used = g->npass = g->nsub = 0;
+        g->used = g->npass = g->nsub = g->ndisp = 0;
     }
     return g;
 }
 /* a command buffer of the frame begun (cmd.c's vk_cmd) */
 void vk_gpuprof_cb_begin(VkCommandBuffer cb) {
-    GpSlot* g = gp_slot_reset(cb);
+    GpSlot* g = gp_slot_reset(cb, gp_timed());
     if (!g) return;
     if (g->used + 1 > GP_QUERIES || g->nsub >= GP_SUBS) {
         g_lost++;
         return;
     }
-    g->sub[g->nsub] = (GpSub){.q0 = g->used};
-    rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g->pool, g->used++);
+    g->sub[g->nsub] =
+        (GpSub){.q0 = g->used, .passes = g->npass, .dispatches = (u32)g_dispatched, .xfers = g_rec_xfers, .cb = cb};
+    gp_stamp(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g->pool, g->used++);
     g->nsub++;
+    g_cur_cb = cb;
 }
 /* the command buffer ends: submitted for why (VK_SUB_*) as the timeline's value */
 void vk_gpuprof_cb_end(VkCommandBuffer cb, int why, u64 value) {
-    GpSlot* g = gp_on() ? g_slot[vk_frame_slot()] : NULL;
+    GpSlot* g = gp_timed() ? g_slot[vk_frame_slot()] : NULL;
     GpSub* s;
-    if (!g || !g->reset || !g->nsub || (s = &g->sub[g->nsub - 1])->q1) return;
+    if (!g || !g->reset || !g->nsub || (s = &g->sub[g->nsub - 1])->q1 || s->cb != cb) return;
     if (g->used + 1 > GP_QUERIES) {
         g_lost++;
         g->nsub--; /* no end: its begin is never read */
         return;
     }
     s->q1 = g->used;
-    s->cpu = plat_monotonic_ns();
+    s->passes = g->npass - s->passes;
+    s->dispatches = (u32)g_dispatched - s->dispatches;
+    s->xfers = g_rec_xfers - s->xfers;
+    g_cur_cb = VK_NULL_HANDLE;
+    s->cpu = gp_host_ns();
     s->value = value;
     s->why = why;
-    rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->used++);
+    gp_stamp(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->used++);
+}
+void vk_gpuprof_tag(u64 key) { g_tag = key; }
+int vk_gpuprof_profiled(VkCommandBuffer cb) { return cb && cb == g_cur_cb; }
+int vk_gpuprof_op_begin(VkCommandBuffer cb, u32 kind, u64 key, u64 bytes) {
+    if (cb != g_cur_cb || !cb) return 0; /* another queue's, or no frame command buffer is profiled */
+    if (kind == VK_OP_DISPATCH) g_dispatched++;
+    GpSlot* g = gp_slot_reset(cb, gp_on());
+    if (!g) return 0;
+    if (g->used + 2 > GP_QUERIES || g->ndisp >= GP_DISP) {
+        g_lost++;
+        return 0;
+    }
+    g->disp[g->ndisp].qi = g->used;
+    g->disp[g->ndisp].kind = kind;
+    g->disp[g->ndisp].key = key;
+    g->disp[g->ndisp].bytes = bytes;
+    rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g->pool, g->used);
+    return 1;
+}
+void vk_gpuprof_op_end(VkCommandBuffer cb) {
+    GpSlot* g = g_slot[vk_frame_slot()];
+    rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->used + 1);
+    g->used += 2;
+    g->ndisp++;
+}
+int vk_gpuprof_dispatch_begin(VkCommandBuffer cb) {
+    u64 key = g_tag;
+    g_tag = 0;
+    return vk_gpuprof_op_begin(cb, VK_OP_DISPATCH, key, 0);
+}
+void vk_gpuprof_dispatch_end(VkCommandBuffer cb) { vk_gpuprof_op_end(cb); }
+const void* vk_gpuprof_base(void) { return (const void*)vk_gpuprof_tag; }
+static GpDKey* gp_dkey(u32 kind, u64 key) {
+    u64 h = key ^ (key >> 29) ^ kind;
+    for (u32 i = 0; i < GP_DKEYS; i++) {
+        GpDKey* k = &g_dkey[(h + i) & (GP_DKEYS - 1)];
+        if (!k->n || (k->key == key && k->kind == kind)) {
+            k->key = key;
+            k->kind = kind;
+            return k;
+        }
+    }
+    return NULL;
 }
 /* the CPU waits for the timeline's value (kind: VK_WAIT_*) */
 void vk_gpuprof_waited(u64 value, int kind) {
@@ -180,7 +287,7 @@ void vk_gpuprof_waited(u64 value, int kind) {
 }
 /* before vkCmdBeginRendering, outside any pass */
 void vk_gpuprof_pass_begin(VkCommandBuffer cb, const Surf* rt, const Surf* zt) {
-    GpSlot* g = gp_slot_reset(cb);
+    GpSlot* g = gp_slot_reset(cb, gp_on());
     if (!g) return;
     if (g->used + 2 > GP_QUERIES || g->npass >= GP_QUERIES / 2) {
         g_lost++;
@@ -198,7 +305,7 @@ void vk_gpuprof_pass_begin(VkCommandBuffer cb, const Surf* rt, const Surf* zt) {
     p->dispatches = (u32)(g_vk_dispatches - g_d_at_end);
     for (int i = 0; i < 3; i++) p->kind[i] = (u32)(g_rec_xfer_kind[i] - g_k_at_end[i]);
     p->bytes = g_rec_buf_bytes - g_bytes_at_end;
-    rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g->pool, g->used);
+    gp_stamp(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g->pool, g->used);
     g_draws_at_begin = g_vk_drawn;
     g_in_pass = 1;
 #if defined(SNX_TRACY)
@@ -219,7 +326,7 @@ void vk_gpuprof_pass_end(VkCommandBuffer cb) {
     if (!(g = gp_slot())) return;
     p = &g->pass[g->npass];
     p->draws = (u32)(g_vk_drawn - g_draws_at_begin);
-    rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->used + 1);
+    gp_stamp(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->used + 1);
     g->used += 2;
     g->npass++;
     g_x_at_end = g_rec_xfers;
@@ -236,13 +343,16 @@ static void gp_report(void);
 /* the slot's submissions into the sums of busy and idle time, on the CPU's clock: one calibrated pair of the two clocks
    now puts the timestamps on it (they are a frame old at most, and the clocks drift by far less in that time) */
 static void gp_idle(const GpSlot* g, const u64* ts, double period) {
-    static const VkCalibratedTimestampInfoEXT spec[2] = {
+    const int qpc = g_vk.has_calibrated_qpc;
+    const VkCalibratedTimestampInfoEXT spec[2] = {
         {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, NULL, VK_TIME_DOMAIN_DEVICE_EXT},
-        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, NULL, VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT}};
+        {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, NULL,
+         qpc ? VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT : VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT}};
     u64 pair[2], deviation;
-    if (!g->nsub || !g_vk.has_calibrated_host || !g_vk.has_calibrated_mono ||
+    if (!g->nsub || !(qpc || (g_vk.has_calibrated_host && g_vk.has_calibrated_mono)) ||
         !VK_OK(vkGetCalibratedTimestampsEXT(g_vk.dev, 2, spec, pair, &deviation)))
         return;
+    if (qpc) pair[1] = plat_qpc_ns(pair[1]); /* counter ticks: plat_ns's nanoseconds */
     for (u32 i = 0; i < g->nsub; i++) {
         const GpSub* s = &g->sub[i];
         if (!s->q1) continue;
@@ -251,6 +361,9 @@ static void gp_idle(const GpSlot* g, const u64* ts, double period) {
         u64 e = pair[1] - (u64)((double)(pair[0] - ts[s->q1]) * period);
         if (e < b) e = b;
         g_busy_ns += e - b;
+        int hold = s->passes ? HOLD_PASSES : s->dispatches ? HOLD_DISPATCHES : s->xfers ? HOLD_COPIES : HOLD_NOTHING;
+        g_hold_ns[hold] += e - b;
+        g_holds[hold]++;
         g_subs++;
         g_sub_why[s->why]++;
         if (g_last_end && b > g_last_end) {
@@ -285,45 +398,76 @@ static GpKey* gp_key(const GpPass* p) {
     }
     return NULL;
 }
+/* to's ticks after from's, below 0 before it, within the graphics queue's valid bits: its counter may wrap */
+static i64 gp_ticks(u64 from, u64 to) {
+    u32 bits = g_vk.gfx_timestamp_bits;
+    u64 mask = bits >= 64 ? ~0ull : (1ull << bits) - 1, d = (to - from) & mask;
+    return d > mask / 2 ? -(i64)((from - to) & mask) : (i64)d;
+}
+/* The graphics queue's busy time in the slot's submissions, into g_stats_busy.ns: the union of their spans from begin
+   to end, on the whole timeline. A command buffer's begin is written once the queue reaches it, which may be before
+   the one before it ended, in this frame or the last (the slots are read in the order they were used): only what runs
+   past the latest end counted is added. The gaps between them, the GPU waiting for the CPU, are left out */
+static void gp_busy(const GpSlot* g, const u64* ts) {
+    u64 ticks = 0;
+    for (u32 i = 0; i < g->nsub; i++) {
+        const GpSub* s = &g->sub[i];
+        u64 b = ts[s->q0], e = ts[s->q1];
+        if (!s->q1 || gp_ticks(b, e) <= 0) continue;
+        if (g_stats_busy.ended) {
+            if (gp_ticks(g_stats_busy.end, e) <= 0) continue; /* within what is counted */
+            if (gp_ticks(g_stats_busy.end, b) < 0) b = g_stats_busy.end;
+        }
+        ticks += (u64)gp_ticks(b, e);
+        g_stats_busy.end = e;
+        g_stats_busy.ended = 1;
+    }
+    __atomic_add_fetch(&g_stats_busy.ns, (u64)((double)ticks * g_vk.props.limits.timestampPeriod), __ATOMIC_RELAXED);
+}
 /* the slot's work is done (frame_recycle, before the slot records again): its times into the sums */
 void vk_gpuprof_frame_done(u32 slot) {
-    GpSlot* g = gp_on() ? g_slot[slot] : NULL;
-    if (!g || !g->reset) return;
-    g->reset = 0;
-    if (!g->used) return;
-    static u64 ts[GP_QUERIES];
-    if (vkGetQueryPoolResults(g_vk.dev, g->pool, 0, g->used, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+    GpSlot* g = g_slot[slot];
+    int profile;
+    /* a use not timed, or not read, comes between: the next spans don't continue from the last end */
+    if (!g || !g->reset) {
+        g_stats_busy.ended = 0;
         return;
+    }
+    /* its reset goes in again at the next use timed even when timing went off in this one: that use's timestamps
+       would otherwise follow this one's in the pool, and be read with them */
+    g->reset = 0;
+    profile = gp_on();
+    static u64 ts[GP_QUERIES];
+    /* no wait: the slot's submissions are done (frame_recycle waited for them), and a failed one's results aren't
+       there, which leaves its frame out */
+    if (!g->used || !gp_timed() ||
+        vkGetQueryPoolResults(g_vk.dev, g->pool, 0, g->used, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        g_stats_busy.ended = 0;
+        return;
+    }
+    gp_busy(g, ts);
+    if (!profile) return;
 #if defined(SNX_TRACY)
     /* the frame's timestamps onto the GPU track. The context is announced calibrated when the device can put its
        clock next to the client's (a fresh pair of the two every frame, vk_gpuprof_clock), with the anchor then
        that very pair; else the GPU clock is anchored at this moment: the last timestamp was written before
        timeline_wait returned, so this is its CPU time. */
     if (snx_tracy_attached()) {
-        u64 conn = snx_tracy_connection_id();
         int cal = vk_gpuprof_calibrated();
         i64 cpu = 0, gpu = 0;
         int have = cal && vk_gpuprof_clock(&cpu, &gpu);
-        if (conn != g_cal_conn) { /* a new connection's server re-anchored at the replayed context */
-            g_cal_conn = conn;
-            g_cal_cpu_prev = 0;
-            g_cal_ok = 0; /* its announcement sets this again, as the client replays the context */
-        }
+        snx_tracy_gpu_cal_reconnect(&g_cal);
         /* A context is announced calibrated only with a pair in hand: without one the server has no anchor and
            applies no calibration to the times sent after it, which shows as times far from the CPU's. The flag
            latches at the announcement, so a context announced without one is never sent calibration events:
            the server would assert on a context it was told is uncalibrated. */
         if (snx_tracy_gpu_context(VK_GPU_CTX_GRAPHICS, have ? gpu : (i64)ts[g->used - 1],
                                   g_vk.props.limits.timestampPeriod, have, "graphics")) {
-            g_cal_cpu_prev = have ? cpu : 0; /* the anchor is the announcement's own pair */
-            g_cal_ok = have;
+            snx_tracy_gpu_cal_announce(&g_cal, have, have ? cpu : 0); /* the anchor is the announcement's pair */
         }
         if (have) {
-            if (g_cal_ok && g_cal_cpu_prev) {
-                i64 delta = cpu - g_cal_cpu_prev;
-                if (delta > 0) snx_tracy_gpu_calibrate(gpu, delta, VK_GPU_CTX_GRAPHICS);
-            }
-            g_cal_cpu_prev = cpu;
+            i64 delta = snx_tracy_gpu_cal_delta(&g_cal, cpu);
+            if (delta > 0) snx_tracy_gpu_calibrate(gpu, delta, VK_GPU_CTX_GRAPHICS);
         } else
             snx_tracy_gpu_sync((i64)ts[g->used - 1], VK_GPU_CTX_GRAPHICS);
         for (u32 i = 0; i < g->npass; i++) {
@@ -335,6 +479,17 @@ void vk_gpuprof_frame_done(u32 slot) {
     }
 #endif
     double period = g_vk.props.limits.timestampPeriod;
+    for (u32 i = 0; i < g->ndisp; i++) {
+        u64 ns = (u64)((double)(ts[g->disp[i].qi + 1] - ts[g->disp[i].qi]) * period);
+        GpDKey* k = gp_dkey(g->disp[i].kind, g->disp[i].key);
+        g_disp_ns += ns;
+        g_disps++;
+        if (!k) continue;
+        k->ns += ns;
+        k->n++;
+        k->bytes += g->disp[i].bytes;
+    }
+    g->ndisp = 0;
     for (u32 i = 0; i < g->npass; i++) {
         const GpPass* p = &g->pass[i];
         u64 ns = (u64)((double)(ts[p->qi + 1] - ts[p->qi]) * period);
@@ -389,7 +544,8 @@ int vk_gpuprof_clock(i64* cpu, i64* gpu) {
 /* the graphics queue's busy and idle time over the report's window, a frame (present) at a time, and the CPU's waits
    for the GPU by kind (cmd.c) */
 static void gp_idle_report(void) {
-    static const char* const why[VK_SUB_N] = {"other", "present", "finish", "1 ms", "readback", "frame end"};
+    static const char* const why[VK_SUB_N] = {"other",    "present",   "finish", "1 ms",
+                                              "readback", "frame end", "split",  "background"};
     static const char* const wait[VK_WAIT_N] = {"finish", "frame slot reuse", "a release or result's submit"};
     static u64 wait0[VK_WAIT_N], waits0[VK_WAIT_N], cs0;
     u64 now = plat_ns(), presents = (u32)(g_vk_present - g_present0), wall = now - g_t0;
@@ -418,7 +574,13 @@ static void gp_idle_report(void) {
             at += snprintf(line + at, sizeof line - (size_t)at, "%s %s %.1f", w ? "," : "", why[w],
                            (double)g_sub_why[w] / f);
         LOG("vulkan: GPU   submissions a present by why:%s\n", line);
+        for (int c = 0; c < HOLD_N; c++)
+            if (g_holds[c])
+                LOG("vulkan: GPU   busy in submissions holding %s: %.2f ms a present, %.1f of them\n", g_hold_name[c],
+                    (double)g_hold_ns[c] / 1e6 / f, (double)g_holds[c] / f);
     }
+    memset(g_hold_ns, 0, sizeof g_hold_ns);
+    memset(g_holds, 0, sizeof g_holds);
     for (int k = 0; k < VK_WAIT_N; k++) {
         wait0[k] = g_vk_wait_ns[k];
         waits0[k] = g_vk_waits[k];
@@ -432,13 +594,42 @@ static void gp_idle_report(void) {
     g_t0 = now;
     g_present0 = g_vk_present;
 }
+static int dkey_cmp(const void* a, const void* b) {
+    u64 x = ((const GpDKey*)a)->ns, y = ((const GpDKey*)b)->ns;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
 static int key_cmp(const void* a, const void* b) {
     u64 x = ((const GpKey*)a)->ns, y = ((const GpKey*)b)->ns;
     return x < y ? 1 : x > y ? -1 : 0;
 }
+/* the window's gaps and idle time as plots: the log's sums, so a --tracy run whose setting is off still shows where
+   the GPU's time went. The gaps are per frame, the idle time per present, and the busy share of the window's wall */
+static void gp_plots(void) {
+    u64 now = plat_ns(), presents = (u32)(g_vk_present - g_present0), wall = now - g_t0;
+    double f = g_frames ? (double)g_frames : 1.0;
+    for (int c = 0; c < 4; c++) SNX_PLOT(g_gap_plot[c], (double)g_gap_ns[c] / 1e6 / f);
+    for (int c = 0; c < IDLE_N; c++)
+        SNX_PLOT(g_idle_plot[c], presents ? (double)g_idle_ns[c] / 1e6 / (double)presents : 0.0);
+    if (g_t0 && wall) SNX_PLOT("gpu busy", 100.0 * (double)g_busy_ns / (double)wall);
+    SNX_PLOT("gpu submissions/frame", (double)g_subs / f);
+}
 /* the targets that took the most GPU time, then a fresh sum */
 static void gp_report(void) {
-    if (g_on <= 0 || !g_frames) return;
+    if (!g_frames) return;
+    gp_plots();
+    if (g_on <= 0) {
+        /* the setting is off and the client asked for the sums: the plots have them, and the next window starts */
+        memset(g_mix_ns, 0, sizeof g_mix_ns);
+        memset(g_mixes, 0, sizeof g_mixes);
+        memset(g_mix_bytes, 0, sizeof g_mix_bytes);
+        memset(g_mix_n, 0, sizeof g_mix_n);
+        memset(g_gap_ns, 0, sizeof g_gap_ns);
+        memset(g_gaps, 0, sizeof g_gaps);
+        memset(g_key, 0, sizeof g_key);
+        g_pass_ns = g_span_ns = g_frames = g_lost = 0;
+        gp_idle_report();
+        return;
+    }
     static GpKey sorted[GP_KEYS];
     memcpy(sorted, g_key, sizeof sorted);
     qsort(sorted, GP_KEYS, sizeof *sorted, key_cmp);
@@ -467,6 +658,48 @@ static void gp_report(void) {
             (unsigned long long)sorted[i].draws, (unsigned long long)sorted[i].gva, sorted[i].w, sorted[i].h,
             sorted[i].fmt);
     memset(g_key, 0, sizeof g_key);
+    /* the dispatches by tag: compute programs by key (vulkan: compute KEY ready), and the renderer's own pipelines by
+       their VK_PROF_* */
+    if (g_disps) {
+        static const char* const own[VK_PROF_N] = {[VK_PROF_NONE] = "untagged",
+                                                   [VK_PROF_ASTC] = "the ASTC decode",
+                                                   [VK_PROF_BC7] = "the BC7 encode",
+                                                   [VK_PROF_BC7_BACKGROUND] = "the background's ASTC decode and BC7 "
+                                                                              "encode",
+                                                   [VK_PROF_MIRROR_FOLD] = "the GPU mirror's fold",
+                                                   [VK_PROF_MIRROR_HARVEST] = "the GPU mirror's harvest",
+                                                   [VK_PROF_WLOG_MERGE] = "the write log's merge",
+                                                   [VK_PROF_BL_MOVE] = "a block linear move",
+                                                   [VK_PROF_DEPTH_PACK] = "the depth pack",
+                                                   [VK_PROF_TEXCONV] = "a texture conversion",
+                                                   [VK_PROF_VIC] = "a VIC composition",
+                                                   [VK_PROF_XFB_INDIRECT] = "transform feedback's draw arguments",
+                                                   [VK_PROF_QUERY_PREDICATE] = "the queries' predicates",
+                                                   [VK_PROF_QUERY_COMPARE] = "a query compare",
+                                                   [VK_PROF_QUERY_COUNT] = "the queries' counts"};
+        static GpDKey ds[GP_DKEYS];
+        memcpy(ds, g_dkey, sizeof ds);
+        qsort(ds, GP_DKEYS, sizeof *ds, dkey_cmp);
+        static const char* const kinds[VK_OP_N] = {"dispatch", "buffer copy", "buffer to image copy",
+                                                   "image to buffer copy", "image copy"};
+        LOG("vulkan: GPU   dispatches and copies: %.2f ms a frame, %llu of them timed\n",
+            (double)g_disp_ns / 1e6 / (double)g_frames, (unsigned long long)g_disps);
+        for (int i = 0; i < 16 && ds[i].n; i++) {
+            char what[96];
+            if (ds[i].kind != VK_OP_DISPATCH) /* a copy: by where it was recorded, from vk_gpuprof_base */
+                snprintf(what, sizeof what, "recorded at base%+lld", (long long)ds[i].key);
+            else if (ds[i].key < VK_PROF_N)
+                snprintf(what, sizeof what, "the renderer's own, %s", own[ds[i].key]);
+            else
+                snprintf(what, sizeof what, "compute %016llx", (unsigned long long)ds[i].key);
+            LOG("vulkan: GPU     %.2f ms a frame (%.3f ms each, %.1f MB a frame): %llu %s, %s\n",
+                (double)ds[i].ns / 1e6 / (double)g_frames, (double)ds[i].ns / 1e6 / (double)ds[i].n,
+                (double)ds[i].bytes / 1048576.0 / (double)g_frames, (unsigned long long)ds[i].n, kinds[ds[i].kind],
+                what);
+        }
+        memset(g_dkey, 0, sizeof g_dkey);
+        g_disp_ns = g_disps = 0;
+    }
     g_pass_ns = g_span_ns = g_frames = g_lost = 0;
     gp_idle_report();
 }

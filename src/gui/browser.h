@@ -24,13 +24,15 @@ bool gui_games_add(GuiGames* games, const char* directory, int kinds, char* erro
    own error alone is said */
 bool gui_games_add_deep(GuiGames* games, const char* directory, int kinds, int depth, char* error, size_t size);
 /* games in two groups: those ready to run, then the dumps and CIAs, each in the order it had; when both have games,
-   each under a heading of its own (an entry whose path is NULL, its text shown). A dump made already (made says so of
-   its path) is left out, and with dumps NULL every dump and CIA, the ready games alone. False when out of memory,
-   games as they were */
+   each under a heading of its own (an entry whose path is NULL, its text shown). One group alone gets none here: Games
+   heads it itself while Recent Games shows rows above it. A dump made already (made says so of its path) is left out,
+   and with dumps NULL every dump and CIA, the ready games alone. False when out of memory, games as they were */
 bool gui_games_group(GuiGames* games, const char* ready, const char* dumps,
                      bool (*made)(const char* path, const void* user), const void* user);
 /* whether entry i of games is a group's heading, which nothing runs */
 bool gui_games_heading(const GuiGames* games, size_t i);
+/* whether entry i of games goes in gui_games_group's second group, the dumps': a dump, a CIA, a VPK or a GBA ROM */
+bool gui_games_dumps_group(const GuiGames* games, size_t i);
 /* The log the runtime writes for the game whose program is at path, again at each run: <name>.log in its state folder
    (gui_game_kind_dir), <name> the game's folder for one of its own, else the program's name without .exe. Owned, NULL
    when out of memory */
@@ -48,7 +50,8 @@ void gui_games_free(GuiGames* games);
 /* The bytes of the files under path, in its folders too, links not followed: 0 for no such folder, or "". It stops,
    with what it counted, once *stop is set by another thread */
 uint64_t gui_tree_size(const char* path, const int* stop);
-/* An NRO, XCI or NSP (or a decrypted one) by its name: a dump the driver prepares, not a game ready to run */
+/* An NRO, XCI or NSP (or a decrypted one) by its name: a dump the driver prepares, not a game ready to run. So is an
+   extracted game's folder (snx_extracted_game), which a library lists by its folder's name and a / after it */
 bool gui_is_dump(const char* name);
 /* A game's program in a folder of its own beside its data (<name>/<name>, .exe on Windows, and <name>/<name>_data/),
    or an update's or a DLC's beside it (<name>/<name>_<its title ID>), as the recompile lays games out: the driver
@@ -92,8 +95,9 @@ size_t gui_game_cheats(const char* path, char** folder, char*** names);
    copied in part, and taken away when a file fails. from is left as it is. True; false with why naming the file that
    failed, or the link a mod cannot hold, and the system's reason */
 bool gui_copy_mod(const char* from, const char* to, char* why, size_t size);
-/* A 3DS CIA, a Vita VPK, a GBA ROM, by its name */
+/* A 3DS CIA, a Vita VPK, a GBA ROM, an Android APK, XAPK or APKS, by its name */
 bool gui_is_cia(const char* name);
 bool gui_is_vpk(const char* name);
 bool gui_is_gba(const char* name);
+bool gui_is_apk(const char* name);
 #endif
