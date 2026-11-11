@@ -342,6 +342,42 @@ static void index_case(uint32_t mode, uint32_t remap, uint32_t count, uint32_t u
               mode, remap, count, i, (uint32_t)out[i], want[i]);
     }
 }
+// Leading, adjacent and trailing markers, custom restart values, all index sizes, two rows and two instances.
+static void restart_commands() {
+    const uint32_t values[] = {2, 4, 5, 7, 2, 2, 5, 6, 7, 2, 4};
+    const uint32_t lengths[] = {0, 3, 0, 0, 0, 0, 3, 0, 0, 0, 1};
+    const uint32_t count = sizeof values / sizeof values[0], instances = 2, bias = 3;
+    for (uint32_t isz : {1u, 2u, 4u}) {
+        std::vector<glsl::leuint> in((count * isz + 3) / 4 + 1), out(bias + count * instances * 5 + 1, 0xdeadbeefu);
+        auto* bytes = reinterpret_cast<uint8_t*>(in.data());
+        for (uint32_t i = 0; i < count; i++)
+            for (uint32_t b = 0; b < isz; b++) bytes[4 + i * isz + b] = uint8_t(values[i] >> (b * 8));
+        glsl::dispatch<Conv>(glsl::uvec3(1, 2, 1), glsl::uvec3(64, 1, 1), [&](Conv& c) {
+            c.mode = 40;
+            c.units = 6;
+            c.rows = 2;
+            c.line_out = count;
+            c.in_bias = 4;
+            c.out_bias = bias;
+            c.remap = isz;
+            c.const_a = 2;
+            c.const_b = uint32_t(-4);
+            c.st_bias = 7;
+            c.zfloat = instances;
+            c.src = in.data();
+            c.dst = out.data();
+        });
+        CHECK(out[0] == 0xdeadbeefu && out.back() == 0xdeadbeefu, "restart command guards");
+        for (uint32_t instance = 0; instance < instances; instance++)
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t at = bias + (instance * count + i) * 5;
+                CHECK(out[at] == lengths[i] && out[at + 1] == 1 && out[at + 2] == i && out[at + 3] == uint32_t(-4) &&
+                          out[at + 4] == 7 + instance,
+                      "restart command size %u instance %u slot %u", isz, instance, i);
+            }
+    }
+}
+
 static void index_buffers() {
     for (int i = 0; i < 300; i++) {
         uint32_t count = 1 + random_word() % 300, units = random_word() % 2 ? 0 : 1 + random_word() % 70;
@@ -572,6 +608,7 @@ int main() {
     nv12_uv();
     dma_remaps();
     index_buffers();
+    restart_commands();
     restrides();
     depth_float();
     halves();

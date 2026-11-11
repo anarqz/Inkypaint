@@ -191,6 +191,7 @@ typedef struct {
     /* VK_EXT_primitive_topology_list_restart: the guest's restart index restarts lists as it does strips (render.c),
        and patch lists with its patch list feature */
     int has_list_restart, has_patch_list_restart;
+    int split_restart; /* broken native primitive restart: runs become restart-free indirect draws */
     /* VK_EXT_conservative_rasterization: conservative rasterization (CONSERVATIVE_RASTER, 0x452), dilated by at most
        conservative_extra pixels (maxExtraPrimitiveOverestimationSize) */
     int has_conservative;
@@ -1299,6 +1300,10 @@ int vk_tc_blit(VkCommandBuffer cb, u32 bpp, u32 fmt, u32 nb, u32 rows, VkBuffer 
    remap as the mode says (offsets multiples of 4; in_size 0 binds a word). 0 past the device's limits */
 int vk_tc_index(VkCommandBuffer cb, u32 mode, u32 remap, u32 restart, u32 n, VkBuffer in, u64 in_at, u64 in_size,
                 VkBuffer out, u64 out_at, u64 out_size);
+/* Restart-free VkDrawIndexedIndirectCommand slots, count per instance, preserving run and instance order. Input
+   and output offsets are word aligned. Empty slots have indexCount zero. */
+int vk_tc_restart(VkCommandBuffer cb, u32 isz, u32 restart, u32 count, u32 instances, i32 vertex, u32 first_instance,
+                  VkBuffer in, u64 in_at, VkBuffer out, u64 out_at);
 /* a vertex stream of len bytes at in_at in in, its vertices in_stride bytes apart, written to out at out_at with them
    out_stride apart (a multiple of 4: TC_RESTRIDE), nv vertices. in must hold every word the stream touches; out_at is
    a multiple of 4. 0 past the device's limits */

@@ -113,6 +113,8 @@ VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY | warn | mali | * | any | * | breaks topolog
 VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY | warn | powervr | * | any | * | renders wrong with topology as dynamic state | ANGLE vk_renderer.cpp:6684, b/472763050 | new:edenprobe:draws switching topology | never | -
 primitiveRestartEnable | warn | mali | * | any | * | breaks primitive restart | Dolphin DriverDetails.cpp:110 | new:edenprobe:strips with restart indices | never | -
 primitiveRestartEnable | warn | qualcomm | * | any | * | breaks primitive restart | Dolphin DriverDetails.cpp:152 | new:edenprobe:strips with restart indices | never | -
+# Polaris 10/20/30: RX 470/480/570/580/590, including the RX590 GME's 0x6fdf from its crash report.
+primitiveRestartEnable | off | amd-proprietary | * | windows | 0x67df,0x6fdf | resets the GPU with primitive restart on Polaris | Dolphin DriverDetails.cpp:108, VulkanContext.cpp:514; Inkypaint RX590 GME device-loss report on 2.0.279 | headless:restart split indexed draws | never | -
 primitiveRestartEnable | warn | amd-proprietary | * | windows | * | resets the GPU with primitive restart on GCN 4 | Dolphin DriverDetails.cpp:108, VulkanContext.cpp:514 | new:edenprobe:strips with restart indices | never | -
 VkViewport.minDepth | warn | qualcomm | * | any | * | breaks a viewport whose minDepth is above its maxDepth | Dolphin DriverDetails.cpp:125 | new:edenprobe:depth with a reversed viewport range | never | -
 VkViewport.minDepth | warn | anv | * | any | * | breaks a viewport whose minDepth is above its maxDepth | Dolphin DriverDetails.cpp:122 | new:edenprobe:depth with a reversed viewport range | never | -

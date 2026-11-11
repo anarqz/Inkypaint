@@ -142,6 +142,7 @@ typedef struct {
     u32 clip_enable; /* key: the clip distances the 3D engine enables (SetUserClipEnable), the only ones written,
                         SNX_SH_NOT_LAST, SNX_SH_WINDOW_XY and SNX_SH_SWIZZLE */
     int uses_position_in, uses_clip_mask, writes_layer, writes_point_size;
+    int uses_primitive_id; /* restart-free split draws cannot preserve the primitive counter between runs */
     int uses_sample_id; /* SampleId requires sample shading, which native mixed-sample coverage cannot combine */
     int has_discard; /* guest KIL can remove a fragment after its shader starts */
     /* FP32 arithmetic asking to flush denormals (FTZ/FMZ), and FP32 arithmetic that doesn't. Only flush in every
