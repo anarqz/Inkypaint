@@ -5,12 +5,14 @@
 #include <stdlib.h>
 #include "common/cpu/aarch64/a64_decoder.h"
 
-SnxU64 snx_nx_cpu_features(SnxU64 title_id) {
-    /* Raiders is the verified Switch 2 input; keep the original Switch profile for other titles. */
-    return snx_nx_is_switch2(title_id) ? SNX_A64_TARGET_SWITCH2 : SNX_A64_TARGET_SWITCH;
+SnxU64 snx_nx_cpu_features(SnxU64 title_id, int extended) {
+    /* Raiders is the verified Switch 2 input. Another title gets the extended HLE profile when its NPDM says it is an
+       Ounce game or cpu_extensions asks for it, and else the Switch's (0) */
+    if (snx_nx_is_switch2(title_id)) return SNX_A64_TARGET_SWITCH2;
+    return extended ? SNX_A64_TARGET_SWITCH_EXTENDED : 0;
 }
 int snx_nx_codegen_analyze(SnxCodegen* codegen, const SnxProgram* program, const SnxU64* hints, size_t hint_count,
-                           int quiet) {
+                           int quiet, SnxU64 features) {
     SnxCodeImage* views;
     size_t i;
     int result;
@@ -31,8 +33,7 @@ int snx_nx_codegen_analyze(SnxCodegen* codegen, const SnxProgram* program, const
         views[i].fde = m->fde;
         views[i].fde_count = m->fde_count;
     }
-    result = snx_codegen_analyze(codegen, views, program->module_count, hints, hint_count, quiet,
-                                 snx_nx_cpu_features(program->npdm.title_id));
+    result = snx_codegen_analyze(codegen, views, program->module_count, hints, hint_count, quiet, features);
     free(views);
     return result;
 }

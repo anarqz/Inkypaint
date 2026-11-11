@@ -26,24 +26,14 @@
 #endif
 
 #include "hle/services/audio.swipc.inc"
-
-#define AUDIO_MOD  153 /* nn::audio's results */
-#define HWOPUS_MOD 111
-
-#define AUDIO_NOT_FOUND           RC(AUDIO_MOD, 1)
-#define AUDIO_OPERATION_FAILED    RC(AUDIO_MOD, 2)
-#define AUDIO_BUFFER_COUNT_FULL   RC(AUDIO_MOD, 8)
-#define AUDIO_NOT_SUPPORTED       RC(AUDIO_MOD, 513)
-#define AUDIO_INVALID_HANDLE      RC(AUDIO_MOD, 1536)
-#define AUDIO_INVALID_REVISION    RC(AUDIO_MOD, 1537)
-#define OPUS_INVALID_PACKET       RC(HWOPUS_MOD, 17)
-#define OPUS_OUT_OF_DECODERS      RC(HWOPUS_MOD, 385)
-#define OPUS_INVALID_SAMPLE_RATE  RC(HWOPUS_MOD, 1001)
-#define OPUS_INVALID_CHANNEL_COUNT RC(HWOPUS_MOD, 1002)
+#include "common/utilities/bits.h"
 
 #define AUDIO_RATE      48000u /* the DSP's, the only rate an audio out plays at */
 #define AUDIO_FRAME_NS  5000000 /* the DSP's frame */
-#define AUDIO_REVISION  15      /* the newest renderer revision understood (Eden's CurrentRevision) */
+/* the newest renderer revision understood: Eden's CurrentRevision, 15, and the Ounce's 16 (REV@, and REv@ with its
+   lowercase v), which an SDK 22 game asks for. No feature of 16's is known: Eglantine (Eden's Ounce fork) takes its
+   native 16 as 15, and so does the renderer here (audren_dsp.c's features go by revision 15 and earlier) */
+#define AUDIO_REVISION  16
 #define AUDIO_NAME_SIZE 0x100   /* an AudioDeviceName */
 
 static const char audout_name[] = "DeviceOut";
@@ -173,7 +163,7 @@ static int nn_audio_detail_IAudioOut_Start(SvcObj* self) {
     AudOut* q = audout_lock(self);
     if (q->started) {
         pm_unlock(&g_host.audio.lk);
-        R_THROW(AUDIO_OPERATION_FAILED);
+        R_THROW(SNX_RC_AUDIO_OPERATION_FAILED);
     }
     q->started = 1;
     q->t0 = guest_ns();
@@ -205,13 +195,13 @@ static int audout_append(SvcObj* self, u64 tag, IpcBuf b) {
     u32 i;
     /* the SDK's first AudioOutBuffer had no data_offset (0x20 bytes): it is 0. Shorter than that, it holds nothing */
     memset(&d, 0, sizeof d);
-    R_UNLESS(b.addr && (!n || guest_ok(b.addr, n, PERM_R)), AUDIO_OPERATION_FAILED);
+    R_UNLESS(b.addr && (!n || guest_ok(b.addr, n, PERM_R)), SNX_RC_AUDIO_OPERATION_FAILED);
     if (n >= 0x20) memcpy(&d, GP(b.addr), (size_t)n);
     snx_le64_array(&d, sizeof d / 8); /* a buffer's contents: the guest's words */
     q = audout_lock(self);
     if (q->nreleased + q->nqueued >= AUDOUT_BUFFERS) {
         pm_unlock(&g_host.audio.lk);
-        R_THROW(AUDIO_BUFFER_COUNT_FULL);
+        R_THROW(SNX_RC_AUDIO_BUFFER_RING_FULL);
     }
     if (q->started && !q->nqueued) { /* idle until now */
         q->t0 = guest_ns();
@@ -221,16 +211,23 @@ static int audout_append(SvcObj* self, u64 tag, IpcBuf b) {
     q->tag[i] = tag;
     q->frames[i] = (u32)((d.data_size < 0xFFFFFFFFu ? d.data_size : 0xFFFFFFFFu) / (q->channels * 2u));
     q->nqueued++;
-    if (!q->output || !q->frames[i]) { /* without a host device it is played on the clock alone */
-    } else if (d.data_size <= 0xFFFFFFFFu && d.data_offset <= d.buffer_capacity &&
-               d.data_size <= d.buffer_capacity - d.data_offset && d.buffer + d.data_offset >= d.buffer &&
-               guest_ok(d.buffer + d.data_offset, d.data_size, PERM_R))
-        /* the frames the clock plays, a part of one at the end left out: SDL refuses it, and the whole buffer too */
-        plat_audio_queue(q->output, GP(d.buffer + d.data_offset), q->frames[i] * q->channels * 2u);
-    else
-        WARN_LIMIT(4, "audout: buffer %#llx (%llu bytes at offset %llu) isn't readable, played as silence\n",
-                   (unsigned long long)d.buffer, (unsigned long long)d.data_size,
-                   (unsigned long long)d.data_offset);
+    if (q->output && q->frames[i]) { /* without a host device it is played on the clock alone */
+        u64 offset = d.data_offset;
+        /* an offset past the capacity is no place in the buffer (a game leaves the field unset): the buffer plays
+           from its start, as Eden and yuzu play every buffer, which never read the field */
+        if (offset > d.buffer_capacity) {
+            WARN_LIMIT(4, "audout: buffer %#llx's data offset %#llx is past its capacity %llu: played from offset 0\n",
+                       (unsigned long long)d.buffer, (unsigned long long)offset, (unsigned long long)d.buffer_capacity);
+            offset = 0;
+        }
+        if (d.data_size <= 0xFFFFFFFFu && d.data_size <= d.buffer_capacity - offset && d.buffer + offset >= d.buffer &&
+            guest_ok(d.buffer + offset, d.data_size, PERM_R))
+            /* the frames the clock plays, a part of one at the end left out: SDL refuses it, and the buffer with it */
+            plat_audio_queue(q->output, GP(d.buffer + offset), q->frames[i] * q->channels * 2u);
+        else
+            WARN_LIMIT(4, "audout: buffer %#llx (%llu bytes at offset %llu) isn't readable, played as silence\n",
+                       (unsigned long long)d.buffer, (unsigned long long)d.data_size, (unsigned long long)offset);
+    }
     pm_unlock(&g_host.audio.lk);
     R_SUCCEED();
 }
@@ -244,6 +241,7 @@ static int nn_audio_detail_IAudioOut_AppendAudioOutBufferAuto(SvcObj* self, u64 
 
 static int nn_audio_detail_IAudioOut_RegisterBufferEvent(SvcObj* self, u32* event) {
     *event = ev_handle(((AudOut*)self->data)->ev);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 
@@ -350,7 +348,7 @@ static int open_out(const nn_audio_AudioOutParameter* params, IpcBuf name, IpcBu
         n = (u32)(name.size < sizeof want - 1 ? name.size : sizeof want - 1);
         if (guest_ok(name.addr, n, PERM_R)) memcpy(want, GP(name.addr), n);
     }
-    if (want[0] && strcmp(want, audout_name)) R_THROW(AUDIO_NOT_FOUND);
+    if (want[0] && strcmp(want, audout_name)) R_THROW(SNX_RC_AUDIO_NOT_FOUND);
     o = nn_audio_detail_IAudioOut_new_data(g_hle.audio.outs_pool, g_hle.audio.out_next, "audio outs");
     q = o->data;
     switch (params->channel_count) {
@@ -395,6 +393,53 @@ static int nn_audio_detail_IAudioOutManager_OpenAudioOutAuto(SvcObj* self, const
 
 SvcObj* new_audout(void) { return nn_audio_detail_IAudioOutManager_new(); }
 
+/* ============================================================ the native audio manager (aud:u) */
+/* The Ounce service that hands back the managers the older services serve: a native-ABI game's
+   GetAudioRendererWorkBufferSize reaches GetAudioRendererManager here, then calls GetWorkBufferSize on the returned
+   object. GetWorkBufferSize is stateless, so a fresh manager answers it exactly as audren:u would. */
+static int nn_audio_detail_INativeAudioManager_GetAudioInManager(SvcObj* self, SvcObj** manager) {
+    (void)self;
+    *manager = new_audin();
+    R_SUCCEED();
+}
+static int nn_audio_detail_INativeAudioManager_GetAudioOutManager(SvcObj* self, SvcObj** manager) {
+    (void)self;
+    *manager = new_audout();
+    R_SUCCEED();
+}
+static int nn_audio_detail_INativeAudioManager_GetAudioRendererManager(SvcObj* self, SvcObj** manager) {
+    (void)self;
+    *manager = new_audren();
+    R_SUCCEED();
+}
+SvcObj* new_aud(void) { return nn_audio_detail_INativeAudioManager_new(); }
+
+/* ============================================================ audin: no microphone to open */
+static int nn_audio_detail_IAudioInManager_OpenAudioIn(SvcObj* self, const nn_audio_AudioInParameter* params,
+                                                       u64 aruid, u32 process, IpcBuf name, IpcBuf name_out,
+                                                       u32* sample_rate, u32* channel_count, u32* sample_format,
+                                                       u32* state, SvcObj** in) {
+    (void)self, (void)params, (void)aruid, (void)process, (void)name, (void)name_out;
+    (void)sample_rate, (void)channel_count, (void)sample_format, (void)state, (void)in;
+    R_THROW(SNX_RC_AUDIO_NOT_FOUND);
+}
+static int nn_audio_detail_IAudioInManager_OpenAudioInAuto(SvcObj* self, const nn_audio_AudioInParameter* params,
+                                                           u64 aruid, u32 process, IpcBuf name, IpcBuf name_out,
+                                                           u32* sample_rate, u32* channel_count, u32* sample_format,
+                                                           u32* state, SvcObj** in) {
+    return nn_audio_detail_IAudioInManager_OpenAudioIn(self, params, aruid, process, name, name_out, sample_rate,
+                                                       channel_count, sample_format, state, in);
+}
+static int nn_audio_detail_IAudioInManager_OpenAudioInProtocolSpecified(
+    SvcObj* self, const nn_audio_AudioInProtocol* protocol, const nn_audio_AudioInParameter* params, u64 aruid,
+    u32 process, IpcBuf name, IpcBuf name_out, u32* sample_rate, u32* channel_count, u32* sample_format, u32* state,
+    SvcObj** in) {
+    (void)protocol;
+    return nn_audio_detail_IAudioInManager_OpenAudioIn(self, params, aruid, process, name, name_out, sample_rate,
+                                                       channel_count, sample_format, state, in);
+}
+SvcObj* new_audin(void) { return nn_audio_detail_IAudioInManager_new(); }
+
 /* ============================================================ the audio renderer */
 static int nn_audio_detail_IAudioRenderer_GetSampleRate(SvcObj* self, u32* sample_rate) {
     *sample_rate = ((AudRen*)self->data)->sample_rate;
@@ -431,8 +476,9 @@ static int nn_audio_detail_IAudioRenderer_Stop(SvcObj* self) {
 }
 /* the event the clock signals after each frame; a renderer the game executes by itself has none */
 static int nn_audio_detail_IAudioRenderer_QuerySystemEvent(SvcObj* self, u32* event) {
-    R_UNLESS(!((AudRen*)self->data)->manual, AUDIO_NOT_SUPPORTED);
+    R_UNLESS(!((AudRen*)self->data)->manual, SNX_RC_AUDIO_NOT_SUPPORTED);
     *event = ev_handle(g_hle.audio.ev);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_audio_detail_IAudioRenderer_SetRenderingTimeLimit(SvcObj* self, u32 percent) {
@@ -453,7 +499,6 @@ static int nn_audio_detail_IAudioRenderer_GetVoiceDropParameter(SvcObj* self, fl
 }
 
 /* ------------------------------------------------------------ audren:u */
-static u64 align_up(u64 v, u64 a) { return (v + a - 1) & ~(a - 1); }
 
 /* the work buffer the game gives OpenAudioRenderer, in the shape of the console's (Eden's System::GetWorkBufferSize).
    The runtime keeps its state in host memory and never touches it, so the sizes of the console's structures are
@@ -461,44 +506,44 @@ static u64 align_up(u64 v, u64 a) { return (v + a - 1) & ~(a - 1); }
 static u64 work_buffer_size(const nn_audio_detail_AudioRendererParameterInternal* p) {
     u64 mixes = (u64)p->sub_mix_count + 1, size = 0, voices = p->voice_count, dests, infos;
     u32 rev = revision_number(p->revision);
-    size += align_up((u64)p->mix_buffer_count * 4, 0x40);
+    size += snx_align_up((u64)p->mix_buffer_count * 4, 0x40);
     size += (u64)p->sub_mix_count * 256 * 4; /* the submixes' effect order */
     size += mixes * 0x940;                   /* MixInfo */
     size += voices * (0x220 + 0x70 + 0x100); /* VoiceInfo, VoiceChannelResource, VoiceState */
-    size += align_up(mixes * 8, 0x10) + align_up(voices * 8, 0x10);
-    size += align_up((((u64)p->sink_count + p->sub_mix_count) * 240 * 4 + (u64)p->sample_count * 4) *
+    size += snx_align_up(mixes * 8, 0x10) + snx_align_up(voices * 8, 0x10);
+    size += snx_align_up((((u64)p->sink_count + p->sub_mix_count) * 240 * 4 + (u64)p->sample_count * 4) *
                          ((u64)p->mix_buffer_count + 6),
                      0x40);
     if (rev >= 2) { /* splitters: the mix graph's nodes and edges, then the splitters themselves */
-        size += align_up(mixes * 16 + align_up(mixes * mixes / 8 + 1, 0x10), 0x10);
+        size += snx_align_up(mixes * 16 + snx_align_up(mixes * mixes / 8 + 1, 0x10), 0x10);
         dests = p->splitter_send_channel_count;
         infos = p->splitter_count;
         size += dests * 0xE0 + infos * 0x20;
-        if (rev >= 5) size += align_up(dests * 4, 0x10);
+        if (rev >= 5) size += snx_align_up(dests * 4, 0x10);
     }
     size += ((u64)p->effect_count + voices * 4) * 0x20; /* MemoryPoolInfo */
     if (rev >= 9) size += (u64)p->effect_count * 0x80;  /* EffectResultState */
-    size = align_up(size + 0x50, 0x40);
+    size = snx_align_up(size + 0x50, 0x40);
     size += ((u64)p->sink_count + p->sub_mix_count) * 0x280; /* UpsamplerInfo */
     size += (u64)p->effect_count * 0x1B0;                   /* EffectInfoBase */
-    size += align_up(voices * 0x100, 0x40);
+    size += snx_align_up(voices * 0x100, 0x40);
     size += (u64)p->sink_count * 0x170;
     if (rev >= 9) size += (u64)p->effect_count * 0x80;
     if (p->performance_frame_count)
-        size += align_up((0x18 + (voices + p->effect_count + p->sink_count + mixes + 1) * 0x18 + 100 * 0x18) *
+        size += snx_align_up((0x18 + (voices + p->effect_count + p->sink_count + mixes + 1) * 0x18 + 100 * 0x18) *
                              ((u64)p->performance_frame_count + 1) +
                              0xC0,
                          0x100);
     size += 0x18000 + (0x40 - 1) * 2; /* the command buffer */
-    return align_up(size, 0x1000);
+    return snx_align_up(size, 0x1000);
 }
 
 static int open_renderer(const nn_audio_detail_AudioRendererParameterInternal* params, u32 process, int manual,
                          SvcObj** renderer) {
     SvcObj* o;
     AudRen* r;
-    R_UNLESS(revision_number(params->revision) <= AUDIO_REVISION, AUDIO_INVALID_REVISION);
-    R_UNLESS(process, AUDIO_INVALID_HANDLE);
+    R_UNLESS(revision_number(params->revision) <= AUDIO_REVISION, SNX_RC_AUDIO_INVALID_REVISION);
+    R_UNLESS(process, SNX_RC_AUDIO_INVALID_HANDLE);
     o = nn_audio_detail_IAudioRenderer_new_data(g_hle.audio.rens, g_hle.audio.ren_next, "audio renderers");
     r = o->data;
     r->sample_rate = params->sample_rate;
@@ -514,7 +559,7 @@ static int open_renderer(const nn_audio_detail_AudioRendererParameterInternal* p
              (unsigned long)params->effect_count, (unsigned long)params->sink_count,
              (unsigned long)params->sample_rate);
         svcobj_unref(o);
-        R_THROW(AUDIO_OPERATION_FAILED);
+        R_THROW(SNX_RC_AUDIO_OPERATION_FAILED);
     }
     *renderer = o;
     R_SUCCEED();
@@ -535,7 +580,7 @@ static int nn_audio_detail_IAudioRendererManager_OpenAudioRendererForManualExecu
 static int nn_audio_detail_IAudioRendererManager_GetWorkBufferSize(
     SvcObj* self, const nn_audio_detail_AudioRendererParameterInternal* params, u64* size) {
     (void)self;
-    R_UNLESS(revision_number(params->revision) <= AUDIO_REVISION, AUDIO_INVALID_REVISION);
+    R_UNLESS(revision_number(params->revision) <= AUDIO_REVISION, SNX_RC_AUDIO_INVALID_REVISION);
     *size = work_buffer_size(params);
     R_SUCCEED();
 }
@@ -621,6 +666,21 @@ static int nn_audio_detail_IAudioDevice_GetActiveAudioDeviceName(SvcObj* self, I
 static int nn_audio_detail_IAudioDevice_GetActiveAudioDeviceNameAuto(SvcObj* self, IpcBuf name) {
     return nn_audio_detail_IAudioDevice_GetActiveAudioDeviceName(self, name);
 }
+/* the auto-tune mode only changes what the getter answers: the runtime plays at the volume the game sets */
+static int nn_audio_detail_IAudioDevice_SetAudioDeviceOutputVolumeAutoTuneEnabled(SvcObj* self, u8 enabled) {
+    (void)self;
+    pm_lock(&g_host.audio.lk);
+    g_hle.audio.auto_tune = enabled != 0;
+    pm_unlock(&g_host.audio.lk);
+    R_SUCCEED();
+}
+static int nn_audio_detail_IAudioDevice_IsAudioDeviceOutputVolumeAutoTuneEnabled(SvcObj* self, u8* enabled) {
+    (void)self;
+    pm_lock(&g_host.audio.lk);
+    *enabled = g_hle.audio.auto_tune;
+    pm_unlock(&g_host.audio.lk);
+    R_SUCCEED();
+}
 static int nn_audio_detail_IAudioDevice_GetActiveAudioOutputDeviceName(SvcObj* self, IpcBuf name) {
     return nn_audio_detail_IAudioDevice_GetActiveAudioDeviceName(self, name);
 }
@@ -638,14 +698,17 @@ static int nn_audio_detail_IAudioDevice_QueryAudioDeviceSystemEvent(SvcObj* self
     u32 e = ((AudDevice*)self->data)->ev[0];
     ev_signal(e);
     *event = ev_handle(e);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_audio_detail_IAudioDevice_QueryAudioDeviceInputEvent(SvcObj* self, u32* event) {
     *event = ev_handle(((AudDevice*)self->data)->ev[1]);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_audio_detail_IAudioDevice_QueryAudioDeviceOutputEvent(SvcObj* self, u32* event) {
     *event = ev_handle(((AudDevice*)self->data)->ev[2]);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 
@@ -680,6 +743,7 @@ void audio_clock(void* arg) {
         now = plat_ns();
         SNX_ZONE_VALUE(z_audio, now > next ? (u64)(now - next) / AUDIO_FRAME_NS : 0);
         audout_tick(guest_ns());
+        outstream_tick(guest_ns());
         SNX_ZONE_END(z_audio);
         next += AUDIO_FRAME_NS;
         if (now > next + 10 * (u64)AUDIO_FRAME_NS) next = now + AUDIO_FRAME_NS;
@@ -770,12 +834,17 @@ static void hwopus_filter(HwOpus* h) {
 
 /* the firmware keeps SNX_HWOPUS_MAX_DECODERS (services_int.h) decoders and refuses the next with OutOfOpusDecoders,
    which sends the SDK to its software decoder; a game that opens decoders until refused depends on that answer.
-   g_hle.audio.hwopus_live counts those open, across every hwopus session */
-
-static void hwopus_destroy(SvcObj* o) {
-    hwopus_free(o->data);
-    __atomic_sub_fetch(&g_hle.audio.hwopus_live, 1, __ATOMIC_RELAXED);
+   Those open, across every hwopus session, are the pool's slots taken, counted under ipc.c's lock, which guards the
+   pool */
+static u32 hwopus_count(void) {
+    u32 i, n = 0;
+    pm_lock(&g_host.ipc.lk);
+    for (i = 0; i < HWOPUS_POOL; i++) n += g_hle.audio.opus[i].obj != 0;
+    pm_unlock(&g_host.ipc.lk);
+    return n;
 }
+
+static void hwopus_destroy(SvcObj* o) { hwopus_free(o->data); }
 
 /* opens h for rate and channels: one stream (mapping NULL), or streams of them with stereo_streams coupled and
    mapping placing their channels. 0 when it can't be */
@@ -891,11 +960,11 @@ static void hwopus_take(HwOpus* h, const AVFrame* f) {
 static int hwopus_decode(HwOpus* h, const u8* in, u64 in_size, i16* out, u64 out_size, int reset, u32* consumed,
                          u32* samples) {
     u32 size, want;
-    R_UNLESS(in_size >= 8, OPUS_INVALID_PACKET);
+    R_UNLESS(in_size >= 8, SNX_RC_CODEC_LIB_OPUS_INVALID_PACKET);
     size = (u32)in[0] << 24 | (u32)in[1] << 16 | (u32)in[2] << 8 | in[3];
-    R_UNLESS(size && size <= in_size - 8, OPUS_INVALID_PACKET);
+    R_UNLESS(size && size <= in_size - 8, SNX_RC_CODEC_LIB_OPUS_INVALID_PACKET);
     want = opus_packet_48k(in + 8, size) / h->step;
-    R_UNLESS(want && (u64)want * h->channels * 2 <= out_size, OPUS_INVALID_PACKET);
+    R_UNLESS(want && (u64)want * h->channels * 2 <= out_size, SNX_RC_CODEC_LIB_OPUS_INVALID_PACKET);
 #ifndef SNX_NO_H264
     {
         u32 pad;
@@ -904,11 +973,11 @@ static int hwopus_decode(HwOpus* h, const u8* in, u64 in_size, i16* out, u64 out
             avcodec_flush_buffers(h->dec);
             hwopus_restart(h);
         }
-        R_UNLESS(av_new_packet(h->pkt, (int)size) >= 0, OPUS_INVALID_PACKET);
+        R_UNLESS(av_new_packet(h->pkt, (int)size) >= 0, SNX_RC_CODEC_LIB_OPUS_INVALID_PACKET);
         memcpy(h->pkt->data, in + 8, size);
         err = avcodec_send_packet(h->dec, h->pkt);
         av_packet_unref(h->pkt);
-        R_UNLESS(err >= 0, OPUS_INVALID_PACKET);
+        R_UNLESS(err >= 0, SNX_RC_CODEC_LIB_OPUS_INVALID_PACKET);
         while (avcodec_receive_frame(h->dec, h->frame) >= 0) {
             hwopus_take(h, h->frame);
             av_frame_unref(h->frame);
@@ -929,13 +998,37 @@ static int hwopus_decode(HwOpus* h, const u8* in, u64 in_size, i16* out, u64 out
     R_SUCCEED();
 }
 
+/* An Ounce game's hardware Opus decoders (hle/hook/codec.c), which its SDK runs on the audio DSP and the hooks run
+   here: the same decoding, outside the service's objects and their save states */
+HwOpus* hwopus_new(u32 rate, u32 channels) {
+    HwOpus* h = calloc(1, sizeof *h);
+    if (h && !hwopus_open(h, rate, channels, 1, channels - 1, NULL)) {
+        free(h);
+        return NULL;
+    }
+    return h;
+}
+void hwopus_delete(HwOpus* h) {
+    if (!h) return;
+    hwopus_free(h);
+    free(h);
+}
+int hwopus_decode_packet(HwOpus* h, const u8* in, u64 in_size, i16* out, u64 out_size, int reset, u32* consumed,
+                         u32* samples) {
+    int rc;
+    pm_lock(&h->lk);
+    rc = hwopus_decode(h, in, in_size, out, out_size, reset, consumed, samples);
+    pm_unlock(&h->lk);
+    return rc;
+}
+
 /* a decode command: the guest's buffers checked, the time it took in microseconds */
 static int decode(SvcObj* self, int reset, IpcBuf input, IpcBuf output, u32* consumed, u32* samples, u64* perf_us) {
     HwOpus* h = self->data;
     u64 t = plat_ns();
     int rc;
     if (!guest_ok(input.addr, input.size, PERM_R) || !guest_ok(output.addr, output.size, PERM_W))
-        R_THROW(OPUS_INVALID_PACKET);
+        R_THROW(SNX_RC_CODEC_LIB_OPUS_INVALID_PACKET);
     pm_lock(&h->lk);
     rc = hwopus_decode(h, GP(input.addr), input.size, (i16*)GP(output.addr), output.size, reset, consumed, samples);
     pm_unlock(&h->lk);
@@ -987,10 +1080,11 @@ static int nn_codec_detail_IHardwareOpusDecoder_DecodeInterleavedForMultiStream(
 /* the work buffer: the runtime decodes in host memory and never touches it, so any plausible size will do: 32 KiB,
    and 32 KiB a stream */
 static int work_size(u32 rate, u32 channels, u32 streams, u32 stereo_streams, int multi, u32* size) {
-    if (multi ? !channels || channels > 255 : channels != 1 && channels != 2) R_THROW(OPUS_INVALID_CHANNEL_COUNT);
-    R_UNLESS(opus_rate_ok(rate), OPUS_INVALID_SAMPLE_RATE);
+    if (multi ? !channels || channels > 255 : channels != 1 && channels != 2)
+        R_THROW(SNX_RC_CODEC_INVALID_OPUS_CHANNEL_COUNT);
+    R_UNLESS(opus_rate_ok(rate), SNX_RC_CODEC_INVALID_OPUS_SAMPLE_RATE);
     if (multi && (!streams || stereo_streams > streams || streams + stereo_streams > 255))
-        R_THROW(OPUS_INVALID_SAMPLE_RATE); /* Eden's answer for a bad stream count */
+        R_THROW(SNX_RC_CODEC_INVALID_OPUS_SAMPLE_RATE); /* Eden's answer for a bad stream count */
     *size = 0x8000u + 0x8000u * (multi ? streams : 1);
     R_SUCCEED();
 }
@@ -998,17 +1092,19 @@ static int work_size(u32 rate, u32 channels, u32 streams, u32 stereo_streams, in
 static int open_decoder(u32 rate, u32 channels, u32 streams, u32 stereo_streams, const u8* mapping,
                         SvcObj** decoder) {
     SvcObj* o;
-    if (__atomic_add_fetch(&g_hle.audio.hwopus_live, 1, __ATOMIC_RELAXED) > SNX_HWOPUS_MAX_DECODERS) {
-        __atomic_sub_fetch(&g_hle.audio.hwopus_live, 1, __ATOMIC_RELAXED);
-        R_THROW(OPUS_OUT_OF_DECODERS);
+    /* the count and the take under the audio's lock, so two opens can't both take the last decoder */
+    pm_lock(&g_host.audio.lk);
+    if (hwopus_count() >= SNX_HWOPUS_MAX_DECODERS) {
+        pm_unlock(&g_host.audio.lk);
+        R_THROW(SNX_RC_CODEC_OUT_OF_OPUS_DECODERS);
     }
     o = nn_codec_detail_IHardwareOpusDecoder_new_data(g_hle.audio.opus, g_hle.audio.opus_next, "hwopus decoders");
+    pm_unlock(&g_host.audio.lk);
     if (!hwopus_open(o->data, rate, channels, streams, stereo_streams, mapping)) {
         WARN_LIMIT(4, "hwopus: can't open a decoder of %lu channels at %lu Hz\n", (unsigned long)channels,
                    (unsigned long)rate);
         svcobj_unref(o);
-        __atomic_sub_fetch(&g_hle.audio.hwopus_live, 1, __ATOMIC_RELAXED);
-        R_THROW(OPUS_OUT_OF_DECODERS);
+        R_THROW(SNX_RC_CODEC_OUT_OF_OPUS_DECODERS);
     }
     o->destroy = hwopus_destroy;
     *decoder = o;
@@ -1083,7 +1179,7 @@ static int nn_codec_detail_IHardwareOpusDecoderManager_OpenHardwareOpusDecoderEx
 static int open_multi(IpcBuf params, int ex, SvcObj** decoder) {
     u32 v[4];
     const u8* mapping;
-    R_UNLESS(multi_params(params, ex, v, &mapping), OPUS_OUT_OF_DECODERS);
+    R_UNLESS(multi_params(params, ex, v, &mapping), SNX_RC_CODEC_OUT_OF_OPUS_DECODERS);
     return open_decoder(v[0], v[1], v[2], v[3], mapping, decoder);
 }
 static int nn_codec_detail_IHardwareOpusDecoderManager_OpenHardwareOpusDecoderForMultiStream(
@@ -1141,16 +1237,3 @@ STATE_FN_TABLE(g_audio_state_fns,
                STATE_FN("audio", device_destroy),
                STATE_FN("audio", hwopus_destroy));
 
-/* The Switch 2 audio entry point reuses the managers whose renderer/output lifecycle is implemented above. */
-static int nn_audio_detail_IAudioUserClient_GetAudioOutManager(SvcObj* self, u32 selector, SvcObj** manager) {
-    (void)self;
-    (void)selector;
-    *manager = new_audout();
-    R_SUCCEED();
-}
-static int nn_audio_detail_IAudioUserClient_GetAudioRendererManager(SvcObj* self, SvcObj** manager) {
-    (void)self;
-    *manager = new_audren();
-    R_SUCCEED();
-}
-SvcObj* new_aud_u(void) { return nn_audio_detail_IAudioUserClient_new(); }

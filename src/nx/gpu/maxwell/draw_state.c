@@ -138,7 +138,6 @@ void mx_draw_dynamic(const u32* r, DsDynamic* d) {
     d->face[1].cmask = r[two ? 0x3D7 : 0x4E6];
     d->face[1].wmask = r[two ? 0x3D6 : 0x4E7];
     memcpy(&d->line_width, &r[r[0x55C] ? 0x4EC : 0x4ED], 4); /* smooth lines (0x55C) have a width of their own */
-    memcpy(&d->point_size, &r[0x546], 4);                      /* POINT_SIZE: a float, 0 until the guest sets it */
     memcpy(&d->bias_units, &r[0x56F], 4);
     memcpy(&d->bias_slope, &r[0x55B], 4);
     memcpy(&d->bias_clamp, &r[0x61F], 4);
@@ -334,6 +333,18 @@ void mx_draw_index(const u32* r, DsIndex* x) {
 
 /* CLEAR_SURFACE's word v: bit 0 depth, 1 stencil, 2-5 the RGBA mask, 6-9 the color slot, 10-20 the layer. The
    color at 0x360-0x363, depth 0x364, stencil 0x368 */
+/* SET_POINT_SIZE (0x546), the size of a point whose program writes none, which a channel starts at 1 (reset_3d); and
+   SET_DEPTH_BOUNDS_TEST (0x66F) with its bounds (0x3E7, 0x3E8), which keeps a sample whose depth buffer holds a value
+   inside them, both ends included */
+void mx_draw_fixed(const u32* r, DrawCall* dc) {
+    dc->state_flags |= DS_DRAW_POINT_SIZE;
+    memcpy(&dc->point_size, &r[MAXWELL3D_POINT_SIZE], sizeof dc->point_size);
+    if (r[MAXWELL3D_DEPTH_BOUNDS_ENABLE] & 1) {
+        dc->state_flags |= DS_DRAW_DEPTH_BOUNDS;
+        memcpy(dc->depth_bounds, &r[MAXWELL3D_DEPTH_BOUNDS], sizeof dc->depth_bounds);
+    }
+}
+
 void mx_draw_clear(const u32* r, u32 v, DrawClear* c) {
     memset(c, 0, sizeof *c);
     c->aspects = v & 3;

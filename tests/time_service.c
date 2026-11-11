@@ -36,9 +36,10 @@ KShmem* kshmem_new(u64 size, const char* name) {
     return &shm_obj;
 }
 u8* kshmem_ptr(KShmem* s) { return s->host; }
+static int test_table_full; /* the handle table has no free entry */
 u32 h_new(KObj* o) {
     (void)o;
-    return 0x100;
+    return test_table_full ? 0 : 0x100;
 }
 int new_event(u32* event, const char* name, int signaled) {
     (void)name, (void)signaled;
@@ -115,7 +116,7 @@ static void test_permissions(void) {
     sessions[0] = new_time_user();
     sessions[1] = new_time();
     for (i = 0; i < 2; i++) {
-        expected = i ? 0 : (int)TIME_PERMISSION_DENIED;
+        expected = i ? 0 : (int)SNX_RC_TIME_NO_CAPABILITY;
         CHECK(nn_timesrv_detail_service_IStaticService_GetStandardUserSystemClock(sessions[i], &user) == 0);
         CHECK(nn_timesrv_detail_service_IStaticService_GetStandardNetworkSystemClock(sessions[i], &network) == 0);
         CHECK(nn_timesrv_detail_service_IStaticService_GetStandardSteadyClock(sessions[i], &steady) == 0);
@@ -257,9 +258,9 @@ int main(void) {
     CHECK(info.day_of_week == 3 && info.day_of_year == 364 && info.utc_offset == -4 * 3600);
     strcpy((char*)name.v, "Mars/Olympus_Mons");
     CHECK(nn_timesrv_detail_service_ITimeZoneService_LoadTimeZoneRule(NULL, &name, buf(0x10000, 0x4000)) ==
-          (int)TIME_ZONE_NOT_FOUND);
+          (int)SNX_RC_TIME_NOT_FOUND);
     CHECK(nn_timesrv_detail_service_ITimeZoneService_ToCalendarTime(NULL, 0, buf(0x30000, 0x4000), &cal, &info) ==
-          (int)TIME_INVALID_ARGUMENT); /* not a rule this service wrote */
+          (int)SNX_RC_TIME_INVALID_POINTER); /* not a rule this service wrote */
 
     /* snapshots: their user time and calendar, and the span between two by the steady clock */
     CHECK(nn_timesrv_detail_service_IStaticService_GetClockSnapshot(NULL, 0, buf(0x2000, 0xd0)) == 0);
@@ -288,6 +289,16 @@ int main(void) {
 
     test_permissions();
     test_ntc();
+    { /* the shared memory's handle, and OutOfHandles in its place when the handle table is full */
+        u32 handle = 0;
+        CHECK(nn_timesrv_detail_service_IStaticService_GetSharedMemoryNativeHandle(NULL, &handle) == 0 &&
+              handle == 0x100);
+        test_table_full = 1;
+        CHECK((u32)nn_timesrv_detail_service_IStaticService_GetSharedMemoryNativeHandle(NULL, &handle) ==
+                  SNX_RC_SVC_OUT_OF_HANDLES &&
+              handle == 0);
+        test_table_full = 0;
+    }
     free(g_mem);
     printf("time_service: %u checks passed\n", checks);
     return 0;

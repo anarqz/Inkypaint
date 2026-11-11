@@ -13,7 +13,7 @@
    (jit_service.c calls an AOT function directly only while its slot still holds it). Hooks are installed once the game's executables are loaded, before its first
    thread, and stay for the whole run. A hook may hold only for some versions of the SDK that built the module
    exporting its function, and its handler may read guest structs through the layout for that version
-   (docs/HOOKS.md) */
+   (docs/platforms/nx/hooks.md) */
 #ifndef SNX_HLE_HOOK_H
 #define SNX_HLE_HOOK_H
 #include "common/cpu/aarch64/cpu.h"
@@ -50,6 +50,14 @@ void hook_version_text(char* out, size_t n, int key, u32 version);
 /* an entry's versions as @version writes them ("sdk >= 12.0.0, < 16.0.0"), "any version" for HOOK_ANY */
 void hook_range_text(char* out, size_t n, int key, u32 lo, u32 hi);
 
+/* Runs the 64-bit guest function fn(a0, a1, a2, a3) from inside a handler, as nvn_cmd.c's guest_call runs a game's
+   callback: its return to the handler's own return address ends the run, and the link register is put back
+   (codec.c) */
+void hook_guest_call(CPU* c, u64 fn, u64 a0, u64 a1, u64 a2, u64 a3);
+/* a readable handle of a new kernel event attached to the game's SystemEventType at event through its SDK's own
+   nn::os::AttachReadableHandleToSystemEvent (auto close, auto clear), as an SDK object attaches its service's: the
+   event, NULL when the SDK exports no such function or the handle table is full (codec.c) */
+struct KEvent* hook_attach_event(CPU* c, u64 event, const char* name);
 /* the host address of guest address a, in integers as GP (memory/mem.h) makes it: under NCE c->mem is 0 */
 static inline u8* hook_host(const CPU* c, u64 a) { return (u8*)(uintptr_t)((uintptr_t)c->mem + a); }
 /* A field of a guest struct, as a layout hookgen generated from a struct declaration gives it for the module a hook
@@ -145,8 +153,9 @@ typedef struct {
     i32 vi_swap_min, vi_swap_max;
 } HleHook;
 
-/* hooks the functions the game exports that hooks.hook names (unless hooks=0), once the game's executables are
-   loaded and their symbols read (kernel_load_symbols), before the JIT starts */
+/* hooks the functions the game exports that hooks.hook names, and those of the game's builds that the address hooks
+   of src/nx/patches/ name (unless hooks=0), once the game's executables are loaded and their symbols read
+   (kernel_load_symbols), before the JIT starts */
 void hook_install(void);
 /* whether the module calls the function of symbol name through its dispatch slot: its route list (main.h's g_routes)
    names it, or the module has no list (it routes every function it exports) or routes every call (--hook-direct-calls).
@@ -158,6 +167,13 @@ void hook_restore(u64 addr, u64 size);
 /* the recompiled code of the function at addr when it is hooked, for a handler that hands a case back to it with the
    CPU as the function's call left it; NULL when addr isn't hooked */
 GuestFn hook_original(u64 addr);
+/* where the hook of symbol (a symbol, or an address hook's key as hookgen writes it, BUILDID:OFFSET) was installed:
+   the function's guest address, the first one for a symbol several modules export; 0 when it wasn't */
+u64 hook_site(const char* symbol);
+/* runs the hooked function at addr's own code, with the CPU as the call to it left it, until it returns to the call's
+   return address (x30) with the call's stack, through the dispatch loop when its code leaves for code compiled apart:
+   for a handler that does its work around the function's, as the function's own code then sees every call */
+void hook_run_original(CPU* c, u64 addr);
 
 /* the float arguments and results of the generated adapters: lane 0 of a vector register, the guest's bytes */
 static inline f32 hook_f32(const CPU* c, int r) {
@@ -168,6 +184,21 @@ static inline f32 hook_f32(const CPU* c, int r) {
 }
 static inline f64 hook_f64(const CPU* c, int r) {
     u64 bits = SNX_VD(c->v[r], 0);
+    f64 f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+/* an argument past x7 or v7: the 8-byte stack slot slot from the caller's sp, little-endian, a float in its low
+   bytes */
+static inline u64 hook_stack_u64(const CPU* c, int slot) { return snx_ld_le64(c->mem + c->x[31] + 8 * (u64)slot); }
+static inline f32 hook_stack_f32(const CPU* c, int slot) {
+    u32 bits = snx_ld_le32(c->mem + c->x[31] + 8 * (u64)slot);
+    f32 f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+static inline f64 hook_stack_f64(const CPU* c, int slot) {
+    u64 bits = hook_stack_u64(c, slot);
     f64 f;
     memcpy(&f, &bits, sizeof f);
     return f;

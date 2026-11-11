@@ -25,12 +25,6 @@ char* snx_strdup(const char* s);
 char* snx_format(const char* fmt, ...);
 /* 1 when text ends with ending, ASCII letters of either case alike (a file's extension) */
 int snx_ends_with_nocase(const char* text, const char* ending);
-/* a shared library (a DLL on Windows, its UTF-8 path widened) loaded with its symbols bound now and kept to itself
-   (RTLD_NOW | RTLD_LOCAL); NULL with "cannot load PATH: reason" in error when it can't be */
-void* snx_library_open(const char* path, char* error, size_t error_size);
-/* a symbol of a library snx_library_open loaded, NULL when it has none of that name */
-void* snx_library_symbol(void* library, const char* name);
-void snx_library_close(void* library);
 /* a path's / turned into \ on Windows, the separator its system shows (C:\Users\...); nothing elsewhere */
 void snx_path_native(char* path);
 /* the room of a path made in a caller's buffer: Linux's PATH_MAX, past what Windows takes without its long paths */
@@ -67,6 +61,8 @@ char* snx_game_folder(const char* repo, const char* outdir, const char* argv0, c
 int snx_parse_seconds(const char* text, double* seconds);
 /* whether path is a full one, from a root (a drive's or a share's on Windows), not one relative to a working folder */
 int snx_path_is_full(const char* path);
+/* the running program's full path, as the system tells it (/proc/self/exe on Linux, KERN_PROC_PATHNAME on FreeBSD),
+   else argv0 found on PATH; NULL when neither says it (argv0 NULL). The caller's to free */
 char* snx_executable(const char* argv0);
 int snx_is_file(const char* path);
 int snx_is_dir(const char* path);
@@ -74,7 +70,15 @@ int snx_is_link(const char* path);
 /* Any existing directory entry, including dangling symlinks and special files. */
 int snx_path_exists(const char* path);
 int snx_mkdirs(const char* path);
+/* path and everything in it removed: refused, said, with nothing removed, when a disk or another folder is mounted at
+   or inside it (snx_mount_within), whose files would go with it */
 int snx_remove_tree(const char* path);
+/* the first mount point that is root or inside it in mountinfo, a /proc/self/mountinfo's text (its fifth field, \040
+   and the other escapes read), owned, else NULL. root absolute, without a trailing separator */
+char* snx_mount_in(const char* mountinfo, const char* root);
+/* the first mount point at or inside path on this system, a disk or a folder mounted there (a bind mount), owned, else
+   NULL. Linux and Android read /proc/self/mountinfo, macOS and FreeBSD getmntinfo; Windows has none of them */
+char* snx_mount_within(const char* path);
 /* the folder at path taken away when it is empty, and only then (0); nonzero, and nothing touched, when it is not */
 int snx_remove_empty_dir(const char* path);
 int snx_copy_file(const char* src, const char* dst);
@@ -95,12 +99,48 @@ int snx_symlink(const char* target, const char* link);
    MoltenVK beside it (a game's runtime copy), the app bundle's Frameworks, or the framework in an iOS app. NULL
    elsewhere, and when its folders have none (the system's loader, which the app's own bundle finds by itself) */
 char* snx_vulkan_driver(const char* program);
-/* put the Vulkan driver program carries in folder, beside the program a game runs there: its copy of the runtime is
-   outside the app's bundle, where neither SDL's search nor a system's loader reaches the library. 0, or 1 with the
+/* the KosmicKrisp ICD JSON that a program's folders carry, beside the driver and the Vulkan loader it names (an app
+   built with SNX_KOSMICKRISP, or a game's runtime copy of it). NULL when it carries none */
+char* snx_vulkan_kosmickrisp_icd(const char* program);
+/* the Vulkan driver a macOS run picks (the vulkan_driver setting of a game): the library to load, and the ICD JSON
+   when the Vulkan loader must choose the driver for it */
+typedef struct {
+    char* library;    /* the library to load: the driver's, or the loader's that takes icd; NULL for the system's */
+    char* icd;        /* the ICD JSON for the loader (VK_DRIVER_FILES), NULL when library is the driver itself */
+    const char* name; /* "MoltenVK", "KosmicKrisp", or "the system's", for the log */
+    int instead;      /* 1 when it plays in place of the driver asked for, which the Mac has not */
+} SnxVulkanDriver;
+/* where a pick's files are looked for: this system's folders (snx_vulkan_driver_choose), or a test's */
+typedef struct {
+    const char* program;        /* beside it and in its app's Frameworks: what the app carries; NULL for none */
+    const char* prefixes[2];    /* each with lib/ and share/vulkan/icd.d: Homebrew's /opt/homebrew, /usr/local */
+    const char* sdks;           /* the folder of the LunarG Vulkan SDKs, $HOME/VulkanSDK; NULL for none */
+    const char* no_kosmickrisp; /* why KosmicKrisp cannot run on this system, NULL where it can */
+    const char* system_driver;  /* the driver every run takes on a system that is not a Mac's, which the setting does
+                                   not change, as the log names it; NULL on a Mac */
+    const char* driver_files;   /* the Vulkan loader's variable that names a driver, as NAME=value (VK_DRIVER_FILES,
+                                   else VK_ICD_FILENAMES); NULL where the environment names none */
+} SnxVulkanPlaces;
+/* The pick's files, found in at's folders. auto is the driver the environment names (driver_files) through the Vulkan
+   loader, else KosmicKrisp where the Mac has it and can run it (the program's, else an installed one), else the
+   MoltenVK the program's folders carry, else the system's loader; moltenvk and kosmickrisp are that one driver,
+   carried or installed on the Mac. 1 with the driver in out and reason naming it and why, for the log; where the Mac
+   has not the one asked for, auto's plays instead, with instead set and reason saying why and what plays; on another
+   system, the system's driver, which moltenvk and kosmickrisp also take, said as for a driver the Mac has not, and
+   auto said nothing of. 0 for a value that is no driver, with the reason */
+int snx_vulkan_driver_find(const SnxVulkanPlaces* at, const char* pick, SnxVulkanDriver* out, char* reason,
+                           size_t reason_size);
+/* 1 where KosmicKrisp runs on a Mac whose kernel is darwin (uname's release: 25.0.0 is macOS 26), else 0 with why */
+int snx_vulkan_kosmickrisp_runs(const char* darwin, char* why, size_t why_size);
+/* snx_vulkan_driver_find in this system's folders, for the program that runs */
+int snx_vulkan_driver_choose(const char* program, const char* pick, SnxVulkanDriver* out, char* reason,
+                             size_t reason_size);
+void snx_vulkan_driver_free(SnxVulkanDriver* driver);
+/* put the Vulkan drivers program carries in folder, beside the program a game runs there: its copy of the runtime is
+   outside the app's bundle, where neither SDL's search nor a system's loader reaches the libraries. 0, or 1 with the
    reason said. Nothing to do, and 0, where the system's loader serves or the program carries none */
 int snx_deploy_vulkan_driver(const char* program, const char* folder);
 int snx_path_within(const char* path, const char* parent);
-int snx_replace(const char* src, const char* dst);
 int snx_list_dir(const char* path, char*** names, size_t* count);
 void snx_free_strings(char** strings, size_t count);
 unsigned char* snx_read_file(const char* path, size_t* size);
@@ -111,6 +151,14 @@ int snx_file_has_record(const char* path, const void* magic, size_t magic_size, 
                         int (*accept)(const unsigned char* record, const void* context), const void* context);
 int snx_write_file(const char* path, const void* data, size_t size);
 int snx_write_changed(const char* path, const void* data, size_t size);
+/* The orders of the 4 bytes of a pixel that snx_ppm_write reads: R, G, B and one it skips; B, G, R and one skipped; or
+   a 32-bit word in the host's order with red in its low byte, then green and blue */
+enum { SNX_PPM_RGBA, SNX_PPM_BGRA, SNX_PPM_WORD };
+/* A binary PPM (P6) of width by height pixels into f. The first pixel is at pixels, the next one in a row pixel_step
+   bytes on, and the next row row_step bytes on (a step can be negative, as a rotated read takes). 0, or -1 when a
+   write fails */
+int snx_ppm_write(FILE* f, uint32_t width, uint32_t height, const unsigned char* pixels, ptrdiff_t pixel_step,
+                  ptrdiff_t row_step, int order);
 char* snx_temp_dir(const char* parent);
 /* the system's folder for temporary files: TMPDIR, else /tmp; on Windows GetTempPath's */
 char* snx_temp_root(void);
@@ -177,7 +225,7 @@ extern const SnxGameFile snx_game_files[SNX_GAME_FILES];
    work/ in the data folder stays, a line on stdout saying so */
 char* snx_work_dir(const char* data_dir);
 /* recompiled/ of a data folder, where the drivers make its games. An older version made them in games/, which stays
-   and is still run from until the player moves it (docs/DEPRECATIONS.md): snx_recompiled_game is game name's folder,
+   and is still run from until the player moves it (docs/user/deprecations.md): snx_recompiled_game is game name's folder,
    recompiled/<name>, else games/<name> when only that one is there; snx_recompiled_left says on stderr that games/ is
    still there */
 char* snx_recompiled_dir(const char* data_dir);
@@ -194,7 +242,7 @@ char* snx_portable_dir(const char* program_dir);
 char* snx_checkout(const char* checkout, const char* build, const char* program_dir);
 /* What an older version kept in the checkout of a build tree's program, its data folder then: games/, work/, the
    keys and scarletnx-gnuabi's sysroot, linux/. snx_checkout_now names where this one keeps each for the data folder data; snx_checkout_left says so on
-   stderr for each still there. Nothing is moved: the player does that (docs/DEPRECATIONS.md) */
+   stderr for each still there. Nothing is moved: the player does that (docs/user/deprecations.md) */
 #define SNX_CHECKOUT_FILES 5
 extern const char* const snx_checkout_files[SNX_CHECKOUT_FILES];
 char* snx_checkout_now(const char* data, int file);
@@ -225,12 +273,8 @@ unsigned snx_cpu_count(void);
    system says them, else the processors, capped at 75% of that (a reserve of one whole core, or a quarter), so a
    part of the computer stays free; at least 1, never more than snx_cpu_count() */
 unsigned snx_build_threads(void);
-/* seconds on a monotonic clock, for durations */
+/* plat_ns in seconds, for durations */
 double snx_seconds(void);
-/* Address space for code the process writes and then runs: reserved without access, then given access in whole pages.
-   snx_vm_protect commits the pages it makes accessible and decommits them with SNX_VM_NONE on Windows. 0 or -1 */
-enum { SNX_VM_NONE, SNX_VM_READ, SNX_VM_READ_WRITE, SNX_VM_READ_EXECUTE };
-size_t snx_vm_page_size(void);
 /* A run that cannot be killed (the driver on a thread of the app, where an app may start no process) is stopped by
    asking: the player's abort sets this, and the long loops (the recompiler's units) end early once it is set */
 void snx_abort_request(int on);
@@ -240,6 +284,15 @@ int snx_abort_requested(void);
 SnxU64 snx_footprint(void);
 /* the processor time this process has used, every thread's together, in ns; 0 where the system does not tell */
 SnxU64 snx_process_cpu_ns(void);
+#define SNX_DEBUGGER_NAME 32 /* a debugger's name, as snx_debugger gives it, with its NUL */
+/* the debugger tracing this process now: 1 with its name into name (size bytes), ? where the system says one does but
+   not which (Windows, macOS and iOS) or its name can't be read; 0 for none, and where the system does not tell.
+   Linux and Android read /proc/self/status's TracerPid and the tracer's comm, FreeBSD the process's kinfo_proc. Any
+   thread */
+int snx_debugger(char* name, size_t size);
+/* the tracer's process id in the text of a Linux /proc/<pid>/status, its TracerPid line's: 0 for none, and for a text
+   without the line or a number on it */
+long snx_status_tracer(const char* status);
 /* a thread's time on the processors, which any thread of the process reads: snx_thread_clock gives the calling
    thread's clock, never 0, or 0 where the system gives none; snx_thread_cpu_ns the time its thread has run so far, in
    ns, into *ns, and -1 once the thread has ended; snx_thread_clock_close lets go of the clock (a handle on Windows),
@@ -247,13 +300,42 @@ SnxU64 snx_process_cpu_ns(void);
 SnxU64 snx_thread_clock(void);
 int snx_thread_cpu_ns(SnxU64 clock, SnxU64* ns);
 void snx_thread_clock_close(SnxU64 clock);
+/* names the calling thread for the system, which debuggers, crash reports, the system's tools and snx_threads show:
+   Linux and Android keep its first 15 bytes, FreeBSD 19, the others 63 (Windows from 10 1607; earlier ones none) */
+void snx_thread_name(const char* name);
+/* The nice a thread snx_thread_priority_low lowers gets above its own on Linux and Android. Their scheduler shares a
+   busy CPU by weight, 1.25 times less a step of nice (sched_prio_to_weight: 1024 at 0, 110 at 10, 15 at 19): at 10 a
+   game thread at 0 keeps 90% of a CPU it shares with one and is given it first when it wakes, while a pipeline the
+   frame waits on still gets a tenth of it, where at 19 it would crawl at 1.4%. Android's background threads take 10
+   too */
+#define SNX_THREAD_LOW_NICE 10
+/* The calling thread at the system's low priority, where it takes the CPUs only as far as the process's other threads
+   leave them free: on Linux and Android SNX_THREAD_LOW_NICE above the nice it has, 19 at most; on macOS and iOS the
+   utility QoS class; on Windows below normal; on FreeBSD the idle class, which needs root, the idletime group with
+   mac_priority, or security.bsd.unprivileged_idprio=1. 0 when it runs there now; -1 when the system refused it or has
+   none for a thread, with what was asked, the system's reason and the priority the thread runs at instead into why */
+int snx_thread_priority_low(char* why, size_t size);
+/* what snx_thread_priority_low asks of this system, for a log: "nice +10", "the utility QoS class"... */
+const char* snx_thread_priority_low_name(void);
+/* one of the process's threads, as snx_threads reads it */
+typedef struct {
+    /* the system's id for it, with its start where the system gives an ended thread's id to a new one (Linux,
+       Android, Windows), so no later thread of the run has it; FreeBSD's alone */
+    SnxU64 id;
+    SnxU64 cpu_ns; /* its time on the processors so far */
+    char name[64]; /* its name for the system, "" for none */
+} SnxThreadInfo;
+/* the process's threads, into out up to max of them: how many the system listed (more than max when some did not
+   fit), or -1 where it lists none. Linux and Android count the time in the system's ticks (10 ms), FreeBSD in
+   microseconds, the others finer. Any thread; it reads a file for each thread on Linux and Android */
+int snx_threads(SnxThreadInfo* out, int max);
 /* the memory the system can still give this process, in bytes, into *bytes: what iOS lets the app take before it ends
-   it, the memory available on Linux and Android (MemAvailable), on macOS (free, inactive and purgeable pages) and on
-   Windows (available physical memory); whether the system told it */
+   it, the memory available on Linux and Android (MemAvailable), on macOS (free, inactive and purgeable pages), on
+   FreeBSD (free and inactive pages) and on Windows (available physical memory); whether the system told it */
 int snx_memory_available(SnxU64* bytes);
-void* snx_vm_reserve(size_t size); /* NULL when the system refuses */
-int snx_vm_protect(void* p, size_t size, int access);
-void snx_vm_release(void* p, size_t size);
+/* the machine's physical memory, in bytes, into *bytes: what the system counts as installed (sysconf's _SC_PHYS_PAGES
+   on Linux, Android, FreeBSD, macOS and iOS, GlobalMemoryStatusEx on Windows); whether the system told it */
+int snx_memory_total(SnxU64* bytes);
 /* Makes instructions written to [p, p + size) visible to instruction fetch, once the pages are executable. Another
    core needs nothing more when the pages were never executable before: it cannot hold old instructions for them */
 void snx_vm_flush_code(void* p, size_t size);
@@ -266,6 +348,8 @@ char* snx_find_tool(const char* name);
 /* argv is NULL terminated. No shell. Captured output is heap-owned by caller.
    home isolates HOME/USERPROFILE and removes XDG_CONFIG_HOME in the child. */
 int snx_run(const char* const* argv, const char* cwd, const char* home, char** output);
+/* snx_run's, the whole output: snx_run keeps the last megabyte of a long one, a listing needs all of it */
+int snx_run_all(const char* const* argv, const char* cwd, const char* home, char** output);
 /* snx_run calling tick(data) about once a second while the child runs: a long tool can say how far it is */
 int snx_run_ticking(const char* const* argv, const char* cwd, const char* home, char** output, void (*tick)(void*),
                     void* data);
@@ -278,7 +362,7 @@ void snx_set_stage_runner(int (*run)(int argc, char** argv));
 /* As above, but intentional debugger stops do not abort the game. */
 int snx_run_debug_stage(const char* const* argv, const char* cwd, const char* stage);
 FILE* snx_fopen(const char* path, const char* mode);
-/* The launcher's logs, in its state folder (docs/USAGE.md#folders): what it says, a file a day named after this one
+/* The launcher's logs, in its state folder (docs/user/usage.md#folders): what it says, a file a day named after this one
    (gui/log.h's gui_log_console_name; this name the versions before wrote, kept), and a fatal error of it or of a game
    in the other one too */
 #define SNX_CONSOLE_LOG "scarletnx-console.log"
@@ -295,11 +379,15 @@ int snx_log_lines(const char* path, const char* text);
    file's bytes stay free to be read and written by anyone: POSIX's flock, which only other locks see, and on Windows a
    lock of one byte past any end the file reaches */
 int snx_lock_file(const char* path, intptr_t* lock);
+/* The same lock on a file that is there, never made: 0, 1, or -1 with errno, ENOENT when it is not there */
+int snx_lock_existing(const char* path, intptr_t* lock);
 void snx_unlock_file(intptr_t lock);
 /* f to offset from its start, past 2 GiB too (fseek takes a long, 32 bits on Windows); 0, or nonzero */
 int snx_seek(FILE* f, SnxU64 offset);
 /* f's offset from its start, past 2 GiB too; signed, so that -1 can report an error */
 int64_t snx_tell(FILE* f);
+/* f's file cut to size bytes, past 2 GiB too, with nothing of f's own buffered (its writes flushed); 0, or -1 */
+int snx_cut(FILE* f, SnxU64 size);
 
 /* 1 when the n bytes at text are well-formed UTF-8 (no overlong form, surrogate, or code point past U+10FFFF), else 0
    and the first 16 of them in hex into hex ("2a 9c e3", "..." after when there are more), when hex_size is not 0 */
@@ -341,8 +429,13 @@ SnxU64 snx_addon_version(const char* entry);
 enum { SNX_ADDON_NONE, SNX_ADDON_UPDATE, SNX_ADDON_DLC, SNX_ADDON_PROGRAM };
 /* what the title id is to the game: SNX_ADDON_UPDATE for its patch (its ID with 0x800, as the console makes every
    patch's), SNX_ADDON_PROGRAM for another program of its application or that program's patch (snx_program_index),
-   SNX_ADDON_DLC for any other, SNX_ADDON_NONE for the game's own (or 0) */
+   SNX_ADDON_DLC for any other, SNX_ADDON_NONE for the game's own (or 0). A 3DS application's (0x00040000 its ID's high
+   half) has an update, its ID's low half under 0x0004000E, and a DLC, the low half's 28 bits under 0x0004008C, and
+   nothing else: its update's code is the game's own, run by the game's program, which has no other */
 int snx_addon_kind(SnxU64 game, SnxU64 id);
+/* 1 when the update id of game is recompiled into a program of its own, which plays it (a Switch game's); 0 for any
+   other add-on, and for a 3DS game's update, whose code its game's program reads */
+int snx_addon_own_program(SnxU64 game, SnxU64 id);
 /* An application of several programs (a collection whose menu starts each game, nn::oe::ExecuteProgram) numbers them
    from its own ID, as the console does: program i is the application's ID plus i, and that program's patch the
    update's ID plus i. The index is a byte (fs's ProgramIndexMapInfo), 0 the application's own program */

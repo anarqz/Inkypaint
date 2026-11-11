@@ -246,6 +246,26 @@ static Set changed(int env) {
     set_add(&s, SLOT_FPSR);
     return s;
 }
+static Set set_and(Set a, Set b) {
+    a.w[0] &= b.w[0];
+    a.w[1] &= b.w[1];
+    return a;
+}
+static Set gpr_range(unsigned first, unsigned last) {
+    Set s = {0};
+    for (unsigned r = first; r <= last; ++r) set_add(&s, r);
+    return s;
+}
+/* AAPCS64 at a guest call: X0-X18 and X30, NZCV, the vector registers and FPSR may change; X19-X29, SP and FPCR are
+   preserved */
+static Set abi_call_changed(void) {
+    Set s = gpr_range(0, 18);
+    set_add(&s, 30);
+    for (unsigned f = SLOT_FLAGS; f < SLOT_V; ++f) set_add(&s, f);
+    for (unsigned v = SLOT_V; v < SLOT_FPCR; ++v) set_add(&s, v);
+    set_add(&s, SLOT_FPSR);
+    return s;
+}
 
 /* the dirty registers after a block's events, from those before it; with record, what each site stores */
 static Set dirty_through(const Block* block, const Event* events, Site* sites, int record, Set dirty) {
@@ -343,11 +363,21 @@ void ir_summaries_free(SnxIr* ir) {
 
 /* what a site sees and changes: a direct call of a summarized guest function the registers its summary reads or
    writes (changing those it writes), an ENV helper FPCR and FPSR (changing FPSR), any other call or return every
-   register */
+   register. Under abi_contract, a summarized guest call changes only the caller-saved registers: X19-X29, SP and FPCR
+   stay in their host locations. It needs a summary, which a callee that reaches the runtime (an SVC, a poll, MSR
+   FPCR's hook, an indirect call) has none of: the runtime may change every register, callee-saved ones too */
 static void site_sets(const SnxIr* ir, LLVMValueRef inst, Set* see, Set* change) {
     if (LLVMIsACallInst(inst) && LLVMGetTailCallKind(inst) != LLVMTailCallKindMustTail) {
         LLVMValueRef callee = LLVMGetCalledValue(inst);
         const Summary* summary = callee && LLVMIsAFunction(callee) ? summary_of(ir, callee) : NULL;
+        if (ir->abi_contract && summary) {
+            /* the caller-saved registers the callee writes are reloaded, and the reload may take the caller's value
+               (a way through the callee that does not write one), so the call stores them too */
+            *change = set_and(summary->writes, abi_call_changed());
+            see->w[0] = summary->reads.w[0] | change->w[0];
+            see->w[1] = summary->reads.w[1] | change->w[1];
+            return;
+        }
         if (summary) {
             see->w[0] = summary->reads.w[0] | summary->writes.w[0];
             see->w[1] = summary->reads.w[1] | summary->writes.w[1];
@@ -360,6 +390,8 @@ static void site_sets(const SnxIr* ir, LLVMValueRef inst, Set* see, Set* change)
             return;
         }
     }
+    /* a return keeps every register it wrote visible: the runtime may look at the CPU structure as soon as the code
+       returns to it, and the top-level caller is not a translated function that keeps the callee-saved ones itself */
     *see = seen(0);
     *change = changed(0);
 }
@@ -652,17 +684,55 @@ done:
    starts with PHIs (the FP fast paths' joins) keeps its stores: its edges are left as they are. 0, or -1 out of
    memory */
 static int edge_stores(SnxIr* ir, LLVMValueRef fn, LLVMBuilderRef b, const Block* blocks, size_t nblocks,
-                       const Event* events, Site* sites, LLVMValueRef* local) {
-    Set* out = (Set*)malloc((nblocks ? nblocks : 1) * sizeof(*out));
-    size_t i, e, p;
+                       const BlockKey* keys, const Event* events, Site* sites, LLVMValueRef* local) {
+    typedef struct {
+        size_t block, successor;
+    } Incoming;
+    size_t edges = 0;
+    for (size_t i = 0; i < nblocks; ++i) {
+        LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[i].block);
+        unsigned n = term ? LLVMGetNumSuccessors(term) : 0;
+        if (n > SIZE_MAX - edges) return -1;
+        edges += n;
+    }
+    if (nblocks > (SIZE_MAX - sizeof(size_t)) / (sizeof(Set) + 2 * sizeof(size_t))) return -1;
+    size_t bytes = nblocks * (sizeof(Set) + 2 * sizeof(size_t)) + sizeof(size_t);
+    if (edges > (SIZE_MAX - bytes) / sizeof(Incoming)) return -1;
+    /* One owner for the outgoing sets and a stable index of incoming edges. Each original successor keeps its
+       source/block order, including duplicate switch edges. A split changes that edge alone, so other targets'
+       lists remain valid. Scanning every block for every dirty register was quadratic on large FP functions. */
+    Set* out = (Set*)calloc(1, bytes + edges * sizeof(Incoming));
     if (!out) return -1;
-    for (i = 0; i < nblocks; ++i) out[i] = dirty_through(&blocks[i], events, sites, 0, blocks[i].dirty_in);
-    for (i = 1; i < nblocks; ++i) {
+    size_t* first = (size_t*)(out + nblocks);
+    size_t* fill = first + nblocks + 1;
+    Incoming* incoming = (Incoming*)(fill + nblocks);
+    for (size_t i = 0; i < nblocks; ++i) {
+        LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[i].block);
+        unsigned n = term ? LLVMGetNumSuccessors(term) : 0;
+        for (unsigned j = 0; j < n; ++j) {
+            size_t target = block_index(keys, nblocks, LLVMGetSuccessor(term, j));
+            if (target < nblocks) ++first[target + 1];
+        }
+    }
+    for (size_t i = 0; i < nblocks; ++i) {
+        first[i + 1] += first[i];
+        fill[i] = first[i];
+    }
+    for (size_t i = 0; i < nblocks; ++i) {
+        LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[i].block);
+        unsigned n = term ? LLVMGetNumSuccessors(term) : 0;
+        for (unsigned j = 0; j < n; ++j) {
+            size_t target = block_index(keys, nblocks, LLVMGetSuccessor(term, j));
+            if (target < nblocks) incoming[fill[target]++] = (Incoming){i, j};
+        }
+    }
+    for (size_t i = 0; i < nblocks; ++i) out[i] = dirty_through(&blocks[i], events, sites, 0, blocks[i].dirty_in);
+    for (size_t i = 1; i < nblocks; ++i) {
         Set written = {{0, 0}}, moved = {{0, 0}};
         size_t site = (size_t)-1;
-        LLVMValueRef first = LLVMGetFirstInstruction(blocks[i].block);
-        if (first && LLVMIsAPHINode(first)) continue;
-        for (e = blocks[i].first; e < blocks[i].first + blocks[i].count; ++e) {
+        LLVMValueRef first_inst = LLVMGetFirstInstruction(blocks[i].block);
+        if (first_inst && LLVMIsAPHINode(first_inst)) continue;
+        for (size_t e = blocks[i].first; e < blocks[i].first + blocks[i].count; ++e) {
             if (events[e].kind == WRITE || events[e].kind == PART) set_add(&written, events[e].index);
             if (events[e].kind == SITE) {
                 site = events[e].index;
@@ -672,43 +742,38 @@ static int edge_stores(SnxIr* ir, LLVMValueRef fn, LLVMBuilderRef b, const Block
         if (site == (size_t)-1) continue;
         for (unsigned slot = 0; slot < SLOTS; ++slot) {
             if (!local[slot] || !set_has(&sites[site].dirty, slot) || set_has(&written, slot)) continue;
-            for (p = 0; p < nblocks; ++p) {
-                LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[p].block);
-                unsigned n = term ? LLVMGetNumSuccessors(term) : 0, j;
-                for (j = 0; j < n; ++j)
-                    if (LLVMGetSuccessor(term, j) == blocks[i].block && !set_has(&out[p], slot)) break;
-                if (j < n) break;
-            }
-            if (p < nblocks) set_add(&moved, slot);
+            size_t edge = first[i];
+            for (; edge < first[i + 1]; ++edge)
+                if (!set_has(&out[incoming[edge].block], slot)) break;
+            if (edge < first[i + 1]) set_add(&moved, slot);
         }
         if (!moved.w[0] && !moved.w[1]) continue;
         sites[site].dirty.w[0] &= ~moved.w[0];
         sites[site].dirty.w[1] &= ~moved.w[1];
-        for (p = 0; p < nblocks; ++p) {
+        for (size_t edge = first[i]; edge < first[i + 1]; ++edge) {
+            size_t p = incoming[edge].block;
+            unsigned j = (unsigned)incoming[edge].successor;
             LLVMValueRef term = LLVMGetBasicBlockTerminator(blocks[p].block);
-            unsigned n = term ? LLVMGetNumSuccessors(term) : 0;
+            unsigned n = LLVMGetNumSuccessors(term);
             Set need = {{out[p].w[0] & moved.w[0], out[p].w[1] & moved.w[1]}};
-            if (!need.w[0] && !need.w[1]) continue;
-            for (unsigned j = 0; j < n; ++j) {
-                if (LLVMGetSuccessor(term, j) != blocks[i].block) continue;
-                if (n == 1) {
-                    LLVMPositionBuilderBefore(b, term);
-                } else {
-                    LLVMBasicBlockRef edge = LLVMAppendBasicBlockInContext(ir->ctx, fn, "edge");
-                    LLVMSetSuccessor(term, j, edge);
-                    LLVMPositionBuilderAtEnd(b, edge);
-                    LLVMPositionBuilderBefore(b, LLVMBuildBr(b, blocks[i].block));
-                }
-                for (unsigned slot = 0; slot < SLOTS; ++slot)
-                    if (set_has(&need, slot)) {
-                        copy(ir, b, slot, local[slot], cpu_pointer(ir, b, slot), 1);
-                        if (ir->stats.enabled) {
-                            ++ir->stats.sync_stores;
-                            ++ir->stats.edge_stores;
-                            ir->stats.store_bytes += slot_size(slot);
-                        }
-                    }
+            if ((!need.w[0] && !need.w[1]) || LLVMGetSuccessor(term, j) != blocks[i].block) continue;
+            if (n == 1) {
+                LLVMPositionBuilderBefore(b, term);
+            } else {
+                LLVMBasicBlockRef split = LLVMAppendBasicBlockInContext(ir->ctx, fn, "edge");
+                LLVMSetSuccessor(term, j, split);
+                LLVMPositionBuilderAtEnd(b, split);
+                LLVMPositionBuilderBefore(b, LLVMBuildBr(b, blocks[i].block));
             }
+            for (unsigned slot = 0; slot < SLOTS; ++slot)
+                if (set_has(&need, slot)) {
+                    copy(ir, b, slot, local[slot], cpu_pointer(ir, b, slot), 1);
+                    if (ir->stats.enabled) {
+                        ++ir->stats.sync_stores;
+                        ++ir->stats.edge_stores;
+                        ir->stats.store_bytes += slot_size(slot);
+                    }
+                }
         }
     }
     free(out);
@@ -949,7 +1014,7 @@ void ir_promote_registers(SnxIr* ir, LLVMValueRef fn) {
         if (LLVMGetAlignment(a->inst) > (unsigned)(a->delta ? a->delta & -a->delta : 16))
             LLVMSetAlignment(a->inst, a->delta & -a->delta);
     }
-    if (edge_stores(ir, fn, b, blocks, nblocks, events, sites, local)) {
+    if (edge_stores(ir, fn, b, blocks, nblocks, keys, events, sites, local)) {
         LLVMDisposeBuilder(b);
         goto done;
     }

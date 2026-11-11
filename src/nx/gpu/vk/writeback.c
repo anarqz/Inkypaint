@@ -15,6 +15,13 @@ void vk_result_begin(void) { t_result_depth++; }
 void vk_result_end(void) { t_result_depth--; }
 int vk_result_landing(void) { return t_result_depth != 0; }
 
+/* temporary writeback cost diagnosis: bytes compared (memcmp) vs bytes actually changed and written back */
+static u64 g_wb_cmp_bytes, g_wb_chg_bytes;
+void vk_writeback_diag(u64* cmp, u64* chg) {
+    *cmp = g_wb_cmp_bytes;
+    *chg = g_wb_chg_bytes;
+}
+
 /* whether [p, p + n) overlaps the guest's address space, where pages the GPU holds fault when read. From AS_BASE:
    under NCE g_mem is 0, and on Android what lies below the moved layout is the app's own (mem.c) */
 static int in_guest(const u8* p, u32 n) {
@@ -50,6 +57,7 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
     int begun = 0, changed = 0;
     if (!size) return;
     if (in_guest(res, size) || in_guest(org, size)) fatal("vulkan: a storage result compared in guest memory");
+    g_wb_cmp_bytes += size;
     for (u32 i = 0; i < size;) {
         u32 end = size - i < 1024 ? size - i : 1024;
         end += i;
@@ -96,6 +104,7 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
                 if (take == ~0ull) {
                     if (we != k) { /* not where the pending run ends: it is written, and a new one starts */
                         if (we != ws) {
+                            g_wb_chg_bytes += we - ws;
                             if (dst)
                                 memcpy(dst + ws, res + ws, we - ws);
                             else
@@ -112,6 +121,7 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
                 if (res[b] == org[b] || cur[b] != org[b]) continue;
                 if (we != b) { /* not where the pending run ends: it is written, and a new one starts */
                     if (we != ws) {
+                        g_wb_chg_bytes += we - ws;
                         if (dst)
                             memcpy(dst + ws, res + ws, we - ws);
                         else
@@ -127,6 +137,7 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
     }
     if (run && run_to) run(user, run_from, run_to);
     if (we != ws) {
+        g_wb_chg_bytes += we - ws;
         if (dst)
             memcpy(dst + ws, res + ws, we - ws);
         else
@@ -138,4 +149,42 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
 }
 void vk_write_changed(u64 addr, const u8* res, const u8* org, u32 size) {
     vk_write_changed_runs(addr, res, org, size, NULL, NULL);
+}
+
+u32 vk_write_runs(u64 addr, const u8* res, const VkRun* runs, u32 n, u32 since) {
+    u32 conflicts = 0;
+    if (!n) return 0;
+    if (in_guest(res, runs[n - 1].to)) fatal("vulkan: a storage result landed from guest memory");
+    /* first, before any of them writes a page: the runs the CPU wrote over since the shader's input was taken. On
+       the console the GPU's store and the CPU's both reached memory, in an order the program left open; here the
+       GPU's bytes land last. A run of bytes the CPU wrote and the shader did not is not touched */
+    if (since)
+        for (u32 i = 0; i < n; i++) {
+            const u8* host = gmem_host(addr + runs[i].from, runs[i].to - runs[i].from);
+            conflicts += host && vk_written_since(host, runs[i].to - runs[i].from, since) > 0;
+        }
+    vk_result_begin();
+    for (u32 i = 0; i < n; i++) {
+        u64 a = addr + runs[i].from, len = runs[i].to - runs[i].from;
+        vk_rt_before_write(a, len);
+        u8* dst = gmem_ptr(a, len);
+        if (dst)
+            memcpy(dst, res + runs[i].from, len);
+        else
+            gmem_write(a, res + runs[i].from, len);
+    }
+    /* other GPU virtual addresses can alias these guest pages: stamped once for each run of pages written. The runs
+       are sorted and apart, and nothing here changes them: a landing inside this one rewrote them once, and a run that
+       ended before it began was a stamp of 2^64 bytes, a walk of minutes under vk_lock (cmd.c's land_through) */
+    for (u32 i = 0; i < n; i++)
+        if (runs[i].to < runs[i].from || (i && runs[i].from < runs[i - 1].to))
+            fatal("vulkan: a storage result's write runs changed while they landed (run %u: %u to %u)", i, runs[i].from,
+                  runs[i].to);
+    for (u32 i = 0; i < n;) {
+        u64 a = addr + runs[i].from, b = addr + runs[i].to;
+        for (i++; i < n && ((addr + runs[i].from) >> 12) <= ((b - 1) >> 12) + 1; i++) b = addr + runs[i].to;
+        gpu_mem_written_shader(a, b - a);
+    }
+    vk_result_end();
+    return conflicts;
 }

@@ -35,7 +35,7 @@ layout(push_constant) uniform Params {
     uint to_bl;     /* nonzero: linear rows to block linear */
     uint sanitize;  /* 0 unchanged, 1 binary16, 2 binary32, 3 B10G11R11 unsigned float */
     uint linear_input; /* sanitize a pitch-linear upload without deswizzling */
-    uint gob_switch2;  /* 1: Switch 2's GOB order, offset bits 5 and 6 swapped */
+    uint native;       /* nonzero: an Ounce game's GOB, bits 5 and 6 of a byte's offset swapped (blocklinear.h) */
     uvec4 tail_mask; /* valid bytes of the last run, all bits set for whole runs */
 };
 

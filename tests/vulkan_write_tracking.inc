@@ -9,6 +9,9 @@
    - a write after a draw recorded its upload and before its submission
    - the runtime's own writes: a system call's, a decommit's, a GPU engine's, a landing's
    - a range the GPU owns (memory traps) written by the CPU in the middle of an epoch
+   - a render target's write-back and freshness over pages a scan reports written at every scan (hot pages)
+   - what the caches check by contents where the tracking answers for them: a texture over several pieces of guest
+     memory, a buffer rewritten with its own bytes, a pending result's original bytes
    Each case runs in a 4 MiB leaf of the tracking's table of its own. SNX_TEST_WW_ONLY=1 runs them alone */
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -218,6 +221,7 @@ static int check_wt_shared(void) {
 static struct {
     u32 hold, held, stop, writes; /* atomic */
     u64 race_cpu;
+    u32 race_pages; /* the writer's pages from race_cpu on */
     u8 seen[WT_RACE_PAGES * 0x1000];
 } g_wt;
 static void wt_writer(void* arg) {
@@ -233,7 +237,7 @@ static void wt_writer(void* arg) {
         }
         x ^= x << 13, x ^= x >> 17, x ^= x << 5;
         u32 n = __atomic_add_fetch(&g_wt.writes, 1, __ATOMIC_RELAXED);
-        snx_st_le32(GP(g_wt.race_cpu) + (u64)(x % WT_RACE_PAGES) * 0x1000 + (x >> 20) % 1024 * 4, n);
+        snx_st_le32(GP(g_wt.race_cpu) + (u64)(x % g_wt.race_pages) * 0x1000 + (x >> 20) % 1024 * 4, n);
     }
 }
 static int check_wt_concurrent(void) {
@@ -253,6 +257,7 @@ static int check_wt_concurrent(void) {
     memcpy(g_wt.seen, GP(cpu), size);
     vk_unlock();
     g_wt.race_cpu = cpu;
+    g_wt.race_pages = WT_RACE_PAGES;
     __atomic_store_n(&g_wt.stop, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_wt.hold, 0, __ATOMIC_RELEASE);
     CHECK(plat_thread(wt_writer, NULL, 0) == 0);
@@ -629,11 +634,602 @@ static int check_wt_hot_page(void) {
     return 0;
 }
 
+/* Hot pages (write_tracking_hot=1, vulkan_write_tracking_hot): a page the scans found written in a row stays writable
+   and reads as written at each scan, and a render target protects its hot pages again before each baseline
+   (vk_ww_cool). The cases below fail without that step, each for one way a target meets a hot page: under two
+   targets, at the target's own baseline, through another address, with the CPU writing beside the GPU in one frame,
+   and going hot in the draw's own take-in. Without hot pages they hold as well: a scan reports only what was written */
+
+/* n epochs, each with a check's scan of [cpu, cpu + size) */
+static void wt_scans(u64 cpu, u64 size, int n) {
+    for (int i = 0; i < n; i++) {
+        g_renderer->mem_may_have_changed();
+        vk_lock();
+        (void)vk_written_since(GP(cpu), size, 0);
+        vk_unlock();
+    }
+}
+/* pages[0..n) of the memory at cpu written in each of epochs epochs, all of a page byte v + the epoch, and scanned
+   over [cpu, cpu + size): hot after the second */
+static void wt_heat(u64 cpu, u64 size, const u32* pages, int n, u8 v, int epochs) {
+    for (int e = 0; e < epochs; e++) {
+        for (int i = 0; i < n; i++) memset(GP(cpu + (u64)pages[i] * 0x1000), v + e, 0x1000);
+        wt_scans(cpu, size, 1);
+    }
+}
+#define WT_BLUE (-1) /* a page of blue pixels (rt_clear's) */
+#define WT_RED  (-2)
+#define WT_KEPT (-3) /* the page as it was before the write-back: the CPU's bytes */
+/* each of the pages pages at cpu as want has it (WT_BLUE, WT_RED, WT_KEPT against kept, or every byte that value): 1
+   when they all are, else each one that isn't on stderr under what (none when what is NULL) */
+static int wt_expect(const char* what, u64 cpu, u32 pages, const int* want, const u8* kept) {
+    static const u8 red[4] = {255, 0, 0, 255};
+    int ok = 1;
+    for (u32 pg = 0; pg < pages; pg++) {
+        const u8* p = GP(cpu + (u64)pg * 0x1000);
+        int good;
+        if (want[pg] == WT_BLUE)
+            good = all_blue(p, 0x1000);
+        else if (want[pg] == WT_RED) {
+            good = 1;
+            for (u32 i = 0; i < 0x1000 && good; i += 4) good = !memcmp(p + i, red, 4);
+        } else if (want[pg] == WT_KEPT)
+            good = !memcmp(p, kept + (u64)pg * 0x1000, 0x1000);
+        else
+            good = all_bytes(p, 0x1000, (u8)want[pg]);
+        if (good) continue;
+        ok = 0;
+        if (!what) continue;
+        if (want[pg] >= 0)
+            fprintf(stderr, "%s: page %u should be all %02x, and starts %02x %02x %02x %02x\n", what, pg, want[pg],
+                    p[0], p[1], p[2], p[3]);
+        else
+            fprintf(stderr, "%s: page %u should be %s, and starts %02x %02x %02x %02x\n", what, pg,
+                    want[pg] == WT_BLUE  ? "blue (00 00 ff ff)"
+                    : want[pg] == WT_RED ? "red (ff 00 00 ff)"
+                                         : "the CPU's bytes it held before the write-back",
+                    p[0], p[1], p[2], p[3]);
+    }
+    return ok;
+}
+/* the rows [y0, y1) of the target at gva cleared blue: a draw over part of it, its first baseline of the present kept */
+static void rt_clear_rows(GpuChannel* ch, u64 gva, u32 w, u32 h, u32 y0, u32 y1) {
+    u32* r = ch->r3d;
+    r[0x43E] |= 0x100; /* the clear limited to viewport 0's scissor */
+    r[0x380] = 1;
+    r[0x381] = w << 16;
+    r[0x382] = y0 | y1 << 16;
+    rt_clear(ch, gva, w, h, 0, 1);
+    r[0x43E] &= ~0x100u;
+    r[0x380] = 0;
+}
+
+/* Two targets over hot pages, one over part of the other (A over pages [0, 16), B over [8, 24)), each drawn after
+   the pages went hot, B after the CPU wrote one of A's pages again: each write-back keeps the GPU's pixels but on the
+   pages the CPU wrote after that target's baseline, and B's cooling of the pages they share is no write to A */
+static int check_wt_hot_rt_overlap(void) {
+    const u64 cpu = WT_CPU + 11 * WT_LEAF, ga = WT_GVA + 0xA000000, gb = ga + 0x8000, size = 0x18000;
+    const u32 hot[3] = {3, 12, 20}, again = 5; /* A's alone, both's, B's alone; and A's, after A's draw */
+    int want[24];
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    CHECK(mem_map(cpu, size, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(ga, cpu, size);
+    memset(GP(cpu), 0x11, size);
+    vk_lock();
+    int tracking = wt_tracking(cpu);
+    vk_unlock();
+    if (!tracking) {
+        printf("skip: two targets over hot pages need write tracking\n");
+        CHECK(mem_unmap(cpu, size) == 0);
+        free(ch);
+        return 0;
+    }
+    wt_heat(cpu, size, hot, 3, 0x20, 8);
+    rt_clear(ch, ga, 128, 128, 0, 0);
+    wt_heat(cpu, size, &again, 1, 0x55, 3); /* after A's baseline: A keeps the last of them, 0x57 */
+    rt_clear(ch, gb, 128, 128, 0, 1);
+    wt_scans(cpu, size, 2);
+    memset(GP(cpu + 22 * 0x1000), 0x77, 0x1000); /* after B's baseline: B keeps it */
+    g_renderer->mem_may_have_changed();
+    g_renderer->rt_flush(gb);
+    g_renderer->rt_flush(ga);
+    guest_done(cpu, size);
+    for (u32 pg = 0; pg < 24; pg++) want[pg] = pg < 8 ? WT_RED : WT_BLUE;
+    want[again] = 0x57;
+    want[22] = 0x77;
+    int ok = wt_expect("hot pages under two targets", cpu, 24, want, NULL);
+    CHECK(mem_unmap(cpu, size) == 0);
+    free(ch);
+    CHECK(ok);
+    puts("write tracking: two targets over hot pages, one over part of the other, keep their pixels at their "
+         "write-backs");
+    return 0;
+}
+
+/* The target's own baseline makes a page hot: the CPU wrote it in the epoch before, reported once, and again in the
+   epoch of the draw, so the draw's own scan of the target reports it a second time in a row. The pages are cooled
+   after that scan, or the page reads as written at every scan after the draw: the target isn't fresh (a texture over
+   it would take memory's old bytes over its pixels, and it could go while it holds pixels memory hasn't got) and its
+   write-back keeps the CPU's bytes there. A page hot long before is the same. Checked by the target's freshness two
+   epochs later, then a write the CPU does make, then the write-back */
+static int check_wt_hot_rt_fresh(void) {
+    const u64 cpu = WT_CPU + 12 * WT_LEAF, gva = WT_GVA + 0xB000000, size = 0x10000;
+    const u32 hot = 3, late = 5;
+    int want[16];
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    CHECK(mem_map(cpu, size, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gva, cpu, size);
+    memset(GP(cpu), 0x11, size);
+    vk_lock();
+    int tracking = wt_tracking(cpu);
+    vk_unlock();
+    if (!tracking) {
+        printf("skip: a target's baseline over hot pages needs write tracking\n");
+        CHECK(mem_unmap(cpu, size) == 0);
+        free(ch);
+        return 0;
+    }
+    rt_clear(ch, gva, 128, 128, 0, 0); /* the target, made red */
+    wt_heat(cpu, size, &hot, 1, 0x20, 8);
+    wt_heat(cpu, size, &late, 1, 0x50, 1);
+    memset(GP(cpu + late * 0x1000), 0x51, 0x1000);
+    g_renderer->mem_may_have_changed(); /* the draw's epoch, not scanned yet */
+    rt_clear(ch, gva, 128, 128, 0, 1);
+    wt_scans(cpu, size, 2);
+    vk_lock();
+    Surf* s = vk_rt_find(gva);
+    int fresh = s && vk_rt_drawn_fresh(s);
+    vk_unlock();
+    memset(GP(cpu + 0x8000), 0x77, 0x1000);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    s = vk_rt_find(gva);
+    int stale = s && !vk_rt_drawn_fresh(s);
+    vk_unlock();
+    g_renderer->rt_flush(gva);
+    guest_done(cpu, size);
+    for (u32 pg = 0; pg < 16; pg++) want[pg] = WT_BLUE;
+    want[8] = 0x77;
+    int ok = wt_expect("hot pages at a target's baseline", cpu, 16, want, NULL);
+    if (!fresh || !stale)
+        fprintf(stderr,
+                "hot pages at a target's baseline: two epochs after its draw, with nothing written, the target %s; "
+                "after the CPU wrote one of its pages it %s\n",
+                fresh ? "was fresh" : "was not fresh (written since its draw, it said)",
+                stale ? "was not fresh" : "was still fresh");
+    CHECK(mem_unmap(cpu, size) == 0);
+    free(ch);
+    CHECK(ok && fresh && stale);
+    puts("write tracking: a page that went hot at a target's own baseline, or long before, is no write after it");
+    return 0;
+}
+
+/* a target at ga over the memory at over, a page of it hot through the other address through */
+static int wt_hot_alias_way(const char* what, u64 over, u64 through, u64 ga, u64 size) {
+    const u32 hot = 3;
+    int want[16];
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    if (!ch) return 0;
+    gmmu_map(ga, over, size);
+    memset(GP(over), 0x11, size);
+    for (int e = 0; e < 8; e++) { /* written through the other address, scanned as the target's pages are */
+        memset(GP(through + hot * 0x1000), 0x20 + e, 0x1000);
+        wt_scans(over, size, 1);
+    }
+    rt_clear(ch, ga, 128, 128, 0, 1);
+    wt_scans(over, size, 2);
+    memset(GP(over + 0x8000), 0x77, 0x1000);
+    g_renderer->mem_may_have_changed();
+    g_renderer->rt_flush(ga);
+    guest_done(over, size);
+    for (u32 pg = 0; pg < 16; pg++) want[pg] = WT_BLUE;
+    want[8] = 0x77;
+    int ok = wt_expect(what, over, 16, want, NULL);
+    free(ch);
+    return ok;
+}
+/* A view and its source are the same pages (the alias pool), each with its own protection and hot count: a page hot
+   at one address reads as written at the other too (the tracking marks a write at every address), so a target over
+   either cools its pages at the other as well */
+static int check_wt_hot_alias(void) {
+    const u64 src = WT_CPU + 13 * WT_LEAF, view = WT_CPU + 14 * WT_LEAF, size = 0x10000;
+    CHECK(mem_map(src, size, MS_NORMAL, PERM_RW) == 0);
+    vk_lock();
+    int tracking = wt_tracking(src);
+    vk_unlock();
+    if (!tracking || !mem_pool_active() || mem_alias_begin(src, size)) {
+        printf("skip: hot pages at a view's address need write tracking and the alias pool\n");
+        CHECK(mem_unmap(src, size) == 0);
+        return 0;
+    }
+    CHECK(mem_alias_map(view, src, size, MS_NORMAL, PERM_RW) == 0);
+    int one = wt_hot_alias_way("hot pages written through a view, a target over its source", src, view,
+                               WT_GVA + 0xC000000, size);
+    int other = wt_hot_alias_way("hot pages written through the source, a target over its view", view, src,
+                                 WT_GVA + 0xD000000, size);
+    CHECK(mem_alias_unmap(view, size, src) == 0);
+    mem_alias_end(src, size);
+    CHECK(mem_unmap(src, size) == 0);
+    CHECK(one && other);
+    puts("write tracking: a target over a view or its source keeps its pixels over pages hot at the other address");
+    return 0;
+}
+
+/* The CPU and the GPU write the same target's pages in one frame: a game thread writes two of its pages (4 and 5)
+   before the target's draw, through it and after it, while the scans run and a second draw covers part of the target
+   again; four of its pages (2 to 5) went hot before the frame. The write-back keeps the CPU's bytes on the pages it
+   wrote after the draw's baseline and the GPU's pixels on every other, hot before or not. 20 frames */
+static int check_wt_hot_same_frame(void) {
+    const u64 cpu = WT_CPU + 15 * WT_LEAF, gva = WT_GVA + 0xE000000, size = 0x10000;
+    const u32 hot[4] = {2, 3, 4, 5}, frames = 20;
+    u32 failed = 0;
+    int want[16];
+    u8* kept = malloc(size);
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch && kept);
+    CHECK(mem_map(cpu, size, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gva, cpu, size);
+    memset(GP(cpu), 0x11, size);
+    vk_lock();
+    int tracking = wt_tracking(cpu);
+    vk_unlock();
+    if (!tracking) {
+        printf("skip: the CPU and the GPU on one target's hot pages need write tracking\n");
+        CHECK(mem_unmap(cpu, size) == 0);
+        free(ch);
+        free(kept);
+        return 0;
+    }
+    for (u32 pg = 0; pg < 16; pg++) want[pg] = pg == 4 || pg == 5 ? WT_KEPT : WT_BLUE;
+    g_wt.race_cpu = cpu + 4 * 0x1000;
+    g_wt.race_pages = 2;
+    __atomic_store_n(&g_wt.stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_wt.hold, 1, __ATOMIC_RELEASE);
+    CHECK(plat_thread(wt_writer, NULL, 0) == 0);
+    while (!__atomic_load_n(&g_wt.held, __ATOMIC_ACQUIRE)) plat_yield();
+    for (u32 f = 0; f < frames; f++) {
+        wt_heat(cpu, size, hot, 4, 0x20, 4); /* the writer held */
+        u32 from = __atomic_load_n(&g_wt.writes, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_wt.hold, 0, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_wt.writes, __ATOMIC_RELAXED) - from < 16) plat_yield();
+        rt_clear(ch, gva, 128, 128, 0, 1);
+        from = __atomic_load_n(&g_wt.writes, __ATOMIC_RELAXED);
+        for (int k = 0; k < 4; k++) {
+            wt_scans(cpu, size, 1);
+            if (k == 1) rt_clear_rows(ch, gva, 128, 128, 0, 48); /* pages 0 to 5 drawn again */
+        }
+        while (__atomic_load_n(&g_wt.writes, __ATOMIC_RELAXED) - from < 64) plat_yield(); /* both pages, surely */
+        __atomic_store_n(&g_wt.hold, 1, __ATOMIC_RELEASE);
+        while (!__atomic_load_n(&g_wt.held, __ATOMIC_ACQUIRE)) plat_yield();
+        memcpy(kept, GP(cpu), size);
+        g_renderer->mem_may_have_changed();
+        g_renderer->rt_flush(gva);
+        guest_done(cpu, size);
+        if (!wt_expect(failed ? NULL : "the CPU and the GPU on one target's hot pages", cpu, 16, want, kept) &&
+            !failed++)
+            fprintf(stderr, "the CPU and the GPU on one target's hot pages: that was frame %u\n", f);
+    }
+    __atomic_store_n(&g_wt.stop, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_wt.hold, 0, __ATOMIC_RELEASE);
+    plat_sleep_ns(20000000);
+    if (failed)
+        fprintf(stderr, "the CPU and the GPU on one target's hot pages: %u of %u frames wrong\n", failed, frames);
+    CHECK(mem_unmap(cpu, size) == 0);
+    free(ch);
+    free(kept);
+    CHECK(!failed);
+    printf("write tracking: %u frames of the CPU and the GPU on one target's hot pages, each page whose it should be\n",
+           frames);
+    return 0;
+}
+
+/* A page reported once and written again goes hot at the next scan that reports it: when that scan is the target
+   draw's own take-in, only a cool after the take-in protects it again, and a cool before it leaves it hot past the
+   baseline (the target not fresh, nothing written since). The scanner thread scans the leaf at the epoch's start too,
+   and it would make the page hot first: 8 GiB of leaves below the target's, wanted, keep it busy (it scans from the
+   lowest leaf up). 40 draws; with the cool before the take-in 39 of 40 lose their freshness here */
+static int check_wt_hot_rt_take_in(void) {
+    const u64 cpu = WT_CPU + 2100 * WT_LEAF, gva = WT_GVA + 0xF000000, size = 0x10000;
+    const u64 busy = WT_CPU + 32 * WT_LEAF, busy_len = 2048 * WT_LEAF;
+    const u32 page = 5;
+    int draws = 40, stale = 0;
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    CHECK(mem_map(cpu, size, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gva, cpu, size);
+    memset(GP(cpu), 0x11, size);
+    vk_lock();
+    int tracking = wt_tracking(cpu);
+    vk_unlock();
+    if (!tracking) {
+        printf("skip: a page going hot at a draw's take-in needs write tracking\n");
+        CHECK(mem_unmap(cpu, size) == 0);
+        free(ch);
+        return 0;
+    }
+    rt_clear(ch, gva, 128, 128, 0, 0); /* the target, made red */
+    for (int d = 0; d < draws; d++) {
+        memset(GP(cpu + page * 0x1000), 0x50, 0x1000);
+        g_renderer->mem_may_have_changed();
+        vk_lock();
+        (void)vk_written_since(GP(cpu), size, 0);      /* reported once */
+        (void)vk_written_since(GP(busy), busy_len, 0); /* the scanner's work at the next epoch, first */
+        vk_unlock();
+        memset(GP(cpu + page * 0x1000), 0x51, 0x1000);
+        g_renderer->mem_may_have_changed();
+        rt_clear(ch, gva, 128, 128, 0, 1);
+        wt_scans(cpu, size, 2);
+        vk_lock();
+        Surf* s = vk_rt_find(gva);
+        if (!s || !vk_rt_drawn_fresh(s)) stale++;
+        vk_unlock();
+    }
+    if (stale)
+        fprintf(
+            stderr,
+            "hot pages at a draw's take-in: %d of %d draws left the target not fresh two epochs later, with nothing "
+            "written since\n",
+            stale, draws);
+    CHECK(mem_unmap(cpu, size) == 0);
+    free(ch);
+    CHECK(!stale);
+    printf("write tracking: %d draws over a page that went hot at their own take-in, the target fresh after each\n",
+           draws);
+    return 0;
+}
+
+/* the texel (x, y) of tic's texture as its image holds it (vk_lock held); 0 without it */
+static u32 wt_texel_at(const u32 tic[8], u32 x, u32 y) {
+    Surf* t = vk_tex_from_tic(tic);
+    return t ? dma_texel(t, x, y) : 0;
+}
+/* A texture over two pieces of guest memory, its GPU pages mapping runs that don't follow each other: write tracking
+   answers for it piece by piece, as for one run. Untouched over epochs, its checks hash nothing; the CPU writing the
+   second piece, and a DMA copy over the first through another GPU address of it, each reach it in the next epoch.
+   Without write tracking its checks hash it instead (vulkan_write_tracking_off) */
+static int check_wt_pieces(void) {
+    const u64 cpu = WT_CPU + 24 * WT_LEAF, a = cpu, b = cpu + 0x8000, src = cpu + 0xC000;
+    const u64 gva = WT_GVA + 0x10000000, other = WT_GVA + 0x10100000, gsrc = WT_GVA + 0x10200000;
+    const int epochs = 8;
+    u32 tic[8];
+    CHECK(mem_map(cpu, 0x10000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gva, a, 0x2000);
+    gmmu_map(gva + 0x2000, b, 0x2000); /* 64 by 64 block linear, 16 KiB: rows 32 to 63 in the second piece */
+    gmmu_map(other, a, 0x2000);
+    gmmu_map(gsrc, src, 0x2000);
+    wt_tic(tic, gva, 64, 64);
+    memset(GP(a), 0x11, 0x2000);
+    memset(GP(b), 0x11, 0x2000);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    int tracking = wt_tracking(cpu);
+    u32 first = wt_texel_at(tic, 0, 0), last = wt_texel_at(tic, 0, 63);
+    vk_unlock();
+    CHECK(first == wt_fill(0x11) && last == wt_fill(0x11));
+    u64 hashes = vk_tex_hashes();
+    for (int k = 0; k < epochs; k++) {
+        g_renderer->mem_may_have_changed();
+        vk_lock();
+        last = wt_texel_at(tic, 0, 63);
+        vk_unlock();
+        CHECK(last == wt_fill(0x11));
+    }
+    u64 untouched = vk_tex_hashes() - hashes;
+    memset(GP(b), 0x22, 0x2000); /* the CPU writes the second piece */
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    u32 cpu_first = wt_texel_at(tic, 0, 0), cpu_last = wt_texel_at(tic, 0, 63);
+    vk_unlock();
+    /* a DMA copy of 0x33 over the first piece, through the other GPU address of its pages */
+    memset(GP(src), 0x33, 0x2000);
+    GpuDmaOp o = {0};
+    o.width = o.line_in = o.line_out = 0x1000;
+    o.lines = 2;
+    o.src = pitch_side(gsrc, 0x1000);
+    o.dst = pitch_side(other, 0x1000);
+    g_renderer->mem_may_have_changed();
+    CHECK(g_renderer->dma_copy(&o));
+    vk_lock();
+    u32 dma_first = wt_texel_at(tic, 0, 0), dma_last = wt_texel_at(tic, 0, 63);
+    vk_unlock();
+    guest_done(a, 0x2000);
+    own_acquire(a, 0x2000);
+    CHECK(mem_unmap(cpu, 0x10000) == 0);
+    int cpu_seen = cpu_first == wt_fill(0x11) && cpu_last == wt_fill(0x22);
+    int dma_seen = dma_first == wt_fill(0x33) && dma_last == wt_fill(0x22);
+    if (!cpu_seen || !dma_seen || (tracking ? untouched != 0 : !untouched))
+        fprintf(
+            stderr,
+            "pieces: untouched over %d epochs its checks hashed it %llu times (write tracking %s); after the CPU wrote "
+            "0x22 over the second piece rows 0 and 63 hold %08x %08x, after a DMA copy of 0x33 over the first "
+            "through another address %08x %08x\n",
+            epochs, (unsigned long long)untouched, tracking ? "on" : "off", cpu_first, cpu_last, dma_first, dma_last);
+    CHECK(cpu_seen && dma_seen && (tracking ? untouched == 0 : untouched > 0));
+    printf("write tracking: a texture over two pieces of guest memory, %llu hashes over %d untouched epochs (tracking "
+           "%s), the CPU's write and a DMA copy through another address each seen\n",
+           (unsigned long long)untouched, epochs, tracking ? "on" : "off");
+    return 0;
+}
+/* A buffer of its own the CPU rewrites with the same bytes in every epoch: write tracking calls it written each time,
+   each check hashes it whole and finds it unchanged, and none takes the samples' hash, which only the checks the
+   tracking can't answer use (they were taken from the 63rd unchanged check on, at every write). Untouched first, its
+   checks hash nothing; new bytes then reach it */
+static int check_wt_sampled(void) {
+    const u64 cpu = WT_CPU + 25 * WT_LEAF, gva = WT_GVA + 0x10400000, size = 0x10000; /* patched whole, not by page */
+    const u64 rounds = 80, idle = 8;
+    VkBuffer b;
+    u64 off, c, h0, s0, h1, s1, h2, s2;
+    u8 got = 0;
+    CHECK(mem_map(cpu, size, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gva, cpu, size);
+    memset(GP(cpu), 0x11, size);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    if (!wt_tracking(cpu)) {
+        vk_unlock();
+        printf("skip: a buffer rewritten with its own bytes needs write tracking to call it written\n");
+        CHECK(mem_unmap(cpu, size) == 0);
+        return 0;
+    }
+    for (int k = 0; k < 3; k++) { /* new, then the same twice: a buffer of its own */
+        CHECK(vk_buf_get(gva, size, &b, &off));
+        vk_unlock();
+        g_renderer->mem_may_have_changed();
+        vk_lock();
+    }
+    vk_buf_checks(&c, &h0, &s0);
+    for (u64 k = 0; k < idle; k++) { /* untouched */
+        CHECK(vk_buf_get(gva, size, &b, &off));
+        vk_unlock();
+        g_renderer->mem_may_have_changed();
+        vk_lock();
+    }
+    vk_buf_checks(&c, &h1, &s1);
+    for (u64 k = 0; k < rounds; k++) { /* the same bytes written again */
+        vk_unlock();
+        memset(GP(cpu), 0x11, size);
+        g_renderer->mem_may_have_changed();
+        vk_lock();
+        CHECK(vk_buf_get(gva, size, &b, &off));
+    }
+    vk_buf_checks(&c, &h2, &s2);
+    vk_unlock();
+    memset(GP(cpu), 0x22, size);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    int seen = strict_bytes(gva, size, 0x22, &got);
+    vk_unlock();
+    CHECK(mem_unmap(cpu, size) == 0);
+    if (h1 != h0 || s1 != s0 || h2 - h1 != rounds || s2 != s1 || !seen)
+        fprintf(
+            stderr,
+            "sampled: untouched over %llu epochs %llu hashes and %llu samples; rewritten the same in %llu epochs %llu "
+            "hashes and %llu samples; new bytes 0x22 read as %#x\n",
+            (unsigned long long)idle, (unsigned long long)(h1 - h0), (unsigned long long)(s1 - s0),
+            (unsigned long long)rounds, (unsigned long long)(h2 - h1), (unsigned long long)(s2 - s1), got);
+    CHECK(h1 == h0 && s1 == s0 && h2 - h1 == rounds && s2 == s1 && seen);
+    printf("write tracking: a buffer rewritten with its own bytes %llu times, hashed each time and never sampled\n",
+           (unsigned long long)rounds);
+    return 0;
+}
+/* A storage result pending over a range, read again in later epochs while it is: while the CPU leaves the range
+   alone, write tracking stands in for comparing it with the result's original bytes; the CPU rewriting the same bytes
+   is compared, and the result is still read where it is; new bytes are compared, and the result lands before the read.
+   Without write tracking every read compares (vulkan_write_tracking_off) */
+static int check_wt_compares(void) {
+    /* the binding ends short of its page: copied, with its original bytes to compare, on every host, where a binding of
+       whole pages may stay on the GPU as their owner, with nothing to compare */
+    const u64 cpu = WT_CPU + 26 * WT_LEAF, gva = WT_GVA + 0x10800000, size = 0x1000, len = size - 16;
+    const int epochs = 4;
+    VkBuffer out, b;
+    u64 at, off, c0, c1, c2, c3, h, s;
+    if (vk_uma()) {
+        printf("skip: with unified memory a storage binding writes guest memory in place, with nothing to compare\n");
+        return 0;
+    }
+    CHECK(mem_map(cpu, size, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gva, cpu, size);
+    memset(GP(cpu), 0x11, size);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    int tracking = wt_tracking(cpu);
+    CHECK(vk_buf_copy_writable(gva, len, &out, &at, 1));
+    vk_buf_writable_commit();
+    u32 owners = own_lookup(cpu, size, NULL, 0);
+    if (owners || !vk_buf_pending_any())
+        fprintf(stderr, "compares: the binding left %u owners over its page and %d pending results: 0 and 1 wanted\n",
+                owners, vk_buf_pending_any());
+    CHECK(!owners && vk_buf_pending_any());
+    CHECK(!owned_test_fill(out, at, 16, 0x22));
+    vk_buf_checks(&c0, &h, &s);
+    int kept = 1;
+    for (int k = 0; k < epochs; k++) { /* untouched */
+        vk_unlock();
+        g_renderer->mem_may_have_changed();
+        vk_lock();
+        kept &= vk_buf_get_input(gva, len, 1, &b, &off) && b == out && off == at;
+    }
+    vk_buf_checks(&c1, &h, &s);
+    vk_unlock();
+    memset(GP(cpu + 0x800), 0x11, 0x100); /* the same bytes again */
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    kept &= vk_buf_get_input(gva, len, 1, &b, &off) && b == out && off == at && vk_buf_pending_any();
+    vk_buf_checks(&c2, &h, &s);
+    vk_unlock();
+    memset(GP(cpu + 0x800), 0x44, 0x100); /* new bytes */
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    CHECK(vk_buf_get_input(gva, len, 1, &b, &off));
+    vk_buf_checks(&c3, &h, &s);
+    int landed = !vk_buf_pending_any();
+    vk_finish();
+    vk_unlock();
+    int bytes = 1;
+    for (u32 i = 0; i < size; i++) bytes &= GP(cpu)[i] == (i < 16 ? 0x22 : i >= 0x800 && i < 0x900 ? 0x44 : 0x11);
+    CHECK(mem_unmap(cpu, size) == 0);
+    u64 untouched = c1 - c0, same = c2 - c1, changed = c3 - c2;
+    int counts = (tracking ? untouched == 0 : untouched == (u64)epochs) && same == 1 && changed == 1;
+    if (!kept || !landed || !bytes || !counts)
+        fprintf(stderr,
+                "compares: untouched over %d epochs %llu compares, the same bytes again %llu, new bytes %llu (write "
+                "tracking %s); the result read where it is %d, landed for the new bytes %d, memory as expected %d\n",
+                epochs, (unsigned long long)untouched, (unsigned long long)same, (unsigned long long)changed,
+                tracking ? "on" : "off", kept, landed, bytes);
+    CHECK(kept && landed && bytes && counts);
+    printf("write tracking: a pending result compared %llu times over %d untouched epochs (tracking %s), once for the "
+           "same bytes written again, once for new ones\n",
+           (unsigned long long)untouched, epochs, tracking ? "on" : "off");
+    return 0;
+}
+
+/* The pages landings wrote (buffer.c vk_ww_landed), kept one entry a page in the pages' order, the newest landing's: a
+   take sorts the entries added since the last one and merges them in. Landings over pages below, among and above
+   those kept, over some of them again, several between two takes and one alone, each followed by the list's check and
+   the hashes of pages landed more than once. The pages are far in the guest's space, where no case maps memory, so no
+   scan ever reports them */
+static int check_wt_landed_order(void) {
+    static u8 bytes[3][32 * 4096];
+    const u64 base = (AS_SIZE / 2) & ~((u64)WT_LEAF - 1);
+    for (u32 k = 0; k < 3; k++) memset(bytes[k], 0x30 + (int)k, sizeof bytes[k]);
+    for (u32 p = 0; p < 32; p++) bytes[2][p * 4096] = (u8)p; /* each page of the third its own hash */
+    u32 n0 = vk_ww_landed_check();
+    CHECK(n0 != ~0u);
+    struct {
+        u32 first, n, which, check; /* pages [first, first + n) of base with bytes[which], then a check if check */
+    } steps[] = {{10, 10, 0, 1}, {15, 10, 1, 1}, {0, 5, 0, 0}, {30, 2, 0, 1}, {12, 1, 2, 0},
+                 {22, 1, 2, 0},  {3, 1, 2, 1},   {5, 5, 1, 0}, {9, 1, 2, 0},  {31, 1, 2, 1}};
+    u32 who[32];
+    for (u32 p = 0; p < 32; p++) who[p] = ~0u;
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        vk_ww_landed(base + steps[i].first * 4096ull, steps[i].n * 4096ull,
+                     bytes[steps[i].which] + steps[i].first * 4096);
+        for (u32 p = steps[i].first; p < steps[i].first + steps[i].n; p++) who[p] = steps[i].which;
+        if (!steps[i].check) continue;
+        u32 want = n0, got = vk_ww_landed_check();
+        for (u32 p = 0; p < 32; p++) want += who[p] != ~0u;
+        if (got != want)
+            fprintf(stderr, "landed order: after step %zu the list has %u entries, %u wanted\n", i, got, want);
+        CHECK(got == want);
+        for (u32 p = 0; p < 32; p++) {
+            if (who[p] == ~0u) continue;
+            u64 h = vk_ww_landed_hash(base + p * 4096ull), w = vk_hash(bytes[who[p]] + p * 4096, 4096);
+            if (h != w) fprintf(stderr, "landed order: after step %zu page %u keeps another landing's hash\n", i, p);
+            CHECK(h == w);
+        }
+    }
+    puts("write tracking: landed pages kept one entry a page, in order, the newest landing's, across merges");
+    return 0;
+}
+
 /* the cases by name, for SNX_TEST_WW_ONLY=NAME */
 static const struct {
     const char* name;
     int (*check)(void);
 } g_wt_cases[] = {
+    {"landed_order", check_wt_landed_order},
     {"two_consumers", check_wt_two_consumers},
     {"concurrent", check_wt_concurrent},
     {"record_submit", check_wt_record_submit},
@@ -643,6 +1239,14 @@ static const struct {
     {"shared", check_wt_shared},
     {"mixed_leaf", check_wt_mixed_leaf},
     {"hot_page", check_wt_hot_page},
+    {"hot_rt_overlap", check_wt_hot_rt_overlap},
+    {"hot_rt_fresh", check_wt_hot_rt_fresh},
+    {"hot_alias", check_wt_hot_alias},
+    {"hot_same_frame", check_wt_hot_same_frame},
+    {"hot_rt_take_in", check_wt_hot_rt_take_in},
+    {"pieces", check_wt_pieces},
+    {"sampled", check_wt_sampled},
+    {"compares", check_wt_compares},
 };
 /* whether the tracking answers, asked at a leaf no case maps */
 static int wt_on(void) {
@@ -676,8 +1280,10 @@ static int check_write_tracking(void) {
     }
     if (!ran) {
         fprintf(stderr,
-                "SNX_TEST_WW_ONLY=%s names no case: 1, each, two_consumers, concurrent, record_submit, runtime_writes, "
-                "owned, alias, shared, mixed_leaf or hot_page\n",
+                "SNX_TEST_WW_ONLY=%s names no case: 1, each, landed_order, two_consumers, concurrent, record_submit, "
+                "runtime_writes, "
+                "owned, alias, shared, mixed_leaf, hot_page, hot_rt_overlap, hot_rt_fresh, hot_alias, hot_same_frame, "
+                "hot_rt_take_in, pieces, sampled or compares\n",
                 only);
         return 2;
     }

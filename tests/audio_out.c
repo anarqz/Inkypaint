@@ -37,6 +37,8 @@ void pm_init(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 u64 plat_ns(void) { return test_now; }
+/* the system's name for a thread (common.c), which this test does not link */
+void snx_thread_name(const char* name) { (void)name; }
 u64 guest_ns(void) { return test_now; } /* the outs play in guest time: no pause here */
 /* the audio clock's pause, whose thread never runs here */
 void pc_init(PCond* c) { (void)c; }
@@ -85,9 +87,13 @@ void mem_query(u64 addr, MemBlock* b) {
     b->size = addr < 0x8000 ? 0x8000 : AS_SIZE - 0x8000;
     b->perm = addr < 0x8000 ? PERM_RW : PERM_NONE;
 }
+static char test_last_log[256];
 void logf_(int level, const char* format, ...) {
+    va_list ap;
     (void)level;
-    (void)format;
+    va_start(ap, format);
+    vsnprintf(test_last_log, sizeof test_last_log, format, ap);
+    va_end(ap);
 }
 
 SvcObj* svcobj_new(const char* name, int (*dispatch)(SvcObj*, IpcCtx*)) {
@@ -164,6 +170,7 @@ int audren_open(SvcObj* o, const u8* params) {
     return !test_audren.refuse;
 }
 void audren_tick(void) {}
+void outstream_tick(u64 now) { (void)now; } /* audio_stream.c's: no output streams here */
 static float test_renderer_gain = 1.0f;
 void audren_volume(float gain) { test_renderer_gain = gain; }
 KEvent* kevent_new(const char* name) {
@@ -422,6 +429,25 @@ static void test_audout_layouts(SvcObj* manager) {
     svcobj_unref(o);
 }
 
+/* a data offset past the buffer's capacity (a game leaves the field unset, 0xCD in every byte) plays the buffer from
+   its start, as Eden and yuzu play every buffer: they never read the field. The message names both offsets */
+static void test_audout_offset_past_capacity(SvcObj* manager) {
+    SvcObj* o = open_output(manager);
+    AudOut* q = o->data;
+    PAudio* host = q->output;
+    u8 expected[192];
+    for (u32 i = 0; i < 196; i++) GP(0x400)[i] = (u8)(i * 5 + 1);
+    memcpy(expected, GP(0x400), sizeof expected);
+    test_last_log[0] = 0;
+    CHECK(append(o, 3, 0x51, 0x400, 196, 192, 0xCDCDCDCDCDCDCDCDull) == 0);
+    CHECK(q->nqueued == 1 && host->queued == 1 && host->bytes == 192 && !memcmp(host->pcm, expected, 192));
+    CHECK(strstr(test_last_log, "0xcdcdcdcdcdcdcdcd") && strstr(test_last_log, "capacity 196") &&
+          strstr(test_last_log, "from offset 0"));
+    CHECK(append(o, 7, 0x52, 0x400, 196, 192, 197) == 0); /* one past the capacity */
+    CHECK(host->queued == 2 && host->bytes == 384 && !memcmp(host->pcm + 192, expected, 192));
+    svcobj_unref(o);
+}
+
 /* a buffer ending in part of a frame (a whole .wav file, its header and all): its whole frames played, the rest left
    out, as the DSP counts frames */
 static void test_audout_partial_frame(SvcObj* manager) {
@@ -675,6 +701,17 @@ static void test_device(void) {
     auto_descriptors(&c, 1, 0);
     c.x[0] = buffer(0x1000, 0x100);
     CHECK(d->dispatch(d, &c) == 0 && (got = reply_f(&c, 0)) == 0.25f);
+    /* SetAudioDeviceOutputVolumeAutoTuneEnabled (19) and IsAudioDeviceOutputVolumeAutoTuneEnabled (20), of 18.0.0 and
+       later: the getter answers what was set, and neither fails, which would stop the game's SDK */
+    const u8 on = 1, off = 0;
+    c = request(19, &on, 1);
+    CHECK(d->dispatch(d, &c) == 0 && c.out_size == 0);
+    c = request(20, NULL, 0);
+    CHECK(d->dispatch(d, &c) == 0 && c.out_size >= 1 && c.out[0] == 1);
+    c = request(19, &off, 1);
+    CHECK(d->dispatch(d, &c) == 0);
+    c = request(20, NULL, 0);
+    CHECK(d->dispatch(d, &c) == 0 && c.out_size >= 1 && c.out[0] == 0);
     svcobj_unref(d);
     svcobj_unref(manager);
 }
@@ -825,6 +862,26 @@ static void test_hwopus(void) {
     for (u32 i = 0; i < 24; i++) svcobj_unref(live[i]);
     CHECK(open_opus(other, 48000, 2, &decoder) == 0);
     svcobj_unref(decoder);
+    /* the decoders a save state holds count once it is loaded: 24 saved with their host parts nil, as a save writes
+       them, then loaded over the running ones as state.c does (the host's parts let go of, then made again) */
+    static HleAudio saved;
+    for (u32 i = 0; i < 24; i++) CHECK(open_opus(i & 1 ? other : manager, 48000, 2, &live[i]) == 0);
+    saved = g_hle.audio;
+    for (u32 i = 0; i < HWOPUS_POOL; i++) {
+        saved.opus[i].dec = NULL;
+        saved.opus[i].pkt = NULL;
+        saved.opus[i].frame = NULL;
+        saved.opus[i].queue = NULL;
+        saved.opus[i].taps = saved.opus[i].hist = NULL;
+    }
+    audio_state_drop();
+    g_hle.audio = saved;
+    audio_state_rebuild();
+    CHECK(((HwOpus*)live[7]->data)->dec != NULL); /* made again */
+    CHECK(open_opus(manager, 48000, 2, &decoder) == RC(111, 385));
+    for (u32 i = 0; i < 24; i++) svcobj_unref(live[i]);
+    CHECK(open_opus(manager, 48000, 2, &decoder) == 0);
+    svcobj_unref(decoder);
     svcobj_unref(other);
     test_opus_decode();
 #else
@@ -833,7 +890,6 @@ static void test_hwopus(void) {
     CHECK(test_objects == objects);
     svcobj_unref(manager);
 }
-
 
 int main(void) {
     hle_init();
@@ -925,6 +981,7 @@ int main(void) {
     test_audout_queries(manager);
     test_open_audio_out(manager);
     test_audout_layouts(manager);
+    test_audout_offset_past_capacity(manager);
     test_audout_partial_frame(manager);
     test_auto_pointer_buffers(manager);
     svcobj_unref(manager);

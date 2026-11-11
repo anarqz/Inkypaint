@@ -16,6 +16,10 @@
 
 /* a ctrl fd's 64 event slots: the table of ctrl_evt it took */
 #define CTRL_EV(fd) (g_hle.nvdrv.ctrl_evt[g_hle.nvdrv.ctrl_ev[fd] - 1].slot)
+/* a ctrl fd's slot is armed: its bit in the armed_mask of the table the fd took (0 without one) */
+static int slot_armed(u32 fd, u32 slot) {
+    return g_hle.nvdrv.ctrl_ev[fd] && g_hle.nvdrv.armed_mask[g_hle.nvdrv.ctrl_ev[fd] - 1] >> slot & 1;
+}
 
 u8* g_mem;
 u64 g_as_size = AS_MAX; /* the reservation's size, mem.c's, which this test does not link */
@@ -67,6 +71,11 @@ void fatal(const char* format, ...) {
     vfprintf(stderr, format, args);
     va_end(args);
     exit(1);
+}
+void gsv_syncpt_changed(void) {} /* the gsv syncpoint supervisor, which this test does not link */
+u64 kmem_alloc(u64 size, u32 state, u32 perm) {
+    (void)size, (void)state, (void)perm;
+    return 0x8000; /* a fixed guest address, within this test's g_mem */
 }
 
 SvcObj* svcobj_new(const char* name, int (*dispatch)(SvcObj*, IpcCtx*)) {
@@ -131,7 +140,9 @@ KEvent* kevent_new(const char* name) {
 void kevent_signal(KEvent* e) { e->signaled = 1; }
 void kevent_clear(KEvent* e) { e->signaled = 0; }
 static KObj* test_handles[64];
+static int test_table_full; /* the handle table has no free entry */
 u32 h_new(KObj* o) {
+    if (test_table_full) return 0;
     CHECK(test_next_handle - 0x100 < 64);
     kobj_ref(o);
     test_handles[test_next_handle - 0x100] = o;
@@ -142,10 +153,12 @@ static KObj* handle_object(u32 h) {
     return test_handles[h - 0x100];
 }
 
-/* the GPU: submissions, calls, kicks and retired channels, recorded */
+/* the GPU: submissions, calls, kicks, retired channels and the record of GPU-side writes, recorded */
 static struct {
     u64 entries[8];
     u32 n, channel, incs, wait_id, wait_val, expect, submits, closed_channel, calls, call_chans[4], ncall_chans, kicks;
+    u32 mem_written;           /* gpu_mem_written's calls */
+    u64 remap_gva, remap_size; /* gpu_mem_remapped's last range */
 } test_gpu;
 void gpu_submit(const void* entries, u32 n, u32 channel, u32 incs, u32 wait_id, u32 wait_val, u32 expect) {
     CHECK(n <= 8);
@@ -169,7 +182,15 @@ void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) {
 void gpu_channel_close(u32 channel) { test_gpu.closed_channel = channel; }
 void gpu_release_retire(u32 channel) { (void)channel; }
 void gpu_kick(void) { test_gpu.kicks++; }
-void gpu_mem_written(u64 gva, u64 size) { (void)gva, (void)size; }
+void gpu_cpu_signal(void) {}
+void gpu_mem_written(u64 gva, u64 size) {
+    (void)gva, (void)size;
+    test_gpu.mem_written++;
+}
+void gpu_mem_remapped(u64 gva, u64 size) {
+    test_gpu.remap_gva = gva;
+    test_gpu.remap_size = size;
+}
 
 /* host1x: one channel per NVDEC or VIC fd. Its ioctl can run a hook in the middle, as another guest thread would */
 struct H1Ch {
@@ -367,10 +388,10 @@ static void test_ctrl_syncpoints(u32 ctrl) {
     put(4, 2);
     put(8, 100);
     put(12, 9);
-    CHECK(nv_ioctl1(ctrl, EVENT_WAIT_AS, 16) == 5 && CTRL_EV(ctrl)[9].armed);
+    CHECK(nv_ioctl1(ctrl, EVENT_WAIT_AS, 16) == 5 && slot_armed(ctrl, 9));
     CHECK((gr32(OUT0 + 12) & 0xF000FFFFu) == 0x10000009u && ((gr32(OUT0 + 12) >> 16) & 0xFFF) == 40);
     put(0, 9);
-    CHECK(nv_ioctl1(ctrl, EVENT_UNREG, 4) == 0 && !CTRL_EV(ctrl)[9].armed);
+    CHECK(nv_ioctl1(ctrl, EVENT_UNREG, 4) == 0 && !slot_armed(ctrl, 9));
     put(0, 40);
     CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && !kev(CTRL_EV(ctrl)[9].ev)->signaled);
     /* Canceling a timed-out wait must not report an unfinished fence as complete. Reusing the event
@@ -381,10 +402,10 @@ static void test_ctrl_syncpoints(u32 ctrl) {
     put(4, 4);
     put(8, 100);
     put(12, 10);
-    CHECK(nv_ioctl1(ctrl, EVENT_WAIT_AS, 16) == 5 && CTRL_EV(ctrl)[10].armed);
+    CHECK(nv_ioctl1(ctrl, EVENT_WAIT_AS, 16) == 5 && slot_armed(ctrl, 10));
     put(0, 10);
     CHECK(nv_ioctl1(ctrl, 0xC004001Cu, 4) == 0);
-    CHECK(!CTRL_EV(ctrl)[10].armed && !kev(CTRL_EV(ctrl)[10].ev)->signaled && syncpt_read(40) == 2);
+    CHECK(!slot_armed(ctrl, 10) && !kev(CTRL_EV(ctrl)[10].ev)->signaled && syncpt_read(40) == 2);
     put(0, 40);
     CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && !kev(CTRL_EV(ctrl)[10].ev)->signaled);
     put(0, 40);
@@ -433,16 +454,17 @@ static void test_ctrl_event_fds(u32 ctrl) {
     NvEvent* b = &CTRL_EV(other)[0];
     CHECK(a->ev && b->ev && a->ev != b->ev);
     u32 base = syncpt_read(41);
-    CHECK(event_wait(ctrl, 41, base + 1, 100, 0) == 5 && a->armed && !b->armed);
-    CHECK(event_wait(other, 41, base + 2, 100, 0) == 5 && a->armed && b->armed && a->thresh == base + 1);
+    CHECK(event_wait(ctrl, 41, base + 1, 100, 0) == 5 && slot_armed(ctrl, 0) && !slot_armed(other, 0));
+    CHECK(event_wait(other, 41, base + 2, 100, 0) == 5 && slot_armed(ctrl, 0) && slot_armed(other, 0) &&
+          a->thresh == base + 1);
     put(0, 41);
-    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && kev(a->ev)->signaled && !a->armed && !kev(b->ev)->signaled &&
-          b->armed);
+    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && kev(a->ev)->signaled && !slot_armed(ctrl, 0) &&
+          !kev(b->ev)->signaled && slot_armed(other, 0));
     /* polling the other fd's fence leaves its armed wait, and this fd's signal, as they were */
-    CHECK(event_wait(other, 41, base + 2, 0, 0) == 5 && b->armed && kev(a->ev)->signaled);
-    CHECK(event_wait(ctrl, 41, base + 2, 0, 0) == 5 && kev(a->ev)->signaled && !a->armed);
+    CHECK(event_wait(other, 41, base + 2, 0, 0) == 5 && slot_armed(other, 0) && kev(a->ev)->signaled);
+    CHECK(event_wait(ctrl, 41, base + 2, 0, 0) == 5 && kev(a->ev)->signaled && !slot_armed(ctrl, 0));
     put(0, 41);
-    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && kev(b->ev)->signaled && !b->armed);
+    CHECK(nv_ioctl1(ctrl, SYNCPT_INCR, 4) == 0 && kev(b->ev)->signaled && !slot_armed(other, 0));
     CHECK(nv_close(other) == 0 && !g_hle.nvdrv.ctrl_ev[other]); /* its slots go with it */
 }
 
@@ -453,22 +475,43 @@ static void test_quiet_increments(u32 ctrl) {
     CHECK(nv_ioctl1(ctrl, EVENT_REG, 4) == 0);
     NvEvent* e = &CTRL_EV(ctrl)[11];
     u32 base = syncpt_read(42), kicks = test_gpu.kicks;
-    CHECK(event_wait(ctrl, 42, base + 1, 100, 11) == 5 && e->armed);
+    CHECK(event_wait(ctrl, 42, base + 1, 100, 11) == 5 && slot_armed(ctrl, 11));
     syncpt_add_quiet(42, 1);
-    CHECK(syncpt_read(42) == base + 1 && test_gpu.kicks == kicks + 1 && e->armed && !kev(e->ev)->signaled);
+    CHECK(syncpt_read(42) == base + 1 && test_gpu.kicks == kicks + 1 && slot_armed(ctrl, 11) && !kev(e->ev)->signaled);
     syncpt_events();
-    CHECK(!e->armed && kev(e->ev)->signaled);
-    /* armed again where it already is, so only a check of the slots signals it: none is due */
+    CHECK(!slot_armed(ctrl, 11) && kev(e->ev)->signaled);
+    /* armed again through the service, so only a check of the slots signals it: none is due */
     kevent_clear(kev(e->ev));
-    e->armed = 1;
+    CHECK(event_wait(ctrl, 42, syncpt_read(42) + 1, 100, 11) == 5 && slot_armed(ctrl, 11));
     syncpt_events();
-    CHECK(e->armed && !kev(e->ev)->signaled);
+    CHECK(slot_armed(ctrl, 11) && !kev(e->ev)->signaled);
     syncpt_add_quiet(42, 0);
     syncpt_events();
-    CHECK(e->armed && !kev(e->ev)->signaled && syncpt_read(42) == base + 1 && test_gpu.kicks == kicks + 1);
+    CHECK(slot_armed(ctrl, 11) && !kev(e->ev)->signaled && syncpt_read(42) == base + 1 && test_gpu.kicks == kicks + 1);
     syncpt_add(42, 1); /* checks at once */
-    CHECK(!e->armed && kev(e->ev)->signaled);
+    CHECK(!slot_armed(ctrl, 11) && kev(e->ev)->signaled);
     put(0, 11);
+    CHECK(nv_ioctl1(ctrl, EVENT_UNREG, 4) == 0);
+}
+
+/* a save state writes g_hle as it is and a load copies it back over the running one (state.c): a slot armed when the
+   game was saved is signaled once its syncpoint gets there after the load, as without the load */
+static Hle test_saved;
+static void test_state_load_armed(u32 ctrl) {
+    put(0, 13);
+    CHECK(nv_ioctl1(ctrl, EVENT_REG, 4) == 0);
+    NvEvent* e = &CTRL_EV(ctrl)[13];
+    u32 base = syncpt_read(44);
+    CHECK(event_wait(ctrl, 44, base + 1, 100, 13) == 5 && slot_armed(ctrl, 13));
+    memcpy(&test_saved, &g_hle, sizeof g_hle);
+    syncpt_add(44, 1); /* played on past the save */
+    CHECK(!slot_armed(ctrl, 13) && kev(e->ev)->signaled);
+    memcpy(&g_hle, &test_saved, sizeof g_hle);
+    kevent_clear(kev(e->ev)); /* as it was saved: the test's events are outside g_hle */
+    CHECK(slot_armed(ctrl, 13) && syncpt_read(44) == base);
+    syncpt_add(44, 1);
+    CHECK(!slot_armed(ctrl, 13) && kev(e->ev)->signaled);
+    put(0, 13);
     CHECK(nv_ioctl1(ctrl, EVENT_UNREG, 4) == 0);
 }
 
@@ -495,6 +538,32 @@ static void test_ioctl3(u32 ctrlgpu) {
     ctx.c[1] = buf(OUT1, 0x10);
     CHECK(nvdrv->dispatch(nvdrv, &ctx) == 0 && reply(0) == 0);
     CHECK(gr32(OUT1) == 0x120 && GP(OUT1)[0x10] == 0xCC);
+    /* The Ounce variant uses a larger request and returns Ampere data only in Ioctl3's inline output. */
+    memset(GP(OUT1), 0xCC, 0xE0);
+    gw64(IN0, 0xD0);
+    request(12, ctrlgpu, 0xC0E04705u);
+    ctx.a[0] = buf(IN0, 0xE0);
+    ctx.b[0] = buf(OUT0, 0xE0);
+    ctx.b[1] = buf(OUT1, 0xD0);
+    CHECK(nvdrv->dispatch(nvdrv, &ctx) == 0 && reply(0) == 0);
+    CHECK(gr64(OUT0) == 0xD0 && gr32(OUT1) == 0x170 && gr32(OUT1 + 4) == 0xE);
+    CHECK(gr32(OUT1 + 0x5C) == 0xC797 && gr64(OUT1 + 0xA8) == 0x6761313066ull);
+    CHECK(GP(OUT1)[0xD0] == 0xCC);
+    CHECK(g_hle.nvdrv.nvf[ctrlgpu].s2);
+    memset(GP(OUT1), 0xCC, 24);
+    request(12, ctrlgpu, 0xC0084713u);
+    ctx.a[0] = buf(IN0, 8);
+    ctx.b[0] = buf(OUT0, 8);
+    ctx.b[1] = buf(OUT1, 24);
+    CHECK(nvdrv->dispatch(nvdrv, &ctx) == 0 && reply(0) == 0);
+    CHECK(gr64(OUT1) == 0x0100010000000000ull);
+    CHECK(GP(OUT1)[22] == 0 && GP(OUT1)[23] == 5);
+    request(12, ctrlgpu, 0xC010471Fu);
+    ctx.a[0] = buf(IN0, 16);
+    ctx.b[0] = buf(OUT0, 16);
+    ctx.b[1] = buf(OUT1, 48);
+    CHECK(nvdrv->dispatch(nvdrv, &ctx) == 0 && reply(0) == 0);
+    CHECK(gr32(OUT0) == 48 && gr32(OUT1) == 0 && gr32(OUT1 + 16) == 1 && gr32(OUT1 + 32) == 2);
     /* Ioctl2's inline buffer is an input: ctrl-gpu writes nothing to it */
     memset(GP(IN1), 0xCC, 0xA0);
     request(11, ctrlgpu, GET_CHARACTERISTICS);
@@ -507,9 +576,9 @@ static void test_ioctl3(u32 ctrlgpu) {
     const u8 sms[4] = {0, 0, 0, 1};
     memset(d, 0xCC, sizeof d);
     memset(mapping, 0xCC, sizeof mapping);
-    CHECK(ioctl_ctrlgpu(0xC0044714u, d, 4, mapping, 4) == 0 && !memcmp(d, sms, 4) && !memcmp(mapping, sms, 4));
+    CHECK(ioctl_ctrlgpu(0xC0044714u, d, 4, mapping, 4, 0) == 0 && !memcmp(d, sms, 4) && !memcmp(mapping, sms, 4));
     CHECK(d[4] == 0xCC);
-    CHECK(ioctl_ctrlgpu(0xC0084714u & ~0x40000000u, d, 8, NULL, 0) == 0 && d[0] == 7 && d[4] == 1); /* slot mask */
+    CHECK(ioctl_ctrlgpu(0xC0084714u & ~0x40000000u, d, 8, NULL, 0, 0) == 0 && d[0] == 7 && d[4] == 1); /* slot mask */
 }
 
 /* QueryEvent (4) {fd, event id}: the NvError, then the event as a copy handle */
@@ -644,6 +713,8 @@ static void test_nvmap_as(void) {
     h = nvmap_new(0x1000, 0xC000);
     fixed = as_map(1, h, 0x1000, gva + 0x1000);
     CHECK(fixed == gva + 0x1000 && gmmu_translate(fixed) == 0xC000);
+    /* a mapping change writes no guest memory: it stamps the GPU pages it changed, not the guest memory behind them */
+    CHECK(test_gpu.remap_gva == fixed && test_gpu.remap_size == 0x1000 && !test_gpu.mem_written);
     memset(d, 0, sizeof d);
     snx_st_le64(d, gva);
     CHECK(as_call(0x05, d, 8) == 0);
@@ -686,8 +757,20 @@ static void test_nvmap_as(void) {
     memset(d, 0, sizeof d);
     CHECK(as_call(0x09, d, 24) == 0 && g_hle.nvdrv.big_page_bits == 17);
     v = 0x10000;
-    snx_st_le32(d + 8, v);
+    snx_st_le32(d, v);
     CHECK(as_call(0x09, d, 24) == 0 && g_hle.nvdrv.big_page_bits == 16);
+    /* NVN2 requests a 128 MiB..768 GiB space with no big-page split. */
+    memset(d, 0, sizeof d);
+    snx_st_le32(d, 0x10000);
+    snx_st_le64(d + 16, 0x8000000ull);
+    snx_st_le64(d + 24, 0xc000000000ull);
+    CHECK(as_call(0x09, d, 40) == 0);
+    memset(d, 0, sizeof d);
+    CHECK(as_call(0x08, d, 64) == 0);
+    CHECK(snx_ld_le64(d + 16) == 0x8000000ull && snx_ld_le64(d + 32) ==
+          ((0xc000000000ull - 0x8000000ull) >> 12));
+    CHECK(snx_ld_le64(d + 40) == 0xc000000000ull && snx_ld_le32(d + 48) == 0x10000 &&
+          snx_ld_le64(d + 56) == 0);
 
     /* a GPU mapping pins the handle, as the console's nvmap does: FREE reports no memory and leaves it alive, and
        UNMAP_BUFFER of the last mapping ends it */
@@ -976,25 +1059,47 @@ int main(void) {
     CHECK(!error && ctrlgpu == 2);
     u32 ctrl = nv_open("/dev/nvhost-ctrl", &error);
     CHECK(!error && ctrl == 3);
+    u32 tsg = nv_open("/dev/nvhost-tsg-gpu", &error);
+    CHECK(!error && tsg == 4);
+    memset(GP(IN0), 0, 24);
+    gw32(IN0, gpu);
+    gw32(IN0 + 4, 7);
+    CHECK(nv_ioctl1(tsg, 0xc018540bu, 24) == 0);
+    CHECK(g_hle.nvdrv.nvf[gpu].tsg_fd == tsg + 1 && g_hle.nvdrv.nvf[gpu].tsg_subcontext == 7);
+    CHECK(nv_ioctl1(tsg, 0xc018540bu, 24) == 8);
+    gw32(IN0 + 4, 64);
+    CHECK(nv_ioctl1(tsg, 0xc018540bu, 24) == 4);
+    gw32(IN0 + 4, 7);
+    CHECK(nv_ioctl1(tsg, 0xc0045402u, 4) == 0);
+    CHECK(!g_hle.nvdrv.nvf[gpu].tsg_fd);
+    CHECK(nv_ioctl1(tsg, 0xc018540bu, 24) == 0);
+    CHECK(nv_close(tsg) == 0 && !g_hle.nvdrv.nvf[gpu].tsg_fd);
     test_ioctl2(gpu);
     test_ioctl3(ctrlgpu);
     test_ctrl_syncpoints(ctrl);
     test_ctrl_get_config(ctrl);
     test_ctrl_event_fds(ctrl);
     test_quiet_increments(ctrl);
+    test_state_load_armed(ctrl);
 
     /* a channel's own events (1 to 3), made on first query and kept by the fd; the ctrl fd's ids name event slots */
     KEvent* sm = query_event(gpu, 1);
     CHECK(query_event(gpu, 1) == sm && query_event(gpu, 3) != sm);
     KEvent* slot = query_event(ctrl, 0x10000005u);
     CHECK(slot == kev(CTRL_EV(ctrl)[5].ev) && query_event(ctrl, 5) == slot);
+    /* with the handle table full QueryEvent answers OutOfHandles, not NvError 0 with handle 0; the fd keeps its event */
+    test_table_full = 1;
+    request(4, gpu, 1);
+    CHECK((u32)nvdrv->dispatch(nvdrv, &ctx) == SNX_RC_SVC_OUT_OF_HANDLES && ctx.out_copy[0] == 0 && sm->o.refs == 3);
+    test_table_full = 0;
+    CHECK(query_event(gpu, 1) == sm);
 
     /* closing the GPU channel retires its syncpoint once the GPU thread has run what was queued on it: a call after
        the channel's jobs */
     u32 sp = test_gpu.channel, calls = test_gpu.calls;
     CHECK(nv_close(gpu) == 0 && test_gpu.closed_channel == sp && !g_hle.nvdrv.syncpt_used[sp] && !g_hle.nvdrv.nvf[gpu].dev);
     CHECK(test_gpu.calls == calls + 1 && test_gpu.ncall_chans == 1 && test_gpu.call_chans[0] == sp);
-    CHECK(sm->o.refs == 2); /* the game's two handles keep it, the fd's reference is gone */
+    CHECK(sm->o.refs == 3); /* the game's three handles keep it, the fd's reference is gone */
     CHECK(nv_ioctl1(gpu, SUBMIT_GPFIFO_EX, 0x18) == 8);
     CHECK(nv_close(gpu) == 8 && nv_close(0) == 8 && nv_close(0xFFFF) == 8); /* not open: as an ioctl to it */
     /* QueryEvent on an fd that isn't open: the bad-fd NvError, no handle, and no event slot of the ctrl device */

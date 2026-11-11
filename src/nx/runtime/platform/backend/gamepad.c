@@ -4,9 +4,13 @@
 #include "nx/runtime/options.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/platform/backend.h"
+#include "nx/runtime/platform/connect.h"
+#include "nx/runtime/platform/overlay.h"
+#include "nx/runtime/pause.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/ui.h"
 #include "common/utilities/common.h"
+#include "common/platform/time.h"
 #include "common/utilities/pad_sdl.h"
 #include <SDL3/SDL.h>
 #if (defined(__FreeBSD__) || defined(__linux__)) && !defined(__ANDROID__)
@@ -29,6 +33,8 @@ static char g_names[SNX_GAMEPADS][64]; /* theirs, for the game's menu, which the
 static int g_labels[SNX_GAMEPADS][4], g_symmetric[SNX_GAMEPADS]; /* and how its button map screen draws them */
 static struct { int menu; unsigned blocked[SNX_GAMEPADS]; } g_menu_layout;
 static unsigned g_held[SNX_GAMEPADS]; /* the controls each holds, a bit each, as last polled */
+static int g_left_type[SNX_GAMEPADS]; /* gamepad_assign=1: the type of the pad a player is kept for (connect.h) */
+static int g_console_paused;          /* gamepad_assign=1: the game paused for a controller that left */
 #define UNSET SNX_PAD_UNSET
 /* what the settings' maps read into (their values in g_settings) */
 static SnxGamepadConfig g_cfg = {
@@ -175,23 +181,12 @@ static int is_open(SDL_JoystickID id) {
         if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) return 1;
     return 0;
 }
-static void enable_sensor(SDL_Gamepad* g, SDL_SensorType type, const char* name) {
-    if (!SDL_GamepadHasSensor(g, type)) return;
-    if (SDL_SetGamepadSensorEnabled(g, type, true))
-        LOG("input: enabled %s sensor on %s\n", name, SDL_GetGamepadName(g));
+/* the lines of snx_pad_motion_enable (pad_sdl.c), which turns a pad's motion sensors on */
+static void say_motion(int warn, const char* line) {
+    if (warn)
+        WARN("input: %s\n", line);
     else
-        WARN("input: cannot enable %s sensor on %s: %s\n", name, SDL_GetGamepadName(g), SDL_GetError());
-}
-static void enable_motion(SDL_Gamepad* g) {
-    enable_sensor(g, SDL_SENSOR_ACCEL, "accelerometer");
-    enable_sensor(g, SDL_SENSOR_GYRO, "gyroscope");
-    enable_sensor(g, SDL_SENSOR_ACCEL_L, "left accelerometer");
-    enable_sensor(g, SDL_SENSOR_GYRO_L, "left gyroscope");
-    enable_sensor(g, SDL_SENSOR_ACCEL_R, "right accelerometer");
-    enable_sensor(g, SDL_SENSOR_GYRO_R, "right gyroscope");
-    if (!SDL_GamepadHasSensor(g, SDL_SENSOR_ACCEL) && !SDL_GamepadHasSensor(g, SDL_SENSOR_ACCEL_L) &&
-        !SDL_GamepadHasSensor(g, SDL_SENSOR_ACCEL_R))
-        LOG("input: %s exposes no motion sensors through SDL\n", SDL_GetGamepadName(g));
+        LOG("input: %s\n", line);
 }
 /* SDL reads SDL_GAMECONTROLLERCONFIG_FILE during initialization. Without that override, load the user's mappings
    from the same configuration directory as the game's .ini. Mapping a connected joystick raises GAMEPAD_ADDED. */
@@ -298,16 +293,54 @@ static int slot_for(u32 id) {
     }
     return snx_pad_slot(want, alike, players, SNX_GAMEPADS, taken);
 }
+/* who a controller is, for connect.h: its serial, else its GUID (two alike without one are told apart by when they
+   come back) */
+static void who_of(SDL_Gamepad* g, char* out, size_t n) {
+    const char* serial = SDL_GetGamepadSerial(g);
+    char guid[33];
+    if (serial && *serial) {
+        snprintf(out, n, "serial:%s", serial);
+        return;
+    }
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(SDL_GetGamepadID(g)), guid, sizeof guid);
+    snprintf(out, n, "guid:%s", guid);
+}
+static unsigned busy(void) {
+    unsigned b = 0;
+    int i;
+    for (i = 0; i < SNX_GAMEPADS; i++) b |= (unsigned)(g_pads[i] != NULL) << i;
+    return b;
+}
 void gamepad_open(u32 id) {
     int i;
     char guid[33];
     if (is_open(id)) return;
-    i = slot_for(id);
-    if (i < 0) {
-        LOG("input: %s takes no player: every free one names another controller\n", SDL_GetGamepadNameForID(id));
-        return;
+    if (g_settings.controller_assignment) { /* as a console's: opened first, as its serial says who it is */
+        SDL_Gamepad* g = SDL_OpenGamepad(id);
+        char who[64];
+        if (!g) {
+            WARN("input: cannot open SDL gamepad %s (id %lu): %s\n",
+                 SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "Unknown", (unsigned long)id,
+                 SDL_GetError());
+            return;
+        }
+        who_of(g, who, sizeof who);
+        i = connect_join(who, busy(), plat_ns());
+        if (i < 0) {
+            LOG("input: %s waits: the eight players are taken, or kept for controllers that left\n",
+                SDL_GetGamepadName(g) ? SDL_GetGamepadName(g) : "Gamepad");
+            SDL_CloseGamepad(g);
+            return;
+        }
+        g_pads[i] = g;
+    } else {
+        i = slot_for(id);
+        if (i < 0) {
+            LOG("input: %s takes no player: every free one names another controller\n", SDL_GetGamepadNameForID(id));
+            return;
+        }
+        g_pads[i] = SDL_OpenGamepad(id);
     }
-    g_pads[i] = SDL_OpenGamepad(id);
     if (!g_pads[i]) {
         WARN("input: cannot open SDL gamepad %s (id %lu): %s\n",
              SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "Unknown", (unsigned long)id, SDL_GetError());
@@ -325,47 +358,98 @@ void gamepad_open(u32 id) {
             mapping ? mapping : "unavailable");
         SDL_free(mapping);
     }
-    enable_motion(g_pads[i]);
+    snx_pad_motion_enable(g_pads[i], say_motion);
     ui_lock();
     snprintf(g_names[i], sizeof g_names[i], "%s",
              SDL_GetGamepadName(g_pads[i]) ? SDL_GetGamepadName(g_pads[i]) : "Gamepad");
     snx_pad_labels(g_pads[i], g_labels[i]);
     g_symmetric[i] = snx_pad_symmetric(g_pads[i]);
+    if (g_settings.controller_assignment) { /* as Eden's hints: which controller joined, and as which player */
+        char said[96];
+        snprintf(said, sizeof said, "P%d: %s joined", i + 1, g_names[i]);
+        overlay_toast(said, plat_ns());
+    }
     ui_unlock();
 }
 void gamepad_close(u32 id) {
-    SDL_JoystickID* ids;
-    int i, n = 0;
+    int i;
     for (i = 0; i < SNX_GAMEPADS; i++)
         if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) {
+            g_left_type[i] = SDL_GetGamepadType(g_pads[i]);
             SDL_CloseGamepad(g_pads[i]);
             g_pads[i] = NULL;
             g_menu_layout.blocked[i] = 0;
             memset(g_accel_sum[i], 0, sizeof g_accel_sum[i]);
             memset(g_gyro_sum[i], 0, sizeof g_gyro_sum[i]);
             ui_lock();
+            if (g_settings.controller_assignment) { /* its player kept for it a while */
+                char said[96];
+                connect_leave(i, plat_ns());
+                snprintf(said, sizeof said, "P%d: %s left", i + 1, g_names[i]);
+                overlay_toast(said, plat_ns());
+            }
             g_names[i][0] = 0;
             ui_unlock();
         }
-    /* a waiting pad takes the freed slot when all eight were occupied */
+    gamepad_open_waiting();
+}
+void gamepad_open_waiting(void) { /* a waiting pad takes a freed slot when all eight were taken */
+    SDL_JoystickID* ids;
+    int i, n = 0;
     ids = SDL_GetGamepads(&n);
     if (!ids) return;
     for (i = 0; i < n; i++) gamepad_open(ids[i]);
     SDL_free(ids);
 }
-
-/* the dead zone as a circle, so a stick pushed along one axis keeps the small part of the other, and the travel past
-   it spread over the whole range, so the stick starts from nothing and still reaches the edge (a square gate's corner
-   is past it) */
-static void dz(i32* x, i32* y) {
-    double r = sqrt((double)*x * *x + (double)*y * *y), z = g_settings.stick_dead_zone * 32767.0 / 100, k;
-    if (r <= z) {
-        *x = *y = 0;
-        return;
+int gamepad_slot_kept(int slot) { return g_settings.controller_assignment && connect_kept(slot, plat_ns()); }
+int gamepad_slot_kept_type(int slot) {
+    return slot >= 0 && slot < SNX_GAMEPADS ? g_left_type[slot] : SDL_GAMEPAD_TYPE_UNKNOWN;
+}
+void gamepad_console(int plus, u64 now_ns) {
+    static int was; /* gamepad_assign at the last poll */
+    char notice[OVERLAY_COLS_MAX + 1], who[64];
+    unsigned freed;
+    int what, pads = 0, i;
+    u64 now = now_ns;
+    if (g_settings.controller_assignment != was) { /* switched: the players as they are now, none kept */
+        was = g_settings.controller_assignment;
+        connect_reset();
+        if (g_console_paused) {
+            g_console_paused = 0;
+            game_resume();
+        }
+        for (i = 0; i < SNX_GAMEPADS && was; i++)
+            if (g_pads[i]) {
+                who_of(g_pads[i], who, sizeof who);
+                connect_held(i, who);
+            }
     }
-    k = ((r < 32767 ? r : 32767) - z) / (32767 - z) * 32767 / r;
-    *x = (i32)(*x * k);
-    *y = (i32)(*y * k);
+    if (!was) return;
+    for (i = 0; i < SNX_GAMEPADS; i++) pads += g_pads[i] != NULL;
+    what = connect_tick(now, !game_paused(), pads, plus, notice, sizeof notice, &freed);
+    if (what == CONNECT_PAUSE && !g_console_paused) {
+        LOG("input: paused, %s\n", notice);
+        g_console_paused = !game_pause();
+    } else if (what == CONNECT_RESUME && g_console_paused) {
+        LOG("input: resumed%s%s\n", notice[0] ? ": " : ", the controllers are back", notice);
+        g_console_paused = 0;
+        game_resume();
+    }
+    if (notice[0]) { /* the pause's, kept while it lasts */
+        ui_lock();
+        overlay_toast(notice, now);
+        ui_unlock();
+    }
+    if (freed) gamepad_open_waiting(); /* a player no longer kept: a waiting ninth takes it */
+}
+
+/* the dead zone as a circle (pad_map.h), the travel past it spread over the whole range, so the stick starts from
+   nothing and still reaches the edge (a square gate's corner is past it) */
+static void dz(i32* x, i32* y) {
+    double sx = *x, sy = *y;
+    snx_pad_dead_zone(&sx, &sy, g_settings.stick_dead_zone * 32767.0 / 100, 32767);
+    *x = (i32)sx;
+    *y = (i32)sy;
 }
 /* SDL's Y axes point down, the Switch's up */
 static i32 up(i32 v) { return v == -32768 ? 32767 : -v; }
@@ -410,12 +494,8 @@ int gamepad_active(void) {
    player's, else every player's), then A and B swapped as its player says, else as every player's */
 static void map_of(int slot, SnxPadMap* map) {
     const SnxPlayerConfig* p = slot >= 0 && slot < SNX_GAMEPADS ? &g_players[slot] : NULL;
-    SnxPadMap placed;
-    snx_pad_map_position(&placed);
-    *map = p && p->has_map ? p->own : g_cfg.own;
-    snx_pad_map_fill(map, &placed);
     int swap = p && g_settings.player_swap_a_b[slot] >= 0 ? g_settings.player_swap_a_b[slot] : g_settings.swap_a_b;
-    if (g_menu_layout.menu || swap) snx_pad_map_swap_ab(map);
+    snx_pad_map_sent(map, p && p->has_map ? &p->own : &g_cfg.own, g_menu_layout.menu || swap);
     if (g_menu_layout.menu == 1)
         for (int c = 0; c < SNX_PAD_CONTROLS; c++)
             if (map->bit[c] == 2 || map->bit[c] == 3) map->bit[c] = (signed char)(5 - map->bit[c]);

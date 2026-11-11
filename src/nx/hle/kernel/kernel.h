@@ -10,8 +10,8 @@
 
 /* the one application process's id, which IPC PID descriptors carry too */
 #define K_PROCESS_ID 0x51ull
-#define NCORES       8 /* maximum; the platform and NPDM core mask limit each process */
-#define THREAD_MAX   96 /* the application's ThreadCountMax: creating one more answers R_LIMIT */
+#define NCORES       8 /* maximum; the platform and NPDM core mask limit each process (an Ounce application uses 0 to 5) */
+#define THREAD_MAX   96   /* the application's ThreadCountMax: creating one more answers SNX_RC_SVC_LIMIT_REACHED */
 #define H_MAX        1024 /* handles: the most the console's handle table holds */
 
 /* what a kernel object is (KObj.type) */
@@ -133,6 +133,13 @@ void kernel_init(void);
    holds (footprint), when measured says the system told both. The game is told no more than mem_fit_budget's */
 void mem_fit(int measured, u64 available, u64 footprint);
 u64 mem_fit_budget(u64 available, u64 footprint);
+/* Says in the log, for an Ounce game the player gave a memory_gb other than its default 0, that the key does not
+   change what the game is told, and the amount it is told. After mem_fit, whose measure that amount follows */
+void mem_gb_said(void);
+/* For a crash that looks like a game out of memory: what the game was told, where that amount came from and the key
+   that tells it more, in out; 0, and an empty out, when no key does (an Ounce game told all of its pool, memory_gb
+   at 6 or more) */
+int mem_short_hint(char* out, size_t size);
 u32 h_new(KObj* o); /* a new handle to o, which takes a reference */
 /* an object as a number, which a save state can hold: its type and its slot in its type's pool, 0 for none. kobj_at
    is the object again, NULL for 0 */
@@ -153,6 +160,7 @@ int svc_mem_range_locked(u64 addr, u64 size);
 KObj* h_get_ref(u32 h, int t);
 
 KEvent* kevent_new(const char* name);
+KEvent* kevent_try_new(const char* name); /* NULL when every event is in use */
 void kevent_signal(KEvent* e);
 void kevent_clear(KEvent* e);
 
@@ -198,6 +206,11 @@ void snx_svc32(SnxArmCPU* a, u32 imm);
 extern void (*const g_svc64[SNX_SVC_COUNT])(CPU* c, u32 imm);
 /* SVC #imm's name in hos.svc (WaitSynchronization), NULL for a number it does not name */
 const char* svc_name(u32 imm);
+/* with log=2, the requests ipc.c served since the last call (ipc.c counts each by service and command, and the time
+   from the request's arrival to its reply, the handler's waits included): one line with their sum and the
+   IPC_STAT_TOP pairs that took the most time. From the renderer, beside guest_stats_log; the first call, and one
+   after the log's level rose to 2, only starts the window */
+void ipc_stats_log(u64 now_ns);
 
 KShmem* kshmem_new(u64 size, const char* name);
 u8* kshmem_ptr(KShmem* s);
@@ -214,6 +227,11 @@ void kernel_dump_threads(void);
 u64 kernel_thread_name(u32 ix, char* out, int n);
 /* how long threads waited for their cores and how busy each core was, logged at exit */
 void kernel_core_report(void);
+/* host thread tid (plat_tid's) waits in a fault on memory the GPU holds: its guest thread lets go of its emulated
+   core until it runs again (plat_trap_waiting) */
+void kthread_fault_lend(u32 tid);
+/* the frontend's tick: a line for each core whose holder keeps it 250 ms after a waiter of better priority came */
+void kernel_core_watch(void);
 void mem_report(char* out, int n);
 
 /* g_klock, the kernel lock, is g_host.kernel.klock (hle.h): every list a waiter or signaller touches is under it */

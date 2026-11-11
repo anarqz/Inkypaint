@@ -82,6 +82,14 @@ void syncpt_events(void);
 u32 syncpt_promise(u32 id, u32 n);
 /* 1 once id reaches thresh (across the 32-bit wrap), 0 when the time runs out. 0 looks once, negative waits for good */
 int syncpt_wait(u32 id, u32 thresh, i64 timeout_ns);
+/* gsv.c: the syncpoint supervisor's armed waits, signaled when a syncpoint moves (called from syncpt_add) */
+void gsv_syncpt_changed(void);
+/* the game signaled event: whether it was the syncpoint cache's request event, answered by now */
+int gsv_syncpoint_request(u32 event);
+/* gsv.c: the VI2 display session's vsync (called from vi_vsync_tick at 60 Hz) */
+void gsv_vsync_tick(void);
+/* the syncpoint shim's guest CPU page (GET_SYNC_RO_MAP), 0 until bound: the game reads syncpoint values there */
+extern u64 g_sync_shim_cpu;
 /* Runs fn(arg) on the GPU thread after the submissions that promised the fences (id[i], val[i]), i < n <= 4. A fence
    nothing queued has promised is waited for here instead, for at most 1 s, and its id[i] is set to ~0 */
 void nv_gpu_call_after(u32 n, u32* id, const u32* val, void (*fn)(void*), void* arg);
@@ -160,12 +168,11 @@ typedef struct {
     u32 nbound, query;
     int stale; /* the runs changed since the index was built */
 } GAlias;
-/* an nvhost-ctrl event slot. ev is made on first use and nvdrv keeps a reference. An armed slot is signaled once
-   syncpoint id reaches thresh; armed changes under nvev_lk */
+/* an nvhost-ctrl event slot. ev is made on first use and nvdrv keeps a reference. An armed slot (its bit in
+   HleNvdrv's armed_mask) is signaled once syncpoint id reaches thresh */
 typedef struct {
     u32 ev; /* its kernel object id */
     u32 id, thresh;
-    int armed;
 } NvEvent;
 /* a ctrl fd's event slots (ctrl_evt, a pool under nvev_lk) */
 typedef struct {
@@ -185,6 +192,9 @@ typedef struct {
        the entry and its channel stay while an ioctl uses them, and Open doesn't hand the fd out again meanwhile */
     u32 users;
     int closed;
+    int s2; /* DEV_CTRLGPU: Ounce characteristics; DEV_GPU: native channel completion semantics */
+    u32 tsg_fd; /* DEV_GPU: 1 + the native timeslice-group fd, zero when unbound */
+    u32 tsg_subcontext; /* DEV_GPU: native subcontext within that group */
 } NvFile;
 /* a (device, ioctl) pair logged already */
 typedef struct {
@@ -209,6 +219,7 @@ typedef struct {
     u32 ngruns, capgruns;
     GAlias alias;
     u32 big_page_bits; /* 64K (AS_BIG_PAGE_BITS_64K) until ALLOC_AS_EX asks otherwise */
+    u64 as_range_start, as_range_end, as_range_split; /* ALLOC_AS_EX ranges reported by GET_VA_REGIONS */
     VaRange* vafree;
     u32 nvafree, capvafree;
     int va_ready; /* the free ranges hold the whole region at first (va_init) */
@@ -225,6 +236,11 @@ typedef struct {
     u32 ctrl_ev[NV_FDS];
     NvEventTable ctrl_evt[NV_CTRL_TABLES];
     u32 ctrl_evt_next;
+    /* the event slots armed now, a bit each under nvev_lk, and the tables that have one: syncpt_add skips the scan of
+       every slot while none is, which is the common case for a game that waits on none of them */
+    u64 armed_mask[NV_CTRL_TABLES];
+    /* RFC #142 rule 1's exception, a summary read without the lock: 1 ns a syncpt_add, the 64 words of armed_mask 8 */
+    u64 armed_tables;
     /* a game thread arms a slot while GPU and video threads run nv_events_check after their increments: syncpt_add's
        at once, syncpt_add_quiet's at the outermost vk_unlock, after vk_lock goes (syncpt_events). Arming clears the
        event first and does both in one hold: an increment between a separate arm and clear would signal and then

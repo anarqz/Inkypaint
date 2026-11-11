@@ -7,6 +7,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/upscale_spv.h"
 #include "nx/runtime/platform/log.h"
+#include <stdlib.h>
 
 static struct {
     VkDescriptorSetLayout ds;
@@ -57,11 +58,30 @@ static int up_init(void) {
     return 1;
 }
 
+/* A full-frame storage output is also sampled and presented as an image. Give it the render-target cache's
+   identity so those consumers can use its pixels directly. Publishing it to guest memory on a host without
+   ownership traps otherwise reads the entire 4K frame back to the CPU, then uploads it again every frame.
+   Restrict this to layouts the render-target cache represents exactly; other layouts keep the existing path. */
+static Surf* upscale_target(Surf* t) {
+    if (getenv("SNX_UPSCALE_READBACK")) return NULL;
+    if (t->is_rt) return t;
+    if (t->type != VK_IMAGE_VIEW_TYPE_2D || t->layers != 1 || t->levels != 1 ||
+        t->f.conv || t->f.bw != 1 || t->f.bh != 1 || t->tile_w || t->bd || (t->gva >> 63)) return NULL;
+    u32 key = vk_rt_format_key(t->f.vk);
+    if (!key) return NULL;
+    Surf* rt = vk_rt_array(t->gva, t->w, t->h, key, t->bl ? t->bh << 4 : 0x1000, t->pitch,
+                           1, t->layer_size, 0, DS_MSAA_1X1);
+    return rt && rt->f.vk == t->f.vk && rt->storage_capable ? rt : NULL;
+}
+
 int vk_surf_upscale(Surf* src, Surf* dst, int decode) {
     if (!src || !dst || src == dst || src->f.depth || dst->f.depth || src->f.is_int || dst->f.is_int || src->msaa ||
         dst->msaa || src->layout == VK_IMAGE_LAYOUT_UNDEFINED || !dst->storage_capable ||
         !g_vk.feat.shaderStorageImageWriteWithoutFormat || !up_init())
         return 0;
+    Surf* target = upscale_target(dst);
+    if (target == src) target = NULL;
+    if (target) dst = target;
     static const VkComponentMapping identity = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
                                                 VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
     VkImageView in = vk_tex_view(src, VK_IMAGE_VIEW_TYPE_2D, 0, &identity, 0);
@@ -94,7 +114,10 @@ int vk_surf_upscale(Surf* src, Surf* dst, int decode) {
     rec_CmdPushConstants(cb, g_up.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
     rec_CmdDispatch(cb, (dst->sw + 7) / 8, (dst->sh + 7) / 8, 1);
     vk_surf_wrote(dst);
-    if (!vk_surf_publish(dst)) {
+    if (target) {
+        vk_rt_drawn(dst); /* texture views, copies and presentation find the GPU's newest pixels */
+        LOG_LIMIT(1, "vulkan: upscale output kept on the GPU at %ux%u, without full-frame CPU readback\n", dst->sw, dst->sh);
+    } else if (!vk_surf_publish(dst)) {
         LOG_LIMIT(1, "vulkan: the upscale stand-in's output isn't kept on the GPU: it is written back\n");
         vk_surf_flush(dst, NULL);
     }

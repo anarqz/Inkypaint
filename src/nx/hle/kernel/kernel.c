@@ -6,6 +6,7 @@
    SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project */
 /* kernel objects and their references, the handle table, waiting on objects and waking, events */
 #include "nx/hle/kernel/kernel_int.h"
+#include "common/utilities/bits.h"
 #include "nx/hle/hle.h"
 #include "nx/runtime/clock.h"
 
@@ -151,7 +152,7 @@ int h_close(u32 h) {
     i = h_index_nl(h);
     if (i < 0) {
         klock_unlock();
-        R_THROW(R_BADHANDLE);
+        R_THROW(SNX_RC_SVC_INVALID_HANDLE);
     }
     o = kobj_at(g_hle.kernel.htab[i].obj);
     g_hle.kernel.htab[i].obj = 0;
@@ -170,6 +171,8 @@ void waiter_add(KObj* o, KThread* t) {
     if (t->nwaits == (int)(sizeof t->waits / sizeof *t->waits)) fatal("A thread waits on more than 64 objects");
     t->waits[t->nwaits++] = kobj_id(o);
     o->nwait++;
+    u32 slot = kt_ix(t) - 1;
+    g_host.kernel.waiting[slot / 64] |= 1ull << (slot % 64);
 }
 void waiter_del(KObj* o, KThread* t) {
     u32 id = kobj_id(o);
@@ -179,25 +182,36 @@ void waiter_del(KObj* o, KThread* t) {
             memmove(t->waits + i, t->waits + i + 1, sizeof *t->waits * (size_t)(t->nwaits - i - 1));
             t->nwaits--;
             o->nwait--;
+            if (!t->nwaits) {
+                u32 slot = kt_ix(t) - 1;
+                g_host.kernel.waiting[slot / 64] &= ~(1ull << (slot % 64));
+            }
             return;
         }
 }
-/* the waiters are found among the threads: few objects have any, and those with one have a handful */
+void kernel_waiters_rebuild(void) {
+    memset(g_host.kernel.waiting, 0, sizeof g_host.kernel.waiting);
+    for (u32 i = 0; i < KTHREAD_MAX; i++)
+        if (g_hle.thread.threads[i].o.type == KO_THREAD && g_hle.thread.threads[i].nwaits)
+            g_host.kernel.waiting[i / 64] |= 1ull << (i % 64);
+}
+/* the waiters are found among the threads in waits (g_host.kernel.waiting): few objects have any, and those with one
+   have a handful. A thread's slot bit can outlive its wait only on a freed slot, which the type check skips */
 static void wake_waiters_nl(KObj* o, int kind) {
-    u32 id;
-    int i, k;
     if (!o->nwait) return;
-    id = kobj_id(o);
-    for (i = 0; i < KTHREAD_MAX; i++) {
-        KThread* w = &g_hle.thread.threads[i];
-        if (w->o.type != KO_THREAD || !w->nwaits ||
-            (kind ? w->wait_kind != kind : w->wait_kind != 1 && w->wait_kind != 5))
-            continue;
-        for (k = 0; k < w->nwaits && w->waits[k] != id; k++) {}
-        if (k == w->nwaits) continue;
-        if (w->wait_kind == 1 && !w->woken) w->wait_key = id;
-        wake(w, 0);
-    }
+    u32 id = kobj_id(o);
+    for (u32 word = 0; word < KTHREAD_MAX / 64; word++)
+        for (u64 bits = g_host.kernel.waiting[word]; bits; bits &= bits - 1) {
+            KThread* w = &g_hle.thread.threads[word * 64 + snx_ctz64(bits)];
+            int k;
+            if (w->o.type != KO_THREAD || !w->nwaits ||
+                (kind ? w->wait_kind != kind : w->wait_kind != 1 && w->wait_kind != 5))
+                continue;
+            for (k = 0; k < w->nwaits && w->waits[k] != id; k++) {}
+            if (k == w->nwaits) continue;
+            if (w->wait_kind == 1 && !w->woken) w->wait_key = id;
+            wake(w, 0);
+        }
 }
 void kobj_wake_nl(KObj* o, int kind) { wake_waiters_nl(o, kind); }
 /* ends t's wait with result. Only the first wake of a wait counts: a thread signaled by an object and then cancelled
@@ -259,16 +273,20 @@ int sleep_nl(KThread* t, i64 timeout) {
 
 /* ============================================================ events */
 /* the readable end, with no reference: the first handle takes one, or the service that keeps it. From
-   g_hle.kernel.events (KEVENT_MAX) */
-KEvent* kevent_new(const char* name) {
+   g_hle.kernel.events (KEVENT_MAX): kevent_new for an event of the runtime's own, kevent_try_new for one a request of
+   the game's makes, NULL when the pool is full */
+static KEvent* event_take(const char* name, int own) {
     KEvent* e;
     pm_lock(&g_host.kernel.pool_lk);
-    e = (KEvent*)POOL_TAKE(g_hle.kernel.events, g_hle.kernel.event_next, "events");
-    e->o.type = KO_EVENT;
+    e = own ? (KEvent*)POOL_TAKE(g_hle.kernel.events, g_hle.kernel.event_next, "events")
+            : (KEvent*)POOL_TRY(g_hle.kernel.events, g_hle.kernel.event_next);
+    if (e) e->o.type = KO_EVENT;
     pm_unlock(&g_host.kernel.pool_lk);
-    kobj_set_name(&e->o, name);
+    if (e) kobj_set_name(&e->o, name);
     return e;
 }
+KEvent* kevent_new(const char* name) { return event_take(name, 1); }
+KEvent* kevent_try_new(const char* name) { return event_take(name, 0); }
 /* An event stays signaled until it is cleared, waking every waiter. The console notifies only when the event was
    clear, when no thread can be waiting on it; the waiters are woken either way here, in case a service set the flag
    by itself */

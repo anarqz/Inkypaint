@@ -9,20 +9,11 @@
 #include "nx/hle/hle.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/tracy.h"
+#include "common/utilities/bits.h"
 #include <assert.h>
 
 #define SFCI                 0x49434653u /* the CmifInHeader's magic */
 #define SFCO                 0x4F434653u /* the CmifOutHeader's */
-/* sf's results (module 10, cmif) and hipc's (module 11) */
-#define RC_NOTSUPPORTED      RC(10, 1)
-#define RC_BADHEADERSIZE     RC(10, 202)
-#define RC_BADINHEADER       RC(10, 211)
-#define RC_UNKNOWNCOMMAND    RC(10, 221)
-#define RC_BADNUMINOBJECTS   RC(10, 235)
-#define RC_TARGETNOTFOUND    RC(10, 261)
-#define RC_BADCMIFREQUEST    RC(11, 420)
-#define RC_TARGETNOTDOMAIN   RC(11, 491)
-#define RC_DOMAINOBJNOTFOUND RC(11, 492)
 /* the server's message buffer, which the raw data and every reply fit in */
 #define SERVER_MSG           0x100u
 /* what QueryPointerBufferSize answers unless the service sets its own (SvcObj.ptrbuf): the size of the server's
@@ -34,11 +25,9 @@ enum { IPC_DOMAIN_SESSION = 1, IPC_DOMAIN_MESSAGE = 2 };
 
 /* the message's words are little-endian, as every field of HIPC and CMIF is: the descriptors' packed bitfields are
    taken apart from the converted word */
-static u32 rd32(const u8* p) { return snx_ld_le32(p); }
-static void wr32(u8* p, u32 v) { snx_st_le32(p, v); }
 
 /* ipc.c's state is g_hle.ipc (ipc.h): the service objects, sessions and domains, each a pool (hle.h), the warned
-   pairs, the registry and the crash report's ring */
+   pairs, the registry and the crash report's ring; log=2's counters are g_host.ipc's */
 
 /* ============================================================ the crash report's ring */
 u32 ipc_ring_count(void) { return __atomic_load_n(&g_hle.ipc.ring_n, __ATOMIC_RELAXED); }
@@ -83,6 +72,71 @@ static void ring_set(u32 seq, u32 kind, const char* name, u32 type, u32 cmd, con
     r->rc = rc;
 }
 
+/* ============================================================ log=2's counters */
+/* a served request of the service object name's command cmd took ns: its pair's count and time, under the pools'
+   lock. Only log=2 comes here */
+static void stat_add(const char* name, u32 cmd, u64 ns) {
+    IpcStat* s;
+    u32 i;
+    if (!name || !*name) name = "?";
+    i = snx_fnv32_step(snx_fnv1a32(SNX_FNV32_BASIS, name, strlen(name)), cmd) % IPC_STAT_SLOTS;
+    pm_lock(&g_host.ipc.lk);
+    for (;; i = (i + 1) % IPC_STAT_SLOTS) {
+        s = &g_host.ipc.stat[i];
+        if (!s->name || (s->cmd == cmd && (s->name == name || !strcmp(s->name, name)))) break;
+    }
+    if (!s->name) {
+        if (g_host.ipc.nstat < IPC_STAT_PAIRS) {
+            g_host.ipc.nstat++;
+            s->name = name;
+            s->cmd = cmd;
+        } else
+            s = &g_host.ipc.stat_rest;
+    }
+    s->n++;
+    s->ns += ns;
+    pm_unlock(&g_host.ipc.lk);
+}
+void ipc_stats_log(u64 now_ns) {
+    IpcStat top[IPC_STAT_TOP], rest;
+    char list[IPC_STAT_TOP * 96], more[128] = "";
+    u64 since, n = 0, ns = 0;
+    unsigned k = 0, pairs = 0;
+    size_t at = 0;
+    int on = g_settings.log_level >= 2;
+    double s;
+    pm_lock(&g_host.ipc.lk);
+    since = g_host.ipc.stat_since;
+    g_host.ipc.stat_since = on ? now_ns : 0;
+    if (on || since) /* the window's counts, taken and zeroed: the largest by time, then by requests */
+        for (u32 i = 0; i < IPC_STAT_SLOTS; i++) {
+            IpcStat* p = &g_host.ipc.stat[i];
+            unsigned j;
+            if (!p->n) continue;
+            pairs++, n += p->n, ns += p->ns;
+            j = k < IPC_STAT_TOP ? k++ : IPC_STAT_TOP;
+            for (; j > 0 && (top[j - 1].ns < p->ns || (top[j - 1].ns == p->ns && top[j - 1].n < p->n)); j--)
+                if (j < IPC_STAT_TOP) top[j] = top[j - 1];
+            if (j < IPC_STAT_TOP) top[j] = *p;
+            p->n = p->ns = 0;
+        }
+    rest = g_host.ipc.stat_rest;
+    g_host.ipc.stat_rest.n = g_host.ipc.stat_rest.ns = 0;
+    pm_unlock(&g_host.ipc.lk);
+    if (!on || !since || now_ns <= since) return;
+    s = (double)(now_ns - since) / 1e9;
+    for (unsigned i = 0; i < k && at < sizeof list; i++)
+        at += (size_t)snprintf(list + at, sizeof list - at, "%s %s cmd %u %llu in %.3f ms", i ? "," : "", top[i].name,
+                               top[i].cmd, (unsigned long long)top[i].n, (double)top[i].ns / 1e6);
+    if (!k) snprintf(list, sizeof list, " none");
+    if (rest.n)
+        snprintf(more, sizeof more, "; %llu more in %.3f ms to commands past the first %d", (unsigned long long)rest.n,
+                 (double)rest.ns / 1e6, IPC_STAT_PAIRS);
+    LOGV("ipc: %llu requests served in %.2f s (%.0f a second) took %.3f ms, to %u commands; the most time:%s%s\n",
+         (unsigned long long)(n + rest.n), s, (double)(n + rest.n) / s, (double)(ns + rest.ns) / 1e6, pairs, list,
+         more);
+}
+
 /* ============================================================ service objects */
 /* the object from its pool, and its data from the service's pool (when it has some): both under the lock, the data's
    first u32 the object's index plus 1 */
@@ -121,13 +175,16 @@ void svcobj_unref(SvcObj* o) {
 }
 
 /* ============================================================ domains */
+/* root's domain, which takes the caller's reference to it: NULL when all DOMAIN_MAX are in use */
 static Domain* domain_new(SvcObj* root) {
     Domain* d;
     pm_lock(&g_host.ipc.lk);
-    d = (Domain*)POOL_TAKE(g_hle.ipc.domains, g_hle.ipc.domain_next, "domains");
-    d->obj[0] = root;
-    d->n = 1;
-    d->refs = 1;
+    d = (Domain*)POOL_TRY(g_hle.ipc.domains, g_hle.ipc.domain_next);
+    if (d) {
+        d->obj[0] = root;
+        d->n = 1;
+        d->refs = 1;
+    }
     pm_unlock(&g_host.ipc.lk);
     return d;
 }
@@ -218,7 +275,8 @@ static int out_of_space(u64 addr, u64 size) { return size && (addr >= AS_SIZE ||
    descriptors of a kind: all are read and checked, the first MAX_BUFS kept. 0, or the result in kernel_rc */
 static u32 parse_hipc(IpcCtx* c, Hipc* h) {
     const u8* m = c->msg;
-    u32 w0 = rd32(m), w1 = rd32(m + 4), off = 8, ncopy = 0, nmove = 0, cmode, rloff, rl, i, nx, na, nb, nw, nc;
+    u32 w0 = snx_ld_le32(m), w1 = snx_ld_le32(m + 4), off = 8, ncopy = 0, nmove = 0, cmode, rloff, rl, i, nx, na, nb,
+        nw, nc;
     c->type = w0 & 0xFFFF;
     nx = (w0 >> 16) & 15;
     na = (w0 >> 20) & 15;
@@ -228,13 +286,13 @@ static u32 parse_hipc(IpcCtx* c, Hipc* h) {
     cmode = (w1 >> 10) & 15;
     rloff = (w1 >> 20) & 0x7FF;
     if (w1 >> 31) {
-        u32 sh = rd32(m + 8);
+        u32 sh = snx_ld_le32(m + 8);
         c->has_pid = (int)(sh & 1);
         ncopy = (sh >> 1) & 15;
         nmove = (sh >> 5) & 15;
         off = 12 + (c->has_pid ? 8u : 0u);
         for (i = 0; i < ncopy; i++)
-            if (i < 8) c->copy_h[c->ncopy++] = rd32(m + off + 4 * i);
+            if (i < 8) c->copy_h[c->ncopy++] = snx_ld_le32(m + off + 4 * i);
         off += 4 * (ncopy + nmove);
         if (c->has_pid) c->pid = K_PROCESS_ID; /* the kernel's, whatever the client wrote */
     }
@@ -242,25 +300,25 @@ static u32 parse_hipc(IpcCtx* c, Hipc* h) {
     h->raw_end = h->data + 4 * h->ndata;
     nc = cmode == 2 ? 1 : cmode > 2 ? cmode - 2 : 0;
     rl = rloff ? rloff * 4 : h->raw_end;
-    if ((u64)rl + 8 * (u64)nc > c->msg_size) return c->kernel_rc = R_BADCOMBO;
-    if (h->raw_end > SERVER_MSG) return c->kernel_rc = R_MSGTOOLARGE;
-    if (nmove) return c->kernel_rc = R_BADCOMBO;
+    if ((u64)rl + 8 * (u64)nc > c->msg_size) return c->kernel_rc = SNX_RC_SVC_INVALID_COMBINATION;
+    if (h->raw_end > SERVER_MSG) return c->kernel_rc = SNX_RC_SVC_MESSAGE_TOO_LARGE;
+    if (nmove) return c->kernel_rc = SNX_RC_SVC_INVALID_COMBINATION;
     for (i = 0; i < nx; i++, off += 8) { /* X: the pointer buffer's send statics */
-        u32 d0 = rd32(m + off), d1 = rd32(m + off + 4);
+        u32 d0 = snx_ld_le32(m + off), d1 = snx_ld_le32(m + off + 4);
         IpcBuf b;
         b.addr = d1 | (u64)((d0 >> 12) & 15) << 32 | (u64)((d0 >> 6) & 7) << 36;
         b.size = d0 >> 16;
         b.flags = (d0 & 63) | ((d0 >> 9) & 7) << 6; /* the static's index */
-        if (out_of_space(b.addr, b.size)) return c->kernel_rc = R_BADMEMSTATE;
+        if (out_of_space(b.addr, b.size)) return c->kernel_rc = SNX_RC_SVC_INVALID_CURRENT_MEMORY;
         if (i < MAX_BUFS) c->x[c->nx++] = b;
     }
     for (i = 0; i < na + nb + nw; i++, off += 12) { /* A, B, W: mapped buffers */
-        u32 d0 = rd32(m + off), d1 = rd32(m + off + 4), d2 = rd32(m + off + 8);
+        u32 d0 = snx_ld_le32(m + off), d1 = snx_ld_le32(m + off + 4), d2 = snx_ld_le32(m + off + 8);
         IpcBuf b;
         b.addr = d1 | (u64)(d2 >> 28) << 32 | (u64)((d2 >> 2) & 0x3FFFFF) << 36;
         b.size = d0 | (u64)((d2 >> 24) & 15) << 32;
         b.flags = d2 & 3;
-        if (out_of_space(b.addr, b.size)) return c->kernel_rc = R_BADMEMSTATE;
+        if (out_of_space(b.addr, b.size)) return c->kernel_rc = SNX_RC_SVC_INVALID_CURRENT_MEMORY;
         if (i < na) {
             if (i < MAX_BUFS) c->a[c->na++] = b;
         } else if (i < na + nb) {
@@ -269,24 +327,24 @@ static u32 parse_hipc(IpcCtx* c, Hipc* h) {
             c->w[c->nw++] = b;
     }
     for (i = 0; i < nc; i++) { /* C: the receive list */
-        u32 d0 = rd32(m + rl + 8 * i), d1 = rd32(m + rl + 8 * i + 4);
+        u32 d0 = snx_ld_le32(m + rl + 8 * i), d1 = snx_ld_le32(m + rl + 8 * i + 4);
         IpcBuf b;
         b.addr = d0 | (u64)(d1 & 0xFFFF) << 32;
         b.size = d1 >> 16;
         b.flags = 0;
-        if (out_of_space(b.addr, b.size)) return c->kernel_rc = R_BADMEMSTATE;
+        if (out_of_space(b.addr, b.size)) return c->kernel_rc = SNX_RC_SVC_INVALID_CURRENT_MEMORY;
         if (i < MAX_BUFS) c->c[c->nc++] = b;
     }
-    if (nc && rloff && rl < h->raw_end) return c->kernel_rc = R_BADCOMBO;
+    if (nc && rloff && rl < h->raw_end) return c->kernel_rc = SNX_RC_SVC_INVALID_COMBINATION;
     R_SUCCEED();
 }
 /* why the kernel refused a request, for the log */
 static const char* kernel_refusal(u32 rc) {
     switch (rc) {
-        case R_BADCOMBO:
+        case SNX_RC_SVC_INVALID_COMBINATION:
             return "a header describing more than the message buffer, a move handle or a misplaced receive list";
-        case R_MSGTOOLARGE: return "raw data past the server's 0x100 bytes";
-        case R_BADMEMSTATE: return "a buffer outside the address space";
+        case SNX_RC_SVC_MESSAGE_TOO_LARGE: return "raw data past the server's 0x100 bytes";
+        case SNX_RC_SVC_INVALID_CURRENT_MEMORY: return "a buffer outside the address space";
         default: return "?";
     }
 }
@@ -299,9 +357,9 @@ u32 ipc_user_buffer(u64 addr, u64 size) {
     MemBlock b;
     u64 a = addr;
     u32 state = 0, perm = 0;
-    R_UNLESS(!(addr & 0xFFF), R_BADADDR);
-    R_UNLESS(size && !(size & 0xFFF), R_BADSIZE);
-    R_UNLESS(addr < AS_SIZE && size <= AS_SIZE - addr, R_BADMEMSTATE);
+    R_UNLESS(!(addr & 0xFFF), SNX_RC_SVC_INVALID_ADDRESS);
+    R_UNLESS(size && !(size & 0xFFF), SNX_RC_SVC_INVALID_SIZE);
+    R_UNLESS(addr < AS_SIZE && size <= AS_SIZE - addr, SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     while (a < addr + size) {
         mem_query(a, &b);
         if (a == addr) {
@@ -310,7 +368,7 @@ u32 ipc_user_buffer(u64 addr, u64 size) {
         }
         if (b.state != state || b.perm != perm || b.attr || !(b.state & MS_FLAG_IPC_USER_BUFFER) || b.perm != PERM_RW ||
             !b.size)
-            R_THROW(R_BADMEMSTATE);
+            R_THROW(SNX_RC_SVC_INVALID_CURRENT_MEMORY);
         a = b.addr + b.size;
     }
     R_SUCCEED();
@@ -327,45 +385,45 @@ static void parse_cmif(IpcCtx* c, const Hipc* h, int domain) {
         u32 nobj;
         c->is_domain = IPC_DOMAIN_MESSAGE; /* refused or not, the reply is a domain one */
         if (avail < 16) {
-            c->header_rc = RC_BADHEADERSIZE;
+            c->header_rc = SNX_RC_SF_INVALID_CMIF_HEADER_SIZE;
             return;
         }
         nobj = d[1];
         payload = d[2] | d[3] << 8;
-        c->domain_obj = rd32(d + 4);
-        c->token = rd32(d + 12);
+        c->domain_obj = snx_ld_le32(d + 4);
+        c->token = snx_ld_le32(d + 12);
         if (d[0] == 2) /* Close: nothing more */
             return;
         if (d[0] != 1)
-            c->domain_rc = RC_BADINHEADER;
+            c->domain_rc = SNX_RC_SF_INVALID_CMIF_IN_HEADER;
         else if (16 + payload + 4 * (i32)nobj > avail)
-            c->domain_rc = RC_BADHEADERSIZE;
+            c->domain_rc = SNX_RC_SF_INVALID_CMIF_HEADER_SIZE;
         else if (nobj > 8)
-            c->domain_rc = RC_BADNUMINOBJECTS;
+            c->domain_rc = SNX_RC_SF_INVALID_IN_OBJECT_COUNT;
         else {
             u32 i;
             c->nin_objs = (int)nobj;
-            for (i = 0; i < nobj; i++) c->in_objs[i] = rd32(d + 16 + payload + 4 * i);
+            for (i = 0; i < nobj; i++) c->in_objs[i] = snx_ld_le32(d + 16 + payload + 4 * i);
         }
         d += 16;
         if (c->domain_rc) return;
     }
     if (payload < 16) {
         if (domain)
-            c->domain_rc = RC_BADHEADERSIZE;
+            c->domain_rc = SNX_RC_SF_INVALID_CMIF_HEADER_SIZE;
         else
-            c->header_rc = RC_BADHEADERSIZE;
+            c->header_rc = SNX_RC_SF_INVALID_CMIF_HEADER_SIZE;
         return;
     }
-    if (rd32(d) != SFCI || rd32(d + 4) > 1) {
+    if (snx_ld_le32(d) != SFCI || snx_ld_le32(d + 4) > 1) {
         if (domain)
-            c->domain_rc = RC_BADINHEADER;
+            c->domain_rc = SNX_RC_SF_INVALID_CMIF_IN_HEADER;
         else
-            c->header_rc = RC_BADINHEADER;
+            c->header_rc = SNX_RC_SF_INVALID_CMIF_IN_HEADER;
         return;
     }
-    c->cmd = rd32(d + 8);
-    if (!domain) c->token = rd32(d + 12);
+    c->cmd = snx_ld_le32(d + 8);
+    if (!domain) c->token = snx_ld_le32(d + 12);
     c->raw = d + 16;
     c->raw_size = (u32)(payload - 16);
 }
@@ -415,7 +473,8 @@ static void drop_outputs(IpcCtx* c) {
    move handle, ahead of the declared ones), then for CMIF the data words at the next 16-byte boundary (counted with 16
    bytes of padding, as sf counts them), a domain header in a domain message's reply, the CmifOutHeader, the data and
    a domain message's object ids; for TIPC the result and the data right after the handles, under the request's type.
-   What doesn't fit the server's 0x100 bytes is cut, and logged */
+   What doesn't fit the server's 0x100 bytes is cut, and logged. An object the handle table has no room for a session
+   of fails the request with OutOfHandles, and nothing of it goes out */
 static void respond(IpcCtx* c) {
     u8* m = c->msg;
     int dom = c->is_domain == IPC_DOMAIN_MESSAGE, i, nmove = 0;
@@ -423,10 +482,15 @@ static void respond(IpcCtx* c) {
     if (c->rc) drop_outputs(c);
     for (i = 0; i < c->nout_objs; i++) {
         SvcObj* o = c->out_objs[i];
+        c->out_objs[i] = NULL; /* the domain or the session has its reference from here */
         if (dom)
             ids[nids++] = o ? domain_add(c->sess->domain, o) : 0;
-        else
-            moves[nmove++] = o ? session_new(o) : 0;
+        else if (!(moves[nmove++] = o ? session_new(o) : 0) && o) {
+            while (nmove) /* the sessions of the objects before it go with their handles */
+                if (moves[--nmove]) h_close(moves[nmove]);
+            c->rc = SNX_RC_SVC_OUT_OF_HANDLES;
+            drop_outputs(c);
+        }
     }
     for (i = 0; i < c->nout_move; i++) moves[nmove++] = c->out_move[i];
     while (nmove > 15) { /* the special header counts 15 at most */
@@ -445,36 +509,38 @@ static void respond(IpcCtx* c) {
         size = limit;
     }
     words = c->tipc ? (4 + size) / 4 : (16 + hdrs + size + 4 * nids) / 4;
-    wr32(m, c->tipc ? c->type : 0);
-    wr32(m + 4, words | (off > 8 ? 0x80000000u : 0u));
+    snx_st_le32(m, c->tipc ? c->type : 0);
+    snx_st_le32(m + 4, words | (off > 8 ? 0x80000000u : 0u));
     if (off > 8) {
-        wr32(m + 8, (u32)c->nout_copy << 1 | (u32)nmove << 5);
-        for (i = 0; i < c->nout_copy; i++) wr32(m + 12 + 4 * i, c->out_copy[i]);
-        for (i = 0; i < nmove; i++) wr32(m + 12 + 4 * (c->nout_copy + i), moves[i]);
+        snx_st_le32(m + 8, (u32)c->nout_copy << 1 | (u32)nmove << 5);
+        for (i = 0; i < c->nout_copy; i++) snx_st_le32(m + 12 + 4 * i, c->out_copy[i]);
+        for (i = 0; i < nmove; i++) snx_st_le32(m + 12 + 4 * (c->nout_copy + i), moves[i]);
     }
     if (c->tipc) {
-        wr32(m + start, c->rc);
+        snx_st_le32(m + start, c->rc);
         memcpy(m + start + 4, c->out, size);
         return;
     }
     memset(m + off, 0, start - off);
     if (dom) {
-        wr32(m + start, nids);
+        snx_st_le32(m + start, nids);
         memset(m + start + 4, 0, 12);
         start += 16;
     }
-    wr32(m + start, SFCO);
-    wr32(m + start + 4, 0);
-    wr32(m + start + 8, c->rc);
-    wr32(m + start + 12, c->token);
+    snx_st_le32(m + start, SFCO);
+    snx_st_le32(m + start + 4, 0);
+    snx_st_le32(m + start + 8, c->rc);
+    snx_st_le32(m + start + 12, c->token);
     memcpy(m + start + 16, c->out, size);
-    for (i = 0; i < (int)nids; i++) wr32(m + start + 16 + size + 4 * (u32)i, ids[i]);
+    for (i = 0; i < (int)nids; i++) snx_st_le32(m + start + 16 + size + 4 * (u32)i, ids[i]);
 }
 
 /* ============================================================ serving */
 /* the request goes to o's dispatcher, and its result into the reply */
 static void serve(IpcCtx* c, SvcObj* o, u32 seq) {
     u32 in[2];
+    int timed = g_settings.log_level >= 2; /* all that a run without the counters pays for them */
+    u64 t0 = timed ? plat_ns() : 0;
     SNX_ZONE_TV(z_ipc, "ipc", c->cmd, "%s cmd %u", o->name, c->cmd);
     ipc_in(c, 0, &in[0], 4);
     ipc_in(c, 4, &in[1], 4);
@@ -484,6 +550,7 @@ static void serve(IpcCtx* c, SvcObj* o, u32 seq) {
     c->rc = (u32)o->dispatch(o, c);
     ring_set(seq, IPC_REC_SERVED, o->name, c->type, c->cmd, in, c->rc, NULL);
     respond(c);
+    if (timed) stat_add(o->name, c->cmd, plat_ns() - t0);
 }
 /* a request sf answers without the service: a refusal, or a control request */
 static void answer(IpcCtx* c, u32 rc, u32 seq, const char* name, const char* what) {
@@ -504,6 +571,14 @@ static u32 control(IpcCtx* c, KSession* s) {
                 Domain* n;
                 svcobj_ref(s->obj);
                 n = domain_new(s->obj);
+                if (!n) {
+                    svcobj_unref(s->obj);
+                    WARN_LIMIT(4,
+                               "ipc: %s: all %d domains are in use, ConvertCurrentObjectToDomain gets OutOfDomains "
+                               "(%#x)\n",
+                               s->obj ? s->obj->name : "session", DOMAIN_MAX, SNX_RC_SF_HIPC_OUT_OF_DOMAINS);
+                    R_THROW(SNX_RC_SF_HIPC_OUT_OF_DOMAINS);
+                }
                 if (!__atomic_compare_exchange_n(&s->domain, &d, n, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                     domain_unref(n); /* another thread converted it first */
             }
@@ -511,31 +586,35 @@ static u32 control(IpcCtx* c, KSession* s) {
             R_SUCCEED();
         case 1: {
             SvcObj* o;
-            R_UNLESS(d, RC_TARGETNOTDOMAIN);
+            R_UNLESS(d, SNX_RC_SF_HIPC_TARGET_NOT_DOMAIN);
             ipc_in(c, 0, &id, 4);
             o = domain_get(d, snx_le32(id));
-            R_UNLESS(o, RC_DOMAINOBJNOTFOUND);
-            out_move_h(c, session_new(o));
+            R_UNLESS(o, SNX_RC_SF_HIPC_DOMAIN_OBJECT_NOT_FOUND);
+            id = session_new(o);
+            R_UNLESS(id, SNX_RC_SVC_OUT_OF_HANDLES);
+            out_move_h(c, id);
             R_SUCCEED();
         }
         case 2:
         case 4:
             svcobj_ref(s->obj);
             if (d) __atomic_add_fetch(&d->refs, 1, __ATOMIC_RELAXED);
-            out_move_h(c, session_make(s->obj, d));
+            id = session_make(s->obj, d);
+            R_UNLESS(id, SNX_RC_SVC_OUT_OF_HANDLES);
+            out_move_h(c, id);
             R_SUCCEED();
         case 3: out32(c, s->obj ? s->obj->ptrbuf : POINTER_BUFFER); R_SUCCEED();
         default:
             if (ipc_warn_once("control", c->cmd))
                 WARN("ipc: %s: control request %u, UnknownCommandId\n", s->obj ? s->obj->name : "session", c->cmd);
-            R_THROW(RC_UNKNOWNCOMMAND);
+            R_THROW(SNX_RC_SF_UNKNOWN_METHOD_ID);
     }
 }
 /* a request in a domain message: Close, or the target object's command */
 static void serve_domain(IpcCtx* c, Domain* d, u32 seq, const char* name) {
     SvcObj* o = domain_get(d, c->domain_obj);
     if (!o) {
-        answer(c, RC_TARGETNOTFOUND, seq, name, "object");
+        answer(c, SNX_RC_SF_TARGET_OBJECT_NOT_FOUND, seq, name, "object");
         return;
     }
     if (c->domain_rc) {
@@ -569,15 +648,15 @@ u32 ipc_handle(u32 handle, u64 msg_addr, u64 msg_size) {
     u32 rc = 0;
     if (t && s) t->req_session = kobj_id(&s->o);
     if (!s) {
-        ring_set(seq, IPC_REC_NOT_SESSION, NULL, 0, handle, NULL, R_BADHANDLE, NULL);
+        ring_set(seq, IPC_REC_NOT_SESSION, NULL, 0, handle, NULL, SNX_RC_SVC_INVALID_HANDLE, NULL);
         WARN_LIMIT(8, "ipc: a request on handle %x, which isn't a session: InvalidHandle\n", handle);
-        return R_BADHANDLE;
+        return SNX_RC_SVC_INVALID_HANDLE;
     }
     name = s->obj ? s->obj->name : "session";
     if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) {
-        ring_set(seq, IPC_REC_SESSION_CLOSED, name, 0, 0, NULL, R_SESSIONCLOSED, NULL);
+        ring_set(seq, IPC_REC_SESSION_CLOSED, name, 0, 0, NULL, SNX_RC_SVC_SESSION_CLOSED, NULL);
         kobj_unref(&s->o);
-        return R_SESSIONCLOSED;
+        return SNX_RC_SVC_SESSION_CLOSED;
     }
     memset(&c, 0, sizeof c);
     c.msg = GP(msg_addr);
@@ -596,13 +675,13 @@ u32 ipc_handle(u32 handle, u64 msg_addr, u64 msg_size) {
         if (s->obj)
             serve(&c, s->obj, seq);
         else
-            answer(&c, RC_UNKNOWNCOMMAND, seq, name, "command");
+            answer(&c, SNX_RC_SF_UNKNOWN_METHOD_ID, seq, name, "command");
     } else if (c.type < 4 || c.type > 7) {
         __atomic_store_n(&s->closed, 1, __ATOMIC_RELEASE);
-        ring_set(seq, IPC_REC_TYPE_CLOSED, name, c.type, 0, NULL, R_SESSIONCLOSED, NULL);
+        ring_set(seq, IPC_REC_TYPE_CLOSED, name, c.type, 0, NULL, SNX_RC_SVC_SESSION_CLOSED, NULL);
         if (c.type != 2 && c.type != 15)
             WARN_LIMIT(4, "ipc: %s: message type %u, which sf doesn't serve: the session is closed\n", name, c.type);
-        rc = R_SESSIONCLOSED;
+        rc = SNX_RC_SVC_SESSION_CLOSED;
     } else {
         int ctl = c.type == 5 || c.type == 7;
         d = __atomic_load_n(&s->domain, __ATOMIC_ACQUIRE);
@@ -611,13 +690,13 @@ u32 ipc_handle(u32 handle, u64 msg_addr, u64 msg_size) {
         if (c.header_rc)
             answer(&c, c.header_rc, seq, name, "request");
         else if (ctl)
-            answer(&c, s->obj ? control(&c, s) : RC_UNKNOWNCOMMAND, seq, name, "control");
+            answer(&c, s->obj ? control(&c, s) : SNX_RC_SF_UNKNOWN_METHOD_ID, seq, name, "control");
         else if (d)
             serve_domain(&c, d, seq, name);
         else if (s->obj)
             serve(&c, s->obj, seq);
         else
-            answer(&c, RC_UNKNOWNCOMMAND, seq, name, "command");
+            answer(&c, SNX_RC_SF_UNKNOWN_METHOD_ID, seq, name, "command");
     }
     if (t) t->req_session = 0;
     kobj_unref(&s->o);
@@ -629,12 +708,10 @@ u32 ipc_handle(u32 handle, u64 msg_addr, u64 msg_size) {
    only. Past WARN_PAIRS pairs the table stops growing and new pairs go unreported, which the log is told once */
 int ipc_warn_once(const char* name, u32 cmd) {
     char key[128];
-    u32 h = 2166136261u, i;
-    size_t k;
+    u32 h, i;
     int report = 0, full = 0;
     snprintf(key, sizeof key, "%s", name && *name ? name : "?");
-    for (k = 0; key[k]; k++) h = (h ^ (u8)key[k]) * 16777619u; /* FNV-1a over the name, then the command */
-    h = (h ^ cmd) * 16777619u;
+    h = snx_fnv32_step(snx_fnv1a32(SNX_FNV32_BASIS, key, strlen(key)), cmd); /* over the name, then the command */
     pm_lock(&g_host.ipc.lk);
     for (i = h % WARN_SLOTS;; i = (i + 1) % WARN_SLOTS) {
         if (!g_hle.ipc.seen[i].name[0]) break;
@@ -672,17 +749,17 @@ int quiet_ok(SvcObj* o, IpcCtx* c) {
 }
 int ipc_unknown(SvcObj* o, IpcCtx* c) {
     if (ipc_warn_once(o->name, c->cmd)) WARN("  [unknown] %s cmd %u -> UnknownCommandId\n", o->name, c->cmd);
-    R_THROW((int)RC_UNKNOWNCOMMAND);
+    R_THROW((int)SNX_RC_SF_UNKNOWN_METHOD_ID);
 }
 int ipc_bad_request(SvcObj* o, IpcCtx* c) {
     WARN("  [bad request] %s cmd %u: pid %d, A %d, B %d, X %d, W %d, copy handles %d, raw 0x%x bytes%s\n", o->name,
          c->cmd, c->has_pid, c->na, c->nb, c->nx, c->nw, c->ncopy, c->raw_size, c->tipc ? " (TIPC)" : "");
-    R_THROW((int)RC_BADCMIFREQUEST);
+    R_THROW((int)SNX_RC_SF_HIPC_INVALID_CMIF_REQUEST);
 }
 int ipc_bad_objects(SvcObj* o, IpcCtx* c) {
     WARN("  [bad request] %s cmd %u: %d objects%s\n", o->name, c->cmd, c->nin_objs,
          c->is_domain ? "" : " on a session that isn't a domain");
-    return (int)(c->is_domain ? RC_BADNUMINOBJECTS : RC_NOTSUPPORTED);
+    return (int)(c->is_domain ? SNX_RC_SF_INVALID_IN_OBJECT_COUNT : SNX_RC_SF_NOT_SUPPORTED);
 }
 SvcObj* ipc_in_obj(IpcCtx* c, int i) {
     if (c->is_domain != IPC_DOMAIN_MESSAGE || i < 0 || i >= c->nin_objs || !c->sess) return NULL;

@@ -323,12 +323,14 @@ static int check_uma_constants(void) {
 
 /* Storage the GPU writes is written in place (vk_buf_copy_writable): the range bound for writing is the import of its
    guest memory, with no result to land; a later reader on the GPU reads the write in place, after a barrier, and so
-   does one that copied the range before the write; and the runtime's CPU reader waits for the submit */
+   does one that copied the range before the write; and the runtime's CPU reader waits for the submit. A later
+   dispatch's read-only storage binding of it (vk_buf_get_strict), its whole and a part at a storage buffer's alignment,
+   is that import, where the write is, with no copy while the write is pending */
 #define UMA_V  (HEAP_BASE + 0x3400000)
 #define UMA_GV 0x4dd000000ull
 static int check_uma_writes(void) {
-    VkBuffer w, r, c, rb;
-    u64 wo, ro, co;
+    VkBuffer w, r, c, rb, s, t;
+    u64 wo, ro, co, so, to;
     u8 bytes[256];
     if (!vk_uma()) {
         printf("skip: guest memory is copied on this device (vk_memory)\n");
@@ -338,7 +340,7 @@ static int check_uma_writes(void) {
     gmmu_map(UMA_GV, UMA_V, 0x200000);
     memset(GP(UMA_V), 0x91, 0x1000);
     vk_lock();
-    u8* result = vk_readback_buffer(512, &rb);
+    u8* result = vk_readback_buffer(1024, &rb);
     CHECK(result && vk_buf_get(UMA_GV + 0x100, 256, &c, &co)); /* a vertex fetch's copy, before the write */
     CHECK(vk_buf_copy_writable(UMA_GV + 0x100, 256, &w, &wo, 1));
     int inplace = vk_uma_imports(UMA_V, 0x200000) == 1 && !vk_buf_pending(UMA_GV + 0x100, 256);
@@ -348,19 +350,32 @@ static int check_uma_writes(void) {
     uma_read(r, ro, rb, 0);
     CHECK(vk_buf_get(UMA_GV + 0x100, 256, &c, &co)); /* the same fetch after it: not the copy from before */
     uma_read(c, co, rb, 256);
+    int pending = vk_uma_pending(UMA_GV + 0x100, 256);
+    CHECK(vk_buf_get_strict(UMA_GV + 0x100, 256, &s, &so)); /* a later dispatch's read-only storage */
+    CHECK(vk_buf_get_strict(UMA_GV + 0x120, 0xe0, &t, &to)); /* a part, 32 bytes in */
+    int shared = s == w && so == wo && t == w && to == wo + 0x20;
+    uma_read(s, so, rb, 512);
+    VkBufferCopy part = {to, 768, 0xe0};
+    rec_CmdCopyBuffer(vk_cmd(), t, rb, 1, &part);
     vk_unlock();
     CHECK(!gmem_read(UMA_GV + 0x100, bytes, sizeof bytes)); /* the runtime's CPU read: after the write */
     for (u32 i = 0; i < 256; i++) CHECK(bytes[i] == 0x92);
     vk_lock();
     vk_finish();
     vk_readback_ready();
-    for (u32 i = 0; i < 512; i++) CHECK(result[i] == 0x92);
+    for (u32 i = 0; i < 768 + 0xe0; i++) CHECK(result[i] == 0x92);
     vk_unlock();
     CHECK(GP(UMA_V)[0x100] == 0x92 && GP(UMA_V)[0x1ff] == 0x92 && GP(UMA_V)[0xff] == 0x91 && GP(UMA_V)[0x200] == 0x91);
     CHECK(mem_unmap(UMA_V, 0x200000) == 0);
     if (!inplace) fprintf(stderr, "storage write: copied out and landed, not written in place\n");
     CHECK(inplace);
-    printf("in place: storage written where it is in guest memory, read after the write on the GPU and the CPU\n");
+    if (!shared)
+        fprintf(stderr, "storage read: the write pending %d, bound at %p+%llx and %p+%llx, the import at %p+%llx\n",
+                pending, (void*)s, (unsigned long long)so, (void*)t, (unsigned long long)to, (void*)w,
+                (unsigned long long)wo);
+    CHECK(pending && shared);
+    printf("in place: storage written where it is in guest memory, read after the write on the GPU and the CPU, and "
+           "bound for a dispatch's read where it was written\n");
     return 0;
 }
 
@@ -568,6 +583,263 @@ static int check_uma_dispatch(void) {
                 queued, imported, snx_ld_le32(word));
     CHECK(ran && !queued && imported && snx_ld_le32(word) == 0x5eed);
     printf("in place: a dispatch on the graphics queue stores into guest memory where it is\n");
+    return 0;
+}
+
+/* A linear texture over memory an engine's result is being written to in place (one game's exposure histogram, a
+   64x1 texture one compute program fills and the next reads, in each frame): checked again, the texture takes the
+   result from the import on the GPU, after the write, and nothing waits for the submit that writes it */
+#define UMA_H  (HEAP_BASE + 0xd000000)
+#define UMA_GH 0x4e9000000ull
+static int check_uma_texture_pending(void) {
+    const u32 rgba8 = 0x08 | 2u << 7 | 2u << 10 | 2u << 13 | 2u << 16;
+    /* 64x1 2D, one level, pitch linear rows of 256 bytes */
+    const u32 tic[8] = {rgba8, (u32)UMA_GH, (u32)(UMA_GH >> 32) | 2u << 21, 256 >> 5, 63 | 1u << 23, 0, 0, 0};
+    VkBuffer r, rb;
+    u64 ro;
+    u8 result[256];
+    if (!vk_uma()) {
+        printf("skip: guest memory is copied on this device (vk_memory)\n");
+        return 0;
+    }
+    CHECK(mem_map(UMA_H, 0x200000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(UMA_GH, UMA_H, 0x200000);
+    memset(GP(UMA_H), 0x11, 0x1000);
+    for (u32 i = 0; i < 256; i++) result[i] = GP(UMA_H)[0x10000 + i] = (u8)(i * 3 + 5); /* the engine's result */
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    CHECK(t && !t->bl && t->size == 256);
+    CHECK(vk_buf_get_input(UMA_GH, 256, 4, &r, &ro)); /* a draw reads it in place: an import holds it */
+    int held = vk_uma_held(UMA_H, 256);
+    vk_unlock();
+    CHECK(!uma_dma(UMA_GH, UMA_GH + 0x10000)); /* written in place by a submit not made yet */
+    vk_lock();
+    int pending = vk_uma_pending(UMA_GH, 256);
+    const u64 waits = vk_uma_out_waits();
+    Surf* again = vk_tex_recheck(t);
+    int waited = vk_uma_out_waits() != waits;
+    u8* texels = vk_readback_buffer(256, &rb);
+    CHECK(again == t && texels);
+    vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {64, 1, 1}};
+    rec_CmdCopyImageToBuffer(vk_cmd(), t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &copy);
+    vk_finish();
+    vk_readback_ready();
+    u32 differ = 0;
+    for (u32 i = 0; i < 256; i++) differ += texels[i] != result[i];
+    vk_unlock();
+    CHECK(mem_unmap(UMA_H, 0x200000) == 0);
+    if (!held || !pending || waited || differ)
+        fprintf(stderr,
+                "texture over a write in place: held %d, pending %d, waited for it %d, %u of 256 bytes not the "
+                "result's (first: %u, want %u)\n",
+                held, pending, waited, differ, texels[0], result[0]);
+    CHECK(held && pending && !waited && !differ);
+    printf("in place: a linear texture over a pending write in place takes it on the GPU, with no wait\n");
+    return 0;
+}
+
+/* A dispatch whose constant buffer an engine's result is being written to in place (one game's dispatches bound 256
+   bytes of constants such a write covered once a frame): the buffer is copied for the dispatch on the GPU, after the
+   write, and nothing waits for the submit that writes it. A compute program stores c[1][0], the result's first word,
+   through an NVN descriptor in cbuf 0, which no write covers */
+#define UMA_K  (HEAP_BASE + 0xd200000)
+#define UMA_GK 0x4ea000000ull
+static int check_uma_dispatch_constants(void) {
+    const u64 cbuf = UMA_GK + 0x1000, later = UMA_GK + 0x3000, stored = UMA_GK + 0x2000, code = UMA_GK + 0x20000;
+    const u64 program[] = {
+        0x001f8000fc0007e0ull,  0x4c98078004470000ull, /* MOV R0, c[0][0x110]: the buffer's address, NVN's descriptor */
+        0x4c98078004570001ull,                         /* MOV R1, c[0][0x114] */
+        0x4c98078400070002ull,                         /* MOV R2, c[1][0x0] */
+        0x001f8000fc0007e0ull,  0xeedc200000070002ull, /* STG.E [R0], R2 */
+        0xe30000000007000full};
+    const u32 descriptor[3] = {(u32)stored, (u32)(stored >> 32), 16};
+    u32 qmd[64] = {0};
+    DispatchState d;
+    VkBuffer r;
+    u64 ro;
+    u8 word[4];
+    if (!vk_uma()) {
+        printf("skip: guest memory is copied on this device (vk_memory)\n");
+        return 0;
+    }
+    GpuChannel* channel = calloc(1, sizeof *channel);
+    CHECK(channel);
+    CHECK(mem_map(UMA_K, 0x200000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(UMA_GK, UMA_K, 0x200000);
+    memset(GP(UMA_K), 0, 0x4000);
+    memcpy(GP(UMA_K) + 0x1110, descriptor, sizeof descriptor);
+    memset(GP(UMA_K) + 0x3000, 0x11, 0x100);                         /* cbuf 1 before the write */
+    for (u32 i = 0; i < 256; i++) GP(UMA_K)[0x10000 + i] = (u8)(0x40 + i); /* the engine's result */
+    CHECK(invalidate_write_code(code, program, sizeof program / sizeof *program));
+    qmd[QMD_GRID_DIM_X] = 1;
+    qmd[QMD_GRID_DIM_YZ] = 1 | 1u << 16;
+    qmd[QMD_BLOCK_DIM_X] = 1u << 16;
+    qmd[QMD_BLOCK_DIM_YZ] = 1 | 1u << 16;
+    qmd[QMD_CONST_BUFFER_ENABLE] = 1u | 2u;
+    qmd[QMD_CONST_BUFFER_CONFIG] = (u32)cbuf;
+    qmd[QMD_CONST_BUFFER_CONFIG + 1] = (u32)(cbuf >> 32) | 0x200u << 15;
+    qmd[QMD_CONST_BUFFER_CONFIG + 2] = (u32)later;
+    qmd[QMD_CONST_BUFFER_CONFIG + 3] = (u32)(later >> 32) | 0x100u << 15;
+    vk_lock();
+    CHECK(vk_buf_get_input(later, 256, 4, &r, &ro)); /* a draw reads it in place: an import holds it */
+    int held = vk_uma_held(UMA_K + 0x3000, 256);
+    vk_unlock();
+    CHECK(!uma_dma(later, UMA_GK + 0x10000)); /* written in place by a submit not made yet */
+    u64 dispatches = g_vk_dispatches;
+    vk_lock();
+    int pending = vk_uma_pending(later, 256);
+    const u64 waits = vk_uma_out_waits();
+    mx_dispatch_state(qmd, channel->rcomp, code, &d);
+    vk_dispatch(&d);
+    int ran = g_vk_dispatches == dispatches + 1, waited = vk_uma_out_waits() != waits;
+    vk_unlock();
+    CHECK(!gmem_read(stored, word, sizeof word));
+    free(channel);
+    CHECK(mem_unmap(UMA_K, 0x200000) == 0);
+    if (!held || !pending || !ran || waited || snx_ld_le32(word) != 0x43424140)
+        fprintf(stderr, "dispatch constants: held %d, pending %d, ran %d, waited for the write %d, stored %08x\n", held,
+                pending, ran, waited, snx_ld_le32(word));
+    CHECK(held && pending && ran && !waited && snx_ld_le32(word) == 0x43424140);
+    printf("in place: a dispatch's constant buffer under a pending write in place is copied on the GPU, with no "
+           "wait\n");
+    return 0;
+}
+
+/* A compute program's pointer table (SH_GBUF_TABLE) in a constant buffer an engine's result is being written to in
+   place: the windows the dispatch binds are made from the table's words (compute.c's table_window), so the bank is
+   read after the write, as a word a translation depends on is. Made from what the last dispatch left of that bank,
+   the windows were an older table's, and the program's stores through the pointers it loads went nowhere. An SM86
+   program loads the pointer at c[4][0x20] with an LDC.64 at a register's offset and stores 0x5eed 8 bytes on: first
+   with no pointer in the table, then with one the pending write puts there. Where guest memory is copied, the CPU
+   writes the pointer and no write is pending */
+#define UMA_TB  (HEAP_BASE + 0xd600000)
+#define UMA_GTB 0x4d6000000ull
+static int check_uma_dispatch_table(void) {
+    const u64 table = UMA_GTB + 0x3000, result = UMA_GTB + 0x10000, code = UMA_GTB + 0x20000,
+              pointer = UMA_GTB + 0x40100;
+    u8 program[16 * 6] = {0}, word[4];
+    u32 qmd[64] = {0}, n = 0;
+    DispatchState d;
+    VkBuffer r;
+    u64 ro;
+    int held = 1, pending = 1;
+    Sm86Word x = sm86_fix(0xb82); /* LDC.64 R2, c[4][R0] */
+    sm86_set(&x, 16, 8, 2);
+    sm86_set(&x, 24, 8, 0);
+    sm86_cbuf(&x, 4, 0);
+    sm86_set(&x, 73, 3, 5);
+    sm86_put(program, n++, sm86_mov_imm(0, 0x20));
+    sm86_put(program, n++, x);
+    sm86_put(program, n++, sm86_mov_imm(5, 0x5eed));
+    x = sm86_fix(0x386); /* STG.E [R2:R3 + 8], R5 */
+    sm86_set(&x, 24, 8, 2);
+    sm86_set(&x, 32, 8, 5);
+    sm86_set(&x, 40, 24, 8);
+    sm86_set(&x, 72, 1, 1);
+    sm86_set(&x, 73, 3, 4);
+    sm86_put(program, n++, x);
+    sm86_put(program, n++, sm86_exit());
+    sm86_put(program, n, sm86_bra(n, n, 7, 0));
+    GpuChannel* channel = calloc(1, sizeof *channel);
+    CHECK(channel);
+    CHECK(mem_map(UMA_TB, 0x200000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(UMA_GTB, UMA_TB, 0x200000);
+    memset(GP(UMA_TB), 0, 0x50000);
+    CHECK(!gmem_write(code, program, sizeof program));
+    qmd[QMD_GRID_DIM_X] = 1;
+    qmd[QMD_GRID_DIM_YZ] = 1 | 1u << 16;
+    qmd[QMD_BLOCK_DIM_X] = 1u << 16;
+    qmd[QMD_BLOCK_DIM_YZ] = 1 | 1u << 16;
+    qmd[QMD_CONST_BUFFER_ENABLE] = 1u << 4;
+    qmd[QMD_CONST_BUFFER_CONFIG + 4 * QMD_CONST_BUFFER_CONFIG_WORDS] = (u32)table;
+    qmd[QMD_CONST_BUFFER_CONFIG + 4 * QMD_CONST_BUFFER_CONFIG_WORDS + 1] = (u32)(table >> 32) | 0x100u << 15;
+    int sm86 = g_shader_sm86;
+    g_shader_sm86 = 1;
+    u64 dispatches = g_vk_dispatches;
+    vk_lock();
+    mx_dispatch_state(qmd, channel->rcomp, code, &d);
+    vk_dispatch(&d); /* the table with no pointer: the bank as this dispatch read it */
+    vk_compute_land();
+    vk_unlock();
+    if (vk_uma()) {
+        snx_st_le64(GP(UMA_TB) + 0x10020, pointer); /* the engine's result: the table with its pointer */
+        vk_lock();
+        CHECK(vk_buf_get_input(table, 256, 4, &r, &ro)); /* a draw reads it in place: an import holds it */
+        held = vk_uma_held(UMA_TB + 0x3000, 256);
+        vk_unlock();
+        CHECK(!uma_dma(table, result)); /* written in place by a submit not made yet */
+    } else {
+        u8 bytes[8];
+        snx_st_le64(bytes, pointer);
+        CHECK(!gmem_write(table + 0x20, bytes, sizeof bytes));
+        g_renderer->mem_may_have_changed();
+    }
+    vk_lock();
+    if (vk_uma()) pending = vk_uma_pending(table, 256);
+    mx_dispatch_state(qmd, channel->rcomp, code, &d);
+    vk_dispatch(&d);
+    int ran = g_vk_dispatches == dispatches + 2;
+    vk_unlock();
+    g_shader_sm86 = sm86;
+    /* the store, needed where it went as a reader of that memory needs it: the compute queue's batch, or the graphics
+       queue's results (the GPU mirror's, the writes in place) */
+    g_renderer->cs_mem_need(pointer, 16);
+    g_renderer->gfx_mem_need(pointer, 16);
+    CHECK(!gmem_read(pointer + 8, word, sizeof word));
+    free(channel);
+    CHECK(mem_unmap(UMA_TB, 0x200000) == 0);
+    if (!held || !pending || !ran || snx_ld_le32(word) != 0x5eed)
+        fprintf(stderr,
+                "dispatch table: held %d, pending %d, ran %d, the word 8 bytes past the table's pointer holds %08x "
+                "(0x5eed wanted)\n",
+                held, pending, ran, snx_ld_le32(word));
+    CHECK(held && pending && ran && snx_ld_le32(word) == 0x5eed);
+    printf("%s: a dispatch's pointer table %s binds the windows of its pointers, and a store through one lands\n",
+           vk_uma() ? "in place" : "copied", vk_uma() ? "under a pending write in place" : "the CPU wrote");
+    return 0;
+}
+
+/* Texture and sampler headers are read without waiting for a write in place over them, as no program writes headers
+   (one game's dispatches found such a write over theirs once a frame, and the GPU thread waited 20 ms for it):
+   vk_gmem_words reads the words memory holds as it reads, and the write stays pending */
+#define UMA_J  (HEAP_BASE + 0xd400000)
+#define UMA_GJ 0x4eb000000ull
+static int check_uma_header_words(void) {
+    VkBuffer r;
+    u64 ro;
+    u32 words[8];
+    u8 now[32];
+    if (!vk_uma()) {
+        printf("skip: guest memory is copied on this device (vk_memory)\n");
+        return 0;
+    }
+    CHECK(mem_map(UMA_J, 0x200000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(UMA_GJ, UMA_J, 0x200000);
+    for (u32 i = 0; i < 0x100; i++) GP(UMA_J)[i] = (u8)(0x80 + i);           /* the header pool's entries */
+    for (u32 i = 0; i < 0x100; i++) GP(UMA_J)[0x10000 + i] = (u8)(0x20 + i); /* the engine's result */
+    vk_lock();
+    CHECK(vk_buf_get_input(UMA_GJ, 256, 4, &r, &ro)); /* a draw reads it in place: an import holds it */
+    int held = vk_uma_held(UMA_J, 256);
+    vk_unlock();
+    CHECK(!uma_dma(UMA_GJ, UMA_GJ + 0x10000)); /* written in place by a submit not made yet */
+    vk_lock();
+    int pending = vk_uma_pending(UMA_GJ, 256);
+    const u64 waits = vk_uma_out_waits();
+    memcpy(now, GP(UMA_J) + 0x20, sizeof now);
+    vk_gmem_words(UMA_GJ + 0x20, words, 8);
+    int waited = vk_uma_out_waits() != waits, same = 1;
+    for (u32 i = 0; i < 8; i++) same &= words[i] == snx_ld_le32(now + 4 * i);
+    vk_finish();
+    vk_unlock();
+    CHECK(GP(UMA_J)[0] == 0x20 && GP(UMA_J)[0xff] == 0x1f); /* the write, done after the finish */
+    CHECK(mem_unmap(UMA_J, 0x200000) == 0);
+    if (!held || !pending || waited || !same)
+        fprintf(stderr, "header words: held %d, pending %d, waited for the write %d, the words memory's %d\n", held,
+                pending, waited, same);
+    CHECK(held && pending && !waited && same);
+    printf("in place: texture headers under a pending write in place are read with no wait\n");
     return 0;
 }
 
@@ -986,5 +1258,87 @@ static int check_uma_region_merge(void) {
     CHECK(regions && merged);
     printf("in place, the migrate way: a region that takes over another lands the writes in place pending there "
            "first\n");
+    return 0;
+}
+
+/* A logged result the in-place path refuses, its range an import's in part and an owner's in part (buffer.c's
+   back_record): written back on the GPU after its writer, the bytes its log gives and no others, into the import's
+   part of guest memory, into the owner, and into the page neither held (an import made there, or an owner made for
+   it from memory where the driver takes no import with a trapped page in its window). Nothing is left pending, so
+   reading the range lands nothing */
+#define UMA_LB  (HEAP_BASE + 0x7000000)
+#define UMA_GLB 0x4e9000000ull
+/* part 0 of log: runs [from[k], from[k] + n[k]) of a binding of windows windows written, as the GPU logs them: every
+   window's flag and mask, each copied once (logged_mark gives one run a window) */
+static int logged_marks(VkWriteLog* log, const u32* from, const u32* n, u32 runs, u32 windows) {
+    static u32 masks[4][SH_WLOG_MASK];
+    CHECK(windows <= 4);
+    memset(masks, 0, sizeof masks);
+    for (u32 k = 0; k < runs; k++)
+        for (u32 b = from[k]; b < from[k] + n[k]; b++) masks[b / 4096][b % 4096 / 32] |= 1u << (b % 32);
+    for (u32 w = 0; w < windows; w++) {
+        VkBuffer src;
+        u64 at;
+        u8* data = vk_stage_upload(16 + sizeof masks[w], 16, &src, &at);
+        CHECK(data);
+        u32 flag = 0;
+        for (u32 i = 0; i < SH_WLOG_MASK; i++) flag |= masks[w][i] != 0;
+        memcpy(data, &flag, 4);
+        memcpy(data + 16, masks[w], sizeof masks[w]);
+        VkBufferCopy copy[2] = {{at, (u64)w * 4, 4},
+                                {at + 16, ((u64)SH_WPAGE_SLOT + (u64)w * SH_WLOG_MASK) * 4, sizeof masks[w]}};
+        rec_CmdCopyBuffer(vk_cmd(), src, vk_wlog_buffer(log), 2, copy);
+    }
+    return 0;
+}
+static int check_uma_logged_back(void) {
+    const u64 window = 0x200000, edge = UMA_LB + window, page = 0x1000;
+    /* the binding: its first 0xfe0 bytes the import's, then the owner's page, then a page neither holds */
+    const u64 cpu = edge - 0xfe0, gva = UMA_GLB + (cpu - UMA_LB);
+    const u32 len = 0xfe0 + 2 * page;
+    /* written by the program: [from, from + n) of the binding, of which logged bytes are logged */
+    static const u32 from[5] = {0x20, 0xfd0, 0x1100, 0x1801, 0x2400}, n[5] = {0x40, 0x30, 0x10, 0x5, 0x20},
+                     logged[5] = {0x40, 0x30, 0x8, 0x5, 0x20};
+    static const u8 value[5] = {0xa1, 0xa2, 0xa3, 0xa4, 0xa5};
+    static u8 want[0xfe0 + 2 * 0x1000];
+    VkBuffer b, out;
+    u64 bo, at;
+    if (uma_skip()) return 0;
+    CHECK(mem_map(UMA_LB, 2 * window, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(UMA_GLB, UMA_LB, 2 * window);
+    for (u32 i = 0; i < 2 * window; i++) GP(UMA_LB)[i] = (u8)(i * 13 + 9);
+    vk_lock();
+    u32 validation = g_vk_validation_messages;
+    CHECK(vk_buf_get_input(UMA_GLB + 0x100, 256, 4, &b, &bo) && vk_uma_imports(UMA_LB, window) == 1);
+    VkOwnRes* owner = uma_owner(page, 0x63);
+    CHECK(owner);
+    vk_own_publish_owned(edge, page, owner, 0);
+    for (u32 i = 0; i < len; i++) want[i] = i >= 0xfe0 && i < 0xfe0 + page ? 0x63 : GP(cpu)[i];
+    VkWriteLog* log = vk_wlog_get(1);
+    CHECK(log);
+    CHECK(vk_buf_copy_writable_logged(gva, len, &out, &at, 1, log, 0, 1));
+    for (u32 k = 0; k < 5; k++) { /* the program's stores, recorded before its commit as a dispatch's */
+        CHECK(!owned_test_fill(out, at + from[k], n[k], value[k]));
+        for (u32 i = from[k]; i < from[k] + logged[k]; i++) want[i] = value[k];
+    }
+    CHECK(!logged_marks(log, from, logged, 5, 3)); /* and their marks */
+    vk_buf_writable_commit();
+    vk_buf_log_retire(log);
+    CHECK(!vk_buf_pending(gva, len));
+    vk_finish();
+    vk_unlock();
+    own_acquire(cpu, len);
+    for (u32 i = 0; i < len; i++)
+        if (GP(cpu)[i] != want[i]) {
+            fprintf(stderr, "vulkan_headless: a logged result written back: byte %#x is %#x, not %#x\n", i, GP(cpu)[i],
+                    want[i]);
+            return 1;
+        }
+    CHECK(GP(cpu)[-1] == (u8)((cpu - 1 - UMA_LB) * 13 + 9) && GP(cpu)[len] == (u8)((cpu + len - UMA_LB) * 13 + 9));
+    CHECK(g_vk_validation_messages == validation);
+    vk_own_res_unref(owner);
+    CHECK(mem_unmap(UMA_LB, 2 * window) == 0);
+    printf("in place: a logged result over an import and an owner is written back on the GPU, its logged bytes "
+           "alone\n");
     return 0;
 }

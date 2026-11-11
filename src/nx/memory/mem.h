@@ -89,7 +89,10 @@ enum {
 /* MemoryPermission */
 enum { PERM_NONE = 0, PERM_R = 1, PERM_W = 2, PERM_RW = 3, PERM_X = 4, PERM_RX = 5, PERM_DONTCARE = 0x10000000 };
 /* MemoryAttribute: the bits svcSetMemoryAttribute names, and the set it may change (Uncached and PermissionLocked) */
-enum { MA_LOCKED = 1, MA_IPC_LOCKED = 2, MA_DEVICE_SHARED = 4, MA_UNCACHED = 8, MA_PERMISSION_LOCKED = 0x10 };
+enum {
+    MA_LOCKED = 1, MA_IPC_LOCKED = 2, MA_DEVICE_SHARED = 4, MA_UNCACHED = 8,
+    MA_PERMISSION_LOCKED = 0x10, MA_GPU_SHARABLE = 0x20, MA_GPU_SHARED = 0x40
+};
 #define MA_SET_MASK 0x18u
 /* what the calls below return besides 0 */
 enum { MEM_BADSTATE = -1, MEM_NOMEM = -2, MEM_LIMIT = -3 };
@@ -100,6 +103,11 @@ void mem_layout32(unsigned aspace);
 /* the console's 64 GiB layout for a 64-bit process of the pre-2.0 address space type (the NPDM's 1), where every
    guest address has to fit in 36 bits */
 void mem_layout36(void);
+/* Extend a 39-bit process's heap region for the experimental larger application budget. Call after the runtime's
+   address-space reservation and before the NPDM can select an older layout. */
+void mem_layout_large_heap(void);
+/* An Ounce program's larger alias region (EXPERIMENT), after mem_layout_large_heap */
+void mem_layout_ounce_alias(void);
 /* Switch 2's larger heap, before mem_init builds the block list. */
 void mem_layout_switch2(void);
 /* The guest's address space reserved now, the largest tier the system gives from the console's 128 GiB down to 5 GiB,
@@ -110,6 +118,17 @@ void mem_reserve(void);
 int mem_reserved(void);
 /* 1 when the guest's addresses are the host's, for NCE: g_mem is 0 */
 int mem_identity(void);
+/* Where host address p lies against the guest's reservation, as a crash report says it: in it (with its game
+   address), below its start, or past its end (with the start or the end and how far, and the layout's size beside the
+   console's 512 GiB), or that none is reserved yet */
+void mem_place(const void* p, char* out, size_t size);
+/* Under NCE, what of the host's process lies in the guest's reservation and is not the guest's (plat_vm_foreign): their
+   count, each one named in out. The runtime gives none of the reservation's pages back, and what it maps there from a
+   file is its own (the alias pool, a GPU buffer guest memory moved into: mem_migrate), so anything else is another
+   owner's, mapped over guest memory at an address of its own choosing. 0 when there is none; -1 without NCE's
+   reservation (elsewhere the system placed it, where no other owner picks a fixed address), or where the system does
+   not say (errno) */
+int mem_foreign(char* out, size_t size);
 /* 0 when the host tracks the writes to guest memory (plat_ww_scan), -1 when it can't: a scan, reported to cb, of the
    first page the tracking covers. Under NCE that is the code region's base at the guest's own addresses, as g_mem is
    0 there, below the tracked range */
@@ -201,14 +220,18 @@ int mem_unmap_pool(u64 addr, u64 off, u64 size, u32 state);
 u64 mem_pool_used(void); /* bytes of the pool handed out */
 /* [a, a + size), whole pages, made pool pages mapped there only, ready to be trapped (memory/own.c): the parts that
    aren't pool pages moved there, each part frozen meanwhile. 0 with the range's runs of pool pages in runs (*n of
-   them, at most max), or -1 (no pool, unmapped or code memory, pages mapped elsewhere too, or more runs than max).
-   The caller holds the renderer's lock */
+   them, at most max), or -1 (unmapped or code memory, pages mapped elsewhere too, or more runs than max). Without the
+   pool (Windows, whose traps land in place) the range stays the reservation's own pages, which nothing else maps
+   there: one run, whose pool offset is its address. The caller holds the renderer's lock */
 typedef struct {
     u64 addr, size, pool; /* guest pages [addr, addr + size) are pool pages from pool on */
 } MemPoolRun;
 int mem_own_prepare(u64 a, u64 size, MemPoolRun* runs, u32 max, u32* n);
 /* the pool offset of guest address a: 0, or -1 when a isn't pool memory */
 int mem_pool_offset(u64 a, u64* off);
+/* whether any page of [a, a + size) is pool memory, which can be written where the reservation's write tracking
+   doesn't look: through the pool's file, or a service's mapping of it outside the reservation (mem_pool_host) */
+int mem_pool_any(u64 a, u64 size);
 
 /* ---- save states (runtime/state.c), with the game paused and nothing of the GPU's left in guest memory */
 /* The pool's pages in use, in offset order: a run a service maps outside the reservation (a shared memory's pages,
@@ -251,7 +274,7 @@ extern u64 g_code_memory, g_main_stack_size;
 
 /* Guest memory is byte-addressed and little-endian whatever the host's order (common/utilities/endian.h), so these
    go through memcpy and convert: a value read from or written to guest memory as a number goes through them or
-   endian.h's snx_ld_le32 and kin, never a plain load or a cast pointer (docs/PPC64.md#big-endian-hosts) */
+   endian.h's snx_ld_le32 and kin, never a plain load or a cast pointer (docs/hosts/ppc64.md#big-endian-hosts) */
 static inline u16 gr16(u64 a) { return snx_ld_le16(GP(a)); }
 static inline u32 gr32(u64 a) { return snx_ld_le32(GP(a)); }
 static inline u64 gr64(u64 a) { return snx_ld_le64(GP(a)); }

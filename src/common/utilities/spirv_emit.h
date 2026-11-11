@@ -6,7 +6,7 @@
    orders the sections into a Vulkan shader module of the Logical GLSL450 memory model, SPIR-V 1.6 unless version says
    otherwise.
 
-   Two layers share the sections. The instruction functions (spv_emit_fadd, spv_emit_sample_image...) each write one
+   Two layers share the sections. The instruction functions (spv_emit_binary, spv_emit_sample_image...) each write one
    instruction or declaration of their kind, with the types and ids the caller passes. The generic layer writes any
    instruction from its opcode and operands (spv_emit_op, and the SPV, SPV_VOID and SPV_EXT shorthands), and declares
    any variable, decoration or type. Scalar, vector, pointer, function and image types are made once each, by either
@@ -41,22 +41,34 @@ typedef struct {
     SpvWords locals;   /* the spv_emit_local variables of the function being written */
     size_t body_start; /* where they go in functions: after its first label (0 outside spv_emit_function) */
     uint32_t next_id;
-    uint32_t version; /* the module's SPIR-V version word, 0x00010600 (1.6) from spv_emit_init */
+    uint32_t version; /* the module's SPIR-V version word, spv_emit_set_version's (1.6 unless set) from spv_emit_init */
     uint32_t glsl;    /* the GLSL.std.450 import, 0 until it is made */
-    SpvKnown* known;
-    size_t known_count, known_capacity;
+    SpvKnown* known; /* doubled from 128 entries as it fills: its size follows from known_count */
+    size_t known_count;
     uint32_t* interface; /* the Input and Output variables spv_emit_variable made, for the entry point */
     size_t interface_count, interface_capacity;
-    uint32_t* nonuniform; /* ids decorated NonUniform: texture array elements and what is made from them */
-    size_t nonuniform_count, nonuniform_capacity;
+    /* the ids decorated NonUniform (texture array elements and what is made from them), a set: open addressing on a
+       power of two, 0 a free slot, at most half full, so its size follows from nonuniform_count */
+    uint32_t* nonuniform;
+    size_t nonuniform_count;
     uint32_t block; /* the OpLabels emitted so far: values an emitter's user keeps are good within one block */
     /* the 32-bit constants made, open addressing on a power of two: by type and value, and by id */
     SpvConstant *constants, *constant_ids;
-    size_t constant_count, constant_capacity;
+    size_t constant_count; /* the tables' size follows from it, as known_slots' does */
     /* called before each merge instruction and each branch or switch (not a return, kill or OpUnreachable) with
        block_end_user, so that a user keeping values of its own Function variables in a block stores them there */
     void (*block_end)(void* user);
     void* block_end_user;
+    /* the module is the Vulkan memory model's (OpMemoryModel Vulkan; the user declares VulkanMemoryModel): the
+       barriers' and atomics' acquire and release semantics then also make memory visible and available, as GLSL450
+       implies, and spv_emit_load_nonprivate and spv_emit_store_nonprivate access memory other invocations share */
+    int vulkan_memory_model;
+    /* known's index: open addressing on a power of two, each slot an entry of known plus one (0 free), at most half
+       full, so finding one asks a slot or two, not every type and constant made; its size follows from known_count */
+    uint32_t* known_slots;
+    /* the masks of known_slots, the constants' tables and the NonUniform set: each one's size less one, set as it
+       grows (its count decides when), read only while its count is not 0 */
+    size_t known_mask, constant_mask, nonuniform_mask;
 } SpvEmitter;
 
 typedef enum {
@@ -65,7 +77,9 @@ typedef enum {
     SPV_STAGE_TESS_EVALUATION = 2,
     SPV_STAGE_GEOMETRY = 3,
     SPV_STAGE_FRAGMENT = 4,
-    SPV_STAGE_COMPUTE = 5
+    SPV_STAGE_COMPUTE = 5,
+    SPV_STAGE_TASK = 5364, /* TaskEXT and MeshEXT (SPV_EXT_mesh_shader) */
+    SPV_STAGE_MESH = 5365
 } SpvShaderStage;
 
 /* the opcodes, storage classes, decorations, built-ins, execution modes and capabilities, by the SPIR-V
@@ -274,8 +288,10 @@ enum {
     SPV_MODE_XFB = 11,
     SPV_MODE_DEPTH_REPLACING = 12,
     SPV_MODE_LOCAL_SIZE = 17,
-    SPV_MODE_DENORM_FLUSH_TO_ZERO = 4460,     /* SPV_KHR_float_controls, its operand the width */
-    SPV_MODE_SIGNED_ZERO_INF_NAN_PRESERVE = 4461 /* SPV_KHR_float_controls, its operand the width */
+    SPV_MODE_DENORM_PRESERVE = 4459,
+    SPV_MODE_DENORM_FLUSH_TO_ZERO = 4460,         /* SPV_KHR_float_controls, its operand the width */
+    SPV_MODE_SIGNED_ZERO_INF_NAN_PRESERVE = 4461, /* SPV_KHR_float_controls, its operand the width */
+    SPV_MODE_ROUNDING_RTE = 4462
 };
 enum {
     SPV_CAPABILITY_SHADER = 1,
@@ -297,8 +313,10 @@ enum {
     SPV_CAPABILITY_GROUP_NON_UNIFORM_QUAD = 68,
     SPV_CAPABILITY_SHADER_LAYER = 69,
     SPV_CAPABILITY_DRAW_PARAMETERS = 4427,
+    SPV_CAPABILITY_DENORM_PRESERVE = 4464,
     SPV_CAPABILITY_DENORM_FLUSH_TO_ZERO = 4465,
     SPV_CAPABILITY_SIGNED_ZERO_INF_NAN_PRESERVE = 4466,
+    SPV_CAPABILITY_ROUNDING_RTE = 4467,
     SPV_CAPABILITY_SHADER_CLOCK_KHR = 5055,
     SPV_CAPABILITY_SHADER_NON_UNIFORM = 5301,
     SPV_CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING = 5307,
@@ -352,29 +370,33 @@ typedef enum {
 } SpvGlsl450Op;
 
 void spv_emit_init(SpvEmitter* e, size_t estimated_function_words);
+/* the SPIR-V version of the modules spv_emit_init starts from then on: 0x00010600 (1.6) until it is set. A Vulkan 1.2
+   device takes 1.5 at most */
+void spv_emit_set_version(uint32_t version);
 void spv_emit_destroy(SpvEmitter* e);
 uint32_t spv_emit_id(SpvEmitter* e);
 /* the GLSL.std.450 import, made on the first call */
 uint32_t spv_emit_glsl450_import(SpvEmitter* e);
-void spv_emit_shader_capability(SpvEmitter* e);
-void spv_emit_float16_capability(SpvEmitter* e);
-void spv_emit_demote_extension(SpvEmitter* e);
+static inline void spv_emit_shader_capability(SpvEmitter* e);
+static inline void spv_emit_float16_capability(SpvEmitter* e);
+static inline void spv_emit_demote_extension(SpvEmitter* e);
 void spv_emit_shader_clock_extension(SpvEmitter* e);
-void spv_emit_float64_capability(SpvEmitter* e);
-void spv_emit_draw_parameters_capability(SpvEmitter* e);
-void spv_emit_layer_capability(SpvEmitter* e);
-void spv_emit_clip_distance_capability(SpvEmitter* e);
+static inline void spv_emit_float64_capability(SpvEmitter* e);
+static inline void spv_emit_draw_parameters_capability(SpvEmitter* e);
+static inline void spv_emit_layer_capability(SpvEmitter* e);
+static inline void spv_emit_clip_distance_capability(SpvEmitter* e);
 uint32_t spv_emit_layer_output(SpvEmitter* e, uint32_t i32_type);
 uint32_t spv_emit_clip_distance_output(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, uint32_t length);
-uint32_t spv_emit_output_element_pointer(SpvEmitter* e, uint32_t f32_type, uint32_t array, uint32_t index);
-void spv_emit_image_query_capability(SpvEmitter* e);
+static inline uint32_t spv_emit_output_element_pointer(SpvEmitter* e, uint32_t f32_type, uint32_t array,
+                                                       uint32_t index);
+static inline void spv_emit_image_query_capability(SpvEmitter* e);
 void spv_emit_subgroup_capabilities(SpvEmitter* e);
-void spv_emit_subgroup_quad_capability(SpvEmitter* e);
-void spv_emit_image_gather_extended_capability(SpvEmitter* e);
+static inline void spv_emit_subgroup_quad_capability(SpvEmitter* e);
+static inline void spv_emit_image_gather_extended_capability(SpvEmitter* e);
 void spv_emit_entry_str(SpvEmitter* e, SpvShaderStage stage, uint32_t function, const char* name,
                         const uint32_t* interfaces, size_t interface_count);
-void spv_emit_compute_entry_str(SpvEmitter* e, uint32_t function, const char* name, const uint32_t* interfaces,
-                                size_t interface_count);
+static inline void spv_emit_compute_entry_str(SpvEmitter* e, uint32_t function, const char* name,
+                                              const uint32_t* interfaces, size_t interface_count);
 void spv_emit_fragment_origin_upper_left(SpvEmitter* e, uint32_t function);
 void spv_emit_fragment_depth_replacing(SpvEmitter* e, uint32_t function);
 void spv_emit_float_controls(SpvEmitter* e, uint32_t function, int flush_denorms, int preserve_infnan,
@@ -384,42 +406,38 @@ void spv_emit_float_controls(SpvEmitter* e, uint32_t function, int flush_denorms
 void spv_emit_fast_math_default(SpvEmitter* e, uint32_t function, uint32_t float_type, uint32_t u32_type,
                                 uint32_t flags);
 #define SPV_FAST_MATH_KEEP_INF_NAN 0x7000Cu /* NSZ | AllowRecip | AllowContract | AllowReassoc | AllowTransform */
+/* Native half narrowing: RNE, denormal and signed-zero preservation, with matching64-bit modes when required. */
+void spv_emit_half_rounding(SpvEmitter* e, uint32_t function, int linked64);
 void spv_emit_local_size(SpvEmitter* e, uint32_t function, uint32_t x, uint32_t y, uint32_t z);
 void spv_emit_name_str(SpvEmitter* e, uint32_t id, const char* name);
 uint32_t spv_emit_type_void(SpvEmitter* e);
 uint32_t spv_emit_type_bool(SpvEmitter* e);
-uint32_t spv_emit_type_u32(SpvEmitter* e);
-uint32_t spv_emit_type_i32(SpvEmitter* e);
+static inline uint32_t spv_emit_type_u32(SpvEmitter* e);
+static inline uint32_t spv_emit_type_i32(SpvEmitter* e);
 /* a 64-bit integer type: the module declares the Int64 capability (11) */
-uint32_t spv_emit_type_int64(SpvEmitter* e, int is_signed);
+static inline uint32_t spv_emit_type_int64(SpvEmitter* e, int is_signed);
 /* OpSConvert requires a signed result type; OpUConvert requires an unsigned result type. Both truncate if narrowing. */
 uint32_t spv_emit_int_convert(SpvEmitter* e, uint32_t type, uint32_t value, int is_signed);
-/* OpFConvert: a float of one width to another (F32 and F64) */
-uint32_t spv_emit_fconvert(SpvEmitter* e, uint32_t type, uint32_t value);
-uint32_t spv_emit_convert_f_to_s(SpvEmitter* e, uint32_t i32_type, uint32_t value);
-uint32_t spv_emit_convert_f_to_u(SpvEmitter* e, uint32_t u32_type, uint32_t value);
-uint32_t spv_emit_convert_s_to_f(SpvEmitter* e, uint32_t f32_type, uint32_t value);
-uint32_t spv_emit_convert_u_to_f(SpvEmitter* e, uint32_t f32_type, uint32_t value);
-uint32_t spv_emit_convert_f_to_f(SpvEmitter* e, uint32_t result_type, uint32_t value);
-uint32_t spv_emit_type_f16(SpvEmitter* e);
-uint32_t spv_emit_type_f32(SpvEmitter* e);
-uint32_t spv_emit_type_f64(SpvEmitter* e);
-uint32_t spv_emit_type_vec4(SpvEmitter* e, uint32_t component_type);
-uint32_t spv_emit_type_vec2(SpvEmitter* e, uint32_t component_type);
-uint32_t spv_emit_type_vec3(SpvEmitter* e, uint32_t component_type);
+static inline uint32_t spv_emit_type_f16(SpvEmitter* e);
+static inline uint32_t spv_emit_type_f32(SpvEmitter* e);
+static inline uint32_t spv_emit_type_f64(SpvEmitter* e);
+static inline uint32_t spv_emit_type_vec4(SpvEmitter* e, uint32_t component_type);
+static inline uint32_t spv_emit_type_vec2(SpvEmitter* e, uint32_t component_type);
+static inline uint32_t spv_emit_type_vec3(SpvEmitter* e, uint32_t component_type);
 uint32_t spv_emit_type_runtime_array(SpvEmitter* e, uint32_t element_type, uint32_t stride);
 uint32_t spv_emit_type_struct_one(SpvEmitter* e, uint32_t member_type);
-uint32_t spv_emit_type_storage_pointer(SpvEmitter* e, uint32_t pointee_type);
-uint32_t spv_emit_type_function_pointer(SpvEmitter* e, uint32_t pointee_type);
-uint32_t spv_emit_type_workgroup_pointer(SpvEmitter* e, uint32_t pointee_type);
+static inline uint32_t spv_emit_type_storage_pointer(SpvEmitter* e, uint32_t pointee_type);
+static inline uint32_t spv_emit_type_function_pointer(SpvEmitter* e, uint32_t pointee_type);
+static inline uint32_t spv_emit_type_workgroup_pointer(SpvEmitter* e, uint32_t pointee_type);
 uint32_t spv_emit_type_array_u32(SpvEmitter* e, uint32_t u32_type, uint32_t length);
 uint32_t spv_emit_workgroup_variable(SpvEmitter* e, uint32_t pointer_type);
 uint32_t spv_emit_function_element_pointer(SpvEmitter* e, uint32_t pointer_type, uint32_t array, uint32_t index);
-uint32_t spv_emit_type_function_void(SpvEmitter* e, uint32_t void_type);
+static inline uint32_t spv_emit_type_function_void(SpvEmitter* e, uint32_t void_type);
 uint32_t spv_emit_constant_u32(SpvEmitter* e, uint32_t type, uint32_t value);
 /* whether id is a 32-bit OpConstant this emitter made, and its type and bits */
 int spv_emit_constant_bits(const SpvEmitter* e, uint32_t id, uint32_t* type, uint32_t* value);
 uint32_t spv_emit_constant_bool(SpvEmitter* e, uint32_t type, int value);
+uint32_t spv_emit_spec_constant_bool(SpvEmitter* e, uint32_t type, int value, uint32_t spec_id);
 /* a constant of a 64-bit type (F64, or a 64-bit integer) from its bits */
 uint32_t spv_emit_constant64(SpvEmitter* e, uint32_t type, uint64_t value);
 uint32_t spv_emit_constant_f32(SpvEmitter* e, uint32_t type, float value);
@@ -430,6 +448,10 @@ uint32_t spv_emit_storage_buffer(SpvEmitter* e, uint32_t struct_type, uint32_t s
 uint32_t spv_emit_uniform_vec4_array(SpvEmitter* e, uint32_t vec4_type, uint32_t component_type, uint32_t u32_type,
                                      uint32_t set, uint32_t binding, uint32_t elements,
                                      uint32_t* component_pointer_type);
+/* the same array in a storage buffer that the shader only reads */
+uint32_t spv_emit_readonly_vec4_array(SpvEmitter* e, uint32_t vec4_type, uint32_t component_type, uint32_t u32_type,
+                                      uint32_t set, uint32_t binding, uint32_t elements,
+                                      uint32_t* component_pointer_type);
 uint32_t spv_emit_uniform_component(SpvEmitter* e, uint32_t pointer_type, uint32_t buffer, uint32_t member,
                                     uint32_t element, uint32_t component, uint32_t component_type);
 /* a push constant block: a vec4 at offset, then a 16-byte member of second_type unless it is 0 */
@@ -473,12 +495,16 @@ void spv_emit_emit_vertex(SpvEmitter* e);
 void spv_emit_end_primitive(SpvEmitter* e);
 /* a tessellation control barrier: the patch's invocations, and its outputs written before it */
 void spv_emit_patch_barrier(SpvEmitter* e, uint32_t u32_type);
-uint32_t spv_emit_sampler_image_array(SpvEmitter* e, uint32_t scalar_type, uint32_t u32_type, uint32_t set,
-                                      uint32_t binding, uint32_t type, int array, int shadow, uint32_t count,
-                                      uint32_t* sampled_type);
+/* count textures at one binding, an element picked per invocation with spv_emit_sampler_array_element */
+static inline uint32_t spv_emit_sampler_image_array(SpvEmitter* e, uint32_t scalar_type, uint32_t u32_type,
+                                                    uint32_t set, uint32_t binding, uint32_t type, int array,
+                                                    int shadow, uint32_t count, uint32_t* sampled_type);
+uint32_t spv_emit_sampler_image_array_ex(SpvEmitter* e, uint32_t scalar_type, uint32_t u32_type, uint32_t set,
+                                         uint32_t binding, uint32_t type, int array, int shadow, int multisample,
+                                         uint32_t count, uint32_t* sampled_type);
 uint32_t spv_emit_sampler_array_element(SpvEmitter* e, uint32_t sampled_type, uint32_t array_variable, uint32_t index);
-uint32_t spv_emit_sampler2d(SpvEmitter* e, uint32_t f32_type, uint32_t set, uint32_t binding, int shadow,
-                            uint32_t* sampled_type);
+static inline uint32_t spv_emit_sampler2d(SpvEmitter* e, uint32_t f32_type, uint32_t set, uint32_t binding, int shadow,
+                                          uint32_t* sampled_type);
 uint32_t spv_emit_sampler_image(SpvEmitter* e, uint32_t f32_type, uint32_t set, uint32_t binding, uint32_t type,
                                 int array, int shadow, int multisample, uint32_t* sampled_type);
 uint32_t spv_emit_storage_image(SpvEmitter* e, uint32_t scalar_type, uint32_t set, uint32_t binding, uint32_t type,
@@ -495,28 +521,21 @@ void spv_emit_label(SpvEmitter* e, uint32_t label);
 uint32_t spv_emit_function_variable(SpvEmitter* e, uint32_t pointer_type);
 uint32_t spv_emit_function_variable_init(SpvEmitter* e, uint32_t pointer_type, uint32_t initial_value);
 uint32_t spv_emit_load(SpvEmitter* e, uint32_t result_type, uint32_t pointer);
-uint32_t spv_emit_bitcast(SpvEmitter* e, uint32_t result_type, uint32_t value);
-uint32_t spv_emit_fadd(SpvEmitter* e, uint32_t f32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_fmul(SpvEmitter* e, uint32_t f32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_i_equal(SpvEmitter* e, uint32_t bool_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_i_not_equal(SpvEmitter* e, uint32_t bool_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_u_less(SpvEmitter* e, uint32_t bool_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_s_greater(SpvEmitter* e, uint32_t bool_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_isub_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_shift_left_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value, uint32_t shift);
-uint32_t spv_emit_shift_right_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value, uint32_t shift);
-uint32_t spv_emit_shift_right_s32(SpvEmitter* e, uint32_t i32_type, uint32_t value, uint32_t shift);
-uint32_t spv_emit_sdiv_i32(SpvEmitter* e, uint32_t i32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_bitwise_and_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_bitwise_or_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_bitwise_xor_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_not_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value);
-uint32_t spv_emit_bitfield_uextract(SpvEmitter* e, uint32_t u32_type, uint32_t value, uint32_t offset, uint32_t count);
-uint32_t spv_emit_bit_reverse_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value);
+/* The common forms: an instruction of op, its result type, a new id and one, two or three operands, the id returned.
+   unary takes OpFConvert (a float of one width to another), the conversions between floats and integers, OpBitcast,
+   OpNot, OpBitReverse, OpBitCount, OpLogicalNot, OpFNegate, OpIsNan and OpReadClockKHR (its operand the scope);
+   binary OpFAdd, OpFMul, OpFDiv, OpIEqual, OpINotEqual, OpULessThan, OpSGreaterThan, OpISub, OpIMul, OpSDiv, the
+   shifts (value, then shift) and the bitwise ands, ors and xors; ternary OpBitFieldUExtract and OpBitFieldSExtract
+   (value, offset, count) and OpSelect (condition, then the values). Another op is a failed assertion */
+uint32_t spv_emit_unary(SpvEmitter* e, uint32_t op, uint32_t result_type, uint32_t a);
+uint32_t spv_emit_binary(SpvEmitter* e, uint32_t op, uint32_t result_type, uint32_t a, uint32_t b);
+uint32_t spv_emit_ternary(SpvEmitter* e, uint32_t op, uint32_t result_type, uint32_t a, uint32_t b, uint32_t c);
 uint32_t spv_emit_atomic_u32(SpvEmitter* e, uint32_t u32_type, uint32_t opcode, uint32_t pointer, uint32_t value);
 uint32_t spv_emit_atomic_shared_u32(SpvEmitter* e, uint32_t u32_type, uint32_t opcode, uint32_t pointer,
                                     uint32_t value);
 uint32_t spv_emit_atomic_load_u32(SpvEmitter* e, uint32_t u32_type, uint32_t pointer);
+/* OpAtomicStore, Device scope and relaxed, as spv_emit_atomic_load_u32 */
+void spv_emit_atomic_store_u32(SpvEmitter* e, uint32_t u32_type, uint32_t pointer, uint32_t value);
 uint32_t spv_emit_atomic_load_shared_u32(SpvEmitter* e, uint32_t u32_type, uint32_t pointer);
 uint32_t spv_emit_atomic_compare_exchange_shared_u32(SpvEmitter* e, uint32_t u32_type, uint32_t pointer,
                                                      uint32_t desired, uint32_t expected);
@@ -525,34 +544,30 @@ uint32_t spv_emit_atomic_compare_exchange_u32(SpvEmitter* e, uint32_t u32_type, 
 void spv_emit_control_barrier(SpvEmitter* e, uint32_t u32_type);
 /* OpMemoryBarrier in that memory scope (1 Device, 2 Workgroup), with those memory semantics */
 void spv_emit_memory_barrier(SpvEmitter* e, uint32_t u32_type, uint32_t scope, uint32_t semantics);
+/* memory semantics as the module's memory model takes them: in the Vulkan one's, acquire also makes memory visible
+   (MakeVisible) and release makes it available (MakeAvailable), which GLSL450's imply */
+uint32_t spv_emit_memory_semantics(const SpvEmitter* e, uint32_t semantics);
 uint32_t spv_emit_bitfield_insert(SpvEmitter* e, uint32_t u32_type, uint32_t base, uint32_t insert, uint32_t offset,
                                   uint32_t count);
-uint32_t spv_emit_bit_count(SpvEmitter* e, uint32_t u32_type, uint32_t value);
-uint32_t spv_emit_bitfield_sextract(SpvEmitter* e, uint32_t i32_type, uint32_t value, uint32_t offset, uint32_t count);
 uint32_t spv_emit_fcompare(SpvEmitter* e, uint32_t bool_type, uint32_t condition, uint32_t left, uint32_t right);
-uint32_t spv_emit_bool_not(SpvEmitter* e, uint32_t bool_type, uint32_t value);
 uint32_t spv_emit_bool_binary(SpvEmitter* e, uint32_t bool_type, uint32_t op, uint32_t left, uint32_t right);
-uint32_t spv_emit_fdiv(SpvEmitter* e, uint32_t f32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_fnegate(SpvEmitter* e, uint32_t f32_type, uint32_t value);
 uint32_t spv_emit_derivative(SpvEmitter* e, uint32_t f32_type, uint32_t value, int y_axis);
 uint32_t spv_emit_glsl_unary(SpvEmitter* e, uint32_t f32_type, uint32_t import, SpvGlsl450Op op, uint32_t value);
 uint32_t spv_emit_glsl_binary(SpvEmitter* e, uint32_t f32_type, uint32_t import, SpvGlsl450Op op, uint32_t left,
                               uint32_t right);
 uint32_t spv_emit_glsl_ternary(SpvEmitter* e, uint32_t f32_type, uint32_t import, SpvGlsl450Op op, uint32_t a,
                                uint32_t b, uint32_t c);
-uint32_t spv_emit_isnan(SpvEmitter* e, uint32_t bool_type, uint32_t value);
-uint32_t spv_emit_select(SpvEmitter* e, uint32_t result_type, uint32_t condition, uint32_t yes, uint32_t no);
 /* a 32-bit float with a subnormal flushed to the zero of its sign, NaN and everything else as it is: with a float test
    when the module preserves signed zeros (SignedZeroInfNanPreserve), else on its bits */
-uint32_t spv_emit_flush_subnormal(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, uint32_t bool_type, uint32_t glsl,
-                                  uint32_t value, int signed_zeros);
+uint32_t spv_emit_flush_subnormal(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, uint32_t bool_type,
+                                  uint32_t glsl, uint32_t value, int signed_zeros);
 /* a 32-bit float saturated as the console's .SAT does it: clamped to [0, 1], and +0 for a NaN */
 uint32_t spv_emit_saturate(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, uint32_t bool_type, uint32_t glsl,
                            uint32_t value);
 uint32_t spv_emit_vec4_extract(SpvEmitter* e, uint32_t component_type, uint32_t vector, uint32_t component);
 uint32_t spv_emit_subgroup_ballot(SpvEmitter* e, uint32_t vec4_type, uint32_t u32_type, uint32_t predicate);
 uint32_t spv_emit_subgroup_umin_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value);
-void spv_emit_subgroup_arithmetic_capability(SpvEmitter* e);
+static inline void spv_emit_subgroup_arithmetic_capability(SpvEmitter* e);
 uint32_t spv_emit_subgroup_shuffle_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value, uint32_t lane);
 /* value from a lane of the invocation's quad: the lane (0-3) when swap is 0, else the neighbour across direction (0
    horizontal, 1 vertical, 2 diagonal); lane and direction are constants. Helper invocations take part */
@@ -565,6 +580,7 @@ uint32_t spv_emit_sample2d(SpvEmitter* e, uint32_t result_type, uint32_t sampled
                            uint32_t coordinates, uint32_t depth_reference);
 uint32_t spv_emit_sample2d_lod(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type, uint32_t sampler,
                                uint32_t coordinates, uint32_t depth_reference, uint32_t lod);
+/* the size of the image at level lod, or with lod 0 its size alone (OpImageQuerySize), as a multisampled image has */
 uint32_t spv_emit_image_query_size_lod(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type, uint32_t sampler,
                                        uint32_t lod);
 uint32_t spv_emit_image_query_lod(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type, uint32_t sampler,
@@ -577,27 +593,42 @@ uint32_t spv_emit_image_fetch_sample(SpvEmitter* e, uint32_t result_type, uint32
 uint32_t spv_emit_image_gather_ex(SpvEmitter* e, uint32_t vec4_type, uint32_t sampled_type, uint32_t sampler,
                                   uint32_t coordinates, uint32_t component, uint32_t dref, uint32_t offset);
 /* mode: 0 implicit LOD, 1 explicit LOD, 2 bias. Optional depth and texel offset. */
-uint32_t spv_emit_sample_image(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type, uint32_t sampler,
-                               uint32_t coordinates, uint32_t depth_reference, uint32_t mode, uint32_t level,
-                               uint32_t offset, int dynamic_offset);
+static inline uint32_t spv_emit_sample_image(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type,
+                                             uint32_t sampler, uint32_t coordinates, uint32_t depth_reference,
+                                             uint32_t mode, uint32_t level, uint32_t offset, int dynamic_offset);
+/* MinLod is valid with implicit LOD or gradients. It is not valid with the Lod image operand. */
+uint32_t spv_emit_sample_image_min_lod(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type, uint32_t sampler,
+                                       uint32_t coordinates, uint32_t depth_reference, uint32_t mode, uint32_t level,
+                                       uint32_t offset, int dynamic_offset, uint32_t min_lod);
 /* OpImageSampleExplicitLod with the Grad operand (dx and dy) and an optional constant offset */
-uint32_t spv_emit_sample_grad(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type, uint32_t sampler,
-                              uint32_t coordinates, uint32_t dx, uint32_t dy, uint32_t offset);
+static inline uint32_t spv_emit_sample_grad(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type,
+                                            uint32_t sampler, uint32_t coordinates, uint32_t dx, uint32_t dy,
+                                            uint32_t offset);
+static inline uint32_t spv_emit_sample_grad_min_lod(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type,
+                                                    uint32_t sampler, uint32_t coordinates, uint32_t dx, uint32_t dy,
+                                                    uint32_t offset, uint32_t min_lod);
+/* Dynamic Offset requires maintenance8 in Vulkan. The caller gates that enabled device feature. */
+uint32_t spv_emit_sample_grad_offset(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type, uint32_t sampler,
+                                     uint32_t coordinates, uint32_t dx, uint32_t dy, uint32_t offset,
+                                     int dynamic_offset, uint32_t min_lod);
 void spv_emit_no_contraction(SpvEmitter* e, uint32_t result);
 uint32_t spv_emit_storage_access_u32(SpvEmitter* e, uint32_t pointer_type, uint32_t buffer, uint32_t member_index,
                                      uint32_t element_index);
 uint32_t spv_emit_iadd_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint32_t right);
-uint32_t spv_emit_imul_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint32_t right);
 uint32_t spv_emit_umul_high_u32(SpvEmitter* e, uint32_t u32_type, uint32_t left, uint32_t right);
-void spv_emit_store_u32(SpvEmitter* e, uint32_t pointer, uint32_t value);
+static inline void spv_emit_store_u32(SpvEmitter* e, uint32_t pointer, uint32_t value);
 void spv_emit_store(SpvEmitter* e, uint32_t pointer, uint32_t value);
+/* a load or store of Workgroup or StorageBuffer memory that other invocations read or write: NonPrivatePointer in a
+   module of the Vulkan memory model, where without it the barriers don't order the access for them; a plain one in
+   GLSL450's */
+uint32_t spv_emit_load_nonprivate(SpvEmitter* e, uint32_t result_type, uint32_t pointer);
+void spv_emit_store_nonprivate(SpvEmitter* e, uint32_t pointer, uint32_t value);
 void spv_emit_return(SpvEmitter* e);
 void spv_emit_kill(SpvEmitter* e);
 /* OpDemoteToHelperInvocation: the module declares the DemoteToHelperInvocation capability (5379) */
 void spv_emit_demote(SpvEmitter* e);
 /* OpIsHelperInvocationEXT: whether the lane is a helper, including one demoted by KIL */
 uint32_t spv_emit_is_helper(SpvEmitter* e, uint32_t bool_type);
-uint32_t spv_emit_read_clock(SpvEmitter* e, uint32_t vec2_u32_type, uint32_t scope);
 void spv_emit_selection_merge(SpvEmitter* e, uint32_t merge_label);
 void spv_emit_branch_conditional(SpvEmitter* e, uint32_t condition, uint32_t yes_label, uint32_t no_label);
 void spv_emit_branch(SpvEmitter* e, uint32_t label);
@@ -628,6 +659,10 @@ uint32_t spv_emit_type_image(SpvEmitter* e, uint32_t sampled_type, uint32_t dim,
 uint32_t spv_emit_type_sampled_image(SpvEmitter* e, uint32_t image);
 /* a struct of its own each time (structs are decorated, as blocks): members with their byte offsets */
 uint32_t spv_emit_type_struct(SpvEmitter* e, const uint32_t* members, const uint32_t* offsets, size_t count);
+/* OpTypeCooperativeMatrixKHR (SPV_KHR_cooperative_matrix) of component: its scope (3 Subgroup), rows, columns and
+   use (0 MatrixA, 1 MatrixB, 2 MatrixAccumulator) as numbers, made constants here */
+uint32_t spv_emit_type_cooperative_matrix(SpvEmitter* e, uint32_t component, uint32_t scope, uint32_t rows,
+                                          uint32_t columns, uint32_t use);
 
 /* constants, made once each: 32-bit unsigned and signed integers, 32-bit floats, booleans, composites */
 uint32_t spv_emit_const_u32(SpvEmitter* e, uint32_t value);
@@ -667,8 +702,99 @@ uint32_t spv_emit_ext(SpvEmitter* e, uint32_t type, uint32_t instruction, const 
 /* the shorthands: SPV(e, opcode, type, operands...) and SPV_VOID(e, opcode, operands...), SPV_EXT(e, type,
    instruction, operands...), each with one operand at least (C99 has no empty variadic arguments): an instruction
    without any is spv_emit_void_op(e, opcode, NULL, 0) */
-#define SPV_ARGS(...) ((const uint32_t[]){__VA_ARGS__}), (sizeof((const uint32_t[]){__VA_ARGS__}) / 4)
+#define SPV_ARGS(...)             ((const uint32_t[]){__VA_ARGS__}), (sizeof((const uint32_t[]){__VA_ARGS__}) / 4)
 #define SPV(e, opcode, type, ...) spv_emit_op((e), (opcode), (type), SPV_ARGS(__VA_ARGS__))
-#define SPV_VOID(e, opcode, ...) spv_emit_void_op((e), (opcode), SPV_ARGS(__VA_ARGS__))
+#define SPV_VOID(e, opcode, ...)  spv_emit_void_op((e), (opcode), SPV_ARGS(__VA_ARGS__))
 #define SPV_EXT(e, type, instruction, ...) spv_emit_ext((e), (type), (instruction), SPV_ARGS(__VA_ARGS__))
+/* The functions declared static inline above: each is another with some of its arguments given, inline in its users */
+static inline void spv_emit_shader_capability(SpvEmitter* e) { spv_emit_capability(e, SPV_CAPABILITY_SHADER); }
+static inline void spv_emit_float16_capability(SpvEmitter* e) { spv_emit_capability(e, SPV_CAPABILITY_FLOAT16); }
+static inline void spv_emit_demote_extension(SpvEmitter* e) {
+    spv_emit_extension(e, "SPV_EXT_demote_to_helper_invocation");
+}
+static inline void spv_emit_float64_capability(SpvEmitter* e) { spv_emit_capability(e, SPV_CAPABILITY_FLOAT64); }
+static inline void spv_emit_draw_parameters_capability(SpvEmitter* e) {
+    spv_emit_capability(e, SPV_CAPABILITY_DRAW_PARAMETERS);
+}
+static inline void spv_emit_layer_capability(SpvEmitter* e) { spv_emit_capability(e, SPV_CAPABILITY_SHADER_LAYER); }
+static inline void spv_emit_clip_distance_capability(SpvEmitter* e) {
+    spv_emit_capability(e, SPV_CAPABILITY_CLIP_DISTANCE);
+}
+static inline void spv_emit_image_query_capability(SpvEmitter* e) {
+    spv_emit_capability(e, SPV_CAPABILITY_IMAGE_QUERY);
+}
+static inline void spv_emit_subgroup_quad_capability(SpvEmitter* e) {
+    spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM_QUAD);
+}
+static inline void spv_emit_image_gather_extended_capability(SpvEmitter* e) {
+    spv_emit_capability(e, SPV_CAPABILITY_IMAGE_GATHER_EXTENDED);
+}
+static inline void spv_emit_compute_entry_str(SpvEmitter* e, uint32_t function, const char* name,
+                                              const uint32_t* interfaces, size_t interface_count) {
+    spv_emit_entry_str(e, SPV_STAGE_COMPUTE, function, name, interfaces, interface_count);
+}
+static inline uint32_t spv_emit_type_u32(SpvEmitter* e) { return spv_emit_type_int(e, 32, 0); }
+static inline uint32_t spv_emit_type_i32(SpvEmitter* e) { return spv_emit_type_int(e, 32, 1); }
+static inline uint32_t spv_emit_type_int64(SpvEmitter* e, int is_signed) { return spv_emit_type_int(e, 64, is_signed); }
+static inline uint32_t spv_emit_type_f16(SpvEmitter* e) { return spv_emit_type_float(e, 16); }
+static inline uint32_t spv_emit_type_f32(SpvEmitter* e) { return spv_emit_type_float(e, 32); }
+static inline uint32_t spv_emit_type_f64(SpvEmitter* e) { return spv_emit_type_float(e, 64); }
+static inline uint32_t spv_emit_type_vec4(SpvEmitter* e, uint32_t component_type) {
+    return spv_emit_type_vector(e, component_type, 4);
+}
+static inline uint32_t spv_emit_type_vec2(SpvEmitter* e, uint32_t component_type) {
+    return spv_emit_type_vector(e, component_type, 2);
+}
+static inline uint32_t spv_emit_type_vec3(SpvEmitter* e, uint32_t component_type) {
+    return spv_emit_type_vector(e, component_type, 3);
+}
+static inline uint32_t spv_emit_type_storage_pointer(SpvEmitter* e, uint32_t pointee_type) {
+    return spv_emit_type_pointer(e, 12, pointee_type);
+}
+static inline uint32_t spv_emit_type_function_pointer(SpvEmitter* e, uint32_t pointee_type) {
+    return spv_emit_type_pointer(e, 7, pointee_type);
+}
+static inline uint32_t spv_emit_type_workgroup_pointer(SpvEmitter* e, uint32_t pointee_type) {
+    return spv_emit_type_pointer(e, 4, pointee_type);
+}
+static inline uint32_t spv_emit_type_function_void(SpvEmitter* e, uint32_t void_type) {
+    return spv_emit_type_function(e, void_type, NULL, 0);
+}
+static inline uint32_t spv_emit_output_element_pointer(SpvEmitter* e, uint32_t f32_type, uint32_t array,
+                                                       uint32_t index) {
+    return spv_emit_function_element_pointer(e, spv_emit_type_pointer(e, 3, f32_type), array, index);
+}
+static inline uint32_t spv_emit_sampler_image_array(SpvEmitter* e, uint32_t scalar_type, uint32_t u32_type,
+                                                    uint32_t set, uint32_t binding, uint32_t type, int array,
+                                                    int shadow, uint32_t count, uint32_t* sampled_type) {
+    return spv_emit_sampler_image_array_ex(e, scalar_type, u32_type, set, binding, type, array, shadow, 0, count,
+                                           sampled_type);
+}
+static inline uint32_t spv_emit_sampler2d(SpvEmitter* e, uint32_t f32_type, uint32_t set, uint32_t binding, int shadow,
+                                          uint32_t* sampled_type) {
+    return spv_emit_sampler_image(e, f32_type, set, binding, 1, 0, shadow, 0, sampled_type);
+}
+static inline void spv_emit_subgroup_arithmetic_capability(SpvEmitter* e) {
+    spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC);
+}
+static inline uint32_t spv_emit_sample_image(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type,
+                                             uint32_t sampler, uint32_t coordinates, uint32_t depth_reference,
+                                             uint32_t mode, uint32_t level, uint32_t offset, int dynamic_offset) {
+    return spv_emit_sample_image_min_lod(e, result_type, sampled_type, sampler, coordinates, depth_reference, mode,
+                                         level, offset, dynamic_offset, 0);
+}
+static inline uint32_t spv_emit_sample_grad(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type,
+                                            uint32_t sampler, uint32_t coordinates, uint32_t dx, uint32_t dy,
+                                            uint32_t offset) {
+    return spv_emit_sample_grad_min_lod(e, result_type, sampled_type, sampler, coordinates, dx, dy, offset, 0);
+}
+static inline uint32_t spv_emit_sample_grad_min_lod(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type,
+                                                    uint32_t sampler, uint32_t coordinates, uint32_t dx, uint32_t dy,
+                                                    uint32_t offset, uint32_t min_lod) {
+    return spv_emit_sample_grad_offset(e, result_type, sampled_type, sampler, coordinates, dx, dy, offset, 0, min_lod);
+}
+static inline void spv_emit_store_u32(SpvEmitter* e, uint32_t pointer, uint32_t value) {
+    spv_emit_store(e, pointer, value);
+}
+
 #endif

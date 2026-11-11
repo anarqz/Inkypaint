@@ -18,12 +18,14 @@ void vk_unlock(void);
 void vk_release_events(void);
 void vk_compute_land_through(u64);
 void vk_land_through(u64);
+void vk_mirror_publish(void);
 void vk_wait_submit(u64);
 void vk_compute_wait(u64);
 void vk_gfx_image_land(void);
 void vk_gfx_image_put_aside(void);
 void vk_rt_publish_linear(void);
 int vk_gfx_image_in_flight(int unsubmitted);
+int vk_own_out_in_flight(int unsubmitted);
 u64 vk_compute_put_aside(void);
 int vk_buf_pending_any(void);
 int vk_buf_pending(u64, u64);
@@ -39,6 +41,8 @@ u64 vk_uma_bound(void);
 void vk_rt_before_write(u64, u64);
 u64 vk_query_value(u32, u64, u64);
 u64 vk_query_peek(u32, u64, u64);
+u32 vk_ts_write(void);
+int vk_ts_ticks(u32, u64*);
 #define VK_PRED_EQUAL 0x80000000u
 #define VK_QUERY_COUNTERS 8
 enum { VK_PRED_PREV_NONE, VK_PRED_PREV_ZERO, VK_PRED_PREV_NONZERO, VK_PRED_PREV_SLOT };
@@ -56,7 +60,15 @@ typedef struct {
 } SamplesCount; /* vk.h's */
 #include "nx/gpu/vk/release.c"
 typedef void (*VkChangedRun)(void* user, u32 from, u32 to); /* vk.h's, for writeback.c */
+typedef struct {
+    u32 from, to;
+} VkRun;
+int vk_written_since(const u8* host, u64 len, u32 since);
 #include "nx/gpu/vk/writeback.c"
+int vk_written_since(const u8* host, u64 len, u32 since) { /* no write tracking here */
+    (void)host, (void)len, (void)since;
+    return -1;
+}
 
 int g_gpu_releases;
 static unsigned lock_depth, landing_calls, payload_writes, submits, query_reads, events_signaled;
@@ -131,8 +143,11 @@ void gmmu_pieces(u64 gva, u64 size, void (*fn)(void* ctx, u64 gva, u64 cpu, u64 
 }
 u32 syncpt_read(u32 id) { return id < 128 ? completed[id] : 0; }
 /* under vk_lock, so the events it reaches wait for vk_unlock (memory/own.c's traps are answered under vk_lock) */
+/* the GPU mirror's pages landed submits wrote, not yet GPU-owned: no release may let the game read them */
+static int mirror_unpublished;
 void syncpt_add_quiet(u32 id, u32 n) {
     assert(lock_depth && vk_result_landing());
+    assert(!mirror_unpublished);
     completed[id] += n;
     events_due = 1;
 }
@@ -145,6 +160,7 @@ void syncpt_events(void) {
 }
 int gmem_write(u64 address, const void* data, u64 size) {
     assert(lock_depth && vk_result_landing());
+    assert(!mirror_unpublished);
     vk_release_need(address, size); /* the real memory layer reenters here */
     u64 physical = gmmu_translate(address);
     assert(physical && physical + size <= sizeof memory);
@@ -155,6 +171,10 @@ int gmem_write(u64 address, const void* data, u64 size) {
 u8* gmem_ptr(u64 address, u64 size) {
     (void)size;
     return writeback_direct ? memory + gmmu_translate(address) : NULL;
+}
+u8* gmem_host(u64 address, u64 size) {
+    (void)size;
+    return memory + gmmu_translate(address);
 }
 int gmem_read(u64 address, void* data, u64 size) {
     vk_release_need(address, size);
@@ -180,7 +200,14 @@ void vk_compute_land_through(u64 gate) {
         assert(completed[3] == 0); /* release follows all output reconciliation */
     }
 }
-void vk_land_through(u64 gate) { assert(waited_graphics >= gate); }
+void vk_land_through(u64 gate) {
+    assert(waited_graphics >= gate);
+    mirror_unpublished = 1;
+}
+void vk_mirror_publish(void) {
+    assert(lock_depth);
+    mirror_unpublished = 0;
+}
 void vk_wait_submit(u64 gate) {
     if (gate > waited_graphics) waited_graphics = gate;
 }
@@ -191,6 +218,10 @@ void vk_gfx_image_land(void) {}
 void vk_gfx_image_put_aside(void) {}
 void vk_rt_publish_linear(void) {}
 int vk_gfx_image_in_flight(int unsubmitted) {
+    (void)unsubmitted;
+    return 0;
+}
+int vk_own_out_in_flight(int unsubmitted) {
     (void)unsubmitted;
     return 0;
 }
@@ -232,6 +263,12 @@ void vk_submit(u64 a, u64 b, u64 c) {
     next_graphics++;
 }
 /* a made-up count of query.c's counter 3's segments, read under the lock when a report is performed */
+u32 vk_ts_write(void) { return 0; } /* no GPU stamps: the reports keep their submit ticks */
+int vk_ts_ticks(u32 q, u64* ticks) {
+    (void)q;
+    (void)ticks;
+    return 0;
+}
 u64 vk_query_value(u32 counter, u64 first, u64 end) {
     assert(lock_depth && !vk_result_landing() && counter == 3);
     query_reads++;
@@ -530,6 +567,36 @@ int main(void) {
     vk_release_samples(0x10140, 16, 3, 13, 14, 0);
     assert(vk_render_predicate(0x10140, 1, &pred) == 1 && vk_render_predicate(0x10140, 0, &pred) == 0);
     vk_release_drain();
+    /* two reports of one counter's epoch, both still queued, 16 bytes apart (a count taken before and after a depth
+       pass): their counts differ when a segment between their ends counted, a predicate too (here the slot of the
+       earlier one's end), made in one batch for each queued report against the one before it. The same end is the
+       same count, known without the GPU. A pair with another report between them gets a predicate of its own, the
+       caller's alone */
+    {
+        unsigned flushes = pred_flushes;
+        job_known = 2;
+        vk_release_samples(0x10100, 16, 3, 20, 21, 0);
+        vk_release_samples(0x10110, 16, 3, 20, 23, 0);
+        vk_release_samples(0x10120, 16, 3, 20, 23, 0);
+        vk_release_samples(0x10130, 16, 3, 20, 26, 0);
+        assert(vk_render_predicate(0x10100, 0, &pred) == 2 && pred == 22 && pred_flushes == flushes + 1);
+        assert(pred_refs[21] == 2 && pred_refs[23] == 1);
+        vk_render_predicate_drop(pred);
+        assert(vk_render_predicate(0x10110, 1, &pred) == 1 && vk_render_predicate(0x10110, 0, &pred) == 0);
+        assert(vk_render_predicate(0x10120, 1, &pred) == 2 && pred == (24 | VK_PRED_EQUAL));
+        assert(pred_flushes == flushes + 1 && pred_refs[23] == 2);
+        vk_render_predicate_drop(pred);
+        vk_release_samples(0x10160, 4, 3, 20, 28, 0); /* between the two in the queue, not a whole count */
+        vk_release_samples(0x10140, 16, 3, 20, 30, 0);
+        assert(vk_render_predicate(0x10130, 0, &pred) == 2 && pred == 27 && pred_flushes == flushes + 2);
+        assert(pred_refs[26] == 1);
+        vk_release_samples(0x10150, 16, 3, 31, 33, 0); /* another epoch's count: read, as before */
+        assert(vk_render_predicate(0x10140, 0, &pred) == -1 && pred_flushes == flushes + 2);
+        vk_release_drain();
+        assert(!pred_refs[21] && !pred_refs[23] && pred_refs[26] == 1 && g_rhead == g_rtail);
+        vk_render_predicate_drop(27);
+        assert(!pred_refs[26]);
+    }
     /* two words of one home in the payloads' index (guest 0x1100 and 0x7ab4): the second goes in the slot after it,
        and moves back to its home when the older is performed, still found there */
     u32 word4 = 5;

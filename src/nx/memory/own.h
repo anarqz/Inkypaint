@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* Guest memory the GPU holds (own.c, docs/GPU_OWNERSHIP.md): what a GPU engine wrote stays in its GPU copy, and the
+/* Guest memory the GPU holds (own.c, docs/layers/gpu/ownership.md): what a GPU engine wrote stays in its GPU copy, and the
    guest's own pages under it are trapped, so a CPU access lands the copy first */
 #ifndef SNX_MEMORY_OWN_H
 #define SNX_MEMORY_OWN_H
@@ -32,6 +32,11 @@ typedef struct {
        the pages are let go of: the write tracking, which takes pages it watches again for written, can tell a later
        write from them. Called with the producer's lock held. Optional */
     void (*landed)(u64 addr, u64 size, const u8* bytes);
+    /* before a landing takes the producer's lock: writer(res) of each entry it would land (called under own.c's
+       lock), and wait(the largest of them) with no lock held, which may wait for the GPU. The landing is done under
+       the producer's lock as before, and finds that work done. Optional */
+    u64 (*writer)(void* res);
+    void (*wait)(u64 writer);
 } OwnHooks;
 
 /* 0 when the host can trap guest memory (plat_trap_init): own_begin can work from then on. -1: producers land their
@@ -63,7 +68,9 @@ void own_drop(u64 addr, u64 size);
 /* landings so far (each a wait for the GPU: the statistics count them), and whether own_init found traps */
 u64 own_landings(void);
 int own_traps(void);
+/* the entries own.c holds, changed under its lock with __atomic_store_n */
+extern u32 g_nown;
 /* whether anything is owned: the common case's test, without a lock */
-extern int g_own_any;
+static inline int own_any(void) { return __atomic_load_n(&g_nown, __ATOMIC_ACQUIRE) != 0; }
 
 #endif

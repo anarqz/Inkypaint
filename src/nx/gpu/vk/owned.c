@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* Guest memory the GPU holds: the renderer's side of memory/own.c (docs/GPU_OWNERSHIP.md). A resource is a
+/* Guest memory the GPU holds: the renderer's side of memory/own.c (docs/layers/gpu/ownership.md). A resource is a
    device-local buffer holding guest bytes in their own layout; an engine that wrote it publishes it over those bytes,
    and the trap lands it when the CPU touches them: copied by the GPU into host-cached memory, waited for (that
    submission only), and copied into the pool's mirror. On a host without traps a publish lands at once. Landing runs
@@ -11,6 +11,8 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/renderer.h"
+#include "nx/gpu/vk/pending_pages.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
 #include "nx/hle/services/nvdrv.h"
@@ -50,41 +52,119 @@ static void land_sharing(VkBufferCreateInfo* bi, u32 fam[2]) {
     bi->pQueueFamilyIndices = fam;
 }
 
+/* Freed result buffers, pooled for reuse. An owned resource's buffer is made for its bytes and destroyed when the CPU
+   lands them: one buffer per published storage image, about 24 a frame in an Ounce game's race, and each allocation of
+   its own (the largest dedicated). Pooled, a publish takes the nearest freed buffer instead of allocating, and a landing
+   returns it instead of destroying. The pool is small and low-contention: it is taken on the GPU thread (vk_own_res_new)
+   and returned at the frame's recycle (vk_defer_call), which the GPU thread runs. */
+#define OWN_POOL_MAX 512
+typedef struct {
+    VkBuffer buf;
+    VmaAllocation mem;
+    u64 cap; /* the buffer's bytes, at least the resource's */
+} OwnPoolEntry;
+static OwnPoolEntry g_pool[OWN_POOL_MAX];
+static u32 g_pool_n;
+static PMutex g_pool_lk = PMUTEX_INIT;
+static void own_pool_put_locked(VkBuffer buf, VmaAllocation mem, u64 cap) {
+    if (g_pool_n < OWN_POOL_MAX)
+        g_pool[g_pool_n++] = (OwnPoolEntry){buf, mem, cap};
+    else { /* the pool is full: free it, as it was before the pool */
+        vk_mem_untrack(mem);
+        vmaDestroyBuffer(g_vk.vma, buf, mem);
+    }
+}
+static void own_pool_return(void* arg) {
+    OwnPoolEntry* e = (OwnPoolEntry*)arg;
+    pm_lock(&g_pool_lk);
+    own_pool_put_locked(e->buf, e->mem, e->cap);
+    pm_unlock(&g_pool_lk);
+    free(e);
+}
+/* the smallest pooled buffer of at least size bytes, removed: buf is VK_NULL_HANDLE when there is none */
+static OwnPoolEntry own_pool_take(u64 size) {
+    OwnPoolEntry e = {0};
+    i32 best = -1;
+    pm_lock(&g_pool_lk);
+    for (u32 i = 0; i < g_pool_n; i++)
+        if (g_pool[i].cap >= size && (best < 0 || g_pool[i].cap < g_pool[best].cap)) best = (i32)i;
+    if (best >= 0) {
+        e = g_pool[best];
+        g_pool[best] = g_pool[--g_pool_n];
+    }
+    pm_unlock(&g_pool_lk);
+    return e;
+}
+
 VkOwnRes* vk_own_res_new(u64 size) {
     VkOwnRes* r = (VkOwnRes*)calloc(1, sizeof *r);
-    u32 fam[2];
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                             .size = size ? size : 16,
-                             /* bound where it is for whatever reads the bytes it holds: a draw's vertices, indices and
-                                buffers (buffer.c buf_get_owned), a dispatch's (compute.c res_bind), VIC's job words */
-                             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    u64 want = size ? size : 16;
     if (!r) return NULL;
-    land_sharing(&bi, fam);
-    if (size > g_vk.alloc_cap || !VK_OK(vk_buffer_create(g_vk.vma, &bi, &ai, &r->buf, &r->mem, NULL))) {
-        free(r);
-        return NULL;
+    OwnPoolEntry e = own_pool_take(want);
+    if (e.buf) {
+        r->buf = e.buf;
+        r->mem = e.mem;
+        r->size = e.cap;
+    } else {
+        u32 fam[2];
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                 .size = want,
+                                 /* bound where it is for whatever reads the bytes it holds: a draw's vertices, indices and
+                                    buffers (buffer.c buf_get_owned), a dispatch's (compute.c res_bind), VIC's job words;
+                                    and what draws write there, transform feedback's captures too (buffer.c keep_new) */
+                                 .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                          VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                                          VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                          VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                                          (g_vk.has_xfb ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0),
+                                 .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        land_sharing(&bi, fam);
+        if (size > g_vk.alloc_cap || !VK_OK(vk_buffer_create(g_vk.vma, &bi, &ai, &r->buf, &r->mem, NULL))) {
+            free(r);
+            return NULL;
+        }
+        vk_mem_track(r->mem);
+        r->size = want;
     }
-    vk_mem_track(r->mem);
-    r->size = size;
     r->refs = 1;
     r->serial = __atomic_add_fetch(&g_owned.serial, 1, __ATOMIC_RELAXED);
     return r;
 }
 static void res_retain(void* res) { __atomic_add_fetch(&((VkOwnRes*)res)->refs, 1, __ATOMIC_RELAXED); }
+VkOwnRes* vk_own_res_borrow(VkBuffer buf) {
+    VkOwnRes* r = (VkOwnRes*)calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->buf = buf;
+    r->size = ~0ull;
+    r->refs = 1;
+    r->borrowed = 1;
+    r->serial = __atomic_add_fetch(&g_owned.serial, 1, __ATOMIC_RELAXED);
+    return r;
+}
 static void res_release(void* res) {
     VkOwnRes* r = (VkOwnRes*)res;
     if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL)) return;
+    if (r->borrowed) {
+        free(r);
+        return;
+    }
     vk_lock();
-    vk_defer_buffer(r->buf, r->mem); /* the frame recording may still copy from it */
+    /* the frame recording may still copy from it: return it to the pool at the frame's recycle, as a destroy was
+       deferred there before */
+    OwnPoolEntry* e = (OwnPoolEntry*)malloc(sizeof *e);
+    if (e) {
+        e->buf = r->buf;
+        e->mem = r->mem;
+        e->cap = r->size;
+        vk_defer_call(own_pool_return, e);
+    } else
+        vk_defer_buffer(r->buf, r->mem);
     vk_unlock();
     free(r);
 }
+void vk_own_res_ref(VkOwnRes* r) { res_retain(r); }
 void vk_own_res_unref(VkOwnRes* r) { res_release(r); }
 
 /* every write the GPU did so far visible to copies (before), the copies' writes to the host (after) */
@@ -124,6 +204,9 @@ static void cpu_read_note(u64 cpu, u64 size) {
         g_owned.cpu_read[slot].granule = g + 1;
         g_owned.cpu_read[slot].present = g_vk_present;
     }
+}
+void vk_own_cpu_touched(u64 cpu, u64 size) {
+    if (size) cpu_read_note(cpu, size);
 }
 int vk_own_cpu_read(u64 cpu, u64 size, u32 presents) {
     for (u64 g = cpu >> 16, e = (cpu + size - 1) >> 16, k = 0; g <= e && k < 256; g++, k++) {
@@ -171,6 +254,9 @@ static void land_prepare(u64 size) {
     g_owned.cap = cap;
 }
 
+/* the submission a resource's writes are in (0: unstamped, everything submitted): own.c's writer, on a thread without
+   vk_lock too */
+static u64 own_writer(void* res) { return __atomic_load_n(&((const VkOwnRes*)res)->written, __ATOMIC_ACQUIRE); }
 /* own.c's land uses a private reusable command pool and host-cached buffer.
    Frame result callbacks run only once own.c has removed the landing marks. */
 static void own_land(const OwnRange* r, u8* const* dst, u32 n, int read) {
@@ -180,16 +266,22 @@ static void own_land(const OwnRange* r, u8* const* dst, u32 n, int read) {
     vk_lock();
     u64 writer = 0;
     for (u32 k = 0; k < n; k++) {
-        u64 w = ((const VkOwnRes*)r[k].res)->written;
+        u64 w = own_writer(r[k].res);
         if (read) cpu_read_note(r[k].addr, r[k].size);
         if (w > writer) writer = w;
     }
     int apart = land_apart();
     VkQueue queue = apart ? g_vk.compute : g_vk.gfx;
+    /* done on the GPU already (own_wait waited for it with no lock held): the copy waits for that submission's
+       signal, which is there, and for nothing of the recording thread, whose queue calls it takes the queue's lock
+       beside. Waiting for them held vk_lock while the recording thread waited for a draw's pipeline */
+    u64 gpu_done = 0;
+    int finished = writer && writer <= vk_last_submit() &&
+                   VK_OK(vkGetSemaphoreCounterValue(g_vk.dev, vk_gfx_timeline(), &gpu_done)) && gpu_done >= writer;
     /* the open commands go only when the writes are among them: on the graphics queue the copy follows them anyway */
-    if (!apart || !writer || writer > vk_last_submit())
+    if (!finished && (!apart || !writer || writer > vk_last_submit()))
         vk_submit_for_readback();
-    else
+    else if (!finished)
         vk_rec_sync(); /* the recorder's calls on the queue (the compute one may be its too) before the copy's */
     /* unstamped: everything submitted. Past the last submission: nothing was recording, so nothing of it was written
        there, and a wait for a value never signaled would never end */
@@ -232,21 +324,25 @@ static void own_land(const OwnRange* r, u8* const* dst, u32 n, int read) {
                                     .value = writer,
                                     .stageMask = VK_PIPELINE_STAGE_2_COPY_BIT};
         VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-                            .waitSemaphoreInfoCount = apart && writer ? 1u : 0u,
+                            .waitSemaphoreInfoCount = (apart || finished) && writer ? 1u : 0u,
                             .pWaitSemaphoreInfos = &wi,
-                            .commandBufferInfoCount = 1, .pCommandBufferInfos = &ci};
+                            .commandBufferInfoCount = 1,
+                            .pCommandBufferInfos = &ci};
         if (!VK_OK(vkEndCommandBuffer(cb)) || !VK_OK(vkResetFences(g_vk.dev, 1, &g_owned.fence)))
             fatal("vulkan: could not submit ownership readback");
-        if (apart) {
-            vk_rec_queue(queue); /* after the recorder's compute submissions, as cs_submit's */
+        if (apart || finished) {
+            if (!finished) vk_rec_queue(queue); /* after the recorder's compute submissions, as cs_submit's */
             vk_queue_lock(queue);
         }
         VkResult sr = vkQueueSubmit2(queue, 1, &si, g_owned.fence);
-        if (apart) vk_queue_unlock(queue);
+        if (apart || finished) vk_queue_unlock(queue);
         if (!VK_OK(sr)) fatal("vulkan: could not submit ownership readback");
         gpu_wait_note("GPU-owned memory readback", 0);
-        int ok = VK_OK(vkWaitForFences(g_vk.dev, 1, &g_owned.fence, VK_TRUE, UINT64_MAX));
+        int ok = vk_wait_fence(g_owned.fence);
         gpu_wait_note(NULL, 0);
+        if (!ok) { /* a GPU fault (Xid 109's CTX SWITCH TIMEOUT, say): name the draw that hung, from its checkpoints */
+            vk_checkpoint_dump("device lost");
+        }
         if (!ok || !VK_OK(vmaInvalidateAllocation(g_vk.vma, g_owned.mem, 0, total)))
             fatal("vulkan: could not complete ownership readback");
         for (j = 0; j < np; j++) memcpy(pc[j].dst, g_owned.ptr + pc[j].at, pc[j].size);
@@ -255,6 +351,28 @@ static void own_land(const OwnRange* r, u8* const* dst, u32 n, int read) {
 }
 
 static u32 lock_owner(void) { return vk_lock_owner(); }
+/* own.c's, before a landing takes vk_lock: the wait for the largest of its entries' own_writer. The thread holds no
+   vk_lock here but while it hands the commands being recorded to the GPU, when the writes may be among them, as
+   own_land would. A thread that holds vk_lock already (the GPU thread reading guest memory) lands under it as
+   before */
+static void own_wait(u64 writer) {
+    u64 submitted = 0, done = 0;
+    if (vk_lock_held()) return;
+    vk_submit_progress(&submitted, &done);
+    if (!writer || writer > submitted) {
+        vk_lock();
+        vk_submit_open();
+        if (!writer || writer > vk_last_submit()) writer = vk_last_submit();
+        vk_unlock();
+    }
+    if (writer > done) vk_wait_submit(writer); /* handed to the recording thread: it submits it */
+}
+/* a landing's bytes: the write tracking takes them as they were left, and the GPU mirror lets go of its copy's
+   shadow */
+static void own_landed(u64 addr, u64 size, const u8* bytes) {
+    vk_ww_landed(addr, size, bytes);
+    vk_mirror_landed(addr, size);
+}
 
 int vk_own_init(void) {
     /* vk_lock and vk_unlock themselves, not g_vklock: the outermost unlock also signals what the hold's releases
@@ -265,13 +383,16 @@ int vk_own_init(void) {
                   .busy_tid = lock_owner,
                   .lock = vk_lock,
                   .unlock = vk_unlock,
-                  .landed = vk_ww_landed};
+                  .landed = own_landed,
+                  .writer = own_writer,
+                  .wait = own_wait};
     g_owned.traps = !own_init(&h);
     return g_owned.traps ? 0 : -1;
 }
 
 void vk_own_res_wrote(VkOwnRes* r) {
-    if (r->written < vk_submit_number()) r->written = vk_submit_number();
+    /* atomic: own_writer reads it on a thread without vk_lock */
+    if (r->written < vk_submit_number()) __atomic_store_n(&r->written, vk_submit_number(), __ATOMIC_RELEASE);
     __atomic_store_n(&r->serial, __atomic_add_fetch(&g_owned.serial, 1, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
 }
 
@@ -279,7 +400,11 @@ static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
     OwnRange o;
     u8* d;
     if (!size) return;
-    vk_own_res_wrote(r); /* every producer records its writes before it publishes them */
+    if (in_place >= 0)
+        vk_own_res_wrote(r); /* every producer records its writes before it publishes them */
+    else
+        __atomic_store_n(&r->serial, __atomic_add_fetch(&g_owned.serial, 1, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    in_place = in_place > 0;
     vk_rt_before_write_cpu(cpu, size);
     gpu_mem_written_cpu(cpu, size); /* what is built from the bytes (textures, buffers) takes the new ones */
     /* Unified memory, over memory an import holds: the result is copied there on the GPU, in stream order, with no
@@ -290,7 +415,12 @@ static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
         if (vk_uma_publish(cpu, size, r->buf, off)) return;
     }
     if (g_owned.traps) vk_uma_owning(cpu, size); /* what reads the pages in place runs and goes before the trap */
-    if (g_owned.traps && !own_begin(cpu, size, r, off)) return;
+    /* under pend_lock: a change of guest memory that skips vk_lock found no owner on its pages, and none comes until
+       it ends (vkr_mapping_begin) */
+    pend_lock();
+    int owned = g_owned.traps && !own_begin(cpu, size, r, off);
+    pend_unlock();
+    if (owned) return;
     /* not trapped here: older owners of the bytes let go of them, and the result lands now */
     own_drop(cpu, size);
     /* Other owned bytes can still trap the edge pages after this range is
@@ -304,7 +434,116 @@ static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
     own_land(&o, &d, 1, 1);
 }
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off) { own_publish(cpu, size, r, off, 1); }
+
+static void read_barrier(VkCommandBuffer cb, int before);
+/* ---------------------------------------------------------------- publishing without traps, landed later */
+/* Without traps a publish landed at once: the GPU thread submitted the frame and waited for all of it, for a copy
+   engine result of a few bytes. One game writes its ink map's texels from the CPU about 70 times a second; each
+   write's copy landed that way, and the GPU thread waited for the GPU about 40% of the time (Splatoon Raiders, M2).
+   Now the result is copied in the stream into the frame's host-readable ring and lands once its submit is done:
+   when the frame's results land (land_through), before the releases after it are performed (release.c gates them
+   on it), and whenever the GPU thread reads or writes those bytes first (vk_own_mem_need). Landed in order, so a
+   newer result over the same bytes lands last */
+typedef struct {
+    u64 gva, cpu, size, sub, back_off;
+    u8* back;
+    VmaAllocation back_mem;
+} OwnOut;
+static struct {
+    OwnOut* out;
+    size_t count, cap;
+    PendPages pages; /* the guest pages the entries cover, also counted in g_pend_any (vkr_mem_pending) */
+} g_own_out = {.pages = {.also = &g_pend_any}};
+static _Thread_local int g_own_out_landing;
+_Atomic int g_own_out_any;
+
+static void own_out_land(size_t i) {
+    OwnOut o = g_own_out.out[i];
+    memmove(g_own_out.out + i, g_own_out.out + i + 1, (g_own_out.count - i - 1) * sizeof *g_own_out.out);
+    g_own_out.count--;
+    g_own_out_any = g_own_out.count != 0;
+    pend_add(&g_own_out.pages, o.gva, o.size, -1);
+    if (!VK_OK(vmaInvalidateAllocation(g_vk.vma, o.back_mem, o.back_off, o.size)))
+        fatal("vulkan: could not read a copy engine result back");
+    memcpy(GP(o.cpu), o.back, (size_t)o.size);
+}
+/* the entries whose copies' submits are through sub, landed in order (vk_lock held: land_through) */
+void vk_own_frame_done(u64 sub) {
+    if (!g_own_out_any) return;
+    for (size_t i = 0; i < g_own_out.count;)
+        if (g_own_out.out[i].sub <= sub) own_out_land(i);
+        else i++;
+}
+/* every entry up to the last one over [gva, gva + size) (all with size 0), waiting for their submits */
+void vk_own_mem_need(u64 gva, u64 size) {
+    if (!g_own_out_any || g_own_out_landing) return;
+    vk_lock();
+    if (size && !pend_hit(&g_own_out.pages, gva, size)) {
+        vk_unlock();
+        return;
+    }
+    size_t last = g_own_out.count;
+    for (size_t i = 0; i < g_own_out.count; i++) {
+        const OwnOut* o = &g_own_out.out[i];
+        if (!size || (o->gva < gva + size && gva < o->gva + o->size)) last = i;
+    }
+    if (last < g_own_out.count) {
+        g_own_out_landing = 1;
+        u64 sub = g_own_out.out[last].sub;
+        if (sub > vk_last_submit()) vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+        vk_wait_submit(sub);
+        vk_land_through(sub);
+        vk_own_frame_done(sub); /* the frame's landing may have run already, or not reached this one */
+        g_own_out_landing = 0;
+    }
+    vk_unlock();
+}
+/* an entry's copy is recorded (unsubmitted: in the submit not yet submitted) */
+int vk_own_out_in_flight(int unsubmitted) {
+    for (size_t i = 0; g_own_out_any && i < g_own_out.count; i++)
+        if (!unsubmitted || g_own_out.out[i].sub > vk_last_submit()) return 1;
+    return 0;
+}
+void vk_own_publish_later(u64 gva, u64 cpu, u64 size, VkOwnRes* r, u64 off) {
+    VkBuffer buf;
+    u64 boff;
+    VmaAllocation mem;
+    u8* p;
+    if (!size) return;
+    if (g_owned.traps || vk_uma_held(cpu, size) || !(p = vk_stage_back(size, &buf, &boff, &mem))) {
+        vk_own_publish(cpu, size, r, off);
+        return;
+    }
+    vk_own_res_wrote(r);
+    vk_rt_before_write_cpu(cpu, size);
+    gpu_mem_written_cpu(cpu, size);
+    own_drop(cpu, size);
+    if (g_own_out.count == g_own_out.cap) {
+        size_t cap = g_own_out.cap ? g_own_out.cap * 2 : 64;
+        OwnOut* next = realloc(g_own_out.out, cap * sizeof *next);
+        if (!next) fatal("Out of memory publishing a copy engine result");
+        g_own_out.out = next;
+        g_own_out.cap = cap;
+    }
+    VkCommandBuffer cb = vk_cmd();
+    read_barrier(cb, 1);
+    VkBufferCopy c = {off, boff, size};
+    rec_CmdCopyBuffer(cb, r->buf, buf, 1, &c);
+    VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                          .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                          .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                          .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+    rec_CmdPipelineBarrier2(cb, &d);
+    g_own_out.out[g_own_out.count++] =
+        (OwnOut){.gva = gva, .cpu = cpu, .size = size, .sub = vk_submit_number(), .back_off = boff, .back = p,
+                 .back_mem = mem};
+    pend_add(&g_own_out.pages, gva, size, 1);
+    g_own_out_any = 1;
+}
 void vk_own_publish_owned(u64 cpu, u64 size, VkOwnRes* r, u64 off) { own_publish(cpu, size, r, off, 0); }
+void vk_own_publish_submitted(u64 cpu, u64 size, VkOwnRes* r, u64 off) { own_publish(cpu, size, r, off, -1); }
 
 /* ---------------------------------------------------------------- reading guest memory without landing it */
 /* GPU writes before reading what they wrote (before), the reads' copies before what consumes them (after) */
@@ -335,7 +574,7 @@ static void cpu_read(u64 cpu, u64 size, u8* host, VkBuffer buf, u64 at, int* any
         return;
     }
     vk_uma_mem_need_cpu(cpu, size); /* across imports: waited for */
-    if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
+    if (!own_any()) {
         memcpy(host, GP(cpu), (size_t)size);
         return;
     }
@@ -357,6 +596,16 @@ void vk_cpu_read(u64 cpu, u64 size, u8* host, VkBuffer buf, u64 at) {
     cpu_read(cpu, size, host, buf, at, &any);
     if (any) read_barrier(vk_cmd(), 0);
 }
+/* A run of guest memory [cpu, cpu + n) with writes in place pending (uma.c) that no one import holds whole: its first
+   part, up to an import's edge, so that each part is copied from its import on the GPU after the write, or read as
+   before where no import is, with nothing to wait for. A logged result written back across an import's edge
+   (buffer.c's write-back) left such runs, and waiting for its submit there took all the work recorded before it */
+static u64 inplace_part(u64 cpu, u64 n) {
+    int held;
+    if (!vk_uma_pending_cpu(cpu, n) || vk_uma_held(cpu, n)) return n;
+    u64 part = vk_uma_import_part(cpu, n, &held);
+    return part ? part : n;
+}
 void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
     u64 o = 0;
     int any = 0;
@@ -370,8 +619,10 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
             n = 0x1000 - ((gva + o) & 0xFFF);
             if (n > size - o) n = size - o;
             memset(host + o, 0, (size_t)n);
-        } else
+        } else {
+            n = inplace_part(cpu, n);
             cpu_read(cpu, n, host + o, buf, at + o, &any);
+        }
         o += n;
     }
     if (any) read_barrier(vk_cmd(), 0);
@@ -380,15 +631,32 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
 /* Device memory's side of vk_guest_read: the guest bytes [gva, gva + size) into buf at at, which the CPU doesn't map.
    The CPU's bytes are staged and copied, the owned ones copied from their owners, unmapped pages read as zero. Staged
    into host memory and read there by the GPU, a copy engine's spans went over PCIe several times: the GPU copied its
-   own results and render targets out to host memory and read them back, about 34 MB a frame in one game's menu */
+   own results and render targets out to host memory and read them back, about 34 MB a frame in one game's menu.
+   Staging is taken at the range's first CPU byte, so a range its owners hold whole takes none: in a texture test 60% of
+   the copy engine's destinations were such, and the pooled staging chunks they took and never wrote cost the CPU a
+   page fault per page when it first wrote there, 7 ms for an 8 MiB copy source */
 typedef struct {
     VkBuffer sb, buf; /* the staging copied from, holding the range's byte o at so + o */
-    u64 so, at;
+    u64 so, at, size;
+    u8* p; /* the staging, NULL until a CPU byte needs it */
     VkBufferCopy r[64];
     u32 n;
+    int ahead; /* recorded in the submission's upload command buffer (vk_guest_read_ahead) */
 } DevRead;
+/* where a read's copies go: ahead of the submission's work, after the writes of earlier submissions, or here */
+static VkCommandBuffer dev_cmd(int ahead) { return ahead ? vk_cmd_upload(1) : vk_cmd(); }
+static u8* dev_staging(DevRead* d) {
+    if (!d->p) d->p = vk_stage_upload(d->size, 16, &d->sb, &d->so);
+    return d->p;
+}
+/* the bytes of a run own_lookup's k owners hold, sorted, apart and clipped to it */
+static u64 owned_bytes(const OwnRange* r, u32 k) {
+    u64 n = 0;
+    for (u32 i = 0; i < k; i++) n += r[i].size;
+    return n;
+}
 static void dev_flush(DevRead* d) {
-    if (d->n) rec_CmdCopyBuffer(vk_cmd(), d->sb, d->buf, d->n, d->r);
+    if (d->n) rec_CmdCopyBuffer(dev_cmd(d->ahead), d->sb, d->buf, d->n, d->r);
     d->n = 0;
 }
 /* the staged bytes [o, o + n) of the range go to buf */
@@ -401,14 +669,38 @@ static void dev_gap(DevRead* d, u64 o, u64 n) {
     if (d->n == sizeof d->r / sizeof *d->r) dev_flush(d);
     d->r[d->n++] = (VkBufferCopy){d->so + o, d->at + o, n};
 }
-int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) {
-    DevRead d = {.buf = buf, .at = at};
-    u8* p;
+/* whether every byte of guest [gva, gva + size) was written before the submission being recorded: none by an in-place
+   write of a submit not done yet (uma.c), and the owners' last writes recorded in earlier submissions
+   (VkOwnRes.written), no more of them than guest_read notes at a time */
+static int read_settled(u64 gva, u64 size) {
+    u64 now = vk_submit_number();
+    for (u64 o = 0; o < size;) {
+        u64 cpu = 0, n = gmmu_run(gva + o, size - o, &cpu);
+        OwnRange r[16];
+        u32 k;
+        if (!n) {
+            n = 0x1000 - ((gva + o) & 0xFFF);
+            if (n > size - o) n = size - o;
+        } else if (vk_uma_pending_cpu(cpu, n))
+            return 0;
+        else if (own_any() && (k = own_lookup(cpu, n, r, sizeof r / sizeof *r)) > 0) {
+            if (k > sizeof r / sizeof *r) return 0;
+            for (u32 i = 0; i < k; i++)
+                if (((const VkOwnRes*)r[i].res)->written >= now) return 0;
+        }
+        o += n;
+    }
+    return 1;
+}
+/* vk_guest_read_device, and with ahead its copies in the submission's upload command buffer: 0 then, with nothing
+   recorded, when a byte was written in this submission, which those copies would run before */
+static int guest_read(u64 gva, u64 size, VkBuffer buf, u64 at, int ahead) {
+    DevRead d = {.buf = buf, .at = at, .size = size, .ahead = ahead};
     u64 o = 0;
-    int any = 0;
+    int any = ahead; /* the upload command buffer waits for earlier submissions' writes itself */
     if (!size) return 1;
-    if (!(p = vk_stage_upload(size, 16, &d.sb, &d.so))) return 0;
-    vk_render_end(); /* the copies happen outside rendering passes */
+    if (ahead && !read_settled(gva, size)) return 0;
+    if (!ahead) vk_render_end(); /* the copies happen outside rendering passes */
     vk_uma_gpu_reads(1);  /* the in-place writes there are copied below, not waited for */
     gmem_need(gva, size); /* results the renderer has pending there land first, as gmem_read has them */
     vk_uma_gpu_reads(0);
@@ -417,42 +709,55 @@ int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) {
         OwnRange r[16];
         u32 k, i;
         VkBuffer ib;
+        if (n) n = inplace_part(cpu, n);
         /* written in place (uma.c) by a submit not done yet: copied from the import on the GPU, after the write, or
-           waited for where it spans imports */
+           waited for where no import holds it */
         int inplace = n && vk_uma_copy_pending(cpu, n, &ib, &io);
         if (n && !inplace) vk_uma_mem_need_cpu(cpu, n);
         if (inplace) {
             VkBufferCopy c = {io, at + o, n};
             if (!any) read_barrier(vk_cmd(), 1);
             any = 1;
-            rec_CmdCopyBuffer(vk_cmd(), ib, buf, 1, &c);
+            rec_CmdCopyBuffer(dev_cmd(ahead), ib, buf, 1, &c);
         } else if (!n) { /* an unmapped page reads as zero */
             n = 0x1000 - ((gva + o) & 0xFFF);
             if (n > size - o) n = size - o;
-            memset(p + o, 0, (size_t)n);
+            if (!dev_staging(&d)) return 0;
+            memset(d.p + o, 0, (size_t)n);
             dev_gap(&d, o, n);
-        } else if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) {
-            memcpy(p + o, GP(cpu), (size_t)n);
+        } else if (!own_any()) {
+            if (!dev_staging(&d)) return 0;
+            memcpy(d.p + o, GP(cpu), (size_t)n);
             dev_gap(&d, o, n);
-        } else if ((k = own_stage(cpu, n, p + o, r, sizeof r / sizeof *r)) > sizeof r / sizeof *r) {
-            own_acquire(cpu, n); /* more owners than noted: they land, and the bytes are read as they are then */
-            memcpy(p + o, GP(cpu), (size_t)n);
-            dev_gap(&d, o, n);
-        } else {
-            u64 from = cpu; /* the CPU's bytes between the owners, which own_stage staged; the owners' from them */
-            for (i = 0; i < k; i++) {
-                VkBufferCopy c = {r[i].res_off, at + o + (r[i].addr - cpu), r[i].size};
-                dev_gap(&d, o + (from - cpu), r[i].addr - from);
-                from = r[i].addr + r[i].size;
-                if (!any) read_barrier(vk_cmd(), 1);
-                any = 1;
-                rec_CmdCopyBuffer(vk_cmd(), ((const VkOwnRes*)r[i].res)->buf, buf, 1, &c);
+        } else /* the owners as many at a time as r holds: landing the range when it had more waits for the GPU and
+                  reads all its results back (a copy engine's tiles cut a surface into many owners). Staging only
+                  where CPU bytes lie among them: a part its owners hold whole is copied from them alone */
+            for (u64 c = cpu, part; c < cpu + n; c += part) {
+                const u32 max = sizeof r / sizeof *r;
+                part = cpu + n - c;
+                if ((k = own_lookup(c, part, r, max)) > max) { /* to the last noted one's end */
+                    part = r[max - 1].addr + r[max - 1].size - c;
+                    k = own_lookup(c, part, r, max);
+                }
+                if (owned_bytes(r, k) != part) { /* CPU bytes among the owners': staged */
+                    if (!dev_staging(&d)) return 0;
+                    k = own_stage(c, part, d.p + o + (c - cpu), r, max);
+                }
+                u64 from = c; /* the CPU's bytes between the owners, which own_stage staged; the owners' from them */
+                for (i = 0; i < k; i++) {
+                    VkBufferCopy cp = {r[i].res_off, at + o + (r[i].addr - cpu), r[i].size};
+                    dev_gap(&d, o + (from - cpu), r[i].addr - from);
+                    from = r[i].addr + r[i].size;
+                    if (!any) read_barrier(vk_cmd(), 1);
+                    any = 1;
+                    rec_CmdCopyBuffer(dev_cmd(ahead), ((const VkOwnRes*)r[i].res)->buf, buf, 1, &cp);
+                }
+                dev_gap(&d, o + (from - cpu), c + part - from);
             }
-            dev_gap(&d, o + (from - cpu), cpu + n - from);
-        }
         o += n;
     }
     dev_flush(&d);
+    if (ahead) return 1; /* the submission's work waits for the upload command buffer's copies (cmd.c submit) */
     /* before what reads the range, and what writes over it (render targets drawn over the bytes, vk_rt_overlay) */
     VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                           .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -463,6 +768,8 @@ int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) {
     rec_CmdPipelineBarrier2(vk_cmd(), &dep);
     return 1;
 }
+int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) { return guest_read(gva, size, buf, at, 0); }
+int vk_guest_read_ahead(u64 gva, u64 size, VkBuffer buf, u64 at) { return guest_read(gva, size, buf, at, 1); }
 int vk_guest_read_seen(u64 gva, u64 size, VkBuffer buf, u64 at) {
     if (!vk_guest_read_device(gva, size, buf, at)) return 0;
     vk_rt_overlay(gva, size, buf, at);
@@ -480,7 +787,7 @@ void vk_guest_peek(u64 gva, void* dst, u64 size) {
             n = 0x1000 - ((gva + o) & 0xFFF);
             if (n > size - o) n = size - o;
             memset(d + o, 0, (size_t)n);
-        } else if (!__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE))
+        } else if (!own_any())
             memcpy(d + o, GP(cpu), (size_t)n);
         else {
             OwnRange r[16];
@@ -509,6 +816,16 @@ void vk_guest_peek(u64 gva, void* dst, u64 size) {
     }
 }
 
+/* the one GPU-owned range that holds all of guest bytes [gva, gva + size), one run of the GPU's page table, in *r: 0
+   when there is none */
+static int owned_one(u64 gva, u64 size, OwnRange* r) {
+    OwnRange o[2];
+    u64 cpu = 0;
+    if (gmmu_run(gva, size, &cpu) != size || own_lookup(cpu, size, o, 2) != 1 || o[0].addr != cpu || o[0].size != size)
+        return 0;
+    *r = o[0];
+    return 1;
+}
 /* The owner's entries can be many: own_begin makes one for each run of pool pages, and a publish one for each run of
    the GPU's page table. An upscaled frame published each frame took several, and each time it was peeked and hashed
    byte by byte (4% of the GPU thread). So the range is one owner's when its entries meet end to end and each holds
@@ -517,7 +834,7 @@ int vk_guest_owned_whole(u64 gva, u64 size, u64* tag) {
     OwnRange r[16];
     const void* res = NULL;
     u64 base = 0, o = 0;
-    if (!size || !__atomic_load_n(&g_own_any, __ATOMIC_ACQUIRE)) return 0;
+    if (!size || !own_any()) return 0;
     gmem_need(gva, size);
     while (o < size) {
         u64 cpu = 0, n = gmmu_run(gva + o, size - o, &cpu), at = cpu;
@@ -540,6 +857,11 @@ int vk_guest_owned_whole(u64 gva, u64 size, u64* tag) {
     }
     *tag = __atomic_load_n(&((const VkOwnRes*)res)->serial, __ATOMIC_ACQUIRE) * 0x9E3779B97F4A7C15ull ^ base;
     return 1;
+}
+int vk_guest_owned_by(u64 gva, u64 size, u64 serial) {
+    OwnRange r;
+    return size && serial && own_any() && owned_one(gva, size, &r) &&
+           __atomic_load_n(&((const VkOwnRes*)r.res)->serial, __ATOMIC_ACQUIRE) == serial;
 }
 
 void vk_all_barrier(VkCommandBuffer cb) {

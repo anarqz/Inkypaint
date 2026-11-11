@@ -40,20 +40,11 @@ static int probe_same(u32 got, u32 want) {
 
 /* 1 when every result is the console's; 0 when one isn't, or the probe couldn't run */
 static int ftz_probe(int mode) {
-    VkDescriptorSetLayoutBinding binding = {.binding = 0,
-                                            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                            .descriptorCount = 1,
-                                            .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
-    VkDescriptorSetLayoutCreateInfo dli = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &binding};
     VkDescriptorPoolSize pool_size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
     VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                       .maxSets = 1,
                                       .poolSizeCount = 1,
                                       .pPoolSizes = &pool_size};
-    VkShaderModuleCreateInfo mi = {
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = mode ? ftz_mode_probe_spv_size : ftz_probe_spv_size,
-        .pCode = mode ? ftz_mode_probe_spv : ftz_probe_spv};
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                              .size = 6 * PROBE_N * sizeof(u32),
                              .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
@@ -65,7 +56,6 @@ static int ftz_probe(int mode) {
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkDescriptorSetLayout dlayout = VK_NULL_HANDLE;
     VkPipelineLayout playout = VK_NULL_HANDLE;
-    VkShaderModule module = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     VkCommandPool cpool = VK_NULL_HANDLE;
@@ -77,18 +67,11 @@ static int ftz_probe(int mode) {
     VkCommandBuffer cb;
     u32* words;
     int native = 0, submitted = 0, done = 0;
-    if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &dli, NULL, &dlayout))) goto out;
-    VkPipelineLayoutCreateInfo pli = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dlayout};
-    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &pli, NULL, &playout))) goto out;
-    if (!VK_OK(vkCreateShaderModule(g_vk.dev, &mi, NULL, &module))) goto out;
-    VkComputePipelineCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                                                 .module = module,
-                                                 .pName = "main"},
-                                       .layout = playout};
-    if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &pci, NULL, &pipeline))) goto out;
+    if (!VK_OK(snx_vk_compute_layouts(g_vk.dev, 1, 0, 0, &dlayout, &playout))) goto out;
+    if (!VK_OK(snx_vk_compute_pipeline(g_vk.dev, vk_pipeline_cache(), playout, mode ? ftz_mode_probe_spv : ftz_probe_spv,
+                                       mode ? ftz_mode_probe_spv_size : ftz_probe_spv_size,
+                                       &pipeline)))
+        goto out;
     if (!VK_OK(vk_buffer_create(g_vk.vma, &bi, &ai, &buffer, &memory, &allocation))) goto out;
     words = allocation.pMappedData;
     for (int i = 0; i < PROBE_N; i++)
@@ -102,12 +85,7 @@ static int ftz_probe(int mode) {
                                        .pSetLayouts = &dlayout};
     if (!VK_OK(vkAllocateDescriptorSets(g_vk.dev, &dai, &set))) goto out;
     VkDescriptorBufferInfo dbi = {buffer, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                              .dstSet = set,
-                              .descriptorCount = 1,
-                              .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                              .pBufferInfo = &dbi};
-    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, NULL);
+    snx_vk_storage_buffers(g_vk.dev, set, &dbi, 1);
     if (!VK_OK(vkCreateCommandPool(g_vk.dev, &cpi, NULL, &cpool))) goto out;
     VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
                                        .commandPool = cpool,
@@ -160,7 +138,6 @@ out:
     if (dpool) vkDestroyDescriptorPool(g_vk.dev, dpool, NULL);
     if (buffer) vmaDestroyBuffer(g_vk.vma, buffer, memory);
     if (pipeline) vkDestroyPipeline(g_vk.dev, pipeline, NULL);
-    if (module) vkDestroyShaderModule(g_vk.dev, module, NULL);
     if (playout) vkDestroyPipelineLayout(g_vk.dev, playout, NULL);
     if (dlayout) vkDestroyDescriptorSetLayout(g_vk.dev, dlayout, NULL);
     return native;

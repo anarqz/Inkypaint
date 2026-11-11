@@ -14,28 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The kernel's results (module 1), as RC(1, description) gives them */
-#define R_OUTOFMEM      0xD001  /* 104 OutOfMemory */
-#define R_BADSIZE       0xCA01  /* 101 InvalidSize */
-#define R_BADADDR       0xCC01  /* 102 InvalidAddress */
-#define R_BADMEMSTATE   0xD401  /* 106 InvalidCurrentMemory */
-#define R_BADREGION     0xDC01  /* 110 InvalidMemoryRegion */
-#define R_BADPRIO       0xE001  /* 112 InvalidPriority */
-#define R_BADCORE       0xE201  /* 113 InvalidCoreId */
-#define R_BADHANDLE     0xE401  /* 114 InvalidHandle */
-#define R_BADCOMBO      0xE801  /* 116 InvalidCombination */
-#define R_TIMEOUT       0xEA01  /* 117 TimedOut */
-#define R_CANCELLED     0xEC01  /* 118 Cancelled */
-#define R_OUTOFRANGE    0xEE01  /* 119 OutOfRange */
-#define R_BADENUM       0xF001  /* 120 InvalidEnumValue */
-#define R_NOTFOUND      0xF201  /* 121 NotFound */
-#define R_BUSY          0xF401  /* 122 Busy */
-#define R_SESSIONCLOSED 0xF601  /* 123 SessionClosed */
-#define R_BADSTATE      0xFA01  /* 125 InvalidState */
-#define R_LIMIT         0x10801 /* 132 LimitReached */
-#define R_MSGTOOLARGE   0x20801 /* 260 MessageTooLarge */
-#define R_NOTIMPL       0x4201  /* 33 NotImplemented (not SessionClosed's 0xF601) */
-
 #define HANDLE_WAIT  0x40000000u /* the waiters bit of a mutex word, beside the owner's handle */
 #define H_CUR_PROC   0xFFFF8001u /* pseudo-handles */
 #define H_CUR_THREAD 0xFFFF8000u
@@ -76,6 +54,8 @@ void sync_resume(KThread* t);
 int h_close(u32 h);
 void waiter_add(KObj* o, KThread* t);
 void waiter_del(KObj* o, KThread* t);
+/* g_host.kernel.waiting made again from the threads' waits, after a save state put g_hle in place */
+void kernel_waiters_rebuild(void);
 void wake(KThread* t, int result);
 /* A thread blocked in the kernel waits on its word (kt_word), with no lock held: kt_seq reads it before the thread
    checks what it waits for, and kt_wait blocks while the word still holds that value, so a change made after the check
@@ -93,13 +73,19 @@ int sleep_nl(KThread* t, i64 timeout);
 
 /* ---- thread.c: threads and the guest cores */
 int kthread_live_count(void);
-/* a thread with no reference: the first handle takes one, as its host thread does from its start to its exit */
-KThread* kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core);
-void kthread_start(KThread* t);
+/* a thread with no reference: the first handle takes one, as its host thread does from its start to its exit. 0, or
+   the result svcCreateThread answers, with *out NULL */
+u32 kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core, KThread** out);
+/* h, the thread's own handle, where an Ounce program's thread finds it in its TLS (thread.c) */
+void kthread_set_own_handle(KThread* t, u32 h);
+/* 0, or InvalidState for a thread that has started already: only one call starts it */
+u32 kthread_start(KThread* t);
 void svc_exit_thread(KThread* t);
 void process_exit(int code);
 /* gives the core to a waiting thread of higher priority, then waits for it again */
 void core_preempt(KThread* t);
+/* svcSynchronizePreemptionState's: clears the interrupt flag a poll set in t's TLS when it left t its core */
+void core_synchronize(KThread* t);
 /* gives the core to a waiting thread of any priority. migrate 2 may run it on an idle core of its mask instead */
 void core_yield(KThread* t, int migrate);
 void core_set_prio(KThread* t, int prio); /* the effective priority, reordering the core's wait list */
@@ -133,6 +119,7 @@ u32 svc_unmap_physical(u64 addr, u64 size);
 u32 svc_get_info(u32 id0, u32 h, u64 id1, u64* out);
 u32 svc_set_mem_perm(u64 addr, u64 size, u32 perm);
 u32 svc_set_mem_attr(u64 addr, u64 size, u32 mask, u32 attr);
+u32 svc_set_gpu_mem_attr(u64 addr, u64 size, u32 mask, u32 attr);
 /* the new object comes back in *out, for svc.c to make its handle */
 u32 svc_tmem_new(u64 addr, u64 size, u32 perm, KTmem** out);
 u32 svc_codemem_new(u64 addr, u64 size, KObj** out);
@@ -196,6 +183,10 @@ typedef struct {
 typedef struct {
     PMutex klock;   /* g_klock: every list a waiter or signaller touches */
     PMutex pool_lk; /* the kernel objects' pools, here and in thread.c, svc.c and svc_mem.c */
+    /* the threads that name an object in their waits (nwaits > 0), by slot, under g_klock: where a signal looks for
+       its waiters, never all KTHREAD_MAX threads. Derived from the threads, so a save state never holds it: a load
+       makes it again (kernel_waiters_rebuild) */
+    u64 waiting[KTHREAD_MAX / 64];
 } HostKernel;
 /* thread.c */
 typedef struct {
@@ -236,6 +227,15 @@ typedef struct {
     /* for kernel_core_report, under core_lk: when each core's holder took it (plat_ns), and per core the time it was
        held and the time threads waited for it */
     u64 core_since[NCORES], core_held_ns[NCORES], core_wait_ns[NCORES];
+    /* how late holders let go for a waiter of better priority, under core_lk: when the waiter flagged core k's holder
+       (plat_ns, 0 for none), and per core the hand-offs over 10 ms late, the latest one and its holder (kt_ix) */
+    u64 preempt_since[NCORES], preempt_late[NCORES], preempt_max_ns[NCORES];
+    u32 preempt_max_by[NCORES];
+    /* how often a thread stopped with its disable count raised ran on (core_switch), under core_lk */
+    u64 kept;
+    /* kernel_core_watch's, on the frontend's thread: the flag time it last told of per core, and its lines so far */
+    u64 preempt_said[NCORES];
+    u32 preempt_lines;
     /* a save state's load (thread.c): the guest threads' host threads running, retire asking them to end, and the
        service wait each is in (kthread_wait), where it is woken to */
     int nhost, retire;
@@ -250,6 +250,11 @@ typedef struct {
        on a mutex came to it (MWAIT_*) */
     u8 handed[KTHREAD_MAX];
     u8 mwait_how[KTHREAD_MAX];
+    /* for the thread dump, each written by its own thread with relaxed stores: when it last left an SVC (plat_ns),
+       how often its game code called the poll (a waiter flagged its core), and its host thread */
+    u64 svc_ns[KTHREAD_MAX];
+    u32 polls[KTHREAD_MAX];
+    u32 host_tid[KTHREAD_MAX]; /* its host thread (plat_tid), to find it in a debugger */
 } HostThread;
 /* thread's thread state, t_hle.thread (hle.h's) */
 enum { KT_LATER = 16 };
@@ -317,6 +322,7 @@ typedef struct {
     KCodeView views[KCODEVIEW_MAX]; /* under g_host.svcmem.views_lk: a free one has size 0 */
     KMapView maps[KMAPVIEW_MAX]; /* under g_host.svcmem.map_lk: a free one has size 0 */
     u64 fit; /* memory_fit_mode's: the most the game is told, measured as it starts (mem_fit); 0 for the console's */
+    u64 fit_available, fit_footprint; /* what mem_fit measured for it, 0 with fit: a crash's hint says them */
 } HleSvcMem;
 /* svc_mem's host side: the views' lock, which a save state never holds (hle.h's g_host) */
 typedef struct {

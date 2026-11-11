@@ -24,27 +24,42 @@ struct NvnDraw {
     float blend_color[4], bias[3];    /* the polygon offset's factor, units and clamp */
     u8 discard, depth_clamp, restart, render_off;
     u8 provoking_last, conservative, dilate; /* SetProvokingVertexMode's last vertex, conservative rasterization */
+    u8 subpixel_bias_x, subpixel_bias_y;
     u8 sample_shading;                       /* the bound fragment program's SetSampleShading mode */
     u8 flip;                                 /* the window origin's flip, taken as the queue was initialized */
-    float line_width, point_size; /* point_size: of a point the vertex program gives no size */
+    float line_width, alpha_ref;
+    u32 fixed_flags;
+    float point_size, depth_bounds[2], tess_levels[6];
+    u32 coverage_table_enable;
+    u8 coverage_table[16];
     u8 samples; /* the samples-passed counter was reset: the renderer counts it */
+    u32 discard_width[9]; /* view width in pixels, or 0 when whole-surface discard could affect padding or layers */
     u32 restart_index;
-    float vp[16][4], depth[2]; /* x, y, w, h; depth range 0 */
-    i32 scissor[4];
+    u32 patch_size;                /* control points per tessellation patch, 0 until explicitly set */
+    float vp[16][4], depth[16][2]; /* x, y, w, h and near/far for each viewport */
+    i32 scissor[16][4];
     u8 swizzle[16][4]; /* XOR the identity, as recorded */
     u32 attr[16], nattr;
     NvnVertexStream stream[16];
     u32 nstream;
     NVNbufferRange vbuf[16];
+    u8 c0rec[NVN_C0_RECORD]; /* the bound Ounce compute program's c[0] record (nvn_program_c0) */
     u64 code[DS_PROGRAM_SLOTS];
-    u32 prog_on, ampere_on;
-    u32 cs_layout; /* the bound NVN2 compute program's bank 0 layout (NVN2_LAYOUT_*), 0 for none */
+    u32 prog_on;
+    u64 task, mesh;     /* the bound Ounce task and mesh programs (DsPrograms') */
+    DsMeshKey mesh_key; /* their fields (nvn_program_mesh) */
+    NvnTessStage tess_stage[2];
+    u32 tess_params;
     ShXfb xfb;            /* the bound program's capture layout (zero: none) */
     NVNbufferRange tf[4]; /* the transform feedback buffers */
     u8 tf_on;             /* between Begin (or Resume) and End (or Pause) */
-    u8 root_on;           /* root table 0 was pushed: the stages' slot 17 read it */
     u32 dirty;
-    u32 inl_lo, inl_hi; /* the bytes of inl written since the renderer's copy was last made the same (D_INLINE) */
+    u32 vp_dirty; /* viewports whose transform, depth range, scissor or swizzle needs conversion */
+    u8 viewport_upper_left; /* device origin used by the last viewport conversion */
+    /* The dirty span of each stage's bank 0 and bank 2. Separate spans leave the unchanged banks between writes
+       out of the compare and copy at a draw. */
+    u16 inl_lo[2][DS_GFX_STAGES], inl_hi[2][DS_GFX_STAGES];
+    u16 root_lo, root_hi; /* and of the root tables, which every graphics stage shares */
     DsState scratch;  /* a texture's clear, as a target of its own (OP_CLEAR_TEX) */
     DispatchState dx; /* the compute stage's program and bindings, a dispatch's state */
 };

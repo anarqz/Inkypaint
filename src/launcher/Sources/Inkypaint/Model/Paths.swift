@@ -39,17 +39,81 @@ struct GamePaths: Equatable {
     var settings: URL { gameDir.appendingPathComponent("\(titleID).ini") }
     var gameLog: URL { gameDir.appendingPathComponent("\(titleID).log") }
 
+    static var runtimeUserData: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("scarletnx", isDirectory: true)
+    }
+
+    /// Match snx_menu_dir: only the runtime's user folder or a .scarletnx ancestor is a shared data root.
+    /// The launcher's inkypaint/data installation folder is not a runtime shared data root.
+    func sharedSaveDirectory(userData: URL = GamePaths.runtimeUserData) -> URL {
+        let userData = userData.resolvingSymlinksInPath().standardizedFileURL
+        var folder = gameDir.resolvingSymlinksInPath().standardizedFileURL
+        while folder.path != "/" {
+            if folder == userData || folder.lastPathComponent == ".scarletnx" {
+                return folder.appendingPathComponent("save", isDirectory: true)
+            }
+            folder.deleteLastPathComponent()
+        }
+        return userData.appendingPathComponent("save", isDirectory: true)
+    }
+
+    /// Existing saves can still use the other layout: the runtime plays them where they are until migrated.
+    /// Return both roots when both hold saves, so the launcher does not hide either copy.
+    func saveDirectories(layout: String = "global", userData: URL = GamePaths.runtimeUserData) -> [URL] {
+        let fm = FileManager.default
+        let global = sharedSaveDirectory(userData: userData)
+        let game = gameDir.appendingPathComponent("\(titleID)_data/save", isDirectory: true)
+        func hasContents(_ folder: URL) -> Bool {
+            !((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).isEmpty
+        }
+        let kinds = (try? fm.contentsOfDirectory(atPath: global.path)) ?? []
+        let hasGlobal = kinds.contains { kind in
+            (kind.hasPrefix("user.") || ["device", "bcat", "cache"].contains(kind))
+                && hasContents(global.appendingPathComponent(kind).appendingPathComponent(titleID))
+        }
+        let ordered = layout == "game" ? [game, global] : [global, game]
+        let existing = ordered.filter { $0 == global ? hasGlobal : hasContents(game) }
+        return existing.isEmpty ? [ordered[0]] : existing
+    }
+
     /// The extraction is whole: the executable and the RomFS are both there.
     var isExtracted: Bool {
         let main = try? work.appendingPathComponent("exefs/main").resourceValues(forKeys: [.isRegularFileKey])
         let romfs = try? work.appendingPathComponent("romfs").resourceValues(forKeys: [.isDirectoryKey])
         return main?.isRegularFile == true && romfs?.isDirectory == true
     }
-    /// The recompile finished: the runtime is deployed last, so its copy marks a whole recompile.
-    var isPrepared: Bool { FileManager.default.isExecutableFile(atPath: executable.path) }
+    /// A runtime alone cannot start a game: its compiled module and main program must also exist.
+    var isPrepared: Bool {
+        let fm = FileManager.default
+        return fm.isExecutableFile(atPath: executable.path)
+            && fm.fileExists(atPath: gameDir.appendingPathComponent("\(titleID)_code.so").path)
+            && fm.fileExists(atPath: gameDir.appendingPathComponent("\(titleID)_data/exefs/main").path)
+    }
+
+    /// Accept the data root, recompiled/, or an individual game's folder from Finder.
+    static func dataRoot(_ url: URL) -> URL {
+        let url = URL(fileURLWithPath: url.standardizedFileURL.path, isDirectory: true)
+        if [Game.titleID, "0400380020056000"].contains(url.lastPathComponent),
+           url.deletingLastPathComponent().lastPathComponent == "recompiled" {
+            return url.deletingLastPathComponent().deletingLastPathComponent()
+        }
+        return url.lastPathComponent == "recompiled" ? url.deletingLastPathComponent() : url
+    }
+
+    /// Keep an existing explicit location. Recover a stale preference only from a complete installation.
+    static func resolveData(saved: URL?, titleID: String, candidates: [URL]) -> URL {
+        if let saved, FileManager.default.fileExists(atPath: dataRoot(saved).path) { return dataRoot(saved) }
+        let roots = candidates.map(dataRoot)
+        if let found = roots.first(where: { GamePaths(data: $0, titleID: titleID).isPrepared }) { return found }
+        if let found = roots.first(where: looksPrepared) { return found }
+        return defaultData
+    }
 
     /// A data folder from `inkypaint.sh prepare` (the repository's `local/data`) or this app's own.
-    static func looksPrepared(_ data: URL) -> Bool { GamePaths(data: data).isPrepared }
+    static func looksPrepared(_ data: URL) -> Bool {
+        [Game.titleID, "0400380020056000"].contains { GamePaths(data: dataRoot(data), titleID: $0).isPrepared }
+    }
 }
 
 /// What the app carries inside itself (scripts/package-launcher.sh puts it there). Running from Xcode or `swift run`,

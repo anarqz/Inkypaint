@@ -7,8 +7,8 @@ title ID). The runtime in `src/nx/` emulates the OS (kernel, IPC, services) and 
 command buffers and shaders, and draws them with Vulkan.
 
 The first target is macOS on Apple silicon (MoltenVK), then
-Windows and Linux. `README.md` has setup, `ROADMAP-INKYPAINT.md` inkypaint's plan, `docs/ROADMAP.md` upstream's plan,
-and `docs/ARCHITECTURE.md` how the parts fit. This file holds the rules that sessions get wrong, and it points to the
+Windows and Linux. `README.md` has setup, `ROADMAP-INKYPAINT.md` inkypaint's plan, `docs/dev/roadmap.md` upstream's plan,
+and `docs/dev/architecture.md` how the parts fit. This file holds the rules that sessions get wrong, and it points to the
 skills that hold the procedures.
 
 ## inkypaint specifics
@@ -48,7 +48,7 @@ skills that hold the procedures.
   how Horizon behaves, the reference is Atmosphère (the kernel of Mesosphère, the services of Stratosphère). It is
   GPL-2.0-only, so read it and never port it.
 - **GPU work stays on the GPU.** Compute shaders do the swizzles, deswizzles, format conversions and decodes of
-  surfaces (`docs/BLOCKLINEAR.md`), with no CPU fallback. The CPU copies guest memory to and from staging in whole
+  surfaces (`docs/layers/gpu/blocklinear.md`), with no CPU fallback. The CPU copies guest memory to and from staging in whole
   ranges and nothing more. Never read GPU or PCIe-mapped memory from the CPU. A readback is the last resort, for
   bytes that the CPU of the guest must see. It reads host-cached memory that the GPU copied into.
 - **Test-only code lives in `tests/`.** `src/` holds what the programs of ScarletNX build and ship. Some code only
@@ -93,7 +93,7 @@ its only backend, and the build must have LLVM. The third-party libraries are CP
 the runtime.
 
 The runtime finds its game module by its own file name. For this reason, each game has its own copy of the runtime,
-with the name of the game. The deploy step of the build makes these copies. `tools/a64dec` generates the A64 decoder
+with the name of the game. The deploy step of the build makes these copies. `tools/decodetree` generates the A64 decoder
 from `a64.decode` of QEMU and `a64.profile` of ScarletNX (`src/common/cpu/aarch64/decode/`). The LLVM emitters
 (`src/common/cpu/recompiler/llvm/ir_int.c`, `ir_ldst.c`, `ir_fpu.c`, `ir_vec*.c`) come from `translate-a64.c` of
 QEMU.
@@ -137,7 +137,7 @@ each game.
 - Each game module compiles `cpu_helpers.c`. It includes the topic files from `helpers/`: `fp.c`, `fp_arithmetic.c`,
   `integer.c`, `crypto.c` and `vector.c`.
 
-### The recompiler as a library (`docs/LIBRARY.md`, #171)
+### The recompiler as a library (`docs/dev/library.md`, #171)
 
 - `src/common/cpu/recompiler/snx_recompiler.h`: the interface.
 - `library.c`: code in memory through the LLVM backend and `llvm/link.c`. It loads from memory, and it uses a small
@@ -178,11 +178,11 @@ each game.
 - `src/nx/hle/svc/hos.svc`: the SVC declarations of Eden. From it, `tools/svcgen` generates the registers of each
   SVC in the two ABIs, and the tables by number. The NX modules call them through `RtAPI.svcs`.
 - `src/nx/memory/mem.c`, and `own.c`: guest memory that the GPU owns, with a trap until the CPU touches it
-  (`docs/GPU_OWNERSHIP.md`).
+  (`docs/layers/gpu/ownership.md`).
 
 ### IPC interfaces
 
-- A `.swipc` file beside its C file declares each service interface (the language of SwIPC, `docs/IPC.md`).
+- A `.swipc` file beside its C file declares each service interface (the language of SwIPC, `docs/platforms/nx/ipc.md`).
 - `tools/swipc/swipc.c` (C99) generates the dispatchers into the build folder. See `snx_swipc` in
   `cmake/swipc.cmake`, and the list in `src/nx/CMakeLists.txt`.
 - The C file of a service includes its generated `.swipc.inc`. It defines one static handler for each command that
@@ -211,10 +211,10 @@ each game.
   `corpus.c` records shaders. `shipped.c` finds the programs that a game ships in its files and executables.
 - `shipped_pass.c`: the walk over those files and executables, which gives each program to the renderer.
 - `texture/`: `depth.c` (packed depth and stencil texels). `blocklinear.comp` deswizzles and swizzles on the GPU.
-  `texconv.comp` converts the formats that the host cannot take (`docs/BLOCKLINEAR.md`).
+  `texconv.comp` converts the formats that the host cannot take (`docs/layers/gpu/blocklinear.md`).
 - `nvn_trace.c` (`nvn_trace`): the NVN functions that a game resolves and calls.
 - `tests/support/nvn_control.c` and `nvn_command_gap.c` decode the macro calls of NVN and the write effects of the
-  Maxwell methods. Their tests compile them in (`docs/NVN_HLE.md`).
+  Maxwell methods. Their tests compile them in (`docs/layers/gpu/nvn.md`).
 
 ### Vulkan renderer (`src/nx/gpu/vk/`)
 
@@ -287,6 +287,8 @@ The skills in `.claude/skills/`:
 - `code-audit`: the audit and fix loop in many passes, with the `snx-*-reviewer` agents in `.claude/agents/review/`.
 - `ste100`: the ASD-STE100 rules for the Claude files and for agent prompts and reports, and the checker that the
   hooks run.
+- `game-tag`: the opaque tag that stands for a game in a commit message, an issue or a doc (`tools/game_tag.py`). It
+  also checks a text for titles and title IDs.
 
 The agents in `.claude/agents/` keep disassembly and logs out of the main context:
 
@@ -365,8 +367,34 @@ flourishes. This rule does not apply to code comments. The Claude files follow A
   not the tag that you check out after it. The libraries are now CPM packages (`cmake/dependencies.cmake`), each a
   release URL with its SHA-256. A bump changes both, and the build checks the hash against the download. The
   `OPTIONS` of CPM become cache variables of the whole build.
+- An Ounce game does not use Maxwell shaders. Its shaders are SM86 SASS, with 128-bit instructions.
+  A previous session matched Maxwell tables against the wrong bytes. It recorded "Maxwell SASS" as a fact, and that
+  was wrong.
+
+  Before you trust a match of an ISA, find the end of a program in the bytes. On SM86, EXIT is `0x794d`, and a BRA
+  to itself comes after it. `docs/platforms/nx/ounce.md` has the facts of the Ounce that the captures prove.
+- `g_frames` counts presents, not frames with content. A hash that changes does not show that a frame has content.
+  Look at the count of draws and skipped draws in the log, or take a screenshot.
+- An Ounce game calls about 170 NVN functions that the Switch does not have. `tools/nvn_missing.py work/Game`
+  lists the functions that `nvn.hook` does not implement for the API version of the game. Read the body of each
+  function in the driver before you write its handler. Many are setters that store at a fixed offset.
 - A check of `tests/gui_sdl.c` can fail on Windows alone because of the state that an `#ifdef SNX_XDG` block
   leaves. Those blocks run on Linux only. One of them presses ESC on the Keys page, and ESC clears `app->message`
   before the next check reads the tips. CMake registers `gui_sdl_events` only when `NOT APPLE`, so the Mac builds
   `snx-test-gui-sdl` and runs it in no test. Run it by hand (`snx-build`, "The screen tests"). Then look at the frame
   that the check failed on.
+- A GPU lockup on MoltenVK is not a descriptor-limit problem. The `gpuEvent` report says `firmware-detected lockup`. A
+  set of each shader's own bindings did not stop it, and neither did `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0`
+  (`docs/hosts/apple.md` has the rates). Count the draws that a run skips before you trust a workaround. The runs that did
+  not lock up skipped the over-limit draws. Measure an intermittent GPU fault over 8 runs of one route on one save.
+- An Ounce game does not use Maxwell shaders. Its shaders are SM86 SASS, with 128-bit instructions.
+  A previous session matched Maxwell tables against the wrong bytes. It recorded "Maxwell SASS" as a fact, and that
+  was wrong.
+
+  Before you trust a match of an ISA, find the end of a program in the bytes. On SM86, EXIT is `0x794d`, and a BRA
+  to itself comes after it. `docs/platforms/nx/ounce.md` has the facts of the Ounce that the captures prove.
+- `g_frames` counts presents, not frames with content. A hash that changes does not show that a frame has content.
+  Look at the count of draws and skipped draws in the log, or take a screenshot.
+- An Ounce game calls about 170 NVN functions that the Switch does not have. `tools/nvn_missing.py work/Game`
+  lists the functions that `nvn.hook` does not implement for the API version of the game. Read the body of each
+  function in the driver before you write its handler. Many are setters that store at a fixed offset.

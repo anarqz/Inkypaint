@@ -602,8 +602,13 @@ static void compile(Module* mod, const Program* p, SnxCodegen* codegen, char opt
 /* one run of the program on mod, a miss running ref's code: the records in r, the end in end, the memory in memory */
 static void run(const Program* p, Module* mod, Module* ref, SnxCodegen* codegen, Run* r, CPU* end,
                 unsigned char* memory) {
-    static const RtAPI rt = {
-        .svc = on_svc, .undef = on_undef, .brk = on_brk, .fpcr_changed = on_fpcr, .poll = on_poll, .miss = on_miss};
+    static const RtAPI rt = {.svc = on_svc,
+                             .undef = on_undef,
+                             .brk = on_brk,
+                             .fpcr_changed = on_fpcr,
+                             .poll = on_poll,
+                             .miss = on_miss,
+                             .cas128 = snx_runtime_cas128};
     GuestFn disp[WORDS] = {0};
     CPU c;
     size_t i;
@@ -737,7 +742,7 @@ static void check(Program* p, int portable) {
     program.npdm.stack = 0x100000;
     program.npdm.prio = 44;
     program.npdm.core = 2;
-    if (snx_nx_codegen_analyze(&codegen, &program, NULL, 0, 1)) {
+    if (snx_nx_codegen_analyze(&codegen, &program, NULL, 0, 1, 0)) {
         fail(p->name, "analyze the program");
         return;
     }
@@ -1471,7 +1476,7 @@ static void corpus(int portable, unsigned programs) {
         program.npdm.stack = 0x100000;
         program.npdm.prio = 44;
         program.npdm.core = 2;
-        if (snx_nx_codegen_analyze(&codegen, &program, NULL, 0, 1)) {
+        if (snx_nx_codegen_analyze(&codegen, &program, NULL, 0, 1, 0)) {
             fail("checker corpus", "analyze a program");
             continue;
         }
@@ -1558,15 +1563,26 @@ static int check_units(int count, char** paths) {
 }
 
 int main(int argc, char** argv) {
-    int portable = argc > 1 && !strcmp(argv[1], "--portable");
-    if (argc > 2 && !strcmp(argv[1], "--check")) return check_units(argc - 2, argv + 2);
-    if (argc > 2 || (argc == 2 && !portable)) {
-        fprintf(stderr, "usage: snx-test-llvm-promote-sync [--portable] | --check UNIT.ll...\n");
+    int portable = 0, abi_contract = 0, a = 1;
+    for (; a < argc; ++a) {
+        if (!strcmp(argv[a], "--portable"))
+            portable = 1;
+        else if (!strcmp(argv[a], "--abi-contract"))
+            abi_contract = 1;
+        else
+            break;
+    }
+    if (a < argc && !strcmp(argv[a], "--check")) return check_units(argc - a - 1, argv + a + 1);
+    if (a != argc) {
+        fprintf(stderr,
+                "usage: snx-test-llvm-promote-sync [--portable] [--abi-contract] | --check UNIT.ll...\n");
         return 2;
     }
+    if (abi_contract) snx_ir_abi_contract(1);
     cases(portable);
     corpus(portable, 200);
-    printf("register promotion at every boundary%s: %d cases, %s\n", portable ? " (portable)" : "",
-           g_promote_sync.cases, g_promote_sync.failures ? "FAILED" : "passed");
+    printf("register promotion at every boundary%s%s: %d cases, %s\n", portable ? " (portable)" : "",
+           abi_contract ? " (abi contract)" : "", g_promote_sync.cases,
+           g_promote_sync.failures ? "FAILED" : "passed");
     return g_promote_sync.failures != 0;
 }

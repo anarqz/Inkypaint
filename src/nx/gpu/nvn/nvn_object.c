@@ -9,24 +9,33 @@
    Where nxnative and the game's own driver disagree, the driver wins: nvnDeviceGetInteger answers from the driver's
    table (its API version is the SDK's, 55.8 in one game) rather than nxnative's 55.15 */
 #include "nx/gpu/nvn/nvn_object.h"
+#include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_replay.h"
 #include "nx/gpu/nvn/nvn_loader.h"
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/nvn/nvn_copy.h"
-#include "nx/gpu/gpu.h"
 #include "nx/gpu/nvn/nvn_draw.h"
 #include "gpu/nvn/nvn.hook.h"
 #include "nx/gpu/nvn/nvn_driver.h"
 #include "nx/gpu/nvn/nvn_tex.h"
 #include "nx/gpu/nvn/nvn_tic.h"
+#include "nx/gpu/nvn/nvn_section.h"
+#include "nx/gpu/texture/blocklinear.h"
+#include "nx/runtime/main.h"
+#include "nx/gpu/gpu.h"
+#include "nx/gpu/shader/sm86.h"
 #include "nx/hle/services/nvdrv.h"
+#include "nx/hle/services/native_video.h"
 #include "nx/runtime/clock.h"
 #include "nx/hle/kernel/kernel.h"
 #include "nx/runtime/arm.h"
 #include "nx/runtime/loader.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 u64 nvn_serial(void) { return __atomic_add_fetch(&g_nvn.object.serial, 1, __ATOMIC_RELAXED); }
 
@@ -65,24 +74,24 @@ void nvn_SetExternalDebuggerEnabledNVX(CPU* c, int enabled) {
    device's fields (0x17, 0x18, 0x2b, 0x2d, 0x37, 0x38, 0x3a, 0x3b, 0x3d-0x41). 0x62 reads device state nobody
    measured: 0, logged */
 static const i32 device_info[NVN_DEVICE_INFO_ITEMS] = {
-    [0x00] = 55,      [0x01] = 15,      [0x02] = 14,      [0x03] = 65536,   [0x04] = 256,     [0x05] = 8,
-    [0x06] = 16,      [0x07] = 4,       [0x08] = 16,      [0x09] = 32,      [0x0a] = 16,      [0x0b] = 4,
-    [0x0c] = 4,       [0x0d] = 4,       [0x0e] = 16,      [0x0f] = 32,      [0x10] = 32,      [0x11] = 256,
-    [0x12] = 256,     [0x13] = 4,       [0x14] = 8,       [0x15] = 512,     [0x16] = 256,     [0x17] = 2,
-    [0x18] = 256,     [0x19] = 4096,    [0x1a] = 131072,  [0x1b] = 16,      [0x1c] = 1536,    [0x1d] = 1024,
-    [0x1e] = 64,      [0x1f] = 1536,    [0x20] = 65535,   [0x21] = 65535,   [0x22] = 65535,   [0x23] = 8,
-    [0x24] = 1048576, [0x25] = 4096,    [0x26] = 16,      [0x27] = 4096,    [0x28] = 1,       [0x29] = 1,
-    [0x2a] = 1,       [0x2b] = 262144,  [0x2c] = 15,      [0x2d] = 2048,    [0x2e] = 1,       [0x2f] = 1,
-    [0x30] = 16,      [0x31] = 5,       [0x32] = 1,       [0x33] = 8,       [0x34] = 8,       [0x35] = 4,
-    [0x36] = 32,      [0x37] = 128,     [0x38] = 32,      [0x39] = 128,     [0x3a] = 65536,   [0x3b] = 1,
-    [0x3c] = 4,       [0x3d] = 16384,   [0x3e] = 134217728, [0x3f] = 2048,  [0x40] = 16384,   [0x41] = 16384,
-    [0x42] = 1,       [0x43] = 1,       [0x44] = 1,       [0x45] = 1,       [0x46] = 5,       [0x47] = 1,
-    [0x48] = 1,       [0x49] = 1,       [0x4a] = 1,       [0x4b] = 1,       [0x4c] = 1,       [0x4d] = 16,
-    [0x4e] = 1024,    [0x4f] = 32,      [0x50] = 4096,    [0x51] = 65536,   [0x52] = 65536,   [0x53] = 256,
-    [0x54] = 16384,   [0x55] = 262144,  [0x56] = 4096,    [0x57] = 1,       [0x58] = 4,       [0x59] = 2,
-    [0x5a] = 0,       [0x5b] = 4096,    [0x5c] = 16384,   [0x5d] = 4096,    [0x5e] = 128,     [0x5f] = 32,
-    [0x60] = 65535,   [0x61] = 1,       [0x62] = 0,       [0x63] = 256,     [0x64] = 16,      [0x65] = 65535,
-    [0x66] = 65535,   [0x67] = 256,     [0x68] = 16383,
+    [0x00] = 55,      [0x01] = 15,     [0x02] = 14,        [0x03] = 65536, [0x04] = 256,   [0x05] = 8,
+    [0x06] = 16,      [0x07] = 4,      [0x08] = 16,        [0x09] = 32,    [0x0a] = 16,    [0x0b] = 4,
+    [0x0c] = 4,       [0x0d] = 4,      [0x0e] = 16,        [0x0f] = 32,    [0x10] = 32,    [0x11] = 256,
+    [0x12] = 256,     [0x13] = 4,      [0x14] = 8,         [0x15] = 512,   [0x16] = 256,   [0x17] = 2,
+    [0x18] = 256,     [0x19] = 4096,   [0x1a] = 131072,    [0x1b] = 16,    [0x1c] = 1536,  [0x1d] = 1024,
+    [0x1e] = 64,      [0x1f] = 1536,   [0x20] = 65535,     [0x21] = 65535, [0x22] = 65535, [0x23] = 8,
+    [0x24] = 1048576, [0x25] = 4096,   [0x26] = 16,        [0x27] = 4096,  [0x28] = 1,     [0x29] = 1,
+    [0x2a] = 1,       [0x2b] = 262144, [0x2c] = 15,        [0x2d] = 2048,  [0x2e] = 1,     [0x2f] = 1,
+    [0x30] = 16,      [0x31] = 5,      [0x32] = 1,         [0x33] = 8,     [0x34] = 8,     [0x35] = 4,
+    [0x36] = 32,      [0x37] = 128,    [0x38] = 32,        [0x39] = 128,   [0x3a] = 65536, [0x3b] = 1,
+    [0x3c] = 4,       [0x3d] = 16384,  [0x3e] = 134217728, [0x3f] = 2048,  [0x40] = 16384, [0x41] = 16384,
+    [0x42] = 1,       [0x43] = 1,      [0x44] = 1,         [0x45] = 1,     [0x46] = 5,     [0x47] = 1,
+    [0x48] = 1,       [0x49] = 1,      [0x4a] = 1,         [0x4b] = 1,     [0x4c] = 1,     [0x4d] = 16,
+    [0x4e] = 1024,    [0x4f] = 32,     [0x50] = 4096,      [0x51] = 65536, [0x52] = 65536, [0x53] = 256,
+    [0x54] = 16384,   [0x55] = 262144, [0x56] = 4096,      [0x57] = 1,     [0x58] = 4,     [0x59] = 2,
+    [0x5a] = 0,       [0x5b] = 4096,   [0x5c] = 16384,     [0x5d] = 4096,  [0x5e] = 128,   [0x5f] = 32,
+    [0x60] = 65535,   [0x61] = 1,      [0x62] = 0,         [0x63] = 256,   [0x64] = 16,    [0x65] = 65535,
+    [0x66] = 65535,   [0x67] = 256,    [0x68] = 16383,
 };
 
 void nvn_DeviceBuilderSetDefaults(CPU* c, u64 b) {
@@ -104,6 +113,13 @@ int nvn_DeviceInitialize(CPU* c, u64 d, u64 b) {
     __atomic_store_n(&g_nvn.object.device, d, __ATOMIC_RELAXED);
     nvn_draw_device(o.origin, o.depth_mode);
     LOG("nvn: device %llx initialized, flags %#x\n", (unsigned long long)d, o.flags);
+    /* An Ounce game's device with flag 0x10000 keeps the Maxwell GOB: the game's driver hands its texture setup
+       !(flags & 0x10000), and one game's textures, written as the older console lays them out, read right only with
+       the Maxwell GOB (gpu/texture/blocklinear.h). Before any surface */
+    if (g_ounce && (o.flags & NVN_DEVICE_FLAG_MAXWELL_GOB) && g_gob_native) {
+        g_gob_native = 0;
+        LOG("nvn: the device's flag 0x10000 keeps the Maxwell GOB for this Ounce game's surfaces\n");
+    }
     return 1;
 }
 void nvn_DeviceFinalize(CPU* c, u64 d) {
@@ -115,10 +131,6 @@ void nvn_DeviceFinalize(CPU* c, u64 d) {
 i32 nvn_DeviceBuilderGetFlags(CPU* c, u64 b) {
     (void)c;
     return (i32)NVN_OBJ(const NvnDeviceBuilder, b)->flags;
-}
-i32 nvn_DeviceGetFlags(CPU* c, u64 d) {
-    (void)c;
-    return (i32)NVN_OBJ(const NvnDevice, d)->flags;
 }
 /* The objects the game finalized with DEFERRED_FINALIZE, freed once they are age submissions old: the game's driver
    (NVN 53) returns at once, and the runtime frees nothing at a Finalize */
@@ -245,8 +257,9 @@ void nvn_DeviceGetInteger(CPU* c, u64 d, i32 what, u64 out) {
     i32 v = w < NVN_DEVICE_INFO_ITEMS ? info[w] : 0;
     (void)c;
     (void)d;
-    if (w >= NVN_DEVICE_INFO_ITEMS || w == 0x62)
-        LOG_LIMIT(16, "nvn: nvnDeviceGetInteger of item %#x, which the driver reads from state nobody measured: 0\n", w);
+    if (w >= NVN_DEVICE_INFO_ITEMS || (!v && (w == 0x62 || w >= 0x69)))
+        LOG_LIMIT(16, "nvn: nvnDeviceGetInteger of item %#x, which the driver reads from state nobody measured: 0\n",
+                  w);
     gw32(out, (u32)v);
 }
 void nvn_DeviceSetWindowOriginMode(CPU* c, u64 d, i32 mode) {
@@ -315,6 +328,24 @@ int nvn_DeviceRegisterFastClearDepth(CPU* c, u64 d, f32 depth) {
     (void)depth;
     return 1;
 }
+int nvn_DeviceRegisterFastClearStencil(CPU* c, u64 d, i32 stencil) {
+    (void)c;
+    (void)d;
+    (void)stencil;
+    return 1;
+}
+/* No ray tracing yet. These sizes are made up, for a game that sizes its structures at boot: the driver works them out
+   from info, and nothing has measured that */
+void nvn_DeviceCalculateAccelerationStructureMemoryRequirements(CPU* c, u64 d, u64 info, u64 size, u64 scratch,
+                                                                u64 update_scratch) {
+    (void)c;
+    (void)d;
+    (void)info;
+    LOG_LIMIT(1, "nvn: an acceleration structure's sizes asked for, and made up: no ray tracing yet\n");
+    gw64(size, 0x10000);
+    gw64(scratch, 0x10000);
+    gw64(update_scratch, 0x10000);
+}
 
 /* ============================================================ memory pools */
 void nvn_MemoryPoolBuilderSetDefaults(CPU* c, u64 b) {
@@ -330,6 +361,16 @@ void nvn_MemoryPoolBuilderSetStorage(CPU* c, u64 b, u64 memory, u64 size) {
     (void)c;
     o->memory = memory;
     o->size = size;
+    o->native = 0;
+}
+/* The SDK's nvnNativeImageInitialize builds a pool over a native image's memory with this: as the driver, it clears the
+   storage, and the other way round in SetStorage */
+void nvn_MemoryPoolBuilderSetNativeHandleNVX(CPU* c, u64 b, i32 handle) {
+    NvnPoolBuilder* o = NVN_OBJ(NvnPoolBuilder, b);
+    (void)c;
+    o->memory = 0;
+    o->size = 0;
+    o->native = (u32)handle;
 }
 void nvn_MemoryPoolBuilderSetFlags(CPU* c, u64 b, i32 flags) {
     (void)c;
@@ -337,7 +378,12 @@ void nvn_MemoryPoolBuilderSetFlags(CPU* c, u64 b, i32 flags) {
 }
 /* A pool takes GPU addresses of its own, as NVIDIA's driver maps it through nvhost-as-gpu: from the same allocator,
    its pages showing its storage. A virtual pool (flags 0x200, no storage) only reserves its range: its mapping
-   requests fill it. The storage's page offset carries over, so each byte keeps one GPU address */
+   requests fill it. The storage's page offset carries over, so each byte keeps one GPU address.
+
+   The map's changes wait for the GPU thread's lock (vkr_mapping_begin), which it holds while its recorder submits. The
+   console's driver makes the same changes with nvhost-as-gpu ioctls, where the thread lets go of its core. So the
+   changes run off the core (nvn_wait_begin): one game's thread waited here for the lock with its core held, and the
+   threads of that core waited behind it for most of a run */
 #define NVN_POOL_VIRTUAL 0x200u
 #define NVN_POOL_ALIGN   0x20000u /* the GPU address alignment: a big page, as compressible kinds want */
 int nvn_MemoryPoolInitialize(CPU* c, u64 p, u64 b) {
@@ -349,13 +395,22 @@ int nvn_MemoryPoolInitialize(CPU* c, u64 p, u64 b) {
     o.flags = s->flags;
     o.memory = s->memory;
     o.size = s->size;
+    if (s->native) {
+        int bound = gsv_native_memory_cpu(s->native, &o.memory, &o.size);
+        LOG_LIMIT(8, "nvn: memory pool %llx over native memory %u: %s %llx, %llx bytes\n", (unsigned long long)p,
+                  s->native, bound ? "bound at" : "NOT bound", (unsigned long long)o.memory,
+                  (unsigned long long)o.size);
+        o.linear_pitch = native_video_memory_pitch(s->native);
+    }
     if (!o.memory && !(o.flags & NVN_POOL_VIRTUAL))
         LOG_LIMIT(8, "nvn: memory pool %llx has no storage (flags %#x)\n", (unsigned long long)p, o.flags);
     lead = o.memory & 0xfff;
+    nvn_wait_begin();
     va = gmmu_space_alloc(lead + o.size, NVN_POOL_ALIGN);
+    if (va && o.memory) gmmu_space_map(va, o.memory - lead, lead + o.size);
+    nvn_wait_end();
     if (!va)
         fatal("nvn: no GPU address space left for a memory pool of %llx bytes", (unsigned long long)o.size);
-    if (o.memory) gmmu_space_map(va, o.memory - lead, lead + o.size);
     o.gpu = va + lead;
     memcpy(GP(p), &o, sizeof o);
     LOGV("nvn: memory pool %llx: %llx, %llx bytes at GPU %llx, flags %#x\n", (unsigned long long)p,
@@ -366,9 +421,14 @@ void nvn_MemoryPoolFinalize(CPU* c, u64 p) {
     NvnPool* o = NVN_OBJ(NvnPool, p);
     u64 lead = o->gpu & 0xfff;
     (void)c;
-    if (o->magic == NVN_MAGIC('P', 'O', 'O', 'L') && o->gpu) gmmu_space_free(o->gpu - lead, lead + o->size);
+    if (o->magic == NVN_MAGIC('P', 'O', 'O', 'L') && o->gpu) {
+        nvn_wait_begin(); /* off the core, as nvn_MemoryPoolInitialize's map changes */
+        gmmu_space_free(o->gpu - lead, lead + o->size);
+        nvn_wait_end();
+    }
     if (o->magic == NVN_MAGIC('P', 'O', 'O', 'L') && o->memory) nvn_cmd_memory_back(o->memory, o->size);
-    if (o->magic == NVN_MAGIC('P', 'O', 'O', 'L')) nvmap_handle_drop(__atomic_exchange_n(&o->nvmap, 0, __ATOMIC_ACQ_REL));
+    if (o->magic == NVN_MAGIC('P', 'O', 'O', 'L'))
+        nvmap_handle_drop(__atomic_exchange_n(&o->nvmap, 0, __ATOMIC_ACQ_REL));
     o->magic = 0;
     o->gpu = 0;
 }
@@ -411,10 +471,9 @@ void nvn_MemoryPoolInvalidateMappedRange(CPU* c, u64 p, i64 offset, u64 size) {
 /* A virtual pool's pages show what its mapping requests put there, as the GPU's page table does: each request maps
    size bytes of a physical pool's storage from its offset at the virtual pool's offset, or unmaps them (no physical
    pool). Sparse requests at offsets of their own are just more pages */
-int nvn_MemoryPoolMapVirtual(CPU* c, u64 p, i32 n, u64 requests) {
+static int map_virtual(u64 p, i32 n, u64 requests) {
     const NvnPool* o = NVN_OBJ(const NvnPool, p);
     i32 i;
-    (void)c;
     for (i = 0; i < n; i++) {
         const NvnMapRequest* r = NVN_OBJ(const NvnMapRequest, requests + (u64)i * sizeof(NvnMapRequest));
         /* the pool pointer is a word in a 32-bit game, the next one padding: the offsets are where they are in a
@@ -441,6 +500,71 @@ int nvn_MemoryPoolMapVirtual(CPU* c, u64 p, i32 n, u64 requests) {
     LOG_LIMIT(16, "nvn: virtual pool %llx (%llx bytes at GPU %llx): %d requests mapped\n", (unsigned long long)p,
               (unsigned long long)o->size, (unsigned long long)o->gpu, n);
     return 1;
+}
+/* off the core, as nvn_MemoryPoolInitialize's map changes */
+int nvn_MemoryPoolMapVirtual(CPU* c, u64 p, i32 n, u64 requests) {
+    (void)c;
+    nvn_wait_begin();
+    int ok = map_virtual(p, n, requests);
+    nvn_wait_end();
+    return ok;
+}
+/* ---- the Ounce's device command buffers and device messages (API 231), at the offsets of the game's driver */
+#define DCB(b) NVN_OBJ(NvnDeviceCommandBuffer, b)
+#define DMB(b) NVN_OBJ(NvnDeviceMessageBuffer, b)
+/* A uniform buffer's handle, as the game's driver makes it: the address in 16-byte units in the low bits, and the
+   size in 16-byte units, rounded up, from bit 45 */
+u64 nvn_DeviceGetUniformBufferHandle(CPU* c, u64 d, u64 address, u64 size) {
+    (void)c;
+    (void)d;
+    return ((0x1e0000000000ull + (size << 41)) & 0xffffe00000000000ull) | address >> 4;
+}
+void nvn_DeviceCommandBufferSetDefaults(CPU* c, u64 b) {
+    NvnDeviceCommandBuffer* o = DCB(b);
+    (void)c;
+    u64 d = o->device; /* the driver keeps the device */
+    *o = (NvnDeviceCommandBuffer){0};
+    o->device = d;
+}
+void nvn_DeviceCommandBufferSetDevice(CPU* c, u64 b, u64 d) {
+    (void)c;
+    DCB(b)->device = d;
+}
+void nvn_DeviceCommandBufferSetStorage(CPU* c, u64 b, u64 pool, i64 offset, u64 size) {
+    (void)c;
+    DCB(b)->memory = pool;
+    DCB(b)->offset = (u64)offset;
+    DCB(b)->size = size;
+}
+void nvn_DeviceCommandBufferSetCommandMemorySize(CPU* c, u64 b, u64 size) {
+    (void)c;
+    DCB(b)->command_size = size;
+}
+void nvn_DeviceCommandBufferSetComputeMemorySize(CPU* c, u64 b, u64 size) {
+    (void)c;
+    DCB(b)->compute_size = size;
+}
+void nvn_DeviceMessageBufferSetDefaults(CPU* c, u64 b) {
+    NvnDeviceMessageBuffer* o = DMB(b);
+    (void)c;
+    u64 d = o->device;
+    *o = (NvnDeviceMessageBuffer){0};
+    o->device = d;
+}
+void nvn_DeviceMessageBufferSetDevice(CPU* c, u64 b, u64 d) {
+    (void)c;
+    DMB(b)->device = d;
+}
+void nvn_DeviceMessageBufferSetStorage(CPU* c, u64 b, u64 pool, i32 offset, i32 size) {
+    (void)c;
+    DMB(b)->pool = pool;
+    DMB(b)->offset = offset;
+    DMB(b)->size = size;
+}
+void nvn_DeviceMessageBufferEndMessages(CPU* c, u64 b) {
+    (void)c;
+    DMB(b)->begin = 0;
+    DMB(b)->end = 0;
 }
 u64 nvn_MemoryPoolGetBufferAddress(CPU* c, u64 p) {
     (void)c;
@@ -575,8 +699,8 @@ static u64 desc_slot(u64 dp, i32 id, const char* kind) {
     const NvnDescPool* p = NVN_OBJ(NvnDescPool, dp);
     u64 memory = nvn_pool_memory(p->pool);
     if (id < 0 || id >= p->count || !memory) {
-        LOG_LIMIT(8, "nvn: %s %d registered outside its pool %llx (%d descriptors)\n", kind, id,
-                  (unsigned long long)dp, p->count);
+        LOG_LIMIT(8, "nvn: %s %d registered outside its pool %llx (%d descriptors)\n", kind, id, (unsigned long long)dp,
+                  p->count);
         return 0;
     }
     return memory + p->offset + (u64)id * NVN_DESCRIPTOR_SIZE;
@@ -658,7 +782,7 @@ static void register_texture(u64 tp, i32 id, u64 t, u64 v, int image) {
     NvnView view;
     u32 tic[8];
     if (!slot) return;
-    if (!t) { /* no texture: an empty descriptor */
+    if (!t) {                            /* no texture: an empty descriptor */
         memset(GP(slot), 0, sizeof tic); /* guest memory: every byte the game sees */
         return;
     }
@@ -677,13 +801,27 @@ void nvn_TexturePoolRegisterImage(CPU* c, u64 tp, i32 id, u64 t, u64 v) {
     (void)c;
     register_texture(tp, id, t, v, 1);
 }
+/* A sampler descriptor written over another that the submitted work may still read. The game reuses a pool entry as
+   soon as the console's GPU is past the work that read it, which the replay can still have ahead of it: its draws would
+   read the new sampler (one game's bloom reuses an entry per mip level each frame, read other levels and went white).
+   So the write waits for the work submitted before it, as far as that goes without the game (a queue stopped at an
+   event the game signals after this call reads the new sampler behind that wait on the console too), and is recorded
+   for the renderer's kept descriptors. The descriptor the slot already holds changes nothing for that work: no wait */
+static void sampler_write(u64 slot, const u32 tsc[8]) {
+    if (!memcmp(GP(slot), tsc, NVN_DESCRIPTOR_SIZE)) return;
+    nvn_wait_begin();
+    nvn_replay_finish_all();
+    nvn_wait_end();
+    memcpy(GP(slot), tsc, NVN_DESCRIPTOR_SIZE);
+    gpu_mem_written_cpu(slot, NVN_DESCRIPTOR_SIZE);
+}
 void nvn_SamplerPoolRegisterSampler(CPU* c, u64 sp, i32 id, u64 s) {
     u64 slot = desc_slot(sp, id, "sampler");
     u32 tsc[8];
     (void)c;
     if (!slot) return;
     nvn_tsc_encode(&NVN_OBJ(const NvnSampler, s)->p, tsc);
-    memcpy(GP(slot), tsc, sizeof tsc);
+    sampler_write(slot, tsc);
 }
 /* a sampler's descriptor straight from a builder's state, as the game's driver writes it with no sampler object */
 void nvn_SamplerPoolRegisterSamplerBuilder(CPU* c, u64 sp, i32 id, u64 b) {
@@ -692,7 +830,7 @@ void nvn_SamplerPoolRegisterSamplerBuilder(CPU* c, u64 sp, i32 id, u64 b) {
     (void)c;
     if (!slot) return;
     nvn_tsc_encode(&NVN_OBJ(const NvnSamplerBuilder, b)->p, tsc);
-    memcpy(GP(slot), tsc, sizeof tsc);
+    sampler_write(slot, tsc);
 }
 
 /* ============================================================ textures */
@@ -746,11 +884,13 @@ void nvn_TextureBuilderSetStride(CPU* c, u64 b, i64 stride) {
 void nvn_TextureBuilderSetPackagedTextureLayout(CPU* c, u64 b, u64 layout) {
     NvnTexBuilder* o = TB(b);
     (void)c;
-    o->d.bits &= (u8)~(NVN_TEX_HAS_LAYOUT | NVN_TEX_BLOCK_H);
+    o->d.bits &= (u8) ~(NVN_TEX_HAS_LAYOUT | NVN_TEX_BLOCK_H);
     memset(o->layout, 0, sizeof o->layout); /* guest memory: every byte the game sees */
     if (!layout) return;
     memcpy(o->layout, GP(layout), sizeof o->layout);
-    o->d.bits |= (u8)(NVN_TEX_HAS_LAYOUT | ((o->layout[0] + 1u) & NVN_TEX_BLOCK_H));
+    /* the block height's log2 is bits 0-3 of the first halfword, as the game's driver reads it (bits 4-7 and 8-11
+       are fields of their own, nonzero for some of an Ounce game's textures) */
+    o->d.bits |= (u8)(NVN_TEX_HAS_LAYOUT | (((o->layout[0] & 0xfu) + 1u) & NVN_TEX_BLOCK_H));
 }
 /* the storage class: 0x100 with the GMMU page kind, as the game's driver answers (gpu/nvn/nvn_tex.c nvn_tex_storage) */
 i32 nvn_TextureBuilderGetStorageClass(CPU* c, u64 b) {
@@ -863,8 +1003,8 @@ u64 nvn_TextureBuilderGetStorageSize(CPU* c, u64 b) {
     NvnTexStorage st;
     (void)c;
     nvn_tex_storage(&TB(b)->d, &st);
-    if (!st.size) LOG_LIMIT(8, "nvn: the storage size of a texture of format %#x, which nvn doesn't know\n",
-                            TB(b)->d.format);
+    if (!st.size)
+        LOG_LIMIT(8, "nvn: the storage size of a texture of format %#x, which nvn doesn't know\n", TB(b)->d.format);
     return st.size;
 }
 u64 nvn_TextureBuilderGetStorageAlignment(CPU* c, u64 b) {
@@ -879,10 +1019,16 @@ int nvn_TextureInitialize(CPU* c, u64 t, u64 b) {
     NvnTexLayout l;
     u64 memory = nvn_pool_memory(s->pool), gpu = nvn_pool_gpu(s->pool);
     (void)c;
-    nvn_tex_layout(&s->d, &l);
+    o.d = s->d;
+    /* The SDK's nvnTextureInitializeFromNativeImage builds a block linear texture over a video image. Its layout is
+       between the runtime's decoder and this texture, as the game never reads the bytes: the decoder writes rows */
+    if (s->pool && NVN_OBJ(NvnPool, s->pool)->linear_pitch) {
+        o.d.flags |= NVN_TEXTURE_FLAGS_LINEAR;
+        o.d.stride = NVN_OBJ(NvnPool, s->pool)->linear_pitch;
+    }
+    nvn_tex_layout(&o.d, &l);
     o.magic = NVN_MAGIC('T', 'E', 'X', 0);
     o.gpu = gpu ? gpu + (u64)s->offset : 0;
-    o.d = s->d;
     o.pool = s->pool;
     o.offset = s->offset;
     o.memory = memory ? memory + (u64)s->offset : 0;
@@ -892,8 +1038,7 @@ int nvn_TextureInitialize(CPU* c, u64 t, u64 b) {
     if (o.d.format < 256 &&
         !(__atomic_fetch_or(&g_nvn.object.formats[o.d.format >> 5], 1u << (o.d.format & 31), __ATOMIC_RELAXED) &
           1u << (o.d.format & 31)))
-        LOG("nvn: the first texture of format %#x (target %u, %ux%u)\n", o.d.format, o.d.target, o.d.width,
-            o.d.height);
+        LOG("nvn: the first texture of format %#x (target %u, %ux%u)\n", o.d.format, o.d.target, o.d.width, o.d.height);
     if (o.d.samples > 1)
         LOG_LIMIT(4, "nvn: a %u-sample texture of format %#x, %ux%u\n", (unsigned)o.d.samples, o.d.format, o.d.width,
                   o.d.height);
@@ -1014,7 +1159,9 @@ void nvn_TextureWriteTexels(CPU* c, u64 t, u64 v, u64 region, u64 src) {
     nvn_write_texels(t, v, region, src, 0, 0);
 }
 /* the channel mapping SetSwizzle gave the builder, R G B A when it gave none */
-static u32 tex_swizzle(const NvnTexDesc* d) { return d->swizzle & NVN_TEX_SWIZZLE_SET ? d->swizzle : 2u | 3u << 3 | 4u << 6 | 5u << 9; }
+static u32 tex_swizzle(const NvnTexDesc* d) {
+    return d->swizzle & NVN_TEX_SWIZZLE_SET ? d->swizzle : 2u | 3u << 3 | 4u << 6 | 5u << 9;
+}
 void nvn_TextureGetSwizzle(CPU* c, u64 t, u64 r, u64 g, u64 b, u64 a) {
     u32 w = tex_swizzle(&CT(t)->d);
     (void)c;
@@ -1286,12 +1433,12 @@ void nvn_TextureViewSetSwizzle(CPU* c, u64 v, i32 r, i32 g, i32 b, i32 a) {
 void nvn_SamplerBuilderSetDefaults(CPU* c, u64 b) {
     NvnSamplerPar* o = SB(b);
     (void)c;
-    memset(GP(b), 0, sizeof(NvnSamplerBuilder));          /* guest memory: every byte the game sees */
-    o->min_filter = NVN_MIN_FILTER_NEAREST_MIPMAP_LINEAR; /* GL's defaults */
+    memset(GP(b), 0, sizeof(NvnSamplerBuilder)); /* guest memory: every byte the game sees */
+    o->min_filter = NVN_MIN_FILTER_LINEAR;
     o->mag_filter = NVN_MAG_FILTER_LINEAR;
     o->wrap_s = o->wrap_t = o->wrap_r = NVN_WRAP_MODE_REPEAT;
     o->compare_func = NVN_COMPARE_FUNC_LESS;
-    o->lod_min = -1000.f;
+    o->lod_min = 0.f;
     o->lod_max = 1000.f;
     o->anisotropy = 1.f;
 }
@@ -1402,7 +1549,7 @@ int nvn_SamplerInitialize(CPU* c, u64 s, u64 b) {
     (void)c;
     o.magic = NVN_MAGIC('S', 'M', 'P', 0);
     o.p = *SB(b);
-    o.serial = nvn_serial();
+    /* nothing of ours besides: a game's sampler cache compares the objects' bytes, as the console's are for one state */
     memcpy(GP(s), &o, sizeof o);
     return 1;
 }
@@ -1465,8 +1612,7 @@ int nvn_SamplerCompare(CPU* c, u64 a, u64 b) {
            x->wrap_t == y->wrap_t && x->wrap_r == y->wrap_r && x->compare_mode == y->compare_mode &&
            x->compare_func == y->compare_func && x->reduction == y->reduction && x->lod_min == y->lod_min &&
            x->lod_max == y->lod_max && x->lod_bias == y->lod_bias && x->anisotropy == y->anisotropy &&
-           x->lod_snap == y->lod_snap &&
-           !memcmp(x->border, y->border, sizeof x->border);
+           x->lod_snap == y->lod_snap && !memcmp(x->border, y->border, sizeof x->border);
 }
 void nvn_SamplerFinalize(CPU* c, u64 s) {
     (void)c;
@@ -1474,60 +1620,15 @@ void nvn_SamplerFinalize(CPU* c, u64 s) {
 }
 
 /* ============================================================ programs */
-/* NVN2 program builders, measured from SDK 21.4.4's setters/getters. Defaults
-   preserve the device at +8. The last field ends at 0x64: do not use an aligned
-   host struct's sizeof, which would overwrite the caller's next four bytes.
-   Builders retain guest pointers until InitializeFromBuilder consumes them. */
-void nvn_ProgramBuilderSetDefaults(CPU* c, u64 b) {
-    (void)c;
-    static const u8 words[] = {0x18, 0x1c, 0x28, 0x38, 0x48, 0x60};
-    static const u8 pointers[] = {0x20, 0x30, 0x40, 0x50};
-    for (u32 i = 0; i < sizeof words; i++) st32(b + words[i], 0);
-    for (u32 i = 0; i < sizeof pointers; i++) st64(b + pointers[i], 0);
-    st32(b + 0x58, 2);
-    st32(b + 0x5c, 2);
-}
-void nvn_ProgramBuilderSetDevice(CPU* c, u64 b, u64 d) { (void)c; st64(b + 8, d); }
-u64 nvn_ProgramBuilderGetDevice(CPU* c, u64 b) { (void)c; return gr64(b + 8); }
-#define PROGRAM_BUILDER_SCALAR(name, at) \
-    void nvn_ProgramBuilderSet##name(CPU* c, u64 b, i32 value) { (void)c; st32(b + at, (u32)value); } \
-    i32 nvn_ProgramBuilderGet##name(CPU* c, u64 b) { (void)c; return (i32)gr32(b + at); }
-PROGRAM_BUILDER_SCALAR(SampleShading, 0x18)
-PROGRAM_BUILDER_SCALAR(MaxTraceRecursionDepth, 0x58)
-PROGRAM_BUILDER_SCALAR(MaxCallableRecursionDepth, 0x5c)
-PROGRAM_BUILDER_SCALAR(ProgramRayTracingFlags, 0x60)
-#undef PROGRAM_BUILDER_SCALAR
-#define PROGRAM_BUILDER_DATA(name, getter, count_getter, count_at, pointer_at) \
-    void nvn_ProgramBuilderSet##name(CPU* c, u64 b, i32 count, u64 data) { \
-        (void)c; st32(b + count_at, (u32)count); st64(b + pointer_at, data); \
-    } \
-    u64 nvn_ProgramBuilderGet##getter(CPU* c, u64 b) { (void)c; return gr64(b + pointer_at); } \
-    i32 nvn_ProgramBuilderGet##count_getter(CPU* c, u64 b) { (void)c; return (i32)gr32(b + count_at); }
-PROGRAM_BUILDER_DATA(Shaders, Shaders, ShaderCount, 0x28, 0x30)
-PROGRAM_BUILDER_DATA(RayTracingModules, RayTracingModuleData, RayTracingModuleCount, 0x38, 0x40)
-PROGRAM_BUILDER_DATA(SubroutineLinkage, SubroutineLinkage, SubroutineLinkageCount, 0x48, 0x50)
-#undef PROGRAM_BUILDER_DATA
-void nvn_ProgramBuilderSetDebugDataHashes(CPU* c, u64 b, i32 count, u64 hashes) {
-    (void)c; st32(b + 0x1c, (u32)count); st64(b + 0x20, hashes);
-}
-u64 nvn_ProgramBuilderGetDebugDataHashes(CPU* c, u64 b) { (void)c; return gr64(b + 0x20); }
-int nvn_ProgramInitializeFromBuilder(CPU* c, u64 p, u64 b) {
-    if (gr32(b + 0x38) || gr32(b + 0x48) || gr32(b + 0x60)) {
-        LOG_LIMIT(4, "nvn: program builder requests unsupported ray-tracing modules or subroutine linkage\n");
-        return 0;
-    }
-    i32 count = (i32)gr32(b + 0x28);
-    u64 shaders = gr64(b + 0x30);
-    if (count < 0 || count > 6 || (count && !shaders)) return 0;
-    if (!nvn_ProgramInitialize(c, p, gr64(b + 8))) return 0;
-    nvn_ProgramSetSampleShading(c, p, (i32)gr32(b + 0x18));
-    return nvn_ProgramSetShaders(c, p, count, shaders);
+/* the bytes of the game's program object that NvnProgram takes: the task and mesh stages only in an Ounce game's */
+static size_t program_bytes(void) {
+    return g_nvn.loader.api >= 231u << 16 ? sizeof(NvnProgram) : NVN_PROGRAM_SWITCH_BYTES;
 }
 /* a program's life at log level 2, with the game's call: which thread made or ended a program before another bound it */
 int nvn_ProgramInitialize(CPU* c, u64 p, u64 d) {
     (void)d;
-    memset(GP(p), 0, sizeof(NvnProgram)); /* guest memory: every byte the game sees */
-    NVN_OBJ(NvnProgram, p)->magic = NVN_PROGRAM_MAGIC;
+    memset(GP(p), 0, program_bytes()); /* guest memory: every byte the game sees */
+    NVN_OBJ(NvnProgram, p)->magic = NVN_MAGIC('P', 'R', 'O', 'G');
     LOGV("nvn: program %llx initialized (called from %llx)\n", (unsigned long long)p, (unsigned long long)c->x[30]);
     return 1;
 }
@@ -1535,94 +1636,186 @@ void nvn_ProgramFinalize(CPU* c, u64 p) {
     NVN_OBJ(NvnProgram, p)->magic = 0;
     LOGV("nvn: program %llx finalized (called from %llx)\n", (unsigned long long)p, (unsigned long long)c->x[30]);
 }
+/* ---- the Ounce's program builder (API 231+) ---- */
+#define PB(b) NVN_OBJ(NvnProgramBuilder, b)
+void nvn_ProgramBuilderSetDefaults(CPU* c, u64 b) {
+    (void)c;
+    memset(PB(b), 0, sizeof(NvnProgramBuilder));
+    PB(b)->max_callable = 2; /* the driver's defaults ({2,2} at 0x58) */
+    PB(b)->max_trace = 2;
+}
+void nvn_ProgramBuilderSetDevice(CPU* c, u64 b, u64 d) {
+    (void)c;
+    PB(b)->device = d;
+}
+u64 nvn_ProgramBuilderGetDevice(CPU* c, u64 b) {
+    (void)c;
+    return PB(b)->device;
+}
+void nvn_ProgramBuilderSetSampleShading(CPU* c, u64 b, i32 mode) {
+    (void)c;
+    PB(b)->sample_shading = (u32)mode;
+}
+i32 nvn_ProgramBuilderGetSampleShading(CPU* c, u64 b) {
+    (void)c;
+    return (i32)PB(b)->sample_shading;
+}
+void nvn_ProgramBuilderSetShaders(CPU* c, u64 b, i32 n, u64 sd) {
+    (void)c;
+    PB(b)->shader_count = (u32)n;
+    PB(b)->shaders = sd;
+}
+u64 nvn_ProgramBuilderGetShaders(CPU* c, u64 b) {
+    (void)c;
+    return PB(b)->shaders;
+}
+i32 nvn_ProgramBuilderGetShaderCount(CPU* c, u64 b) {
+    (void)c;
+    return (i32)PB(b)->shader_count;
+}
+void nvn_ProgramBuilderSetDebugDataHashes(CPU* c, u64 b, i32 n, u64 hashes) {
+    (void)c, (void)b, (void)n, (void)hashes;
+}
+u64 nvn_ProgramBuilderGetDebugDataHashes(CPU* c, u64 b) {
+    (void)c, (void)b;
+    return 0;
+}
+void nvn_ProgramBuilderSetRayTracingModules(CPU* c, u64 b, i32 n, u64 modules) {
+    (void)c;
+    PB(b)->rt_modules = (u32)n;
+    PB(b)->rt_module_ptr = modules;
+}
+void nvn_ProgramBuilderSetSubroutineLinkage(CPU* c, u64 b, i32 n, u64 maps) {
+    (void)c, (void)b, (void)n, (void)maps;
+}
+u64 nvn_ProgramBuilderGetSubroutineLinkage(CPU* c, u64 b) {
+    (void)c, (void)b;
+    return 0;
+}
+i32 nvn_ProgramBuilderGetSubroutineLinkageCount(CPU* c, u64 b) {
+    (void)c, (void)b;
+    return 0;
+}
+void nvn_ProgramBuilderSetMaxCallableRecursionDepth(CPU* c, u64 b, i32 depth) {
+    (void)c;
+    PB(b)->max_callable = (u32)depth;
+}
+i32 nvn_ProgramBuilderGetMaxCallableRecursionDepth(CPU* c, u64 b) {
+    (void)c;
+    return (i32)PB(b)->max_callable;
+}
+void nvn_ProgramBuilderSetMaxTraceRecursionDepth(CPU* c, u64 b, i32 depth) {
+    (void)c;
+    PB(b)->max_trace = (u32)depth;
+}
+i32 nvn_ProgramBuilderGetMaxTraceRecursionDepth(CPU* c, u64 b) {
+    (void)c;
+    return (i32)PB(b)->max_trace;
+}
+void nvn_ProgramBuilderSetProgramRayTracingFlags(CPU* c, u64 b, i32 flags) {
+    (void)c;
+    PB(b)->rt_flags = (u32)flags;
+}
+i32 nvn_ProgramBuilderGetProgramRayTracingFlags(CPU* c, u64 b) {
+    (void)c;
+    return (i32)PB(b)->rt_flags;
+}
+/* An Ounce control section: version 0xc9 at 0x04 (where the older ones have 1), in formats 7 and 11 so far, which
+   share their layout */
+static int ounce_section(u64 control) {
+    u32 format = gr32(control + 8);
+    if (gr32(control + 4) != 0xc9) return 0;
+    if (format != 7 && format != 11) LOG_LIMIT(1, "nvn: an Ounce control section of format %u\n", format);
+    return 1;
+}
+/* an Ounce program's NVN stage: its control section's (nvn_section.h). The header that starts a graphics program
+   at its GPU address data cannot tell a task or mesh program from a vertex or tessellation evaluation one, so it only
+   checks the section's stage of the other programs */
+static u32 stage11(u64 data, u64 control) {
+    static const u8 nvn_of[] = {NVN_SHADER_STAGE_VERTEX, NVN_SHADER_STAGE_TESS_CONTROL, NVN_SHADER_STAGE_TESS_EVALUATION,
+                                NVN_SHADER_STAGE_GEOMETRY, NVN_SHADER_STAGE_FRAGMENT}; /* by ST_VS to ST_FS */
+    u32 stage = nvn_section_stage(GP(control));
+    if (stage == NVN_SHADER_STAGE_TASK || stage == NVN_SHADER_STAGE_MESH) return stage;
+    u8 w[4];
+    gmem_read_code(data, w, sizeof w);
+    int s = sm86_sph_stage(snx_ld_le32(w));
+    u32 sph = s < 0 ? NVN_SHADER_STAGE_COMPUTE : nvn_of[s];
+    if (stage != sph)
+        LOG_LIMIT(4, "nvn: an Ounce control section of stage %u for a program whose header says stage %u\n", stage, sph);
+    return sph;
+}
+/* An Ounce mesh or task program, logged with its section's fields, and its bytes kept with the sm86_dump setting */
+static void log_mesh(u64 data, u64 control, u32 stage) {
+    NvnSectionMesh m = nvn_section_mesh(GP(control));
+    u32 bytes = gr32(control + 0x44), sph[32];
+    u8 head[SM86_SPH_BYTES];
+    gmem_read_code(data, head, sizeof head);
+    for (u32 i = 0; i < 32; i++) sph[i] = snx_ld_le32(head + 4 * i);
+    LOG_LIMIT(64,
+              "nvn: %s program at %llx: %#x bytes, SPH %08x, %u invocations, payload %#x, %s, %u vertices, %u "
+              "primitives of %u vertices, per-primitive header at %#x\n",
+              stage == NVN_SHADER_STAGE_TASK ? "task" : "mesh", (unsigned long long)data, bytes, sph[0],
+              m.threads, m.payload, m.has_task ? "after a task program" : "alone", m.max_vertices, m.max_primitives,
+              m.primitive_vertices, m.gs_header);
+    if (g_shader_sm86_dump && g_shader_sm86_dump[0] && bytes > SM86_SPH_BYTES && bytes <= 0x100000) {
+        u8* code = malloc(bytes);
+        if (code) {
+            gmem_read_code(data, code, bytes);
+            sm86_debug_dump(stage == NVN_SHADER_STAGE_TASK ? "task" : "mesh", code + SM86_SPH_BYTES,
+                            bytes - SM86_SPH_BYTES, sph, "a mesh-pipeline program");
+            free(code);
+        }
+    }
+}
 /* A stage's control section, as the game's driver reads it (its accessor for the newest format, which one game's
    format 8 sections share): 0x00 the magic, 0x04 1, 0x08 the format, 0x700 the constants' offset in the code area,
    0x704 the code area's bytes, 0x708 the program's offset (past the driver's 0x30-byte wrapper in a graphics stage),
    0x714 the stage, for a vertex program 0x748/0x74c and 0x754/0x758 VertexA's and VertexB's offsets and sizes,
    both nonzero when it is dual, and for a compute program 0x6fc its constants' bytes, 0x748-0x750 its workgroup size
    and 0x754 its shared memory. data: the code area's GPU address. 0 when the section isn't one */
-/* An NVN2 compute program's bank 0 layout (NVN2_LAYOUT_*), from its control section: 0xb1 its uniform buffers,
-   0xb2 its storage buffers, 0xb3 its textures, 0xb6 its images, and the u16 at 0xba bank 0's bytes, which they
-   fill after a 16-byte header: the buffers' {address, size} 16 bytes each, then the handles 8 bytes each. Every
-   program seen holds that sum, from (0, 1, 0, 0) at 0x20 to (12, 8, 6, 0) at 0x180; the shaders read their
-   storage buffers, texture and image handles there. A program whose bank 0 is larger (one game's tensor upscaler:
-   3 storage buffers, 1 texture and 2 images in 0xa8 bytes, its handles at 0x90 to 0xa8) still ends with its
-   handles, but where its buffers go isn't known: its layout says so, and the renderer runs no such program. 0 when
-   the numbers don't fit the runtime's banks (nvn_draw.c's dispatch builds the table from them) */
-static u32 nvn2_compute_layout(u64 control) {
-    const u8* c = GP(control);
-    u32 ubo = c[0xb1], ssbo = c[0xb2], tex = c[0xb3], img = c[0xb6], bytes = gr16(control + 0xba);
-    u32 handles = bytes - 8 * (tex + img), packed = 0x10 + 16 * (ubo + ssbo);
-    if (c[0xb4] || c[0xb5])
-        LOG_LIMIT(4, "nvn: NVN2 compute program with %u separate textures and %u samplers: bank 0 holds only its "
-                     "buffers, textures and images\n", c[0xb4], c[0xb5]);
-    if (bytes < packed + 8 * (tex + img) || ubo > NVN2_LAYOUT_MAX_UBO || ssbo > NVN2_LAYOUT_MAX_SSBO ||
-        tex > NVN2_LAYOUT_MAX_TEX || img > NVN2_LAYOUT_MAX_IMG || bytes > NVN2_LAYOUT_END) {
-        LOG_LIMIT(4, "nvn: NVN2 compute bank 0 of %#x bytes for %u uniform buffers, %u storage buffers, %u textures "
-                     "and %u images is not one the runtime builds\n", bytes, ubo, ssbo, tex, img);
-        return 0;
-    }
-    if (handles != packed)
-        LOG_LIMIT(4, "nvn: NVN2 compute bank 0 of %#x bytes for %u uniform buffers, %u storage buffers, %u textures "
-                     "and %u images: its buffers' places are not known\n", bytes, ubo, ssbo, tex, img);
-    return NVN2_LAYOUT(ubo, ssbo, tex, img, handles, handles == packed);
-}
-static int stage_nvn2(NvnProgram* o, u64 data, u64 control) {
-    u32 instructions = gr32(control + 0x38), constants = gr32(control + 0x40), size = gr32(control + 0x44);
-    u32 kind = GP(control)[0x56], stage;
-    if (!data || !instructions || instructions > constants || constants > size ||
-        (instructions & 15) || ((constants | size) & 0xff) || size >= (1u << 24)) return 0;
-    if (kind >= 6) {
-        LOG_LIMIT(4, "nvn: NVN2 task/mesh or unknown shader kind %u is not implemented\n", kind);
-        return 0;
-    }
-    if (kind == 5) stage = NVN_SHADER_STAGE_COMPUTE;
-    else {
-        const u8* header = gmem_ptr(data, 0x80);
-        if (!header || instructions < 0x90) return 0;
-        u32 type = (snx_ld_le32(header) >> 10) & 15;
-        static const u8 stages[] = {NVN_SHADER_STAGE_VERTEX, NVN_SHADER_STAGE_VERTEX,
-            NVN_SHADER_STAGE_TESS_CONTROL, NVN_SHADER_STAGE_TESS_EVALUATION,
-            NVN_SHADER_STAGE_GEOMETRY, NVN_SHADER_STAGE_FRAGMENT};
-        if (type >= sizeof stages || (!type && (snx_ld_le32(header) & 31) != 1)) return 0;
-        stage = stages[type];
-    }
-    NvnStage* st = &o->st[stage];
-    st->data = data;
-    st->off = 0; /* native graphics SPH starts at data; compute has no SPH */
-    st->cb = (u16)(constants >> 8);
-    st->cb_size = (u16)((size - constants) >> 8);
-    if (stage == NVN_SHADER_STAGE_COMPUTE) {
-        u64 threads = 1;
-        for (u32 i = 0; i < 3; i++) {
-            u32 n = gr32(control + 0x58 + 4 * i);
-            if (!n || n > 1024) return 0;
-            threads *= n;
-            o->block[i] = (u16)n;
-        }
-        if (threads > 1024) return 0;
-        /* UNCONFIRMED: the reference NVN2 parser reads shared bytes at +0x64.
-           A nonzero SDK compute control/dispatch trace would settle it. */
-        o->off_a = gr32(control + 0x64);
-        st->off = nvn2_compute_layout(control);
-    }
-    return (int)stage + 1;
-}
 static int stage_of(NvnProgram* o, u64 data, u64 control) {
-    if (gr32(control) == 0x98761234u && gr32(control + 4) == 201)
-        return stage_nvn2(o, data, control);
     u32 magic = gr32(control), one = gr32(control + 4), format = gr32(control + 8), cb = gr32(control + 0x700),
         size = gr32(control + 0x704), off = gr32(control + 0x708), stage = gr32(control + 0x714);
     NvnStage* st;
+    /* An Ounce control section (version 0xc9, formats 7 and 11): its program is SM86 code at data, with no wrapper. A graphics program
+       starts with its 128-byte header, whose word 0 gives the stage, and a compute program with its first
+       instruction. 0x38 is the code's bytes and 0x3c the constants' (bank 1), which start at 0x40, the code's bytes
+       rounded up to 256 (a jump table at c[1][0] shows it) */
+    if (magic == 0x98761234u && ounce_section(control)) {
+        if (!data) return 0;
+        u32 stage11_of = stage11(data, control);
+        if (stage11_of >= NVN_STAGES) {
+            LOG_LIMIT(4, "nvn: an Ounce control section of stage %u\n", stage11_of);
+            return 0;
+        }
+        if (stage11_of >= NVN_SHADER_STAGE_TASK) log_mesh(data, control, stage11_of);
+        st = &o->st[stage11_of];
+        st->data = data;
+        st->off = 0;
+        st->cb = (u16)(gr32(control + 0x40) >> 8);
+        st->cb_size = (u16)((gr32(control + 0x3c) + 0xff) >> 8);
+        /* a compute program's workgroup size, at 0x58-0x60 of its section (0 in the graphics ones), and its shared
+           memory's bytes at 0x64 (nvn_section.h): 0 in most of one game's programs, 0x800 to 0xc000 in the
+           others. Without it the translator gave each 16 KiB, and those of 48 KiB reached past their shared
+           array */
+        if (st == &o->st[NVN_SHADER_STAGE_COMPUTE]) {
+            o->block[0] = (u16)gr32(control + 0x58);
+            o->block[1] = (u16)gr32(control + 0x5c);
+            o->block[2] = (u16)gr32(control + 0x60);
+            o->off_a = nvn_section_shared(GP(control));
+        }
+        return 1;
+    }
     /* a graphics stage's program follows the driver's 0x30-byte wrapper; an older SDK's compute program (format 14)
        starts its code area at 0, with no wrapper (its first words are a scheduling word, 0x001fc000e22007f0): its
        SetShaders failing, one game's effects system went on to read the program's interface table, which the
        failure left out, and crashed */
     if (magic != 0x98761234u || one != 1 || format < 5 || format > 16 || stage > 5 ||
-        (off < 0x30 && stage != NVN_SHADER_STAGE_COMPUTE) || cb < off ||
-        size < cb || (cb & 0xff) || (size & 0xff) || size >> 24 || !data) {
-        LOG_LIMIT(8, "nvn: a shader's control section at %llx isn't one the runtime reads (magic %x, format %u, stage %u, "
-                     "program at %#x, constants %#x of %#x)\n",
+        (off < 0x30 && stage != NVN_SHADER_STAGE_COMPUTE) || cb < off || size < cb || (cb & 0xff) || (size & 0xff) ||
+        size >> 24 || !data) {
+        LOG_LIMIT(8,
+                  "nvn: a shader's control section at %llx isn't one the runtime reads (magic %x, format %u, stage %u, "
+                  "program at %#x, constants %#x of %#x)\n",
                   (unsigned long long)control, magic, format, stage, off, cb, size);
         return 0;
     }
@@ -1640,24 +1833,125 @@ static int stage_of(NvnProgram* o, u64 data, u64 control) {
         o->off_a = gr32(control + 0x754);
         st->cb_size = (u16)((gr32(control + 0x6fc) + 0xff) >> 8);
     } else if (stage == NVN_SHADER_STAGE_VERTEX && gr32(control + 0x74c) && gr32(control + 0x758)) {
-        o->off_a = gr32(control + 0x748);
+        /* Subroutine-enabled vertex programs run their complete VertexB path. The optional cull-before-fetch
+           VertexA program cannot share its dynamically patched register/call state. */
+        o->off_a = format >= 7 && GP(control)[0x7c0] ? 0 : gr32(control + 0x748);
         st->off = gr32(control + 0x754);
     }
-    return (int)stage + 1;
+    return 1;
 }
-/* ---- transform feedback layouts: the programs whose last stage before rasterization captures, by serial (their
-   128-byte layouts don't fit the program object). Programs that capture are few, and their entries stay */
+/* Under xfb_lock, find a serial or its insertion point. Each metadata entry type starts with its serial.
+   Shader creation can finish out of serial order. Callers receive copies, so the arrays can grow or move. */
+static u32 program_metadata_index(const void* entries, u32 count, size_t stride, u64 serial) {
+    u32 lo = 0, hi = count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2;
+        u64 found;
+        memcpy(&found, (const u8*)entries + (size_t)mid * stride, sizeof found);
+        if (found < serial)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+/* Under xfb_lock, entry (stride bytes, starting with its serial) into the sorted array *entries of *count, which
+   grows by doubling from 32: what names the entries in the fatal message when memory runs out */
+static void program_metadata_insert(void** entries, u32* count, u32* capacity, size_t stride, const void* entry,
+                                    const char* what) {
+    if (*count == *capacity) {
+        u32 grown_to = *capacity ? *capacity * 2 : 32;
+        if (grown_to < *capacity || (size_t)grown_to > SIZE_MAX / stride)
+            fatal("nvn: program %s exceed the address space", what);
+        void* grown = realloc(*entries, (size_t)grown_to * stride);
+        if (!grown) fatal("nvn: no memory for %u program %s", grown_to, what);
+        *entries = grown;
+        *capacity = grown_to;
+    }
+    u64 serial;
+    memcpy(&serial, entry, sizeof serial);
+    u32 at = program_metadata_index(*entries, *count, stride, serial);
+    u8* base = *entries;
+    memmove(base + (size_t)(at + 1) * stride, base + (size_t)at * stride, (size_t)(*count - at) * stride);
+    memcpy(base + (size_t)at * stride, entry, stride);
+    (*count)++;
+}
+/* Layouts stay immutable after SetShaders because recorded commands can retain any earlier program serial. */
 int nvn_program_xfb(u64 serial, ShXfb* x) {
-    u32 i;
-    int found = 0;
     pm_lock(&g_nvn.object.xfb_lock);
-    for (i = g_nvn.object.nxfb; i-- > 0 && !found;)
-        if (g_nvn.object.xfb[i].serial == serial) {
-            *x = g_nvn.object.xfb[i].x;
-            found = 1;
-        }
+    u32 i = program_metadata_index(g_nvn.object.xfb, g_nvn.object.nxfb, sizeof *g_nvn.object.xfb, serial);
+    int found = i < g_nvn.object.nxfb && g_nvn.object.xfb[i].serial == serial;
+    if (found) *x = g_nvn.object.xfb[i].x;
     pm_unlock(&g_nvn.object.xfb_lock);
     return found;
+}
+int nvn_program_tess(u64 serial, NvnTessStage stages[2]) {
+    pm_lock(&g_nvn.object.xfb_lock);
+    u32 i = program_metadata_index(g_nvn.object.tess, g_nvn.object.ntess, sizeof *g_nvn.object.tess, serial);
+    int found = i < g_nvn.object.ntess && g_nvn.object.tess[i].serial == serial;
+    if (found) {
+        stages[0] = g_nvn.object.tess[i].stage[0];
+        stages[1] = g_nvn.object.tess[i].stage[1];
+    }
+    pm_unlock(&g_nvn.object.xfb_lock);
+    return found;
+}
+/* the Ounce records of the program SetShaders gave serial, all 0 for none */
+static NvnOunceEntry ounce_find(u64 serial) {
+    NvnOunceEntry e = {0};
+    pm_lock(&g_nvn.object.xfb_lock);
+    u32 i = program_metadata_index(g_nvn.object.ounce, g_nvn.object.nounce, sizeof *g_nvn.object.ounce, serial);
+    if (i < g_nvn.object.nounce && g_nvn.object.ounce[i].serial == serial) e = g_nvn.object.ounce[i];
+    pm_unlock(&g_nvn.object.xfb_lock);
+    return e;
+}
+void nvn_program_c0(u64 serial, u8 c0[NVN_C0_RECORD]) {
+    NvnOunceEntry e = ounce_find(serial);
+    memcpy(c0, e.c0, NVN_C0_RECORD);
+}
+DsMeshKey nvn_program_mesh(u64 serial) { return ounce_find(serial).mesh; }
+/* an Ounce program's records, kept for its serial when it has any */
+static void ounce_of(NvnOunceEntry* e, u64 serial) {
+    static const NvnOunceEntry none = {0};
+    if (!memcmp(e->c0, none.c0, sizeof e->c0) && !memcmp(&e->mesh, &none.mesh, sizeof e->mesh)) return;
+    e->serial = serial;
+    pm_lock(&g_nvn.object.xfb_lock);
+    void* entries = g_nvn.object.ounce;
+    program_metadata_insert(&entries, &g_nvn.object.nounce, &g_nvn.object.ounce_capacity, sizeof *e, e,
+                            "c[0] records and mesh fields");
+    g_nvn.object.ounce = entries;
+    pm_unlock(&g_nvn.object.xfb_lock);
+}
+/* The control-section ABI has fixed evaluation values at0x738..744. Format16 adds control values at0x848 and
+   independent declaration flags at0x858/868. Earlier evaluation binaries declare all four fields implicitly. */
+static void tess_of(const u64 controls[2], u64 serial) {
+    if (!controls[0] && !controls[1]) return;
+    NvnTessEntry entry = {.serial = serial};
+    for (u32 stage = 0; stage < 2; stage++) {
+        u64 control = controls[stage];
+        if (!control) continue;
+        u32 format = gr32(control + 8);
+        if (!stage && format < 16) continue;
+        u32 base = stage ? 0x738 : 0x848, flags = stage ? 0x868 : 0x858;
+        u32 raw[4], declared = format < 16 ? 15 : 0;
+        for (u32 field = 0; field < 4; field++) {
+            raw[field] = gr32(control + base + 4 * field);
+            if (format >= 16 && gr32(control + flags + 4 * field)) declared |= 1u << field;
+        }
+        u32 domain = raw[0] == 4 ? 1 : raw[0] == 7 ? 2 : 0;
+        u32 spacing = raw[1] == 0x8e7b ? 1 : raw[1] == 0x8e7c ? 2 : 0;
+        u32 winding = raw[3] == 0x900 ? 3 : 2;
+        if (raw[0] != 4 && raw[0] != 7 && raw[0] != 0x8e7a) declared &= ~1u;
+        if (raw[1] != 0x202 && raw[1] != 0x8e7b && raw[1] != 0x8e7c) declared &= ~2u;
+        if (raw[3] != 0x900 && raw[3] != 0x901) declared &= ~8u;
+        entry.stage[stage] = (NvnTessStage){domain | spacing << 4 | (u32)(raw[2] != 0) << 8 | winding << 12, declared};
+    }
+    pm_lock(&g_nvn.object.xfb_lock);
+    void* entries = g_nvn.object.tess;
+    program_metadata_insert(&entries, &g_nvn.object.ntess, &g_nvn.object.tess_capacity, sizeof entry, &entry,
+                            "tessellation declarations");
+    g_nvn.object.tess = entries;
+    pm_unlock(&g_nvn.object.xfb_lock);
 }
 /* The capture layout a stage's control section gives, as the game's driver reads it into the 3D engine's
    transform feedback registers: 0x6ec set when it captures; per buffer i, its stream at 0x6e4 + i, its stride
@@ -1670,13 +1964,15 @@ static void xfb_of(u64 control, u64 serial) {
                                    0xd0, 0xd4, 0xd8, 0xdc, 0xe0, 0xe4, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4,
                                    0xb5, 0xb6, 0xb7, 0xbf, 0x1a, 0x19, 0xe8, 0xff, 0x18, 0xff};
     const u8* c = GP(control);
+    /* an Ounce control section (version 0xc9) stores transform feedback differently: its 0x6ec byte is not the
+       capture flag, so treat it as not capturing (the old layout's reads would misread garbage) */
+    if (ounce_section(control)) return;
     if (!c[0x6ec]) return;
     NvnXfbEntry e = {0};
     e.serial = serial;
     for (u32 i = 0; i < 4; i++) {
         u32 stride = gr16(control + 0x6dc + 2 * (u64)i), groups = c[0x6e8 + i], n = 0;
-        if (c[0x6e4 + i])
-            LOG_LIMIT(1, "nvn: transform feedback into stream %u is captured as stream 0\n", c[0x6e4 + i]);
+        e.x.stream[i] = c[0x6e4 + i];
         e.x.stride[i] = (u16)stride;
         e.x.count[i] = (u8)(stride / 4 > 128 ? 128 : stride / 4);
         for (u32 j = 0; j < groups && j < 0x80; j++) {
@@ -1688,9 +1984,32 @@ static void xfb_of(u64 control, u64 serial) {
         }
     }
     pm_lock(&g_nvn.object.xfb_lock);
-    if (g_nvn.object.nxfb == NVN_XFB_MAX)
-        fatal("nvn: more than %u programs that capture transform feedback, the layouts nvn holds", NVN_XFB_MAX);
-    g_nvn.object.xfb[g_nvn.object.nxfb++] = e;
+    void* entries = g_nvn.object.xfb;
+    program_metadata_insert(&entries, &g_nvn.object.nxfb, &g_nvn.object.xfb_capacity, sizeof e, &e,
+                            "transform feedback layouts");
+    g_nvn.object.xfb = entries;
+    pm_unlock(&g_nvn.object.xfb_lock);
+}
+
+static void sub_program(u64 serial, u32 required) {
+    if (!required) return;
+    pm_lock(&g_nvn.object.xfb_lock);
+    if (g_nvn.object.nsubprogram == g_nvn.object.subprogram_capacity) {
+        u32 capacity = g_nvn.object.subprogram_capacity ? g_nvn.object.subprogram_capacity * 2 : 32;
+        if (capacity < g_nvn.object.subprogram_capacity ||
+            (size_t)capacity > SIZE_MAX / sizeof *g_nvn.object.subprogram)
+            fatal("nvn: subroutine program metadata exceeds the address space");
+        NvnSubProgram* grown = realloc(g_nvn.object.subprogram, (size_t)capacity * sizeof *grown);
+        if (!grown) fatal("nvn: no memory for %u subroutine programs", capacity);
+        g_nvn.object.subprogram = grown;
+        g_nvn.object.subprogram_capacity = capacity;
+    }
+    u32 at = program_metadata_index(g_nvn.object.subprogram, g_nvn.object.nsubprogram, sizeof *g_nvn.object.subprogram,
+                                    serial);
+    memmove(g_nvn.object.subprogram + at + 1, g_nvn.object.subprogram + at,
+            (size_t)(g_nvn.object.nsubprogram - at) * sizeof *g_nvn.object.subprogram);
+    g_nvn.object.subprogram[at] = (NvnSubProgram){.serial = serial, .required = required};
+    g_nvn.object.nsubprogram++;
     pm_unlock(&g_nvn.object.xfb_lock);
 }
 
@@ -1698,28 +2017,37 @@ static void xfb_of(u64 control, u64 serial) {
 static int set_shaders(u64 p, i32 n, u64 sd, u64 stride) {
     NvnProgram* o = NVN_OBJ(NvnProgram, p);
     u64 last = 0; /* the control section of the last stage before rasterization */
+    u64 tess_controls[2] = {0};
+    NvnOunceEntry ounce = {0};
+    u32 subroutine_mask = 0;
     i32 i, last_rank = -1;
-    int ampere = -1;
     if (n < 0 || n > 6) {
         LOG_LIMIT(8, "nvn: nvnProgramSetShaders with %d stages\n", n);
         return 0;
     }
     /* guest memory: every byte the game sees */
-    memset(o->st, 0, sizeof o->st);
+    memset(o->st, 0, program_bytes() - offsetof(NvnProgram, st));
     memset(o->block, 0, sizeof o->block);
     o->off_a = 0;
     for (i = 0; i < n; i++) {
+        u64 data = gr64(sd + stride * (u64)i);                         /* a GPU address, 64 bits in every game */
         u64 control = nvn_gptr(sd + stride * (u64)i + 8); /* a pointer: its word in a 32-bit game */
         u32 stage;
         i32 rank;
-        if (!control) return 0;
-        int native = gr32(control + 4) == 201;
-        if (ampere >= 0 && ampere != native) return 0;
-        ampere = native;
-        int parsed_stage = stage_of(o, gr64(sd + stride * (u64)i), control);
-        if (!parsed_stage) return 0;
+        if (!stage_of(o, data, control)) return 0;
+        /* an Ounce compute program's c[0] record (nvn_program_c0), or its task and mesh programs' fields
+           (nvn_program_mesh) */
+        if (g_nvn.loader.api >= 231u << 16 && ounce_section(control)) {
+            u32 s11 = stage11(data, control);
+            if (s11 == NVN_SHADER_STAGE_COMPUTE) memcpy(ounce.c0, GP(control + 0xa8), NVN_C0_RECORD);
+            if (s11 == NVN_SHADER_STAGE_TASK || s11 == NVN_SHADER_STAGE_MESH)
+                nvn_section_mesh_key(GP(control), s11, &ounce.mesh);
+        }
         /* geometry, else tessellation evaluation, else control, else vertex: the driver's order */
-        stage = (u32)(parsed_stage - 1);
+        stage = ounce_section(control) ? stage11(data, control) : gr32(control + 0x714);
+        if (gr32(control + 8) >= 7 && GP(control)[0x7c0]) subroutine_mask |= 1u << stage;
+        if (stage == NVN_SHADER_STAGE_TESS_CONTROL) tess_controls[0] = control;
+        if (stage == NVN_SHADER_STAGE_TESS_EVALUATION) tess_controls[1] = control;
         rank = stage == NVN_SHADER_STAGE_GEOMETRY          ? 3
                : stage == NVN_SHADER_STAGE_TESS_EVALUATION ? 2
                : stage == NVN_SHADER_STAGE_TESS_CONTROL    ? 1
@@ -1730,12 +2058,13 @@ static int set_shaders(u64 p, i32 n, u64 sd, u64 stride) {
             last = control;
         }
     }
-    o->magic = ampere == 1 ? NVN_PROGRAM_AMPERE_MAGIC : NVN_PROGRAM_MAGIC;
     o->serial = nvn_serial();
     /* the sample shading SetSampleShading asked for takes effect here, as the game's driver applies it in SetShaders */
     o->sample_shading = (u16)((o->sample_shading & 0xff) | (o->sample_shading & 0xff) << 8);
-    /* NVN2 controls do not contain the legacy transform-feedback table. */
-    if (last && gr32(last + 4) == 1) xfb_of(last, o->serial);
+    if (last) xfb_of(last, o->serial);
+    tess_of(tess_controls, o->serial);
+    ounce_of(&ounce, o->serial);
+    sub_program(o->serial, subroutine_mask);
     return 1;
 }
 int nvn_ProgramSetShaders(CPU* c, u64 p, i32 n, u64 sd) {
@@ -1752,6 +2081,16 @@ int nvn_ProgramSetShadersExt(CPU* c, u64 p, i32 n, u64 sd) {
          (unsigned long long)c->x[30]);
     return ok;
 }
+/* The Ounce's program from a builder: its stages from the builder's shader data (NVNshaderData entries, which the
+   builder points to), with the builder's sample shading, as SetShaders takes them */
+int nvn_ProgramInitializeFromBuilder(CPU* c, u64 p, u64 b) {
+    NvnProgram* o = NVN_OBJ(NvnProgram, p);
+    (void)c;
+    memset(o, 0, sizeof *o); /* guest memory: every byte the game sees */
+    o->magic = NVN_MAGIC('P', 'R', 'O', 'G');
+    o->sample_shading = (u16)PB(b)->sample_shading;
+    return set_shaders(p, (i32)PB(b)->shader_count, PB(b)->shaders, sizeof(NVNshaderData));
+}
 
 /* the sample shading of the program's next SetShaders: NVN_SAMPLE_SHADING_* (0 as the program says, 1 every sample, 2
    not every sample), kept in the low byte until SetShaders applies it (the high byte, which the draws read) */
@@ -1760,6 +2099,19 @@ void nvn_ProgramSetSampleShading(CPU* c, u64 p, i32 mode) {
     (void)c;
     o->sample_shading = (u16)((o->sample_shading & 0xff00) | ((u32)mode & 0x3f));
 }
+/* No ray tracing yet. A game takes the largest of these to size memory, and a size of 0 stops it there: this one is
+   made up. The group handles stay what the caller's memory holds, as nothing dispatches rays */
+u64 nvn_ProgramGetScratchBytesPerWarp(CPU* c, u64 p) {
+    (void)c;
+    (void)p;
+    LOG_LIMIT(1, "nvn: a program's scratch bytes asked for, and made up: no ray tracing yet\n");
+    return 0x1000;
+}
+void nvn_ProgramGetShaderGroupHandle(CPU* c, u64 p) {
+    (void)c;
+    (void)p;
+    LOG_LIMIT(1, "nvn: a program's shader group handles asked for: no ray tracing yet\n");
+}
 /* the tiled cache's subtile size a program asks for: the game's driver's SetShaders sets it to 0 and nothing in the
    API sets it otherwise (NVN 55.15). The renderer has no tiled cache */
 i32 nvn_ProgramGetSubtileSize(CPU* c, u64 p) {
@@ -1767,15 +2119,208 @@ i32 nvn_ProgramGetSubtileSize(CPU* c, u64 p) {
     (void)p;
     return 0;
 }
-/* Subroutine linkage maps the program's subroutine uniforms to their functions. The game's driver answers false for
-   a program whose stages have none, which is every program here: the translator runs no subroutines, so a program
-   with them couldn't draw as the game asks */
+/* A linkage map's fixed header is 80 bytes. Every payload offset is relative to its first byte. Bounds are
+   checked before the snapshot is installed, so malformed maps never become command-record handles. */
+static int sub_span(u32 bytes, u32 offset, u32 count, u32 width) {
+    return !(offset & 3) && offset >= 80 && offset <= bytes && count <= (bytes - offset) / width;
+}
+/* The fields of the linkage map at data (bytes of it, its stage's program shader), read and checked against its bytes
+   and that stage: 1 with them in *out, 0 for a map whose offsets or targets fall outside them */
+static int sub_linkage_fields(const u8* data, u32 bytes, const NvnStage* shader, NvnSubLinkage* out) {
+    if (bytes < 80 || bytes > 16u << 20 || snx_ld_le32(data) != 0xfabffabcu || snx_ld_le32(data + 4) > 5 ||
+        snx_ld_le32(data + 20) != bytes)
+        return 0;
+    u32 stage = snx_ld_le32(data + 4);
+    u32 absolute = snx_ld_le32(data + 28), table = snx_ld_le32(data + 36);
+    u32 labels = snx_ld_le32(data + 40), code = snx_ld_le32(data + 48), calls = snx_ld_le32(data + 56);
+    u32 call_offset = snx_ld_le32(data + 60), functions = snx_ld_le32(data + 64), targets = snx_ld_le32(data + 68);
+    u32 entries = snx_ld_le32(data + 76);
+    /* Compiler constants are bank1. Maxwell table entries are one32-bit byte offset each. */
+    u32 capacity = (u32)shader->cb_size * 64;
+    if (capacity > 16384) capacity = 16384; /* Maxwell constant banks contain at most64 KiB. */
+    if (!shader->data || ((u32)shader->cb << 8) < shader->off || absolute > 1 || !labels || !calls || !entries ||
+        table > capacity || entries > capacity - table || !sub_span(bytes, code, labels, 4) ||
+        !sub_span(bytes, call_offset, calls, 16))
+        return 0;
+    u32 major = snx_ld_le32(data + 8), minor = snx_ld_le32(data + 12);
+    int sorted = major > 1 || (major == 1 && minor >= 9);
+    u32 summed = 0;
+    for (u32 i = 0; i < calls; i++) {
+        const u8* call = data + call_offset + (size_t)i * 16;
+        u32 n = snx_ld_le32(call), array = snx_ld_le32(call + 4), at = snx_ld_le32(call + 8);
+        u32 uniform = snx_ld_le32(call + 12);
+        if (!n || !array || array > entries - summed || uniform > 0x7fffffffu || array > 0x80000000u - uniform ||
+            at > 0x3fffffffu || n > 0x40000000u - at || !sub_span(bytes, functions, at + n, 4) ||
+            !sub_span(bytes, targets, at + n, 4))
+            return 0;
+        for (u32 j = 0; j < n; j++) {
+            if (sorted && j &&
+                snx_ld_le32(data + functions + ((size_t)at + j - 1) * 4) >
+                    snx_ld_le32(data + functions + ((size_t)at + j) * 4))
+                return 0;
+            u32 label = snx_ld_le32(data + targets + ((size_t)at + j) * 4);
+            if (label >= labels) return 0;
+            u32 offset = snx_ld_le32(data + code + (size_t)label * 4);
+            u32 extent = ((u32)shader->cb << 8) - shader->off;
+            u32 magnitude = !absolute && (offset & 0x80000000u) ? 0u - offset : offset;
+            if (offset != ~0u && ((offset & 7) || magnitude >= extent)) return 0;
+        }
+        summed += array;
+    }
+    if (summed != entries) return 0;
+    *out = (NvnSubLinkage){.shader = *shader,
+                           .stage = stage,
+                           .absolute = absolute,
+                           .table = table,
+                           .calls = calls,
+                           .entries = entries,
+                           .labels = labels,
+                           .call_offset = call_offset,
+                           .code_offset = code,
+                           .function_offset = functions,
+                           .label_offset = targets,
+                           .bytes = bytes};
+    return 1;
+}
+/* the linkage map at address, of the program's stage it names (one stage not in *mask yet), copied out of guest
+   memory: NULL for a malformed one */
+static NvnSubLinkage* sub_linkage(u64 address, const NvnProgram* program, u32* mask) {
+    if (address > ~0ull - 80 || mem_mapped_run(address, 80) < 80) return NULL;
+    const u8* data = GP(address);
+    u32 bytes = snx_ld_le32(data + 20), stage = snx_ld_le32(data + 4);
+    if (stage > 5 || (*mask & (1u << stage)) || bytes < 80 || bytes > 16u << 20) return NULL;
+    if (address > ~0ull - bytes || mem_mapped_run(address, bytes) < bytes) return NULL;
+    NvnSubLinkage fields;
+    if (!sub_linkage_fields(data, bytes, &program->st[stage], &fields)) return NULL;
+    NvnSubLinkage* result = malloc(sizeof *result + bytes);
+    if (!result) return NULL;
+    *result = fields;
+    memcpy(result->data, data, bytes);
+    *mask |= 1u << stage;
+    return result;
+}
+int nvn_sub_linkage_valid(const NvnSubLinkage* l) {
+    NvnSubLinkage f;
+    return sub_linkage_fields(l->data, l->bytes, &l->shader, &f) && f.stage == l->stage && f.absolute == l->absolute &&
+           f.table == l->table && f.calls == l->calls && f.entries == l->entries && f.labels == l->labels &&
+           f.call_offset == l->call_offset && f.code_offset == l->code_offset &&
+           f.function_offset == l->function_offset && f.label_offset == l->label_offset;
+}
 int nvn_ProgramSetSubroutineLinkage(CPU* c, u64 p, i32 n, u64 maps) {
     (void)c;
-    if (n > 0 && maps)
-        LOG_LIMIT(1, "nvn: program %llx's subroutine linkage (%d stages): the runtime's programs have no subroutines\n",
-                  (unsigned long long)p, n);
+    if (!p || !maps || n <= 0 || n > 6) return 0;
+    NvnProgram program = {0};
+    memcpy(&program, GP(p), program_bytes());
+    if (program.magic != NVN_MAGIC('P', 'R', 'O', 'G')) return 0;
+    NvnSubLinkage* made[6] = {0};
+    u32 mask = 0;
+    for (i32 i = 0; i < n; i++) {
+        u64 address = nvn_gptr(maps + (g_nvn.loader.a32 ? 4 : 8) * (u64)i);
+        if (!address || !(made[i] = sub_linkage(address, &program, &mask))) goto fail;
+    }
+    pm_lock(&g_nvn.object.xfb_lock);
+    u32 at = program_metadata_index(g_nvn.object.subprogram, g_nvn.object.nsubprogram, sizeof *g_nvn.object.subprogram,
+                                    program.serial);
+    if (at == g_nvn.object.nsubprogram || g_nvn.object.subprogram[at].serial != program.serial ||
+        g_nvn.object.subprogram[at].required != mask) {
+        pm_unlock(&g_nvn.object.xfb_lock);
+        goto fail;
+    }
+    if ((u32)n > g_nvn.object.sublinkage_capacity - g_nvn.object.nsublinkage) {
+        u32 capacity = g_nvn.object.sublinkage_capacity ? g_nvn.object.sublinkage_capacity * 2 : 32;
+        if (capacity < g_nvn.object.sublinkage_capacity ||
+            (size_t)capacity > SIZE_MAX / sizeof *g_nvn.object.sublinkage)
+            fatal("nvn: subroutine linkage handles exceed the address space");
+        NvnSubLinkage** grown = realloc(g_nvn.object.sublinkage, (size_t)capacity * sizeof *grown);
+        if (!grown) fatal("nvn: no memory for %u subroutine linkage maps", capacity);
+        g_nvn.object.sublinkage = grown;
+        g_nvn.object.sublinkage_capacity = capacity;
+    }
+    for (i32 i = 0; i < n; i++) {
+        g_nvn.object.sublinkage[g_nvn.object.nsublinkage++] = made[i];
+        g_nvn.object.subprogram[at].linkage[made[i]->stage] = g_nvn.object.nsublinkage;
+    }
+    pm_unlock(&g_nvn.object.xfb_lock);
+    return 1;
+fail:
+    for (i32 i = 0; i < n; i++) free(made[i]);
     return 0;
+}
+u32 nvn_program_subroutine(u64 program, i32 stage) {
+    if (!program || (u32)stage > 5) return 0;
+    const NvnProgram* object = NVN_OBJ(const NvnProgram, program);
+    if (object->magic != NVN_MAGIC('P', 'R', 'O', 'G')) return 0;
+    u64 serial = object->serial;
+    pm_lock(&g_nvn.object.xfb_lock);
+    u32 at = program_metadata_index(g_nvn.object.subprogram, g_nvn.object.nsubprogram, sizeof *g_nvn.object.subprogram,
+                                    serial);
+    u32 result = at < g_nvn.object.nsubprogram && g_nvn.object.subprogram[at].serial == serial
+                     ? g_nvn.object.subprogram[at].linkage[stage]
+                     : 0;
+    pm_unlock(&g_nvn.object.xfb_lock);
+    return result;
+}
+int nvn_subroutine_apply(u32 handle, i32 first, i32 count, const i32* values) {
+    if (!handle || first < 0 || count < 0 || (u32)count > 0x80000000u - (u32)first || (count && !values)) return 0;
+    pm_lock(&g_nvn.object.xfb_lock);
+    const NvnSubLinkage* linkage = handle <= g_nvn.object.nsublinkage ? g_nvn.object.sublinkage[handle - 1] : NULL;
+    pm_unlock(&g_nvn.object.xfb_lock);
+    if (!linkage) return 0;
+    /* Validate the whole update before any write. Patches retain table order, so adjacent changed entries share
+       one write while untouched locations require no read of pending GPU constants. */
+    u32* patch = malloc((size_t)linkage->entries * 8);
+    if (!patch) fatal("nvn: no memory for subroutine table updates");
+    u32* index = patch + linkage->entries;
+    u32 major = snx_ld_le32(linkage->data + 8), minor = snx_ld_le32(linkage->data + 12);
+    int sorted = major > 1 || (major == 1 && minor >= 9);
+    u32 changed = 0, entry = 0;
+    for (u32 i = 0; i < linkage->calls; i++) {
+        const u8* call = linkage->data + linkage->call_offset + (size_t)i * 16;
+        u32 targets = snx_ld_le32(call), array = snx_ld_le32(call + 4), start = snx_ld_le32(call + 8);
+        u32 uniform = snx_ld_le32(call + 12);
+        for (u32 j = 0; j < array; j++, entry++) {
+            u32 location = uniform + j;
+            if (location < (u32)first || location - (u32)first >= (u32)count) continue;
+            u32 function = snx_ld_le32((const u8*)values + (size_t)(location - (u32)first) * 4);
+            u32 k = 0;
+            if (sorted) {
+                u32 end = targets;
+                while (k < end) {
+                    u32 middle = k + (end - k) / 2;
+                    u32 found = snx_ld_le32(linkage->data + linkage->function_offset + ((size_t)start + middle) * 4);
+                    if (found < function)
+                        k = middle + 1;
+                    else
+                        end = middle;
+                }
+            } else
+                for (; k < targets; k++)
+                    if (snx_ld_le32(linkage->data + linkage->function_offset + ((size_t)start + k) * 4) == function)
+                        break;
+            if (k == targets ||
+                snx_ld_le32(linkage->data + linkage->function_offset + ((size_t)start + k) * 4) != function) {
+                free(patch);
+                return 0;
+            }
+            u32 label = snx_ld_le32(linkage->data + linkage->label_offset + ((size_t)start + k) * 4);
+            u32 offset = snx_ld_le32(linkage->data + linkage->code_offset + (size_t)label * 4);
+            u32 base = linkage->absolute ? (u32)(linkage->shader.data + linkage->shader.off) +
+                                               (linkage->stage == NVN_SHADER_STAGE_COMPUTE ? 0 : 80)
+                                         : 0;
+            snx_st_le32((u8*)patch + (size_t)changed * 4, base + offset);
+            index[changed++] = entry;
+        }
+    }
+    int ok = 1;
+    for (u32 i = 0; i < changed;) {
+        u32 end = i + 1;
+        while (end < changed && index[end] == index[end - 1] + 1) end++;
+        u64 destination = linkage->shader.data + ((u64)linkage->shader.cb << 8) + ((u64)linkage->table + index[i]) * 4;
+        if (gmem_write(destination, patch + i, (u64)(end - i) * 4)) ok = 0;
+        i = end;
+    }
+    free(patch);
+    return ok;
 }
 
 /* ============================================================ syncs */
@@ -1911,8 +2456,10 @@ u32 nvn_EventGetValue(CPU* c, u64 e) {
 void nvn_EventSignal(CPU* c, u64 e, i32 mode, u32 value) {
     u64 a = NVN_OBJ(NvnEvent, e)->value;
     (void)c;
+    gpu_cpu_signal(); /* a stream's wait on the event takes in what the CPU wrote before (nvn_replay.c) */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     gw32(a, mode == NVN_EVENT_SIGNAL_MODE_ADD ? gr32(a) + value : value);
-    nvn_replay_event_signaled(); /* the GPU thread may wait for it (nvnCommandBufferWaitEvent) */
+    gpu_kick();
 }
 u64 nvn_EventBuilderGetMemoryPool(CPU* c, u64 b) {
     (void)c;
@@ -2048,9 +2595,8 @@ void nvn_ChannelMaskStateSetChannelMask(CPU* c, u64 s, i32 i, int r, int g, int 
 }
 
 void nvn_MultisampleStateSetDefaults(CPU* c, u64 s) {
-    NvnMultisample o = {0};
+    NvnMultisample o = nvn_multisample_defaults();
     (void)c;
-    o.enable = 1;
     memcpy(GP(s), &o, sizeof o);
 }
 void nvn_MultisampleStateSetMultisampleEnable(CPU* c, u64 s, int enable) {
@@ -2059,6 +2605,7 @@ void nvn_MultisampleStateSetMultisampleEnable(CPU* c, u64 s, int enable) {
 }
 void nvn_MultisampleStateSetSamples(CPU* c, u64 s, i32 n) {
     (void)c;
+    if (n != 0 && n != 1 && n != 2 && n != 4 && n != 8 && n != 16) return;
     NVN_OBJ(NvnMultisample, s)->samples = (u8)n;
 }
 void nvn_MultisampleStateSetAlphaToCoverageEnable(CPU* c, u64 s, int enable) {
@@ -2302,6 +2849,7 @@ int nvn_MultisampleStateGetAlphaToCoverageDither(CPU* c, u64 s) {
 }
 void nvn_MultisampleStateSetRasterSamples(CPU* c, u64 s, i32 n) {
     (void)c;
+    if (n != 0 && n != 2 && n != 4 && n != 8 && n != 16) return;
     MS(s)->raster_samples = (u8)n;
 }
 i32 nvn_MultisampleStateGetRasterSamples(CPU* c, u64 s) {
@@ -2310,6 +2858,7 @@ i32 nvn_MultisampleStateGetRasterSamples(CPU* c, u64 s) {
 }
 void nvn_MultisampleStateSetCoverageModulationMode(CPU* c, u64 s, i32 mode) {
     (void)c;
+    if ((u32)mode > 3) return;
     MS(s)->coverage_mod = (u8)mode;
 }
 i32 nvn_MultisampleStateGetCoverageModulationMode(CPU* c, u64 s) {
@@ -2326,6 +2875,7 @@ int nvn_MultisampleStateGetCoverageToColorEnable(CPU* c, u64 s) {
 }
 void nvn_MultisampleStateSetCoverageToColorOutput(CPU* c, u64 s, i32 output) {
     (void)c;
+    if ((u32)output >= DS_TARGETS_MAX) return;
     MS(s)->cov_to_color_out = (u8)output;
 }
 i32 nvn_MultisampleStateGetCoverageToColorOutput(CPU* c, u64 s) {
@@ -2348,6 +2898,17 @@ int nvn_MultisampleStateGetSampleLocationsGridEnable(CPU* c, u64 s) {
     (void)c;
     return (MS(s)->flags & NVN_MS_GRID) != 0;
 }
+/* the Ounce's coverage truncation (API 231), bit 5 of the driver's first word: kept for the getter. The renderer
+   rasterizes without it */
+void nvn_MultisampleStateSetCoverageTruncationEnable(CPU* c, u64 s, int on) {
+    (void)c;
+    if (on) LOG_LIMIT(1, "nvn: coverage truncation is not drawn\n");
+    ms_flag(s, NVN_MS_COV_TRUNC, on);
+}
+int nvn_MultisampleStateGetCoverageTruncationEnable(CPU* c, u64 s) {
+    (void)c;
+    return (MS(s)->flags & NVN_MS_COV_TRUNC) != 0;
+}
 /* the pixels the sample locations cover, as the game's driver answers: 16 locations in all, so a 4x4 grid of pixels
    for one sample, 2x4 for two, 2x2 for four, 1x2 for eight and 1x1 for sixteen, by the larger of the samples and the
    raster samples. Other counts write nothing */
@@ -2366,18 +2927,17 @@ void nvn_MultisampleStateGetSampleLocationsGrid(CPU* c, u64 s, u64 w, u64 h) {
     gw32(w, gw);
     gw32(h, gh);
 }
-/* n locations from first on, x and y each in [0, 1] of a pixel: kept as the game's driver keeps them, in sixteenths
-   (clamped to [0, 1], a NaN taken as 0, rounded to the nearest, at most 15). The renderer draws at the standard locations: Vulkan's are programmable only with
-   VK_EXT_sample_locations, which it doesn't use, and a pixel's samples are averaged alike by a resolve */
+/* Location pairs use sixteenths of a pixel. Clamp each component, take NaN as0 and round to nearest, at most15.
+   Reject an invalid range before reading values or changing state. */
 void nvn_MultisampleStateSetSampleLocations(CPU* c, u64 s, i32 first, i32 n, u64 xy) {
     NvnMultisample* o = MS(s);
     i32 i;
     (void)c;
+    if ((u32)first > 16 || n < 0 || (u32)n > 16 - (u32)first || (n && !xy)) return;
     for (i = 0; i < n; i++) {
         f32 v[2];
         u8 q[2];
         int k;
-        if (first + i < 0 || first + i >= 16) continue;
         memcpy(v, GP(xy + 8 * (u64)i), sizeof v);
         for (k = 0; k < 2; k++) {
             f32 t = v[k] >= 0.0f ? v[k] : 0.0f; /* a NaN takes 0 */
@@ -2438,7 +2998,7 @@ i32 nvn_DeviceGetDepthMode(CPU* c, u64 d) {
 u64 nvn_DeviceGetCurrentTimestampInNanoseconds(CPU* c, u64 d) {
     (void)c;
     (void)d;
-    return guest_ticks() * 625 / 12;
+    return guest_gpu_ticks() * 625 / 12;
 }
 
 /* ============================================================ builder getters: what was set */

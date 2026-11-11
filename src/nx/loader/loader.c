@@ -10,6 +10,11 @@
 #include "nx/loader/loader.h"
 #include "nx/loader/hook_routes.h"
 #include "nx/loader/match.h"
+#include "nx/loader/ounce.h"
+#include "common/cpu/recompiler/llvm/elf_defs.h"
+#include "common/utilities/endian.h"
+#include "common/utilities/zbic.h"
+#include "common/platform/file.h"
 #include <stdlib.h>
 #include <string.h>
 #include <lz4.h>
@@ -24,27 +29,8 @@
 #define CODE_END64 0x2000000000ull
 #define CODE_END32 ((SnxU64)0x40000000UL)
 
-/* ELF dynamic tags read (the ones below DT_COUNT by number) */
-#define DT_HASH     4
-#define DT_STRTAB   5
-#define DT_SYMTAB   6
-#define DT_RELA     7
-#define DT_RELASZ   8
-#define DT_RELAENT  9
-#define DT_STRSZ    10
-#define DT_SYMENT   11
-#define DT_REL      17
-#define DT_RELSZ    18
-#define DT_RELENT   19
-#define DT_RELRSZ   35
-#define DT_RELR     36
-#define DT_RELRENT  37
-#define DT_COUNT    38
-#define DT_GNU_HASH 0x6ffffef5UL
-
-#define R_AARCH64_RELATIVE 1027
-#define R_ARM_RELATIVE     23
-#define STT_FUNC           2
+/* the ELF dynamic tags kept by number: those below it, the ones the loader reads but DT_GNU_HASH */
+#define DT_COUNT 38
 
 static const char* const module_names[] = {"rtld",    "main",    "subsdk0", "subsdk1", "subsdk2",
                                            "subsdk3", "subsdk4", "subsdk5", "subsdk6", "subsdk7",
@@ -64,14 +50,6 @@ static int fail(char* error, size_t error_size, char* message) {
     free(message);
     return -1;
 }
-
-static SnxU32 rd16(const unsigned char* p) { return (SnxU32)p[0] | (SnxU32)p[1] << 8; }
-static SnxU32 rd32(const unsigned char* p) {
-    return (SnxU32)p[0] | (SnxU32)p[1] << 8 | (SnxU32)p[2] << 16 | (SnxU32)p[3] << 24;
-}
-static SnxU64 rd64(const unsigned char* p) { return (SnxU64)rd32(p) | (SnxU64)rd32(p + 4) << 32; }
-/* a signed 32-bit field widened to 64 bits, two's complement */
-static SnxU64 sext32(SnxU32 v) { return (SnxU64)v | (v & 0x80000000UL ? 0xFFFFFFFF00000000ull : 0); }
 
 /* whether [offset, offset + length) lies inside [0, total) */
 static int inside(SnxU64 offset, SnxU64 length, SnxU64 total) { return offset <= total && length <= total - offset; }
@@ -158,14 +136,14 @@ static int code_address(const Parse* p, SnxU64 a) {
 }
 
 static SnxU64 word_at(const Parse* p, SnxU64 offset) {
-    return p->word == 8 ? rd64(p->m->image + offset) : rd32(p->m->image + offset);
+    return p->word == 8 ? snx_ld_le64(p->m->image + offset) : snx_ld_le32(p->m->image + offset);
 }
 
 /* MOD0's displacement field at offset `at` from MOD0 (at mod0) as a module offset. bss_end alone may be read unsigned:
    a module of several GiB puts its BSS end more than 2 GiB past MOD0, where the signed reading would land before the
    module's start */
 static int mod0_field(const Parse* p, SnxU64 mod0, unsigned at, int may_be_unsigned, SnxU64* out) {
-    SnxU32 raw = rd32(p->m->image + mod0 + at);
+    SnxU32 raw = snx_ld_le32(p->m->image + mod0 + at);
     SnxU64 magnitude;
     if (!(raw & 0x80000000UL)) {
         *out = mod0 + raw;
@@ -186,7 +164,7 @@ static int read_mod0(Parse* p) {
     SnxMod0* h = &m->mod0;
     SnxU64 at;
     if (m->image_size < 8) return 0;
-    at = rd32(m->image + 4);
+    at = snx_ld_le32(m->image + 4);
     /* no MOD0 is allowed (small homebrew): no dynamic table, nothing to seed from */
     if (!inside(at, MOD0_SIZE, m->image_size) || memcmp(m->image + at, "MOD0", 4)) return 0;
     h->off = at;
@@ -238,21 +216,21 @@ static int symbol_count(Parse* p, const Dynamic* d, SnxU64 entry, SnxU64* count)
     if (d->have[DT_HASH]) {
         if (!inside(d->value[DT_HASH], 8, m->image_size))
             return fail(p->error, p->error_size, snx_format("%s: DT_HASH lies outside the image", m->path));
-        *count = rd32(m->image + d->value[DT_HASH] + 4);
+        *count = snx_ld_le32(m->image + d->value[DT_HASH] + 4);
         return 0;
     }
     if (d->have_gnu_hash) {
         at = d->gnu_hash;
         if (!inside(at, 16, m->image_size))
             return fail(p->error, p->error_size, snx_format("%s: DT_GNU_HASH lies outside the image", m->path));
-        buckets = rd32(m->image + at);
-        first = rd32(m->image + at + 4);
-        blooms = rd32(m->image + at + 8);
+        buckets = snx_ld_le32(m->image + at);
+        first = snx_ld_le32(m->image + at + 4);
+        blooms = snx_ld_le32(m->image + at + 8);
         at += 16 + blooms * p->word;
         if (!inside(at, buckets * 4, m->image_size))
             return fail(p->error, p->error_size, snx_format("%s: DT_GNU_HASH lies outside the image", m->path));
         for (i = 0; i < buckets; ++i)
-            if (rd32(m->image + at + i * 4) > last) last = rd32(m->image + at + i * 4);
+            if (snx_ld_le32(m->image + at + i * 4) > last) last = snx_ld_le32(m->image + at + i * 4);
         if (!last) {
             *count = first;
             return 0;
@@ -264,7 +242,7 @@ static int symbol_count(Parse* p, const Dynamic* d, SnxU64 entry, SnxU64* count)
             SnxU64 link = chains + (last - first) * 4;
             if (!inside(link, 4, m->image_size))
                 return fail(p->error, p->error_size, snx_format("%s: DT_GNU_HASH runs past the image", m->path));
-            if (rd32(m->image + link) & 1) break;
+            if (snx_ld_le32(m->image + link) & 1) break;
         }
         *count = last + 1;
         return 0;
@@ -313,19 +291,19 @@ static int read_symbols(Parse* p, const Dynamic* d) {
     }
     for (i = 0; i < count; ++i) {
         const unsigned char* s = m->image + symtab + i * entry;
-        SnxU32 name = rd32(s);
+        SnxU32 name = snx_ld_le32(s);
         SnxU64 value, size;
         unsigned type, shndx;
         if (p->is64) {
             type = s[4] & 15;
-            shndx = rd16(s + 6);
-            value = rd64(s + 8);
-            size = rd64(s + 16);
+            shndx = snx_ld_le16(s + 6);
+            value = snx_ld_le64(s + 8);
+            size = snx_ld_le64(s + 16);
         } else {
-            value = rd32(s + 4);
-            size = rd32(s + 8);
+            value = snx_ld_le32(s + 4);
+            size = snx_ld_le32(s + 8);
             type = s[12] & 15;
-            shndx = rd16(s + 14);
+            shndx = snx_ld_le16(s + 14);
         }
         if (!name) continue;
         if (name >= strsz || !memchr(m->image + strtab + name, 0, (size_t)(strsz - name))) {
@@ -394,6 +372,17 @@ static int read_symbols(Parse* p, const Dynamic* d) {
     return 0;
 }
 
+/* the functions of this build that address hooks name (hook_routes.h's keys): seeds, called through their slots */
+static void route_addresses(Parse* p) {
+    size_t i, n = snx_hook_route_count();
+    for (i = 0; i < n; ++i) {
+        SnxU64 offset;
+        if (!snx_hook_key_at(snx_hook_route_name(i), p->m->build_id, &offset) || !code_address(p, offset)) continue;
+        push(&p->functions, offset);
+        push(&p->routed, offset);
+    }
+}
+
 /* A relative relocation of the word at target: its addend, explicit or (REL, RELR) the word already there, or 0 for
    a word in the BSS. A code address among them is a seed: vtables and callbacks point at functions nothing calls */
 static int relocate(Parse* p, SnxU64 target, int explicit_addend, SnxU64 addend) {
@@ -405,7 +394,7 @@ static int relocate(Parse* p, SnxU64 target, int explicit_addend, SnxU64 addend)
     return 0;
 }
 
-/* DT_RELA or DT_REL (words: 3 or 2 per entry). DT_JMPREL isn't read: its JUMP_SLOTs point at imports */
+/* DT_RELA or DT_REL (words: 3 or 2 per entry) */
 static int read_relocations(Parse* p, const Dynamic* d, unsigned table, unsigned size_tag, unsigned entry_tag,
                             unsigned words, const char* kind) {
     SnxModuleImage* m = p->m;
@@ -422,6 +411,27 @@ static int read_relocations(Parse* p, const Dynamic* d, unsigned table, unsigned
         type = p->is64 ? info & 0xFFFFFFFFUL : info & 0xFF;
         if (type != relative) continue;
         if (relocate(p, word_at(p, at), words == 3, words == 3 ? word_at(p, at + 2 * p->word) : 0)) return -1;
+    }
+    return 0;
+}
+
+/* DT_JMPREL, the imports' JUMP_SLOTs (RELA or REL, as DT_PLTREL says). Until the game's linker binds an import, its
+   slot holds the module's own code that calls the linker (the PLT's first entry), which nothing else points at: a
+   seed, as a relative relocation's code address is */
+static int read_jump_slots(Parse* p, const Dynamic* d) {
+    SnxModuleImage* m = p->m;
+    unsigned words = d->have[DT_PLTREL] ? (d->value[DT_PLTREL] == DT_RELA ? 3u : 2u) : p->is64 ? 3u : 2u;
+    SnxU64 entry = (SnxU64)words * p->word, size, at, info, type;
+    unsigned slot = p->is64 ? R_AARCH64_JUMP_SLOT : R_ARM_JUMP_SLOT;
+    if (!d->have[DT_JMPREL]) return 0;
+    size = d->have[DT_PLTRELSZ] ? d->value[DT_PLTRELSZ] : 0;
+    if (size % entry) return fail(p->error, p->error_size, snx_format("%s: invalid JMPREL entry size", m->path));
+    if (!inside(d->value[DT_JMPREL], size, m->image_size))
+        return fail(p->error, p->error_size, snx_format("%s: the JMPREL table lies outside the image", m->path));
+    for (at = d->value[DT_JMPREL]; at < d->value[DT_JMPREL] + size; at += entry) {
+        info = word_at(p, at + p->word);
+        type = p->is64 ? info & 0xFFFFFFFFUL : info & 0xFF;
+        if (type == slot && relocate(p, word_at(p, at), 0, 0)) return -1;
     }
     return 0;
 }
@@ -493,9 +503,9 @@ static int encoded(const unsigned char* image, SnxU64 end, SnxU64* at, unsigned 
     }
     if (size) {
         if (!inside(*at, size, end)) return -1;
-        value = size == 2 ? rd16(image + *at) : size == 4 ? rd32(image + *at) : rd64(image + *at);
+        value = size == 2 ? snx_ld_le16(image + *at) : size == 4 ? snx_ld_le32(image + *at) : snx_ld_le64(image + *at);
         if (size == 2 && (encoding & 0x08) && (value & 0x8000)) value |= ~(SnxU64)0xffff;
-        if (size == 4 && (encoding & 0x08)) value = sext32((SnxU32)value);
+        if (size == 4 && (encoding & 0x08)) value = (SnxU64)snx_sext64(value, 32);
         *at += size;
     }
     switch (encoding & 0x70) {
@@ -515,14 +525,14 @@ static const char* read_cie(const unsigned char* image, SnxU64 size, SnxU64 cie,
     unsigned version;
     *fde_encoding = 0;
     if (!inside(cie, 9, size)) return "CIE outside the image";
-    length = rd32(image + cie);
+    length = snx_ld_le32(image + cie);
     if (!length || length == 0xFFFFFFFFUL) return "unsupported CIE length";
     /* the length, the CIE id, the version and at least the augmentation string's NUL: a shorter length leaves the
        augmentation's search and the FDE's start past the CIE's end */
     if (length < 6) return "truncated CIE";
     end = cie + 4 + length;
     if (!inside(cie, 4 + length, size)) return "CIE outside the image";
-    if (rd32(image + cie + 4)) return "FDE points at another FDE";
+    if (snx_ld_le32(image + cie + 4)) return "FDE points at another FDE";
     version = image[cie + 8];
     if (version != 1 && version != 3) return "unsupported CIE version";
     augmentation = (const char*)image + cie + 9;
@@ -567,11 +577,11 @@ static const char* read_fde(const unsigned char* image, SnxU64 size, SnxU64 fde,
     unsigned encoding;
     const char* why;
     if (!inside(fde, 8, size)) return "FDE outside the image";
-    total = rd32(image + fde);
+    total = snx_ld_le32(image + fde);
     if (!total || total == 0xFFFFFFFFUL) return "unsupported FDE length";
     if (!inside(fde, 4 + total, size)) return "FDE outside the image";
     end = fde + 4 + total;
-    pointer = rd32(image + fde + 4);
+    pointer = snx_ld_le32(image + fde + 4);
     if (!pointer) return "a CIE where an FDE was expected";
     if (pointer > fde + 4) return "CIE outside the image";
     why = read_cie(image, size, fde + 4 - pointer, &encoding);
@@ -607,7 +617,7 @@ static void read_unwind(Parse* p) {
                 why = "the search table runs past .eh_frame_hdr";
                 break;
             }
-            fde = start + sext32(rd32(image + at + i * 8 + 4));
+            fde = start + (SnxU64)snx_sext64(snx_ld_le32(image + at + i * 8 + 4), 32);
             why = read_fde(image, m->image_size, fde, &value, &size);
             if (why) {
                 detail = snx_format("FDE %zu: %s", i, why);
@@ -625,9 +635,29 @@ static void read_unwind(Parse* p) {
     free(detail);
 }
 
+/* Whether MOD0's dynamic table reads whole in entries of two words of word bytes: up to DT_NULL inside the image, its
+   first DT_SYMENT the size of that ELF class's symbol (Elf64_Sym's 24 bytes, Elf32_Sym's 16). A table of the other
+   class never does: ELF32's read as ELF64's puts every other entry's value in the tags' top halves, and ELF64's read
+   as ELF32's gives each tag the value 0, its own top half */
+static int dynamic_fits(const SnxModuleImage* m, unsigned word) {
+    SnxU64 at, entry = 2 * (SnxU64)word, tag, syment = 0;
+    int seen = 0;
+    for (at = m->mod0.dynamic; inside(at, entry, m->image_size); at += entry) {
+        tag = word == 8 ? snx_ld_le64(m->image + at) : snx_ld_le32(m->image + at);
+        if (!tag) return seen && syment == (word == 8 ? 24u : 16u);
+        if (tag == DT_SYMENT && !seen) {
+            seen = 1;
+            syment = word == 8 ? snx_ld_le64(m->image + at + 8) : snx_ld_le32(m->image + at + 4);
+        }
+    }
+    return 0;
+}
+
 /* The metadata of a decoded module (image, segments, size and path set): MOD0, the dynamic table and the unwind
-   table, into the module's symbols, imports and seeds */
-static int read_metadata(SnxModuleImage* m, int is64, char* error, size_t error_size) {
+   table, into the module's symbols, imports and seeds. npdm: the path of the NPDM that gives the program its width,
+   or NULL where none does (an NRO, an ExeFS without one, an NSO loaded alone). A module whose dynamic table is of the
+   other ELF class is refused before it is read: its code is not of that width */
+static int read_metadata(SnxModuleImage* m, int is64, const char* npdm, char* error, size_t error_size) {
     Parse p;
     Dynamic d;
     size_t i, bytes;
@@ -639,12 +669,29 @@ static int read_metadata(SnxModuleImage* m, int is64, char* error, size_t error_
     p.error = error;
     p.error_size = error_size;
     if (read_mod0(&p)) return -1;
+    if (m->has_mod0 && !dynamic_fits(m, p.word) && dynamic_fits(m, is64 ? 4 : 8)) {
+        unsigned code = is64 ? 32 : 64, program = is64 ? 64 : 32;
+        if (npdm)
+            return fail(error, error_size,
+                        snx_format("%s is %u-bit code (its dynamic table is ELF%u's), but %s says a %u-bit program: "
+                                   "the ExeFS mixes two versions (an update's files copied over the base's?). Extract "
+                                   "it again into an empty folder",
+                                   m->path, code, code, npdm, program));
+        return fail(error, error_size,
+                    snx_format("%s is %u-bit code (its dynamic table is ELF%u's), but it is loaded as %u-bit code: no "
+                               "NPDM says which",
+                               m->path, code, code, program));
+    }
     if (m->has_mod0)
         rc = read_dynamic(&p, &d) || read_symbols(&p, &d) ||
              read_relocations(&p, &d, DT_RELA, DT_RELASZ, DT_RELAENT, 3, "RELA") ||
-             read_relocations(&p, &d, DT_REL, DT_RELSZ, DT_RELENT, 2, "REL") || read_relr(&p, &d);
+             read_relocations(&p, &d, DT_REL, DT_RELSZ, DT_RELENT, 2, "REL") || read_relr(&p, &d) ||
+             read_jump_slots(&p, &d);
     /* ELF32 modules unwind with .ARM.exidx, which MOD0 doesn't point at */
-    if (!rc && is64) read_unwind(&p);
+    if (!rc && is64) {
+        read_unwind(&p);
+        route_addresses(&p); /* AArch64 only: a 32-bit program's code is blocks, which no hook replaces */
+    }
     if (!rc) {
         sort_unique(&p.functions);
         sort_unique(&p.relptrs);
@@ -710,12 +757,12 @@ static int decode_nso(SnxModuleImage* m, const unsigned char* file, size_t file_
     unsigned i, j;
     if (file_size < NSO_HEADER_SIZE || memcmp(file, "NSO0", 4))
         return fail(error, error_size, snx_format("%s: not an NSO", m->path));
-    flags = rd32(file + 0x0c);
+    flags = snx_ld_le32(file + 0x0c);
     for (i = 0; i < 3; ++i) {
-        file_off[i] = rd32(file + 0x10 + i * 0x10);
-        mem_off[i] = rd32(file + 0x14 + i * 0x10);
-        size[i] = rd32(file + 0x18 + i * 0x10);
-        stored[i] = flags & (1U << i) ? rd32(file + 0x60 + i * 4) : size[i];
+        file_off[i] = snx_ld_le32(file + 0x10 + i * 0x10);
+        mem_off[i] = snx_ld_le32(file + 0x14 + i * 0x10);
+        size[i] = snx_ld_le32(file + 0x18 + i * 0x10);
+        stored[i] = flags & (1U << i) ? snx_ld_le32(file + 0x60 + i * 4) : size[i];
         if (!inside(file_off[i], stored[i], file_size))
             return fail(error, error_size,
                         snx_format("%s: the %s segment lies outside the file", m->path, segment_names[i]));
@@ -737,7 +784,11 @@ static int decode_nso(SnxModuleImage* m, const unsigned char* file, size_t file_
         const unsigned char* in = file + file_off[i];
         if (!(flags & (1U << i)))
             memcpy(out, in, size[i]);
-        else if (size[i]) {
+        else if (size[i] && snx_zbic_is(in, stored[i])) {
+            if (snx_zbic_decompress(out, size[i], in, stored[i]) != (long)size[i])
+                return fail(error, error_size,
+                            snx_format("%s: the %s segment's ZBIC data is corrupt", m->path, segment_names[i]));
+        } else if (size[i]) {
             if (stored[i] > LZ4_MAX_INPUT_SIZE || size[i] > LZ4_MAX_INPUT_SIZE)
                 return fail(error, error_size,
                             snx_format("%s: the %s segment is too large for LZ4", m->path, segment_names[i]));
@@ -762,14 +813,14 @@ static int decode_nso(SnxModuleImage* m, const unsigned char* file, size_t file_
     m->ro_size = size[1];
     m->data_off = mem_off[2];
     m->data_size = size[2];
-    m->bss = rd32(file + 0x3c);
+    m->bss = snx_ld_le32(file + 0x3c);
     set_size(m);
     return 0;
 }
 
 /* an NSO's bytes, read from path (a file, or a dump's ExeFS): named after its file without name */
 static int decode_nso_file(unsigned char* file, size_t file_size, const char* path, const char* name, int is64,
-                           SnxModuleImage* module, char* error, size_t error_size) {
+                           const char* npdm, SnxModuleImage* module, char* error, size_t error_size) {
     size_t n;
     const char* base;
     int rc;
@@ -784,7 +835,7 @@ static int decode_nso_file(unsigned char* file, size_t file_size, const char* pa
         free(own);
     } else
         set_names(module, name, path);
-    rc = decode_nso(module, file, file_size, error, error_size) || read_metadata(module, is64, error, error_size);
+    rc = decode_nso(module, file, file_size, error, error_size) || read_metadata(module, is64, npdm, error, error_size);
     if (rc) snx_free_module(module);
     return rc ? -1 : 0;
 }
@@ -797,7 +848,7 @@ static int load_nso(const char* path, const char* name, int is64, SnxModuleImage
     memset(module, 0, sizeof(*module));
     file = snx_read_file(path, &file_size);
     if (!file) return fail(error, error_size, snx_format("cannot read %s", path));
-    rc = decode_nso_file(file, file_size, path, name, is64, module, error, error_size);
+    rc = decode_nso_file(file, file_size, path, name, is64, NULL, module, error, error_size);
     free(file);
     return rc;
 }
@@ -818,15 +869,15 @@ static int decode_nro(SnxModuleImage* m, const unsigned char* f, SnxU64 file_siz
     SnxU32 image_size, text_off, text_size, ro_off, ro_size, data_off, data_size;
     if (file_size < NRO_HEADER_SIZE || memcmp(f + 0x10, "NRO0", 4))
         return fail(error, error_size, snx_format("%s: not an NRO", m->path));
-    if (rd32(f + 0x1c) & 2)
+    if (snx_ld_le32(f + 0x1c) & 2)
         return fail(error, error_size, snx_format("%s: compressed NRO images are not supported", m->path));
-    image_size = rd32(f + 0x18);
-    text_off = rd32(f + 0x20);
-    text_size = rd32(f + 0x24);
-    ro_off = rd32(f + 0x28);
-    ro_size = rd32(f + 0x2c);
-    data_off = rd32(f + 0x30);
-    data_size = rd32(f + 0x34);
+    image_size = snx_ld_le32(f + 0x18);
+    text_off = snx_ld_le32(f + 0x20);
+    text_size = snx_ld_le32(f + 0x24);
+    ro_off = snx_ld_le32(f + 0x28);
+    ro_size = snx_ld_le32(f + 0x2c);
+    data_off = snx_ld_le32(f + 0x30);
+    data_size = snx_ld_le32(f + 0x34);
     if (image_size < NRO_HEADER_SIZE || image_size > file_size)
         return fail(error, error_size, snx_format("%s: the NRO's image size doesn't fit the file", m->path));
     if (text_off || text_size < NRO_HEADER_SIZE || ro_off != text_size || (SnxU64)ro_off + ro_size != data_off ||
@@ -839,7 +890,7 @@ static int decode_nro(SnxModuleImage* m, const unsigned char* f, SnxU64 file_siz
     m->ro_size = ro_size;
     m->data_off = data_off;
     m->data_size = data_size;
-    m->bss = rd32(f + 0x38);
+    m->bss = snx_ld_le32(f + 0x38);
     memcpy(m->build_id, f + 0x40, 32);
     m->is_nro = 1;
     set_size(m);
@@ -857,8 +908,8 @@ static int read_nro_assets(SnxModuleImage* m, FILE* file, SnxU64 file_size, char
         return fail(error, error_size, snx_format("cannot read %s", m->path));
     if (memcmp(asset, "ASET", 4)) return 0;
     for (i = 0; i < 3; ++i) {
-        off = rd64(asset + 0x08 + i * 0x10);
-        size = rd64(asset + 0x10 + i * 0x10);
+        off = snx_ld_le64(asset + 0x08 + i * 0x10);
+        size = snx_ld_le64(asset + 0x10 + i * 0x10);
         if (size && !inside(off, size, asset_size))
             return fail(error, error_size, snx_format("%s: an ASET section lies outside the file", m->path));
         if (i == 1 && size) {
@@ -901,7 +952,7 @@ int snx_load_nro(const char* path, SnxModuleImage* module, char* error, size_t e
     }
     if (!rc)
         rc = read_nro_assets(module, file, file_size, error, error_size) ||
-             read_metadata(module, 1, error, error_size);
+             read_metadata(module, 1, NULL, error, error_size);
     fclose(file);
     if (rc) {
         snx_free_module(module);
@@ -920,15 +971,15 @@ int snx_nro_icon(const char* path, unsigned char** icon, size_t* size, char* err
     if (!file) return fail(error, error_size, snx_format("cannot read %s", path));
     if (fread(header, 1, sizeof header, file) != sizeof header || memcmp(header + 0x10, "NRO0", 4))
         rc = fail(error, error_size, snx_format("%s: not an NRO", path));
-    else if ((image = rd32(header + 0x18)) > file_size)
+    else if ((image = snx_ld_le32(header + 0x18)) > file_size)
         rc = fail(error, error_size, snx_format("%s: the NRO's image size doesn't fit the file", path));
     else if (file_size - image < ASET_HEADER_SIZE) /* no assets */
         rc = 1;
     else if (snx_seek(file, image) || fread(asset, 1, sizeof asset, file) != sizeof asset)
         rc = fail(error, error_size, snx_format("cannot read %s", path));
-    else if (memcmp(asset, "ASET", 4) || !(length = rd64(asset + 0x10)))
+    else if (memcmp(asset, "ASET", 4) || !(length = snx_ld_le64(asset + 0x10)))
         rc = 1;
-    else if (!inside(off = rd64(asset + 0x08), length, file_size - image))
+    else if (!inside(off = snx_ld_le64(asset + 0x08), length, file_size - image))
         rc = fail(error, error_size, snx_format("%s: an ASET section lies outside the file", path));
     else {
         *icon = (unsigned char*)snx_alloc((size_t)length);
@@ -966,8 +1017,8 @@ int snx_parse_npdm(const unsigned char* data, size_t size, SnxNpdm* npdm, char* 
     memset(npdm, 0, sizeof(*npdm));
     if (!data || size < 0x80) return fail(error, error_size, snx_strdup("NPDM: shorter than its header"));
     if (memcmp(data, "META", 4)) return fail(error, error_size, snx_strdup("NPDM: no META magic"));
-    aci = rd32(data + 0x70);
-    aci_size = rd32(data + 0x74);
+    aci = snx_ld_le32(data + 0x70);
+    aci_size = snx_ld_le32(data + 0x74);
     if (!inside(aci, aci_size, size))
         return fail(error, error_size, snx_strdup("NPDM: access-control region exceeds file"));
     if (aci_size < 0x18 || memcmp(data + aci, "ACI0", 4))
@@ -976,10 +1027,11 @@ int snx_parse_npdm(const unsigned char* data, size_t size, SnxNpdm* npdm, char* 
     npdm->aspace = (data[0x0c] >> 1) & 7;
     npdm->prio = data[0x0e];
     npdm->core = data[0x0f];
-    npdm->stack = rd32(data + 0x1c);
+    npdm->stack = snx_ld_le32(data + 0x1c);
     memcpy(npdm->name, data + 0x20, 16);
     npdm->name[16] = 0;
-    npdm->title_id = rd64(data + aci + 0x10);
+    npdm->title_id = snx_ld_le64(data + aci + 0x10);
+    npdm->ounce = snx_npdm_ounce(data, size);
     return 0;
 }
 
@@ -1138,47 +1190,51 @@ static int load_nro_program(const char* entry, SnxProgram* program, char* error,
 static int load_modules(const SnxExefsReader* exefs, const char* where, SnxProgram* program, char* error,
                         size_t error_size) {
     unsigned char* file;
-    char* path;
+    char *path, *npdm;
     size_t i, size;
     SnxU64 cursor, end;
-    int found;
+    int found, rc = 0;
     /* the NPDM first: whether the program is 64-bit decides how every module is read */
     if (read_npdm(exefs, where, &program->npdm, &program->npdm_data, &program->npdm_size, error, error_size))
         return -1;
+    /* named when a module is of the other width */
+    npdm = program->npdm_data ? snx_path_join(where, "main.npdm") : NULL;
     cursor = program->npdm.is64 ? SNX_CODE_BASE : SNX_CODE_BASE32;
     end = program->npdm.is64 ? CODE_END64 : CODE_END32;
     program->modules = (SnxModuleImage*)snx_alloc(MODULE_NAMES * sizeof(*program->modules));
-    for (i = 0; i < MODULE_NAMES; ++i) {
+    for (i = 0; !rc && i < MODULE_NAMES; ++i) {
         SnxModuleImage* m = &program->modules[program->module_count];
-        int failed;
         path = snx_path_join(where, module_names[i]);
         found = exefs->read(exefs->source, module_names[i], &file, &size);
         if (found) {
-            if (found < 0) fail(error, error_size, snx_format("cannot read %s", path));
+            if (found < 0) rc = fail(error, error_size, snx_format("cannot read %s", path));
             free(path);
-            if (found < 0) return -1;
             continue;
         }
-        failed = decode_nso_file(file, size, path, module_names[i], program->npdm.is64, m, error, error_size);
+        rc = decode_nso_file(file, size, path, module_names[i], program->npdm.is64, npdm, m, error, error_size);
         free(file);
         free(path);
-        if (failed) return -1;
+        if (rc) break;
         ++program->module_count;
     }
     /* rtld, main and sdk are laid in order, then the subsdk modules after them: a subsdk added by a mod then moves
        nothing of the game's own, whose code calls into sdk by address, and the recompiled units of main stay as they were */
-    for (i = 0; i < 2; ++i) {
+    for (i = 0; !rc && i < 2; ++i) {
         size_t n;
-        for (n = 0; n < program->module_count; ++n) {
+        for (n = 0; !rc && n < program->module_count; ++n) {
             SnxModuleImage* m = &program->modules[n];
             if ((strncmp(m->name, "subsdk", 6) == 0) != (i == 1)) continue;
-            if (m->size > end - cursor) return fail(error, error_size, snx_strdup("modules exceed guest address space"));
+            if (m->size > end - cursor) {
+                rc = fail(error, error_size, snx_strdup("modules exceed guest address space"));
+                break;
+            }
             m->base = cursor;
             cursor += m->size;
             cursor = end - cursor >= GUARD_SIZE ? cursor + GUARD_SIZE : end;
         }
     }
-    return 0;
+    free(npdm);
+    return rc;
 }
 
 static int load_exefs_program(const char* entry, char* const* names, char* const* paths, size_t count,
@@ -1319,7 +1375,7 @@ int snx_dump_program(const char* entry, const char* outdir, char* error, size_t 
                     program.modules[st.sdk].symbols[match[k].symbol].name);
     }
     fprintf(f, "matched %zu %zu %zu %zu %zu\n", nmatch, st.signatures, st.ambiguous, st.repeated, st.skipped);
-    if (fclose(f) || snx_replace(partial, index)) {
+    if (fclose(f) || plat_replace_file(partial, index)) {
         f = NULL;
         fail(error, error_size, snx_format("cannot write %s", index));
         goto done;

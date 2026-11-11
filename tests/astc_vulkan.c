@@ -6,12 +6,18 @@
    from astc.comp and blocklinear.comp. No game assets. Run with
    VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation and
    VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-   to check synchronization too (docs/ASTC.md). --vk_max_allocation_mb=N lowers
+   to check synchronization too (docs/layers/gpu/astc.md). --vk_max_allocation_mb=N lowers
    the allocation cap, so images in pieces are tested at small sizes; --large
-   decodes a 2D and a 3D texture of 512 MiB each. */
+   decodes a 2D and a 3D texture of 512 MiB each. --upload-wait checks a BC7 upload across an internal submission.
+   --upload-retire checks that completed uploads do not accumulate toward the encoder's wait threshold. */
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#if defined(_WIN32)
+#include <process.h> /* _getpid */
+#else
+#include <unistd.h> /* getpid */
+#endif
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
 #include "support/astc.h"
@@ -24,16 +30,24 @@
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/nce/nce.h"
+#include "nx/memory/own.h"
+#include "nx/hle/services/nvdrv.h"
 
 VkState g_vk;
-GpuState g_gpu; /* Maxwell's GOB order (gob_switch2 0) */
+GpuState g_gpu;
 VkSemaphore g_vk_csem;
 u64 g_vk_cs_wait_value;
 static unsigned errors;
-/* compute.c isn't here: no compute batches for memory.c's binds to wait for */
-void vk_compute_progress(u64* submitted, u64* done) { *submitted = *done = 0; }
-/* nor uma.c: no guest memory read in place for cmd.c's draws to settle */
+/* uma.c isn't here: no guest memory read in place for cmd.c's draws to settle */
 void vk_uma_settle(u64 ended) { (void)ended; }
+/* Synthetic upload sources have no guest GPU mappings, ownership or pending in-place writes. */
+u32 g_nown;
+int vk_uma_pending(u64 gva, u64 size) { (void)gva; (void)size; return 0; }
+u64 gmmu_run(u64 gva, u64 size, u64* cpu) { (void)gva; (void)size; *cpu = 0; return 0; }
+u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
+    (void)addr; (void)size; (void)out; (void)max;
+    return 0;
+}
 
 /* Only the window/game and guest pipeline services are stubbed. cmd.c and
    vk/astc.c are linked unchanged, including staging flushes and frame reuse. */
@@ -59,6 +73,16 @@ void vk_render_end_at(const char* file, int line) {
     (void)file;
     (void)line;
 }
+/* surface.c isn't here: a surface's image moved into a layout for a use as surface.c moves it, from the layout, stages
+   and accesses it holds (astc.c's background copies its pieces into the texture whose upload made them) */
+void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
+                 VkAccessFlags2 access) {
+    vk_barrier(cb, s->img, VK_IMAGE_ASPECT_COLOR_BIT, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+               s->access, s->layout, stage, access, layout);
+    s->layout = layout;
+    s->stage = stage;
+    s->access = access;
+}
 /* The standalone upload test has no guest buffer cache to flush or retire. */
 void vk_buf_frame_done(u64 frame) { (void)frame; }
 void vk_gfx_image_frame_done(u64 sub) { (void)sub; }
@@ -67,6 +91,12 @@ void vk_buf_host_barrier(VkCommandBuffer cb, u64 frame) {
     (void)frame;
 }
 VkPipelineCache vk_pipeline_cache(void) { return VK_NULL_HANDLE; }
+static struct { u64 count, ns; } g_texture_pipelines;
+void vk_texture_pipeline_made(u64 ns) {
+    g_texture_pipelines.count++;
+    g_texture_pipelines.ns += ns;
+}
+int vk_graphics_playout_is(VkPipelineLayout layout) { (void)layout; return 0; }
 /* no occlusion queries, and no guest memory for cmd.c's sampled hashes */
 void vk_query_flush(VkCommandBuffer cb) { (void)cb; }
 /* cmd.c's sampled hash reads guest memory this way: there is none here */
@@ -82,6 +112,7 @@ int gmem_read(u64 gva, void* dst, u64 size) {
 /* one thread adds commands here, so record.c's drain has no other producer to keep out (device.c's vk_lock) */
 void vk_lock(void) {}
 void vk_unlock(void) {}
+int vk_lock_held(void) { return 1; } /* cmd.c's wait for the next frame slot then waits under the lock, as before */
 /* record.c resolves stand-ins for pipelines still being made (pipeline.c, not here): the test binds real ones */
 VkPipeline vk_pipeline_resolve(VkPipeline h) { return h; }
 VkPipeline vk_pipeline_now(VkPipeline h, int* pending) {
@@ -100,6 +131,16 @@ void vk_gpuprof_waited(u64 value, int kind) {
     (void)value;
     (void)kind;
 }
+/* and record.c's dispatches and copies, which it would time */
+void vk_gpuprof_tag(u64 key) { (void)key; }
+int vk_gpuprof_dispatch_begin(VkCommandBuffer cb) { return (void)cb, 0; }
+void vk_gpuprof_dispatch_end(VkCommandBuffer cb) { (void)cb; }
+int vk_gpuprof_profiled(VkCommandBuffer cb) { return (void)cb, 0; }
+int vk_gpuprof_op_begin(VkCommandBuffer cb, u32 kind, u64 key, u64 bytes) {
+    return (void)cb, (void)kind, (void)key, (void)bytes, 0;
+}
+void vk_gpuprof_op_end(VkCommandBuffer cb) { (void)cb; }
+const void* vk_gpuprof_base(void) { return NULL; }
 /* record.c's presents tell display.c they were made, which isn't here (nor are presents) */
 void vk_display_made(u64 id, VkResult r) {
     (void)id;
@@ -122,12 +163,18 @@ void crash_report(void* host_pc, void* fault, int sig) {
     (void)fault;
     (void)sig;
 }
-void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets) {
+int vk_dslayout_arrays(VkDescriptorSetLayout layout) {
+    (void)layout;
+    return 0;
+}
+void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets, u32 array_sets) {
+    (void)array_sets;
     sz[0] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets * 2};
     sz[1] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sets};
     sz[2] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets};
     sz[3] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets};
     sz[4] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, sets};
+    sz[5] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 2};
 }
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -256,7 +303,7 @@ static int level_rows(void* ctx, VkCommandBuffer* pcb, u32 z, u32 nz, u32 y, u32
         u64 lo, hi, at, cap;
         VkBuffer staged;
         vk_bl_range(&m, &lo, &hi);
-        u8* p = vk_stage(hi - lo, vk_stage_align(), &staged, &at);
+        u8* p = vk_stage_upload(hi - lo, vk_stage_align(), &staged, &at);
         *buf = vk_bl_scratch((u64)l->nx * 16 * n * nz, &cap);
         *off = 0;
         if (!p || !*buf) return 0;
@@ -266,13 +313,29 @@ static int level_rows(void* ctx, VkCommandBuffer* pcb, u32 z, u32 nz, u32 y, u32
         vk_bl_barrier(cb, 0);
         return ok;
     }
-    u8* p = vk_stage((u64)n * nz * l->nx * 16, vk_stage_align(), buf, off);
+    u8* p = vk_stage_upload((u64)n * nz * l->nx * 16, vk_stage_align(), buf, off);
     if (!p) return 0;
     for (u32 k = 0; k < nz; k++)
         memcpy(p + (size_t)k * n * l->nx * 16, l->blocks + ((size_t)(z + k) * l->ny + y) * l->nx * 16,
                (size_t)n * l->nx * 16);
     return 1;
 }
+/* each level of an array's layers uploaded at once, as texture.c uploads an array's ASTC levels
+   (vk_astc_upload_layers): the layers' blocks one after another, as a volume's slices */
+static int g_batch_layers;
+static void upload_layers(Surf* t, u8** blocks, u32 w, u32 h, u32 layers, u32 levels, u32 bw, u32 bh) {
+    for (u32 l = 0; l < levels; l++) {
+        u32 lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1, nx = (lw + bw - 1) / bw, ny = (lh + bh - 1) / bh;
+        size_t one = (size_t)nx * ny * 16;
+        u8* all = malloc(one * layers);
+        for (u32 layer = 0; layer < layers; layer++) memcpy(all + one * layer, blocks[layer * levels + l], one);
+        Level lv = {all, nx, ny, NULL, 2, 0};
+        if (!vk_astc_upload_layers(vk_cmd(), t, lw, lh, l, 0, layers, level_rows, &lv, NULL))
+            fatal("layers upload failed\n");
+        free(all);
+    }
+}
+
 static int g_bl_source; /* run's blocks come block linear */
 
 static void barrier(VkImage img, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src, VkImageLayout from,
@@ -354,10 +417,13 @@ static void run(u32 bw, u32 bh, int srgb, u32 w, u32 h, u32 depth, u32 layers, u
                             memcpy(bl + ref_bl(x * 16, y, z, lv.nx * 16, lv.ny, lv.bh, lv.bd),
                                    b + (((size_t)z * lv.ny + y) * lv.nx + x) * 16, 16);
             }
-            if (!vk_astc_upload(vk_cmd(), &t, lw, lh, ld, l, layer, level_rows, &lv)) fatal("upload failed\n");
+            if (!(g_batch_layers && layers > 1 && depth == 1) &&
+                !vk_astc_upload(vk_cmd(), &t, 0, 0, lw, lh, ld, l, layer, level_rows, &lv, NULL))
+                fatal("upload failed\n");
             free(bl); /* copied into staging already */
             bytes += (size_t)lw * lh * ld * 4;
         }
+    if (g_batch_layers && layers > 1 && depth == 1) upload_layers(&t, blocks, w, h, layers, levels, bw, bh);
     if (grow) {
         VkBuffer ignored;
         u64 off;
@@ -408,7 +474,7 @@ static void both_modes(u32 bw, u32 bh) {
     free(srgb);
 }
 
-/* uploads random blocks into a BC7 image, as texture.c does where the GPU samples BCn but not ASTC (astc_bc), and
+/* uploads random blocks into a BC7 image, as texture.c does where the GPU samples BCn but not ASTC (astc_mode=0), and
    compares each level's blocks with the CPU decoder's texels encoded by the same encoder run on the CPU
    (tests/glsl/bc7_cpu.cpp): the strips that start on whole 4x4 blocks, the second dispatch and the copy of the
    blocks, byte for byte */
@@ -442,8 +508,11 @@ static void run_bc7(u32 bw, u32 bh, int srgb, u32 w, u32 h, u32 depth, u32 layer
             u32 lw = w >> l ? w >> l : 1, lh = h >> l ? h >> l : 1, ld = depth >> l ? depth >> l : 1;
             u8* b = blocks[layer * levels + l] = blocks_new(lw, lh, ld, bw, bh);
             Level lv = {b, (lw + bw - 1) / bw, (lh + bh - 1) / bh, NULL, 2, ld > 1};
-            if (!vk_astc_upload(vk_cmd(), &t, lw, lh, ld, l, layer, level_rows, &lv)) fatal("BC7 upload failed\n");
+            if (!(g_batch_layers && layers > 1 && depth == 1) &&
+                !vk_astc_upload(vk_cmd(), &t, 0, 0, lw, lh, ld, l, layer, level_rows, &lv, NULL))
+                fatal("BC7 upload failed\n");
         }
+    if (g_batch_layers && layers > 1 && depth == 1) upload_layers(&t, blocks, w, h, layers, levels, bw, bh);
     barrier(t.img, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     for (u32 layer = 0; layer < layers; layer++)
@@ -464,7 +533,7 @@ static void run_bc7(u32 bw, u32 bh, int srgb, u32 w, u32 h, u32 depth, u32 layer
             for (u32 z = 0; z < ld; z++)
                 astc_decode_image(blocks[layer * levels + l] + (size_t)z * nx * ny * 16, lw, lh, bw, bh,
                                   texels + (size_t)z * lw * lh * 4, srgb);
-            bc7_encode_cpu(texels, lw, lh, ld, expected);
+            bc7_encode_cpu_build(vk_bc7_build(lw, lh, ld), texels, lw, lh, ld, expected); /* the level's build */
             for (u64 i = 0; i < size; i++)
                 if (actual[i] != expected[i])
                     fatal("ASTC as BC7 %ux%u srgb=%d %ux%ux%u level %u layer %u: byte %llu (block %llu) expected %u "
@@ -480,6 +549,636 @@ static void run_bc7(u32 bw, u32 bh, int srgb, u32 w, u32 h, u32 depth, u32 layer
     printf("PASS ASTC as BC7 %ux%u srgb=%d image=%ux%ux%u layers=%u mips=%u\n", bw, bh, srgb, w, h, depth, layers,
            levels);
     fflush(stdout);
+}
+
+typedef struct {
+    Level level;
+    u32 calls, changes, begun;
+    u64 first_submit;
+} UploadWaitSource;
+static int upload_wait_rows(void* ctx, VkCommandBuffer* pcb, u32 z, u32 nz, u32 y, u32 n,
+                            VkBuffer* buf, u64* off) {
+    UploadWaitSource* source = ctx;
+    /* This callback deliberately does not repair its command buffer. The upload must pass a live one after
+       its own wait, even when the source callback has no reason to acquire another recording. */
+    if (*pcb != vk_cmd()) fatal("BC7 upload wait: rows received a submitted command buffer\n");
+    u32 begun = vk_cb_begun();
+    if (!source->calls) source->first_submit = vk_submit_number();
+    else if (source->begun != begun) source->changes++;
+    source->begun = begun;
+    source->calls++;
+    return level_rows(&source->level, pcb, z, nz, y, n, buf, off);
+}
+/* 262656 BC7 blocks: one strip reaches a 256Ki-block threshold (bc7_queue=256) with the default 16MiB scratch, then
+   another strip must record into a new command buffer. Constant blocks keep the GPU encoder's first fit exact;
+   the final block row has a different color, so a missing continuation cannot pass the output comparison. */
+static int upload_wait_case(int retire) {
+    const u32 w = retire ? 1024 : 2048, h = retire ? 1024 : 2052, nx = w / 4, ny = h / 4;
+    g_settings.bc7_queue = 256; /* the threshold this case crosses, whatever Auto gives this GPU */
+    VkImageFormatProperties props;
+    if (!g_vk.feat.textureCompressionBC ||
+        vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, VK_FORMAT_BC7_UNORM_BLOCK, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            0, &props) != VK_SUCCESS || props.maxExtent.width < w || props.maxExtent.height < h) {
+        puts("SKIP BC7 upload wait: the device has no suitable BC7 image");
+        return 77;
+    }
+    Surf t = {.w = w, .h = h, .layers = 1, .levels = 1, .depth3d = 1,
+              .f = {.vk = VK_FORMAT_BC7_UNORM_BLOCK, .bw = 4, .bh = 4}};
+    VkImageCreateInfo image = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D, .format = t.f.vk, .extent = {w, h, 1}, .mipLevels = 1,
+        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    if (!vk_image_create(&image, &t.img, &t.mem)) fatal("BC7 upload wait: cannot create the target image\n");
+    u8* blocks = malloc((size_t)nx * ny * 16);
+    if (!blocks) fatal("BC7 upload wait: no source memory\n");
+    const u8 header[8] = {0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    for (u32 y = 0; y < ny; y++)
+        for (u32 x = 0; x < nx; x++) {
+            u8* block = blocks + ((size_t)y * nx + x) * 16;
+            memcpy(block, header, sizeof header);
+            memset(block + 8, y + 1 == ny ? 255 : 0, 8);
+        }
+    u8 expected[2][16];
+    for (u32 color = 0; color < 2; color++) {
+        u8 texels[64], decoded[64];
+        memset(texels, color ? 255 : 0, sizeof texels);
+        bc7_encode_cpu_build(vk_bc7_build(4, 4, 1), texels, 4, 4, 1, expected[color]);
+        bcn_decode_image(expected[color], 4, 4, BCN_BC7, decoded);
+        if (memcmp(texels, decoded, sizeof texels)) fatal("BC7 upload wait: constant-color reference is not exact\n");
+    }
+    UploadWaitSource source = {.level = {blocks, nx, ny, NULL, 0, 0}};
+    barrier(t.img, VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COPY_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (u32 upload = 0; upload < (retire ? 5u : 1u); upload++) {
+        if (upload)
+            barrier(t.img, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        u64 before = vk_last_submit();
+        if (!vk_astc_upload(vk_cmd(), &t, 0, 0, w, h, 1, 0, 0, upload_wait_rows, &source, NULL))
+            fatal("BC7 upload wait: upload failed\n");
+        /* Each upload is below the limit, but five exceed it together. Every preceding upload is complete:
+           a stale queued-block count would force an extra submission on the fourth one. */
+        if (retire) {
+            if (vk_last_submit() != before) fatal("BC7 completed uploads caused an unnecessary submit at %u\n", upload);
+            vk_finish();
+        }
+    }
+    if (g_texture_pipelines.count != 2 || !g_texture_pipelines.ns)
+        fatal("BC7 upload wait: internal pipeline counters missed creation or counted a reused pipeline\n");
+    if (!retire && (source.calls < 2 || !source.changes || vk_submit_number() <= source.first_submit))
+        fatal("BC7 upload wait: no continuation across a submission (%u calls, %u changes)\n",
+            source.calls, source.changes);
+    barrier(t.img, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    u64 row_bytes = (u64)nx * 16;
+    u32 rows = (u32)((g_vk.alloc_cap < (16ull << 20) ? g_vk.alloc_cap : 16ull << 20) / row_bytes);
+    if (!rows) fatal("BC7 upload wait: the readback cap holds no block row\n");
+    for (u32 y = 0; y < ny; y += rows) {
+        u32 count = ny - y < rows ? ny - y : rows;
+        VkBuffer readback;
+        u8* bytes = vk_readback_buffer(row_bytes * count, &readback);
+        if (!bytes) fatal("BC7 upload wait: no readback memory\n");
+        VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageOffset = {0, (i32)(y * 4), 0}, .imageExtent = {w, count * 4, 1}};
+        rec_CmdCopyImageToBuffer(vk_cmd(), t.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+        vk_finish();
+        vk_readback_ready();
+        for (u32 row = 0; row < count; row++)
+            for (u32 x = 0; x < nx; x++)
+                if (memcmp(bytes + ((size_t)row * nx + x) * 16, expected[y + row + 1 == ny], 16))
+                    fatal("BC7 upload wait: block (%u,%u) differs\n", x, y + row);
+    }
+    free(blocks);
+    vk_image_destroy(t.img, t.mem);
+    if (errors) fatal("BC7 upload wait: %u validation errors\n", errors);
+    printf("PASS BC7 upload %s: %u strips, %u command-buffer changes, %u exact blocks\n",
+        retire ? "retire" : "wait", source.calls, source.changes, nx * ny);
+    return 0;
+}
+
+/* A region of a level uploaded again over its whole upload, as texture.c loads the blocks of the pages that changed:
+   rnx by rny new blocks at block (rx, ry) of a w x h level, its sides on 4x4 blocks of a BC7 image or at the level's
+   edges. The image is then the CPU decoder's (and the encoder's, for BC7) of all the level's blocks as they are now,
+   byte for byte: the BC7 blocks at the region's sides take the texels of the blocks beside it as the whole upload's
+   do. A BC7 region whose side isn't on 4x4 blocks is refused (0), the image left as it was */
+static void run_region(u32 bw, u32 bh, int bc7, u32 w, u32 h, u32 rx, u32 ry, u32 rnx, u32 rny) {
+    const VkFormat format = bc7 ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
+    if (bc7 && !g_vk.feat.textureCompressionBC) {
+        printf("SKIP ASTC region %ux%u as BC7: the device has no BC7 images\n", bw, bh);
+        return;
+    }
+    Surf t = {.w = w, .h = h, .layers = 1, .levels = 1, .depth3d = 1, .f = {.vk = format, .bw = bw, .bh = bh}};
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = VK_IMAGE_TYPE_2D,
+                            .format = format,
+                            .extent = {w, h, 1},
+                            .mipLevels = 1,
+                            .arrayLayers = 1,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    if (!vk_image_create(&ii, &t.img, &t.mem)) fatal("cannot create a %ux%u image\n", w, h);
+    barrier(t.img, VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const u32 nx = (w + bw - 1) / bw, ny = (h + bh - 1) / bh, x0 = rx * bw, y0 = ry * bh;
+    const u32 rw = rnx * bw < w - x0 ? rnx * bw : w - x0, rh = rny * bh < h - y0 ? rny * bh : h - y0;
+    u8* b = blocks_new(w, h, 1, bw, bh);
+    Level lv = {b, nx, ny, NULL, 2, 0};
+    if (!vk_astc_upload(vk_cmd(), &t, 0, 0, w, h, 1, 0, 0, level_rows, &lv, NULL)) fatal("upload failed\n");
+    u8* fresh = blocks_new(rnx * bw, rny * bh, 1, bw, bh);
+    Level rv = {fresh, rnx, rny, NULL, 2, 0};
+    barrier(t.img, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    int aligned = !bc7 || (x0 % 4 == 0 && y0 % 4 == 0);
+    if (vk_astc_upload(vk_cmd(), &t, x0, y0, rw, rh, 1, 0, 0, level_rows, &rv, NULL) != aligned)
+        fatal("ASTC region %ux%u at block (%u, %u): the upload %s\n", bw, bh, rx, ry,
+              aligned ? "was refused" : "of a region off 4x4 blocks went through");
+    if (aligned)
+        for (u32 y = 0; y < rny && ry + y < ny; y++)
+            memcpy(b + ((size_t)(ry + y) * nx + rx) * 16, fresh + (size_t)y * rnx * 16,
+                   (size_t)(rnx < nx - rx ? rnx : nx - rx) * 16);
+    barrier(t.img, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    u64 size = bc7 ? (u64)((w + 3) / 4) * ((h + 3) / 4) * 16 : (u64)w * h * 4;
+    VkBuffer readback;
+    u8* actual = vk_readback_buffer(size, &readback);
+    if (!actual) fatal("no readback buffer of %llu bytes\n", (unsigned long long)size);
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+    rec_CmdCopyImageToBuffer(vk_cmd(), t.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+    vk_finish();
+    vk_readback_ready();
+    u8* texels = malloc((size_t)w * h * 4);
+    u8* expected = bc7 ? malloc(size) : texels;
+    astc_decode_image(b, w, h, bw, bh, texels, 0);
+    if (bc7) bc7_encode_cpu_build(vk_bc7_build(w, h, 1), texels, w, h, 1, expected);
+    for (u64 i = 0; i < size; i++)
+        if (actual[i] != expected[i])
+            fatal("ASTC region %ux%u%s of %ux%u at block (%u, %u), %ux%u blocks: byte %llu expected %u got %u\n", bw,
+                  bh, bc7 ? " as BC7" : "", w, h, rx, ry, rnx, rny, (unsigned long long)i, expected[i], actual[i]);
+    if (bc7) free(expected);
+    free(texels);
+    free(fresh);
+    free(b);
+    vk_image_destroy(t.img, t.mem);
+    printf("PASS ASTC region %ux%u%s of %ux%u: %ux%u blocks at block (%u, %u) %s\n", bw, bh, bc7 ? " as BC7" : "", w, h,
+           rnx, rny, rx, ry, aligned ? "as a whole upload makes them" : "refused, off 4x4 blocks");
+    fflush(stdout);
+}
+
+/* --bench [file.astc]: one w x h level of ASTC blocks uploaded into an RGBA8 image and into a BC7 one, as texture.c
+   does for Exact and BC7, each runs times: the time from the upload's start to the GPU's end of it, the texels and the
+   BC7 blocks a second. The blocks are random 8x8 ones, or a file's (astcenc's .astc) repeated over the level: random
+   blocks have every block mode, many partitions and HDR errors, where a game's textures are mostly void extents and
+   one partition, and the encoder's time depends on what it encodes */
+typedef struct {
+    const char* name; /* NULL: random 8x8 blocks */
+    u32 bw, bh;       /* the footprint */
+} BenchSource;
+static u8* bench_blocks(BenchSource* src, u32 w, u32 h) {
+    if (!src->name) return blocks_new(w, h, 1, src->bw = 8, src->bh = 8);
+    FILE* f = fopen(src->name, "rb");
+    u8 hdr[16];
+    if (!f || fread(hdr, 1, 16, f) != 16) fatal("cannot read the header of %s\n", src->name);
+    const u32 sw = hdr[7] | hdr[8] << 8 | hdr[9] << 16, sh = hdr[10] | hdr[11] << 8 | hdr[12] << 16;
+    if (hdr[4] < 4 || hdr[4] > 12 || hdr[5] < 4 || hdr[5] > 12 || !sw || !sh)
+        fatal("%s: a %ux%u footprint over %ux%u texels, not a 2D LDR .astc of 4x4 to 12x12\n", src->name, hdr[4],
+              hdr[5], sw, sh);
+    const u32 snx = (sw + hdr[4] - 1) / hdr[4], sny = (sh + hdr[5] - 1) / hdr[5];
+    u8* file = malloc((size_t)snx * sny * 16);
+    if (!file || fread(file, 16, (size_t)snx * sny, f) != (size_t)snx * sny)
+        fatal("%s holds fewer than its %u blocks\n", src->name, snx * sny);
+    fclose(f);
+    src->bw = hdr[4];
+    src->bh = hdr[5];
+    const u32 nx = (w + src->bw - 1) / src->bw, ny = (h + src->bh - 1) / src->bh;
+    u8* b = malloc((size_t)nx * ny * 16);
+    if (!b) fatal("no memory for %ux%u blocks\n", nx, ny);
+    for (u32 y = 0; y < ny; y++)
+        for (u32 x = 0; x < nx; x++)
+            memcpy(b + ((size_t)y * nx + x) * 16, file + ((size_t)(y % sny) * snx + x % snx) * 16, 16);
+    free(file);
+    return b;
+}
+static void bench(u32 w, u32 h, int runs, BenchSource src) {
+    const VkFormat formats[2] = {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_BC7_SRGB_BLOCK};
+    u8* b = bench_blocks(&src, w, h);
+    for (int fi = 0; fi < 2; fi++) {
+        if (fi && !g_vk.feat.textureCompressionBC) {
+            puts("BENCH BC7: the device samples no BCn");
+            continue;
+        }
+        Surf t = {.w = w,
+                  .h = h,
+                  .layers = 1,
+                  .levels = 1,
+                  .depth3d = 1,
+                  .f = {.vk = formats[fi], .bw = src.bw, .bh = src.bh}};
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                .imageType = VK_IMAGE_TYPE_2D,
+                                .format = formats[fi],
+                                .extent = {w, h, 1},
+                                .mipLevels = 1,
+                                .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+        if (!vk_image_create(&ii, &t.img, &t.mem)) fatal("cannot create a %ux%u bench image\n", w, h);
+        if (t.mem) {
+            VmaAllocationInfo allocation;
+            vmaGetAllocationInfo(g_vk.vma, t.mem, &allocation);
+            printf("BENCH memory %s %ux%u: %llu bytes\n", fi ? "BC7" : "RGBA8", w, h,
+                   (unsigned long long)allocation.size);
+        } else {
+            VkMemoryRequirements requirements;
+            vkGetImageMemoryRequirements(g_vk.dev, t.img, &requirements);
+            printf("BENCH memory %s %ux%u: %llu bytes required across pieces\n", fi ? "BC7" : "RGBA8", w, h,
+                   (unsigned long long)requirements.size);
+        }
+        barrier(t.img, VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vk_finish();
+        for (int r = 0; r < runs; r++) {
+            Level lv = {b, (w + src.bw - 1) / src.bw, (h + src.bh - 1) / src.bh, NULL, 2, 0};
+            u64 count = g_texture_pipelines.count, pipeline_ns = g_texture_pipelines.ns;
+            u64 t0 = plat_ns();
+            if (!vk_astc_upload(vk_cmd(), &t, 0, 0, w, h, 1, 0, 0, level_rows, &lv, NULL))
+                fatal("bench upload failed\n");
+            vk_finish();
+            double s = (plat_ns() - t0) / 1e9;
+            printf("BENCH ASTC %ux%u as %s %ux%u (BC7 build %u): %.1f ms, %.0f Mtexels/s, %.2f M BC7 blocks/s, %llu "
+                   "internal pipelines (%.1f ms)\n",
+                   src.bw, src.bh, fi ? "BC7" : "RGBA8", w, h, vk_bc7_build(w, h, 1), s * 1e3, (double)w * h / s / 1e6,
+                   (double)((w + 3) / 4) * ((h + 3) / 4) / s / 1e6,
+                   (unsigned long long)(g_texture_pipelines.count - count),
+                   (double)(g_texture_pipelines.ns - pipeline_ns) / 1e6);
+            fflush(stdout);
+        }
+        vk_image_destroy(t.img, t.mem);
+    }
+    free(b);
+}
+
+/* the cache file, this process's own: ctest runs the astc_vulkan entries at once in one directory (--parallel 4 on
+   the CI), and one run's remove or lock took another's file */
+static const char* cache_path(void) {
+    static char path[64];
+#if defined(_WIN32)
+    if (!path[0]) snprintf(path, sizeof path, "astc_vulkan_test.%u.vkbc7", (unsigned)_getpid());
+#else
+    if (!path[0]) snprintf(path, sizeof path, "astc_vulkan_test.%u.vkbc7", (unsigned)getpid());
+#endif
+    return path;
+}
+#define CACHE_PATH cache_path()
+/* The BC7 cache (vk/bc7_cache.c through vk_astc_upload's content): one level of random blocks, all its layers or
+   slices at once, uploaded into a new BC7 image each time and read back whole. The first upload encodes, and its blocks
+   go into the cache when its submission is done; the second, and a third after the cache's file is opened again as a
+   later run does, encode nothing and come out byte for byte as the first; other blocks miss */
+typedef struct {
+    u32 bw, bh, srgb, w, h, depth, layers;
+} CacheCase;
+/* the level's blocks uploaded into a new image with the cache's key made of them, its blocks read back (the caller
+   frees them); NULL when the device has no such image or the cache doesn't take the level. *took: the time the upload
+   took, ns. drain: the background encodes run to their end first, while the image lives (they copy their pieces into
+   it) */
+static u8* cache_upload(const CacheCase* c, const u8* blocks, u64* took, int drain) {
+    const VkFormat format = c->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+    VkImageFormatProperties props;
+    const u32 slices = c->depth * c->layers, nx = (c->w + c->bw - 1) / c->bw, ny = (c->h + c->bh - 1) / c->bh;
+    if (!g_vk.feat.textureCompressionBC || !(vk_astc_cached(c->w, c->h, slices) || vk_astc_quick(c->w, c->h, slices)) ||
+        vkGetPhysicalDeviceImageFormatProperties(
+            g_vk.phys, format, c->depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &props) != VK_SUCCESS)
+        return NULL;
+    Surf t = {.w = c->w,
+              .h = c->h,
+              .layers = c->layers,
+              .levels = 1,
+              .depth3d = c->depth,
+              .type = c->depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
+              .f = {.vk = format, .bw = c->bw, .bh = c->bh}};
+    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                            .imageType = c->depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
+                            .format = format,
+                            .extent = {c->w, c->h, c->depth},
+                            .mipLevels = 1,
+                            .arrayLayers = c->layers,
+                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+    if (!vk_image_create(&ii, &t.img, &t.mem)) fatal("cannot create a %ux%ux%u BC7 image\n", c->w, c->h, c->depth);
+    barrier(t.img, VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COPY_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    /* the key as texture.c makes it: its layout's words, then its bytes */
+    const u32 layout[8] = {0, nx * 16, nx * 16, ny, 0, 0, 0, c->layers};
+    u64 content[2] = {0, 0};
+    vk_bc7_content(content, layout, sizeof layout);
+    vk_bc7_content(content, blocks, (u64)nx * ny * slices * 16);
+    const u64 size = (u64)((c->w + 3) / 4) * ((c->h + 3) / 4) * 16 * slices;
+    /* blocks of noise first: an image whose memory an earlier one of the same bytes had shows what is not written */
+    VkBuffer noise_buf;
+    u64 noise_at;
+    u8* noise = vk_stage(size, 16, &noise_buf, &noise_at);
+    if (!noise) fatal("no staging for %llu bytes\n", (unsigned long long)size);
+    for (u64 i = 0; i < size; i += 4) {
+        u32 r = random_word();
+        memcpy(noise + i, &r, 4);
+    }
+    VkBufferImageCopy fill = {.bufferOffset = noise_at,
+                              .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, c->layers},
+                              .imageExtent = {c->w, c->h, c->depth}};
+    rec_CmdCopyBufferToImage(vk_cmd(), noise_buf, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &fill);
+    barrier(t.img, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    Level lv = {blocks, nx, ny, NULL, 2, 0};
+    t.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; /* as the barriers above left it, for vk_surf_use */
+    t.stage = VK_PIPELINE_STAGE_2_COPY_BIT;
+    t.access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    u64 t0 = plat_ns();
+    int ok = c->layers > 1 ? vk_astc_upload_layers(vk_cmd(), &t, c->w, c->h, 0, 0, c->layers, level_rows, &lv, content)
+                           : vk_astc_upload(vk_cmd(), &t, 0, 0, c->w, c->h, c->depth, 0, 0, level_rows, &lv, content);
+    if (!ok) fatal("cached upload failed\n");
+    *took = plat_ns() - t0;
+    if (drain) vk_astc_background_drain();
+    vk_astc_forget(&t, ~0u); /* the image goes */
+    barrier(t.img, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBuffer readback;
+    u8* actual = vk_readback_buffer(size, &readback);
+    if (!actual) fatal("no readback buffer of %llu bytes\n", (unsigned long long)size);
+    VkBufferImageCopy copy = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, c->layers},
+                              .imageExtent = {c->w, c->h, c->depth}};
+    rec_CmdCopyImageToBuffer(vk_cmd(), t.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+    vk_finish();
+    vk_readback_ready();
+    u8* got = malloc((size_t)size);
+    if (!got) fatal("no memory for %llu bytes\n", (unsigned long long)size);
+    memcpy(got, actual, (size_t)size);
+    vk_image_destroy(t.img, t.mem);
+    return got;
+}
+/* levels uploaded as BC7 so far, and those of them the cache gave */
+static void bc7_counts(u64* levels, u64* hits) {
+    u64 bytes, rgba8;
+    vk_astc_stats(levels, hits, &bytes, &rgba8);
+}
+static void cache_case(const CacheCase* c) {
+    const u32 slices = c->depth * c->layers;
+    u8* blocks = blocks_new(c->w, c->h, slices, c->bw, c->bh);
+    u64 levels, hits, levels2, hits2, took, stored, stored2, reads, restarts, bytes, encodes = vk_astc_dispatches();
+    bc7_counts(&levels, &hits);
+    vk_bc7_cache_stats(&reads, &stored, &restarts, &bytes);
+    u8* first = cache_upload(c, blocks, &took, 0);
+    if (!first) {
+        printf("SKIP the BC7 cache %ux%u image=%ux%ux%u: the device has no such BC7 image, or the cache does not take "
+               "the level\n",
+               c->bw, c->bh, c->w, c->h, c->depth);
+        free(blocks);
+        return;
+    }
+    bc7_counts(&levels2, &hits2);
+    vk_bc7_cache_stats(&reads, &stored2, &restarts, &bytes);
+    if (levels2 != levels + 1 || hits2 != hits || stored2 != stored + 1 || vk_astc_dispatches() == encodes)
+        fatal("the BC7 cache %ux%u %ux%ux%u: the first upload took %llu levels, %llu hits, %llu stored, %llu encoder "
+              "dispatches\n",
+              c->bw, c->bh, c->w, c->h, slices, (unsigned long long)(levels2 - levels),
+              (unsigned long long)(hits2 - hits), (unsigned long long)(stored2 - stored),
+              (unsigned long long)(vk_astc_dispatches() - encodes));
+    for (int run = 0; run < 2; run++) {
+        if (run) vk_astc_cache_open(CACHE_PATH); /* a later run's */
+        encodes = vk_astc_dispatches();
+        u8* again = cache_upload(c, blocks, &took, 0);
+        bc7_counts(&levels, &hits);
+        if (!again || levels != levels2 + 1 || hits != hits2 + 1 || vk_astc_dispatches() != encodes)
+            fatal("the BC7 cache %ux%u %ux%ux%u: upload %d took %llu levels, %llu hits, %llu encoder dispatches\n",
+                  c->bw, c->bh, c->w, c->h, slices, run + 2, (unsigned long long)(levels - levels2),
+                  (unsigned long long)(hits - hits2), (unsigned long long)(vk_astc_dispatches() - encodes));
+        const u64 size = (u64)((c->w + 3) / 4) * ((c->h + 3) / 4) * 16 * slices;
+        for (u64 i = 0; i < size; i++)
+            if (again[i] != first[i])
+                fatal("the BC7 cache %ux%u %ux%ux%u: upload %d's byte %llu is %u, the encode's %u\n", c->bw, c->bh,
+                      c->w, c->h, slices, run + 2, (unsigned long long)i, again[i], first[i]);
+        free(again);
+        levels2 = levels, hits2 = hits;
+    }
+    /* another block: another key, encoded */
+    blocks[16 * (slices > 1 ? 1 : 0) + 5] ^= 0x40;
+    free(cache_upload(c, blocks, &took, 0));
+    bc7_counts(&levels, &hits);
+    if (levels != levels2 + 1 || hits != hits2)
+        fatal("the BC7 cache %ux%u %ux%ux%u: other blocks hit\n", c->bw, c->bh, c->w, c->h, slices);
+    free(first);
+    free(blocks);
+    printf("PASS the BC7 cache %ux%u srgb=%u image=%ux%ux%u layers=%u: hits copy the encode's blocks, no encode\n",
+           c->bw, c->bh, c->srgb, c->w, c->h, c->depth, c->layers);
+    fflush(stdout);
+}
+/* a burst: more levels encoded in one submission than the 64 captures the slots start with, each its own image, one
+   finish after them all: every one is stored (a game's menus upload hundreds of levels at once) */
+static void cache_burst(void) {
+    enum { N = 100, W = 16, H = 16 };
+    const VkFormat format = VK_FORMAT_BC7_UNORM_BLOCK;
+    if (!g_vk.feat.textureCompressionBC) return;
+    Surf* t = calloc(N, sizeof *t);
+    u64 reads, stored, stored2, restarts, bytes;
+    if (!t) fatal("no memory for %d surfaces\n", N);
+    vk_bc7_cache_stats(&reads, &stored, &restarts, &bytes);
+    for (u32 i = 0; i < N; i++) {
+        t[i] = (Surf){.w = W, .h = H, .layers = 1, .levels = 1, .depth3d = 1, .f = {.vk = format, .bw = 4, .bh = 4}};
+        VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                .imageType = VK_IMAGE_TYPE_2D,
+                                .format = format,
+                                .extent = {W, H, 1},
+                                .mipLevels = 1,
+                                .arrayLayers = 1,
+                                .samples = VK_SAMPLE_COUNT_1_BIT,
+                                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+        if (!vk_image_create(&ii, &t[i].img, &t[i].mem)) fatal("cannot create a %ux%u BC7 image\n", W, H);
+        barrier(t[i].img, VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        u8* blocks = blocks_new(W, H, 1, 4, 4);
+        const u32 layout[8] = {0, W / 4 * 16, W / 4 * 16, H / 4, 0, 0, 0, 1};
+        u64 content[2] = {0, 0};
+        vk_bc7_content(content, layout, sizeof layout);
+        vk_bc7_content(content, blocks, (u64)(W / 4) * (H / 4) * 16);
+        Level lv = {blocks, W / 4, H / 4, NULL, 2, 0};
+        if (!vk_astc_upload(vk_cmd(), &t[i], 0, 0, W, H, 1, 0, 0, level_rows, &lv, content))
+            fatal("burst upload %u failed\n", i);
+        free(blocks);
+    }
+    vk_finish(); /* the captures land once their submission is done */
+    vk_bc7_cache_stats(&reads, &stored2, &restarts, &bytes);
+    for (u32 i = 0; i < N; i++) vk_image_destroy(t[i].img, t[i].mem);
+    free(t);
+    if (stored2 != stored + N)
+        fatal("the BC7 cache: a burst of %d encodes stored %llu\n", N, (unsigned long long)(stored2 - stored));
+    printf("PASS the BC7 cache: a burst of %d encodes in one submission, every one stored\n", N);
+    fflush(stdout);
+}
+static void cache_cases(void) {
+    remove(CACHE_PATH);
+    vk_astc_cache_open(CACHE_PATH);
+    /* strips of 4, 2 and 1 block rows; layers and slices; many strips under --vk_max_allocation_mb=4, and two strips
+       without it (texels past the 16 MiB scratch) */
+    static const CacheCase cases[] = {
+        {6, 6, 0, 97, 61, 1, 1},      {5, 5, 1, 131, 77, 1, 1},     {8, 6, 0, 17, 13, 1, 6},    {4, 4, 1, 61, 37, 9, 1},
+        {10, 5, 0, 2051, 1101, 1, 1}, {10, 5, 1, 4100, 1030, 1, 1}, {8, 8, 1, 2048, 2048, 1, 1}};
+    for (u32 i = 0; i < sizeof cases / sizeof cases[0]; i++) cache_case(&cases[i]);
+    cache_burst();
+    vk_bc7_cache_close();
+    remove(CACHE_PATH);
+}
+
+/* Very large levels (astc_quick_mtexels, 1 megatexel here): the first upload encodes the quick build (mode 6 from one
+   line) and gives the level to the background, which stores its fast build in pieces; the next upload, and one after
+   the cache's file is opened again, copy the pieces, which are the fast build of the whole level byte for byte. The
+   workers on the CPU (astc_background=1) and the GPU (2) store the same bytes. An image kept while the background
+   runs gets its pieces too, and so does one whose hit ran out of time (g_vk_astc_hit_ns 0), loading them. A background stopped after one piece (the GPU's, which makes one at a time) leaves that
+   piece, and the next one makes only the others. Bands of block rows (one of them stepping 3 rows, for 6x6 blocks) and
+   pieces of several layers */
+static void bg_expect(const CacheCase* c, const u8* blocks, u8* quick, u8* fast) {
+    const u32 slices = c->depth * c->layers, nx = (c->w + c->bw - 1) / c->bw, ny = (c->h + c->bh - 1) / c->bh;
+    u8* texels = malloc((size_t)c->w * c->h * slices * 4);
+    for (u32 z = 0; z < slices; z++)
+        astc_decode_image(blocks + (size_t)z * nx * ny * 16, c->w, c->h, c->bw, c->bh,
+                          texels + (size_t)z * c->w * c->h * 4, (int)c->srgb);
+    bc7_encode_cpu_quick(texels, c->w, c->h, slices, quick);
+    bc7_encode_cpu_fast(texels, c->w, c->h, slices, fast);
+    free(texels);
+}
+static void bg_same(const CacheCase* c, int mode, const char* what, const u8* got, const u8* want, u64 size) {
+    for (u64 i = 0; i < size; i++)
+        if (got[i] != want[i])
+            fatal("background %d %ux%u %ux%ux%u: %s's byte %llu (block %llu) is %u, not %u\n", mode, c->bw, c->bh, c->w,
+                  c->h, c->layers, what, (unsigned long long)i, (unsigned long long)(i / 16), got[i], want[i]);
+}
+static void background_case(const CacheCase* c, int mode) {
+    const u32 slices = c->depth * c->layers;
+    const u64 size = (u64)((c->w + 3) / 4) * ((c->h + 3) / 4) * 16 * slices;
+    u8 *blocks = blocks_new(c->w, c->h, slices, c->bw, c->bh), *quick = malloc(size), *fast = malloc(size);
+    u64 took;
+    VkAstcBackground b0, b;
+    remove(CACHE_PATH);
+    vk_astc_cache_open(CACHE_PATH);
+    g_settings.astc_quick_mtexels = 1;
+    g_settings.astc_background = mode;
+    bg_expect(c, blocks, quick, fast);
+    vk_astc_background_stats(&b0);
+    u8* got = cache_upload(c, blocks, &took, 0);
+    if (!got) {
+        printf("SKIP the background %d %ux%u image=%ux%ux%u: the device has no such BC7 image\n", mode, c->bw, c->bh,
+               c->w, c->h, slices);
+        goto out;
+    }
+    bg_same(c, mode, "the quick encode", got, quick, size);
+    free(got);
+    vk_astc_background_stats(&b);
+    if (b.quick != b0.quick + 1 || b.made != b0.made + 1 || b.hits != b0.hits)
+        fatal("background %d: the first upload was %llu quick, %llu to the background, %llu hits\n", mode,
+              (unsigned long long)(b.quick - b0.quick), (unsigned long long)(b.made - b0.made),
+              (unsigned long long)(b.hits - b0.hits));
+    vk_astc_background_drain();
+    vk_astc_background_stats(&b);
+    const u64 pieces = b.stored - b0.stored;
+    if (b.finished != b0.finished + 1 || b.pending || !pieces || (mode == 2) != (b.gpu_pieces > b0.gpu_pieces))
+        fatal("background %d: %llu finished, %llu pending, %llu pieces stored, %llu by the GPU\n", mode,
+              (unsigned long long)(b.finished - b0.finished), (unsigned long long)b.pending, (unsigned long long)pieces,
+              (unsigned long long)(b.gpu_pieces - b0.gpu_pieces));
+    for (int run = 0; run < 2; run++) {
+        if (run) vk_astc_cache_open(CACHE_PATH); /* a later run's */
+        vk_astc_background_stats(&b0);
+        got = cache_upload(c, blocks, &took, 0);
+        vk_astc_background_stats(&b);
+        if (b.hits != b0.hits + 1 || b.quick != b0.quick || b.made != b0.made)
+            fatal("background %d: upload %d of the stored level encoded\n", mode, run + 2);
+        bg_same(c, mode, run ? "the hit after reopening" : "the hit", got, fast, size);
+        free(got);
+    }
+    /* a hit out of time (a slow disk): encoded quickly, and the pieces load into the image after it */
+    g_vk_astc_hit_ns = 0;
+    vk_astc_background_stats(&b0);
+    got = cache_upload(c, blocks, &took, 1);
+    vk_astc_background_stats(&b);
+    g_vk_astc_hit_ns = ~0ull;
+    if (b.quick != b0.quick + 1 || b.hits != b0.hits || b.stored != b0.stored || b.loaded != b0.loaded + pieces)
+        fatal("background %d: a hit out of time was %llu quick, %llu hits, %llu pieces stored, %llu loaded\n", mode,
+              (unsigned long long)(b.quick - b0.quick), (unsigned long long)(b.hits - b0.hits),
+              (unsigned long long)(b.stored - b0.stored), (unsigned long long)(b.loaded - b0.loaded));
+    bg_same(c, mode, "the image the pieces loaded into", got, fast, size);
+    free(got);
+    /* another level, its image alive until the background is done: the pieces go into it as they come */
+    blocks[9] ^= 0x20;
+    bg_expect(c, blocks, quick, fast);
+    got = cache_upload(c, blocks, &took, 1);
+    bg_same(c, mode, "the image the background wrote into", got, fast, size);
+    free(got);
+    if (mode == 2) {
+        blocks[5] ^= 0x40; /* another level */
+        bg_expect(c, blocks, quick, fast);
+        vk_astc_background_stats(&b0);
+        free(cache_upload(c, blocks, &took, 0));
+        vk_finish();
+        vk_astc_background(); /* the snapshot is whole: the first piece goes to the GPU */
+        vk_finish();
+        g_settings.astc_background = 0;
+        vk_astc_background(); /* it is stored, and the level is dropped */
+        vk_astc_background_stats(&b);
+        if (b.stored != b0.stored + 1 || b.pending || b.finished != b0.finished)
+            fatal("background stopped after a piece: %llu stored, %llu pending\n",
+                  (unsigned long long)(b.stored - b0.stored), (unsigned long long)b.pending);
+        g_settings.astc_background = 2;
+        free(cache_upload(c, blocks, &took, 0));
+        vk_astc_background_drain();
+        vk_astc_background_stats(&b);
+        if (b.stored != b0.stored + pieces || b.finished != b0.finished + 1)
+            fatal("background after a stop: %llu pieces stored of %llu\n", (unsigned long long)(b.stored - b0.stored),
+                  (unsigned long long)pieces);
+        got = cache_upload(c, blocks, &took, 0);
+        bg_same(c, mode, "the hit after a stop", got, fast, size);
+        free(got);
+    }
+    printf("PASS the background %s %ux%u srgb=%u image=%ux%u layers=%u: the quick build first, then the fast build "
+           "from the cache in %llu pieces\n",
+           mode == 1 ? "CPU" : "GPU", c->bw, c->bh, c->srgb, c->w, c->h, c->layers, (unsigned long long)pieces);
+    fflush(stdout);
+out:
+    g_settings.astc_quick_mtexels = 0;
+    g_settings.astc_background = 0;
+    vk_bc7_cache_close();
+    remove(CACHE_PATH);
+    free(blocks);
+    free(quick);
+    free(fast);
+}
+static void background_cases(void) {
+    g_vk_astc_hit_ns = ~0ull; /* the test's frame never ends, so its hits' time adds up: unbounded but where 0 */
+    static const CacheCase cases[] = {
+        {4, 4, 0, 1030, 1030, 1, 1}, {6, 6, 1, 1540, 700, 1, 1}, {4, 4, 1, 260, 260, 1, 16}};
+    for (u32 i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        for (int mode = 1; mode <= 2; mode++) background_case(&cases[i], mode);
+}
+
+/* --bench: the BC7 cache's costs for one w x h level of random 8x8 blocks: an encode with its blocks read back and
+   stored, then hits, from the upload's start to the GPU's end and a readback */
+static void bench_cache(u32 w, u32 h, int runs) {
+    if (!g_vk.feat.textureCompressionBC) return;
+    remove(CACHE_PATH);
+    vk_astc_cache_open(CACHE_PATH);
+    const CacheCase c = {8, 8, 1, w, h, 1, 1};
+    u8* blocks = blocks_new(w, h, 1, 8, 8);
+    for (int r = 0; r <= runs; r++) {
+        u64 took, t0 = plat_ns();
+        free(cache_upload(&c, blocks, &took, 0));
+        printf("BENCH BC7 cache %ux%u %s: the upload %.2f ms on the CPU, %.1f ms to the GPU's end and a readback\n", w,
+               h, r ? "hit" : "encode and store", took / 1e6, (plat_ns() - t0) / 1e6);
+        fflush(stdout);
+    }
+    free(blocks);
+    vk_bc7_cache_close();
+    remove(CACHE_PATH);
 }
 
 /* block linear bytes deswizzled and swizzled on the GPU (vk/blocklinear.c), compared with ref_bl: a surface of
@@ -571,7 +1270,7 @@ static void bl_case(u32 row_bytes, u32 h, u32 d, u32 bh, u32 bd, u32 band, int b
     /* landed over guest memory: the surface's bytes and nothing else */
     u8* landed = malloc(hi);
     memcpy(landed, guest, hi);
-    bl_land(landed, out, row_bytes, h, d, bh, bd, 0);
+    bl_land(landed, out, row_bytes, h, d, bh, bd);
     memset(moved, 0, hi);
     for (u32 z = 0; z < d; z++)
         for (u32 y = 0; y < h; y++)
@@ -834,12 +1533,32 @@ static void bc_native_case(void) {
 }
 
 int main(int argc, char** argv) {
-    int large = 0;
+    int large = 0, upload_wait = 0;
+    BenchSource bench_src = {NULL, 8, 8};
     /* --vk_max_allocation_mb=N as the runtime takes it (ctest's astc_vulkan_pieces: 4), and --large */
     for (int i = 1; i < argc; i++)
         if (!strncmp(argv[i], "--vk_max_allocation_mb=", 23)) g_settings.vulkan_allocation_cap = atoi(argv[i] + 23);
         else if (!strcmp(argv[i], "--large")) large = 1;
+        else if (!strcmp(argv[i], "--bench")) {
+            large = 2;
+            if (i + 1 < argc && argv[i + 1][0] != '-') bench_src.name = argv[++i];
+        } else if (!strcmp(argv[i], "--upload-wait"))
+            upload_wait = 1;
+        else if (!strcmp(argv[i], "--upload-retire"))
+            upload_wait = 2;
     init();
+    /* every level as before (the fast build, the cache's whole levels): background_cases turns the quick encode on */
+    g_settings.astc_quick_mtexels = 0;
+    g_settings.astc_background = 0;
+    if (upload_wait) return upload_wait_case(upload_wait == 2);
+    if (large == 2) {
+        bench(4096, 4096, 5, bench_src);
+        bench(2040, 2040, 5, bench_src);
+        bench_cache(4096, 4096, 3);
+        bench_cache(2040, 2040, 3);
+        bench_cache(256, 256, 3);
+        return 0;
+    }
     if (large) {
         /* 512 MiB each once decoded, as some games' textures are: a square 2D one (11584 is a multiple of 4 and 8)
            and a cube of slices, both past the 256 MiB allocation cap, so their memory is in pieces where the device
@@ -901,6 +1620,35 @@ int main(int argc, char** argv) {
     run_bc7(12, 12, 1, 97, 61, 1, 1, 1);
     run_bc7(6, 6, 0, 61, 37, 9, 1, 1);
     run_bc7(5, 5, 0, 2051, 1101, 1, 1, 1);
+    /* every level takes the fast build, the largest mode 6 alone (vk_bc7_build): the levels above held to it */
+    if (vk_bc7_build(4, 4, 1) != 1 || vk_bc7_build(2040, 2040, 1) != 1 || vk_bc7_build(8191, 8192, 1) != 1 ||
+        vk_bc7_build(8192, 8192, 1) != 2 || vk_bc7_build(512, 512, 256) != 2)
+        fatal("BC7 builds: 4x4 %u, 2040x2040 %u, 8191x8192 %u, 8192x8192 %u, 512x512x256 %u (1 the fast, 2 mode 6)\n",
+              vk_bc7_build(4, 4, 1), vk_bc7_build(2040, 2040, 1), vk_bc7_build(8191, 8192, 1),
+              vk_bc7_build(8192, 8192, 1), vk_bc7_build(512, 512, 256));
+    run_bc7(8, 8, 1, 2048, 2048, 1, 1, 1);
+    /* arrays' layers uploaded a level at a time, all of them at once (texture.c's ASTC arrays, vk_astc_upload_layers):
+       RGBA8 and BC7, strips stepping 1, 2 and 4 block rows */
+    g_batch_layers = 1;
+    run(6, 6, 0, 17, 13, 1, 6, 5, 0, NULL, NULL);
+    run(4, 4, 1, 97, 61, 1, 5, 3, 0, NULL, NULL);
+    run_bc7(6, 6, 0, 17, 13, 1, 6, 5);
+    run_bc7(5, 5, 1, 97, 61, 1, 4, 2);
+    run_bc7(8, 8, 0, 96, 96, 1, 144, 3);
+    g_batch_layers = 0;
+    cache_cases();
+    background_cases();
+    /* a region uploaded again: inside the level, at its right and bottom edges, as BC7 and as RGBA8, footprints that
+       step 1, 2 and 4 blocks to a 4x4 BC7 block, and a BC7 region off those blocks */
+    run_region(4, 4, 1, 97, 61, 2, 1, 3, 2);
+    run_region(5, 5, 1, 97, 61, 4, 4, 8, 4);
+    run_region(5, 5, 1, 97, 61, 16, 12, 4, 4);
+    run_region(6, 6, 1, 97, 61, 2, 2, 4, 2);
+    run_region(10, 6, 1, 97, 61, 2, 2, 2, 4);
+    run_region(12, 12, 1, 97, 61, 1, 1, 2, 1);
+    run_region(8, 8, 1, 2051, 1101, 64, 32, 64, 32);
+    run_region(6, 6, 0, 97, 61, 1, 1, 3, 2);
+    run_region(6, 6, 1, 97, 61, 1, 1, 3, 2);
     /* Multiple scratch chunks, staging-ring retirement, and frame reuse. */
     run(4, 4, 0, 2051, 1055, 1, 1, 1, 1, NULL, NULL);
     run(12, 12, 1, 2051, 1055, 1, 1, 1, 0, NULL, NULL);

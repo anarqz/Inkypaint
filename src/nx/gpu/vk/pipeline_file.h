@@ -2,11 +2,12 @@
    Copyright 2026 the ScarletNX contributors */
 #ifndef SNX_VK_PIPELINE_FILE_H
 #define SNX_VK_PIPELINE_FILE_H
-/* Not in vk.h: the lock below brings host.h, which includes <windows.h> on Windows, whose macros (far, near) break
+/* Not in vk.h: the lock below brings thread.h, which includes <windows.h> on Windows, whose macros (far, near) break
    the renderer's other files */
 #include "common/cpu/aarch64/cpu.h"
-#include "common/filesystem/host.h" /* PMutex */
-#include "nx/runtime/platform/plat.h" /* PFileMap */
+#include "common/platform/file.h"     /* PFileMap */
+#include "common/platform/thread.h"   /* PMutex */
+#include "nx/runtime/platform/plat.h"
 #include "nx/gpu/shader/shader.h"
 #include <stdio.h>
 
@@ -41,29 +42,31 @@
 #define PF_SOURCE  5 /* what the PF_SHADER record right after it was translated from (PfSource) */
 #define PF_UNIT    6 /* records packed together: a PfUnit, then one zstd frame of them, padded to 8 */
 #define PF_ZSHADER 7 /* a shipped file's shader packed alone: PfShader, PfZip, a zstd frame, padded to 8 */
+#define PF_CSPIPE  8 /* a compute pipeline (compute.c): a PfCsPipe and what follows it */
 
 /* PFile.pack: pf_open's file packs its records into units, pf_open_mapped's each shader record alone; 0 for neither */
 #define PF_PACK_UNITS   1
 #define PF_PACK_SHADERS 2
-#define PF_MAX     (256u << 20) /* past this size nothing more is appended */
-#define PF_REC     16           /* a record's header: type, payload bytes, check */
+#define PF_MAX          (256u << 20) /* past this size nothing more is appended */
+#define PF_REC          16           /* a record's header: type, payload bytes, check */
 /* a shader record: this, then ncbr constant buffer reads ({idx, off, ok, v}, VkCbRead's words) and nspv SPIR-V
    words. Everything vk_shader_get keys a shader by and checks a found one with */
-#define PF_SHIPPED 1u /* a PfShader's flags: a program the game ships, translated before a draw asked for it */
+#define PF_SHIPPED      1u /* a PfShader's flags: a program the game ships, translated before a draw asked for it */
 typedef struct {
     u64 hash, qh, qh_a;
     u32 stage, clen, clen_a, ncbr, nspv, flags;
-    u32 mask[20];
+    u32 mask[26];
     ShaderInfo si;
 } PfShader;
 /* a source record: this, then ncbr constant buffer reads ({idx, off, ok, v}), ncode bytes of the program as the
    translator read it (both parts merged, for VertexA and VertexB) and, with PF_SRC_XFB, the ShXfb it was translated
    with. Of a build-independent layout: no ShaderInfo, whose layout the build decides */
 #define PF_SRC_XFB 1u
+#define PF_SRC_TESS_PASS 2u /* six little-endian words describe a generated control program */
 typedef struct {
     u64 hash, qh, qh_a;
     u32 stage, clen, clen_a, ncbr, ncode, flags;
-    u32 mask[20];
+    u32 mask[26];
 } PfSource;
 /* a pipeline record: this, then keylen bytes of the PipeKey with its module handles zeroed. sh: the shaders' record
    numbers (from 1; 0 for none) in the order vs, tcs, tes, gs, fs, and check: those records' checks */
@@ -72,6 +75,17 @@ typedef struct {
     u32 sh[5];
     u32 keylen;
 } PfPipe;
+/* a compute pipeline record: this, then ncbr reads ({idx, off, ok, v}), nkey bytes of compute.c's key of the
+   pipeline's variant (padded to 8) and ncode bytes of its program window (80 zero bytes, then the code). Its program
+   rather than its SPIR-V, so that any build translates it again, and the pipeline is made again before the game asks
+   for it (compute.c's vk_cs_pipe_load). Of a build-independent layout but for the variant's key, whose size is
+   checked */
+typedef struct {
+    u64 key;             /* compute.c's, of the program, its launch parameters and the variant */
+    u32 lx, ly, lz, shm; /* the block's threads, and its shared memory bytes */
+    u32 flow_base;       /* the program's address less 80, which a program of absolute branches is translated at */
+    u32 ncbr, nkey, ncode;
+} PfCsPipe;
 typedef struct {
     u64 module, check; /* module 0: a free slot */
     u32 rec, pad;
@@ -81,14 +95,14 @@ typedef struct {
     FILE* f; /* appended to; NULL once nothing more is (an error, or the file reached max), and pf_open_mapped's file
                 but between pf_unseal and pf_seal */
     char path[1400]; /* f's: what a failed write names, and what pf_seal maps */
-    u64 size; /* the file's bytes */
-    u64 max;  /* past this size nothing more is appended: PF_MAX for 0 */
-    int kept; /* pf_open_mapped's file that is there but couldn't be mapped or rewritten: never appended to */
-    int pack; /* how what is appended is packed, set before the file is opened: PF_PACK_UNITS for pf_open's file,
+    u64 size;        /* the file's bytes */
+    u64 max;         /* past this size nothing more is appended: PF_MAX for 0 */
+    int kept;        /* pf_open_mapped's file that is there but couldn't be mapped or rewritten: never appended to */
+    int pack;        /* how what is appended is packed, set before the file is opened: PF_PACK_UNITS for pf_open's file,
                  PF_PACK_SHADERS for pf_open_mapped's, 0 for none */
-    u64 open; /* pf_open's file with PF_PACK_UNITS: where the open unit's records start, packed once they reach
+    u64 open;        /* pf_open's file with PF_PACK_UNITS: where the open unit's records start, packed once they reach
                  PF_UNIT_BYTES. 0 when nothing is packed into units */
-    PFileMap view; /* pf_open_mapped's: the file as it was mapped, its records read from there */
+    PFileMap view;   /* pf_open_mapped's: the file as it was mapped, its records read from there */
     /* pf_open's files only: the shader records in it, and each module with a record, its number and check, by open
        addressing on the handle (cap a power of two), for pf_pipe */
     u32 nsh;
@@ -108,6 +122,9 @@ typedef struct {
     u64 (*source)(void* ctx, const PfSource* s, const u32* cbr, const u8* code, const ShXfb* xfb);
     void* ctx;
     int rebuild;
+    /* a PF_CSPIPE record, its reads, its variant's key and its program (NULL: such records are skipped). With pf's
+       lock held, except in a rebuild, where it records the pipeline in the new file */
+    void (*cspipe)(void* ctx, const PfCsPipe* c, const u32* cbr, const u8* key, const u8* code);
 } PfLoad;
 /* opens path: the records written there with the same key go to load in their order, and what follows is appended.
    A missing file, or one with another key, is started over, except that one whose key's first guest bytes are the
@@ -123,6 +140,8 @@ u64 pf_shader(PFile* pf, u64 module, const PfShader* s, const u32* cbr, const u3
               const u8* code, const ShXfb* xfb);
 /* a pipeline record with modules (vs, tcs, tes, gs, fs; 0 for none): skipped when one of them has no record */
 void pf_pipe(PFile* pf, const u64 modules[5], const void* key, u32 keylen);
+/* a compute pipeline record (PfCsPipe's), with its reads, its variant's key and its program */
+void pf_cspipe(PFile* pf, const PfCsPipe* c, const u32* cbr, const void* key, const u8* code);
 /* a PF_SCAN record: what was read (shipped_pass.h's SHIP_FILE or SHIP_ALL) and its id */
 void pf_scan(PFile* pf, u64 what, u64 id);
 /* a PF_SHIPREF record for module, which pf_pipe then refers to as it does a shader record */
@@ -144,6 +163,22 @@ void pf_unseal(PFile* pf);
 void pf_close(PFile* pf);
 /* the process's id, for a temporary file of its own: two runs of a game started together would write the same one */
 unsigned pf_pid(void);
+
+/* Each driver keeps a cache of its own (pipeline.c): <dir>/<name>.<tag><ext>, the tag the driver's, so a game run with
+   another driver and then with this one again finds this one's shaders and pipelines. A driver is its ID (VkDriverId),
+   the GPU's vendor and device, and the gpu_driver package it was loaded from (none for the system's), in the letters a
+   file name keeps: d<ID>-<vendor>-<device>[-<package>]. An update of the driver or of ScarletNX keeps the tag, and its
+   file is rebuilt or started over as pf_open says */
+#define PF_TAG 96
+void pf_driver_tag(char* out, size_t n, u32 driver_id, u32 vendor, u32 device, const char* package);
+void pf_driver_path(char* out, size_t n, const char* dir, const char* name, const char* tag, const char* ext);
+/* The file of every driver from before one file each (legacy), copied to path when path is not there: the driver that
+   made it finds its cache there, another starts its file over (pf_open). legacy stays where it is. 1 copied (its bytes
+   in *bytes), 0 nothing to copy (path there, or no legacy), -1 the copy failed (why) */
+int pf_adopt(const char* path, const char* legacy, u64* bytes, char* why, size_t n);
+/* what differs between a file's key (key, len bytes) and want: "name A in the file, B now" for each, "; " between,
+   in out (cut to n), and the count */
+int pf_key_diff(char* out, size_t n, const char* key, size_t len, const char* want);
 void pf_seal(PFile* pf);
 const u8* pf_payload(const PFile* pf, u64 at, u32* len, u64* check, u8** owned);
 

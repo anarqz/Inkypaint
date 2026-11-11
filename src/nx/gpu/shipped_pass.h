@@ -30,6 +30,9 @@ typedef struct {
     /* a line of the walk, for the log, and for the screen when shown (the screen's in a player's words, the log's
        with the stages and the failures) */
     void (*note)(void* ctx, const char* line, int shown);
+    /* the file or segment the walk's pass over them all starts to look in, by its name, and "" once that pass ends:
+       for the screen, which names what the walk is at */
+    void (*at)(void* ctx, const char* name);
 } ShipSink;
 /* how far the walk is (atomics): the files and segments, those it looked at, the programs found (once counted) and
    those handed to the sink */
@@ -47,5 +50,5 @@ void ship_snapshot(void);
 void ship_release(void);
 /* the walk: counted first when count, so programs is known for the progress; else each program handed on as it is
    found. 0 when everything was read, 1 when the sink said stop, -1 when something couldn't be read */
-int ship_walk(const ShipSink* sink, ShipProgress* progress, int count);
+int ship_walk(const ShipSink* sink, ShipProgress* progress, int count, int ounce);
 #endif

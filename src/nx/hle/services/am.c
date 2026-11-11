@@ -22,13 +22,6 @@
 
 #include "hle/services/am.swipc.inc"
 
-#define AM_NO_DATA         RC(128, 2)   /* ResultNoDataInChannel */
-#define AM_NO_MESSAGES     RC(128, 3)   /* ResultNoMessages */
-#define AM_INVALID_OFFSET  RC(128, 503) /* ResultInvalidOffset */
-#define AM_INVALID_STORAGE RC(128, 511) /* ResultInvalidStorageType */
-#define AM_OUT_OF_MEMORY   RC(128, 600)
-#define AM_NO_APPLICATION  RC(128, 37) /* ResultApplicationRecordNotFound: no application, or no program, of the ID */
-
 /* nn::am::AppletMessage */
 #define AM_MSG_FOCUS_STATE_CHANGED      15
 #define AM_MSG_PERFORMANCE_MODE_CHANGED 31
@@ -124,10 +117,10 @@ static SvcObj* am_storage_new(u64 size, const void* data) {
 static int am_storage_tmem(i64 size, u32 handle, int handle_only, SvcObj** storage) {
     KTmem* t = (KTmem*)h_get_ref(handle, KO_TMEM);
     StorageData* s;
-    R_UNLESS(t, RC(1, 114)); /* the kernel's InvalidHandle */
+    R_UNLESS(t, SNX_RC_SVC_INVALID_HANDLE);
     if (size < 0 || (u64)size > t->size) {
         kobj_unref(&t->o);
-        R_THROW(AM_INVALID_OFFSET);
+        R_THROW(SNX_RC_AM_OUT_OF_BOUNDS);
     }
     *storage = am_storage_new(0, NULL);
     s = (StorageData*)(*storage)->data;
@@ -139,7 +132,7 @@ static int am_storage_tmem(i64 size, u32 handle, int handle_only, SvcObj** stora
 }
 
 static int nn_am_service_IStorage_Open(SvcObj* self, SvcObj** accessor) {
-    R_UNLESS(!((StorageData*)self->data)->handle_only, AM_INVALID_STORAGE);
+    R_UNLESS(!((StorageData*)self->data)->handle_only, SNX_RC_AM_OPENED_AS_WRONG_TYPE);
     *accessor = nn_am_service_IStorageAccessor_new_data(g_hle.am.accessors, g_hle.am.accessor_next, "am storage accessors");
     svcobj_ref(self);
     ((AmAccessor*)(*accessor)->data)->storage = self;
@@ -147,7 +140,7 @@ static int nn_am_service_IStorage_Open(SvcObj* self, SvcObj** accessor) {
     R_SUCCEED();
 }
 static int nn_am_service_IStorage_OpenTransferStorage(SvcObj* self, SvcObj** accessor) {
-    R_UNLESS(((StorageData*)self->data)->guest, AM_INVALID_STORAGE);
+    R_UNLESS(((StorageData*)self->data)->guest, SNX_RC_AM_OPENED_AS_WRONG_TYPE);
     *accessor = nn_am_service_ITransferStorageAccessor_new_data(g_hle.am.accessors, g_hle.am.accessor_next,
                                                                   "am storage accessors");
     svcobj_ref(self);
@@ -163,7 +156,7 @@ static int nn_am_service_IStorageAccessor_GetSize(SvcObj* self, i64* size) {
 static int nn_am_service_IStorageAccessor_Write(SvcObj* self, i64 offset, IpcBuf data) {
     SvcObj* st = ((AmAccessor*)self->data)->storage;
     u64 size = ((StorageData*)st->data)->size;
-    R_UNLESS(offset >= 0 && (u64)offset <= size && data.size <= size - (u64)offset, AM_INVALID_OFFSET);
+    R_UNLESS(offset >= 0 && (u64)offset <= size && data.size <= size - (u64)offset, SNX_RC_AM_OUT_OF_BOUNDS);
     memcpy(am_storage_bytes(st) + offset, GP(data.addr), (size_t)data.size);
     R_SUCCEED();
 }
@@ -171,7 +164,7 @@ static int nn_am_service_IStorageAccessor_Write(SvcObj* self, i64 offset, IpcBuf
 static int nn_am_service_IStorageAccessor_Read(SvcObj* self, i64 offset, IpcBuf data) {
     SvcObj* st = ((AmAccessor*)self->data)->storage;
     u64 size = ((StorageData*)st->data)->size;
-    R_UNLESS(offset >= 0 && (u64)offset <= size && data.size <= size - (u64)offset, AM_INVALID_OFFSET);
+    R_UNLESS(offset >= 0 && (u64)offset <= size && data.size <= size - (u64)offset, SNX_RC_AM_OUT_OF_BOUNDS);
     memcpy(GP(data.addr), am_storage_bytes(st) + offset, (size_t)data.size);
     R_SUCCEED();
 }
@@ -184,9 +177,9 @@ static int nn_am_service_IApplicationProxyService_OpenApplicationProxy(SvcObj* s
     *proxy = am_proxy();
     R_SUCCEED();
 }
-/* Switch 2 SDKs select command 10; its output is the same application proxy interface. */
-static int nn_am_service_IApplicationProxyService_OpenApplicationProxy2(SvcObj* self, u64 pid, u32 process,
-                                                                       SvcObj** proxy) {
+static int nn_am_service_IApplicationProxyService_OpenApplicationProxy2(SvcObj* self, u32 version, u64 pid, u32 process,
+                                                                        SvcObj** proxy) {
+    (void)version;
     return nn_am_service_IApplicationProxyService_OpenApplicationProxy(self, pid, process, proxy);
 }
 static int nn_am_service_IAllSystemAppletProxiesService_OpenSystemApplicationProxy(SvcObj* self, u64 pid,
@@ -243,23 +236,9 @@ static int nn_am_service_IApplicationProxy_GetApplicationFunctions(SvcObj* self,
     *functions = nn_am_service_IApplicationFunctions_new();
     R_SUCCEED();
 }
-static int nn_am_service_IApplicationProxy_GetSwitch2Proxy40(SvcObj* self, SvcObj** proxy) {
+static int nn_am_service_IApplicationProxy_GetPerformanceFunctions(SvcObj* self, SvcObj** functions) {
     (void)self;
-    *proxy = nn_am_service_IUnconfirmedSwitch2Proxy40_new();
-    R_SUCCEED();
-}
-static int nn_am_service_IApplicationProxy_GetGraphicsScaleController(SvcObj* self, SvcObj** controller) {
-    (void)self;
-    *controller = nn_am_service_IGraphicsScaleController_new();
-    R_SUCCEED();
-}
-static int nn_am_service_IGraphicsScaleController_GetCurrentGraphicsScale(SvcObj* self, u32* scale,
-                                                                          u32* unknown1, u32* unknown2) {
-    (void)self;
-    /* SDK 21 maps 10/20/30 to its scale enum; 10 is the base mode Eglantine boots with.
-       UNCONFIRMED: meanings of the remaining two words, initialized rather than leaking IPC leftovers. */
-    *scale = 10;
-    *unknown1 = *unknown2 = 0;
+    *functions = nn_am_service_IPerformanceFunctions_new();
     R_SUCCEED();
 }
 static int nn_am_service_IApplicationFunctions_Unknown320(SvcObj* self, u16* value) {
@@ -277,11 +256,33 @@ static int nn_am_service_IApplicationProxy_GetDebugFunctions(SvcObj* self, SvcOb
     *functions = nn_am_service_IDebugFunctions_new();
     R_SUCCEED();
 }
+static int nn_am_service_IApplicationProxy_GetGraphicsScalingParametersFunctions(SvcObj* self, SvcObj** functions) {
+    (void)self;
+    *functions = nn_am_service_IGraphicsScalingParametersFunctions_new();
+    R_SUCCEED();
+}
+
+/* ============================================================ IGraphicsScalingParametersFunctions */
+static int nn_am_service_IGraphicsScalingParametersFunctions_GetGraphicsScalingParameters(
+    SvcObj* self, u32* graphics_scale, u32* screen_ratio_numerator, u32* screen_ratio_denominator) {
+    (void)self;
+    /* Eden's prototype policy: lowest SDK scale (10 maps to public scale 0), unit screen ratio */
+    *graphics_scale = 10;
+    *screen_ratio_numerator = 1;
+    *screen_ratio_denominator = 1;
+    R_SUCCEED();
+}
+static int nn_am_service_IGraphicsScalingParametersFunctions_SetGraphicsScaleChangedNotificationEnabled(SvcObj* self,
+                                                                                                         u8 enabled) {
+    (void)self, (void)enabled;
+    R_SUCCEED();
+}
 
 /* ============================================================ ICommonStateGetter */
 static int nn_am_service_ICommonStateGetter_GetEventHandle(SvcObj* self, u32* event) {
     (void)self;
     *event = ev_handle(g_hle.am.msg_event);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_ReceiveMessage(SvcObj* self, nn_am_AppletMessage* message) {
@@ -289,7 +290,7 @@ static int nn_am_service_ICommonStateGetter_ReceiveMessage(SvcObj* self, nn_am_A
     (void)self;
     pm_lock(&g_host.am.lock);
     if (!g_hle.am.count)
-        rc = AM_NO_MESSAGES;
+        rc = SNX_RC_AM_NO_MESSAGES;
     else {
         *message = g_hle.am.msgs[g_hle.am.head];
         g_hle.am.head = (g_hle.am.head + 1) % AM_MESSAGES;
@@ -322,6 +323,7 @@ static int nn_am_service_ICommonStateGetter_RequestToAcquireSleepLock(SvcObj* se
 static int nn_am_service_ICommonStateGetter_GetAcquiredSleepLockEvent(SvcObj* self, u32* event) {
     (void)self;
     *event = ev_handle(g_hle.am.sleep_lock_event);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 
@@ -358,7 +360,10 @@ static int nn_am_service_ILockAccessor_TryLock(SvcObj* self, u8 return_handle, u
     *is_locked = (u8)!l->locked;
     l->locked = 1;
     pm_unlock(&g_host.am.lock);
-    if (return_handle) *event = ev_handle(l->event);
+    if (return_handle) {
+        *event = ev_handle(l->event);
+        R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
+    }
     R_SUCCEED();
 }
 static int nn_am_service_ILockAccessor_Unlock(SvcObj* self) {
@@ -371,6 +376,7 @@ static int nn_am_service_ILockAccessor_Unlock(SvcObj* self) {
 }
 static int nn_am_service_ILockAccessor_GetEvent(SvcObj* self, u32* event) {
     *event = ev_handle(((AmLock*)self->data)->event);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_am_service_ILockAccessor_IsLocked(SvcObj* self, u8* is_locked) {
@@ -416,11 +422,13 @@ static int nn_am_service_ICommonStateGetter_GetDefaultDisplayResolution(SvcObj* 
 static int nn_am_service_ICommonStateGetter_GetDefaultDisplayResolutionChangeEvent(SvcObj* self, u32* event) {
     (void)self;
     *event = ev_handle(g_hle.am.resolution_event);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_am_service_ICommonStateGetter_GetHdcpAuthenticationStateChangeEvent(SvcObj* self, u32* event) {
     (void)self;
     *event = ev_handle(g_hle.am.resolution_event);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 /* HDCP authenticates on the console's TV output; Eden answers 1 (common_state_getter.cpp) */
@@ -489,6 +497,13 @@ static int nn_am_service_ISelfController_Exit(SvcObj* self) {
 static int nn_am_service_ISelfController_GetLibraryAppletLaunchableEvent(SvcObj* self, u32* event) {
     (void)self;
     *event = ev_handle(g_hle.am.launchable_event);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
+    R_SUCCEED();
+}
+static int nn_am_service_ISelfController_GetGraphicsSupervisor(SvcObj* self, u32* session) {
+    (void)self;
+    *session = session_new(new_gsv_session());
+    R_UNLESS(*session, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_am_service_ISelfController_CreateManagedDisplayLayer(SvcObj* self, u64* layer_id) {
@@ -588,15 +603,15 @@ static int nn_am_service_IApplicationFunctions_PopLaunchParameter(SvcObj* self, 
         pm_lock(&g_host.am.lock);
         *storage = g_hle.am.user_count ? g_hle.am.user_channel[--g_hle.am.user_count] : NULL;
         pm_unlock(&g_host.am.lock);
-        R_UNLESS(*storage, AM_NO_DATA);
+        R_UNLESS(*storage, SNX_RC_AM_NOT_AVAILABLE);
         R_SUCCEED();
     }
-    R_UNLESS(kind == 2, AM_NO_DATA); /* PreselectedUser (2) is the only other kind with data */
+    R_UNLESS(kind == 2, SNX_RC_AM_NOT_AVAILABLE); /* PreselectedUser (2) is the only other kind with data */
     pm_lock(&g_host.am.lock);
     v = (u32)g_hle.am.preselected_popped;
     g_hle.am.preselected_popped = 1;
     pm_unlock(&g_host.am.lock);
-    R_UNLESS(!v, AM_NO_DATA);
+    R_UNLESS(!v, SNX_RC_AM_NOT_AVAILABLE);
     /* AccountPreselectedUser: the user the game plays as, selected */
     acc_playing(uid, NULL, 0);
     *storage = am_storage_new(0x88, NULL);
@@ -625,7 +640,7 @@ static int nn_am_service_IApplicationFunctions_UnpopToUserChannel(SvcObj* self, 
     (void)self;
     if (!storage) R_SUCCEED();
     copy = am_storage_new(((StorageData*)storage->data)->size, am_storage_bytes(storage));
-    if (!copy) R_THROW(AM_OUT_OF_MEMORY);
+    if (!copy) R_THROW(SNX_RC_AM_MEMORY_ALLOCATION_FAILED);
     pm_lock(&g_host.am.lock);
     if (g_hle.am.user_count < AM_USER_CHANNEL) {
         g_hle.am.user_channel[g_hle.am.user_count++] = copy;
@@ -635,7 +650,7 @@ static int nn_am_service_IApplicationFunctions_UnpopToUserChannel(SvcObj* self, 
     if (!copy) R_SUCCEED();
     svcobj_unref(copy);
     WARN_LIMIT(4, "am: the user channel holds %d storages, no more\n", AM_USER_CHANNEL);
-    R_THROW(AM_OUT_OF_MEMORY);
+    R_THROW(SNX_RC_AM_MEMORY_ALLOCATION_FAILED);
 }
 
 /* nn::oe::ExecuteProgram (am's 120) starts another program of the application: ExecuteProgram (kind 0) the one whose
@@ -658,7 +673,7 @@ static int nn_am_service_IApplicationFunctions_ExecuteProgram(SvcObj* self, u32 
              : kind == 1 ? "a development jump to another application, which a recompiled game has none of"
                          : "a kind that is none of ExecuteProgram (0), the jump (1) and RestartProgram (2)",
              g_hle.am.program);
-        R_THROW(AM_NO_APPLICATION);
+        R_THROW(SNX_RC_AM_TITLE_ID_NOT_FOUND);
     }
     pm_lock(&g_host.am.lock);
     g_hle.am.execute = index + 1;
@@ -805,10 +820,9 @@ static int nn_am_service_IApplicationFunctions_GetDisplayVersion(SvcObj* self, n
 /* the account's (type 1) and the device's (3) save data: the size ExtendSaveData gave it, else the NACP's, 64 MiB each
    without a NACP */
 #define AM_DEFAULT_SAVE_SIZE 0x4000000
-static int nn_am_service_IApplicationFunctions_GetSaveDataSize(SvcObj* self, u8 type, const nn_account_Uid* uid,
-                                                              i64* normal_size, i64* journal_size) {
+void am_save_data_size(u8 type, i64* normal_size, i64* journal_size) {
     int device = type == 3, extended = 0;
-    (void)self, (void)uid;
+    *normal_size = *journal_size = 0;
     if (type == 1 || type == 3) {
         pm_lock(&g_host.am.lock);
         extended = g_hle.am.save_extended[device];
@@ -818,7 +832,7 @@ static int nn_am_service_IApplicationFunctions_GetSaveDataSize(SvcObj* self, u8 
         }
         pm_unlock(&g_host.am.lock);
     }
-    if (extended) R_SUCCEED();
+    if (extended) return;
     if (!am_nacp(0, 0)) {
         *normal_size = AM_DEFAULT_SAVE_SIZE;
         *journal_size = AM_DEFAULT_SAVE_SIZE;
@@ -826,6 +840,11 @@ static int nn_am_service_IApplicationFunctions_GetSaveDataSize(SvcObj* self, u8 
         *normal_size = (i64)am_nacp_u64(NACP_ACCOUNT_SAVE_SIZE + (device ? 16 : 0));
         *journal_size = (i64)am_nacp_u64(NACP_ACCOUNT_SAVE_SIZE + 8 + (device ? 16 : 0));
     }
+}
+static int nn_am_service_IApplicationFunctions_GetSaveDataSize(SvcObj* self, u8 type, const nn_account_Uid* uid,
+                                                               i64* normal_size, i64* journal_size) {
+    (void)self, (void)uid;
+    am_save_data_size(type, normal_size, journal_size);
     R_SUCCEED();
 }
 /* the largest save data the console allows, as Eden answers (application_functions.cpp) */
@@ -888,7 +907,7 @@ static int nn_am_service_IApplicationFunctions_GetFriendInvitationStorageChannel
 static int nn_am_service_IApplicationFunctions_TryPopFromFriendInvitationStorageChannel(SvcObj* self,
                                                                                        SvcObj** storage) {
     (void)self, (void)storage;
-    R_THROW(AM_NO_DATA);
+    R_THROW(SNX_RC_AM_NOT_AVAILABLE);
 }
 static int nn_am_service_IApplicationFunctions_GetNotificationStorageChannelEvent(SvcObj* self, u32* event) {
     (void)self;
@@ -896,7 +915,7 @@ static int nn_am_service_IApplicationFunctions_GetNotificationStorageChannelEven
 }
 static int nn_am_service_IApplicationFunctions_TryPopFromNotificationStorageChannel(SvcObj* self, SvcObj** storage) {
     (void)self, (void)storage;
-    R_THROW(AM_NO_DATA);
+    R_THROW(SNX_RC_AM_NOT_AVAILABLE);
 }
 static int nn_am_service_IApplicationFunctions_GetHealthWarningDisappearedSystemEvent(SvcObj* self, u32* event) {
     (void)self;
@@ -965,6 +984,7 @@ static void am_applet_destroy(SvcObj* o) {
     kobj_unref(kobj_at(a->state_ev));
     kobj_unref(kobj_at(a->out_ev));
     kobj_unref(kobj_at(a->interactive_ev));
+    kobj_unref(kobj_at(a->unknown170_ev));
 }
 static void am_applet_finish(LibApplet* a) {
     a->completed = 1;
@@ -973,6 +993,8 @@ static void am_applet_finish(LibApplet* a) {
 /* the applet has finished by the time the game looks, its state changed and its output there; an inline keyboard
    runs until it is finalized */
 static SvcObj* am_applet_new(u32 applet_id, u32 mode) {
+    /* an Ounce's SDK numbers the same applets from 0x01000000, and has a second of some at 0x01010000 */
+    if (applet_id >> 24 == 1) applet_id &= 0xff;
     SvcObj* o = nn_am_service_ILibraryAppletAccessor_new_data(g_hle.am.applets, g_hle.am.applet_next, "library applets");
     LibApplet* a = (LibApplet*)o->data;
     a->applet_id = applet_id;
@@ -980,15 +1002,16 @@ static SvcObj* am_applet_new(u32 applet_id, u32 mode) {
     a->state_ev = owned_event("am:applet state changed");
     a->out_ev = owned_event("am:applet out data");
     a->interactive_ev = owned_event("am:applet interactive out data");
+    a->unknown170_ev = owned_event("am:applet unknown 170");
     a->kb_max = SWKBD_TEXT_CHARS - 1;
     o->destroy = am_applet_destroy;
+    if (applet_id == AM_APPLET_SWKBD) LOG("am: library applet %#x (mode %u)\n", applet_id, mode);
     if (!am_is_inline(a)) {
         am_applet_finish(a);
         ev_signal(a->out_ev);
         if (applet_id != AM_APPLET_SWKBD)
             LOG_LIMIT(4, "am: library applet %#x (mode %u) closed right away\n", applet_id, mode);
-    } else
-        LOG("am: library applet %#x (mode %u)\n", applet_id, mode);
+    }
     return o;
 }
 static int nn_am_service_ILibraryAppletCreator_CreateLibraryApplet(SvcObj* self, u32 applet_id,
@@ -1006,9 +1029,9 @@ static int nn_am_service_ILibraryAppletCreator_CreateLibraryAppletEx(SvcObj* sel
 }
 static int nn_am_service_ILibraryAppletCreator_CreateStorage(SvcObj* self, i64 size, SvcObj** storage) {
     (void)self;
-    R_UNLESS(size >= 0, AM_INVALID_OFFSET);
+    R_UNLESS(size >= 0, SNX_RC_AM_OUT_OF_BOUNDS);
     *storage = am_storage_new((u64)size, NULL);
-    return *storage ? 0 : AM_OUT_OF_MEMORY;
+    return *storage ? 0 : SNX_RC_AM_MEMORY_ALLOCATION_FAILED;
 }
 static int nn_am_service_ILibraryAppletCreator_CreateTransferMemoryStorage(SvcObj* self, u8 is_writable, i64 size,
                                                                            u32 transfer_memory, SvcObj** storage) {
@@ -1023,6 +1046,7 @@ static int nn_am_service_ILibraryAppletCreator_CreateHandleStorage(SvcObj* self,
 
 static int nn_am_service_ILibraryAppletAccessor_GetAppletStateChangedEvent(SvcObj* self, u32* event) {
     *event = ev_handle(((LibApplet*)self->data)->state_ev);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_am_service_ILibraryAppletAccessor_IsCompleted(SvcObj* self, u8* completed) {
@@ -1211,7 +1235,11 @@ static int am_kb_wait(OverlayKeyboard* k, char* out, size_t size) {
 /* the software keyboard as a whole applet: swkbd_text's answer (--swkbd_text=, for scripted runs), else the box's
    (am_kb_unasked's without a window). KeyboardConfig (SwkbdConfigCommon, the second storage, as Eden's
    applet_software_keyboard_types.h lays it out) gives the texts, the kind, the length limits, whether the answer is
-   UTF-8, and where the initial text is in the work buffer (the third) */
+   UTF-8, and where the initial text is in the work buffer (the third). An Ounce game's SDK sends KbdConfigForGen2
+   instead (nn::swkbd::keyboardConfig2kbdConfig), of this size: its texts, limits and password are in the same place, but
+   the UTF-8 flag and the work buffer's fields aren't. Read where they were, the game that asked for UTF-8 got UTF-16 and
+   took the name a player typed for its first letter */
+#define AM_SWKBD_GEN2  0x530
 #define AM_SWKBD_OUT   0x7d8                       /* SwkbdResult and the 0x7d4 byte string buffer */
 #define AM_SWKBD_UNITS ((AM_SWKBD_OUT - 4) / 2 - 1) /* the UTF-16 text that fits with its terminator */
 static SvcObj* am_swkbd(LibApplet* a) {
@@ -1238,10 +1266,11 @@ static SvcObj* am_swkbd(LibApplet* a) {
             k.min = snx_ld_le32(cfg + 0x3b0); /* min_text_length */
         }
         if (size >= 0x3d4) {
+            int gen2 = size >= AM_SWKBD_GEN2;
             k.password = snx_ld_le32(cfg + 0x3b4) != 0; /* password_mode */
-            utf8 = cfg[0x3bd];
-            off = snx_ld_le32(cfg + 0x3c0); /* initial_string_offset and _length, in the work buffer */
-            len = snx_ld_le32(cfg + 0x3c4);
+            utf8 = cfg[gen2 ? 0x3aa : 0x3bd];
+            off = snx_ld_le32(cfg + (gen2 ? 0x3bc : 0x3c0)); /* initial_string_offset and _length, in the work buffer */
+            len = snx_ld_le32(cfg + (gen2 ? 0x3c0 : 0x3c4));
         }
     }
     am_kb_least(&k);
@@ -1637,7 +1666,7 @@ static int nn_am_service_ILibraryAppletAccessor_PopOutData(SvcObj* self, SvcObj*
     pm_lock(&g_host.am.lock);
     popped = a->out_popped || am_is_inline(a);
     pm_unlock(&g_host.am.lock);
-    R_UNLESS(!popped, AM_NO_DATA);
+    R_UNLESS(!popped, SNX_RC_AM_NOT_AVAILABLE);
     switch (a->applet_id) {
     case AM_APPLET_CONTROLLER: { /* ControllerSupportResultInfo: the players connected and the first of them */
         /* ControllerSupportArg, the last storage pushed, starts with the fewest players the game accepts */
@@ -1705,7 +1734,7 @@ static int nn_am_service_ILibraryAppletAccessor_PopInteractiveOutData(SvcObj* se
     int rc = 0;
     pm_lock(&g_host.am.lock);
     if (!a->nout)
-        rc = AM_NO_DATA;
+        rc = SNX_RC_AM_NOT_AVAILABLE;
     else {
         *storage = a->out[0];
         a->nout--;
@@ -1717,10 +1746,17 @@ static int nn_am_service_ILibraryAppletAccessor_PopInteractiveOutData(SvcObj* se
 }
 static int nn_am_service_ILibraryAppletAccessor_GetPopOutDataEvent(SvcObj* self, u32* event) {
     *event = ev_handle(((LibApplet*)self->data)->out_ev);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_am_service_ILibraryAppletAccessor_GetPopInteractiveOutDataEvent(SvcObj* self, u32* event) {
     *event = ev_handle(((LibApplet*)self->data)->interactive_ev);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
+    R_SUCCEED();
+}
+static int nn_am_service_ILibraryAppletAccessor_GetUnknown170Event(SvcObj* self, u32* event) {
+    *event = ev_handle(((LibApplet*)self->data)->unknown170_ev);
+    R_UNLESS(*event, SNX_RC_SVC_OUT_OF_HANDLES);
     R_SUCCEED();
 }
 static int nn_am_service_ILibraryAppletAccessor_GetLibraryAppletInfo(SvcObj* self,

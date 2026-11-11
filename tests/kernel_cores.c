@@ -11,6 +11,10 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <sched.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <time.h>
 
 u8* g_mem;
@@ -18,8 +22,9 @@ MemLayout g_layout = {0x08000000ull,   0x2000000000ull, 0x100000000ull, 0x200000
                       0x1000000000ull, 0x1300000000ull, 0x100000000ull, 0x1400000000ull, 0x1800000000ull};
 GuestFn* g_disp;
 u64 g_code_lo, g_code_hi, g_code_memory, g_main_stack_size;
-const RtAPI g_rtapi;
+const RtAPI g_rtapi = {.cas128 = snx_runtime_cas128};
 const SnxArmModule* g_arm_mod; /* a 64-bit game */
+int g_ounce; /* main.c's: a Switch program, whose threads find no handle in their TLS (thread.c) */
 const SnxArmRt g_arm_rt;
 void arm_thread_run(KThread* t) { (void)t; }
 /* nce.c, whose NCE no game here is of: thread_run asks it, and a flagged core kicks its thread */
@@ -29,6 +34,11 @@ void nce_kick(KThread* t) { (void)t; }
 /* guest_stats.c, which no core here counts for: a thread's start and end */
 void guest_stats_thread_start(u32 ix) { (void)ix; }
 void guest_stats_thread_end(u32 ix) { (void)ix; }
+/* svc.c's resume of a thread a save state restored (thread_resume, which no case here calls): an unoptimized build keeps
+   those calls, and the test links at every level with these, which abort if a case ever reaches them */
+void svc_resume(KThread* t) { (void)t, abort(); }
+void svc_resume_leave(KThread* t) { (void)t, abort(); }
+void svc_service_retry(KThread* t) { (void)t, abort(); }
 /* fatal ends the test, but where the test catches it (fatal_jump set): its message kept, back to the test; the last
    line logged kept too */
 static jmp_buf* fatal_jump;
@@ -56,11 +66,14 @@ u32 h_new(KObj* o) {
     (void)o;
     return 0;
 }
+/* a thread's TLS page (thread.c's tls_alloc_nl): with no guest memory here a guest address is the host's, so this is a
+   host page, the same for every caller, where a poll reads the thread's disable count as zero */
+static u8 snx_kct_tls[0x1000];
 u64 kmem_alloc(u64 size, u32 state, u32 perm) {
     (void)size;
     (void)state;
     (void)perm;
-    return 0;
+    return (u64)(uintptr_t)snx_kct_tls;
 }
 void kobj_signal_nl(KObj* o) { (void)o; }
 u64 mem_find_free(u64 lo, u64 hi, u64 size, u64 align) {
@@ -80,6 +93,15 @@ int mem_map(u64 addr, u64 size, u32 state, u32 perm) {
 u64 mem_total(void) { return 0; }
 u64 used_memory(void) { return 0; }
 void plat_exit_now(int code) { exit(code); }
+/* the thread's id, as common/platform/thread.c gives it: here, so the test doesn't link that file's mutexes over
+   its own */
+#if defined(__linux__)
+uint32_t plat_tid(void) { return (uint32_t)syscall(SYS_gettid); }
+#else
+uint32_t plat_tid(void) { return (uint32_t)(uintptr_t)pthread_self(); }
+#endif
+/* the system's name for a thread (common.c), which this test does not link */
+void snx_thread_name(const char* name) { (void)name; }
 /* a guest thread's host thread, never run here: the stack it was asked with; thread_fails makes the system refuse
    it, as one out of room does */
 static size_t started_stack;
@@ -101,6 +123,11 @@ int plat_address_space(u64* mapped, u64* largest_free) {
     return 1;
 }
 void plat_thread_exit(void) { pthread_exit(NULL); }
+/* kernel_core_watch's question: unknown here */
+void plat_thread_where(u32 tid, char* out, size_t n) {
+    (void)tid;
+    snprintf(out, n, "?");
+}
 /* a game pause's clock, and its report of a thread that didn't stop */
 u64 plat_ns(void) {
     struct timespec t;
@@ -173,7 +200,7 @@ int plat_cpus(int* ids, int max) {
     memcpy(ids, snx_kct_host, sizeof *ids * (size_t)n);
     return n;
 }
-void plat_thread_cpus(const int* ids, int n) {
+int plat_thread_cpus(const int* ids, int n) {
     int len = 0;
     pthread_mutex_lock(&snx_kct_lk);
     snx_kct_moved[0] = 0;
@@ -182,6 +209,7 @@ void plat_thread_cpus(const int* ids, int n) {
     strcpy(snx_kct_moved_by[snx_kct_who], snx_kct_moved);
     snx_kct_moves++;
     pthread_mutex_unlock(&snx_kct_lk);
+    return 0;
 }
 /* the threads are the pool's first slots, where the cores' lists find them (kt_at) */
 #define snx_kct_thread (g_hle.thread.threads)
@@ -214,6 +242,12 @@ static int settle(KThread* t, int want) {
     struct timespec pause = {0, 1000000};
     for (int i = 0; i < 2000 && on_core(t) != want; i++) nanosleep(&pause, NULL);
     return on_core(t);
+}
+/* until the 16-bit word at guest address at holds want, for up to 2 s; what it holds then */
+static u16 settle16(u64 at, u16 want) {
+    struct timespec pause = {0, 1000000};
+    for (int i = 0; i < 2000 && gr16(at) != want; i++) nanosleep(&pause, NULL);
+    return gr16(at);
 }
 /* the last move (by >= 0: the last one of test thread by) went to the CPUs in want, such as "1 4 7 10", and there
    were moves moves so far */
@@ -266,6 +300,19 @@ static void* game_body(void* p) {
         if (g->mode == 0 && __atomic_load_n(&g->t->cpu.poll, __ATOMIC_RELAXED)) core_poll(g->t);
     }
     core_leave(g->t);
+    return NULL;
+}
+/* a thread's next poll in game code (a backward branch with its poll set) */
+static void* poll_body(void* p) {
+    snx_kct_who = (int)((KThread*)p - snx_kct_thread);
+    core_poll((KThread*)p);
+    return NULL;
+}
+/* an SVC of a thread, as svc.c's svc_enter runs it: a waiter of better priority takes the core on the way in */
+static void* svc_body(void* p) {
+    snx_kct_who = (int)((KThread*)p - snx_kct_thread);
+    core_enter((KThread*)p);
+    core_preempt((KThread*)p);
     return NULL;
 }
 typedef struct {
@@ -527,8 +574,9 @@ int main(void) {
     /* a host thread the system refuses: the fatal says why, and the log the stack it asked and what the address space
        holds */
     {
-        KThread* t = kthread_create(0x1000, 0, 0x2000, 44, 0);
+        KThread* t;
         jmp_buf here;
+        CHECK(kthread_create(0x1000, 0, 0x2000, 44, 0, &t) == 0 && t, "a thread");
         g_settings.thread_stack_mb = 16;
         thread_fails = 1;
         fatal_jump = &here;
@@ -543,32 +591,63 @@ int main(void) {
         kthread_destroy(&t->o);
     }
 
-    /* the thread pool: KTHREAD_MAX (256) slots, filled by as many threads; an exited thread keeps its slot (the live
-       count leaves it out) until its last reference goes, and then a new thread takes that slot. A full pool is a bound
-       below what a game uses, asserted, so no thread is left out. The tests above used the first slots */
+    /* The process's threads. THREAD_MAX (96) that haven't exited, started or not: one more is LimitReached, as the
+       console answers an application at its ThreadCountMax, where it used to be made with a warning. An exited thread
+       stops counting but keeps its slot of the pool's KTHREAD_MAX (256) until its last reference goes: with every slot
+       in use a creation below the limit is OutOfResource, and a freed slot holds the next thread. A refused creation
+       takes no thread id. An Ounce program's limit isn't known: its 97th thread is made, and the log says so. The
+       tests above used the first slots */
     reset();
     memset(g_hle.thread.threads, 0, sizeof g_hle.thread.threads);
     {
         KThread* first[KTHREAD_MAX];
-        KThread* t;
+        KThread* t = NULL;
         int taken = 0;
-        for (int i = 0; i < KTHREAD_MAX; i++) first[i] = kthread_create(0x1000, 0, 0x2000, 44, 0);
+        u32 rc = 0;
+        for (int i = 0; i < THREAD_MAX; i++) rc |= kthread_create(0x1000, 0, 0x2000, 44, 0, &first[i]);
+        CHECK(rc == 0 && kthread_live_count() == THREAD_MAX, "%d threads made (%x)", kthread_live_count(), rc);
+        t = first[0];
+        rc = kthread_create(0x1000, 0, 0x2000, 44, 0, &t);
+        CHECK(rc == SNX_RC_SVC_LIMIT_REACHED && !t && kthread_live_count() == THREAD_MAX,
+              "one more than THREAD_MAX: %x, %d live", rc, kthread_live_count());
+        first[3]->state = 1; /* started: it counts as before */
+        CHECK(kthread_create(0x1000, 0, 0x2000, 44, 0, &t) == SNX_RC_SVC_LIMIT_REACHED, "a started thread counts");
+        g_ounce = 1;
+        logged[0] = 0;
+        rc = kthread_create(0x1000, 0, 0x2000, 44, 0, &t);
+        CHECK(rc == 0 && t && strstr(logged, "thread 97 of an Ounce program, past the 96"), "an Ounce program: %x, %s",
+              rc, logged);
+        g_ounce = 0;
+        if (t) kthread_destroy(&t->o);
+        /* each exit makes room for a creation, and the exited thread's slot stays taken */
+        rc = 0;
+        for (int i = THREAD_MAX; i < KTHREAD_MAX; i++) {
+            first[i - THREAD_MAX]->state = 2;
+            rc |= kthread_create(0x1000, 0, 0x2000, 44, 0, &first[i]);
+        }
         for (int i = 0; i < KTHREAD_MAX; i++) taken += g_hle.thread.threads[i].o.type == KO_THREAD;
-        CHECK(taken == KTHREAD_MAX && kthread_live_count() == KTHREAD_MAX, "%d threads, %d live", taken,
-              kthread_live_count());
-        first[7]->state = 2;
-        CHECK(kthread_live_count() == KTHREAD_MAX - 1, "one exited: %d live", kthread_live_count());
-        kthread_destroy(&first[7]->o); /* its last reference */
-        CHECK(first[7]->o.type == 0 && kthread_live_count() == KTHREAD_MAX - 1, "the exited thread's slot is free");
-        t = kthread_create(0x1000, 0, 0x2000, 44, 0);
-        CHECK(t == first[7] && t->id == first[KTHREAD_MAX - 1]->id + 1 && kthread_live_count() == KTHREAD_MAX,
-              "the freed slot holds the new thread, %llu", (unsigned long long)t->id);
+        CHECK(rc == 0 && taken == KTHREAD_MAX && kthread_live_count() == THREAD_MAX, "%d threads, %d live (%x)", taken,
+              kthread_live_count(), rc);
+        CHECK(kthread_create(0x1000, 0, 0x2000, 44, 0, &t) == SNX_RC_SVC_LIMIT_REACHED, "the limit, before the pool");
+        first[200]->state = 2;
+        rc = kthread_create(0x1000, 0, 0x2000, 44, 0, &t);
+        CHECK(rc == SNX_RC_SVC_OUT_OF_RESOURCE && !t && kthread_live_count() == THREAD_MAX - 1,
+              "a full pool below the limit: %x, %d live", rc, kthread_live_count());
+        kthread_destroy(&first[7]->o); /* an exited thread's last reference */
+        CHECK(first[7]->o.type == 0 && kthread_live_count() == THREAD_MAX - 1, "the exited thread's slot is free");
+        rc = kthread_create(0x1000, 0, 0x2000, 44, 0, &t);
+        CHECK(rc == 0 && t == first[7] && t->id == first[KTHREAD_MAX - 1]->id + 1 && kthread_live_count() == THREAD_MAX,
+              "the freed slot holds the new thread, %llu (%x)", (unsigned long long)(t ? t->id : 0), rc);
         /* its host thread starts on thread_stack_mb's stack */
         int before = starts;
         g_settings.thread_stack_mb = 8;
         kthread_start(t);
         CHECK(starts == before + 1 && started_stack == (size_t)8 << 20, "%d started, a stack of %zu bytes",
               starts - before, started_stack);
+        /* a second StartThread on the same thread starts no other host thread and takes no reference */
+        u32 again = kthread_start(t);
+        CHECK(again == SNX_RC_SVC_INVALID_STATE && starts == before + 1 && t->state == 1 && t->o.refs == 1,
+              "started twice: %x, %d host threads, %d references", again, starts - before, t->o.refs);
     }
 
     /* a game pause: two threads running game code on one core both stop at a poll, the second once the first lets go
@@ -725,6 +804,155 @@ int main(void) {
         CHECK(snx_kct_woken[1] == was[1] + 1 && snx_kct_woken[16] == was[16] + 1 && snx_kct_woken[17] == was[17] + 1,
               "the rest at the unlock");
     }
+    /* A holder blocked in a fault on memory the GPU holds lets go of its core while the page lands, which can take
+       seconds: the core's waiter of better priority runs at once, as on the console, where the access takes no time.
+       Back in game code, the faulting thread takes a core again at its next poll, here behind that waiter */
+    reset();
+    a = thread(2, 44, 0, 1), w = thread(3, 31, 0, 1);
+    a->o.type = KO_THREAD; /* a live thread: a slot whose thread exited keeps its host thread's number */
+    a->state = 1;
+    g_host.thread.host_tid[2] = 4242;
+    g_host.thread.host_tid[1] = 4242; /* an exited thread's slot, whose number the system gave again */
+    core_enter(a);
+    pthread_create(&h, NULL, enter_body, w);
+    CHECK(settle(w, -2) == -2, "31 waits for core 0 behind 44: on core %d", on_core(w));
+    kthread_fault_lend(4242);
+    pthread_join(h, NULL);
+    CHECK(on_core(w) == 0 && on_core(a) == -1 && __atomic_load_n(&a->cpu.poll, __ATOMIC_RELAXED) == 1,
+          "the fault let core 0 go: 31 on %d, 44 on %d with poll %u", on_core(w), on_core(a), a->cpu.poll);
+    pthread_create(&h, NULL, poll_body, a);
+    CHECK(settle(a, -2) == -2 && a->core == 0, "44's poll waits behind 31: on core %d", on_core(a));
+    core_leave(w);
+    pthread_join(h, NULL);
+    CHECK(on_core(a) == 0 && !a->cpu.poll, "44 back on core %d, poll %u", on_core(a), a->cpu.poll);
+    core_leave(a);
+    /* with an idle core in its mask, its poll takes that one; a thread of the runtime's own, or one that holds no
+       core, changes nothing */
+    reset();
+    a->o.type = 0;
+    g_host.thread.host_tid[1] = g_host.thread.host_tid[2] = 0;
+    a = thread(0, 44, 0, 3), w = thread(3, 31, 0, 1);
+    a->o.type = KO_THREAD;
+    a->state = 1;
+    g_host.thread.host_tid[0] = 4242;
+    core_enter(a);
+    pthread_create(&h, NULL, enter_body, w);
+    CHECK(settle(w, -2) == -2, "31 waits for core 0: on core %d", on_core(w));
+    kthread_fault_lend(4343);
+    CHECK(on_core(a) == 0 && on_core(w) == -2, "another thread's fault moved core 0: 44 on %d, 31 on %d", on_core(a),
+          on_core(w));
+    kthread_fault_lend(4242);
+    pthread_join(h, NULL);
+    core_poll(a);
+    CHECK(on_core(a) == 1 && on_core(w) == 0, "44 took idle core %d, 31 is on %d", on_core(a), on_core(w));
+    core_leave(w);
+    core_leave(a);
+    kthread_fault_lend(4242);
+    CHECK(on_core(a) == -1 && !a->cpu.poll, "a fault off its core: on %d, poll %u", on_core(a), a->cpu.poll);
+    g_host.thread.host_tid[0] = 0;
+    a->o.type = 0;
+
+    /* A thread stopped in game code with its disable count raised (the SDK raises it around its spinning locks)
+       keeps its core past a waiter of better priority, as on the console: the waiter would spin on the lock for good,
+       on the core its holder then waits for. The interrupt flag is set in its TLS and its poll stays set. With no
+       guest memory here a guest address is the host's, so the TLS is a host array */
+    u8 tls[0x200] = {0};
+    reset();
+    a = thread(0, 45, 0, 1), b = thread(1, 43, 0, 1);
+    a->id = 7;
+    a->tls = (u64)(uintptr_t)tls;
+    gw16(a->tls + SNX_TLS_DISABLE_COUNT, 3);
+    core_enter(a);
+    pthread_create(&h, NULL, enter_body, b);
+    CHECK(settle(b, -2) == -2 && __atomic_load_n(&a->cpu.poll, __ATOMIC_RELAXED) == 1,
+          "43 waits for core 0 behind 45: on core %d, the holder's poll %u", on_core(b), a->cpu.poll);
+    logged[0] = 0;
+    pthread_create(&h2, NULL, poll_body, a);
+    CHECK(settle16(a->tls + SNX_TLS_INTERRUPT_FLAG, 1) == 1 && on_core(a) == 0 && on_core(b) == -2 &&
+              __atomic_load_n(&a->cpu.poll, __ATOMIC_RELAXED) == 1,
+          "stopped with a disable count of 3: interrupt flag %u, 45 on %d, 43 on %d, poll %u",
+          gr16(a->tls + SNX_TLS_INTERRUPT_FLAG), on_core(a), on_core(b), a->cpu.poll);
+    if (on_core(a) != 0) { /* a scheduler that took the core: its waiter lets the poll through */
+        pthread_join(h, NULL);
+        core_leave(b);
+        pthread_join(h2, NULL);
+    } else {
+        pthread_join(h2, NULL);
+        CHECK(strstr(logged, "thread 7 (prio 45) keeps core 0 past a waiter of priority 43: its disable count is 3"),
+              "the kept core is said with its values: \"%s\"", logged);
+        /* an SVC gives the core up whatever the count: only game code stopped where it runs is spared */
+        pthread_create(&h2, NULL, svc_body, a);
+        pthread_join(h, NULL);
+        CHECK(on_core(b) == 0 && settle(a, -2) == -2, "an SVC with the count at 3: 43 on %d, 45 on %d", on_core(b),
+              on_core(a));
+        core_leave(b);
+        pthread_join(h2, NULL);
+        CHECK(on_core(a) == 0 && gr16(a->tls + SNX_TLS_INTERRUPT_FLAG) == 1, "45 back on core %d, interrupt flag %u",
+              on_core(a), gr16(a->tls + SNX_TLS_INTERRUPT_FLAG));
+        /* svcSynchronizePreemptionState clears the flag, and nothing else of the TLS */
+        core_synchronize(a);
+        CHECK(!gr16(a->tls + SNX_TLS_INTERRUPT_FLAG) && gr16(a->tls + SNX_TLS_DISABLE_COUNT) == 3,
+              "after svcSynchronizePreemptionState: interrupt flag %u, disable count %u",
+              gr16(a->tls + SNX_TLS_INTERRUPT_FLAG), gr16(a->tls + SNX_TLS_DISABLE_COUNT));
+    }
+    /* its count back at zero, its next poll gives the core up: the SDK's call may come a moment later */
+    b = thread(1, 43, 0, 1);
+    pthread_create(&h, NULL, enter_body, b);
+    CHECK(settle(b, -2) == -2, "43 waits for core 0 again: on core %d", on_core(b));
+    gw16(a->tls + SNX_TLS_DISABLE_COUNT, 0);
+    pthread_create(&h2, NULL, poll_body, a);
+    pthread_join(h, NULL);
+    CHECK(on_core(b) == 0 && settle(a, -2) == -2 && !gr16(a->tls + SNX_TLS_INTERRUPT_FLAG),
+          "stopped with a disable count of 0: 43 on %d, 45 on %d, interrupt flag %u", on_core(b), on_core(a),
+          gr16(a->tls + SNX_TLS_INTERRUPT_FLAG));
+    core_leave(b);
+    pthread_join(h2, NULL);
+    core_leave(a);
+    /* a thread whose core a fault lent away runs on with no core while its count is raised, where it would line up
+       behind the core's new holder; at zero its poll lines it up */
+    reset();
+    a = thread(2, 44, 0, 1), w = thread(3, 31, 0, 1);
+    a->o.type = KO_THREAD;
+    a->state = 1;
+    a->id = 9;
+    a->tls = (u64)(uintptr_t)tls;
+    g_host.thread.host_tid[2] = 4242;
+    gw16(a->tls + SNX_TLS_DISABLE_COUNT, 2);
+    core_enter(a);
+    pthread_create(&h, NULL, enter_body, w);
+    CHECK(settle(w, -2) == -2, "31 waits for core 0 behind 44: on core %d", on_core(w));
+    kthread_fault_lend(4242);
+    pthread_join(h, NULL);
+    pthread_create(&h2, NULL, poll_body, a);
+    CHECK(settle16(a->tls + SNX_TLS_INTERRUPT_FLAG, 1) == 1 && on_core(a) == -1 && on_core(w) == 0 &&
+              __atomic_load_n(&a->cpu.poll, __ATOMIC_RELAXED) == 1,
+          "off its core with a disable count of 2: interrupt flag %u, 44 on %d, 31 on %d, poll %u",
+          gr16(a->tls + SNX_TLS_INTERRUPT_FLAG), on_core(a), on_core(w), a->cpu.poll);
+    if (on_core(a) == -1) {
+        pthread_join(h2, NULL);
+        CHECK(strstr(logged, "thread 9 (prio 44), its core lent in a fault, runs on with none: its disable count is 2"),
+              "the thread with no core is said with its values: \"%s\"", logged);
+        gw16(a->tls + SNX_TLS_DISABLE_COUNT, 0);
+        pthread_create(&h2, NULL, poll_body, a);
+        CHECK(settle(a, -2) == -2, "at a count of 0 its poll waits behind 31: on core %d", on_core(a));
+    }
+    core_leave(w);
+    pthread_join(h2, NULL);
+    CHECK(on_core(a) == 0 && !a->cpu.poll, "44 back on core %d, poll %u", on_core(a), a->cpu.poll);
+    core_leave(a);
+    g_host.thread.host_tid[2] = 0;
+    a->o.type = 0;
+    CHECK(g_host.thread.kept == 2, "%llu stops kept a core or none, not 2", (unsigned long long)g_host.thread.kept);
+
+    /* The Ounce's NPDM can permit six cores. Its last guest core gets its own share of host CPUs. */
+    host(twelve, 12);
+    g_hle.svcmem.core_mask = 0x3f;
+    reset();
+    a = thread(0, 44, 5, 1ull << 5);
+    core_enter(a);
+    CHECK(on_core(a) == 5 && moved_to("5 11", 1), "sixth guest core: on %d, host CPUs %s", on_core(a),
+          snx_kct_moved);
+    core_leave(a);
 
     printf("%u checks, %u failed\n", checks, failures);
     return failures != 0;

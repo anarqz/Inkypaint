@@ -16,9 +16,19 @@ type nn::ssl::sf::RenegotiationMode = u32;
 type nn::ssl::sf::OptionType = u32;
 type nn::ssl::sf::AlpnProtoState = u32;
 
-# ssl:s is the system's: the same commands from 0 to 9, which Splatoon 3's online client opens for its roots
-interface nn::ssl::sf::ISslService is ssl, ssl:s {
+interface nn::ssl::sf::ISslService is ssl {
     # the raw data is {SslVersion, pad, u64 pid placeholder}: the pid slot lands at 8
+    [0] CreateContext(nn::ssl::sf::SslVersion ssl_version, pid) -> object<nn::ssl::sf::ISslContext> context;
+    [1] GetContextCount() -> u32 count;
+    [2] GetCertificates(buffer<u8, 6> certificates, array<nn::ssl::sf::CaCertificateId, 5> ids) -> u32 count;
+    [3] GetCertificateBufSize(array<nn::ssl::sf::CaCertificateId, 5> ids) -> u32 size;
+    @stub [5] SetInterfaceVersion(u32 version);
+    @stub [6] FlushSessionCache(u32 type, buffer<u8, 5> host) -> u32 count;
+}
+
+# ssl:s (15.0.0+), the system's: ssl's commands, on the same contexts. Its own (100 to 105, CreateContextForSystem
+# and the sslsrv thread's core mask) are not served
+interface nn::ssl::sf::ISslServiceForSystem is ssl:s {
     [0] CreateContext(nn::ssl::sf::SslVersion ssl_version, pid) -> object<nn::ssl::sf::ISslContext> context;
     [1] GetContextCount() -> u32 count;
     [2] GetCertificates(buffer<u8, 6> certificates, array<nn::ssl::sf::CaCertificateId, 5> ids) -> u32 count;

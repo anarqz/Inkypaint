@@ -9,8 +9,8 @@
 #include "nx/hle/hle.h"
 #include "hle/hook/hooks.hook.h"
 
-#define VI_FAILED RC(114, 1)
-#define VI_MISSING RC(114, 7)
+#define VI_FAILED SNX_RC_VI_OPERATION_FAILED
+#define VI_MISSING SNX_RC_VI_NOT_FOUND
 #define LOCK() pm_lock(&g_host.vi.lock)
 #define RETURN(value) do { pm_unlock(&g_host.vi.lock); return (value); } while (0)
 static int display_valid(u64 display) {

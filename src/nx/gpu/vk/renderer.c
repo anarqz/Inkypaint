@@ -10,13 +10,16 @@
    never waits for the display: with every image still on it or queued for it, that frame isn't shown (counted). */
 #include "nx/runtime/inkypaint_display.h"
 #include "nx/runtime/inkypaint_graphics.h"
+#include "common/memory/jemalloc.h"
 #include "common/utilities/bits.h"
+#include "common/utilities/common.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/gpu.h"
+#include "nx/hle/kernel/kernel.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/log.h"
@@ -25,9 +28,11 @@
 #include "nx/runtime/guest_stats.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/vk/resource_stats.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/present_quad.h"
 #include "nx/gpu/renderer.h"
 
 static VkSemaphore g_acquired[VK_FRAMES];
@@ -41,6 +46,7 @@ static u32 g_last_transform;
 static void vkr_before_write(u64 gva, u64 size) {
     vk_lock();
     if (size) vk_release_need(gva, size);
+    vk_own_mem_need(gva, size); /* a copy engine result over the bytes lands first, so the write goes over it */
     vk_buf_before_write(gva, size);
     if (size) vk_uma_before_write(gva, size); /* what reads it in place runs first */
     if (size)
@@ -51,50 +57,111 @@ static void vkr_before_write(u64 gva, u64 size) {
     vk_rt_before_write(gva, size);
     vk_unlock();
 }
-/* pending compute and graphics results and queued releases all count their pages in g_pend_any (pending_pages.h);
-   storage images don't, so any of them pending answers yes */
+/* pending compute and graphics results, storage images and queued releases all count their pages in g_pend_any
+   (pending_pages.h) */
 static int vkr_mem_pending(u64 gva, u64 size) {
     int hit;
-    if (g_gfx_img_any) return 1;
-    vk_lock();
+    /* the tables' lock, not vk_lock: the game's threads ask this of each read they make through the GPU's address
+       space (gmem_read), and waited here for vk_lock while the GPU thread held it across its waits for the GPU */
+    pend_lock();
     hit = pend_hit(&g_pend_any, gva, size);
-    vk_unlock();
+    pend_unlock();
     return hit;
 }
 static void vkr_gfx_mem_need(u64 gva, u64 size) {
+    vk_mirror_mem_need(gva, size); /* the GPU mirror's programs' writes there landed */
+    vk_own_mem_need(gva, size);
     vk_buf_mem_need(gva, size);
     vk_uma_mem_need(gva, size); /* the in-place writes there done */
     vk_gfx_image_mem_need(gva, size);
 }
 /* the GPU range a mapping change is changing, from its begin to its end (size 0 for a change of guest memory) */
 static u64 g_mapping_gva, g_mapping_size;
-static void vkr_mapping_begin(u64 gva, u64 size, int full) {
+/* whether the renderer may hold anything over guest memory [a, a + size), with pend_lock held: pending results or
+   GPU-owned memory on its host pages, which land there, or a GPU mapping of it, through which the renderer reads and
+   writes it (gmmu_run, then the bytes, with vk_lock held). Storage images and render targets write back through their
+   GPU mapping too. Unified memory reads guest memory in place, and its imports aren't looked at here */
+static void alias_seen(void* ctx, u64 gva, u64 n) {
+    (void)gva;
+    (void)n;
+    *(int*)ctx = 1;
+}
+static int guest_covered(u64 a, u64 size) {
+    u64 page = plat_vm_page(), lo = a & ~(page - 1), hi;
+    int mapped = 0;
+    if (vk_uma() || size == ~0ull || a + size < a) return 1;
+    hi = (a + size + page - 1) & ~(page - 1);
+    if (pend_hit_guest(&g_pend_any, a, size) || own_lookup(lo, hi - lo, NULL, 0)) return 1;
+    gmmu_aliases(a, size, alias_seen, &mapped);
+    return mapped;
+}
+/* The brackets of this thread that skipped vk_lock, a bit each by depth: mem.c's brackets don't nest, the GMMU's
+   may run inside one of the renderer's own (vk_lock held there already) */
+static _Thread_local u32 t_mapping_depth, t_mapping_quick;
+/* Locks, in order: vk_lock, then pend_lock (pending_pages.h), then mem.c's (memory/own.c has the rest). Every change
+   holds pend_lock while it changes memory, from the end of its begin to its end, so nothing the renderer holds over
+   guest memory comes meanwhile: pending results (pend_add), GPU-owned memory (owned.c) and GPU mappings (this bracket,
+   for a GMMU change). A change of guest memory alone (GPU_MAPPING_GUEST_ONLY) that nothing covers takes no more. In one
+   game's menus its memory thread's MapPhysicalMemory and UnmapPhysicalMemory waited 59 s of 130 for vk_lock, up to 7.9
+   s at a time, while a landing held it waiting for a pipeline */
+static void vkr_mapping_begin(u64 gva, u64 size, int kind) {
+    u32 bit = 1u << (t_mapping_depth++ & 31);
+    pend_lock();
+    if (kind == GPU_MAPPING_GUEST_ONLY && !guest_covered(gva, size)) {
+        t_mapping_quick |= bit;
+        return;
+    }
+    t_mapping_quick &= ~bit;
+    /* taken again after vk_lock, in order, and once what lands here has landed: a landing may wait for the GPU, and
+       held pend_lock meanwhile, which the quick changes of other guest memory and the game's reads wait for. Each
+       change of the tables takes it on its own until then */
+    pend_unlock();
+    int full = kind != GPU_MAPPING_GMMU;
     vk_lock();
     g_mapping_gva = full ? 0 : gva;
     g_mapping_size = full ? 0 : size;
-    vk_release_drain();
     if (full) {
-        vk_buf_land_map();
-        vk_gfx_image_land();
-        vk_compute_land();
+        /* A change of guest memory changes only its own guest pages, and a result pending elsewhere lands there as
+           before. So the queued releases (their payloads count in g_pend_any), the buffer and compute results land,
+           all of them as before, only when one covers a page of the change, and storage images when their bytes are
+           there. svcMapPhysicalMemory maps fresh memory, where none is pending: landing every result made each map
+           wait for all of the GPU's work, and one game's memory thread waited so with its core held */
+        int hit = pend_hit_guest(&g_pend_any, gva, size);
+        if (hit) vk_release_drain();
+        if (hit) vk_buf_land_map();
+        if (hit) vk_mirror_mem_need(0, ~0ull); /* the GPU mirror's programs' writes, all of them */
+        vk_gfx_image_guest_need(gva, size);
+        if (hit) vk_compute_land();
+        vk_own_mem_need(0, 0);
         /* last, as the landings may submit: mem.c's change of guest memory [gva, gva + size), whose in-place readers
            run and reach the driver first */
         vk_uma_mapping_begin(gva, size);
     } else {
+        vk_release_drain(); /* before any translation changes: a payload loses the pages it gained */
         vk_buf_mem_need_map(gva, size);
+        vk_mirror_mem_need(gva, size);
         vk_gfx_image_mem_need(gva, size);
         vk_compute_mem_need_map(gva, size);
         /* Images still describe the old backing until the page table changes. */
         vk_rt_before_write(gva, size);
     }
+    pend_lock();
 }
 /* the pages changed count what is pending at the guest pages they show now. A change of guest memory (full) leaves
    the GMMU as it was: pending pages are compared by address, and freed memory is landed first */
 static void vkr_mapping_end(void) {
+    u32 bit = 1u << (--t_mapping_depth & 31);
+    /* no GPU mapping shows the pages: no pending page count changes, and nothing the buffers keep describes them
+       (vk_buf_mapping_changed) */
+    if (t_mapping_quick & bit) {
+        pend_unlock();
+        return;
+    }
     vk_uma_mapping_end(); /* first: what follows may submit */
     vk_buf_mapping_changed();
     pend_remap(g_mapping_gva, g_mapping_size);
     g_mapping_size = 0;
+    pend_unlock();
     vk_unlock();
 }
 
@@ -107,6 +174,7 @@ static int vkr_start(void) {
         LOG("vulkan: this GPU has no anisotropic filtering, so anisotropy=%d does nothing\n", g_vk_anisotropy);
     if (g_vk_scale != 1.0f) LOG("vulkan: render targets at %.2fx\n", g_vk_scale);
     vk_cmd_init();
+    vk_render_upload_cache_reset();
     vk_pipeline_init();
     vk_own_init(); /* GPU engines' results stay on the GPU where guest memory can be trapped (memory/own.c) */
     g_gpu_before_write = vkr_before_write;
@@ -153,6 +221,12 @@ static void vkr_samples_reset(u32 owner) {
     vk_query_reset(owner);
     vk_unlock();
 }
+static int vkr_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawOwner* owner) {
+    vk_lock();
+    int result = vk_render_xfb_control(owner_id, control, what, stride, owner);
+    vk_unlock();
+    return result;
+}
 static void vkr_samples_enable(u32 owner, int on) {
     vk_lock();
     vk_query_enable(owner, on);
@@ -189,10 +263,17 @@ static void vkr_method_barrier(int kind)
 	 * draws that read results of earlier ones get one there (buffer.c
 	 * gfx_gpu_src). Ended here, the pass ended about 120 times a frame in one
 	 * game's open world. Writes that none of those track (stores into guest
-	 * memory read in place) are not covered yet, so only the opt-in
-	 * vk_descriptors setting skips it.
+	 * memory read in place) are not covered yet, so it is skipped only where
+	 * the device runs graphics descriptor buffers or heaps, which the
+	 * vk_descriptors_mode setting asks for: a device that has neither draws with
+	 * descriptor sets and keeps every fragment barrier.
 	 */
-	if (kind == 1 || kind == 3 || (kind == 0 && g_settings.descriptor_buffers))
+	if (kind == 1 || kind == 3 || (kind == 0 && (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support)))
+		return;
+	/* With no store since the last one, the fragment and texture barrier has nothing the renderer doesn't order
+	 * itself: Splatoon Raiders ended about 70 passes a frame here, each a tile store and load on a tiler and a
+	 * gap of the GPU's between Metal encoders (4 of its 21 ms a frame on an M2) */
+	if (kind == 0 && !__atomic_load_n(&g_vk_shader_stores, __ATOMIC_RELAXED))
 		return;
 
 	vk_lock();
@@ -216,6 +297,7 @@ static void vkr_method_barrier(int kind)
 	vk_render_end();
 	/* CPU-visible releases wait for completion in the release path. */
 	rec_CmdPipelineBarrier2(vk_cmd(), &di);
+	g_vk_shader_stores = 0;
 	vk_buf_ordered();
 	vk_unlock();
 }
@@ -225,6 +307,13 @@ static int vkr_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, in
     int r = vk_blit2d(s, d, dx, dy, dw, dh, sx, sy, sdx, sdy);
     vk_unlock();
     return r; /* 0: the front end copies through memory, with the renderer's rt_flush and rt_reload around it */
+}
+static int vkr_blit_filter(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy,
+                           double sdx, double sdy, int linear) {
+    vk_lock();
+    int result = vk_blit2d_filter(s, d, dx, dy, dw, dh, sx, sy, sdx, sdy, linear);
+    vk_unlock();
+    return result;
 }
 static int vkr_vic_compose(const VicJob* j) { return vk_vic_compose(j); } /* it takes vk_lock */
 static int vkr_nvdec_write(const NvdecPic* p) { return vk_nvdec_write(p); }   /* it takes vk_lock */
@@ -246,6 +335,7 @@ static void vkr_dispatch(const DispatchState* d) {
     if (!g_settings.compute_dispatches) return;
     r3d_pending_flush(); /* a merged draw the front end is holding comes first */
     vk_lock();
+    g_vk_shader_stores = 1;
     vk_dispatch(d);
     vk_unlock();
 }
@@ -283,7 +373,8 @@ static Surf* cpu_frame(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bh
                                 .arrayLayers = 1,
                                 .samples = VK_SAMPLE_COUNT_1_BIT,
                                 .tiling = VK_IMAGE_TILING_OPTIMAL,
-                                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                         VK_IMAGE_USAGE_SAMPLED_BIT,
                                 .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
         VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
         if (!VK_OK(vmaCreateImage(g_vk.vma, &ii, &aci, &g_cpu_img->img, &g_cpu_img->mem, NULL))) {
@@ -382,6 +473,17 @@ static void gpu_memory_plots(void) {
     SNX_PLOT("gpu memory", used);
     SNX_PLOT("gpu memory budget", budget);
 }
+/* the host's heap, its footprint and the memory the system can still give: once a second, as the footprint reads a
+   file on Linux and the available memory a whole /proc/meminfo. What a leak or a GC shows is here, not in the GPU's */
+static void host_memory_plots(void) {
+    static u64 last;
+    u64 now = plat_ns(), free;
+    if (last && now - last < 1000000000ull) return;
+    last = now;
+    SNX_PLOT("host heap", snx_heap_used());
+    SNX_PLOT("host rss", snx_footprint());
+    if (snx_memory_available(&free)) SNX_PLOT("host free", free);
+}
 #endif
 
 /* The window's image: src's g_last_ rectangle (a frame of fw x fh, flipped by transform) letterboxed on black, or
@@ -392,6 +494,7 @@ static void gpu_memory_plots(void) {
 static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 released_ns, u64 period_ns,
                  u32 shown_syncpt) {
     SNX_ZONE(z_show, "vk show");
+    if (transform & 4) { u32 w = fw; fw = fh; fh = w; }
     /* the size the swapchain was made for, not the extent the surface clamped it to: that can stay different */
     int ww, wh, srgb = src ? is_srgb(src->f.vk) : g_sc_srgb, shown = backend_window_shown();
     backend_window_size(&ww, &wh);
@@ -476,9 +579,15 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                                                    {(i32)(g_last_x + g_last_w), (i32)(g_last_y + g_last_h), 1}},
                                     .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                                     .dstOffsets = {{dx, dy, 0}, {dx + (i32)dw, dy + (i32)dh, 1}}};
-                flip_src(&blit, transform); /* render targets stay in guest order */
-                rec_CmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc,
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                if (transform & 4) {
+                    VkRect2D crop = {{(i32)g_last_x, (i32)g_last_y}, {g_last_w, g_last_h}};
+                    VkRect2D destination = {{dx, dy}, {dw, dh}};
+                    vk_present_quad(src, sc, g_vk.sc_format, g_vk.sc_extent, crop, destination, transform, 1);
+                } else {
+                    flip_src(&blit, transform); /* render targets stay in guest order */
+                    rec_CmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                }
             }
             {
                 int safe[4] = {(int)cx, (int)cy, (int)cw, (int)ch};
@@ -496,17 +605,22 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
         static u64 last_present_ns, slow_frames, slowest_ns;
         [[maybe_unused]] static u64 was_drawn; /* the draws plot's base; only the profiler reads it */
         /* the counters as of the last present: a slow frame says what it did, which names what a hitch waited for */
-        static u64 was[12];
-        u64 now_ns = plat_ns(), is[11];
+        static u64 was[15];
+        static VkResourceStats resource_was;
+        VkResourceStats resource_is = g_vk_resource_stats;
+        u64 now_ns = plat_ns(), is[15] = {0};
         vk_pipeline_stats(&is[0], &is[1], &is[2], &is[3], &is[4], &is[5]);
         vk_tex_stats(&is[6], &is[7]);
         is[8] = vk_rt_made();
         is[9] = g_vk_finish_ns / 1000000;
+        vk_texture_pipeline_stats(&is[10], &is[11]);
+        for (u32 k = 0; k < VK_WAIT_N; k++) is[12 + k] = g_vk_wait_ns[k];
         if (last_present_ns) {
             u64 d = now_ns - last_present_ns;
             SNX_PLOT("frame ms", (double)d / 1e6);
 #if defined(SNX_TRACY)
             gpu_memory_plots();
+            host_memory_plots();
             /* what the CPU has put in the queues and the GPU hasn't got through: the CPU running ahead of the GPU
                (a submit backlog), and the compute batches waiting to land */
             {
@@ -515,10 +629,11 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                 SNX_PLOT("submits pending", (double)(sub - done));
                 vk_compute_progress(&csub, &cdone);
                 SNX_PLOT("compute pending", (double)(csub - cdone));
-                SNX_PLOT("dispatches", (double)(g_vk_dispatches - was[10]));
-                was[10] = g_vk_dispatches;
-                SNX_PLOT("compute cpu reads", (double)(g_vk_cs_cpu_reads - was[11]));
-                was[11] = g_vk_cs_cpu_reads;
+                static u64 was_dispatches, was_reads;
+                SNX_PLOT("dispatches", (double)(g_vk_dispatches - was_dispatches));
+                was_dispatches = g_vk_dispatches;
+                SNX_PLOT("compute cpu reads", (double)(g_vk_cs_cpu_reads - was_reads));
+                was_reads = g_vk_cs_cpu_reads;
             }
 #endif
             SNX_PLOT("draws", (double)(g_vk_drawn - was_drawn));
@@ -533,21 +648,57 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                 slow_frames++;
                 LOG_LIMIT(200,
                           "vulkan: a %llu ms frame: %llu shaders translated (%llu ms), %llu pipelines made (%llu ms waited "
-                          "for), %llu render targets made, %llu texture uploads (%llu KB), %llu ms in finishes\n",
+                          "for), %llu render targets made, %llu texture uploads (%llu KB), %llu ms in finishes; "
+                          "%llu internal texture pipelines (%llu ms); GPU waits finish/recycle/submit %llu/%llu/%llu ms\n",
                           (unsigned long long)(d / 1000000), (unsigned long long)(is[4] - was[4]),
                           (unsigned long long)(is[5] - was[5]), (unsigned long long)(is[0] - was[0]),
                           (unsigned long long)(is[3] - was[3]), (unsigned long long)(is[8] - was[8]),
                           (unsigned long long)(is[6] - was[6]), (unsigned long long)((is[7] - was[7]) >> 10),
-                          (unsigned long long)(is[9] - was[9]));
+                          (unsigned long long)(is[9] - was[9]),
+                          (unsigned long long)(is[10] - was[10]),
+                          (unsigned long long)((is[11] - was[11]) / 1000000),
+                          (unsigned long long)((is[12 + VK_WAIT_FINISH] - was[12 + VK_WAIT_FINISH]) / 1000000),
+                          (unsigned long long)((is[12 + VK_WAIT_RECYCLE] - was[12 + VK_WAIT_RECYCLE]) / 1000000),
+                          (unsigned long long)((is[12 + VK_WAIT_SUBMIT] - was[12 + VK_WAIT_SUBMIT]) / 1000000));
+                /* These CPU categories exclude nested resource categories. Pipeline and wait counters above can
+                   overlap them, so the two groups must not be added as independent parts of a frame. */
+                for (u32 k = 0; k < VK_RESOURCE_N; k++) {
+                    static const char* const names[VK_RESOURCE_N] = {
+                        [VK_RESOURCE_IMAGE_QUERY] = "image requirements",
+                        [VK_RESOURCE_IMAGE_CREATE] = "image allocation",
+                        [VK_RESOURCE_IMAGE_DESTROY] = "image destruction",
+                        [VK_RESOURCE_SURFACE_CREATE] = "target setup",
+                        [VK_RESOURCE_RT_RELOAD] = "target reload",
+                        [VK_RESOURCE_SURFACE_RECLAIM] = "surface reclaim",
+                        [VK_RESOURCE_BUFFER_MAINTENANCE] = "buffer maintenance",
+                        [VK_RESOURCE_BUFFER_CACHE_BUILD] = "buffer cache build"};
+                    u64 ns = resource_is.ns[k] - resource_was.ns[k];
+                    if (ns >= 1000000)
+                        LOG_LIMIT(400, "vulkan: frame resource CPU: %s %llu ms (%llu calls)\n", names[k],
+                                  (unsigned long long)(ns / 1000000),
+                                  (unsigned long long)(resource_is.calls[k] - resource_was.calls[k]));
+                }
             }
             if (d > slowest_ns) slowest_ns = d;
         }
         memcpy(was, is, sizeof was);
+        resource_was = resource_is;
         last_present_ns = now_ns;
         g_vk_present++;
         vk_rtdump_present();
-        stats_frame(now_ns);
-        if (g_vk_present == 1 || g_vk_present % 600 == 0) guest_stats_log(now_ns, g_vk_present);
+        {
+            SnxStatsGpu gpu = {0};
+            if (__atomic_load_n(&g_settings.stats, __ATOMIC_RELAXED)) { /* read only while the box shows */
+                gpu.busy_ns = vk_gpuprof_busy_ns();
+                gpu.timed = vk_gpuprof_timed();
+                vk_mem_driver_use(&gpu.vram, &gpu.vram_budget);
+            }
+            stats_frame(now_ns, &gpu);
+        }
+        if (g_vk_present == 1 || g_vk_present % 600 == 0) {
+            guest_stats_log(now_ns, g_vk_present);
+            ipc_stats_log(now_ns);
+        }
         vk_mem_present();
         if (g_last) vk_surf_touch(g_last); /* what screenshots read stays */
         vk_tex_frame();
@@ -556,39 +707,113 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
         if (g_vk_present % 600 == 0) {
             char cs_why[256];
             u64 cs_skipped = vk_cs_skipped(cs_why, sizeof cs_why);
-            LOG("vulkan: %llu draws, %llu skipped; %llu dispatches in %llu batches (%llu ms waiting), %llu skipped%s; "
+            LOG("vulkan: %llu draws, %llu skipped (%llu mesh draws, %llu skipped); %llu dispatches in %llu batches "
+                "(%llu ms waiting), %llu skipped%s; "
                 "%llu finishes (%llu ms); %llu reads past queued releases (%llu samples counts written on the GPU); "
-                "%llu descriptor sets written, %llu reused; "
+                "%llu descriptor sets written, %llu reused (%u descriptor pools, %llu sets with texture arrays taken "
+                "from them); "
                 "%llu draws kept the last one's shaders and pipeline (%llu checked), %llu its targets\n",
-                (unsigned long long)g_vk_drawn, (unsigned long long)g_vk_skipped, (unsigned long long)g_vk_dispatches,
+                (unsigned long long)g_vk_drawn, (unsigned long long)g_vk_skipped, (unsigned long long)g_vk_mesh_draws,
+                (unsigned long long)(g_vk_mesh_draws - g_vk_mesh_drawn), (unsigned long long)g_vk_dispatches,
                 (unsigned long long)g_vk_cs_batches,
                 (unsigned long long)(__atomic_load_n(&g_vk_cs_wait_ns, __ATOMIC_RELAXED) / 1000000),
                 (unsigned long long)cs_skipped, cs_why, (unsigned long long)g_vk_finishes,
                 (unsigned long long)(g_vk_finish_ns / 1000000),
                 (unsigned long long)__atomic_load_n(&g_vk_release_forwards, __ATOMIC_RELAXED),
                 (unsigned long long)__atomic_load_n(&g_vk_counts_on_gpu, __ATOMIC_RELAXED),
-                (unsigned long long)g_vk_dset_new, (unsigned long long)g_vk_dset_reused,
-                (unsigned long long)g_vk_draw_kept, (unsigned long long)g_vk_draw_checked,
-                (unsigned long long)g_vk_targets_kept);
+                (unsigned long long)g_vk_dset_new, (unsigned long long)g_vk_dset_reused, vk_desc_pools(),
+                (unsigned long long)vk_desc_array_sets(), (unsigned long long)g_vk_draw_kept,
+                (unsigned long long)g_vk_draw_checked, (unsigned long long)g_vk_targets_kept);
             {
-                u64 pipes, hits, make_ms, pipe_ms, shaders, shader_ms, uploads, upload_bytes;
+                static u64 synced_was;
+                if (g_rec_barriers_synced != synced_was)
+                    LOG("vulkan: %llu barriers of the last 600 frames waited for the recording thread to finish its "
+                        "ring, for a structure chained to them\n",
+                        (unsigned long long)(g_rec_barriers_synced - synced_was));
+                synced_was = g_rec_barriers_synced;
+            }
+            {
+                u64 pipes, hits, make_ms, pipe_ms, shaders, shader_ms, uploads, upload_bytes, partial, partial_bytes;
                 vk_pipeline_stats(&pipes, &hits, &make_ms, &pipe_ms, &shaders, &shader_ms);
                 vk_tex_stats(&uploads, &upload_bytes);
+                vk_tex_partial_stats(&partial, &partial_bytes);
                 LOG("vulkan: %llu shaders translated (%llu ms), %llu pipelines made (%llu from the cache, %llu ms "
-                    "making, %llu ms waited for), %llu render targets made, %llu texture uploads (%llu MB); %llu "
-                    "frames over 50 ms in the last 600, the slowest %llu ms\n",
+                    "making, %llu ms waited for), %llu render targets made, %llu texture uploads (%llu MB), %llu of "
+                    "them some blocks alone (%llu MB); %llu frames over 50 ms in the last 600, the slowest %llu ms\n",
                     (unsigned long long)shaders, (unsigned long long)shader_ms, (unsigned long long)pipes,
                     (unsigned long long)hits, (unsigned long long)make_ms, (unsigned long long)pipe_ms,
                     (unsigned long long)vk_rt_made(), (unsigned long long)uploads,
-                    (unsigned long long)(upload_bytes >> 20), (unsigned long long)slow_frames,
+                    (unsigned long long)(upload_bytes >> 20), (unsigned long long)partial,
+                    (unsigned long long)(partial_bytes >> 20), (unsigned long long)slow_frames,
                     (unsigned long long)(slowest_ns / 1000000));
                 slow_frames = slowest_ns = 0;
-                u64 bc7_levels, bc7_bytes, bc7_rgba8;
-                vk_astc_stats(&bc7_levels, &bc7_bytes, &bc7_rgba8);
+                if (g_vk.has_gpl) {
+                    u64 made[4], hits[4], make_ms[4], links, link_ms, opts, opt_ms;
+                    vk_pipeline_lib_stats(made, hits, make_ms, &links, &link_ms, &opts, &opt_ms);
+                    LOG("vulkan: pipeline libraries: %llu pre-rasterization and %llu fragment shader parts made (%llu "
+                        "and %llu from the cache, %llu and %llu ms), %llu vertex input and %llu fragment output parts "
+                        "(%llu ms); %llu links (%llu ms); %llu optimized pipelines made in the background (%llu ms)\n",
+                        (unsigned long long)made[1], (unsigned long long)made[2], (unsigned long long)hits[1],
+                        (unsigned long long)hits[2], (unsigned long long)make_ms[1], (unsigned long long)make_ms[2],
+                        (unsigned long long)made[0], (unsigned long long)made[3],
+                        (unsigned long long)(make_ms[0] + make_ms[3]), (unsigned long long)links,
+                        (unsigned long long)link_ms, (unsigned long long)opts, (unsigned long long)opt_ms);
+                    u64 warm_made, warm_hit, warm_ms;
+                    vk_pipeline_lib_warm_stats(&warm_made, &warm_hit, &warm_ms);
+                    if (warm_made)
+                        LOG("vulkan: %llu shipped programs' parts warmed ahead of their draws (%llu from the cache, "
+                            "%llu ms)\n",
+                            (unsigned long long)warm_made, (unsigned long long)warm_hit,
+                            (unsigned long long)warm_ms);
+                    u64 waits, wait_ms, behind_ms, max_ms;
+                    int opt_workers;
+                    vk_pipeline_lib_waits(&waits, &wait_ms, &behind_ms, &max_ms, &opt_workers);
+                    LOG("vulkan: %llu new pipelines of draws waited %llu ms for a worker (%llu ms of it with every "
+                        "worker busy and one or more on an optimized pipeline), the longest %llu ms; %d worker(s) at "
+                        "most on optimized pipelines\n",
+                        (unsigned long long)waits, (unsigned long long)wait_ms, (unsigned long long)behind_ms,
+                        (unsigned long long)max_ms, opt_workers);
+                }
+                u64 bc7_levels, bc7_hits, bc7_bytes, bc7_rgba8, cache_reads, cache_stored, cache_restarts, cache_file;
+                vk_astc_stats(&bc7_levels, &bc7_hits, &bc7_bytes, &bc7_rgba8);
+                vk_bc7_cache_stats(&cache_reads, &cache_stored, &cache_restarts, &cache_file);
                 if (bc7_levels)
-                    LOG("vulkan: %llu ASTC texture levels uploaded as BC7, %llu MB where RGBA8 takes %llu MB\n",
+                    LOG("vulkan: %llu ASTC texture levels or regions uploaded straight to BC7, %llu MB where RGBA8 "
+                        "takes %llu MB; %llu encoder dispatches in all\n",
                         (unsigned long long)bc7_levels, (unsigned long long)(bc7_bytes >> 20),
-                        (unsigned long long)(bc7_rgba8 >> 20));
+                        (unsigned long long)(bc7_rgba8 >> 20), (unsigned long long)vk_astc_dispatches());
+                if (cache_file)
+                    LOG("vulkan: the BC7 cache gave %llu levels and took %llu new; its file holds %llu MB (started over "
+                        "%llu times at %llu MB)\n",
+                        (unsigned long long)bc7_hits, (unsigned long long)cache_stored,
+                        (unsigned long long)(cache_file >> 20), (unsigned long long)cache_restarts,
+                        (unsigned long long)(VK_BC7_CACHE_MAX >> 20));
+                VkLaterStats later;
+                vk_tex_later_stats(&later);
+                if (later.made || later.waiting || later.restarted || later.went_hot)
+                    LOG("vulkan: %llu ASTC textures made BC7 between frames (%llu MB of RGBA8 freed, %llu blocks "
+                        "encoded, %llu encodes started over for a write); %u waiting, %llu MB as RGBA8; %u held "
+                        "Exact for their writes (%llu went so, %llu made BC7 again)\n",
+                        (unsigned long long)later.made, (unsigned long long)(later.freed >> 20),
+                        (unsigned long long)later.blocks, (unsigned long long)later.restarted, later.waiting,
+                        (unsigned long long)(later.waiting_bytes >> 20), later.hot, (unsigned long long)later.went_hot,
+                        (unsigned long long)later.cooled);
+                VkAstcBackground bg;
+                vk_astc_background_stats(&bg);
+                if (bg.quick || bg.hits)
+                    LOG("vulkan: %llu very large ASTC levels encoded quickly, %llu given their fast build in the "
+                        "background (%llu done, %llu going: %llu pieces stored, %llu ms of the CPU on %llu threads, "
+                        "%llu pieces on the GPU, %llu loaded from the cache), %llu whose fast build came from the "
+                        "cache\n",
+                        (unsigned long long)bg.quick, (unsigned long long)bg.made, (unsigned long long)bg.finished,
+                        (unsigned long long)bg.pending, (unsigned long long)bg.stored,
+                        (unsigned long long)(bg.cpu_ns / 1000000), (unsigned long long)bg.threads,
+                        (unsigned long long)bg.gpu_pieces, (unsigned long long)bg.loaded, (unsigned long long)bg.hits);
+                u64 sparse_binds, sparse_ns;
+                vk_sparse_stats(&sparse_binds, &sparse_ns);
+                if (sparse_binds)
+                    LOG("vulkan: %llu sparse binds of the textures mapped in part (%llu ms waited for)\n",
+                        (unsigned long long)sparse_binds, (unsigned long long)(sparse_ns / 1000000));
                 u64 early_made, early_hits, early_left;
                 vk_pipeline_prewarm_stats(&early_made, &early_hits, &early_left);
                 if (early_made || early_left)
@@ -609,10 +834,11 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                 vmaGetHeapBudgets(g_vk.vma, b);
                 vmaGetMemoryProperties(g_vk.vma, &mp);
                 for (u32 q = 0; q < mp->memoryHeapCount && at < sizeof line; q++)
-                    at += (size_t)snprintf(line + at, sizeof line - at, "%s heap %u %llu of %llu MB (%llu ours)",
-                                           q ? "," : "", q, (unsigned long long)(b[q].usage >> 20),
-                                           (unsigned long long)(b[q].budget >> 20),
-                                           (unsigned long long)(b[q].statistics.blockBytes >> 20));
+                    at += (size_t)snprintf(
+                        line + at, sizeof line - at, "%s heap %u %llu of %llu MB (%llu ours, %llu of it allocated)",
+                        q ? "," : "", q, (unsigned long long)(b[q].usage >> 20),
+                        (unsigned long long)(b[q].budget >> 20), (unsigned long long)(b[q].statistics.blockBytes >> 20),
+                        (unsigned long long)(b[q].statistics.allocationBytes >> 20));
                 LOG("vulkan: memory used and budgeted:%s\n", line);
             }
             {
@@ -634,13 +860,26 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                 "begun again), %llu through a copy\n",
                 (unsigned long long)g_vk_fb_draws, (unsigned long long)g_vk_fb_barriers,
                 (unsigned long long)g_vk_fb_restarts, (unsigned long long)g_vk_rt_copies);
+            if (g_vk_capture_draws || g_vk_capture_capped)
+                LOG("vulkan: %llu draws captured a primitive at a time (%llu primitives), %llu skipped past %u "
+                    "primitives\n",
+                    (unsigned long long)g_vk_capture_draws, (unsigned long long)g_vk_capture_primitives,
+                    (unsigned long long)g_vk_capture_capped, VK_CAPTURE_PRIMITIVES_MAX);
             LOG("vulkan: %llu rendering passes, %llu clear commands, %llu attachments cleared and %llu left undefined "
-                "by their load op\n",
+                "by their load op; %llu buffers filled ahead of the passes\n",
                 (unsigned long long)g_vk_passes, (unsigned long long)g_vk_clear_cmds,
-                (unsigned long long)g_vk_clear_loads, (unsigned long long)g_vk_dontcare_loads);
+                (unsigned long long)g_vk_clear_loads, (unsigned long long)g_vk_dontcare_loads,
+                (unsigned long long)vk_buf_ahead());
+            if (g_vk_area_passes)
+                LOG("vulkan: %llu passes drew in part of their targets alone and took that for their render area, "
+                    "%.0f%% of its pixels\n",
+                    (unsigned long long)g_vk_area_passes, 100.0 * (double)g_vk_area_pixels / (double)g_vk_area_full);
             vk_pass_ends_log();
+            vk_finishes_log();
+            vk_ww_stats(600);
+            vk_rec_sites_log();
             vk_descriptors_stats();
-            /* what the GPU engines keep on the GPU (docs/GPU_OWNERSHIP.md), and what the CPU had to wait for */
+            /* what the GPU engines keep on the GPU (docs/layers/gpu/ownership.md), and what the CPU had to wait for */
             LOG("vulkan: GPU-owned guest memory landed for the CPU %llu times, render targets written back for an "
                 "engine %llu times\n",
                 (unsigned long long)own_landings(), (unsigned long long)g_vk_rt_readbacks);
@@ -649,6 +888,8 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
     /* Offscreen frames still submit and advance the frame ring. g_last remains available for readback. */
     vk_submit(wait, VK_PIPELINE_STAGE_2_CLEAR_BIT, signal);
     if (game) vk_renderdoc_present(g_vk_present);
+    /* after the frame's submission, so that the GPU's piece of a background encode never holds up the present */
+    vk_astc_background();
     vk_frame_next(); /* every show used this frame's slot and acquire semaphore, the menu's own too */
     if (signal) {
         /* after the frame's submission, whose semaphore it waits on, without waiting for its recording */
@@ -664,6 +905,8 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
             VK_OK(r);
     } else /* not presented: displayed never, once the presents before it are done with */
         vk_display_presented(VK_NULL_HANDLE, 0, game, released_ns, shown_syncpt);
+    /* the BC7 encoder's share of the frame after its present, which it never holds back */
+    vk_tex_later_frame();
     if (recreate && !g_lost && !g_vk.sc_lost) { /* not when this frame's create found the surface lost */
         vk_finish();
         vk_swapchain_create(srgb);
@@ -746,7 +989,8 @@ static const u8* surf_read(Surf* s, u32 x, u32 y, u32 w, u32 h, u32 transform, u
                             .arrayLayers = 1,
                             .samples = VK_SAMPLE_COUNT_1_BIT,
                             .tiling = VK_IMAGE_TILING_OPTIMAL,
-                            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkImage tmp;
@@ -770,9 +1014,22 @@ static const u8* surf_read(Surf* s, u32 x, u32 y, u32 w, u32 h, u32 transform, u
                         .srcOffsets = {{(i32)x, (i32)y, 0}, {(i32)(x + w), (i32)(y + h), 1}},
                         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                         .dstOffsets = {{0, 0, 0}, {(i32)dw, (i32)dh, 1}}};
-    flip_src(&blit, transform); /* screenshots show the window's transform, offscreen and headless presents too */
-    rec_CmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                   &blit, dw == w && dh == h ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    if (transform & 4) {
+        VkRect2D crop = {{(i32)x, (i32)y}, {w, h}}, destination = {{0, 0}, {dw, dh}};
+        /* The raster copy covers the whole temporary image. Its LOAD still requires defined contents. */
+        VkClearColorValue black = {{0, 0, 0, 1}};
+        VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        rec_CmdClearColorImage(cb, tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+        if (!vk_present_quad(s, tmp, ii.format, (VkExtent2D){dw, dh}, crop, destination, transform,
+                             dw != h || dh != w)) {
+            vk_defer_image(tmp, tmem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+            return NULL;
+        }
+    } else {
+        flip_src(&blit, transform);
+        rec_CmdBlitImage(cb, s->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                        &blit, dw == w && dh == h ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+    }
     vk_barrier(cb, tmp, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -794,29 +1051,25 @@ static const u8* surf_read(Surf* s, u32 x, u32 y, u32 w, u32 h, u32 transform, u
 /* a part of a surface, blitted to RGBA8 and read back: its hash, and a .ppm at path if given */
 static u64 surf_save(Surf* s, u32 x, u32 y, u32 w, u32 h, u32 transform, const char* path) {
     u64 hash = 1469598103934665603ull;
-    u32 dw = w, dh = h;
-    if (inkypaint_display_fill()) {
+    u32 dw = transform & 4 ? h : w, dh = transform & 4 ? w : h;
+    if (inkypaint_display_fill()) { /* the shot at the window's aspect, as the game's world fills it */
         float aspect = inkypaint_display_aspect();
-        if (aspect > (float)w / h) dw = (u32)(h * aspect + .5f);
-        else dh = (u32)(w / aspect + .5f);
+        if (aspect > (float)dw / dh)
+            dw = (u32)(dh * aspect + .5f);
+        else
+            dh = (u32)(dw / aspect + .5f);
     }
     const u8* px = surf_read(s, x, y, w, h, transform, dw, dh);
-    w = dw;
-    h = dh;
     if (!px) return hash;
     /* the pixels as the device wrote them, little-endian words: the hash is the same on every host */
-    for (u64 i = 0; i < (u64)w * h; i++) hash = snx_fnv_step(hash, snx_ld_le32(px + i * 4));
+    for (u64 i = 0; i < (u64)dw * dh; i++) hash = snx_fnv_step(hash, snx_ld_le32(px + i * 4));
     if (path) {
         char fn[1100];
         snprintf(fn, sizeof fn, "%s.ppm", path);
         FILE* f = fopen(fn, "wb");
         int ok = f != NULL;
         if (f) {
-            fprintf(f, "P6\n%u %u\n255\n", w, h);
-            for (u64 i = 0; i < (u64)w * h && ok; i++) {
-                u8 rgb[3] = {px[i * 4], px[i * 4 + 1], px[i * 4 + 2]};
-                ok = fwrite(rgb, 1, 3, f) == 3;
-            }
+            ok = !snx_ppm_write(f, dw, dh, px, 4, (ptrdiff_t)dw * 4, SNX_PPM_RGBA);
             ok = fclose(f) == 0 && ok;
         }
         if (!ok) WARN_LIMIT(1, "vulkan: the screenshot %s couldn't be written\n", fn);
@@ -845,6 +1098,8 @@ static int vkr_thumbnail(u8* rgba, u32 w, u32 h) {
 
 /* the stall watchdog: the releases queued and how far the submissions they wait for have got */
 static void vk_report_stall(void) {
+    static u64 last_gdone, last_cdone;
+    static int have;
     u64 n, gate, cgate, gsub, gdone, csub, cdone;
     vk_release_queued(&n, &gate, &cgate);
     vk_submit_progress(&gsub, &gdone);
@@ -872,11 +1127,18 @@ static void vk_report_stall(void) {
          "MiB of them\n",
          (unsigned long long)(vk_ring_bytes() >> 20), (unsigned long long)(vk_dead_buffer_bytes() >> 20),
          (unsigned long long)(vk_deferred_bytes() >> 20));
+    /* a wedge is a GPU whose done count stopped moving, not merely one that is behind: name its last draw then */
+    if (have && ((gdone < gsub && gdone == last_gdone) || (cdone < csub && cdone == last_cdone)))
+        vk_checkpoint_dump("stall");
+    last_gdone = gdone;
+    last_cdone = cdone;
+    have = 1;
 }
 static void vkr_idle(void) {
     vk_lock();
     vk_buf_land_syncwait(); /* results recorded since the last release, which a finish alone leaves pending */
     vk_gfx_image_land();
+    vk_own_mem_need(0, 0);
     vk_compute_land();
     vk_finish();
     vk_release_drain();
@@ -927,12 +1189,16 @@ const Renderer vk_renderer = {
     .start_failure = vk_start_failure,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .stream_run = vk_ww_stream,
+    .mem_seen = vk_ww_seen,
+    .ready = vk_frame_ready,
     .clear = vkr_clear,
     .draw_texture = vkr_draw_texture,
     .discard = vkr_discard,
     .draw = vkr_draw,
+    .xfb_control = vkr_xfb_control,
     .method_barrier = vkr_method_barrier,
     .blit = vkr_blit,
+    .blit_filter = vkr_blit_filter,
     .vic_compose = vkr_vic_compose,
     .nvdec_write = vkr_nvdec_write,
     .nvdec_hw_device = vkr_nvdec_hw_device,
@@ -949,6 +1215,7 @@ const Renderer vk_renderer = {
     .before_syncwait = vkr_before_syncwait,
     .stream_incr = vkr_stream_incr,
     .release_write = vk_release_write,
+    .release_timestamp = vk_release_timestamp,
     .release_need = vk_release_need,
     .release_read = vk_release_read,
     .release_value = vk_release_value,
@@ -956,6 +1223,8 @@ const Renderer vk_renderer = {
     .render_predicate_drop = vk_render_predicate_drop,
     .release_retire = vk_release_retire,
     .report_stall = vk_report_stall,
+    .memory_text = vk_memory_text,
+    .memory_blocks = vk_memory_blocks,
     .idle = vkr_idle,
     .reset = vkr_reset,
     .flush_targets = vkr_flush_targets,
@@ -968,10 +1237,10 @@ const Renderer vk_renderer = {
     .present_buffer = vkr_present_buffer,
     .display_wait = vk_display_wait,
     .screenshot = vkr_screenshot,
+    .capture = vk_renderdoc_capture,
     .thumbnail = vkr_thumbnail,
     .refresh = vkr_refresh,
     .save = vk_pipeline_save,
     .release_window = vk_window_release,
     .prepare = vk_pipeline_prepare,
 };
-const Renderer* g_renderer = &vk_renderer;

@@ -50,9 +50,9 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
    Where the renderer knows when frames are displayed (renderer.h display_wait, the frame_pacing setting), the game's
    pace also goes by the display: a frame is released once the game's frames presented before it have been displayed
    (all but one where the display doesn't hold them until their refresh), so none queues for the display behind
-   another, and the timer's period is the display's refresh times the refreshes nearest the swap interval's, so it
-   doesn't drift from the display (a 59.94 Hz one). A display that stops taking frames (a window covered) leaves the
-   timer alone until it takes them again.
+   another, and the timer's period follows a near-identical display clock (a 59.94 Hz one). Incompatible refresh
+   ratios keep the game's period instead of rounding its frame rate down. A display that stops taking frames leaves
+   the timer alone until it takes them again.
 
    The console's display runs at the game's rate (60 Hz), and vi lets a buffer go at its own vsync. A host display
    whose refresh is no whole fraction of the game's period (72 Hz or 144 Hz under a 60 fps game) shows the frames
@@ -65,7 +65,9 @@ int present_display_keeps(u64 period, u64 refresh) {
     if (!refresh || !period) return 0;
     n = (period + refresh / 2) / refresh;
     d = n * refresh;
-    return n && (d > period ? d - period : period - d) <= period / 32;
+    /* Allow clock drift, including 60/1.001 Hz, rather than a different frame rate. A 350 Hz display rounds a
+       30 Hz period to twelve refreshes (29.17 Hz); the old 1/32 tolerance silently applied that slower pace. */
+    return n && (d > period ? d - period : period - d) <= period / 512;
 }
 
 u64 present_display_period(u64 period, u64 refresh) {
@@ -108,8 +110,10 @@ void present_pace(u32 interval, int slot) {
     pm_lock(&g_pace.lock);
     now = plat_ns();
     next = g_pace.last + period;
-    /* a schedule more than a refresh behind (a load, a pause) starts again from now: no burst to catch up */
-    if (!g_pace.last || now > next + refresh) next = now;
+    /* a schedule more than a refresh behind (a load, a pause) starts again from now: no burst to catch up. A numeric
+       fps_limit is a ceiling, so a frame already late starts it again at once too: the frames after it were let
+       through until the schedule caught up, and presents went above the limit */
+    if (!g_pace.last || now > next + refresh || (fps != SNX_FPS_GAME && now >= next)) next = now;
     g_pace.last = next;
     pm_unlock(&g_pace.lock);
     if (next > now) plat_sleep_ns((i64)(next - now));

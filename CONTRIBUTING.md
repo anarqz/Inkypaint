@@ -5,7 +5,7 @@
 want to help out? rendering fixes, performance work, launcher improvements, and useful bug reports are all welcome!
 this fork is specifically for Splatoon 3 11.3.0.
 
-[build instructions](docs/BUILD.md) · [development](docs/DEVELOPMENT.md) · [architecture](docs/ARCHITECTURE.md) ·
+[build instructions](docs/dev/build.md) · [development](docs/dev/development.md) · [architecture](docs/dev/architecture.md) ·
 [agent rules](CLAUDE.md)
 
 ## Game data stays out
@@ -15,7 +15,7 @@ and texture dumps. use your own local files for testing. [CLAUDE.md](CLAUDE.md) 
 
 ## Build and check
 
-[BUILD.md](docs/BUILD.md) covers the toolchains. Before a pull request, from the checkout root:
+[Build](docs/dev/build.md) covers the toolchains. Before a pull request, from the checkout root:
 
 ```sh
 cmake -DCMAKE_BUILD_TYPE=Release -Bbuild -S.
@@ -30,8 +30,8 @@ regression tests, and the programs and libraries they run or link, with ASan and
 is not deployed.
 
 if a change builds, that's a start, but please test the scene it actually affects too! say what you ran and what
-happened. if you can't test on the affected platform, say that instead of calling it fixed. [DEVELOPMENT.md](docs/DEVELOPMENT.md) has the run and diagnose commands, and
-[TESTING.md](docs/TESTING.md) the form a test report takes: the build, the machine, the scene, the runs and the result.
+happened. if you can't test on the affected platform, say that instead of calling it fixed. [DEVELOPMENT.md](docs/dev/development.md) has the run and diagnose commands, and
+[TESTING.md](docs/user/testing.md) the form a test report takes: the build, the machine, the scene, the runs and the result.
 
 ## Commits
 

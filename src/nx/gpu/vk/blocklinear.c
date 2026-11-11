@@ -7,68 +7,62 @@
    lifetime, like the other internal pipelines. Uses are on g_vk.gfx, under vk_lock() */
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/texture/blocklinear.h"
 #include "nx/gpu/texture/blocklinear_spv.h" /* compiled from blocklinear.comp by the build (cmake/glsl.cmake) */
 #include "nx/runtime/platform/log.h"
 #include <stddef.h>
+#include "nx/runtime/platform/plat.h"
 
 /* blocklinear.comp's push constants, member for member */
 typedef struct {
     u32 runs, rows, lin_runs, y0, gob_y0, z0, bh, hmask, bd, dmask, bsh, block_row, slab, bl_bias, lin_bias, to_bl;
-    u32 sanitize, linear_input, gob_switch2;
+    u32 sanitize, linear_input, native;
     u32 padding; /* std430 aligns the shader's uvec4 tail mask to 16 bytes */
     u32 tail_mask[4];
 } BlParams;
 _Static_assert(offsetof(BlParams, tail_mask) == 80, "blocklinear.comp tail_mask offset");
 _Static_assert(sizeof(BlParams) == 96, "blocklinear.comp push constant size");
 
-static VkDescriptorSetLayout g_bl_ds;
-static VkPipelineLayout g_bl_layout;
-static VkPipeline g_bl_pipe;
-static VkBuffer g_bl_scratch;
-static VmaAllocation g_bl_mem;
-static u64 g_bl_cap;
+/* the moves' pipeline, and the scratch buffer with its memory and size, and the most asked of it since
+   vk_bl_scratch_asked last read it */
+static struct {
+    VkDescriptorSetLayout ds;
+    VkPipelineLayout layout;
+    VkPipeline pipe;
+    VkBuffer scratch;
+    VmaAllocation mem;
+    u64 cap, asked;
+} g_blocklinear;
 
 static void bl_init(void) {
-    if (g_bl_pipe) return;
-    VkDescriptorSetLayoutBinding bindings[2] = {
-        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
-        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
-    VkDescriptorSetLayoutCreateInfo di = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bindings};
-    if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &di, NULL, &g_bl_ds)))
-        fatal("vulkan: cannot create the block linear descriptor layout");
-    VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(BlParams)};
-    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                                     .setLayoutCount = 1,
-                                     .pSetLayouts = &g_bl_ds,
-                                     .pushConstantRangeCount = 1,
-                                     .pPushConstantRanges = &push};
-    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &li, NULL, &g_bl_layout)))
-        fatal("vulkan: cannot create the block linear pipeline layout");
-    VkShaderModuleCreateInfo mi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                                   .codeSize = blocklinear_spv_size,
-                                   .pCode = blocklinear_spv};
+    if (g_blocklinear.pipe) return;
+    if (!VK_OK(snx_vk_compute_layouts(g_vk.dev, 2, 0, sizeof(BlParams), &g_blocklinear.ds, &g_blocklinear.layout)))
+        fatal("vulkan: cannot create the block linear descriptor and pipeline layouts");
     VkShaderModule module;
-    if (!VK_OK(vkCreateShaderModule(g_vk.dev, &mi, NULL, &module))) fatal("vulkan: cannot load the block linear shader");
-    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                                      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                                                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                                                .module = module,
-                                                .pName = "main"},
-                                      .layout = g_bl_layout};
-    if (!VK_OK(vkCreateComputePipelines(g_vk.dev, vk_pipeline_cache(), 1, &ci, NULL, &g_bl_pipe)))
+    if (!VK_OK(snx_vk_shader_module(g_vk.dev, blocklinear_spv, blocklinear_spv_size, &module)))
+        fatal("vulkan: cannot load the block linear shader");
+    u64 started = plat_ns();
+    if (!VK_OK(snx_vk_module_pipeline(g_vk.dev, vk_pipeline_cache(), g_blocklinear.layout, module, NULL,
+                                      &g_blocklinear.pipe)))
         fatal("vulkan: cannot create the block linear compute pipeline");
+    vk_texture_pipeline_made(plat_ns() - started);
     vkDestroyShaderModule(g_vk.dev, module, NULL); /* the pipeline doesn't need it once made */
 }
 
+u64 vk_bl_scratch_asked(void) {
+    u64 asked = g_blocklinear.asked;
+    g_blocklinear.asked = 0;
+    return asked;
+}
 VkBuffer vk_bl_scratch(u64 size, u64* cap_out) {
-    *cap_out = g_bl_cap;
-    if (size <= g_bl_cap) return g_bl_scratch;
+    if (size > g_blocklinear.asked) g_blocklinear.asked = size;
+    *cap_out = g_blocklinear.cap;
+    if (size <= g_blocklinear.cap) return g_blocklinear.scratch;
     if (size > g_vk.alloc_cap) return VK_NULL_HANDLE;
     /* the old one stays alive until the frame's work that may use it is done */
-    if (g_bl_scratch) vk_defer_buffer(g_bl_scratch, g_bl_mem);
-    g_bl_scratch = VK_NULL_HANDLE;
-    g_bl_cap = 0;
+    if (g_blocklinear.scratch) vk_defer_buffer(g_blocklinear.scratch, g_blocklinear.mem);
+    g_blocklinear.scratch = VK_NULL_HANDLE;
+    g_blocklinear.cap = 0;
     u64 cap = 4ull << 20;
     while (cap < size) cap *= 2;
     if (cap > g_vk.alloc_cap) cap = g_vk.alloc_cap;
@@ -78,14 +72,14 @@ VkBuffer vk_bl_scratch(u64 size, u64* cap_out) {
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                              .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    if (!VK_OK(vk_buffer_create(g_vk.vma, &bi, &ai, &g_bl_scratch, &g_bl_mem, NULL))) {
-        g_bl_scratch = VK_NULL_HANDLE;
+    if (!VK_OK(vk_buffer_create(g_vk.vma, &bi, &ai, &g_blocklinear.scratch, &g_blocklinear.mem, NULL))) {
+        g_blocklinear.scratch = VK_NULL_HANDLE;
         *cap_out = 0;
         return VK_NULL_HANDLE;
     }
-    vk_mem_track(g_bl_mem);
-    *cap_out = g_bl_cap = cap;
-    return g_bl_scratch;
+    vk_mem_track(g_blocklinear.mem);
+    *cap_out = g_blocklinear.cap = cap;
+    return g_blocklinear.scratch;
 }
 
 /* bytes from a row of blocks to the next, and from 2^bd slices to the next (gpu.c's bl_yz) */
@@ -129,17 +123,17 @@ static int bl_move(VkCommandBuffer cb, const VkBlMove* m, int to_bl, VkBuffer bl
     u64 lo, hi;
     if (!m->rows || !m->slices || !m->row_bytes) return 1;
     vk_bl_range(m, &lo, &hi);
-    /* rows of blocks wider than row_bytes: the last one's bytes end with the block of its last column taken, and the
-       buffer may hold no more (a DMA copy's destination narrowed to its columns, dma.c) */
-    if (m->gobs_x > (m->row_bytes + 63) >> 6)
-        hi -= (u64)(m->gobs_x - ((m->row_bytes + 63) >> 6)) << (9 + m->bh + m->bd);
     if (linear_input) {
         lo = 0;
         hi = (u64)m->slices * m->rows * m->lin_pitch;
     }
-    /* the bound ranges start on the device's alignment: the biases say where the data is in them */
+    /* the bound ranges start on the device's alignment: the biases say where the data is in them. The layout's range
+       ends at the last GOB column the move takes in its last row of blocks, short of hi by the columns of gobs_x past
+       row_bytes: a move of a row's columns from one further in (its bl_at that many blocks on) stays in the buffer */
     u64 bl_off = bl_at & ~(align - 1), lin_off = lin_at & ~(align - 1);
-    u64 bl_size = bl_at + (hi - lo) - bl_off, lin_size = lin_at + (u64)m->slices * m->rows * m->lin_pitch - lin_off;
+    u64 past = !linear_input && m->gobs_x ? ((u64)m->gobs_x - ((m->row_bytes + 63) >> 6)) << (9 + m->bh + m->bd) : 0;
+    u64 bl_size = bl_at + (hi - lo) - past - bl_off,
+        lin_size = lin_at + (u64)m->slices * m->rows * m->lin_pitch - lin_off;
     u32 runs = (m->row_bytes + 15) >> 4, gx = (runs + 7) >> 3, gy = ((m->y0 + m->rows + 7) >> 3) - (m->y0 >> 3);
     if ((bl_at | lin_at | m->lin_pitch) & 15 || m->lin_pitch < runs * 16 || bl_size > lim->maxStorageBufferRange ||
         lin_size > lim->maxStorageBufferRange || gx > lim->maxComputeWorkGroupCount[0] ||
@@ -149,18 +143,11 @@ static int bl_move(VkCommandBuffer cb, const VkBlMove* m, int to_bl, VkBuffer bl
         return 0;
     }
     bl_init();
-    VkDescriptorSet set = vk_desc_alloc(g_bl_ds);
+    VkDescriptorSet set = vk_desc_alloc(g_blocklinear.ds);
     if (!set) return 0;
-    VkDescriptorBufferInfo sides[2] = {{bl, bl_off, bl_size}, {lin, lin_off, lin_size}};
-    VkWriteDescriptorSet writes[2];
-    for (u32 i = 0; i < 2; i++)
-        writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                           .dstSet = set,
-                                           .dstBinding = to_bl ? 1 - i : i, /* binding 0 is read, 1 written */
-                                           .descriptorCount = 1,
-                                           .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                                           .pBufferInfo = &sides[i]};
-    vkUpdateDescriptorSets(g_vk.dev, 2, writes, 0, NULL);
+    const VkDescriptorBufferInfo bl_side = {bl, bl_off, bl_size}, lin_side = {lin, lin_off, lin_size};
+    VkDescriptorBufferInfo sides[2] = {to_bl ? lin_side : bl_side, to_bl ? bl_side : lin_side}; /* read, written */
+    snx_vk_storage_buffers(g_vk.dev, set, sides, 2);
     BlParams p = {.runs = runs,
                   .rows = m->rows,
                   .lin_runs = m->lin_pitch >> 4,
@@ -180,15 +167,17 @@ static int bl_move(VkCommandBuffer cb, const VkBlMove* m, int to_bl, VkBuffer bl
                   .to_bl = (u32)to_bl,
                   .sanitize = sanitize,
                   .linear_input = (u32)linear_input,
-                  .gob_switch2 = g_gpu.gob_switch2 ? 1u : 0u};
+                  .native = (u32)g_gob_native};
     for (u32 i = 0; i < 4; i++) {
         u32 tail = m->row_bytes & 15;
         u32 bytes = !tail ? 4 : tail > 4 * i ? tail - 4 * i : 0;
         p.tail_mask[i] = bytes >= 4 ? ~0u : (1u << (bytes * 8)) - 1;
     }
-    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bl_pipe);
-    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bl_layout, 0, 1, &set, 0, NULL);
-    rec_CmdPushConstants(cb, g_bl_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_blocklinear.pipe);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_blocklinear.layout, 0, 1, &set, 0, NULL);
+    rec_CmdPushConstants(cb, g_blocklinear.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
+    vk_ck(cb, VK_CK_DESWIZZLE, m->row_bytes, m->rows, m->slices, (u32)to_bl);
+    vk_gpuprof_tag(VK_PROF_BL_MOVE);
     rec_CmdDispatch(cb, gx, gy, m->slices);
     return 1;
 }

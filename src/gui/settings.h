@@ -57,7 +57,9 @@ int gui_settings_always(GuiSettings* settings, const char* key, const char* valu
    versions wrote that a plain row reads otherwise is said in old ("; " between, cut where it ends): its .ini, read as
    the value it starts with ("fullscreen=.ini is no longer a value of Fullscreen: fullscreen=0 now"), and its default
    picked, which a run was given over the game's .ini and is now no pick ("docked=1 is the default of TV mode: no run
-   is given it over the game's .ini"). How many, 0 for none */
+   is given it over the game's .ini"), and the pick of a key renamed (ini.h's ini_renamed) on its new row while the
+   file gives that one none ("vk_descriptors=1 is deprecated: Descriptor buffers is vk_descriptors_mode=1 now"). How
+   many, 0 for none */
 int gui_settings_load(GuiSettings* settings, const char* path, char* old, size_t size);
 /* the rows that are not at their start in path, by section; with the launcher's rows alone (the runtime listed none),
    the keys path holds that no row has after them, as they were, and nonzero for a path it cannot read. 0, else
@@ -90,7 +92,8 @@ const char* gui_settings_value(const GuiSettings* settings, const char* key);
 /* argv's options for a run: --key=value for each setting picked; with launch the launcher's too, -S -s for the stub,
    --tmpfs and --extract-container. Their count, count + 1 at most */
 size_t gui_settings_options(GuiSettings* settings, int launch, const char** argv);
-/* argv's --key=value for each of the 3DS driver's settings picked (keys that start with ctr_): its count */
+/* argv's --key=value for each of the 3DS driver's settings picked: its tables' (keys that start with ctr_) and the
+   Switch's it takes too (3ds/runtime/main.h's snx_ctr_shared_setting, vk_memory). Its count */
 size_t gui_settings_ctr_options(GuiSettings* settings, const char** argv);
 /* Extract to tmpfs: --tmpfs while it is on, else NULL (extractions on disk) */
 const char* gui_settings_tmpfs(const GuiSettings* settings);
@@ -98,9 +101,13 @@ const char* gui_settings_tmpfs(const GuiSettings* settings);
    Both drivers take it */
 const char* gui_settings_extract(const GuiSettings* settings);
 /* argv's --key=value for each of the recompiler's settings picked (the optimization level, the AOT threads, LLVM
-   Internals), which the Switch driver takes for a run (which recompiles when it must) and for R's recompile. Their
+   Internals), which the Switch driver takes for a run (which recompiles when it must) and for R's recompile; with
+   make, a run that makes the game and plays nothing (-r), each of the game's settings the recompile takes too
+   (settings.txt's recompile: NCE, Debug's SLP vectorizer) picked, which a run gets with the game's options. Their
    count */
-size_t gui_settings_recompile(GuiSettings* settings, const char** argv);
+size_t gui_settings_recompile(GuiSettings* settings, int make, const char** argv);
 /* argv's --key=value of the game's setting key when it is picked: its count, 1 or 0 */
 size_t gui_settings_one(GuiSettings* settings, const char* key, const char** argv);
+/* argv's --java-home=DIR for the Android driver when Java home is set: its count, 1 or 0 (empty, the driver's own) */
+size_t gui_settings_java_home(GuiSettings* settings, const char** argv);
 #endif

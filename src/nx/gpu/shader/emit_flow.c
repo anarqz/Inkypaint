@@ -8,35 +8,63 @@
 static u32 loop_spent(DirectCtx* c, u32 var) {
     u32 left = spv_emit_load(&c->emit, c->u32_type, var);
     spv_emit_store(&c->emit, var,
-                   spv_emit_isub_u32(&c->emit, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
-    return spv_emit_i_equal(&c->emit, c->bool_type, left, c->zero);
+                   spv_emit_binary(&c->emit, SPV_OP_I_SUB, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
+    return spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, left, c->zero);
 }
 
+#include "nx/gpu/shader/advanced_blend_spirv.h"
+#include "nx/gpu/shader/coverage_spirv.h"
 
 /* Remove the nearest token of kind, dropping tokens pushed after it as Maxwell's CRS stack does. */
 void shader_dynamic_pop(DirectCtx* c, u32 stack_ptr, const u32 stack[32], u32 kind_value, u32 fallback, u32* found,
                         u32* destination, u32* new_sp) {
     u32 sp = spv_emit_load(&c->emit, c->u32_type, stack_ptr);
-    u32 kind = spv_emit_constant_u32(&c->emit, c->u32_type, kind_value);
-    u32 shift = spv_emit_constant_u32(&c->emit, c->u32_type, 16);
-    u32 mask = spv_emit_constant_u32(&c->emit, c->u32_type, 0xffff);
+    u32 kind = shader_u32(c, kind_value);
+    u32 shift = shader_u32(c, 16);
+    u32 mask = shader_u32(c, 0xffff);
     *found = c->false_value;
     *destination = fallback;
     *new_sp = sp;
     for (int k = 31; k >= 0; k--) {
-        u32 index = spv_emit_constant_u32(&c->emit, c->u32_type, (u32)k);
-        u32 in_range = spv_emit_u_less(&c->emit, c->bool_type, index, sp);
+        u32 index = shader_u32(c, (u32)k);
+        u32 in_range = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, index, sp);
         u32 token = spv_emit_load(&c->emit, c->u32_type, stack[k]);
-        u32 matches = spv_emit_i_equal(&c->emit, c->bool_type,
-                                       spv_emit_shift_right_u32(&c->emit, c->u32_type, token, shift), kind);
+        u32 matches =
+            spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type,
+                            spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, token, shift), kind);
         u32 choose = spv_emit_bool_binary(&c->emit, c->bool_type, 0, in_range, matches);
-        choose =
-            spv_emit_bool_binary(&c->emit, c->bool_type, 0, choose, spv_emit_bool_not(&c->emit, c->bool_type, *found));
-        *destination = spv_emit_select(&c->emit, c->u32_type, choose,
-                                       spv_emit_bitwise_and_u32(&c->emit, c->u32_type, token, mask), *destination);
-        *new_sp = spv_emit_select(&c->emit, c->u32_type, choose, index, *new_sp);
+        choose = spv_emit_bool_binary(&c->emit, c->bool_type, 0, choose,
+                                      spv_emit_unary(&c->emit, SPV_OP_LOGICAL_NOT, c->bool_type, *found));
+        *destination =
+            spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, choose,
+                             spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, token, mask), *destination);
+        *new_sp = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, choose, index, *new_sp);
         *found = spv_emit_bool_binary(&c->emit, c->bool_type, 1, *found, choose);
     }
+}
+
+/* Relative CAL through cbuf counts bytes from the next instruction. Absolute JCAL/JMP/JMX count from the
+   shader pool. flow_base is the GPU address represented by the translator's word0, including compute's fake SPH. */
+static u32 indirect_target(const Tr* t, u32 i, u64 w, int op, u32 a) {
+    DirectCtx* c = t->c;
+    u32 value;
+    if (B(w, 5, 1)) {
+        u32 offset = shader_u32(c, B(w, 20, 16));
+        if (op == O_JMX) offset = spv_emit_iadd_u32(&c->emit, c->u32_type, offset, reg_read(c, a));
+        value = shader_cbuf_read_dynamic(c, B(w, 36, 5), offset);
+    } else
+        value = shader_u32(c, B(w, 20, 32));
+    if (op == O_JMX) value = spv_emit_iadd_u32(&c->emit, c->u32_type, value, reg_read(c, a));
+    u32 base = shader_u32(c, op == O_CAL ? (i + 1) * 8 : t->si->flow_base);
+    value = op == O_CAL ? spv_emit_iadd_u32(&c->emit, c->u32_type, value, base)
+                        : spv_emit_binary(&c->emit, SPV_OP_I_SUB, c->u32_type, value, base);
+    u32 target = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, value, shader_u32(c, 3));
+    u32 schedule = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type,
+                                   spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, target, shader_u32(c, 3)),
+                                   shader_u32(c, 2));
+    return spv_emit_iadd_u32(
+        &c->emit, c->u32_type, target,
+        spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, schedule, shader_u32(c, 1), c->zero));
 }
 
 static void se_branch(DirectCtx* c, StructEmit* se, u32 label) {
@@ -64,22 +92,23 @@ static void se_pending(DirectCtx* c, StructEmit* se, u32 scope) {
     u32 parent = s->parent - 1;
     u32 t = spv_emit_load(&c->emit, c->u32_type, se->flag);
     u32 go = spv_emit_id(&c->emit), pending = spv_emit_id(&c->emit);
-    u32 here = spv_emit_constant_u32(&c->emit, c->u32_type, parent + 1);
-    u32 set = spv_emit_i_not_equal(&c->emit, c->bool_type, t, c->zero);
+    u32 here = shader_u32(c, parent + 1);
+    u32 set = spv_emit_binary(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type, t, c->zero);
     spv_emit_selection_merge(&c->emit, go);
     spv_emit_branch_conditional(&c->emit, set, pending, go);
     spv_emit_label(&c->emit, pending);
     if (!se->st->scope[parent].loop) {
         if (s->arrive && s->beyond)
-            spv_emit_store(
-                &c->emit, se->flag,
-                spv_emit_select(&c->emit, c->u32_type, spv_emit_i_equal(&c->emit, c->bool_type, t, here), c->zero, t));
+            spv_emit_store(&c->emit, se->flag,
+                           spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type,
+                                            spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, t, here), c->zero,
+                                            t));
         else if (s->arrive)
             spv_emit_store(&c->emit, se->flag, c->zero);
         se_break(c, se, parent);
     } else if (s->arrive && s->beyond) {
         u32 again = spv_emit_id(&c->emit), out = spv_emit_id(&c->emit), merge = spv_emit_id(&c->emit);
-        u32 arrived = spv_emit_i_equal(&c->emit, c->bool_type, t, here);
+        u32 arrived = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, t, here);
         spv_emit_selection_merge(&c->emit, merge);
         spv_emit_branch_conditional(&c->emit, arrived, again, out);
         spv_emit_label(&c->emit, again);
@@ -225,7 +254,7 @@ int shader_structure_step(DirectCtx* c, StructEmit* se) {
                 break;
             case SHS_BREAK:
                 se_ensure_open(c, se);
-                if (t->b) spv_emit_store(&c->emit, se->flag, spv_emit_constant_u32(&c->emit, c->u32_type, t->b));
+                if (t->b) spv_emit_store(&c->emit, se->flag, shader_u32(c, t->b));
                 se_break(c, se, t->a);
                 break;
             case SHS_CONTINUE:
@@ -262,7 +291,6 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
     u32 point_size = t->point_size;
     u32 layer_output = t->layer_output;
     u8* attr_private = t->attr_private;
-    u32(*xfb_components)[4] = t->xfb_components;
     int xfb_on = t->xfb_on;
     u32 clip_output = t->clip_output;
     u32 clip_count = t->clip_count;
@@ -280,49 +308,51 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
     u32* call_stack = t->call_stack;
     u32 pc = t->pc;
     ShStructure* structure = t->structure;
-    if (op == O_CAL || op == O_PRET) {
+    if (op == O_CAL || op == O_JCAL || op == O_PRET) {
         /* CAL pushes the instruction after it and jumps. PRET only pushes its target, where a later RET returns */
         u32 sp = spv_emit_load(&c->emit, c->u32_type, call_ptr);
-        u32 room = spv_emit_u_less(&c->emit, c->bool_type, sp, spv_emit_constant_u32(&c->emit, c->u32_type, 32));
+        u32 room = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, sp, shader_u32(c, 32));
         u32 address = spv_emit_constant_u32(&c->emit, c->u32_type,
                                             op == O_PRET ? bra_target(w, i) : shader_next_instruction(i, n));
         for (u32 k = 0; k < 32; k++) {
-            u32 at = spv_emit_i_equal(&c->emit, c->bool_type, sp, spv_emit_constant_u32(&c->emit, c->u32_type, k));
+            u32 at = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, sp, shader_u32(c, k));
             u32 old = spv_emit_load(&c->emit, c->u32_type, call_stack[k]);
-            spv_emit_store(&c->emit, call_stack[k], spv_emit_select(&c->emit, c->u32_type, at, address, old));
+            spv_emit_store(&c->emit, call_stack[k],
+                           spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, at, address, old));
         }
-        spv_emit_store(&c->emit, call_ptr,
-                       spv_emit_iadd_u32(&c->emit, c->u32_type, sp,
-                                         spv_emit_select(&c->emit, c->u32_type, room,
-                                                         spv_emit_constant_u32(&c->emit, c->u32_type, 1), c->zero)));
-        if (op == O_CAL)
+        spv_emit_store(
+            &c->emit, call_ptr,
+            spv_emit_iadd_u32(&c->emit, c->u32_type, sp,
+                              spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, room, shader_u32(c, 1), c->zero)));
+        if (op == O_CAL || op == O_JCAL)
             spv_emit_store(&c->emit, pc,
-                           spv_emit_select(&c->emit, c->u32_type, room,
-                                           spv_emit_constant_u32(&c->emit, c->u32_type, bra_target(w, i)),
-                                           spv_emit_constant_u32(&c->emit, c->u32_type, UINT32_MAX)));
+                           spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, room,
+                                            op == O_JCAL || B(w, 5, 1) ? indirect_target(t, i, w, op, a)
+                                                                       : shader_u32(c, bra_target(w, i)),
+                                            shader_u32(c, UINT32_MAX)));
     } else if (op == O_RET) {
         u32 sp = spv_emit_load(&c->emit, c->u32_type, call_ptr);
-        u32 has_entry = spv_emit_u_less(&c->emit, c->bool_type, c->zero, sp);
-        u32 index = spv_emit_isub_u32(&c->emit, c->u32_type, sp, spv_emit_constant_u32(&c->emit, c->u32_type, 1));
-        u32 destination = spv_emit_constant_u32(&c->emit, c->u32_type, UINT32_MAX);
+        u32 has_entry = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, c->zero, sp);
+        u32 index = spv_emit_binary(&c->emit, SPV_OP_I_SUB, c->u32_type, sp, shader_u32(c, 1));
+        u32 destination = shader_u32(c, UINT32_MAX);
         for (u32 k = 0; k < 32; k++) {
-            u32 at = spv_emit_i_equal(&c->emit, c->bool_type, index, spv_emit_constant_u32(&c->emit, c->u32_type, k));
+            u32 at = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, index, shader_u32(c, k));
             u32 old = spv_emit_load(&c->emit, c->u32_type, call_stack[k]);
-            destination = spv_emit_select(&c->emit, c->u32_type, at, old, destination);
+            destination = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, at, old, destination);
         }
-        spv_emit_store(&c->emit, call_ptr, spv_emit_select(&c->emit, c->u32_type, has_entry, index, c->zero));
+        spv_emit_store(&c->emit, call_ptr,
+                       spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, has_entry, index, c->zero));
         spv_emit_store(&c->emit, pc, destination);
     } else if (dynamic_stack && (op == O_SSY || op == O_PBK || op == O_PCNT || op == O_PEXIT)) {
         u32 sp = spv_emit_load(&c->emit, c->u32_type, stack_ptr);
-        u32 token = spv_emit_constant_u32(&c->emit, c->u32_type, bra_target(w, i) | (u32)CRS_KIND(op) << 16);
+        u32 token = shader_u32(c, bra_target(w, i) | (u32)CRS_KIND(op) << 16);
         for (u32 k = 0; k < 32; k++) {
-            u32 at = spv_emit_i_equal(&c->emit, c->bool_type, sp, spv_emit_constant_u32(&c->emit, c->u32_type, k));
+            u32 at = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, sp, shader_u32(c, k));
             u32 old = spv_emit_load(&c->emit, c->u32_type, stack[k]);
-            spv_emit_store(&c->emit, stack[k], spv_emit_select(&c->emit, c->u32_type, at, token, old));
+            spv_emit_store(&c->emit, stack[k], spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, at, token, old));
         }
-        u32 room = spv_emit_u_less(&c->emit, c->bool_type, sp, spv_emit_constant_u32(&c->emit, c->u32_type, 32));
-        u32 inc =
-            spv_emit_select(&c->emit, c->u32_type, room, spv_emit_constant_u32(&c->emit, c->u32_type, 1), c->zero);
+        u32 room = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, sp, shader_u32(c, 32));
+        u32 inc = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, room, shader_u32(c, 1), c->zero);
         spv_emit_store(&c->emit, stack_ptr, spv_emit_iadd_u32(&c->emit, c->u32_type, sp, inc));
     } else if (dynamic_stack && (op == O_SYNC || op == O_BRK || op == O_CONT)) {
         u32 found, destination, new_sp;
@@ -332,7 +362,7 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
         spv_emit_store(&c->emit, stack_ptr, new_sp);
     } else if (op == O_BRA || op == O_SYNC || op == O_BRK || op == O_CONT) {
         u32 target_index = op == O_BRA ? bra_target(w, i) : pop_targets ? pop_targets[i] : 0;
-        u32 destination = spv_emit_constant_u32(&c->emit, c->u32_type, target_index);
+        u32 destination = shader_u32(c, target_index);
         spv_emit_store(&c->emit, pc, destination);
     } else if (op == O_BRX && shader_native_marked(t->insn, n)) {
         /* A lowered Ampere BRX: its register holds a native PC, which goes to the word of that instruction's marker.
@@ -346,32 +376,33 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
             u32 word = count > 0 ? targets[at++] : k;
             if (count <= 0 && (!IDX_OK(word) || !SH_AMPERE_IS_MARK(t->insn[word]))) continue;
             u32 pc_value = spv_emit_constant_u32(&c->emit, c->u32_type, 16 * SH_AMPERE_MARK_INDEX(t->insn[word]));
-            target = spv_emit_select(&c->emit, c->u32_type, spv_emit_i_equal(&c->emit, c->bool_type, value, pc_value),
+            target = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, value, pc_value),
                                      spv_emit_constant_u32(&c->emit, c->u32_type, word), target);
         }
         if (structure)
             c->branch_target = target; /* the structure's SHS_SWITCH */
         else
             spv_emit_store(&c->emit, pc, target);
+    } else if (op == O_JMP || op == O_JMX) {
+        spv_emit_store(&c->emit, pc, indirect_target(t, i, w, op, a));
     } else if (op == O_BRX) {
         u32 offset = spv_emit_constant_u32(&c->emit, i32_type, (u32)((i32)(B(w, 20, 24) << 8) >> 8));
         u32 signed_index = spv_emit_iadd_u32(&c->emit, i32_type, reg_read_as(c, a, i32_type), offset);
-        u32 words = spv_emit_sdiv_i32(&c->emit, i32_type, signed_index, spv_emit_constant_u32(&c->emit, i32_type, 8));
-        u32 target = spv_emit_iadd_u32(&c->emit, c->u32_type, spv_emit_bitcast(&c->emit, c->u32_type, words),
-                                       spv_emit_constant_u32(&c->emit, c->u32_type, i + 1));
-        u32 after_ten =
-            spv_emit_isub_u32(&c->emit, c->u32_type, target, spv_emit_constant_u32(&c->emit, c->u32_type, 10));
-        u32 aligned = spv_emit_i_equal(
-            &c->emit, c->bool_type,
-            spv_emit_bitwise_and_u32(&c->emit, c->u32_type, after_ten, spv_emit_constant_u32(&c->emit, c->u32_type, 3)),
-            c->zero);
-        u32 in_range = spv_emit_bool_not(
-            &c->emit, c->bool_type,
-            spv_emit_u_less(&c->emit, c->bool_type, target, spv_emit_constant_u32(&c->emit, c->u32_type, 10)));
+        u32 words = spv_emit_binary(&c->emit, SPV_OP_S_DIV, i32_type, signed_index,
+                                    spv_emit_constant_u32(&c->emit, i32_type, 8));
+        u32 target = spv_emit_iadd_u32(
+            &c->emit, c->u32_type, spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, words), shader_u32(c, i + 1));
+        u32 after_ten = spv_emit_binary(&c->emit, SPV_OP_I_SUB, c->u32_type, target, shader_u32(c, 10));
+        u32 aligned = spv_emit_binary(
+            &c->emit, SPV_OP_I_EQUAL, c->bool_type,
+            spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, after_ten, shader_u32(c, 3)), c->zero);
+        u32 in_range =
+            spv_emit_unary(&c->emit, SPV_OP_LOGICAL_NOT, c->bool_type,
+                           spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, target, shader_u32(c, 10)));
         u32 needs_skip = spv_emit_bool_binary(&c->emit, c->bool_type, 0, aligned, in_range);
-        target = spv_emit_iadd_u32(&c->emit, c->u32_type, target,
-                                   spv_emit_select(&c->emit, c->u32_type, needs_skip,
-                                                   spv_emit_constant_u32(&c->emit, c->u32_type, 1), c->zero));
+        target = spv_emit_iadd_u32(
+            &c->emit, c->u32_type, target,
+            spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, needs_skip, shader_u32(c, 1), c->zero));
         if (structure)
             c->branch_target = target; /* the structure's SHS_SWITCH */
         else
@@ -405,11 +436,14 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
             shader_geometry_passthrough(c, si, in_vertices, vec4, position, position_in, output_attrs, inputs,
                                         point_size, layer_output, i32_type, clip_output, clip_count, primitive_id,
                                         primitive_id_out, position_fix, push, push_pointer);
-        if (xfb_on && stage != ST_GS) shader_xfb_store(c, vec4, output_attrs, attr_private, xfb_components);
+        if (xfb_on && stage != ST_GS) shader_xfb_store(c, t->xfb_out);
         if (position_fix && stage != ST_GS) { /* a geometry program's vertices are fixed as it emits them */
             shader_vertex_position_fix(c, position, push, push_pointer, vec4);
         } else if (stage == ST_FS) {
             u32 reg = 0, output = 0, alpha = zero_f;
+            u32 coverage_mode = si->advanced_blend_mask & SH_COVERAGE_R1
+                ? si->advanced_blend_mask >> SH_COVERAGE_R1_MODE_SHIFT & 3 : 0;
+            u32 coverage_components = (coverage_mode & 1 ? 7u : 0) | (coverage_mode & 2 ? 8u : 0);
             for (u32 rt = 0; rt < 8; rt++) {
                 u32 mask = (target >> (rt * 4)) & 15;
                 if (!mask) continue;
@@ -419,27 +453,64 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                 u32 color_type = integer ? signed_color ? vec4_i32 : vec4_u32 : vec4;
                 for (u32 k = 0; k < 4; k++, reg++) {
                     u32 raw = mask & (1u << k) ? reg_read(c, reg) : c->zero;
-                    components[k] = integer            ? signed_color ? spv_emit_bitcast(&c->emit, i32_type, raw) : raw
-                                    : mask & (1u << k) ? spv_emit_bitcast(&c->emit, c->f32_type, raw)
+                    components[k] = integer
+                                        ? signed_color ? spv_emit_unary(&c->emit, SPV_OP_BITCAST, i32_type, raw) : raw
+                                    : mask & (1u << k) ? spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->f32_type, raw)
                                                        : zero_f;
-                    if (rt == 0 && k == 3) alpha = spv_emit_bitcast(&c->emit, c->f32_type, raw);
+                    if (rt == 0 && k == 3) alpha = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->f32_type, raw);
+                }
+                /* Tests and sample coverage keep the original Location0 alpha. Alpha-to-one precedes ratio-one
+                   color modulation. Integer outputs retain their bits; an integer primary disables alpha-to-one. */
+                if (!integer && !(si->rt_int_mask & 1u) && (si->advanced_blend_mask & SH_ALPHA_TO_ONE))
+                    components[3] = spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f);
+                if (!integer && coverage_components) {
+                    u32 factor16 = si->advanced_blend_mask >> SH_COVERAGE_R1_FACTOR_SHIFT & 31;
+                    u32 factor = spv_emit_constant_f32(&c->emit, c->f32_type, (float)factor16 / 16.0f);
+                    for (u32 k = 0; k < 4; k++)
+                        if (coverage_components & (1u << k))
+                            components[k] = SPV(&c->emit, SPV_OP_F_MUL, c->f32_type, components[k], factor);
                 }
                 u32 color = spv_emit_vec4_construct(&c->emit, color_type, components);
                 spv_emit_store(&c->emit, outputs[output++], color);
             }
-            if (sample_mask_output)
+            if (t->coverage_output) {
+                u32 bits = spv_emit_load(
+                    &c->emit, c->u32_type,
+                    spv_emit_interface_scalar_pointer(&c->emit, 1, c->u32_type, t->coverage, 0, c->zero));
+                u32 values[4] = {bits, c->zero, c->zero, c->zero};
+                u32 color = spv_emit_vec4_construct(&c->emit, vec4_u32, values);
+                if (si->rt_sint_mask & (1u << (si->coverage_to_color - 1)))
+                    color = spv_emit_unary(&c->emit, SPV_OP_BITCAST, vec4_i32, color);
+                spv_emit_store(&c->emit, t->coverage_output, color);
+            }
+            if (sample_mask_output) {
+                u32 mask = t->guest_sample_mask ? reg_read(c, reg) : 0;
+                if (si->advanced_blend_mask & SH_ALPHA_COVERAGE) {
+                    u32 samples = si->advanced_blend_mask >> 8 & 63;
+                    if (si->advanced_blend_mask & SH_ALPHA_COVERAGE_DITHER) {
+                        u32 coordinate = spv_emit_load(&c->emit, vec4, t->fragcoord);
+                        u32 x = spv_emit_vec4_extract(&c->emit, c->f32_type, coordinate, 0);
+                        u32 y = spv_emit_vec4_extract(&c->emit, c->f32_type, coordinate, 1);
+                        mask = shader_alpha_coverage_dither_spirv(&c->emit, c->f32_type, c->u32_type,
+                            c->bool_type, alpha, samples, mask, x, y);
+                    } else
+                        mask = shader_alpha_coverage_spirv(&c->emit, c->f32_type, c->u32_type, c->bool_type,
+                            alpha, samples, mask);
+                }
                 spv_emit_store(
                     &c->emit,
                     spv_emit_interface_scalar_pointer(&c->emit, 3, c->u32_type, sample_mask_output, 0, c->zero),
-                    reg_read(c, reg));
+                    mask);
+            }
             if (depth_output) spv_emit_store(&c->emit, depth_output, reg_read_as(c, reg + 1, c->f32_type));
             if (push && (target & 15)) shader_alpha_test(c, push, push_pointer, alpha);
         }
-        if (c->discarded && !structure) { /* the lane leaves the flow loop, and a discarded one is discarded after it */
-            spv_emit_store(&c->emit, pc, spv_emit_constant_u32(&c->emit, c->u32_type, UINT32_MAX));
+        if (c->discarded && !structure &&
+            pc) { /* the lane leaves the flow loop, and a discarded one is discarded after it */
+            spv_emit_store(&c->emit, pc, shader_u32(c, UINT32_MAX));
             if (has_pexit) spv_emit_branch(&c->emit, pexit_merge);
         } else {
-            if (c->discarded) { /* structured: a discarded lane is discarded as it ends */
+            if (c->discarded && !c->blend_end) { /* structured: a discarded lane is discarded as it ends */
                 u32 kill_label = spv_emit_id(&c->emit), kept = spv_emit_id(&c->emit);
                 u32 discard = spv_emit_load(&c->emit, c->bool_type, c->discarded);
                 spv_emit_selection_merge(&c->emit, kept);
@@ -448,7 +519,10 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                 spv_emit_kill(&c->emit);
                 spv_emit_label(&c->emit, kept);
             }
-            spv_emit_return(&c->emit);
+            if (c->blend_end)
+                spv_emit_branch(&c->emit, c->blend_end);
+            else
+                spv_emit_return(&c->emit);
         }
         if (has_pexit) spv_emit_label(&c->emit, pexit_merge);
     }

@@ -3,6 +3,7 @@
 #include "common/utilities/game_ini.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/ascii.h"
+#include "common/platform/file.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,7 +85,7 @@ int snx_ini_record(const char* path, const char* key, const char* value) {
     }
     free(text);
     if (!placed) n += (size_t)sprintf(out + n, "%s[Game]\n%s=%s\n", n ? "\n" : "", key, value);
-    if (snx_mkdirs(dir) || snx_write_file(tmp, out, n) || snx_replace(tmp, path)) {
+    if (snx_mkdirs(dir) || snx_write_file(tmp, out, n) || plat_replace_file(tmp, path)) {
         snx_remove_tree(tmp);
         rc = snx_error("cannot record %s=%s in %s", key, value, path);
     }
@@ -125,7 +126,7 @@ int snx_ini_drop(const char* path, const char* key) {
         n += (size_t)(next - line);
     }
     tmp = snx_format("%s.tmp", path);
-    if (dropped && (snx_write_file(tmp, out, n) || snx_replace(tmp, path))) {
+    if (dropped && (snx_write_file(tmp, out, n) || plat_replace_file(tmp, path))) {
         snx_remove_tree(tmp);
         rc = snx_error("cannot take %s= out of %s", key, path);
     }
@@ -147,6 +148,41 @@ char* snx_game_source(const char* folder, const char* name, int* recorded) {
     if (snx_path_format(path, sizeof path, "%s/%s.source", folder, name)) return NULL;
     if (recorded) *recorded = snx_is_link(path) || snx_path_exists(path);
     return snx_strdup(path);
+}
+char* snx_extracted_part(const char* path, int romfs) {
+    static const char* const names[2][2] = {{"exefs", "ExeFS"}, {"romfs", "RomFS"}};
+    for (int i = 0; i < 2; i++) {
+        char* part = snx_path_join(path, names[romfs != 0][i]);
+        if (part && snx_is_dir(part)) return part;
+        free(part);
+    }
+    return NULL;
+}
+int snx_extracted_game(const char* path) {
+    char *exefs = path && snx_is_dir(path) ? snx_extracted_part(path, 0) : NULL, *main;
+    size_t n;
+    int found;
+    main = exefs ? snx_path_join(exefs, "main") : NULL;
+    found = main && snx_is_file(main);
+    free(main);
+    free(exefs);
+    n = found ? strlen(path) : 0;
+    while (n && (path[n - 1] == '/' || path[n - 1] == '\\')) n--;
+    if (n > 5 && !strncmp(path + n - 5, "_data", 5)) { /* a recompiled game's own, beside its stamp */
+        char* stamp = snx_format("%.*s.abi", (int)(n - 5), path);
+        found = !stamp || !snx_is_file(stamp);
+        free(stamp);
+    }
+    return found;
+}
+const char* snx_source_kind(const char* source) {
+    static const char* const dumps[] = {".xci", ".nsp", ".dxci", ".dnsp", ".nro"};
+    size_t i;
+    if (!source || snx_is_dir(source)) return "folder";
+    if (snx_is_file(source)) return "dump";
+    for (i = 0; i < sizeof dumps / sizeof *dumps; i++) /* not there: by its name */
+        if (snx_ends_with_nocase(source, dumps[i])) return "dump";
+    return "folder";
 }
 int snx_record_source(const char* folder, const char* name, const char* dump) {
     char* ini = snx_game_ini(folder, name);
@@ -190,6 +226,30 @@ char* snx_addons_text(const SnxAddon* list, size_t count) {
         strcat(text, list[i].entry);
     }
     return text;
+}
+int snx_addon_check(const char* folder, const char* name, const char* entry) {
+    SnxAddon* list = (SnxAddon*)snx_alloc(SNX_ADDONS_MAX * sizeof *list);
+    char *ini = snx_game_ini(folder, name), *text = snx_ini_value(ini, "addons");
+    size_t count = snx_addons_parse(text, name, list, SNX_ADDONS_MAX), i;
+    SnxU64 game = 0, id = 0;
+    int rc;
+    free(text);
+    if (strlen(name) >= 16) { /* the game's title ID, its name's first 16 digits */
+        char own[17];
+        memcpy(own, name, 16);
+        own[16] = 0;
+        if (!snx_title_parse(own, &game) || (name[16] && name[16] != '_')) game = 0;
+    }
+    snx_addon_entry_id(game, entry, &id);
+    for (i = 0; i < count && list[i].id != id; i++) continue;
+    if (i == count && count < SNX_ADDONS_MAX) list[count++].id = id;
+    if (i < count && strlen(entry) < sizeof list[i].entry) strcpy(list[i].entry, entry);
+    text = snx_addons_text(list, count);
+    rc = snx_ini_record(ini, "addons", text);
+    free(text);
+    free(ini);
+    free(list);
+    return rc;
 }
 
 static const char* const g_system_words[] = {"switch", "3ds", "vita", "gba"};
@@ -235,7 +295,7 @@ int snx_place_runtime(const char* runtime, const char* copy, char* error, size_t
         snprintf(error, error_size, "out of memory for the game's runtime");
         rc = -1;
     } else if (strcmp(own, mine) && !(snx_is_file(copy) && same_bytes(runtime, copy))) {
-        if (!snx_copy_file(runtime, staged) && !snx_make_executable(staged) && !snx_replace(staged, copy))
+        if (!snx_copy_file(runtime, staged) && !snx_make_executable(staged) && !plat_replace_file(staged, copy))
             rc = 1;
         else {
             snprintf(error, error_size, "cannot copy the runtime %s to %s: %s", runtime, copy,
@@ -278,9 +338,8 @@ void snx_game_update(const char* folder, const char* name, char update[32]) {
     free(text);
     free(ini);
 }
-int snx_program_played(const char* folder, const char* name, int index, char* out, size_t size) {
-    char update[32];
-    snx_game_update(folder, name, update);
+/* snx_program_played with the game's update already read */
+static int played_with(const char* folder, const char* name, const char* update, int index, char* out, size_t size) {
     if (update[0] && !snx_program_name(name, update, index, out, size) && program_made(folder, out)) return 1;
     if (snx_program_name(name, NULL, index, out, size)) {
         if (size) out[0] = 0;
@@ -288,11 +347,19 @@ int snx_program_played(const char* folder, const char* name, int index, char* ou
     }
     return program_made(folder, out);
 }
+int snx_program_played(const char* folder, const char* name, int index, char* out, size_t size) {
+    char update[32];
+    snx_game_update(folder, name, update);
+    return played_with(folder, name, update, index, out, size);
+}
 int snx_game_programs(const char* folder, const char* name, unsigned char made[SNX_PROGRAMS_MAX]) {
-    char program[SNX_PATH_SIZE];
+    char program[SNX_PATH_SIZE], update[32];
     int count = 0, i;
+    /* once for every index: reading it resolves the .ini's path through each folder above the game, which on
+       Windows opens each of them */
+    snx_game_update(folder, name, update);
     for (i = 0; i < SNX_PROGRAMS_MAX; i++) {
-        made[i] = (unsigned char)snx_program_played(folder, name, i, program, sizeof program);
+        made[i] = (unsigned char)played_with(folder, name, update, i, program, sizeof program);
         count += made[i];
     }
     return count;
@@ -352,7 +419,7 @@ int snx_next_write(const char* path, const SnxNext* next) {
         text[n++] = '\n';
     }
     tmp = snx_format("%s.tmp", path);
-    rc = snx_write_file(tmp, text, n) || snx_replace(tmp, path);
+    rc = snx_write_file(tmp, text, n) || plat_replace_file(tmp, path);
     if (rc) {
         snx_error("cannot write %s, the hand-over to the program %s", path, next->program);
         if (snx_is_file(tmp)) snx_remove_tree(tmp);
