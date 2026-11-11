@@ -24,6 +24,12 @@ struct SettingsView: View {
         let settings = model.settings
         Form {
             if !inputPage.isEmpty { Button("Back to Settings") { model.pane = .settings } }
+            if inputPage == "controller" {
+                Section {
+                    Text("Start the game through Steam to use Steam Input layouts. For native gyro, use a controller that exposes motion sensors to SDL. If Steam presents it as a virtual Xbox controller without gyro, disable Steam Input for this game's shortcut, or use Steam's gyro-to-mouse layout with mouse aiming enabled.")
+                        .foregroundStyle(.secondary)
+                }
+            }
             if model.isPlaying {
                 Section {
                     Label("The game is running. Settings marked “next launch” apply when you start it again.",

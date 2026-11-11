@@ -7,6 +7,7 @@ AbstractButton {
     id: control
     hoverEnabled: true
     checkable: true
+    focusPolicy: Qt.StrongFocus
     padding: 0
     Accessible.role: Accessible.CheckBox
     background: Rectangle {
@@ -14,7 +15,8 @@ AbstractButton {
         implicitHeight: 26
         radius: 13
         color: control.checked ? Theme.lime : Qt.rgba(1, 1, 1, 0.16)
-        border.color: Theme.glassBorder
+        border.color: control.activeFocus ? Theme.lime : Theme.glassBorder
+        border.width: control.activeFocus ? 3 : 1
         Rectangle {
             x: control.checked ? parent.width - width - 3 : 3
             y: 3

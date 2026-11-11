@@ -8,8 +8,9 @@ ApplicationWindow {
     id: window
     width: 1120
     height: 740
-    minimumWidth: 900
-    minimumHeight: 620
+    minimumWidth: app.gamingMode ? 640 : 900
+    minimumHeight: app.gamingMode ? 480 : 620
+    visibility: app.gamingMode ? Window.FullScreen : Window.Windowed
     visible: true
     title: "inkypaint"
     color: Theme.night
@@ -241,14 +242,18 @@ ApplicationWindow {
                 anchors.topMargin: 18
                 spacing: 4
                 Rectangle { // the game card: which game this is, and the way to the chooser
+                    activeFocusOnTab: enabled
+                    enabled: !app.playing && !app.preparer.running
+                    Keys.onSpacePressed: chooser.open()
+                    Keys.onReturnPressed: chooser.open()
                     Layout.fillWidth: true
                     Layout.bottomMargin: 8
                     height: 58
                     radius: 14
                     readonly property color ink: app.raiders ? Theme.orange : Theme.lime
                     color: gameHover.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.07)
-                    border.color: Qt.rgba(ink.r, ink.g, ink.b, 0.45)
-                    border.width: 1
+                    border.color: activeFocus ? Theme.lime : Qt.rgba(ink.r, ink.g, ink.b, 0.45)
+                    border.width: activeFocus ? 3 : 1
                     opacity: app.playing || app.preparer.running ? 0.6 : 1
                     Accessible.role: Accessible.Button
                     Accessible.name: "Game: " + app.gameName + ". Choose another game"
@@ -279,10 +284,15 @@ ApplicationWindow {
                     model: window.panes
                     delegate: Rectangle {
                         required property var modelData
+                        activeFocusOnTab: true
+                        Keys.onSpacePressed: app.pane = modelData.id
+                        Keys.onReturnPressed: app.pane = modelData.id
                         readonly property bool selected: app.pane === modelData.id || (modelData.id === "settings" && ["keyboardInput", "controllerInput"].includes(app.pane))
                         Layout.fillWidth: true
                         height: 42
                         radius: 12
+                        border.color: activeFocus ? Theme.lime : "transparent"
+                        border.width: activeFocus ? 3 : 0
                         color: selected ? Qt.rgba(0.36, 0.24, 0.96, 0.55) : hover.containsMouse ? Qt.rgba(1, 1, 1, 0.06) : "transparent"
                         RowLayout {
                             anchors.fill: parent

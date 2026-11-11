@@ -24,6 +24,20 @@ Item {
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: ScrollBar {}
+        Connections {
+            target: root.Window.window
+            function onActiveFocusItemChanged() {
+                const item = root.Window.window.activeFocusItem
+                if (!item) return
+                let ancestor = item
+                while (ancestor && ancestor !== column) ancestor = ancestor.parent
+                if (!ancestor) return
+                const point = item.mapToItem(column, 0, 0)
+                if (point.y < flick.contentY) flick.contentY = Math.max(0, point.y + column.y - 12)
+                else if (point.y + item.height + column.y > flick.contentY + flick.height)
+                    flick.contentY = Math.min(Math.max(0, flick.contentHeight - flick.height), point.y + item.height + column.y - flick.height + 12)
+            }
+        }
         ColumnLayout {
             id: column
             spacing: 18

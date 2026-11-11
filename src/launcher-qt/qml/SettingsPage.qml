@@ -20,6 +20,11 @@ PageScroll {
     Banner { visible: app.settings.error !== ""; text: app.settings.error; Layout.fillWidth: true }
 
     InkButton { visible: page.inputPage !== ""; text: "Back to Settings"; onClicked: app.pane = "settings" }
+    Banner {
+        visible: page.inputPage === "controller"
+        Layout.fillWidth: true
+        text: "Start the game through Steam to use Steam Input layouts. For native gyro, use a controller that exposes motion sensors to SDL. If Steam presents it as a virtual Xbox controller without gyro, disable Steam Input for this game's shortcut, or use Steam's gyro-to-mouse layout with mouse aiming enabled. Handheld sensor access depends on the system's drivers."
+    }
     Repeater {
         model: app.settings.groups.filter(g => page.inputPage === "keyboard" ? ["Keyboard and mouse", "Keys in menus"].includes(g.title) : page.inputPage === "controller" ? g.title === "Controller input" : !["Keyboard and mouse", "Keys in menus", "Controller input"].includes(g.title))
         delegate: GlassCard {

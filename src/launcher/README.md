@@ -1,5 +1,9 @@
 # the macOS launcher!
 
+**Game shortcuts…** on Play creates a desktop app shortcut or adds the selected game to Steam with artwork.
+Both run the game without a launcher window, retaining settings and secure GRID0+ sign-in. See
+[shortcuts and gaming mode](../../docs/dev/shortcuts-gaming-mode.md) for usage and Steam Input/gyro details.
+
 the SwiftUI launcher for macOS 26 and later! it handles setting up Splatoon 3, starting it, and signing into GRID0+.
 these are the main pages:
 
@@ -23,6 +27,18 @@ these are the main pages:
 - the launcher;
 - the runtime (`scarletnx`), which extracts and recompiles the game, and runs it from a copy placed next to the game;
 - MoltenVK;
+- KosmicKrisp, with its Vulkan loader: from `local/kosmickrisp`, else from the newest LunarG Vulkan SDK in
+  `~/VulkanSDK` that has it, or from the SDK's `macOS` folder that `INKY_KOSMICKRISP` names (`INKY_KOSMICKRISP=none`
+  leaves it out). The SDK is several GB, and the app takes a few files of it: copy them into `local/kosmickrisp`
+  once, and the SDK can go:
+
+  ```sh
+  sdk=~/VulkanSDK/<version>/macOS
+  mkdir -p local/kosmickrisp/lib local/kosmickrisp/share/vulkan/icd.d local/kosmickrisp/Licenses
+  cp -L $sdk/lib/libvulkan_kosmickrisp.dylib $sdk/lib/libvulkan.1.dylib local/kosmickrisp/lib/
+  cp $sdk/share/vulkan/icd.d/*[Kk]osmic[Kk]risp*.json local/kosmickrisp/share/vulkan/icd.d/
+  cp -R $sdk/../Licenses/. local/kosmickrisp/Licenses/ 2>/dev/null; cp $sdk/../LICENSE* local/kosmickrisp/ 2>/dev/null
+  ```
 - Homebrew's LLVM, with its libraries relinked through `@rpath`.
 
 It signs the app ad hoc, so it runs on the Mac that built it. You need Xcode 26.

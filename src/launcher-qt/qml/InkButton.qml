@@ -19,6 +19,7 @@ Button {
     topPadding: large ? 13 : 8
     bottomPadding: large ? 13 : 8
     hoverEnabled: true
+    focusPolicy: Qt.StrongFocus
     readonly property bool darkText: prominent && (tint.r * 0.299 + tint.g * 0.587 + tint.b * 0.114) > 0.6
     contentItem: Row {
         spacing: 8
@@ -43,8 +44,8 @@ Button {
         radius: height / 2
         color: control.prominent ? (control.down ? Qt.darker(control.tint, 1.2) : control.hovered ? Qt.lighter(control.tint, 1.08) : control.tint)
                : control.down ? Qt.rgba(1, 1, 1, 0.2) : control.hovered ? Qt.rgba(1, 1, 1, 0.15) : Qt.rgba(1, 1, 1, 0.09)
-        border.color: control.prominent ? Qt.lighter(control.tint, 1.25) : Theme.glassBorder
-        border.width: 1
+        border.color: control.activeFocus ? Theme.lime : control.prominent ? Qt.lighter(control.tint, 1.25) : Theme.glassBorder
+        border.width: control.activeFocus ? 3 : 1
     }
     opacity: enabled ? 1 : 0.45
 }

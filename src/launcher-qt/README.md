@@ -1,5 +1,10 @@
 # the Windows and Linux launcher!
 
+**Game shortcuts…** on Play creates a desktop shortcut or adds the game to Steam with artwork. Both use a
+windowless runner with the launcher's saved settings and GRID0+ credentials. Gaming mode supports gamescope
+fullscreen/handoff and SDL controller navigation. See [shortcuts and gaming mode](../../docs/dev/shortcuts-gaming-mode.md)
+for usage, Steam Input/gyro details and testing.
+
 the Qt 6 Quick launcher! same idea as the [Mac app](../launcher/README.md), just for Windows and Linux.
 it handles setup, settings, mods, and GRID0+ sign-in:
 

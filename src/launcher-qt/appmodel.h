@@ -18,6 +18,7 @@
 class AppModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString pane READ pane WRITE setPane NOTIFY paneChanged) // play, online, settings, files
+    Q_PROPERTY(bool gamingMode READ gamingMode CONSTANT)
     Q_PROPERTY(QString recompileReason READ recompileReason NOTIFY changed)
     Q_PROPERTY(bool prepared READ prepared NOTIFY changed)
     Q_PROPERTY(bool extracted READ extracted NOTIFY changed)
@@ -46,6 +47,7 @@ class AppModel : public QObject {
 public:
     explicit AppModel(QObject* parent = nullptr);
     QString pane() const { return pane_; }
+    bool gamingMode() const;
     void setPane(const QString& pane);
     QString recompileReason() const;
     bool prepared() const { return paths_.isPrepared(); }
@@ -54,6 +56,7 @@ public:
     QString statusLine() const;
     QString lastExit() const { return lastExit_; }
     QString dataFolder() const { return displayPath(paths_.data); }
+    QString launchDataFolder() const { return paths_.data; }
     QString spaceLine() const;
     bool hideWhilePlaying() const { return hide_; }
     void setHideWhilePlaying(bool on);
@@ -85,6 +88,8 @@ public:
     QString setupStep() const { return setupStep_; }
 
     Q_INVOKABLE void play();
+    // Selects a shortcut's game without changing launcher preferences.
+    bool configureDirectLaunch(const QString& title, const QString& data);
     Q_INVOKABLE void stop();
     // the answer to quitRequested: true closes the game, false lets it play on (hidden again when hide while playing)
     Q_INVOKABLE void answerQuit(bool close);
@@ -112,6 +117,7 @@ signals:
     void minimizeRequested();
     void restoreRequested();
     void quitRequested(); // Escape in the game: ask whether to close it, then answerQuit
+    void directLaunchFinished(int status);
 
 private:
     void ended(int status, QProcess::ExitStatus how);
@@ -135,6 +141,7 @@ private:
     QString launchLog_;
     QString lastExit_;
     bool hide_ = true;
+    bool direct_ = false;
     bool discord_ = true;
     bool gameOnline_ = false; // the running game got the GRID0+ password: it plays online
     bool stopping_ = false; // Quit was asked for: its end is no surprise

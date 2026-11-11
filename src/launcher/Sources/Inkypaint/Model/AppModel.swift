@@ -47,6 +47,8 @@ final class AppModel {
     private(set) var playStarted: Date?
     private(set) var lastExit: String?
     private(set) var hideWhilePlaying: Bool
+    let directLaunch: Bool
+    var onDirectExit: ((Int32) -> Void)?
 
     func setHideWhilePlaying(_ on: Bool) {
         hideWhilePlaying = on
@@ -58,9 +60,10 @@ final class AppModel {
         set { UserDefaults.standard.set(newValue, forKey: "lastPlayed") }
     }
 
-    init() {
+    init(directTitle: String? = nil, directData: URL? = nil) {
+        directLaunch = directTitle != nil
         let saved = UserDefaults.standard.string(forKey: "dataFolder").map { URL(fileURLWithPath: $0) }
-        let selected = UserDefaults.standard.string(forKey: "selectedGame")
+        let selected = directTitle ?? UserDefaults.standard.string(forKey: "selectedGame")
         let title = selected == "0400380020056000" ? "0400380020056000" : Game.titleID
         let folder = UserDefaults.standard.string(forKey: "sourceFolder/\(title)").map { URL(fileURLWithPath: $0) }
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -69,7 +72,7 @@ final class AppModel {
             home.appendingPathComponent("projects/inkypaint/local/data"),
             home.appendingPathComponent(".local/share/scarletnx"),
         ])
-        let p = GamePaths(data: data, titleID: title, sourceFolder: folder)
+        let p = GamePaths(data: directData ?? data, titleID: title, sourceFolder: folder)
         paths = p
         settings = GameSettings(url: p.settings, isRaiders: p.isRaiders)
         hideWhilePlaying = UserDefaults.standard.object(forKey: "hideWhilePlaying") as? Bool ?? true
@@ -307,12 +310,24 @@ final class AppModel {
 
             // online, the game signs in to GRID0+ itself: the password goes on its stdin, never on its command line
             // or in the game's settings; the launcher's owner-only credential store keeps it between launches
+            if settings.file.value("grid0") == "1" {
+                guard online.isSignedIn else {
+                    throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: "Sign in to GRID0+ in the launcher before playing online."])
+                }
+                online.setPlaysOnline(true)
+            }
             let password = online.passwordForGame()
+            if settings.file.value("grid0") == "1" && password == nil {
+                throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: "Your GRID0+ credential is unavailable. Sign in again in the launcher."])
+            }
             let input = Pipe()
             let p = Process()
             p.executableURL = paths.executable
             p.currentDirectoryURL = paths.gameDir
-            p.environment = Bundled.environment(extra: password == nil ? [:] : ["INKYPAINT_GRID0_STDIN": "1"])
+            var environment = Bundled.environment(extra: password == nil ? [:] : ["INKYPAINT_GRID0_STDIN": "1"])
+            if password == nil { environment.removeValue(forKey: "INKYPAINT_GRID0_STDIN") }
+            if directLaunch { environment.removeValue(forKey: "INKYPAINT_LAUNCHER") }
+            p.environment = environment
             p.standardInput = input
             p.standardOutput = out
             p.standardError = out
@@ -328,7 +343,7 @@ final class AppModel {
             running = p
             playStarted = Date()
             lastPlayed = Date()
-            if hideWhilePlaying {
+            if hideWhilePlaying && !directLaunch {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                     if self?.running != nil { NSApp.hide(nil) }
                 }
@@ -353,6 +368,10 @@ final class AppModel {
         running = nil
         playStarted = nil
         settings.reload()
+        if directLaunch {
+            onDirectExit?(reason == .uncaughtSignal ? 1 : status)
+            return
+        }
         NSApp.unhide(nil)
         NSApp.activate()
         // a game that stops by itself within seconds didn't start: say so, with where to look

@@ -6,7 +6,7 @@
 # MSYS2's Qt (scripts/windows-deps.py), QT_HOST_PATH naming a Qt of the same version for the build machine (its moc,
 # rcc and QML tools). A native build needs only Qt 6.5 or later
 cmake_minimum_required(VERSION 3.21)
-project(inkypaint_launcher VERSION 1.0 LANGUAGES CXX)
+project(inkypaint_launcher VERSION 1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
@@ -18,6 +18,14 @@ qt_add_executable(inkypaint WIN32
     grid0.cpp grid0.h grid0patches.cpp grid0patches.h onlinemodel.cpp onlinemodel.h keynames.cpp keynames.h modfiles.cpp modfiles.h modsmodel.cpp modsmodel.h
     appmodel.cpp appmodel.h discordipc.h discordpresence.cpp discordpresence.h presencescene.cpp presencescene.h
     presencemodel.cpp presencemodel.h updater.cpp updater.h)
+add_library(inkypaint-shortcuts STATIC ../launcher/Shortcuts/shortcuts.cpp)
+target_include_directories(inkypaint-shortcuts PUBLIC ../launcher/Shortcuts/include)
+target_sources(inkypaint PRIVATE shortcutsmodel.cpp shortcutsmodel.h)
+target_link_libraries(inkypaint PRIVATE inkypaint-shortcuts)
+include(controller.cmake)
+if(WIN32)
+    target_link_libraries(inkypaint-shortcuts PUBLIC ole32 uuid)
+endif()
 # Discord's rich presence: the application's ID from discord.com/developers (empty, the feature does nothing). The
 # environment's INKYPAINT_DISCORD_APP_ID overrides it at run time
 set(INKYPAINT_DISCORD_APP_ID "1566012059571982356" CACHE STRING "Discord application ID for the launcher's rich presence (empty: off)")
@@ -29,9 +37,17 @@ set(INKYPAINT_VERSION "0.2.3" CACHE STRING "inkypaint's version, shown by the la
 target_compile_definitions(inkypaint PRIVATE INKYPAINT_DISCORD_APP_ID="${INKYPAINT_DISCORD_APP_ID}"
     INKYPAINT_DISCORD_APP_ID_RAIDERS="${INKYPAINT_DISCORD_APP_ID_RAIDERS}" INKYPAINT_VERSION="${INKYPAINT_VERSION}")
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+# Keep components in the module's resource root. Their implicit directory import must see
+# the module qmldir (especially the Theme singleton), including on Qt 6.5–6.7.
+file(GLOB launcher_qml_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/qml/*.qml")
+foreach(qml_source IN LISTS launcher_qml_sources)
+    get_filename_component(qml_name "${qml_source}" NAME)
+    set_source_files_properties("${qml_source}" PROPERTIES QT_RESOURCE_ALIAS "${qml_name}")
+endforeach()
 qt_add_qml_module(inkypaint
     URI Inkypaint
     VERSION 1.0
+    OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/Inkypaint"
     QML_FILES
         qml/Main.qml qml/GameChooser.qml qml/Theme.qml qml/PageScroll.qml qml/Hero.qml qml/PlayPage.qml qml/FilesPage.qml
         qml/SettingsPage.qml qml/OnlinePage.qml qml/SplatMark.qml qml/GlassCard.qml qml/InkButton.qml
@@ -52,6 +68,19 @@ install(TARGETS inkypaint RUNTIME DESTINATION .)
 include(runtime.cmake)
 
 include(CTest)
+if(BUILD_TESTING)
+    add_executable(inkypaint-test-shortcuts EXCLUDE_FROM_ALL ../../tests/launcher_shortcuts.cpp)
+    target_include_directories(inkypaint-test-shortcuts PRIVATE ../launcher/Shortcuts/include)
+    if(WIN32)
+        target_link_libraries(inkypaint-test-shortcuts PRIVATE ole32 uuid)
+    endif()
+    add_test(NAME launcher_shortcuts COMMAND inkypaint-test-shortcuts)
+    add_executable(inkypaint-test-controller EXCLUDE_FROM_ALL ../../tests/launcher_controller.cpp controllerinput.cpp)
+    target_include_directories(inkypaint-test-controller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(inkypaint-test-controller PRIVATE Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 SDL3::SDL3)
+    add_test(NAME launcher_controller COMMAND inkypaint-test-controller)
+    set_tests_properties(launcher_controller PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+endif()
 if(BUILD_TESTING)
     add_executable(inkypaint-test-state EXCLUDE_FROM_ALL
         ../../tests/launcher_qt_state.cpp launchersettings.cpp game.cpp)
@@ -123,6 +152,16 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME launcher_games COMMAND inkypaint-test-games)
     set_tests_properties(launcher_games PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    add_executable(inkypaint-test-direct EXCLUDE_FROM_ALL ../../tests/launcher_direct.cpp
+        appmodel.cpp appmodel.h game.cpp gamesettings.cpp gamesettings.h inifile.cpp keynames.cpp
+        preparer.cpp preparer.h grid0.cpp grid0.h grid0patches.cpp grid0patches.h
+        onlinemodel.cpp onlinemodel.h modsmodel.cpp modsmodel.h modfiles.cpp)
+    target_include_directories(inkypaint-test-direct PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(inkypaint-test-direct PRIVATE Qt6::Gui Qt6::Network)
+    if(WIN32)
+        target_link_libraries(inkypaint-test-direct PRIVATE crypt32)
+    endif()
+    add_test(NAME launcher_direct COMMAND inkypaint-test-direct)
 endif()
 
 if(BUILD_TESTING)
