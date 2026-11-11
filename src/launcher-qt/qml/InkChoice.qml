@@ -6,6 +6,7 @@ import QtQuick.Controls.Basic
 // A drop-down of {value, label} options, bound to one value
 ComboBox {
     id: control
+    focusPolicy: Qt.StrongFocus
     property var options: []
     property string current: ""
     signal picked(string value)
@@ -45,7 +46,8 @@ ComboBox {
         implicitHeight: 38
         radius: 12
         color: control.hovered ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.08)
-        border.color: Theme.glassBorder
+        border.color: control.activeFocus ? Theme.lime : Theme.glassBorder
+        border.width: control.activeFocus ? 3 : 1
     }
     popup: Popup {
         y: control.height + 4

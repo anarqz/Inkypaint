@@ -45,6 +45,13 @@ void AppModel::setPane(const QString& pane) {
     emit paneChanged();
 }
 
+bool AppModel::gamingMode() const {
+    return QCoreApplication::arguments().contains("--gaming-mode")
+        || !qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY")
+        || qEnvironmentVariable("XDG_CURRENT_DESKTOP").contains("gamescope", Qt::CaseInsensitive)
+        || qEnvironmentVariable("STEAM_GAMEPADUI") == "1";
+}
+
 QString AppModel::statusLine() const {
     if (playing()) return "Playing since " + QLocale().toString(started_.time(), QLocale::ShortFormat);
     if (!prepared()) return "Not set up yet";
@@ -338,6 +345,17 @@ void AppModel::uploadSupportLogs() {
     online_.uploadSupportLogs(paths_.titleID, logs);
 }
 
+bool AppModel::configureDirectLaunch(const QString& title, const QString& data) {
+    if (title != "0100C2500FC20000" && title != "0400380020056000") return false;
+    direct_ = true;
+    paths_.titleID = title;
+    if (!data.isEmpty()) paths_.data = data;
+    paths_.sourceFolder = QSettings().value("sourceFolder/" + title).toString();
+    settings_.setGame(paths_.raiders() ? "raiders" : "splatoon3");
+    settings_.setPath(paths_.settings());
+    return true;
+}
+
 void AppModel::play() {
     if (game_ || !prepared() || preparer_.running()) return;
     lastExit_.clear();
@@ -354,16 +372,33 @@ void AppModel::play() {
         emit changed();
         return;
     }
+    if (settings_.raw("grid0") == "1") {
+        if (!online_.signedIn()) {
+            lastExit_ = "Sign in to GRID0+ in the launcher before playing online.";
+            launchRecord(log, lastExit_);
+            emit changed();
+            return;
+        }
+        online_.setPlaysOnline(true);
+    }
     // online, the game signs in to GRID0+ itself: the password goes on its stdin, never on its command line or in the
     // game's settings
     QString password = online_.passwordForGame();
+    if (settings_.raw("grid0") == "1" && password.isNull()) {
+        lastExit_ = "Your GRID0+ credential is unavailable. Sign in again in the launcher.";
+        launchRecord(log, lastExit_);
+        emit changed();
+        return;
+    }
     gameOnline_ = !password.isNull();
     QFile::remove(quitRequestFile()); // a request left by an earlier run is not this one's
     askingQuit_ = false;
     game_ = new QProcess(this);
     game_->setProgram(paths_.executable());
     game_->setWorkingDirectory(paths_.gameDir());
-    game_->setProcessEnvironment(Bundled::environment(!password.isNull()));
+    auto environment = Bundled::environment(!password.isNull());
+    if (direct_ || gamingMode()) environment.remove("INKYPAINT_LAUNCHER");
+    game_->setProcessEnvironment(environment);
     game_->setProcessChannelMode(QProcess::MergedChannels);
     game_->setStandardOutputFile(log);
     connect(game_, &QProcess::finished, this, &AppModel::ended);
@@ -374,6 +409,7 @@ void AppModel::play() {
         game_->deleteLater();
         game_ = nullptr;
         emit changed();
+        if (direct_) emit directLaunchFinished(1);
     });
     connect(game_, &QProcess::started, this, [this] {
         started_ = QDateTime::currentDateTimeUtc();
@@ -384,13 +420,13 @@ void AppModel::play() {
     if (!password.isNull()) game_->write((password + "\n").toUtf8());
     game_->closeWriteChannel();
     QSettings().setValue("lastPlayed", started_);
-    if (!quitPoll_) {
+    if (!direct_ && !gamingMode() && !quitPoll_) {
         quitPoll_ = new QTimer(this);
         quitPoll_->setInterval(250);
         connect(quitPoll_, &QTimer::timeout, this, &AppModel::pollQuitRequest);
     }
-    quitPoll_->start();
-    if (hide_)
+    if (quitPoll_) quitPoll_->start();
+    if (hide_ && !direct_)
         QTimer::singleShot(1500, this, [this] {
             if (game_) emit minimizeRequested();
         });
@@ -429,11 +465,12 @@ void AppModel::ended(int status, QProcess::ExitStatus how) {
     QFile::remove(quitRequestFile());
     askingQuit_ = false;
     settings_.reload();
-    emit restoreRequested();
+    if (!direct_) emit restoreRequested();
     // a game that stops by itself within seconds didn't start: say so, with where to look
     bool asked = stopping_;
     stopping_ = false;
     if (!asked && (how == QProcess::CrashExit || (status != 0 && ran < 20)))
         lastExit_ = QString("The game stopped unexpectedly (status %1). Its log is in %2.").arg(status).arg(displayPath(launchLog_));
     emit changed();
+    if (direct_) emit directLaunchFinished(how == QProcess::CrashExit ? 1 : status);
 }

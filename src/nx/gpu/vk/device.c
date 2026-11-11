@@ -1108,6 +1108,9 @@ static int create_device(void) {
     g_vk.has_cond_render = has_cond && qcond.conditionalRendering;
     g_vk.has_fault = has_fault && qfault.deviceFault;
     g_vk.has_provoking_last = has_provoking && qprov.provokingVertexLast;
+    g_vk.split_restart = vk_ban("primitiveRestartEnable", 1, ban_say) != 0;
+    if (g_vk.split_restart)
+        LOG("vulkan: native primitive restart off: indexed runs become restart-free draws on the GPU\n");
     g_vk.has_list_restart = has_list_restart && qlist_restart.primitiveTopologyListRestart;
     g_vk.has_patch_list_restart = g_vk.has_list_restart && qlist_restart.primitiveTopologyPatchListRestart;
     if (g_vk.has_list_restart)

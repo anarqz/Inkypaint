@@ -4732,6 +4732,39 @@ static Sm86Insn make_bra(const Sm86Insn* in, u32 ip, u32 target) {
     sm86_decode(lo, hi, &out);
     return out;
 }
+/* A continuation can reach an EXIT without returning, even when a different function later in the program has a
+   RET. Follow its branches, treating nested CALLs as returning to the next instruction. An indirect branch leaves
+   the answer unknown, so keep the conservative returning path in that case. */
+static int call_returns(const Sm86Insn* insn, u32 count, u32 entry) {
+    if (entry >= count) return 1;
+    u32* work = calloc((size_t)count, sizeof *work + 1);
+    if (!work) return 1;
+    u8* seen = (u8*)(work + count);
+    u32 read = 0, used = 1;
+    work[0] = entry;
+    seen[entry] = 1;
+    int returns = 0;
+    while (read < used && !returns) {
+        u32 at = work[read++], next[2], n = 0;
+        const Sm86Insn* in = &insn[at];
+        if (!sm86_never(in)) {
+            if (in->op == SM86_RET || is_brx(in->op)) {
+                returns = 1;
+                break;
+            }
+            if (in->op == SM86_BRA) next[n++] = sm86_branch_target(in, at);
+        }
+        if (sm86_never(in) || falls_through(in)) next[n++] = at + 1;
+        for (u32 i = 0; i < n; i++)
+            if (next[i] < count && !seen[next[i]]) {
+                seen[next[i]] = 1;
+                work[used++] = next[i];
+            }
+    }
+    free(work);
+    return returns;
+}
+
 /* CALL.REL and RET.REL inlined: each CALL becomes a BRA to a copy of its function (from its target up to the BRA
    to itself that ends it), whose RETs become BRAs back to the instruction after the CALL. ptxas's RET returns
    there, through the address that the caller writes into the RET's register. The copies go after the program, and
@@ -4753,10 +4786,9 @@ static Sm86Insn* inline_calls(Ctx* c, Sm86Insn* insn, u32* count) {
             free(out);
             return NULL;
         }
-        /* ptxas also leaves a loop with @P CALL.REL.NOINC to the code after it, which no RET ends: a branch */
-        int returns = 0;
-        for (u32 k = entry; k <= end; k++) returns |= insn[k].op == SM86_RET;
-        if (!returns) {
+        /* ptxas also leaves a loop with @P CALL.REL.NOINC to the code after it, which no reachable RET ends: a
+           branch. A RET in a later function does not make this continuation return. */
+        if (!call_returns(insn, *count, entry)) {
             out[i] = make_bra(&out[i], i, entry);
             continue;
         }

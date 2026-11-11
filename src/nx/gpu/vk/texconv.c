@@ -247,6 +247,28 @@ int vk_tc_index(VkCommandBuffer cb, u32 mode, u32 remap, u32 restart, u32 n, VkB
                        (in_at + (in_size ? in_size : 4) - in_off + 3) & ~3ull, out, out_off,
                        out_at + out_size - out_off);
 }
+/* The input is word aligned, as vk_tc_index's is. Each run writes its length into its first index's command slot.
+   The other slots draw nothing. This keeps order without atomics or reading the commands back to the CPU. */
+int vk_tc_restart(VkCommandBuffer cb, u32 isz, u32 restart, u32 count, u32 instances, i32 vertex, u32 first_instance,
+                  VkBuffer in, u64 in_at, VkBuffer out, u64 out_at) {
+    u64 align = storage_align(), in_off = in_at & ~(align - 1), out_off = out_at & ~(align - 1);
+    if (!count || !instances || ((in_at | out_at) & 3)) return 0;
+    u32 units = count < 65535u * 64 ? count : 65535u * 64;
+    u32 rows = (count + units - 1) / units;
+    TcParams p = {.mode = TC_INDEX_SPLIT,
+                  .units = units,
+                  .rows = rows,
+                  .in_bias = (u32)(in_at - in_off),
+                  .out_bias = (u32)((out_at - out_off) / 4),
+                  .remap = isz,
+                  .const_a = restart,
+                  .const_b = (u32)vertex,
+                  .st_bias = first_instance,
+                  .zfloat = instances,
+                  .line_out = count};
+    return tc_dispatch(cb, &p, (units + 63) / 64, rows, 1, in, in_off, (in_at + (u64)count * isz - in_off + 3) & ~3ull,
+                       out, out_off, out_at + (u64)count * instances * 20 - out_off);
+}
 int vk_tc_restride(VkCommandBuffer cb, u32 in_stride, u32 out_stride, u32 nv, VkBuffer in, u64 in_at, u64 len,
                    VkBuffer out, u64 out_at) {
     u64 align = storage_align(), in_off = in_at & ~(align - 1), out_off = out_at & ~(align - 1);

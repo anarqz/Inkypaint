@@ -574,6 +574,25 @@ uint tc_index(uint j) {
 void main() {
     uint u = gl_GlobalInvocationID.x;
     if (u >= units) return;
+    if (mode == TC_INDEX_SPLIT) {
+        uint e = gl_GlobalInvocationID.y * units + u;
+        if (e >= line_out) return;
+        uint n = 0u;
+        if (tc_index(e) != const_a && (e == 0u || tc_index(e - 1u) == const_a)) {
+            n = 1u;
+            while (n < line_out - e && tc_index(e + n) != const_a) n++;
+        }
+        /* Instance order is outside primitive order: all runs of instance 0 precede instance 1. */
+        for (uint instance = 0u; instance < zfloat; instance++) {
+            uint o = out_bias + 5u * (instance * line_out + e);
+            dst[o] = n;
+            dst[o + 1u] = 1u;
+            dst[o + 2u] = e;
+            dst[o + 3u] = const_b;
+            dst[o + 4u] = st_bias + instance;
+        }
+        return;
+    }
     if (mode >= TC_INDEX_WIDEN8 && mode <= TC_RESTRIDE) {
         uint e = gl_GlobalInvocationID.y * units + u, w = in_bias >> 2;
         if (e >= line_out) return;

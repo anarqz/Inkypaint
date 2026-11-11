@@ -3014,6 +3014,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     next.uses_position_in = needs_fragcoord;
     next.writes_layer = layer_output_used;
     next.writes_point_size = point_size_used;
+    next.uses_primitive_id = primitive_id_used;
     next.uses_sample_id = needs_sample_id;
     next.has_discard = has_discard;
     next.early_fragment_tests = si->early_fragment_tests;

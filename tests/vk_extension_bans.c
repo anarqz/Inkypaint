@@ -444,6 +444,14 @@ static void check_shipped(void) {
         int banned;
         const char* scope;
     } cases[] = {
+        {VK_DRIVER_ID_AMD_PROPRIETARY, MESA(2u, 0u, 279u), 0x6fdf, SNX_VK_BAN_WINDOWS, "primitiveRestartEnable", 1,
+         "AMD's proprietary driver on Windows on the GPUs 0x67df, 0x6fdf"},
+        {VK_DRIVER_ID_AMD_PROPRIETARY, MESA(2u, 0u, 279u), 0x67df, SNX_VK_BAN_WINDOWS, "primitiveRestartEnable", 1,
+         "AMD's proprietary driver on Windows on the GPUs 0x67df, 0x6fdf"},
+        {VK_DRIVER_ID_AMD_PROPRIETARY, MESA(2u, 0u, 279u), 0x73bf, SNX_VK_BAN_WINDOWS, "primitiveRestartEnable", 0,
+         NULL},
+        {VK_DRIVER_ID_MESA_RADV, MESA(26u, 0u, 4u), 0x67df, SNX_VK_BAN_LINUX, "primitiveRestartEnable", 0, NULL},
+        {VK_DRIVER_ID_AMD_PROPRIETARY, MESA(2u, 0u, 279u), 0x67df, SNX_VK_BAN_LINUX, "primitiveRestartEnable", 0, NULL},
         {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(575u, 64u, 5u), 0, SNX_VK_BAN_LINUX, "VK_EXT_vertex_input_dynamic_state",
          1, "NVIDIA's driver before 580.119.02"},
         {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(580u, 119u, 2u), 0, SNX_VK_BAN_LINUX, "VK_EXT_vertex_input_dynamic_state",

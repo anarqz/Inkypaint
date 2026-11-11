@@ -80,4 +80,9 @@
 /* Nearest gather with normalized, packed or floating-point component conversion (pixel_format.h descriptors). */
 #define TC_BLIT_CONVERT 39u
 
+/* Restart-free indexed indirect records, one slot per source index per instance. remap is the index size,
+   const_a the restart index, const_b the vertex offset, st_bias the first instance, zfloat the instance count.
+   line_out is the source index count. Slots that do not begin a run have indexCount zero. */
+#define TC_INDEX_SPLIT 40u
+
 #endif

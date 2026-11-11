@@ -4,6 +4,30 @@ import AppKit
 import SwiftUI
 
 @main
+enum LauncherMain {
+    @MainActor static func main() {
+        let args = Array(CommandLine.arguments.dropFirst())
+        guard args.contains("--launch-game") else { InkypaintApp.main(); return }
+        var values: [String: String] = [:]
+        var i = 0
+        while i < args.count {
+            guard ["--launch-game", "--data-dir"].contains(args[i]), i + 1 < args.count,
+                  values[args[i]] == nil else { fputs("Invalid direct launch arguments.\n", stderr); exit(2) }
+            values[args[i]] = args[i + 1]; i += 2
+        }
+        guard let title = values["--launch-game"], ["0100C2500FC20000", "0400380020056000"].contains(title) else {
+            fputs("Unknown game title ID.\n", stderr); exit(2)
+        }
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let model = AppModel(directTitle: title, directData: values["--data-dir"].map { URL(fileURLWithPath: $0) })
+        guard model.isPrepared else { fputs("Game is not prepared. Open Inkypaint to set it up.\n", stderr); exit(1) }
+        model.onDirectExit = { exit($0) }
+        model.play()
+        guard model.isPlaying else { fputs((model.lastExit ?? "Game could not start.") + "\n", stderr); exit(1) }
+        withExtendedLifetime(model) { RunLoop.main.run() }
+    }
+}
+
 struct InkypaintApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()

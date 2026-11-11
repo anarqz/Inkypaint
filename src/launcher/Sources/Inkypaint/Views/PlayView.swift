@@ -5,6 +5,9 @@ import SwiftUI
 struct PlayView: View {
     @Environment(AppModel.self) private var model
     @State private var bursts = 0
+    @State private var showsShortcuts = false
+    @State private var shortcuts = ShortcutsModel()
+    @State private var steamAccount = ""
     @Namespace private var glass
 
     var body: some View {
@@ -16,6 +19,10 @@ struct PlayView: View {
                 Spacer(minLength: 0)
                 header
                 actions
+                if model.isPrepared {
+                    Button("Game shortcuts…") { showsShortcuts = true }
+                        .buttonStyle(.glass)
+                }
                 if model.isPrepared { summary }
                 if let message = model.lastExit {
                     Label(message, systemImage: "exclamationmark.triangle.fill")
@@ -28,6 +35,33 @@ struct PlayView: View {
             .frame(maxWidth: 620, alignment: .leading)
         }
         .navigationTitle("")
+        .sheet(isPresented: $showsShortcuts) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Direct game shortcuts").font(.title2.bold())
+                Text("Start this game with your saved settings and GRID0+ sign-in, without opening the launcher.")
+                Button("Create desktop shortcut") { shortcuts.desktop(model.paths) }
+                Text("Exit Steam completely before adding a game.").foregroundStyle(.secondary)
+                Picker("Steam account", selection: $steamAccount) {
+                    Text("Choose an account").tag("")
+                    ForEach(shortcuts.accounts) { Text($0.label).tag($0.path) }
+                    if !steamAccount.isEmpty && !shortcuts.accounts.contains(where: { $0.path == steamAccount }) {
+                        Text(steamAccount).tag(steamAccount)
+                    }
+                }
+                HStack {
+                    Button("Choose account folder…") { if let path = shortcuts.chooseAccount() { steamAccount = path } }
+                    Button("Add to Steam") { Task { await shortcuts.steam(model.paths, account: steamAccount) } }
+                }
+                Text("Artwork comes from Wikipedia/Wikimedia, bundled branding, or an image you choose.").font(.callout).foregroundStyle(.secondary)
+                Button("Choose artwork…") { shortcuts.chooseArtwork(model.paths) }
+                if !shortcuts.status.isEmpty { Text(shortcuts.status).font(.callout) }
+                HStack { Spacer(); Button("Done") { showsShortcuts = false }.keyboardShortcut(.cancelAction) }
+            }
+            .disabled(shortcuts.busy)
+            .padding(28)
+            .frame(width: 520)
+            .onAppear { if shortcuts.accounts.count == 1 { steamAccount = shortcuts.accounts[0].path } }
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
