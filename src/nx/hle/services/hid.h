@@ -85,7 +85,7 @@ typedef struct {
     PadState pad1;          /* player 1 */
     PadState pad_extra[7];  /* players 2 to 8, in Npad id order */
     TouchState touch;
-    MouseInput mouse;
+    MouseInput host_mouse; /* the console's mouse, from the host's (MouseState) */
     KeyboardInput keyboard;
     u32 shm, xpad_shm, six_shm, joysix_shm; /* kernel object ids */
     u32 style_ev[HID_ENTRIES];

@@ -127,6 +127,9 @@ typedef struct Renderer {
        happen later, in order with the other releases). data is guest bytes, its numbers little-endian already: the
        front end converted them. NULL: written now, after landing everything */
     void (*release_write)(u64 gva, const void* data, u32 len);
+    /* a counter report {0, timestamp} of 16 bytes at gva, released as release_write's, its timestamp the time the GPU
+       ran it (gpu_timestamp_source=2); ticks where the renderer can't tell. NULL: release_write with ticks */
+    void (*release_timestamp)(u64 gva, u64 ticks);
     /* the stream reads or writes [a, a + n): a release still waiting to write there happens first */
     void (*release_need)(u64 a, u64 n);
     /* the stream reads [a, a + n) as it stands after every release before it: 1 when it read guest memory with the
@@ -219,6 +222,11 @@ typedef struct Renderer {
 } Renderer;
 
 extern const Renderer vk_renderer;
+#ifdef SNX_HAVE_METAL
+extern const Renderer metal_renderer;
+#endif
+/* Select before creating the window: native Metal windows do not load Vulkan. */
+void renderer_select(void);
 /* the Vulkan renderer, windowed or headless */
 extern const Renderer* g_renderer;
 
@@ -228,6 +236,7 @@ extern u64 g_draws;
 extern _Atomic int g_cs_any;      /* compute results are pending somewhere */
 extern _Atomic int g_gfx_any;     /* graphics storage-buffer results are pending somewhere */
 extern _Atomic int g_gfx_img_any; /* graphics storage-image results are pending somewhere */
+extern _Atomic int g_own_out_any; /* copy engine results wait to land (vk/owned.c, hosts without traps) */
 extern _Atomic int g_uma_any;     /* writes into guest memory in place are pending somewhere (gpu/vk/uma.c) */
 
 #endif

@@ -32,11 +32,15 @@ int shader_ipa_position(u32 pos_in, const u32* sph, u32 addr) {
 void shader_alpha_test(DirectCtx* c, u32 push, u32 push_pointer, u32 alpha) {
     u32 index[3];
     for (u32 i = 0; i < 3; i++) index[i] = shader_u32(c, i);
-    u32 enabled = spv_emit_push_component_f32(&c->emit, push_pointer, push, index[0], index[0], c->f32_type);
     u32 function = spv_emit_push_component_f32(&c->emit, push_pointer, push, index[0], index[1], c->f32_type);
     u32 reference = spv_emit_push_component_f32(&c->emit, push_pointer, push, index[0], index[2], c->f32_type);
     u32 zero = spv_emit_constant_f32(&c->emit, c->f32_type, 0.0f);
-    u32 active = spv_emit_fcompare(&c->emit, c->bool_type, 5, enabled, zero);
+    /* whether the test is on: a specialization constant the pipeline sets (SNX_SPEC_ALPHA_TEST, its PipeKey's
+       alpha_test), not the push constant it was. With it off the discard is compiled out: a fragment program that
+       may discard turns off the hidden surface removal of a tiled GPU (Apple's), and every program had this one, so
+       Splatoon Raiders' opaque draws were shaded under one another (two of its passes were 25 of a frame's 40 ms) */
+    u32 active = spv_emit_spec_constant_bool(&c->emit, c->bool_type, 0, SNX_SPEC_ALPHA_TEST);
+    (void)zero;
     u32 pass =
         spv_emit_fcompare(&c->emit, c->bool_type, 2, function, spv_emit_constant_f32(&c->emit, c->f32_type, 7.0f));
     for (u32 mode = 1; mode <= 6; mode++) {
@@ -705,8 +709,9 @@ void emit_io(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                IPA.MUL */
             if (addr != 0x7c && needs_scale && component < 2) {
                 u32 zero_index = shader_u32(c, 0);
+                /* component 1: 1/scale when the draw's targets are scaled, else 1 (render.c frame_consts) */
                 u32 scale = spv_emit_uniform_component(&c->emit, c->scale_pointer, c->scale_buffer, zero_index,
-                                                       zero_index, zero_index, c->f32_type);
+                                                       zero_index, shader_u32(c, 1), c->f32_type);
                 value = spv_emit_binary(&c->emit, SPV_OP_F_MUL, c->f32_type, value, scale);
                 if (g_shader_no_contraction) spv_emit_no_contraction(&c->emit, value);
             }

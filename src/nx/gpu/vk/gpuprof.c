@@ -31,6 +31,9 @@
 
 #define GP_QUERIES 16384 /* timestamps per frame slot: two per pass, two per dispatch */
 #define GP_DISP    4096  /* dispatches timed per frame slot */
+/* Apple's timestamp sample buffer accepts at most 32768 bytes (4096 uint64 timestamps). A bigger pool makes
+   MoltenVK fall back to emulated timestamps, which cannot measure the work within a rendering pass. */
+static u32 query_count(void) { return g_vk.is_moltenvk ? 4096 : GP_QUERIES; }
 #define GP_KEYS    1024 /* targets summed over 600 presents */
 
 typedef struct {
@@ -42,6 +45,9 @@ typedef struct {
     u16 q0, q1; /* the Tracy query ids its begin and end went out with, 0 when it emitted none */
     u64 ep; /* the connection the begin went out on: an end or a time from another one is dropped */
     u32 qi; /* its begin's timestamp in the slot's pool, its end's the one after */
+    u64 vs, fs; /* vk_gpu_profile=2: the programs of its one draw */
+    u32 aw, ah; /* the area its commands wrote, 0 when unknown */
+    u32 count, instances;
 } GpPass;
 #define GP_SUBS 512 /* submissions per frame slot: cmd.c's slots take at most 128 */
 typedef struct {
@@ -76,6 +82,15 @@ typedef struct {
 } GpKey;
 
 static int g_on = -1;
+/* vk_gpu_profile=2: the draws by their programs, summed until the report */
+#define GP_PROGS 4096
+typedef struct {
+    u64 vs, fs, ns, draws, verts;
+    u32 w, h;
+} GpProg;
+static GpProg g_prog[GP_PROGS];
+static u64 g_draw_vs, g_draw_fs;
+static u32 g_draw_count, g_draw_inst;
 static GpSlot* g_slot[VK_FRAMES];
 static GpKey g_key[GP_KEYS];
 static u64 g_pass_ns, g_span_ns, g_frames, g_lost;
@@ -180,7 +195,7 @@ static GpSlot* gp_slot(void) {
     u32 s = vk_frame_slot();
     if (!g_slot[s]) {
         VkQueryPoolCreateInfo qi = {
-            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = GP_QUERIES};
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = query_count()};
         GpSlot* g = calloc(1, sizeof *g);
         if (!g || !VK_OK(vkCreateQueryPool(g_vk.dev, &qi, NULL, &g->pool))) {
             free(g);
@@ -196,7 +211,7 @@ static GpSlot* gp_slot_reset(VkCommandBuffer cb, int on) {
     GpSlot* g;
     if (!on || !(g = gp_slot())) return NULL;
     if (!g->reset) {
-        rec_CmdResetQueryPool(cb, g->pool, 0, GP_QUERIES);
+        rec_CmdResetQueryPool(cb, g->pool, 0, query_count());
         g->reset = 1;
         g->used = g->npass = g->nsub = g->ndisp = 0;
     }
@@ -206,7 +221,7 @@ static GpSlot* gp_slot_reset(VkCommandBuffer cb, int on) {
 void vk_gpuprof_cb_begin(VkCommandBuffer cb) {
     GpSlot* g = gp_slot_reset(cb, gp_timed());
     if (!g) return;
-    if (g->used + 1 > GP_QUERIES || g->nsub >= GP_SUBS) {
+    if (g->used + 1 > query_count() || g->nsub >= GP_SUBS) {
         g_lost++;
         return;
     }
@@ -221,7 +236,7 @@ void vk_gpuprof_cb_end(VkCommandBuffer cb, int why, u64 value) {
     GpSlot* g = gp_timed() ? g_slot[vk_frame_slot()] : NULL;
     GpSub* s;
     if (!g || !g->reset || !g->nsub || (s = &g->sub[g->nsub - 1])->q1 || s->cb != cb) return;
-    if (g->used + 1 > GP_QUERIES) {
+    if (g->used + 1 > query_count()) {
         g_lost++;
         g->nsub--; /* no end: its begin is never read */
         return;
@@ -243,7 +258,7 @@ int vk_gpuprof_op_begin(VkCommandBuffer cb, u32 kind, u64 key, u64 bytes) {
     if (kind == VK_OP_DISPATCH) g_dispatched++;
     GpSlot* g = gp_slot_reset(cb, gp_on());
     if (!g) return 0;
-    if (g->used + 2 > GP_QUERIES || g->ndisp >= GP_DISP) {
+    if (g->used + 2 > query_count() || g->ndisp >= GP_DISP) {
         g_lost++;
         return 0;
     }
@@ -289,7 +304,7 @@ void vk_gpuprof_waited(u64 value, int kind) {
 void vk_gpuprof_pass_begin(VkCommandBuffer cb, const Surf* rt, const Surf* zt) {
     GpSlot* g = gp_slot_reset(cb, gp_on());
     if (!g) return;
-    if (g->used + 2 > GP_QUERIES || g->npass >= GP_QUERIES / 2) {
+    if (g->used + 2 > query_count() || g->npass >= GP_QUERIES / 2) {
         g_lost++;
         return;
     }
@@ -317,6 +332,22 @@ void vk_gpuprof_pass_begin(VkCommandBuffer cb, const Surf* rt, const Surf* zt) {
     }
 #endif
 }
+static u64 g_first_vs, g_first_fs; /* the programs of the open pass's first draw */
+static int g_have_first;
+int vk_gpuprof_draw(u64 vs, u64 fs, u32 count, u32 instances) {
+    if (g_on <= 0 || !g_in_pass) return 0;
+    if (!g_have_first) {
+        g_first_vs = vs;
+        g_first_fs = fs;
+        g_have_first = 1;
+    }
+    if (g_settings.gpu_profile != 2) return 0;
+    g_draw_vs = vs;
+    g_draw_fs = fs;
+    g_draw_count = count;
+    g_draw_inst = instances;
+    return 1;
+}
 /* after vkCmdEndRendering */
 void vk_gpuprof_pass_end(VkCommandBuffer cb) {
     GpSlot* g;
@@ -326,6 +357,14 @@ void vk_gpuprof_pass_end(VkCommandBuffer cb) {
     if (!(g = gp_slot())) return;
     p = &g->pass[g->npass];
     p->draws = (u32)(g_vk_drawn - g_draws_at_begin);
+    p->vs = p->draws == 1 ? g_draw_vs : 0;
+    p->fs = p->draws == 1 ? g_draw_fs : 0;
+    if (p->draws != 1 && g_have_first) p->vs = g_first_vs, p->fs = g_first_fs; /* the first draw's, for the pass list */
+    vk_rec_pass_area(&p->aw, &p->ah);
+    g_have_first = 0;
+    p->count = g_draw_count;
+    p->instances = g_draw_inst;
+    g_draw_vs = g_draw_fs = 0;
     gp_stamp(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->used + 1);
     g->used += 2;
     g->npass++;
@@ -425,6 +464,12 @@ static void gp_busy(const GpSlot* g, const u64* ts) {
     __atomic_add_fetch(&g_stats_busy.ns, (u64)((double)ticks * g_vk.props.limits.timestampPeriod), __ATOMIC_RELAXED);
 }
 /* the slot's work is done (frame_recycle, before the slot records again): its times into the sums */
+typedef struct {
+    u32 index, draws, w, h, fmt, aw, ah;
+    u64 gva, vs, fs, ns;
+} GpHeavy;
+static GpHeavy g_heavy[48];
+static u32 g_heavy_n;
 void vk_gpuprof_frame_done(u32 slot) {
     GpSlot* g = g_slot[slot];
     int profile;
@@ -499,6 +544,31 @@ void vk_gpuprof_frame_done(u32 slot) {
         k->ns += ns;
         k->passes++;
         k->draws += p->draws;
+        if (p->draws == 1 && (p->vs || p->fs)) {
+            u64 h = (p->vs * 0x9E3779B97F4A7C15ull) ^ p->fs;
+            for (u32 j = 0; j < GP_PROGS; j++) {
+                GpProg* q = &g_prog[(h + j) & (GP_PROGS - 1)];
+                if (!q->draws) {
+                    q->vs = p->vs, q->fs = p->fs, q->w = p->w, q->h = p->h;
+                }
+                if (q->vs == p->vs && q->fs == p->fs) {
+                    q->ns += ns;
+                    q->draws++;
+                    q->verts += (u64)p->count * (p->instances ? p->instances : 1);
+                    if (p->w * p->h > q->w * q->h) q->w = p->w, q->h = p->h;
+                    break;
+                }
+            }
+        }
+    }
+    { /* the slot's heavy passes, in order, for the report (the last slot's) */
+        g_heavy_n = 0;
+        for (u32 i = 0; i < g->npass && g_heavy_n < 48; i++) {
+            const GpPass* p = &g->pass[i];
+            u64 ns = (u64)((double)(ts[p->qi + 1] - ts[p->qi]) * period);
+            if (ns < 200000) continue;
+            g_heavy[g_heavy_n++] = (GpHeavy){i, p->draws, p->w, p->h, p->fmt, p->aw, p->ah, p->gva, p->vs, p->fs, ns};
+        }
     }
     gp_idle(g, ts, period);
     for (u32 i = 1; i < g->npass; i++) {
@@ -598,6 +668,10 @@ static int dkey_cmp(const void* a, const void* b) {
     u64 x = ((const GpDKey*)a)->ns, y = ((const GpDKey*)b)->ns;
     return x < y ? 1 : x > y ? -1 : 0;
 }
+static int prog_cmp(const void* a, const void* b) {
+    u64 x = ((const GpProg*)a)->ns, y = ((const GpProg*)b)->ns;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
 static int key_cmp(const void* a, const void* b) {
     u64 x = ((const GpKey*)a)->ns, y = ((const GpKey*)b)->ns;
     return x < y ? 1 : x > y ? -1 : 0;
@@ -615,6 +689,13 @@ static void gp_plots(void) {
 }
 /* the targets that took the most GPU time, then a fresh sum */
 static void gp_report(void) {
+    for (u32 i = 0; i < g_heavy_n; i++) {
+        const GpHeavy* h = &g_heavy[i];
+        LOG("vulkan: GPU   pass %u: %.3f ms, %u draws, target %llx %ux%u (drawn %ux%u) format %u, first vs %016llx fs "
+            "%016llx\n",
+            h->index, h->ns / 1e6, h->draws, (unsigned long long)h->gva, h->w, h->h, h->aw, h->ah, h->fmt,
+            (unsigned long long)h->vs, (unsigned long long)h->fs);
+    }
     if (!g_frames) return;
     gp_plots();
     if (g_on <= 0) {
@@ -699,6 +780,19 @@ static void gp_report(void) {
         }
         memset(g_dkey, 0, sizeof g_dkey);
         g_disp_ns = g_disps = 0;
+    }
+    if (g_settings.gpu_profile == 2) {
+        static GpProg ps[GP_PROGS];
+        memcpy(ps, g_prog, sizeof ps);
+        qsort(ps, GP_PROGS, sizeof *ps, prog_cmp);
+        for (int i = 0; i < 30 && ps[i].draws; i++)
+            LOG("vulkan: GPU   draw %.3f ms a frame: %llu draws (%.1f a frame, %.3f ms each), %llu vertices, vs %016llx fs "
+                "%016llx, target up to %ux%u\n",
+                (double)ps[i].ns / 1e6 / (double)g_frames, (unsigned long long)ps[i].draws,
+                (double)ps[i].draws / (double)g_frames, (double)ps[i].ns / 1e6 / (double)ps[i].draws,
+                (unsigned long long)ps[i].verts, (unsigned long long)ps[i].vs, (unsigned long long)ps[i].fs, ps[i].w,
+                ps[i].h);
+        memset(g_prog, 0, sizeof g_prog);
     }
     g_pass_ns = g_span_ns = g_frames = g_lost = 0;
     gp_idle_report();

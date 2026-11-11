@@ -23,8 +23,8 @@ A game's `.ini` keeps its deprecated keys last, under what became of each:
 [Deprecated]
 ; keys an older version used, which do nothing now (docs/user/deprecations.md): delete them, or use Settings > App >
 ;   Clean Old Settings in the launcher
-; renderer: Vulkan is the only renderer
-renderer=opengl
+; game_dynamic_resolution: went with the OpenGL renderer
+game_dynamic_resolution=1
 ```
 
 ## Now
@@ -32,9 +32,13 @@ renderer=opengl
 `dynamic_resolution` and `dynamic_resolution_min` are active again for scene scaling through the game's renderer.
 They are saved under `[Graphics]`. They no longer select the old OpenGL feature.
 
+`renderer` is active again: `0` selects Vulkan and `1` selects the experimental native Metal backend on Apple
+silicon macOS. The old `opengl` value is not supported. See [Native Metal](../NATIVE_METAL.md).
+
 | Old | Replaced by | Now | How it is told |
 |---|---|---|---|
-| `.ini` keys `renderer`, `game_dynamic_resolution`, `low_priority_shader_compiler`, `smooth_recording`, `recording_fps`, `lsfg`, `lsfg_dll`, `lsfg_target`, `lsfg_multiplier`, `lsfg_flow`, `lsfg_resolution`, `lossless_scaling`, `lossless_path` | Remove the OpenGL renderer | nothing: they went with it | under `[Deprecated]`, named once a run |
+| `.ini` keys `game_dynamic_resolution`, `low_priority_shader_compiler`, `smooth_recording`, `recording_fps`, `lsfg`, `lsfg_dll`, `lsfg_target`, `lsfg_multiplier`, `lsfg_flow`, `lsfg_resolution`, `lossless_scaling`, `lossless_path` | Remove the OpenGL renderer | nothing: they went with it | under `[Deprecated]`, named once a run |
+| `.ini` key `gpu_timestamps` (`0` when processed, `1` when submitted, the default every `.ini` had written) | [runtime] gpu_timestamp_source, `2` (when the GPU ran them) by default | `gpu_timestamp_source`: `0`, `1` as before, `2` the GPU's own times | not read: its `1` was the old default, which `2` replaces |
 | `.ini` key `audio_device` | [gpu/audio] Fix viewport flips and audio playback | playback follows the system's default | the same |
 | `.ini` key `forced_vsync` | Remove the OpenGL renderer | `vsync` | the same |
 | `.ini` keys `touch_controls`, `touch_controls_opacity` | [runtime] Isolate shared core and NX runtime | `controls`, `controls_alpha` | the same |

@@ -99,16 +99,19 @@ void gmem_write_raw(u64 gva, const void* src, u64 size) { copy_runs(gva, NULL, (
 /* whether anything the renderer holds may cover [gva, gva + size): one lookup where each hook below makes its own */
 static int mem_pending(u64 gva, u64 size) { return !g_renderer->mem_pending || g_renderer->mem_pending(gva, size); }
 int gmem_quiet(u64 gva, u64 size) {
-    if (!(__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_img_any)) return 1;
+    if (!(__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_img_any || g_own_out_any))
+        return 1;
     return !mem_pending(gva, size);
 }
 void gmem_need(u64 gva, u64 size) {
-    if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_img_any || g_uma_any) &&
+    if ((__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) || g_cs_any || g_gfx_any || g_gfx_img_any || g_uma_any ||
+         g_own_out_any) &&
         !mem_pending(gva, size))
         return;
     if (!size) return;
     if (g_cs_any && g_renderer->cs_mem_need) g_renderer->cs_mem_need(gva, size);
-    if ((g_gfx_any || g_gfx_img_any || g_uma_any) && g_renderer->gfx_mem_need) g_renderer->gfx_mem_need(gva, size);
+    if ((g_gfx_any || g_gfx_img_any || g_uma_any || g_own_out_any) && g_renderer->gfx_mem_need)
+        g_renderer->gfx_mem_need(gva, size);
     if (__atomic_load_n(&g_gpu_releases, __ATOMIC_ACQUIRE) && g_renderer->release_need)
         g_renderer->release_need(gva, size);
 }
@@ -219,9 +222,9 @@ void gmem_read_code(u64 gva, void* dst, u64 size) {
    game's compute lookups landed those at every dispatch's first lookup in a submit, a wait for the GPU each. The
    CPU's bytes are read up to the first byte the GPU holds, through the pool's mirror where a page is trapped
    (own_stage), and nothing lands */
-u64 gmem_read_code_cpu(u64 gva, void* dst, u64 size) {
+static u64 read_code_cpu(u64 gva, void* dst, u64 size, int land) {
     u64 done = code_extent(gva, size), at = 0;
-    if (done) gmem_need(gva, done);
+    if (done && land) gmem_need(gva, done);
     while (at < done) {
         u64 cpu = 0, n = gmmu_run(gva + at, done - at, &cpu), m;
         OwnRange o;
@@ -239,6 +242,8 @@ u64 gmem_read_code_cpu(u64 gva, void* dst, u64 size) {
     memset((u8*)dst + at, 0, (size_t)(size - at));
     return at;
 }
+u64 gmem_read_code_cpu(u64 gva, void* dst, u64 size) { return read_code_cpu(gva,dst,size,1); }
+u64 gmem_read_code_snapshot(u64 gva, void* dst, u64 size) { return read_code_cpu(gva,dst,size,0); }
 int gmem_code_cut(u64 len, u64 cpu, u64 size) { return cpu < size && cpu < len + 16; }
 
 /* ------------------------------------------------------------ block linear layout (Eden's decoders.cpp) */

@@ -60,6 +60,7 @@ void win_fatal_box(const char* msg);
    hosts (a repeated identical typedef is valid), so callers need no Vulkan header */
 typedef struct VkInstance_T* VkInstance;
 typedef struct VkSurfaceKHR_T* VkSurfaceKHR;
+void* backend_metal_layer(void); /* CAMetalLayer of the native Metal view, NULL without a Metal window */
 void* backend_vk_loader(void); /* the address of vkGetInstanceProcAddr: gpu_driver's package's, else SDL's loader's */
 /* the Vulkan driver the program's own folders carry, where there is one (an Apple app's MoltenVK, or the copy beside a
    game's runtime), or the package gpu_driver names (gpu_driver_load.h): the address of vkGetInstanceProcAddr, NULL

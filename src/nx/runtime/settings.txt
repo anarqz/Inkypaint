@@ -202,6 +202,21 @@ setting Stats corner
     help The corner stats draws in, as showcase_corner's; in showcase's own corner it goes beside showcase's box
 
 table g_graphics_ini
+setting Renderer
+    key renderer
+    int 0 1
+    default 0
+    startup
+    words Vulkan|Metal
+    help Graphics backend. 1 = native Metal on Apple silicon macOS, with no MoltenVK translation. This backend is
+    help under development and stops with an explicit message for GPU features it does not implement yet.
+setting Metal cache budget
+    key metal_cache_mb
+    int 64 1024
+    default 512
+    startup
+    help Maximum MiB retained in native Metal surface caches. 512 MiB is the recommended starting budget to reduce
+    help texture reloads in the opening landscape. Upload batches and shaders have separate bounded pools.
 setting Adapt to display
     key adapt_aspect
     int 0 1
@@ -584,14 +599,17 @@ setting JIT threads
     help Threads compiling the code the recompiler missed: 0 = every CPU the game may use but two (at most 4).
     help They yield to the game
 setting GPU timestamps
-    key gpu_timestamps
-    int 0 1
-    default 1
-    words When processed|When submitted
+    key gpu_timestamp_source
+    int 0 2
+    default 2
+    words When processed|When submitted|When the GPU ran them
     help The time the game's GPU timestamps carry. 0 = when the GPU thread reaches them, so a frame's GPU time is how long
     help this computer took to decode its commands. 1 = when the game submitted their commands, as a GPU that kept up
     help would stamp them. A game that scales its resolution by its GPU time (one does, every frame) keeps its full
-    help resolution with 1 instead of shrinking it for time the renderer spends on the CPU
+    help resolution with 1 instead of shrinking it for time the renderer spends on the CPU. 2 = when this computer's
+    help GPU ran them (NVN games), as the console's GPU stamps them: such a game scales its resolution by the real load
+    help (Splatoon Raiders on an M2: 21 fps at its full size with 1, 35 at the size it chose with 2). It replaces
+    help gpu_timestamps, whose 1 every .ini had written (docs/DEPRECATIONS.md)
 setting Precise float
     key precise_float
     int 0 2
@@ -600,7 +618,7 @@ setting Precise float
     help Whether the GPU keeps each float add and multiply of the game's shaders rounded on its own, as the Switch does.
     help On is exact. Off lets the driver fuse them into multiply-adds, which on macOS lets Metal's compiler optimize the
     help shaders at all (MoltenVK makes each kept-apart operation a call it can't optimize across). Auto: off on
-    help MoltenVK, on elsewhere. Changing it translates the shaders again
+    help MoltenVK and native Metal, on elsewhere. Changing it translates the shaders again
 setting Shader loop limit
     key shader_loop_limit
     int 0 1073741824
@@ -1739,11 +1757,13 @@ setting GPU trace target
     help (0x for hex, one byte without a size), to find what produced a wrong target. Empty: none
 setting GPU profile
     key vk_gpu_profile
-    int 0 1
+    int 0 2
     default 0
     startup
-    words Off|On
-    help 1 = the GPU's time per rendering pass, summed per target and logged every 10 seconds (Vulkan timestamps)
+    words Off|On|Each draw
+    help 1 = the GPU's time per rendering pass, summed per target and logged every 10 seconds (Vulkan timestamps).
+    help 2 = also each draw in a pass of its own, summed per vertex and fragment program: the costliest programs are
+    help logged. The frame rate drops, as every draw then stores and loads its targets
 setting GPU checkpoints
     key vk_checkpoints
     int 0 1

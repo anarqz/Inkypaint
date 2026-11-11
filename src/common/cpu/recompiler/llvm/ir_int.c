@@ -602,35 +602,6 @@ int snx_ir_int_handles(SnxA64Op op) {
         case SNX_A64_OP_TBZ:
         case SNX_A64_OP_BR:
         case SNX_A64_OP_BLR:
-        case SNX_A64_OP_PACGA:
-        case SNX_A64_OP_XPACI:
-        case SNX_A64_OP_XPACD:
-        case SNX_A64_OP_XPACLRI:
-        case SNX_A64_OP_RETA:
-        case SNX_A64_OP_BRA:
-        case SNX_A64_OP_BRAZ:
-        case SNX_A64_OP_BLRA:
-        case SNX_A64_OP_BLRAZ:
-        case SNX_A64_OP_PACIA1716:
-        case SNX_A64_OP_PACIB1716:
-        case SNX_A64_OP_AUTIA1716:
-        case SNX_A64_OP_AUTIB1716:
-        case SNX_A64_OP_PACIAZ:
-        case SNX_A64_OP_PACIASP:
-        case SNX_A64_OP_PACIBZ:
-        case SNX_A64_OP_PACIBSP:
-        case SNX_A64_OP_AUTIAZ:
-        case SNX_A64_OP_AUTIASP:
-        case SNX_A64_OP_AUTIBZ:
-        case SNX_A64_OP_AUTIBSP:
-        case SNX_A64_OP_PACIA:
-        case SNX_A64_OP_PACIB:
-        case SNX_A64_OP_PACDA:
-        case SNX_A64_OP_PACDB:
-        case SNX_A64_OP_AUTIA:
-        case SNX_A64_OP_AUTIB:
-        case SNX_A64_OP_AUTDA:
-        case SNX_A64_OP_AUTDB:
         case SNX_A64_OP_RET:
         /* The supported PAuth execution model has SCTLR's EnIA/EnIB/EnDA/EnDB clear. Signing and
            authentication leave pointers unchanged; authenticated branches still transfer control. */

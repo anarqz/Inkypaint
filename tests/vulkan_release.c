@@ -25,6 +25,7 @@ void vk_gfx_image_land(void);
 void vk_gfx_image_put_aside(void);
 void vk_rt_publish_linear(void);
 int vk_gfx_image_in_flight(int unsubmitted);
+int vk_own_out_in_flight(int unsubmitted);
 u64 vk_compute_put_aside(void);
 int vk_buf_pending_any(void);
 int vk_buf_pending(u64, u64);
@@ -40,6 +41,8 @@ u64 vk_uma_bound(void);
 void vk_rt_before_write(u64, u64);
 u64 vk_query_value(u32, u64, u64);
 u64 vk_query_peek(u32, u64, u64);
+u32 vk_ts_write(void);
+int vk_ts_ticks(u32, u64*);
 #define VK_PRED_EQUAL 0x80000000u
 #define VK_QUERY_COUNTERS 8
 enum { VK_PRED_PREV_NONE, VK_PRED_PREV_ZERO, VK_PRED_PREV_NONZERO, VK_PRED_PREV_SLOT };
@@ -218,6 +221,10 @@ int vk_gfx_image_in_flight(int unsubmitted) {
     (void)unsubmitted;
     return 0;
 }
+int vk_own_out_in_flight(int unsubmitted) {
+    (void)unsubmitted;
+    return 0;
+}
 u64 vk_compute_put_aside(void) {
     u64 value = next_compute;
     next_compute = 0;
@@ -256,6 +263,12 @@ void vk_submit(u64 a, u64 b, u64 c) {
     next_graphics++;
 }
 /* a made-up count of query.c's counter 3's segments, read under the lock when a report is performed */
+u32 vk_ts_write(void) { return 0; } /* no GPU stamps: the reports keep their submit ticks */
+int vk_ts_ticks(u32 q, u64* ticks) {
+    (void)q;
+    (void)ticks;
+    return 0;
+}
 u64 vk_query_value(u32 counter, u64 first, u64 end) {
     assert(lock_depth && !vk_result_landing() && counter == 3);
     query_reads++;

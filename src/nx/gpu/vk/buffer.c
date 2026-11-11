@@ -2968,6 +2968,19 @@ int vk_buf_draw_prepare(VkDrawStorage* draw) {
     DrawPage* p = writable ? draw_pages(draw, &n) : NULL;
     if (writable && !p) return 0;
     u8 active[VK_DRAW_STAGES * 16] = {0};
+    /* A stage whose program writes no global buffer reads its own bindings and has no page table (the translator's
+       shader_gbuf_word_indices): its pages stay out of the atlas. What another stage of the same draw writes reaches
+       it through no order on the console either, as nothing orders one draw's stages' memory accesses */
+    if (p) {
+        u8 writes[VK_DRAW_STAGES] = {0};
+        for (int s = 0; s < VK_DRAW_STAGES; s++)
+            for (int i = 0; i < draw->n[s]; i++)
+                if (draw->b[s][i].addr && draw->b[s][i].writable) writes[s] = 1;
+        size_t kept = 0;
+        for (size_t i = 0; i < n; i++)
+            if (writes[p[i].bind / 16]) p[kept++] = p[i];
+        n = kept;
+    }
     int alias = p ? draw_alias_bindings(p, n, active) : 0;
     size_t unique = 0;
     if (alias)

@@ -20,6 +20,7 @@
 #include "nx/hle/hle.h"
 #include "nx/memory/mem.h"
 #include "common/utilities/common.h"
+#include "common/platform/file.h"
 #include <stdio.h>
 #include <string.h>
 #if defined(_WIN32)
@@ -104,7 +105,7 @@ static void write_file(const InkypaintPresence* p, u64 now_ms) {
         (void)remove(staged);
         return;
     }
-    if (fclose(f) || snx_replace(staged, g_presence.path)) (void)remove(staged);
+    if (fclose(f) || plat_replace_file(staged, g_presence.path)) (void)remove(staged);
 }
 
 void inkypaint_presence_init(void) {

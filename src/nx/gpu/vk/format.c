@@ -120,6 +120,14 @@ static VkFmt rt_format(u32 f) {
     VkFmt r = {0};
     return r;
 }
+u32 vk_rt_format_key(VkFormat format) {
+    if (format == VK_FORMAT_UNDEFINED) return 0;
+    for (u32 key = 0xc0; key <= 0xff; key++) {
+        VkFmt f = rt_format(key);
+        if (f.bpp && f.vk == format && has_features(format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return key;
+    }
+    return 0;
+}
 VkFmt vk_rt_format(u32 f) {
     static u32 said[8];
     VkFmt r = rt_format(f);

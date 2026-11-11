@@ -751,6 +751,19 @@ void rec_CmdClearDepthStencilImage(VkCommandBuffer cb, VkImage img, VkImageLayou
                                    u32 n, const VkImageSubresourceRange* r);
 void rec_CmdClearAttachments(VkCommandBuffer cb, u32 na, const VkClearAttachment* a, u32 nr, const VkClearRect* r);
 void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d);
+/* where the copies and barriers between passes come from (gpuprof's gaps): each call's file and line, tallied by
+   record.c and logged with the passes' ends (vk_rec_sites_log) */
+extern const char* g_rec_site_file;
+extern int g_rec_site_line;
+void vk_rec_sites_log(void);
+#ifndef SNX_REC_IMPL
+#define rec_CmdCopyBuffer(...)        (g_rec_site_file = __FILE__, g_rec_site_line = __LINE__, rec_CmdCopyBuffer(__VA_ARGS__))
+#define rec_CmdCopyImage(...)         (g_rec_site_file = __FILE__, g_rec_site_line = __LINE__, rec_CmdCopyImage(__VA_ARGS__))
+#define rec_CmdBlitImage(...)         (g_rec_site_file = __FILE__, g_rec_site_line = __LINE__, rec_CmdBlitImage(__VA_ARGS__))
+#define rec_CmdCopyBufferToImage(...) (g_rec_site_file = __FILE__, g_rec_site_line = __LINE__, rec_CmdCopyBufferToImage(__VA_ARGS__))
+#define rec_CmdCopyImageToBuffer(...) (g_rec_site_file = __FILE__, g_rec_site_line = __LINE__, rec_CmdCopyImageToBuffer(__VA_ARGS__))
+#define rec_CmdPipelineBarrier2(...)  (g_rec_site_file = __FILE__, g_rec_site_line = __LINE__, rec_CmdPipelineBarrier2(__VA_ARGS__))
+#endif
 void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri);
 
 /* format.c */
@@ -797,6 +810,7 @@ enum {
     VKC_BC7
 };
 VkFmt vk_rt_format(u32 fmt);
+u32 vk_rt_format_key(VkFormat format); /* an exact render-target format, or 0 when none is supported */
 VkFmt vk_zt_format(u32 fmt);
 VkFmt vk_tic_format(u32 w0, int srgb); /* bpp 0: not supported */
 /* the ASTC textures the GPU decodes are held as BC7: astc_mode's BC7, or its Auto on a device that started with little
@@ -959,6 +973,8 @@ enum { VK_LRU_NONE, VK_LRU_TEX, VK_LRU_RT };
 extern float g_vk_scale;
 u32 vk_sc(u32 v);      /* a size or coordinate scaled, at least 1 */
 float vk_scf(float v); /* the same for viewport values */
+/* v scaled as surface s is: the resolution scale applies to scene-sized targets alone (surface.c surf_create) */
+#define vk_surf_sc(s, v) ((s)->sw == (s)->w && (s)->sh == (s)->h ? (u32)(v) : vk_sc(v))
 /* w in pixels; pitch: bytes per row of a pitch-linear target (the register holds it in place of the width) */
 Surf* vk_rt(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth, u32 pitch);
 /* the array and depth targets: w and h in pixels, of the sample layout msaa (DS_MSAA_) */
@@ -1197,6 +1213,15 @@ void vk_own_res_wrote(VkOwnRes* r);
    where the host can't trap them, landed at once (the GPU waited for). With unified memory, copied there on the GPU
    (vk_uma_publish) where one import holds them. Under vk_lock */
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off);
+/* the same for a result at GPU address gva whose landing can wait (the copy engine's): on a host without traps it is
+   copied into the frame's host-readable ring and lands once its submit is done, before the releases after it
+   (owned.c). vk_own_frame_done lands those through submit sub (land_through), vk_own_mem_need those over a range
+   the GPU thread reads or writes (all with size 0), vk_own_out_in_flight says whether any is recorded (unsubmitted:
+   in the submit being recorded) */
+void vk_own_publish_later(u64 gva, u64 cpu, u64 size, VkOwnRes* r, u64 off);
+void vk_own_frame_done(u64 sub);
+void vk_own_mem_need(u64 gva, u64 size);
+int vk_own_out_in_flight(int unsubmitted);
 /* the same, owned whatever the memory path: what vk_own_publish does where unified memory can't publish in place, which
    the owned path's own checks take with unified memory too */
 void vk_own_publish_owned(u64 cpu, u64 size, VkOwnRes* r, u64 off);
@@ -1704,6 +1729,11 @@ void vk_renderdoc_present(u64 present);
 
 /* release.c: releases the game can observe, once the results before them land (renderer.h release_write) */
 void vk_release_write(u64 gva, const void* data, u32 len);
+void vk_release_timestamp(u64 gva, u64 ticks); /* release.c: a report stamped when the GPU runs it */
+/* query.c, gpu_timestamp_source=2: a timestamp after the work recorded so far (vk_lock), its query + 1 or 0 for none; and
+   query q's time in guest ticks once that work is done (1, or 0 when it can't be read) */
+u32 vk_ts_write(void);
+int vk_ts_ticks(u32 q, u64* ticks);
 void vk_release_incr(u32 id);
 /* a samples-passed report: len bytes at gva (4, or 16 with ticks after the count), the count of query.c's counter's
    segments [first, end), once the GPU has done the submit being recorded */
@@ -1981,6 +2011,7 @@ typedef struct {
     u32 sample_off, alpha_to_coverage, alpha_to_one;
     u32 sample_shading; /* every sample is shaded (sampleRateShading), with several samples */
     u32 conservative;   /* DsRasterKey's (has_conservative): 0 off, else 1 plus the dilation in quarter pixels */
+    u32 alpha_test;     /* the alpha test is on: the fragment program's SNX_SPEC_ALPHA_TEST */
 } PipeKey;
 /* the overestimation of conservative rasterization of a PipeKey.conservative, within the device's most (pipeline.c) */
 float vk_conservative_extra(u32 conservative);
@@ -2185,6 +2216,11 @@ extern u64 g_vk_fb_draws, g_vk_fb_barriers, g_vk_fb_restarts, g_vk_rt_copies;
 /* rendering passes begun; clears recorded as vkCmdClearAttachments; attachments a pass began by clearing (its load
    op) and by loading as DONT_CARE */
 extern u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads;
+/* a draw or dispatch stored to memory or images (or captured vertices) since the last full barrier, which the renderer's
+   own tracking doesn't order: an NVN fragment or texture barrier ends the pass for them alone (renderer.c) */
+extern int g_vk_shader_stores;
+void vk_rec_pass_area(u32* w, u32* h);
+extern u64 g_vk_area_passes, g_vk_area_pixels, g_vk_area_full; /* record.c: passes given a smaller render area */
 
 /* gpuprof.c, vk_gpu_profile=1: GPU time per rendering pass, summed per target and logged every 10 s */
 /* the Tracy GPU track's contexts, one per queue: the graphics queue's render passes, the compute queue's batches */
@@ -2192,6 +2228,9 @@ extern u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads;
 #define VK_GPU_CTX_COMPUTE  2
 void vk_gpuprof_pass_begin(VkCommandBuffer cb, const Surf* rt, const Surf* zt);
 void vk_gpuprof_pass_end(VkCommandBuffer cb);
+/* vk_gpu_profile=2: the draw just recorded, by its programs' hashes and its vertex and instance counts. 1 when each
+   draw goes in a pass of its own, so the caller ends the pass after it */
+int vk_gpuprof_draw(u64 vs, u64 fs, u32 count, u32 instances);
 /* why cmd.c submitted the frame's commands: a present, a vk_finish, the 1 ms of recording a submission holds at most
    (vk_frame_check), a readback of GPU-owned memory, the end of a frame's slot, a long piece of work cut into
    submissions (vk_submit_split), a background encode's piece (vk_submit_background), or anything else */

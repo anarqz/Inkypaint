@@ -37,6 +37,10 @@
 #include <string.h>
 #include "nx/gpu/renderer.h"
 #include <SDL3/SDL_vulkan.h>
+#ifdef SNX_HAVE_METAL
+#include <SDL3/SDL_metal.h>
+static SDL_MetalView g_metal_view;
+#endif
 #include <SDL3/SDL.h>
 #include <time.h>
 #include "common/utilities/common.h"
@@ -481,7 +485,14 @@ static void buzzer_open(void) {
 static void renderer_failed(const char* what) {
     const char* why = g_renderer->start_failure ? g_renderer->start_failure() : "";
     if (why && why[0]) fatal("%s: %s.", what, why);
-    fatal("%s (see the log). ScarletNX needs a GPU and driver with Vulkan 1.3.", what);
+    fatal("%s (see the log). Graphics backend: %s.", what, g_renderer->name);
+}
+void* backend_metal_layer(void) {
+#ifdef SNX_HAVE_METAL
+    return g_metal_view ? SDL_Metal_GetLayer(g_metal_view) : NULL;
+#else
+    return NULL;
+#endif
 }
 /* The Vulkan driver this run picked (the game's vulkan_driver, docs/hosts/apple.md): on a Mac the library SDL loads, and for
    KosmicKrisp the ICD the Vulkan loader takes; elsewhere the system's, which moltenvk and kosmickrisp also take, said.
@@ -527,14 +538,17 @@ static const SnxVulkanDriver* vulkan_driver(void) {
 }
 
 void video_init(const char* title, const char* addons) {
+    renderer_select();
+    int metal = g_settings.renderer == 1;
     /* MoltenVK's library or the KosmicKrisp loader, before SDL opens the window and loads one of its own, or the
-       headless renderer one (docs/hosts/apple.md); and the setting checked on every system */
-    vulkan_driver();
+       headless renderer one (docs/hosts/apple.md); and the setting checked on every system. The native Metal renderer
+       loads none */
+    if (!metal) vulkan_driver();
     if (g_opt_headless) {
         /* No SDL video subsystem: this also works without DISPLAY, WAYLAND_DISPLAY or a seat. */
         unattended_start();
-        if (!g_renderer->start()) renderer_failed("Headless Vulkan could not start");
-        LOG("renderer: Vulkan headless (no window, surface or swapchain)\n");
+        if (!g_renderer->start()) renderer_failed("Headless renderer could not start");
+        LOG("renderer: %s headless (no window)\n", g_renderer->name);
         return;
     }
 #ifdef __ANDROID__
@@ -572,8 +586,16 @@ void video_init(const char* title, const char* addons) {
         snprintf(header, sizeof header, "%s - %s", title, snx_build_info());
     /* the display's own pixels: on one scaled 2x (Wayland, a Mac) a window without it is a picture of half as many
        each way, which the display server stretches, the game and what is drawn over it blurred alike */
-    g_win = SDL_CreateWindow(header, w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    if (!g_win) fatal("SDL could not open a Vulkan window: %s", SDL_GetError());
+    g_win = SDL_CreateWindow(header, w, h,
+                             (metal ? SDL_WINDOW_METAL : SDL_WINDOW_VULKAN) | SDL_WINDOW_RESIZABLE |
+                                 SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!g_win) fatal("SDL could not open a %s window: %s", g_renderer->name, SDL_GetError());
+#ifdef SNX_HAVE_METAL
+    if (metal) {
+        g_metal_view = SDL_Metal_CreateView(g_win);
+        if (!g_metal_view) fatal("SDL could not create the native Metal view: %s", SDL_GetError());
+    }
+#endif
     snx_window_icon(g_win);
     overlay_set_display_scale(SDL_GetWindowDisplayScale(g_win));
     controls_skin();
@@ -584,8 +606,8 @@ void video_init(const char* title, const char* addons) {
     wsize_set(w, h);
     wsafe_set();
     refresh_set();
-    if (!g_renderer->start()) renderer_failed("Vulkan could not start");
-    LOG("renderer: Vulkan\n");
+    if (!g_renderer->start()) renderer_failed("Renderer could not start");
+    LOG("renderer: %s\n", g_renderer->name);
     /* not for an unattended run: nobody is at the screen, and it would cover the desktop of whoever is */
     if (g_settings.fullscreen && !unattended_active()) set_fullscreen(1);
 #ifdef _WIN32
@@ -1535,7 +1557,7 @@ static int press_event(const SDL_Event* e, int action) {
    KeyboardInput): where the pointer is over the game's picture in its 1280x720, what moved since the last sample.
    Under input_lock */
 static void native_kbm_publish(void) {
-    MouseInput* m = &g_hle.hid.mouse;
+    MouseInput* m = &g_hle.hid.host_mouse;
     KeyboardInput* k = &g_hle.hid.keyboard;
     static SDL_MouseButtonFlags blocked_buttons;
     static SDL_Keymod blocked_modifiers;

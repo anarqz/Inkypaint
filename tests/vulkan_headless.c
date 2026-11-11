@@ -5411,6 +5411,7 @@ static int check_uma_page_changes(void) {
 #include "vulkan_write_tracking.inc"
 #include "vulkan_tex_partial.inc"
 #include "vulkan_astc_later.inc"
+#include "vulkan_linear_readback.inc"
 
 #include "vulkan_descriptor_bench.inc"
 #include "vulkan_pipeline_probe.inc"
@@ -5928,6 +5929,14 @@ static int run_headless(int argc, char** argv) {
         printf("PASS headless Vulkan multisampling only: %u validation messages\n", g_vk_validation_messages);
         return 0;
     }
+    if (getenv("SNX_TEST_LINEAR_READBACK_ONLY")) {
+        CHECK(!check_linear_readback_batch());
+        CHECK(!check_upscale_resident());
+        CHECK(!check_shared_queue_compute());
+        vk_pipeline_quiesce();
+        printf("PASS headless Vulkan linear readbacks: %u validation messages\n", g_vk_validation_messages);
+        return 0;
+    }
     if (getenv("SNX_TEST_VERTEX_INPUT_ONLY")) { /* the vertex input checks alone, for their mutants */
         CHECK(!check_vertex_input_layouts());
         CHECK(!check_vertex_input_file_key());
@@ -6154,6 +6163,9 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_srgb_blit());
     CHECK(!check_clear_load_op());
     CHECK(!check_alias_newer_target());
+    CHECK(!check_linear_readback_batch());
+    CHECK(!check_upscale_resident());
+    CHECK(!check_shared_queue_compute());
     CHECK(!check_sparse_while_submitting());
     CHECK(!check_multisample_shader_gate());
     CHECK(!check_msaa());

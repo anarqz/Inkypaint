@@ -8,8 +8,8 @@
 static u32 loop_spent(DirectCtx* c, u32 var) {
     u32 left = spv_emit_load(&c->emit, c->u32_type, var);
     spv_emit_store(&c->emit, var,
-                   spv_emit_isub_u32(&c->emit, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
-    return spv_emit_i_equal(&c->emit, c->bool_type, left, c->zero);
+                   spv_emit_binary(&c->emit, SPV_OP_I_SUB, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
+    return spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, left, c->zero);
 }
 
 #include "nx/gpu/shader/advanced_blend_spirv.h"
@@ -376,7 +376,7 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
             u32 word = count > 0 ? targets[at++] : k;
             if (count <= 0 && (!IDX_OK(word) || !SH_AMPERE_IS_MARK(t->insn[word]))) continue;
             u32 pc_value = spv_emit_constant_u32(&c->emit, c->u32_type, 16 * SH_AMPERE_MARK_INDEX(t->insn[word]));
-            target = spv_emit_select(&c->emit, c->u32_type, spv_emit_i_equal(&c->emit, c->bool_type, value, pc_value),
+            target = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, value, pc_value),
                                      spv_emit_constant_u32(&c->emit, c->u32_type, word), target);
         }
         if (structure)

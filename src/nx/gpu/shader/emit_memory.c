@@ -127,14 +127,23 @@ static u32 smap_word(DirectCtx* c, u32 index) {
     return spv_emit_load(&c->emit, c->u32_type, pointer);
 }
 
-u32 shader_gbuf_word_index(DirectCtx* c, int stage, u32 slot, u32 word) {
-    /* Compute dispatches bind each guest buffer as one contiguous storage buffer.
-       The graphics page table descriptor is not present in their descriptor set. */
-    if (stage == ST_CS) return word;
-    u32 h = smap_word(c, shader_u32(c, slot));
-    u32 no_map = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, h, shader_u32(c, 0xffffffffu));
-    u32 offset = smap_word(c, shader_u32(c, 16 + slot));
-    u32 count = smap_word(c, shader_u32(c, 32 + slot));
+void shader_gbuf_map_load(DirectCtx* c, int stage, int ngbuf) {
+    if (stage == ST_CS || !c->smap) return;
+    u32 reg_ptr = spv_emit_type_function_pointer(&c->emit, c->u32_type);
+    for (int k = 0; k < 4; k++) c->gbuf_ix[k] = spv_emit_function_variable_init(&c->emit, reg_ptr, c->zero);
+    /* one bool lives through the program, not a header for each binding: the table is the rare case */
+    u32 all = 0;
+    for (int slot = 0; slot < ngbuf && slot < 16; slot++) {
+        u32 h = smap_word(c, spv_emit_constant_u32(&c->emit, c->u32_type, (u32)slot));
+        all = all ? spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, all, h) : h;
+    }
+    if (all)
+        c->smap_none = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, all,
+                                        spv_emit_constant_u32(&c->emit, c->u32_type, 0xffffffffu));
+}
+/* a word's index through its binding's page list: (its page's entry << 10 | its word in the page), all ones past the
+   binding's end (a read of 0, a dropped write), the word itself without a list */
+static u32 gbuf_mapped(DirectCtx* c, u32 h, u32 no_map, u32 offset, u32 count, u32 word) {
     u32 valid = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, word, count);
     u32 mapped_word = spv_emit_iadd_u32(&c->emit, c->u32_type, word, offset);
     u32 page = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, mapped_word, shader_u32(c, 10));
@@ -154,6 +163,47 @@ u32 shader_gbuf_word_index(DirectCtx* c, int stage, u32 slot, u32 word) {
 static void log_written(DirectCtx* c, int stage, u32 slot, u32 offset, u32 bytes) {
     if (stage != ST_CS || !c->wlog || !c->wlog_mark[slot]) return;
     shader_wlog_store(&c->emit, c->u32_type, c->bool_type, c->wlog, c->wlog_mark[slot] - 1u, offset, bytes);
+}
+u32 shader_gbuf_word_index(DirectCtx* c, int stage, u32 slot, u32 word) {
+    u32 out;
+    shader_gbuf_word_indices(c, stage, slot, &word, 1, &out);
+    return out;
+}
+/* a binding's word through its header, loaded here */
+static u32 gbuf_lookup(DirectCtx* c, u32 slot, u32 word) {
+    u32 h = smap_word(c, spv_emit_constant_u32(&c->emit, c->u32_type, slot));
+    u32 no_map = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, h, spv_emit_constant_u32(&c->emit, c->u32_type, 0xffffffffu));
+    u32 offset = smap_word(c, spv_emit_constant_u32(&c->emit, c->u32_type, 16 + slot));
+    u32 count = smap_word(c, spv_emit_constant_u32(&c->emit, c->u32_type, 32 + slot));
+    return gbuf_mapped(c, h, no_map, offset, count, word);
+}
+/* Compute dispatches bind each guest buffer as one contiguous storage buffer, and their descriptor set has no page
+   table. A draw's tables are almost always empty (no binding aliases a writable one): the entry block says so once
+   for all of them (smap_none), and a branch on it, the same for every lane of the draw, skips them. As a select,
+   every access waited for its table entry's load before its own (two dependent loads where one does) and loaded its
+   header's three words again: on Apple's GPUs one game's G-buffer program, with 224 such accesses, took 2 ms a draw.
+   The words of one access share one branch */
+void shader_gbuf_word_indices(DirectCtx* c, int stage, u32 slot, const u32* first, u32 n, u32* out) {
+    u32 k;
+    /* compute, and a program that writes no global buffer: the renderer binds such a stage's own buffers, never
+       through a table (vk/buffer.c vk_buf_draw_prepare) */
+    if (stage == ST_CS || !c->smap) {
+        for (k = 0; k < n; k++) out[k] = first[k];
+        return;
+    }
+    if (!c->smap_none || n > 4) { /* no flag in the entry block: each word looks its table up */
+        for (k = 0; k < n; k++) out[k] = gbuf_lookup(c, slot, first[k]);
+        return;
+    }
+    u32 table = spv_emit_id(&c->emit), merge = spv_emit_id(&c->emit);
+    for (k = 0; k < n; k++) spv_emit_store(&c->emit, c->gbuf_ix[k], first[k]);
+    spv_emit_selection_merge(&c->emit, merge);
+    spv_emit_branch_conditional(&c->emit, c->smap_none, merge, table);
+    spv_emit_label(&c->emit, table);
+    for (k = 0; k < n; k++) spv_emit_store(&c->emit, c->gbuf_ix[k], gbuf_lookup(c, slot, first[k]));
+    spv_emit_branch(&c->emit, merge);
+    spv_emit_label(&c->emit, merge);
+    for (k = 0; k < n; k++) out[k] = spv_emit_load(&c->emit, c->u32_type, c->gbuf_ix[k]);
 }
 
 /* the word an atomic of global buffer slot operates on, and its byte offset into the buffer in *offset */
@@ -450,9 +500,13 @@ void emit_memory(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
         u32 words = B(w, 48, 3) == 5 ? 2 : B(w, 48, 3) >= 6 ? 4 : 1;
         u32 size = B(w, 48, 3);
         if (op == O_STG) log_written(c, stage, slot, address, size < 2 ? 1 : size < 4 ? 2 : words * 4);
+        u32 at[4], mapped[4];
+        for (u32 k = 0; k < words; k++)
+            at[k] = k ? spv_emit_iadd_u32(&c->emit, c->u32_type, index, spv_emit_constant_u32(&c->emit, c->u32_type, k))
+                      : index;
+        shader_gbuf_word_indices(c, stage, slot, at, words, mapped);
         for (u32 k = 0; k < words; k++) {
-            u32 word = k ? spv_emit_iadd_u32(&c->emit, c->u32_type, index, shader_u32(c, k)) : index;
-            word = shader_gbuf_word_index(c, stage, slot, word);
+            u32 word = mapped[k];
             u32 ptr = spv_emit_storage_access_u32(&c->emit, c->gbuf_pointer, c->gbuf[slot], c->zero, word);
             if (size < 4) {
                 u32 byte_offset = spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, address,
@@ -478,7 +532,10 @@ void emit_memory(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                     spv_emit_branch(&c->emit, header);
                     spv_emit_label(&c->emit, done);
                 } else {
-                    u32 old = spv_emit_atomic_load_u32(&c->emit, c->u32_type, ptr);
+                    /* atomic beside the program's own subword stores (a compare and swap of the word); a binding
+                       it never writes is NonWritable, where a plain load is the same */
+                    u32 old = (c->gbuf_ro >> slot) & 1 ? spv_emit_load(&c->emit, c->u32_type, ptr)
+                                                       : spv_emit_atomic_load_u32(&c->emit, c->u32_type, ptr);
                     u32 value =
                         size & 1
                             ? spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type,

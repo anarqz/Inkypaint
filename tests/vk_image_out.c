@@ -24,7 +24,7 @@
 
 /* ---- guest memory and the GPU, as the queue sees them */
 static struct {
-    u8 guest[SIZE];
+    u8 guest[2 * SIZE];
     Surf surf[2];
     u8 image[2][SIZE]; /* each surface's image on the GPU */
     u8 ring[1 << 16];
@@ -44,7 +44,8 @@ void pend_add(PendPages* t, u64 gva, u64 size, int delta) { (void)t; (void)gva; 
 static u8* image_of(const Surf* s) { return g.image[s - g.surf]; }
 static void note_landing(const Surf* s, const u8* original) {
     if (g.landed < (int)sizeof g.order - 1) g.order[g.landed++] = (char)('A' + (s - g.surf));
-    memcpy(g.last_original, original, SIZE);
+    if (original) memcpy(g.last_original, original, SIZE);
+    else memset(g.last_original, 0, SIZE);
 }
 
 u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
@@ -98,12 +99,9 @@ VkResult vmaInvalidateAllocation(VmaAllocator allocator, VmaAllocation allocatio
 }
 /* as surface.c's for a linear image of the guest's size: the bytes the image changed land, and keep gets the image */
 void vk_surf_flush_land(Surf* s, const u8* p, const u8* original, u64 wgen, u8** keep, u64* keep_size) {
-    if (!original) {
-        fprintf(stderr, "a storage image landed without its bytes from before its draws\n");
-        exit(2);
-    }
+    u8* guest = g.guest + (s->gva - BASE);
     for (u32 i = 0; i < SIZE; i++)
-        if (p[i] != original[i]) g.guest[i] = p[i];
+        if (original ? p[i] != original[i] : !g.dirty) guest[i] = p[i];
     s->mem_wgen = wgen;
     note_landing(s, original);
     if (keep) {
@@ -117,8 +115,9 @@ void vk_surf_flush_land(Surf* s, const u8* p, const u8* original, u64 wgen, u8**
    tracking finds no CPU write in this stand-in */
 void vk_surf_flush(Surf* s, const u8* original) {
     const u8* p = image_of(s);
+    u8* guest = g.guest + (s->gva - BASE);
     for (u32 i = 0; i < SIZE; i++)
-        if (!original || p[i] != original[i]) g.guest[i] = p[i];
+        if (original ? p[i] != original[i] : !g.dirty) guest[i] = p[i];
     s->mem_wgen = s->wgen;
     if (original) note_landing(s, original);
     g.syncs++;
@@ -218,6 +217,35 @@ static void check(int ok, const char* what) {
 int main(void) {
     Surf* a = &g.surf[0];
     Surf* b = &g.surf[1];
+
+    /* CPU-readable linear targets have no storage-image original. Their independent copies share a submit,
+       stay invisible until its fence, and a CPU read waits once for both instead of once per tiny target. */
+    start();
+    b->gva = BASE + SIZE;
+    g.image[0][1] = 0x51;
+    g.image[1][2] = 0x62;
+    a->wgen = b->wgen = 1;
+    vk_gfx_image_record(a, NULL, SIZE, 0);
+    vk_gfx_image_record(b, NULL, SIZE, 0);
+    release();
+    check(g.waits == 0 && g.syncs == 0 && !g.guest[1] && !g.guest[SIZE + 2],
+          "linear targets record together without a CPU wait or early visibility");
+    {
+        u8 seen[2 * SIZE];
+        gmem_read(BASE, seen, sizeof seen);
+        check(seen[1] == 0x51 && seen[SIZE + 2] == 0x62, "linear readbacks land at their own destinations");
+    }
+    check(g.waits == 1 && !g_gfx_img_any, "one fence wait covers both linear readbacks");
+
+    start();
+    g.image[0][1] = 0x77;
+    a->wgen = 1;
+    vk_gfx_image_record(a, NULL, SIZE, 0);
+    release();
+    g.guest[1] = 0x99;
+    g.dirty = 1;
+    frame_done();
+    check(g.guest[1] == 0x99 && !g_gfx_img_any, "a deferred linear readback preserves a newer CPU write");
 
     /* three draws a release apart: one read of guest memory, no wait, landed in order, each over the last's bytes */
     u64 copied = stat(0), back = stat(1);

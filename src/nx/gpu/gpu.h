@@ -178,6 +178,7 @@ enum {
 typedef struct {
     GpuChannel* chan[GPU_CHANNELS]; /* by syncpoint id */
     int nchan;
+    u64 window_tex[8]; /* the GPU addresses of the game's window textures (NVN), which a resolution scale leaves */
 } GpuState;
 extern GpuState g_gpu;
 
@@ -289,6 +290,9 @@ void gmem_read_code(u64 gva, void* dst, u64 size);
 /* the same with nothing landed (memory/own.c): from the first byte the GPU holds on, zeros. How many bytes are the
    CPU's (size when the GPU holds none) */
 u64 gmem_read_code_cpu(u64 gva, void* dst, u64 size);
+/* CPU bytes without landing pending results. The renderer measures the program and checks pending writes over
+   that extent before using the snapshot; the rest of a shader window may contain unrelated GPU data. */
+u64 gmem_read_code_snapshot(u64 gva, void* dst, u64 size);
 /* whether a program shader_hash measured len bytes long in a buffer whose bytes from cpu on gmem_read_code_cpu made
    zero may go on into them (size: the buffer's): the scan ends at a zero word, which a control word can precede, so
    one starting within two words of the end may be a zero of ours. Then gmem_read_code reads it with them landed */

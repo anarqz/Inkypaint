@@ -66,7 +66,6 @@ SvcObj* new_setsys(void);
 /* ---- time.c */
 void time_init(void);
 SvcObj* new_time(void);      /* time:a and time:s */
-SvcObj* new_ntc(void);
 SvcObj* new_time_user(void); /* time:u, an application's: no write */
 
 /* ---- acc.c */
@@ -85,7 +84,6 @@ SvcObj* new_ro1(void);
 void audio_init(void); /* the renderer's event, before the audio clock runs */
 void audio_clock(void* arg);
 SvcObj* new_audren(void);
-SvcObj* new_aud_u(void);
 SvcObj* new_audout(void);
 SvcObj* new_audin(void); /* audin:u: no microphone to open */
 SvcObj* new_aud(void);   /* aud:u, the Ounce native audio manager */

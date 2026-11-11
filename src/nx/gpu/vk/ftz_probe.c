@@ -145,6 +145,3 @@ out:
 
 int vk_ftz_native(void) { return ftz_probe(0); }
 int vk_ftz_mode(void) { return ftz_probe(1); }
-
-int vk_ftz_native(void) { return ftz_probe(0); }
-int vk_ftz_mode(void) { return ftz_probe(1); }

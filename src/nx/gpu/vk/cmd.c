@@ -395,6 +395,7 @@ static void land_through(u64 value) {
         vk_gfx_image_frame_done(g_landed);
         __atomic_store_n(&g_last_landed, g_landed, __ATOMIC_RELAXED);
         vk_astc_frame_done(g_landed); /* BC7 blocks read back for the cache, before the ring they are in is reused */
+        vk_own_frame_done(g_landed);
     }
     g_rec_unsafe--;
     g_landing = 0;
@@ -430,7 +431,7 @@ static void frame_recycle(Frame* f) {
     g_dead_bytes -= f->dead_bytes;
     f->dead_bytes = 0;
     f->dead_bufs = 0;
-    vkResetCommandPool(g_vk.dev, f->pool, 0);
+    vk_rec_reset_pool(f->pool); /* on the recording thread, in order before the slot's next begin */
     /* the pools stay, reset: a frame's draws fill several, and making them again every frame costs */
     for (int i = 0; i < f->npool; i++) vkResetDescriptorPool(g_vk.dev, f->pool_d[i], 0);
     f->ipool = 0;
@@ -474,6 +475,23 @@ VkCommandBuffer vk_cmd(void) {
         }
         vk_rec_begin(f->cbs[f->icb]);
         vk_gpuprof_cb_begin(f->cbs[f->icb]);
+        { /* TEMP experiment (SNX_CB_FENCE=1): one timestamp in the command buffer makes MoltenVK fence every Metal
+             encoder of it after the one before, as vk_gpu_profile=1 does */
+            static int on = -1;
+            static VkQueryPool pool;
+            if (on < 0) {
+                const char* e = getenv("SNX_CB_FENCE");
+                on = e && *e == '1';
+                VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 1};
+                if (on && !VK_OK(vkCreateQueryPool(g_vk.dev, &qi, NULL, &pool))) on = 0;
+                if (on) LOG("vulkan: TEMP every command buffer writes a timestamp (SNX_CB_FENCE)\n");
+            }
+            if (on) {
+                rec_CmdResetQueryPool(f->cbs[f->icb], pool, 0, 1);
+                rec_CmdWriteTimestamp2(f->cbs[f->icb], VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, pool, 0);
+            }
+        }
         f->recording = 1;
         g_cb_begun++;
     }
@@ -1003,7 +1021,12 @@ void vk_frame_next(void) {
     __atomic_store_n(&g_recycle_at, f->last > f->hold ? f->last : f->hold, __ATOMIC_RELEASE);
 }
 /* the GPU thread's recording time a submission holds at most */
-#define SUBMIT_EVERY_NS 1000000
+#define SUBMIT_EVERY_NS submit_every_ns()
+static u64 submit_every_ns(void) { /* TEMP bench knob */
+    static u64 v;
+    if (!v) { const char* e = getenv("SNX_SUBMIT_NS"); v = e ? strtoull(e, NULL, 10) : 1000000; }
+    return v;
+}
 /* A frame that goes long without a present (a loading screen) still has to hand its pools and rings back: one with
    many submissions, descriptor pools or descriptor tables ends here, at the start of a draw or dispatch, before
    anything is set up (a draw's setup must not submit). Otherwise what was recorded goes to the GPU once it holds a

@@ -29,8 +29,7 @@ static int pcache_periodic_ready(void) {
     pm_unlock(&g_pj_lock);
     return idle && quiet >= PCACHE_QUIET_NS;
 }
-void vk_pipeline_save(int at_exit) {
-    if (!at_exit && !pcache_periodic_ready()) return;
+static void pcache_write(int at_exit) {
     pm_lock(&g_psave);
     /* Waiting for another saver can span new submissions. Recheck before clearing dirty or calling the driver;
        queued work matters too, because a worker can begin it as soon as its previous pipeline finishes. */
@@ -42,7 +41,7 @@ void vk_pipeline_save(int at_exit) {
     if (__atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE) && g_pf.nidx) {
         u32 used = __atomic_load_n(&g_pf.ship_used, __ATOMIC_RELAXED);
         if (used != g_pf.ship_said) {
-            g_pf.ship_said = used;
+            __atomic_store_n(&g_pf.ship_said, used, __ATOMIC_RELAXED);
             LOG("vulkan: %u of the %u shaders translated from the game's files found by its draws so far\n", used,
                 g_pf.nidx);
         }
@@ -53,7 +52,7 @@ void vk_pipeline_save(int at_exit) {
         if (vkGetPipelineCacheData(g_vk.dev, g_pcache, &n, NULL) == VK_SUCCESS)
             LOG("vulkan: the pipeline cache of this run holds %zu KB (vk_pipeline_cache=0: not written)\n", n >> 10);
     }
-    if (!g_pcache || !g_settings.vulkan_pipeline_cache ||
+    if (!g_pcache || !g_settings.vulkan_pipeline_cache || !g_pcache_kept ||
         !__atomic_exchange_n(&g_pcache_dirty, 0, __ATOMIC_RELAXED)) {
         pm_unlock(&g_psave);
         return;
@@ -72,4 +71,30 @@ void vk_pipeline_save(int at_exit) {
     }
     free(d);
     pm_unlock(&g_psave);
+}
+static int g_psave_busy; /* a thread of its own writes the cache now (atomic) */
+static void pcache_writer(void* arg) {
+    (void)arg;
+    pcache_write(0);
+    __atomic_store_n(&g_psave_busy, 0, __ATOMIC_RELEASE);
+    plat_thread_exit();
+}
+/* The write every few seconds runs on a thread of its own. Its caller is the frontend's loop, which also polls the
+   input: a driver whose cache holds each pipeline's shader source took seconds to copy out hundreds of megabytes, and
+   minutes when the system had to page for them. In that time the game drew frames and took no input */
+void vk_pipeline_save(int at_exit) {
+    if (at_exit) {
+        pcache_write(1);
+        return;
+    }
+    if (!pcache_periodic_ready()) return;
+    if (!__atomic_load_n(&g_pcache_dirty, __ATOMIC_RELAXED) &&
+        !(__atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE) &&
+          __atomic_load_n(&g_pf.ship_used, __ATOMIC_RELAXED) != __atomic_load_n(&g_pf.ship_said, __ATOMIC_RELAXED)))
+        return;
+    if (__atomic_exchange_n(&g_psave_busy, 1, __ATOMIC_ACQUIRE)) return;
+    if (plat_thread(pcache_writer, NULL, (size_t)1 << 20)) {
+        __atomic_store_n(&g_psave_busy, 0, __ATOMIC_RELEASE);
+        pcache_write(0);
+    }
 }

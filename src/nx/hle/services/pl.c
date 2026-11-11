@@ -151,33 +151,6 @@ void svc_pl_init(void) {
 }
 
 /* ============================================================ IPlatformServiceManager */
-static int nn_pl_detail_IPlatformServiceManager_GetBuiltInFontSharedMemory(SvcObj* self, u32* size,
-                                                                          u32* shared_memory) {
-    (void)self;
-    *size = PL_SHM_SIZE;
-    *shared_memory = h_new(kobj_at(g_hle.pl.shm));
-    R_SUCCEED();
-}
-static int nn_pl_detail_IPlatformServiceManager_GetBuiltInFontData(SvcObj* self, u8 font_type, u8 flag,
-                                                                 u8* found, nn_pl_BuiltInFontDataDescriptor* descriptor) {
-    (void)self;
-    u8* bytes = (u8*)descriptor;
-    memset(bytes, 0, sizeof *descriptor);
-    *found = font_type < PL_FONTS && g_hle.pl.font_size[font_type] != 0;
-    /* UNCONFIRMED type numbering/flag semantics: the working reference maps
-       built-in types onto shared fonts in order. Type 0/flag false is observed
-       at Raiders boot. A live four-byte request has two zero bytes followed
-       by nonzero padding; the byte-sized input layout is UNCONFIRMED for
-       nonzero type/flag values. Unknown types are never silently substituted.
-       The descriptor points directly to plain font bytes, past the old header,
-       in the memory returned by command 2000. */
-    if (*found) {
-        snx_st_le32(bytes + 4, g_hle.pl.font_off[font_type]);
-        snx_st_le32(bytes + 8, g_hle.pl.font_size[font_type]);
-    }
-    LOG_LIMIT(8, "pl: built-in font type %u flag %u: %s\n", font_type, flag, *found ? "present" : "absent");
-    R_SUCCEED();
-}
 /* every font is loaded from the start */
 static int nn_pl_detail_IPlatformServiceManager_RequestLoad(SvcObj* self, u32 font_type) {
     (void)self, (void)font_type;

@@ -437,6 +437,7 @@ uint32_t spv_emit_constant_u32(SpvEmitter* e, uint32_t type, uint32_t value);
 /* whether id is a 32-bit OpConstant this emitter made, and its type and bits */
 int spv_emit_constant_bits(const SpvEmitter* e, uint32_t id, uint32_t* type, uint32_t* value);
 uint32_t spv_emit_constant_bool(SpvEmitter* e, uint32_t type, int value);
+uint32_t spv_emit_spec_constant_bool(SpvEmitter* e, uint32_t type, int value, uint32_t spec_id);
 /* a constant of a 64-bit type (F64, or a 64-bit integer) from its bits */
 uint32_t spv_emit_constant64(SpvEmitter* e, uint32_t type, uint64_t value);
 uint32_t spv_emit_constant_f32(SpvEmitter* e, uint32_t type, float value);

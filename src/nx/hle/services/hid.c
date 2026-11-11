@@ -419,7 +419,7 @@ static void hid_take_input(TouchState* touch, MouseInput* mouse, KeyboardInput* 
     now[0] = g_hle.hid.pad1;
     memcpy(now + 1, g_hle.hid.pad_extra, sizeof g_hle.hid.pad_extra);
     *touch = g_hle.hid.touch;
-    *mouse = g_hle.hid.mouse;
+    *mouse = g_hle.hid.host_mouse;
     *keyboard = g_hle.hid.keyboard;
     pm_unlock(&g_host.hid.input_lock);
     for (p = 0; p < HID_PADS; p++) {

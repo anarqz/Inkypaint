@@ -317,7 +317,7 @@ static int dma(const GpuDmaOp* o, const DmaNeeds* need, u64 snap_skip) {
                     n = 0x1000 - ((at + off) & 0xFFF);
                     if (n > need->drun - off) n = need->drun - off;
                 } else
-                    vk_own_publish(cpu, n, d, r * need->drun + off);
+                    vk_own_publish_later(at + off, cpu, n, d, r * need->drun + off);
                 off += n;
             }
             gpu_mem_written(at, need->drun);

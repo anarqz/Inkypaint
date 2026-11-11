@@ -43,6 +43,23 @@ environment variables:
 **Game Files** shows where your data lives. when you update the app, it copies the newer runtime over the game's
 copy next time you press **Play**. a runtime-only fix normally doesn't need a whole game recompile!
 
+**Show Save Location** opens your saves in Finder. The runtime normally keeps shared saves in
+`~/Library/Application Support/scarletnx/save`, separately from the launcher's `inkypaint/data` installation folder.
+For a portable installation inside `.scarletnx`, it uses that folder's `save` directory instead. It also finds older
+saves in `<data>/recompiled/<title ID>/<title ID>_data/save`. If both hold saves for the selected game, it opens both folders.
+Before the first save, it shows the expected location if the folder does not exist yet.
+
+Both games offer **Use an Existing Data Folder…**. You can choose the data root, its `recompiled` folder, or a
+title folder inside it. Detection checks for the runtime, compiled module and main program. If a remembered
+folder was deleted, startup checks Application Support and the usual checkout locations for a complete install,
+then uses Application Support for new preparations. Keep installations there when replacing a source checkout.
+
+On an 8 GB Mac, Raiders' Auto memory check can stop before graphics initialization. **Settings → Shaders → Low
+memory start → Start anyway (8 GB Macs)** bypasses that check while preserving the guest memory pool the game's
+allocator expects. It does not allocate that entire pool as resident RAM at startup, nor does it reduce the game's
+working set. macOS may compress or swap memory as it is touched. **Shader compiler workers → 2** reduces concurrent
+shader compilation. These settings need a restart. Gameplay memory and performance still depend on the scene.
+
 The ink splats in `dist/launcher` are white masks, tinted where they are drawn. The app's icon is there too. The
 repository keeps its binaries in `dist/`, so the script copies them into the app, and a run from Xcode reads them
 from the checkout.

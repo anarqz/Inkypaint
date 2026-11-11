@@ -1442,7 +1442,11 @@ void vk_dispatch(const DispatchState* d) {
        pending compute results overlap land those first, before anything is put in the arena. With unified memory every
        dispatch does: its storage buffers are read and written in place (uma.c), in order with the draws on one queue,
        with nothing to land, as #690 has it */
-    int gfx = vk_uma() || p->si.ntex > 0 || p->si.nimg > 0, overlap = 0, retries = 0;
+    /* A device with one queue cannot run the arena's compute work alongside graphics. Keeping writable results
+       in the graphics buffer cache lets successive read/write dispatches consume them on the GPU instead of
+       landing the arena at every overlap. Preserve the separate-queue path where it can actually overlap work. */
+    int shared_queue = g_vk.compute == g_vk.gfx && !getenv("SNX_COMPUTE_ARENA");
+    int gfx = shared_queue || vk_uma() || p->si.ntex > 0 || p->si.nimg > 0, overlap = 0, retries = 0;
     /* so does an indirect one: its grid is read where the graphics queue's buffers hold guest memory (vk_buf_get) */
     gfx = gfx || d->indirect != 0;
     /* and one whose storage buffers are in the GPU mirror, which the graphics queue's submits bring up to date and
@@ -2164,7 +2168,9 @@ rebind:
         /* Not one in the GPU mirror: its results land only where the CPU first touches them, and that read submits
            what is open (vk_mirror_mem_need's finish). Submitted each, one game's Ounce programs made about 300
            submissions a present, each with a harvest of the mirror, and the GPU idled between them */
-        if (!mir) vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+        /* On one queue a consumer, release or present submits this work. Submitting each dispatch separately
+           only fragments the same ordered stream; pending-buffer reads already submit when the CPU needs it. */
+        if (!mir && !shared_queue) vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
         return;
     }
     /* results visible to the host */

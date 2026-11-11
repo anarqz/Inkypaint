@@ -72,6 +72,11 @@ typedef struct {
        store and atomic records the bytes it writes there */
     u32 wlog;
     u8 wlog_mark[16];
+    /* graphics: whether no global buffer of the draw has a page table (vk/buffer.c vk_buf_draw_prepare: none
+       aliases a writable one), from the headers loaded once in the entry block (shader_gbuf_map_load), 0 before.
+       gbuf_ix holds an access's word indices across its table branch */
+    u32 smap_none, gbuf_ix[4];
+    u32 gbuf_ro; /* the global buffers the program never writes: declared NonWritable, read with plain loads */
     int quad; /* quad operations are declared: shader_shfl_quad's SHFL are ones */
     /* A fragment program with flow discards nothing inside its loop: a KIL or a failed alpha test sets this bool,
        an EXIT ends the loop for the lane, and the lane is discarded after it. A demote or a kill in the loop lets a
@@ -249,6 +254,10 @@ u32 shader_cbuf_word(DirectCtx* c, u64 w);
 u32 shader_cbuf_read(DirectCtx* c, u64 w);
 u32 shader_cbuf_read_dynamic(DirectCtx* c, u32 bank, u32 address);
 u32 shader_gbuf_word_index(DirectCtx* c, int stage, u32 slot, u32 word);
+/* an access's n (1 to 4) consecutive word indices of one binding, first[k] each, translated into out[k] */
+void shader_gbuf_word_indices(DirectCtx* c, int stage, u32 slot, const u32* first, u32 n, u32* out);
+/* in the entry block, after its variables: every global buffer's page table header, once */
+void shader_gbuf_map_load(DirectCtx* c, int stage, int ngbuf);
 u32 shader_global_atomic_pointer(DirectCtx* c, int stage, u32 slot, u32 base_off, u32 a, u64 w, u32* offset);
 u32 shader_shared_atomic_index(DirectCtx* c, u32 a, u64 w, u32 shared_words);
 void shader_global_dynamic(DirectCtx* c, int stage, u64 w, int op, const u32* gbuf_off, int ngbuf);

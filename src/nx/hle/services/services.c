@@ -78,7 +78,6 @@ void svc_core_init(void) {
     svc_register("ldr:ro", new_ldr);
     svc_register("ro:1", new_ro1);
     nn_audio_detail_IAudioRendererManager_register(new_audren);
-    nn_audio_detail_IAudioUserClient_register(new_aud_u);
     nn_audio_detail_IAudioOutManager_register(new_audout);
     nn_audio_detail_INativeAudioManager_register(new_aud);
     nn_codec_detail_IHardwareOpusDecoderManager_register(new_hwopus);
@@ -99,7 +98,6 @@ void svc_core_init(void) {
     nn_pctl_detail_ipc_IParentalControlServiceFactory_register(new_pctl);
     nn_friends_detail_ipc_IServiceCreator_register(new_friend);
     nn_chat_IUserService_register(new_chat);
-    nn_ntc_detail_service_IStaticService_register(new_ntc);
     nn_streamplay_IUserService_register(new_stpl);
     nn_ns_detail_IServiceGetterInterface_register(new_ns);
     nn_prepo_detail_ipc_IPrepoService_register(new_prepo);

@@ -258,7 +258,6 @@ size_t ini_list_text(const IniSection* sections, int count, char* out, size_t si
 static const struct {
     const char *key, *now;
 } INI_DEPRECATED[] = {{"audio_device", "playback follows the system's default"},
-                      {"renderer", "Vulkan is the only renderer"},
                       {"game_dynamic_resolution", "went with the OpenGL renderer"},
                       {"low_priority_shader_compiler", "went with the OpenGL renderer"},
                       {"forced_vsync", "now vsync"},
@@ -287,6 +286,8 @@ static const struct {
                       {"controls_opacity", "now controls_alpha: the built-in art is opaque, its 50 the old 100"},
                       {"vk_descriptors", "now vk_descriptors_mode, of the same values: the default a .ini wrote, 0 and "
                                          "later 3, is its Automatic"},
+                      {"gpu_timestamps", "now gpu_timestamp_source, whose default 2 stamps the game's timestamps when "
+                                         "the GPU runs them"},
                       {NULL, NULL}};
 const char* ini_deprecated(const char* k) {
     int i;

@@ -11,6 +11,7 @@
    semaphore it waits on. What else has to happen after the queued commands are recorded and submitted waits for the
    ring to drain (vk_rec_sync): a new command buffer from the frame's pool, a device wait. Waits on the graphics
    timeline need none, as a timeline value can be waited for before its submission. */
+#define SNX_REC_IMPL /* its own rec_Cmd* functions, not the call-site macros of vk.h */
 #include <stdlib.h>
 #include <string.h>
 #include "common/utilities/common.h"
@@ -146,6 +147,54 @@ static struct {
     int on; /* 0: commands go to the ring, 1: to buf, 2: hoisting, to the ring in front of the pass */
     u64 begin; /* 1 + the offset in buf of the pass's begin packet's arguments, 0 when it isn't held there */
 } g_pass;
+/* The area a held pass's commands write: its draws' scissors and its clears' rectangles. At its end its begin takes
+   that for its render area (vk_rec_pass_close). On a tiler the render area is what each pass loads and stores of its
+   attachments: Metal sizes the pass to it (MoltenVK's renderTargetWidth and Height), and a game whose dynamic
+   resolution draws a 960x540 corner of 1920x1080 targets loaded and stored all of them in every pass, a dozen or more
+   a frame. A pass whose load op clears, or which resolves, keeps the whole area: the clear and the resolve are of all
+   of it. The scissors are the command buffer's dynamic state, kept here as they are set */
+static struct {
+    VkRect2D r[16];
+    u32 n;
+} g_scs;
+static struct {
+    i32 x0, y0, x1, y1;
+    int whole; /* the pass keeps its area */
+} g_area;
+u64 g_vk_area_passes, g_vk_area_pixels, g_vk_area_full; /* statistics: passes made smaller, their pixels before, after */
+static void scs_set(u32 first, u32 n, const VkRect2D* r) {
+    if (first != ~0u)
+        for (u32 i = 0; i < n && first + i < 16; i++) g_scs.r[first + i] = r[i];
+    if (first == ~0u) { /* with count */
+        for (u32 i = 0; i < n && i < 16; i++) g_scs.r[i] = r[i];
+        g_scs.n = n < 16 ? n : 16;
+    } else if (first + n > g_scs.n)
+        g_scs.n = first + n < 16 ? first + n : 16;
+}
+static void area_add(const VkRect2D* r) {
+    if (!r->extent.width || !r->extent.height) return;
+    i32 x1 = r->offset.x + (i32)r->extent.width, y1 = r->offset.y + (i32)r->extent.height;
+    if (g_area.x1 <= g_area.x0 || g_area.y1 <= g_area.y0) {
+        g_area.x0 = r->offset.x;
+        g_area.y0 = r->offset.y;
+        g_area.x1 = x1;
+        g_area.y1 = y1;
+        return;
+    }
+    if (r->offset.x < g_area.x0) g_area.x0 = r->offset.x;
+    if (r->offset.y < g_area.y0) g_area.y0 = r->offset.y;
+    if (x1 > g_area.x1) g_area.x1 = x1;
+    if (y1 > g_area.y1) g_area.y1 = y1;
+}
+/* a draw of the held pass: what its scissors let through */
+static void area_draw(void) {
+    if (g_pass.on != 1 || !g_pass.begin || g_area.whole) return;
+    if (!g_scs.n) {
+        g_area.whole = 1;
+        return;
+    }
+    for (u32 i = 0; i < g_scs.n; i++) area_add(&g_scs.r[i]);
+}
 static void* rec_push(RecFn fn, u64 size);
 static void pass_flush(void) {
     if (!g_pass.on) return;
@@ -183,7 +232,35 @@ void vk_rec_pass_open(void) {
     pass_flush();
     if (g_rec > 0 && g_settings.pass_hoist) g_pass.on = 1;
 }
-void vk_rec_pass_close(void) { pass_flush(); }
+/* the area the held pass's commands wrote so far (its width and height from the origin), 0 when not known */
+void vk_rec_pass_area(u32* w, u32* h) {
+    int known = g_pass.on == 1 && g_pass.begin && !g_area.whole && g_area.x1 > g_area.x0 && g_area.y1 > g_area.y0;
+    *w = known ? (u32)g_area.x1 : 0;
+    *h = known ? (u32)g_area.y1 : 0;
+}
+typedef struct {
+    VkCommandBuffer cb;
+    VkRenderingFlags flags;
+    VkRect2D area;
+    u32 layers, view_mask, n;
+    int depth, stencil;
+} RenderArgs;
+void vk_rec_pass_close(void) {
+    if (g_pass.on == 1 && g_pass.begin && !g_area.whole && g_area.x1 > g_area.x0 && g_area.y1 > g_area.y0) {
+        RenderArgs* x = (RenderArgs*)(g_pass.buf + g_pass.begin - 1);
+        i32 ax0 = x->area.offset.x, ay0 = x->area.offset.y;
+        i32 ax1 = ax0 + (i32)x->area.extent.width, ay1 = ay0 + (i32)x->area.extent.height;
+        i32 x0 = g_area.x0 > ax0 ? g_area.x0 : ax0, y0 = g_area.y0 > ay0 ? g_area.y0 : ay0;
+        i32 x1 = g_area.x1 < ax1 ? g_area.x1 : ax1, y1 = g_area.y1 < ay1 ? g_area.y1 : ay1;
+        if (x1 > x0 && y1 > y0 && (x0 != ax0 || y0 != ay0 || x1 != ax1 || y1 != ay1)) {
+            g_vk_area_passes++;
+            g_vk_area_full += (u64)(ax1 - ax0) * (u64)(ay1 - ay0);
+            g_vk_area_pixels += (u64)(x1 - x0) * (u64)(y1 - y0);
+            x->area = (VkRect2D){{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}};
+        }
+    }
+    pass_flush();
+}
 int vk_rec_hoist(int on) {
     if (on && g_pass.on == 1) {
         g_pass.on = 2;
@@ -661,6 +738,7 @@ void rec_CmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vert
         vkCmdDraw(cb, vertices, instances, first_vertex, first_instance);
         return;
     }
+    area_draw();
     DrawArgs* x = rec_push(draw_run, sizeof *x);
     *x = (DrawArgs){cb, vertices, instances, first_vertex, first_instance, {g_rec_tag[0], g_rec_tag[1]}};
     rec_commit();
@@ -684,6 +762,7 @@ void rec_CmdDrawIndexed(VkCommandBuffer cb, u32 indices, u32 instances, u32 firs
         vkCmdDrawIndexed(cb, indices, instances, first_index, vertex_offset, first_instance);
         return;
     }
+    area_draw();
     DrawIndexedArgs* x = rec_push(draw_indexed_run, sizeof *x);
     *x = (DrawIndexedArgs){cb, indices, instances, first_index, vertex_offset, first_instance,
                            {g_rec_tag[0], g_rec_tag[1]}};
@@ -706,7 +785,7 @@ static void draw_mesh_now(const DrawMeshArgs* x) {
         vkCmdDrawMeshTasksEXT(x->cb, x->groups, 1, 1);
 }
 static void draw_mesh_run(const void* p) {
-    if (!rec_drop_draw()) draw_mesh_now((const DrawMeshArgs*)p);
+    if (!rec_drop_draw(((const DrawMeshArgs*)p)->cb)) draw_mesh_now((const DrawMeshArgs*)p);
 }
 static void rec_draw_mesh(const DrawMeshArgs* a) {
     if (!rec_on(a->cb)) {
@@ -755,6 +834,7 @@ void rec_CmdDrawIndirect(VkCommandBuffer cb, int indexed, VkBuffer buf, VkDevice
         draw_indirect_now(&a);
         return;
     }
+    area_draw();
     DrawIndirectArgs* x = rec_push(draw_indirect_run, sizeof *x);
     *x = a;
     rec_commit();
@@ -1243,12 +1323,14 @@ void rec_CmdSetViewport(VkCommandBuffer cb, u32 first, u32 n, const VkViewport* 
         rec_array(viewport_run, cb, first, n, v, n * sizeof *v);
 }
 void rec_CmdSetScissorWithCount(VkCommandBuffer cb, u32 n, const VkRect2D* r) {
+    scs_set(~0u, n, r);
     if (!rec_on(cb))
         vkCmdSetScissorWithCount(cb, n, r);
     else
         rec_array(scissor_run, cb, ~0u, n, r, n * sizeof *r);
 }
 void rec_CmdSetScissor(VkCommandBuffer cb, u32 first, u32 n, const VkRect2D* r) {
+    scs_set(first, n, r);
     if (!rec_on(cb))
         vkCmdSetScissor(cb, first, n, r);
     else
@@ -1309,9 +1391,50 @@ static u64 copy_bytes(u32 n, const VkBufferCopy* r) {
 }
 static void buffer_to_image_run(const void* p);
 static void image_to_buffer_run(const void* p);
+/* the call sites of the copies and barriers put in the frame's ring, by file and line */
+const char* g_rec_site_file;
+int g_rec_site_line;
+#define REC_SITES 128
+static struct {
+    const char* file;
+    int line, kind; /* 0 copy, 1 barrier */
+    u64 n;
+} g_rec_sites[REC_SITES];
+static void site_count(int kind) {
+    const char* f = g_rec_site_file;
+    int line = g_rec_site_line;
+    g_rec_site_file = NULL;
+    if (!f) return;
+    for (u32 i = 0; i < REC_SITES; i++) {
+        if (!g_rec_sites[i].file) {
+            g_rec_sites[i].file = f, g_rec_sites[i].line = line, g_rec_sites[i].kind = kind;
+        }
+        if (g_rec_sites[i].file == f && g_rec_sites[i].line == line) {
+            g_rec_sites[i].n++;
+            return;
+        }
+    }
+}
+void vk_rec_sites_log(void) {
+    for (int kind = 0; kind < 2; kind++)
+        for (u32 k = 0; k < 10; k++) {
+            u32 best = REC_SITES;
+            for (u32 i = 0; i < REC_SITES && g_rec_sites[i].file; i++)
+                if (g_rec_sites[i].kind == kind && g_rec_sites[i].n &&
+                    (best == REC_SITES || g_rec_sites[i].n > g_rec_sites[best].n))
+                    best = i;
+            if (best == REC_SITES) break;
+            const char* f = strrchr(g_rec_sites[best].file, '/');
+            LOG("vulkan:   %llu %s from %s:%d\n", (unsigned long long)g_rec_sites[best].n, kind ? "barriers" : "copies",
+                f ? f + 1 : g_rec_sites[best].file, g_rec_sites[best].line);
+            g_rec_sites[best].n = 0;
+        }
+    for (u32 i = 0; i < REC_SITES && g_rec_sites[i].file; i++) g_rec_sites[i].n = 0;
+}
 static XferArgs* rec_xfer(RecFn fn, VkCommandBuffer cb, u64 h1, VkImageLayout l1, u64 h2, VkImageLayout l2, u32 n,
                           const void* regions, u64 size) {
     g_rec_xfers++;
+    site_count(0);
     if (fn == copy_buffer_run) {
         g_rec_xfer_kind[0]++;
         for (u32 i = 0; i < n; i++) g_rec_buf_bytes += ((const VkBufferCopy*)regions)[i].size;
@@ -1451,6 +1574,8 @@ void rec_CmdClearAttachments(VkCommandBuffer cb, u32 na, const VkClearAttachment
         vkCmdClearAttachments(cb, na, a, nr, r);
         return;
     }
+    if (g_pass.on == 1 && g_pass.begin)
+        for (u32 i = 0; i < nr; i++) area_add(&r[i].rect);
     u64 h = REC_AL(sizeof(ClearArgs)), an = REC_AL(na * sizeof *a);
     ClearArgs* x = rec_push(clear_att_run, h + an + nr * sizeof *r);
     *x = (ClearArgs){cb, na, nr};
@@ -1490,14 +1615,38 @@ static int barrier_chained(const VkDependencyInfo* d) {
         if (d->pImageMemoryBarriers[i].pNext) return 1;
     return 0;
 }
+/* MoltenVK makes a global memory barrier into the host (HOST stage, HOST_READ) a walk of every buffer and image of the
+   device under a lock, to synchronize managed resources, which unified memory has none of: with thousands of render
+   targets and buffers, about a fifth of the recording thread in one game's level. There host-visible memory is shared
+   and coherent, and a submission's completion makes its writes visible to the host, so the host part goes; the
+   barrier keeps its device stages */
+static void host_strip(VkMemoryBarrier2* m, u32 n) {
+    if (!g_vk.is_moltenvk || g_vk.mem_model != VK_MEM_UMA) return;
+    for (u32 i = 0; i < n; i++) {
+        if (!(m[i].dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)) continue;
+        m[i].dstStageMask &= ~VK_PIPELINE_STAGE_2_HOST_BIT;
+        m[i].dstAccessMask &= ~(VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT);
+        if (!m[i].dstStageMask) m[i].dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+    }
+}
 void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
-    if (rec_on(cb)) g_rec_barriers++;
+    if (rec_on(cb)) {
+        g_rec_barriers++;
+        site_count(1);
+    }
     if (!rec_on(cb) || barrier_chained(d)) {
+        VkMemoryBarrier2 local[8];
+        VkDependencyInfo c = *d;
+        if (d->memoryBarrierCount <= 8) {
+            memcpy(local, d->pMemoryBarriers, d->memoryBarrierCount * sizeof *local);
+            host_strip(local, d->memoryBarrierCount);
+            c.pMemoryBarriers = local;
+        }
         if (rec_on(cb)) {
             g_rec_barriers_synced++;
             vk_rec_sync();
         }
-        vkCmdPipelineBarrier2(cb, d);
+        vkCmdPipelineBarrier2(cb, &c);
         return;
     }
     u64 h = REC_AL(sizeof(BarrierArgs)), mn = REC_AL(d->memoryBarrierCount * sizeof(VkMemoryBarrier2)),
@@ -1507,18 +1656,12 @@ void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
     *x = (BarrierArgs){cb, d->dependencyFlags, d->memoryBarrierCount, d->bufferMemoryBarrierCount,
                        d->imageMemoryBarrierCount};
     memcpy(q, d->pMemoryBarriers, d->memoryBarrierCount * sizeof(VkMemoryBarrier2));
+    host_strip((VkMemoryBarrier2*)q, d->memoryBarrierCount);
     memcpy(q + mn, d->pBufferMemoryBarriers, d->bufferMemoryBarrierCount * sizeof(VkBufferMemoryBarrier2));
     memcpy(q + mn + bn, d->pImageMemoryBarriers, d->imageMemoryBarrierCount * sizeof(VkImageMemoryBarrier2));
     rec_commit();
 }
 
-typedef struct {
-    VkCommandBuffer cb;
-    VkRenderingFlags flags;
-    VkRect2D area;
-    u32 layers, view_mask, n;
-    int depth, stencil;
-} RenderArgs;
 static void rendering_run(const void* p) {
     const RenderArgs* x = p;
     const VkRenderingAttachmentInfo* a = (const void*)((const u8*)p + REC_AL(sizeof *x));
@@ -1551,6 +1694,13 @@ void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
                        : 0;
     *x = (RenderArgs){cb, ri->flags, ri->renderArea, ri->layerCount, ri->viewMask, n, !!ri->pDepthAttachment,
                       !!ri->pStencilAttachment};
+    g_area = (__typeof__(g_area)){0};
+    const VkRenderingAttachmentInfo* all[10] = {ri->pDepthAttachment, ri->pStencilAttachment};
+    for (u32 i = 0; i < n && i < 8; i++) all[2 + i] = &ri->pColorAttachments[i];
+    for (u32 i = 0; i < 2 + n && i < 10; i++)
+        if (all[i] && all[i]->imageView &&
+            (all[i]->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || all[i]->resolveMode != VK_RESOLVE_MODE_NONE))
+            g_area.whole = 1;
     memcpy(a, ri->pColorAttachments, n * sizeof *a);
     if (ri->pDepthAttachment) a[n] = *ri->pDepthAttachment;
     if (ri->pStencilAttachment) a[n + 1] = *ri->pStencilAttachment;
@@ -1566,6 +1716,7 @@ int vk_rec_pass_load_clear(u32 i, const VkClearValue* v) {
     if (i > x->n + 1 || (i == x->n && !x->depth) || (i == x->n + 1 && !x->stencil) || !a[i].imageView) return 0;
     a[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     a[i].clearValue = *v;
+    g_area.whole = 1; /* the load op clears the whole area */
     return 1;
 }
 

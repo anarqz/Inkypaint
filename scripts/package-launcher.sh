@@ -29,7 +29,7 @@ die() { printf '\033[1;31m[launcher]\033[0m %s\n' "$*" >&2; exit 1; }
 [ "$(uname -s)" = Darwin ] || die "the launcher is a macOS app: build it on the Mac"
 xcrun --find swift > /dev/null 2>&1 || die "no Swift toolchain: install Xcode 26 and run xcode-select -s /Applications/Xcode.app"
 [ -x "$RUNTIME" ] || die "no runtime at $RUNTIME: ./inkypaint.sh build"
-MVK="$(find "$ROOT/local/moltenvk" -path '*/dynamic/*' -name libMoltenVK.dylib 2>/dev/null | head -1)"
+MVK="$(find "$ROOT/local/moltenvk" -path '*/dynamic/*' -name libMoltenVK.dylib 2>/dev/null | head -1 || true)" # no folder: the check below says so (pipefail would end the script silently)
 [ -n "$MVK" ] || die "no MoltenVK in local/moltenvk: ./inkypaint.sh setup"
 
 # ---------------------------------------------------------------------------------------------------- the launcher

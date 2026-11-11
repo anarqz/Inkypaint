@@ -23,6 +23,28 @@ struct FilesView: View {
                 } else {
                     SetupSteps()
                 }
+                if !model.preparer.isRunning {
+                    GlassCard {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Installation folder").font(.headline)
+                            Text(model.paths.data.abbreviatedPath).font(.callout.monospaced()).textSelection(.enabled)
+                            Text("New installations use Application Support so replacing the launcher or source checkout keeps your game.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Use an Existing Data Folder…") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseDirectories = true
+                                panel.canChooseFiles = false
+                                panel.allowsMultipleSelection = false
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    model.useDataFolder(url)
+                                    folderError = model.isPrepared ? nil : "No complete installation for \(model.paths.name) here. Choose the data, recompiled, or title folder."
+                                }
+                            }
+                            .disabled(model.isPlaying)
+                            if let folderError { Text(folderError).foregroundStyle(.orange) }
+                        }
+                    }
+                }
                 if model.isPrepared && !model.paths.isRaiders && model.preparer.phase == .idle {
                     OptionalDlcCard()
                 }
@@ -419,6 +441,7 @@ private struct ReadyCard: View {
     @State private var confirmSupportLogs = false
     @State private var sendingSupportLogs = false
     @State private var supportLogResult = ""
+    @State private var saveLocationError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -433,6 +456,27 @@ private struct ReadyCard: View {
                         Button("Show in Finder") { model.paths.gameDir.revealInFinder() }.buttonStyle(.glass)
                         Button("Show Game Log") { model.paths.gameLog.revealInFinder() }.buttonStyle(.glass)
                         Spacer()
+                    }
+                    Button("Show Save Location") {
+                        saveLocationError = nil
+                        let layout = IniFile.load(model.paths.settings).value("save_layout") ?? "global"
+                        for folder in model.paths.saveDirectories(layout: layout) {
+                            var isDirectory: ObjCBool = false
+                            guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
+                                  isDirectory.boolValue else {
+                                saveLocationError = "No save folder yet. The game will store saves at \(folder.abbreviatedPath)."
+                                break
+                            }
+                            if !NSWorkspace.shared.open(folder) {
+                                saveLocationError = "Couldn't open \(folder.abbreviatedPath) in Finder."
+                                break
+                            }
+                        }
+                    }
+                    .buttonStyle(.glass)
+                    .help("Open existing saves in Finder, including saves kept in the older per-game layout.")
+                    if let saveLocationError {
+                        Text(saveLocationError).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
                     }
                     Button("Send Logs to GRID0+ Support…") { confirmSupportLogs = true }
                         .disabled(!model.online.isSignedIn || model.isPlaying || sendingSupportLogs)

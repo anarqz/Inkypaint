@@ -75,16 +75,6 @@ void nvn_QueueBuilderSetDevice(CPU* c, u64 b, u64 d) {
     (void)c;
     QB(b)->device = d;
 }
-/* NVN2 associates a secondary driver queue with a primary one. Native replay
-   queues already submit to the same ordered host GPU stream and keep their
-   own syncpoint lifetime. There is no separate driver context to associate.
-   Like nxnative's native queue backend, accept this relationship without
-   writing beyond the compact builder used by older SDKs. */
-void nvn_QueueBuilderSetPrimaryQueue(CPU* c, u64 b, u64 primary) {
-    (void)c;
-    (void)b;
-    (void)primary;
-}
 u64 nvn_QueueBuilderGetDevice(CPU* c, u64 b) {
     (void)c;
     return QB(b)->device;
@@ -433,6 +423,8 @@ int nvn_WindowInitialize(CPU* c, u64 w, u64 b) {
     memcpy(o.texture, s->texture, sizeof o.texture);
     memcpy(GP(w), &o, sizeof o);
     if (g_nvn.loader.api >= 231u << 16) *NVN_WIN_HDR(w) = *NVN_WB_HDR(b);
+    for (int i = 0; i < o.count && i < 8; i++) /* their surfaces stay at the window's size (vk surface.c) */
+        if (o.texture[i]) g_gpu.window_tex[i] = NVN_OBJ(NvnTexture, o.texture[i])->gpu;
     LOG("nvn: window %llx: %d textures, first %dx%d format %#x, present interval %d\n", (unsigned long long)w, o.count,
         o.count && o.texture[0] ? (int)NVN_OBJ(NvnTexture, o.texture[0])->d.width : 0,
         o.count && o.texture[0] ? (int)NVN_OBJ(NvnTexture, o.texture[0])->d.height : 0,

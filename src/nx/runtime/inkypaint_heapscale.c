@@ -11,6 +11,7 @@
 #include "nx/hle/hle.h"
 #include "nx/hle/filesystem/fs_tree.h"
 #include "common/utilities/common.h"
+#include "common/platform/file.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <zstd.h>
@@ -99,7 +100,7 @@ static int store(const char* path, const unsigned char* data, size_t size) {
     if (!rc) return 0;
     staged = snx_format("%s.tmp", path);
     if (!staged) return -1;
-    rc = snx_write_file(staged, data, size) || snx_replace(staged, path);
+    rc = snx_write_file(staged, data, size) || plat_replace_file(staged, path);
     if (rc) (void)remove(staged);
     free(staged);
     return rc ? -1 : 0;

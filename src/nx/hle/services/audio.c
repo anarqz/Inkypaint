@@ -1237,16 +1237,3 @@ STATE_FN_TABLE(g_audio_state_fns,
                STATE_FN("audio", device_destroy),
                STATE_FN("audio", hwopus_destroy));
 
-/* The Switch 2 audio entry point reuses the managers whose renderer/output lifecycle is implemented above. */
-static int nn_audio_detail_IAudioUserClient_GetAudioOutManager(SvcObj* self, u32 selector, SvcObj** manager) {
-    (void)self;
-    (void)selector;
-    *manager = new_audout();
-    R_SUCCEED();
-}
-static int nn_audio_detail_IAudioUserClient_GetAudioRendererManager(SvcObj* self, SvcObj** manager) {
-    (void)self;
-    *manager = new_audren();
-    R_SUCCEED();
-}
-SvcObj* new_aud_u(void) { return nn_audio_detail_IAudioUserClient_new(); }

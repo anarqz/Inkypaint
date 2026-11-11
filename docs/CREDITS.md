@@ -38,6 +38,7 @@ generated modules include runtime ABI code. game assets, keys and firmware aren'
 | LZ4 (the library, `lib/`) | BSD-2-Clause |
 | xxHash 0.8.4 (XXH3 and its x86 dispatcher, the renderer's content hashes: `src/nx/gpu/vk/xxh3.c`) | BSD-2-Clause |
 | Vulkan-Headers | Apache 2.0 |
+| SPIRV-Cross 1.4.363.0 (native Metal shader translation; `cmake/metal.cmake`) | Apache 2.0 / MIT |
 | volk / Vulkan Memory Allocator | MIT |
 | KosmicKrisp (Mesa's Vulkan driver on Metal, which the macOS app carries with `SNX_KOSMICKRISP`) | MIT |
 | The Vulkan Loader (the macOS app carries it for KosmicKrisp) | Apache 2.0 |

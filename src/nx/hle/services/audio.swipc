@@ -222,10 +222,3 @@ interface nn::codec::detail::IHardwareOpusDecoder {
     [9] DecodeInterleavedForMultiStream(b8 reset, buffer<u8, 0x45> input, buffer<i16, 0x46> output)
         -> (u32 consumed, u32 samples, u64 perf_us);
 }
-
-# Switch 2 aud:u selects an existing audio manager. Command 2 has no input
-# in a live Raiders trace. Command 1's selector remains UNCONFIRMED (emulator reference).
-interface nn::audio::detail::IAudioUserClient is aud:u {
-    [1] GetAudioOutManager(u32 selector) -> object<nn::audio::detail::IAudioOutManager> manager;
-    [2] GetAudioRendererManager() -> object<nn::audio::detail::IAudioRendererManager> manager;
-}

@@ -1563,7 +1563,7 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int guest) {
     Surf* c = NULL;
     VkFmt f = as ? *as : rt->f;
     /* the same region of the scaled target */
-    u32 sw = vk_sc(w) < rt->sw ? vk_sc(w) : rt->sw, sh = vk_sc(h) < rt->sh ? vk_sc(h) : rt->sh;
+    u32 sw = vk_surf_sc(rt, w) < rt->sw ? vk_surf_sc(rt, w) : rt->sw, sh = vk_surf_sc(rt, h) < rt->sh ? vk_surf_sc(rt, h) : rt->sh;
     u32 cw = guest ? w : sw, ch = guest ? h : sh;
     for (Surf** pp = &rt->crop; *pp;) {
         Surf* x = *pp;
@@ -2976,7 +2976,7 @@ static void copy_layers(VkCommandBuffer cb, Surf* s, Surf* t, u32 l, u32 dst, u3
     }
     VkImageBlit b[2];
     b[0] = (VkImageBlit){.srcSubresource = from,
-                         .srcOffsets = {{0, 0, 0}, {(i32)vk_sc(w), (i32)vk_sc(h), 1}},
+                         .srcOffsets = {{0, 0, 0}, {(i32)vk_surf_sc(s, w), (i32)vk_surf_sc(s, h), 1}},
                          .dstSubresource = to,
                          .dstOffsets = {{0, 0, dz}, {(i32)w, (i32)h, dz + 1}}};
     b[1] = b[0];
@@ -3075,7 +3075,7 @@ static void tex_take_drawn(Surf* t) {
                 if (scaled) {
                     VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, t->depth3d};
                     VkImageBlit b = {.srcSubresource = all,
-                                     .srcOffsets = {{0, 0, 0}, {(i32)vk_sc(t->w), (i32)vk_sc(t->h), 1}},
+                                     .srcOffsets = {{0, 0, 0}, {(i32)vk_surf_sc(s, t->w), (i32)vk_surf_sc(s, t->h), 1}},
                                      .dstSubresource = all,
                                      .dstOffsets = {{0, 0, 0}, {(i32)t->w, (i32)t->h, 1}}};
                     vk_barrier(cb, mid, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_NONE, 0,

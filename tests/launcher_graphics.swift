@@ -14,6 +14,10 @@ struct GraphicsPresetTest {
         settings.setRaw("grid0_user", "fixture-user", section: "Network")
         settings.setRaw("key_a", "K", section: "Keyboard and mouse")
         func value(_ key: String) -> String { settings.file.value(key) ?? "" }
+        settings.setRaw("renderer", "1", section: "Graphics")
+        let metalCache = SettingsCatalog.all.first { $0.key == "metal_cache_mb" }!
+        precondition(settings.value(metalCache) == "512" && metalCache.nextLaunch)
+        settings.set(metalCache, "768")
         settings.applyGraphicsPreset("Performance")
         precondition(settings.error == nil && value("resolution") == "0.75")
         precondition(value("dynamic_resolution") == "1" && value("shadows") == "0")
@@ -27,7 +31,14 @@ struct GraphicsPresetTest {
         precondition(value("anisotropy") == "16" && value("depth_of_field") == "1")
         // Raiders' presets leave out the options that act only through Splatoon 3's hooks
         let raiders = GameSettings(url: folder.appendingPathComponent("raiders.ini"), isRaiders: true)
+        let memory = SettingsCatalog.all.first { $0.key == "memory_fit_mode" }!
+        let workers = SettingsCatalog.all.first { $0.key == "pipeline_threads" }!
+        precondition(raiders.value(memory) == "0" && memory.nextLaunch && workers.nextLaunch)
+        raiders.set(memory, "1")
+        raiders.set(workers, "2")
         raiders.applyGraphicsPreset("Performance")
+        let restored = GameSettings(url: raiders.url, isRaiders: true)
+        precondition(restored.value(memory) == "1" && restored.value(workers) == "2")
         precondition(raiders.file.value("resolution") == "0.75" && raiders.file.value("shadows") == "0")
         precondition(raiders.file.value("bloom") == nil && raiders.file.value("dynamic_resolution") == nil)
         precondition(!raiders.appliesToGame("fog") && raiders.appliesToGame("vsync") && settings.appliesToGame("fog"))
@@ -36,7 +47,9 @@ struct GraphicsPresetTest {
         let after = try Data(contentsOf: url)
         precondition(after == before)
         let reopened = GameSettings(url: url)
-        precondition(reopened.file.value("resolution") == "1.5")
+        precondition(reopened.file.value("resolution") == "1.5" && reopened.file.value("renderer") == "1")
+        precondition(SettingsCatalog.all.first { $0.key == "renderer" }?.nextLaunch == true)
+        precondition(reopened.value(metalCache) == "768")
         precondition(reopened.file.value("grid0_user") == "fixture-user" && reopened.file.value("key_a") == "K")
         reopened.setControllerMapping("south", "A")
         reopened.setControllerMapping("lt", "ZR")

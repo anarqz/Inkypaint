@@ -270,6 +270,11 @@ static void replay(void* ctx, u32 op, u64 payload, u32 size) {
             u8 v[16];
             u64 ticks = stamp(((Replay*)ctx)->submit_ticks);
             if (r->type == NVN_COUNTER_TYPE_SAMPLES_PASSED && nvn_draw_samples(&q->d, r->address, ticks)) break;
+            if ((r->type == NVN_COUNTER_TYPE_TIMESTAMP || r->type == NVN_COUNTER_TYPE_TIMESTAMP_TOP) &&
+                g_settings.gpu_timestamps == 2 && g_renderer->release_timestamp) {
+                g_renderer->release_timestamp(r->address, ticks);
+                break;
+            }
             snx_st_le64(v, r->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 1000 : 0);
             snx_st_le64(v + 8, ticks);
             gpu_release_write(r->address, v, sizeof v);

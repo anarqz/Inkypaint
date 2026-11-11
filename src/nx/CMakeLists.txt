@@ -206,6 +206,7 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/msaa.frag NAME msaa_unpack_depth_spv HEADER 
                DEFINES MS_UNPACK_DEPTH)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/msaa.frag NAME msaa_pack_spv HEADER nx/gpu/vk/msaa_spv.h DEFINES MS_PACK)
 set(components core kernel hle video gpu platform shader vk)
+include("${PROJECT_SOURCE_DIR}/cmake/metal.cmake")
 # third-party code (vma.cpp is VMA's implementation), cmake/dependencies.cmake
 set_source_files_properties("${volk_SOURCE_DIR}/volk.c" gpu/vk/vma.cpp PROPERTIES COMPILE_OPTIONS
                             "${snx_third_party_flags}")
@@ -443,6 +444,10 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     # 120 as its variants: the aarch64 runner's lavapipe takes 55 to 58 s for it
     set_tests_properties(vulkan_headless PROPERTIES TIMEOUT 120
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_linear_readback COMMAND snx-test-vulkan -H --memory_traps=2)
+    set_tests_properties(vulkan_linear_readback PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_LINEAR_READBACK_ONLY=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     # the recording thread's own vk_rec_sync must return: the fatal path of a lost device calls it from that thread, and
     # a wait there waits for the thread that runs it (record.c). This one needs no shaders, so it runs on any driver,
     # and a run that hangs fails at the timeout
@@ -605,3 +610,17 @@ if(BUILD_TESTING)
 endif()
 
 target_link_libraries(snx_hle PRIVATE snx_cjson)
+
+if(TARGET snx_metal)
+    option(SNX_TEST_METAL "Run native Metal GPU integration tests (requires an Apple GPU)" OFF)
+    if(BUILD_TESTING AND SNX_TEST_METAL)
+        add_executable(snx-test-metal "${PROJECT_SOURCE_DIR}/tests/metal_headless.m"
+                                     "${PROJECT_SOURCE_DIR}/tests/spirv_emitter_fixture.c")
+        target_link_libraries(snx-test-metal PRIVATE scarletnx-nx SDL3::SDL3)
+        target_include_directories(snx-test-metal PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+        set_target_properties(snx-test-metal PROPERTIES LINKER_LANGUAGE CXX)
+        add_test(NAME metal_headless COMMAND snx-test-metal)
+        set_tests_properties(metal_headless PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+                             ENVIRONMENT "MTL_DEBUG_LAYER=1")
+    endif()
+endif()

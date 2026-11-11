@@ -63,7 +63,13 @@ final class AppModel {
         let selected = UserDefaults.standard.string(forKey: "selectedGame")
         let title = selected == "0400380020056000" ? "0400380020056000" : Game.titleID
         let folder = UserDefaults.standard.string(forKey: "sourceFolder/\(title)").map { URL(fileURLWithPath: $0) }
-        let p = GamePaths(data: saved ?? GamePaths.defaultData, titleID: title, sourceFolder: folder)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let data = GamePaths.resolveData(saved: saved, titleID: title, candidates: [
+            GamePaths.defaultData,
+            home.appendingPathComponent("projects/inkypaint/local/data"),
+            home.appendingPathComponent(".local/share/scarletnx"),
+        ])
+        let p = GamePaths(data: data, titleID: title, sourceFolder: folder)
         paths = p
         settings = GameSettings(url: p.settings, isRaiders: p.isRaiders)
         hideWhilePlaying = UserDefaults.standard.object(forKey: "hideWhilePlaying") as? Bool ?? true
@@ -98,6 +104,8 @@ final class AppModel {
     /// Uses another data folder: one `inkypaint.sh prepare` filled (the repository's local/data), or a new place for
     /// this app's own preparation.
     func useDataFolder(_ url: URL) {
+        guard !isPlaying, !preparer.isRunning else { return }
+        let url = GamePaths.dataRoot(url)
         paths.data = url
         settings = GameSettings(url: paths.settings, isRaiders: paths.isRaiders)
         online.settings = settings

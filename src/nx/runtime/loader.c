@@ -243,11 +243,11 @@ static void patch_flexlion_tricolor(const SnxModInfo* main, const SnxModInfo* sd
         memcmp(main->build_id, main_id, sizeof main_id) || memcmp(sdk->build_id, sdk_id, sizeof sdk_id) ||
         main_rule < main->data_off || !inside(main_rule - main->data_off, 4, main->data_size) ||
         sdk_table < sdk->data_off || !inside(sdk_table - sdk->data_off, 24, sdk->data_size) ||
-        rd32(GP(main->base + main_rule)) != 5)
+        snx_ld_le32(GP(main->base + main_rule)) != 5)
         return;
     u8* rules = GP(sdk->base + sdk_table);
     for (u32 i = 0; i < 6; ++i)
-        if (rd32(rules + 4 * i) != i) return;
+        if (snx_ld_le32(rules + 4 * i) != i) return;
     rules[16] = 5;
     LOG("launch patch: applied Tricolor to the Flexlion Shoal rule table\n");
 }

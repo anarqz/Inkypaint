@@ -8,6 +8,9 @@
    SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project */
 /* the memory SVCs (heap, physical memory, permissions and attributes, MapMemory, shared, transfer and code memory,
    QueryMemory), the process's memory accounting, and GetInfo */
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include "nx/hle/kernel/kernel_int.h"
 #include "nx/hle/hle.h"
 #include "nx/runtime/clock.h"
@@ -132,6 +135,13 @@ void mem_fit(int measured, u64 available, u64 footprint) {
     g_hle.svcmem.fit = mem_fit_budget(available, footprint);
     g_hle.svcmem.fit_available = available;
     g_hle.svcmem.fit_footprint = footprint;
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    /* macOS compresses and pages memory out rather than ending a process short of it, and what it tells as available
+       is only its free, inactive and purgeable pages, which its file cache keeps low. Splatoon 3 on an 8 GB M2 with
+       2.7 GB "available" was told 2059 of the console's 3285 MiB, took 1948 for its heap and read through a null
+       pointer from an allocation that failed a moment later. A Mac shows the game at least the 4 GiB console's pool */
+    if (g_hle.svcmem.fit < 3285 * MIB) g_hle.svcmem.fit = 3285 * MIB;
+#endif
     /* Raiders subtracts fixed startup reservations from the advertised pool. Reducing that pool as for Switch 1
        can underflow its allocator instead of reducing its working set. Until those reservations are modeled,
        Auto must reject an unfittable model before graphics initialization rather than advertise an invalid pool. */

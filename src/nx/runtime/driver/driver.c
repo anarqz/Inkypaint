@@ -1620,7 +1620,7 @@ int snx_driver(int argc, char** argv) {
     /* a game made already is played or, with -r, recompiled where it is */
     automatic = input && ((flags & INSTALL_DLC) || !(flags & (SNX_EXTRACT | SNX_RECOMP)) ||
                           ((flags & SNX_RECOMP) &&
-                           (container_path(input) || snx_extracted_game(input) ||
+                           (container_path(input) ||
                             (!(flags & SNX_EXTRACT) && (prepared_game(input, NULL, NULL) || addon_program(input))))));
     if (input && (automatic || (flags & SNX_RECOMP)) && left_beside(input)) {
         result =

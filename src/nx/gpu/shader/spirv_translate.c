@@ -1,3 +1,5 @@
+#include <stdlib.h>
+#include <stdio.h>
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* Direct Maxwell to SPIR-V translation. Unsupported instructions reject the entire module. to_spirv reads the program
@@ -131,8 +133,8 @@ static void advanced_blend_epilogue(DirectCtx* c, const ShaderInfo* si, u32 vec4
 static u32 loop_spent(DirectCtx* c, u32 var) {
     u32 left = spv_emit_load(&c->emit, c->u32_type, var);
     spv_emit_store(&c->emit, var,
-                   spv_emit_isub_u32(&c->emit, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
-    return spv_emit_i_equal(&c->emit, c->bool_type, left, c->zero);
+                   spv_emit_binary(&c->emit, SPV_OP_I_SUB, c->u32_type, left, spv_emit_constant_u32(&c->emit, c->u32_type, 1)));
+    return spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, left, c->zero);
 }
 
 int g_shader_texture_arrays;
@@ -2289,19 +2291,27 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
                                              &c->image_type[i]);
         interfaces[count++] = c->image[i];
     }
-    u32 gbuf_struct = 0;
+    u32 gbuf_struct = 0, gbuf_readonly = 0;
     if (ngbuf || xfb_stores) {
         u32 array = spv_emit_type_runtime_array(&c->emit, c->u32_type, 4);
         gbuf_struct = spv_emit_type_struct_one(&c->emit, array);
+        /* the bindings the program only reads, and the page table, which no program writes: NonWritable, so that
+           Metal (MoltenVK) gets const device buffers whose loads its compiler may keep and combine */
+        gbuf_readonly = spv_emit_type_struct_one(&c->emit, array);
+        spv_emit_member_decorate(&c->emit, gbuf_readonly, 0, SPV_DECORATION_NON_WRITABLE, NULL, 0);
         c->gbuf_pointer = spv_emit_type_storage_pointer(&c->emit, c->u32_type);
     }
     if (ngbuf) {
+        c->gbuf_ro = 0;
         for (int i = 0; i < ngbuf; i++) {
-            c->gbuf[i] = spv_emit_storage_buffer(&c->emit, gbuf_struct, shader_vk_set(stage), SNX_VKB_SSBO + (u32)i);
+            int ro = !((gbuf_wmask >> i) & 1);
+            if (ro) c->gbuf_ro |= 1u << i;
+            c->gbuf[i] = spv_emit_storage_buffer(&c->emit, ro ? gbuf_readonly : gbuf_struct, shader_vk_set(stage),
+                                                 SNX_VKB_SSBO + (u32)i);
             interfaces[count++] = c->gbuf[i];
         }
-        if (stage != ST_CS) {
-            c->smap = spv_emit_storage_buffer(&c->emit, gbuf_struct, shader_vk_set(stage), SNX_VKB_SMAP);
+        if (stage != ST_CS && gbuf_wmask) { /* a program that writes none never reads through a table */
+            c->smap = spv_emit_storage_buffer(&c->emit, gbuf_readonly, shader_vk_set(stage), SNX_VKB_SMAP);
             interfaces[count++] = c->smap;
         }
         if (nmarks) { /* SNX_VKB_WPAGES is SNX_VKB_SMAP, which a compute program has no other use for */
@@ -2536,6 +2546,10 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         if (!advanced_blend && !dynamic_stack && !has_calls &&
             (!converge || g_shader_maximal_reconvergence || g_shader_structured_reconverges) && !unknown_brx)
             structure = shader_structure(insn, n, block_start, pop_targets);
+        if (!structure && getenv("SNX_FLOW_WHY")) /* TEMP diagnostic */
+            fprintf(stderr, "flow: dispatch loop: dynamic_stack %d calls %d converge %d brx %d tried %d\n",
+                    (int)dynamic_stack, (int)has_calls, (int)converge, (int)unknown_brx,
+                    (int)(!dynamic_stack && !has_calls && !unknown_brx));
         if (structure && converge) { /* the guarantee those lanes need */
             spv_emit_extension(&c->emit, "SPV_KHR_maximal_reconvergence");
             spv_emit_execution_mode(&c->emit, fn, 6023, 0, 0); /* MaximallyReconvergesKHR */
@@ -2593,6 +2607,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         }
     }
     if (has_flow) __atomic_fetch_add(structure ? &g_shader_flow_structured : &g_shader_flow_loops, 1, __ATOMIC_RELAXED);
+    if (ngbuf) shader_gbuf_map_load(c, stage, ngbuf); /* the last variables, then the first loads of the entry block */
     for (clip = 0; clip < clip_count; clip++) {
         u32 index = shader_u32(c, clip);
         u32 ptr = stage == ST_TCS

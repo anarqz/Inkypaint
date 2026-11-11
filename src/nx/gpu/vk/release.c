@@ -46,6 +46,7 @@ typedef struct {
     int dpred;
     u64 dfrom;
     u64 cpu; /* the guest address of its payload, translated when it was queued, 0 when it isn't in the word index */
+    u32 ts;  /* a timestamp report the GPU stamps (gpu_timestamp_source=2): its query in query.c's ring + 1, 0 for none */
 } Release;
 enum { PRED_NONE = -3, PRED_ZERO = -2, PRED_NONZERO = -1 };
 #define RQ_N   1024 /* queued releases at most: a full queue performs its oldest at once */
@@ -138,7 +139,14 @@ static void rix_track(Release* r, u64 seq, int delta) {
         rix_remove(g_rpg, RPG_N - 1, r->cpu & ~4095ull);
 }
 
+/* gpu_timestamp_source=2 (query.c): the report's stamp from the query its gate's completion wrote */
+static void ts_stamp(Release* r) {
+    u64 ticks;
+    if (vk_ts_ticks(r->ts - 1, &ticks)) snx_st_le64(r->data + 8, ticks);
+}
+
 static void perform(Release* r) {
+    if (r->ts) ts_stamp(r);
     if (r->samples) { /* the count, as the report's structure size says: one word, or the value and the timestamp */
         u64 v = vk_query_value(r->qch, r->qfirst, r->qend);
         if (r->len == 4)
@@ -237,11 +245,14 @@ static void release(Release* r) {
        Submitting at each release made Pokemon Legends Z-A submit about 150 times a frame, with storage results
        pending through most of its releases */
     u64 recording = vk_submit_number();
-    if (!r->samples && !vk_buf_pending_any() && !vk_gfx_image_in_flight(0) && !r->cgate)
+    if (!r->samples && !r->ts && !vk_buf_pending_any() && !vk_gfx_image_in_flight(0) && !vk_own_out_in_flight(0) &&
+        !r->cgate)
         r->gate = 0;
     else
-        r->gate =
-            r->samples || vk_buf_pending_unsubmitted() || vk_gfx_image_in_flight(1) ? recording : vk_last_submit();
+        r->gate = r->samples || r->ts || vk_buf_pending_unsubmitted() || vk_gfx_image_in_flight(1) ||
+                          vk_own_out_in_flight(1)
+                      ? recording
+                      : vk_last_submit();
     int freed = 0; /* the stream's hold ended for the queue: the release thread may perform the rest */
     pm_lock(&g_rlock);
     if (g_rhead - g_rtail == RQ_N) { /* full: the oldest goes now, held or not */
@@ -292,6 +303,19 @@ void vk_release_write(u64 gva, const void* data, u32 len) {
     r.gva = gva;
     r.len = len < sizeof r.data ? len : (u32)sizeof r.data;
     memcpy(r.data, data, r.len);
+    release(&r);
+}
+/* a counter report {0, timestamp} of 16 bytes at gva, its timestamp the GPU's time when it runs (gpu_timestamp_source=2);
+   ticks, the submit time, where the GPU can't stamp it */
+void vk_release_timestamp(u64 gva, u64 ticks) {
+    Release r;
+    memset(&r, 0, sizeof r);
+    r.gva = gva;
+    r.len = 16;
+    snx_st_le64(r.data + 8, ticks);
+    vk_lock();
+    r.ts = vk_ts_write();
+    vk_unlock();
     release(&r);
 }
 /* the GPFIFO submission ended or waits: the stream's releases go, those no GPU work holds at once, and a release still

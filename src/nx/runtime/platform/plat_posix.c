@@ -31,6 +31,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <dlfcn.h>
 #include <sys/ucontext.h>
 #if !TARGET_OS_IPHONE
 #include <IOKit/ps/IOPowerSources.h>
@@ -2178,6 +2179,32 @@ static void* context_pc(void* ctx) {
 #endif
 }
 
+/* backtrace() in the signal handler cannot reliably cross Darwin's signal trampoline.
+   Read the interrupted host frame chain instead, bounded by the native pthread stack. */
+#if defined(__APPLE__) && defined(__aarch64__)
+static void crash_host_frames(void* ctx) {
+    ucontext_t* uc = ctx;
+    uintptr_t fp = __darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+    uintptr_t lr = __darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
+    uintptr_t end = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    uintptr_t start = end - pthread_get_stacksize_np(pthread_self());
+    logf_(0, "  interrupted host lr=%p fp=%p\n", (void*)lr, (void*)fp);
+    for (unsigned i = 0; i < 32 && fp >= start && fp <= end - 16 && !(fp & 15); i++) {
+        uintptr_t frame[2];
+        vm_size_t copied = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof frame,
+                              (vm_address_t)frame, &copied) != KERN_SUCCESS || copied != sizeof frame) break;
+        Dl_info image;
+        if (dladdr((void*)frame[1], &image))
+            logf_(0, "  host #%u %p %s +0x%zx\n", i, (void*)frame[1], image.dli_fname,
+                  (size_t)(frame[1] - (uintptr_t)image.dli_fbase));
+        else logf_(0, "  host #%u %p\n", i, (void*)frame[1]);
+        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
+}
+#endif
+
 static void crash_signal(int sig, siginfo_t* si, void* ctx) {
     int idle = 0, saved = errno; /* the interrupted code's, which frozen_wait's futex changes */
     void* fault;
@@ -2205,6 +2232,9 @@ static void crash_signal(int sig, siginfo_t* si, void* ctx) {
     /* for SIGILL and SIGFPE si_addr is the instruction, not an address it touched */
     fault = sig == SIGSEGV || sig == SIGBUS ? si->si_addr : NULL;
     nce_crash_context(ctx, fault); /* the guest's registers, when the native code of the game crashed */
+#if defined(__APPLE__) && defined(__aarch64__)
+    crash_host_frames(ctx);
+#endif
     crash_report(context_pc(ctx), fault, sig);
     _exit(1);
 }

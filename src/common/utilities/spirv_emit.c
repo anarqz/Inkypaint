@@ -419,6 +419,17 @@ uint32_t spv_emit_constant_bool(SpvEmitter* e, uint32_t type, int value) {
     return id;
 }
 
+/* a bool specialization constant (OpSpecConstantTrue/False), SpecId spec_id: a pipeline sets it at creation, and
+   MoltenVK makes it a Metal function constant, so a branch on it is compiled out */
+uint32_t spv_emit_spec_constant_bool(SpvEmitter* e, uint32_t type, int value, uint32_t spec_id) {
+    uint32_t id = spv_emit_id(e);
+    instruction(&e->types, value ? 48 : 49, 3); /* OpSpecConstantTrue, OpSpecConstantFalse */
+    put(&e->types, type);
+    put(&e->types, id);
+    spv_emit_decorate(e, id, 1, &spec_id, 1); /* SpecId */
+    return id;
+}
+
 uint32_t spv_emit_constant_f32(SpvEmitter* e, uint32_t type, float value) {
     uint32_t bits;
     memcpy(&bits, &value, sizeof bits);

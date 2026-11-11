@@ -11,6 +11,7 @@
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/memory/mem.h"
 #include "nx/memory/own.h"
@@ -433,6 +434,114 @@ static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
     own_land(&o, &d, 1, 1);
 }
 void vk_own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off) { own_publish(cpu, size, r, off, 1); }
+
+static void read_barrier(VkCommandBuffer cb, int before);
+/* ---------------------------------------------------------------- publishing without traps, landed later */
+/* Without traps a publish landed at once: the GPU thread submitted the frame and waited for all of it, for a copy
+   engine result of a few bytes. One game writes its ink map's texels from the CPU about 70 times a second; each
+   write's copy landed that way, and the GPU thread waited for the GPU about 40% of the time (Splatoon Raiders, M2).
+   Now the result is copied in the stream into the frame's host-readable ring and lands once its submit is done:
+   when the frame's results land (land_through), before the releases after it are performed (release.c gates them
+   on it), and whenever the GPU thread reads or writes those bytes first (vk_own_mem_need). Landed in order, so a
+   newer result over the same bytes lands last */
+typedef struct {
+    u64 gva, cpu, size, sub, back_off;
+    u8* back;
+    VmaAllocation back_mem;
+} OwnOut;
+static struct {
+    OwnOut* out;
+    size_t count, cap;
+    PendPages pages; /* the guest pages the entries cover, also counted in g_pend_any (vkr_mem_pending) */
+} g_own_out = {.pages = {.also = &g_pend_any}};
+static _Thread_local int g_own_out_landing;
+_Atomic int g_own_out_any;
+
+static void own_out_land(size_t i) {
+    OwnOut o = g_own_out.out[i];
+    memmove(g_own_out.out + i, g_own_out.out + i + 1, (g_own_out.count - i - 1) * sizeof *g_own_out.out);
+    g_own_out.count--;
+    g_own_out_any = g_own_out.count != 0;
+    pend_add(&g_own_out.pages, o.gva, o.size, -1);
+    if (!VK_OK(vmaInvalidateAllocation(g_vk.vma, o.back_mem, o.back_off, o.size)))
+        fatal("vulkan: could not read a copy engine result back");
+    memcpy(GP(o.cpu), o.back, (size_t)o.size);
+}
+/* the entries whose copies' submits are through sub, landed in order (vk_lock held: land_through) */
+void vk_own_frame_done(u64 sub) {
+    if (!g_own_out_any) return;
+    for (size_t i = 0; i < g_own_out.count;)
+        if (g_own_out.out[i].sub <= sub) own_out_land(i);
+        else i++;
+}
+/* every entry up to the last one over [gva, gva + size) (all with size 0), waiting for their submits */
+void vk_own_mem_need(u64 gva, u64 size) {
+    if (!g_own_out_any || g_own_out_landing) return;
+    vk_lock();
+    if (size && !pend_hit(&g_own_out.pages, gva, size)) {
+        vk_unlock();
+        return;
+    }
+    size_t last = g_own_out.count;
+    for (size_t i = 0; i < g_own_out.count; i++) {
+        const OwnOut* o = &g_own_out.out[i];
+        if (!size || (o->gva < gva + size && gva < o->gva + o->size)) last = i;
+    }
+    if (last < g_own_out.count) {
+        g_own_out_landing = 1;
+        u64 sub = g_own_out.out[last].sub;
+        if (sub > vk_last_submit()) vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+        vk_wait_submit(sub);
+        vk_land_through(sub);
+        vk_own_frame_done(sub); /* the frame's landing may have run already, or not reached this one */
+        g_own_out_landing = 0;
+    }
+    vk_unlock();
+}
+/* an entry's copy is recorded (unsubmitted: in the submit not yet submitted) */
+int vk_own_out_in_flight(int unsubmitted) {
+    for (size_t i = 0; g_own_out_any && i < g_own_out.count; i++)
+        if (!unsubmitted || g_own_out.out[i].sub > vk_last_submit()) return 1;
+    return 0;
+}
+void vk_own_publish_later(u64 gva, u64 cpu, u64 size, VkOwnRes* r, u64 off) {
+    VkBuffer buf;
+    u64 boff;
+    VmaAllocation mem;
+    u8* p;
+    if (!size) return;
+    if (g_owned.traps || vk_uma_held(cpu, size) || !(p = vk_stage_back(size, &buf, &boff, &mem))) {
+        vk_own_publish(cpu, size, r, off);
+        return;
+    }
+    vk_own_res_wrote(r);
+    vk_rt_before_write_cpu(cpu, size);
+    gpu_mem_written_cpu(cpu, size);
+    own_drop(cpu, size);
+    if (g_own_out.count == g_own_out.cap) {
+        size_t cap = g_own_out.cap ? g_own_out.cap * 2 : 64;
+        OwnOut* next = realloc(g_own_out.out, cap * sizeof *next);
+        if (!next) fatal("Out of memory publishing a copy engine result");
+        g_own_out.out = next;
+        g_own_out.cap = cap;
+    }
+    VkCommandBuffer cb = vk_cmd();
+    read_barrier(cb, 1);
+    VkBufferCopy c = {off, boff, size};
+    rec_CmdCopyBuffer(cb, r->buf, buf, 1, &c);
+    VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                          .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                          .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                          .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+    rec_CmdPipelineBarrier2(cb, &d);
+    g_own_out.out[g_own_out.count++] =
+        (OwnOut){.gva = gva, .cpu = cpu, .size = size, .sub = vk_submit_number(), .back_off = boff, .back = p,
+                 .back_mem = mem};
+    pend_add(&g_own_out.pages, gva, size, 1);
+    g_own_out_any = 1;
+}
 void vk_own_publish_owned(u64 cpu, u64 size, VkOwnRes* r, u64 off) { own_publish(cpu, size, r, off, 0); }
 void vk_own_publish_submitted(u64 cpu, u64 size, VkOwnRes* r, u64 off) { own_publish(cpu, size, r, off, -1); }
 

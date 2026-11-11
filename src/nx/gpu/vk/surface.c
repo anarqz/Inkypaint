@@ -220,8 +220,14 @@ static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 
     s->gva = gva;
     s->w = w;
     s->h = h;
-    s->sw = is_rt ? vk_sc(w) : w;
-    s->sh = is_rt ? vk_sc(h) : h;
+    /* the resolution scale applies to the scene's targets: not the window's textures, which the game composes its
+       UI into (they stay sharp, and the game's own pass to them upscales the scene), nor small data targets
+       (exposure, lookup tables, a mip chain's tail), whose texels a program addresses one by one */
+    int scaled = is_rt && g_vk_scale != 1.0f && w >= 320 && h >= 180;
+    for (int i = 0; i < 8 && scaled; i++)
+        if (g_gpu.window_tex[i] && g_gpu.window_tex[i] == gva) scaled = 0;
+    s->sw = scaled ? vk_sc(w) : w;
+    s->sh = scaled ? vk_sc(h) : h;
     s->layers = layers;
     s->levels = 1;
     s->depth3d = 1; /* one slice deep, which a storage image over the target compares (tex_from_tic) */
@@ -1938,12 +1944,28 @@ static void linear_drop(Surf* s) {
     if (i < g_nlinear) g_linear[i] = g_linear[--g_nlinear];
     s->in_linear = 0;
 }
+/* Without ownership traps, publishing each image lands it immediately, with a GPU round trip for each tiny
+   lighting target. The storage-image queue already records copies together and lands them before the release
+   signals the CPU. Use it for independent linear targets too. Targets overlapping another pending image retain
+   the ordered publication path, including different GPU addresses that alias the same guest bytes. */
+static int linear_defer(Surf* s) {
+    Surf *local[16], **list;
+    u64 size = rt_bytes(s);
+    if (own_traps() || !size || size > UINT32_MAX || getenv("SNX_SERIAL_LINEAR_READBACK")) return 0;
+    if (vk_gfx_image_pending(s->gva, size)) return 0;
+    u32 n = rt_pending_over(s->gva, size, local, 16, &list);
+    int independent = n == 1 && list[0] == s;
+    if (list != local) free(list);
+    if (!independent) return 0;
+    vk_gfx_image_record(s, NULL, (u32)size, 0, NULL);
+    return 1;
+}
 void vk_rt_publish_linear(void) {
     /* publishing can submit and land, which leaves the list alone: it is taken whole first */
     while (g_nlinear) {
         Surf* s = g_linear[--g_nlinear];
         s->in_linear = 0;
-        if (!(s->gva >> 63) && flush_bytes(s) && !vk_surf_publish(s)) vk_surf_flush(s, NULL);
+        if (!(s->gva >> 63) && flush_bytes(s) && !linear_defer(s) && !vk_surf_publish(s)) vk_surf_flush(s, NULL);
     }
 }
 static u64 g_drawn_max; /* the biggest span a listed target has: how far before an address one over it can start */
@@ -2395,12 +2417,13 @@ static int blit_depth(Surf* st, const Surf2D* s, const Surf2D* d, int dx, int dy
     u32 target_width = d->linear ? d->width : ((d->width * st->f.bpp + 63) / 64 * 64) / st->f.bpp;
     dt = vk_zt_array(d->addr, target_width, d->height, fmt, tile, 1, 0, DS_MSAA_1X1);
     if (!dt || dt == st || dt->f.vk != st->f.vk) return 0;
-    float S = g_vk_scale;
+    /* in the images' pixels, each at its own scale (scene targets alone are scaled) */
+    float S = (float)st->sw / (float)st->w, T = (float)dt->sw / (float)dt->w;
     i32 x0 = (i32)(sx * S), y0 = (i32)(sy * S), x1 = (i32)((sx + sdx * dw) * S + 0.5),
         y1 = (i32)((sy + sdy * dh) * S + 0.5);
-    i32 X1 = (i32)((dx + dw) * S + 0.5f), Y1 = (i32)((dy + dh) * S + 0.5f);
-    dx = (i32)(dx * S);
-    dy = (i32)(dy * S);
+    i32 X1 = (i32)((dx + dw) * T + 0.5f), Y1 = (i32)((dy + dh) * T + 0.5f);
+    dx = (i32)(dx * T);
+    dy = (i32)(dy * T);
     if (x1 > (i32)st->sw) x1 = (i32)st->sw;
     if (y1 > (i32)st->sh) y1 = (i32)st->sh;
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
@@ -2463,12 +2486,13 @@ static int resolve_depth(Surf* st, const Surf2D* d, int dx, int dy, int dw, int 
     vk_surf_touch(st); /* used now: making the destination may evict what wasn't */
     Surf* dt = vk_zt_array(d->addr, d->width, d->height, fmt, tile, 1, 0, DS_MSAA_1X1);
     if (!dt || dt == st || dt->f.vk != st->f.vk) return 0;
-    float S = g_vk_scale;
+    /* in the images' pixels, each at its own scale (scene targets alone are scaled) */
+    float S = (float)st->sw / (float)st->w, T = (float)dt->sw / (float)dt->w;
     i32 x0 = (i32)(sx * S), y0 = (i32)(sy * S), x1 = (i32)((sx + sdx * dw) * S + 0.5),
         y1 = (i32)((sy + sdy * dh) * S + 0.5);
-    i32 X1 = (i32)((dx + dw) * S + 0.5f), Y1 = (i32)((dy + dh) * S + 0.5f);
-    dx = (i32)(dx * S);
-    dy = (i32)(dy * S);
+    i32 X1 = (i32)((dx + dw) * T + 0.5f), Y1 = (i32)((dy + dh) * T + 0.5f);
+    dx = (i32)(dx * T);
+    dy = (i32)(dy * T);
     if (x1 > (i32)st->sw) x1 = (i32)st->sw;
     if (y1 > (i32)st->sh) y1 = (i32)st->sh;
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;
@@ -2593,12 +2617,13 @@ static int blit2d(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int 
         return 0;
     if (filter > 0 && !st->f.is_int && !blit_ok(st->f.vk, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) return 0;
     /* in the images' pixels: targets are scaled */
-    float S = g_vk_scale;
+    /* in the images' pixels, each at its own scale (scene targets alone are scaled) */
+    float S = (float)st->sw / (float)st->w, T = (float)dt->sw / (float)dt->w;
     i32 x0 = (i32)(sx * S), y0 = (i32)(sy * S), x1 = (i32)((sx + sdx * dw) * S + 0.5),
         y1 = (i32)((sy + sdy * dh) * S + 0.5);
-    i32 X1 = (i32)((dx + dw) * S + 0.5f), Y1 = (i32)((dy + dh) * S + 0.5f);
-    dx = (i32)(dx * S);
-    dy = (i32)(dy * S);
+    i32 X1 = (i32)((dx + dw) * T + 0.5f), Y1 = (i32)((dy + dh) * T + 0.5f);
+    dx = (i32)(dx * T);
+    dy = (i32)(dy * T);
     if (x1 > (i32)st->sw) x1 = (i32)st->sw;
     if (y1 > (i32)st->sh) y1 = (i32)st->sh;
     if (X1 > (i32)dt->sw) X1 = (i32)dt->sw;

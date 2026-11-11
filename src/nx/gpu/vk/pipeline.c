@@ -43,6 +43,7 @@
 /* The caches live in shader_cache/ of the game's cache folder (g_cachedir), wherever the runtime was started from */
 static char g_cache_dir[1100], g_pcache_path[1200], g_pcache_tmp[1230];
 static char g_driver_tag[PF_TAG]; /* the driver's, whose files of the cache these are (pf_driver_tag) */
+static int g_pcache_kept;  /* the driver's cache is read from its file and written back (vk_pipeline_init) */
 static int g_pcache_dirty; /* pipelines made since the cache was last written (atomic: it is saved outside vk_lock) */
 static u64 g_pcache_used;  /* plat_ns when a pipeline last went into the cache (atomic) */
 static void pcache_note(void);
@@ -514,10 +515,17 @@ void vk_pipeline_init(void) {
        Without a file of this driver's, the one every driver wrote before each had its own, left where it is */
     VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     PFileMap data = {0};
-    /* vk_pipeline_cache=0 reads neither file */
-    char* legacy = g_settings.vulkan_pipeline_cache ? snx_format("%s/vk_pipelines.bin", g_cache_dir) : NULL;
+    /* MoltenVK's cache is no compiled code: an entry holds a stage's Metal source and the whole table of the
+       layout's bindings it was converted for, about 430 KiB a stage here, and Metal compiles the source again
+       all the same. Entries of shaders that no longer exist never leave, so one game's file passed a gigabyte in a
+       few days. The driver held all of it in memory for the whole run, and each write copied it out again, on a
+       system of 8 GiB that was paging already. So its cache lives for the run only, and an earlier file goes.
+       vk_pipeline_cache=0 reads neither file */
+    g_pcache_kept = !g_vk.is_moltenvk;
+    if (!g_pcache_kept) remove(g_pcache_path);
+    char* legacy = g_pcache_kept && g_settings.vulkan_pipeline_cache ? snx_format("%s/vk_pipelines.bin", g_cache_dir) : NULL;
     if (legacy) snx_path_native(legacy);
-    int mapped = g_settings.vulkan_pipeline_cache && !plat_file_map(&data, g_pcache_path) && data.data;
+    int mapped = g_pcache_kept && g_settings.vulkan_pipeline_cache && !plat_file_map(&data, g_pcache_path) && data.data;
     if (!mapped && legacy && !plat_file_map(&data, legacy) && data.data) {
         mapped = 1;
         LOG("vulkan: %s, the file every driver shared before each had its own, stays where it is, read as the start "
@@ -833,6 +841,7 @@ VkSh* vk_shader_get_ex(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int
     /* a vertex program's is its position's copy (ShaderInfo.position_copy) */
     if ((fs_config & ~SH_FS_CONFIG_MASK) || (fs_config && stage != ST_FS && (stage != ST_VS || fs_config > 32)))
         return NULL;
+    const DsPrograms* p = ds ? &ds->prog : NULL;
     pf_merge();
     g_sh_ds = ds;
     g_sh_bind = sh_bind_stage(stage);
@@ -956,8 +965,8 @@ VkSh* vk_shader_get_ex(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int
             sh_mesh_sph(&si, stage, code, mask);
             shader_corpus_save(vk_corpus_dir(), code, mlen, SH_CODE, stage, &si, h ^ mix);
             /* the file a program address of gpu_trace_target's lines is in */
-            LOG("vulkan: shader corpus %016llx_%d is the program at %llx\n", (unsigned long long)(h ^ mix), stage,
-                (unsigned long long)gva);
+            LOG("vulkan: shader corpus %016llx_%d is the program at %llx, hash %016llx\n", (unsigned long long)(h ^ mix),
+                stage, (unsigned long long)gva, (unsigned long long)h);
         }
         u64 t0 = plat_ns();
         s = sh_make(code, mlen, h, stage, mask, len, qh, len_a, qh_a, xfb, sh_cb_read);
@@ -1141,6 +1150,9 @@ typedef struct {
     VkPipelineShaderStageCreateInfo st[5];
     u32 nst, npr; /* the stages, the first npr of them before rasterization and then the fragment one */
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo warp; /* a mesh pipeline's mesh and task stages' */
+    VkBool32 alpha_test; /* the fragment stage's specialization (spec, spec_entry) */
+    VkSpecializationMapEntry spec_entry;
+    VkSpecializationInfo spec;
     /* with descriptor heaps (k->heaps), each stage's mapping of its set's bindings */
     VkShaderDescriptorSetAndBindingMappingInfoEXT mappings[5];
     VkDescriptorSetAndBindingMappingEXT binding_maps[5][SNX_VKB_END];
@@ -1186,6 +1198,11 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
                                                        VK_SHADER_STAGE_FRAGMENT_BIT};
     const VkShaderModule modules[5] = {k->vs, k->tcs, k->tes, k->gs, fs};
     memset(o, 0, sizeof *o);
+    /* whether the fragment program's alpha test is on, a specialization constant (SNX_SPEC_ALPHA_TEST) */
+    o->alpha_test = k->alpha_test ? VK_TRUE : VK_FALSE;
+    o->spec_entry = (VkSpecializationMapEntry){SNX_SPEC_ALPHA_TEST, 0, sizeof o->alpha_test};
+    o->spec = (VkSpecializationInfo){.mapEntryCount = 1, .pMapEntries = &o->spec_entry,
+                                     .dataSize = sizeof o->alpha_test, .pData = &o->alpha_test};
     o->warp = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = 32};
     for (u32 s = 0; s < 5; s++) {
@@ -1210,6 +1227,7 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
                 .pMappings = o->binding_maps[o->nst]};
             o->st[o->nst].pNext = &o->mappings[o->nst];
         }
+        if (s == 4) o->st[o->nst].pSpecializationInfo = &o->spec;
         o->nst++;
         if (s < 4) o->npr = o->nst;
     }

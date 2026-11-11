@@ -46,6 +46,7 @@ static u32 g_last_transform;
 static void vkr_before_write(u64 gva, u64 size) {
     vk_lock();
     if (size) vk_release_need(gva, size);
+    vk_own_mem_need(gva, size); /* a copy engine result over the bytes lands first, so the write goes over it */
     vk_buf_before_write(gva, size);
     if (size) vk_uma_before_write(gva, size); /* what reads it in place runs first */
     if (size)
@@ -69,6 +70,7 @@ static int vkr_mem_pending(u64 gva, u64 size) {
 }
 static void vkr_gfx_mem_need(u64 gva, u64 size) {
     vk_mirror_mem_need(gva, size); /* the GPU mirror's programs' writes there landed */
+    vk_own_mem_need(gva, size);
     vk_buf_mem_need(gva, size);
     vk_uma_mem_need(gva, size); /* the in-place writes there done */
     vk_gfx_image_mem_need(gva, size);
@@ -130,6 +132,7 @@ static void vkr_mapping_begin(u64 gva, u64 size, int kind) {
         if (hit) vk_mirror_mem_need(0, ~0ull); /* the GPU mirror's programs' writes, all of them */
         vk_gfx_image_guest_need(gva, size);
         if (hit) vk_compute_land();
+        vk_own_mem_need(0, 0);
         /* last, as the landings may submit: mem.c's change of guest memory [gva, gva + size), whose in-place readers
            run and reach the driver first */
         vk_uma_mapping_begin(gva, size);
@@ -267,6 +270,11 @@ static void vkr_method_barrier(int kind)
 	 */
 	if (kind == 1 || kind == 3 || (kind == 0 && (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support)))
 		return;
+	/* With no store since the last one, the fragment and texture barrier has nothing the renderer doesn't order
+	 * itself: Splatoon Raiders ended about 70 passes a frame here, each a tile store and load on a tiler and a
+	 * gap of the GPU's between Metal encoders (4 of its 21 ms a frame on an M2) */
+	if (kind == 0 && !__atomic_load_n(&g_vk_shader_stores, __ATOMIC_RELAXED))
+		return;
 
 	vk_lock();
 	if ((kind == 6 || kind == 7) && g_settings.nvn_storage_ordering == 2) {
@@ -289,6 +297,7 @@ static void vkr_method_barrier(int kind)
 	vk_render_end();
 	/* CPU-visible releases wait for completion in the release path. */
 	rec_CmdPipelineBarrier2(vk_cmd(), &di);
+	g_vk_shader_stores = 0;
 	vk_buf_ordered();
 	vk_unlock();
 }
@@ -326,6 +335,7 @@ static void vkr_dispatch(const DispatchState* d) {
     if (!g_settings.compute_dispatches) return;
     r3d_pending_flush(); /* a merged draw the front end is holding comes first */
     vk_lock();
+    g_vk_shader_stores = 1;
     vk_dispatch(d);
     vk_unlock();
 }
@@ -860,9 +870,14 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                 (unsigned long long)g_vk_passes, (unsigned long long)g_vk_clear_cmds,
                 (unsigned long long)g_vk_clear_loads, (unsigned long long)g_vk_dontcare_loads,
                 (unsigned long long)vk_buf_ahead());
+            if (g_vk_area_passes)
+                LOG("vulkan: %llu passes drew in part of their targets alone and took that for their render area, "
+                    "%.0f%% of its pixels\n",
+                    (unsigned long long)g_vk_area_passes, 100.0 * (double)g_vk_area_pixels / (double)g_vk_area_full);
             vk_pass_ends_log();
             vk_finishes_log();
             vk_ww_stats(600);
+            vk_rec_sites_log();
             vk_descriptors_stats();
             /* what the GPU engines keep on the GPU (docs/layers/gpu/ownership.md), and what the CPU had to wait for */
             LOG("vulkan: GPU-owned guest memory landed for the CPU %llu times, render targets written back for an "
@@ -1123,6 +1138,7 @@ static void vkr_idle(void) {
     vk_lock();
     vk_buf_land_syncwait(); /* results recorded since the last release, which a finish alone leaves pending */
     vk_gfx_image_land();
+    vk_own_mem_need(0, 0);
     vk_compute_land();
     vk_finish();
     vk_release_drain();
@@ -1199,6 +1215,7 @@ const Renderer vk_renderer = {
     .before_syncwait = vkr_before_syncwait,
     .stream_incr = vkr_stream_incr,
     .release_write = vk_release_write,
+    .release_timestamp = vk_release_timestamp,
     .release_need = vk_release_need,
     .release_read = vk_release_read,
     .release_value = vk_release_value,
@@ -1227,4 +1244,3 @@ const Renderer vk_renderer = {
     .release_window = vk_window_release,
     .prepare = vk_pipeline_prepare,
 };
-const Renderer* g_renderer = &vk_renderer;

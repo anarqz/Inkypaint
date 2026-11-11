@@ -396,7 +396,16 @@ void vk_display_fifo(int fifo) { __atomic_store_n(&g_dc.fifo, fifo, __ATOMIC_REL
 int vk_display_wait(u64 deadline_ns, u64* refresh_ns) {
     int r = 1;
     if (!__atomic_load_n(&g_dc.started, __ATOMIC_ACQUIRE) || !__atomic_load_n(&g_dc.fifo, __ATOMIC_RELAXED)) return -1;
-    if (!__atomic_load_n(&g_settings.frame_pacing, __ATOMIC_RELAXED)) return -1;
+    int pacing = __atomic_load_n(&g_settings.frame_pacing, __ATOMIC_RELAXED);
+    if (!pacing) return -1;
+    /* macOS: CAMetalLayer says a drawable was presented once the window server composited it, a refresh or two after
+       its vsync, as the 72 Hz displays' compositors do (runtime/present.c). Waiting for that held a 60 fps game to 51
+       fps on an M2 at 4 ms of GPU work a frame, where the timer alone keeps 60: Display pacing is the timer's there,
+       and only Display and hold (2) waits for the display */
+    if (pacing == 1 && g_vk.is_moltenvk) {
+        LOG_LIMIT(1, "vulkan: frames are paced by the timer (MoltenVK's display times come from the compositor)\n");
+        return -1;
+    }
     *refresh_ns = backend_display_refresh_ns();
     pm_lock(&g_dc.lock);
     /* the game's frames presented, all displayed where they are held until their refresh: a frame released then has

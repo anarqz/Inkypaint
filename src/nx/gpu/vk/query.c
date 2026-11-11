@@ -42,7 +42,9 @@
 #include "nx/gpu/vk/query_compare_spv.h"
 #include "nx/gpu/vk/query_count_spv.h"
 #include "nx/gpu/vk/query_predicate_spv.h"
+#include "nx/runtime/clock.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/plat.h"
 
 #define QN    4096 /* segments the ring holds: queries in the pool, and result slots */
 #define QWAIT 1024 /* a counter's reports queued and not performed yet, at most (the release queue's size) */
@@ -773,3 +775,65 @@ int vk_query_counts(VkBuffer buf, u64 off, const SamplesCount* counts, u32 n) {
 
 /* a save state's load: the counters start over, their reports the made-up value until the game resets them */
 void vk_query_forget_all(void) { memset(g_qc, 0, sizeof g_qc); }
+
+/* gpu_timestamp_source=2: a counter report's timestamp is the time the GPU ran it, as the console's GPU writes it. A game
+   that scales its resolution by its GPU time (Splatoon Raiders sets its scene size from the time between two of a
+   frame's reports) then sees the load this GPU has: stamped when the game submitted, it saw none and kept the full
+   size at 20 fps on an M2. The queries are a ring whose chunks are reset as the ring reaches them; a chunk is reused
+   4096 reports later, long after the releases that read it (release.c: RQ_N wait at most) */
+#define TS_N     4096 /* Apple's counter sample buffers take 4096 timestamps at most */
+#define TS_CHUNK 256
+static struct {
+    VkQueryPool pool;
+    u64 next;          /* reports stamped */
+    int dead;          /* the pool was refused: submit times instead */
+    int have;          /* offset holds an estimate */
+    i64 offset;        /* plat_ns less the GPU's time, at its smallest seen: the GPU's clock on the host's */
+    u64 last_ticks;    /* the last stamp written: stamps only grow */
+} g_ts;
+/* under vk_lock: a timestamp after the work recorded so far, its query + 1, or 0 */
+u32 vk_ts_write(void) {
+    if (g_ts.dead) return 0;
+    if (!g_ts.pool) {
+        VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                    .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                                    .queryCount = TS_N};
+        if (!g_vk.props.limits.timestampComputeAndGraphics || !VK_OK(vkCreateQueryPool(g_vk.dev, &qi, NULL, &g_ts.pool))) {
+            g_ts.pool = VK_NULL_HANDLE;
+            g_ts.dead = 1;
+            WARN("vulkan: gpu_timestamp_source=2: no timestamp queries, reports carry submit times\n");
+            return 0;
+        }
+        LOG("vulkan: the game's timestamp reports carry the time the GPU ran them (gpu_timestamp_source=2)\n");
+    }
+    u32 q = (u32)(g_ts.next++ % TS_N);
+    if (!(q % TS_CHUNK)) { /* outside a pass, as a reset must be */
+        vk_render_end();
+        rec_CmdResetQueryPool(vk_cmd(), g_ts.pool, q, TS_CHUNK);
+    }
+    rec_CmdWriteTimestamp2(vk_cmd(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_ts.pool, q);
+    return q + 1;
+}
+/* the timestamp of query q in guest ticks, once the work before it is done: 1, or 0 where it can't be read */
+int vk_ts_ticks(u32 q, u64* out) {
+    u64 v;
+    if (!g_ts.pool ||
+        vkGetQueryPoolResults(g_vk.dev, g_ts.pool, q, 1, sizeof v, &v, sizeof v, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return 0;
+    u64 now = plat_ns(), guest = guest_ns();
+    i64 gpu = (i64)((double)v * (double)g_vk.props.limits.timestampPeriod);
+    i64 d = (i64)now - gpu;
+    /* the smallest gap between reading and the GPU's stamp is the clocks' offset plus the least latency; let it grow
+       1 us a report, so a drift of the clocks is followed */
+    if (!g_ts.have || d < g_ts.offset + 1000) g_ts.offset = d;
+    else g_ts.offset += 1000;
+    g_ts.have = 1;
+    i64 ago = (i64)now - (gpu + g_ts.offset);
+    if (ago < 0) ago = 0;
+    u64 ns = guest > (u64)ago ? guest - (u64)ago : 0;
+    u64 ticks = ns / 10000u * 192u + ns % 10000u * 192u / 10000u;
+    if (ticks <= g_ts.last_ticks) ticks = g_ts.last_ticks + 1;
+    g_ts.last_ticks = ticks;
+    *out = ticks;
+    return 1;
+}

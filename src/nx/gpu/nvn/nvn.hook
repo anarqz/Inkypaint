@@ -22,7 +22,6 @@ family device
 hook nvnSetExternalDebuggerEnabledNVX(bool enabled)
 hook nvnDeviceApplyDeferredFinalizes(NVNdevice* d, i32 age)
 hook nvnDeviceBuilderGetFlags(const NVNdeviceBuilder* b) -> i32
-hook nvnDeviceGetFlags(const NVNdevice* d) -> i32
 hook nvnDeviceFinalize(NVNdevice* d)
 hook nvnDeviceGenerateDebugDomainId(const NVNdevice* d, const char* name) -> i32
 hook nvnDeviceInstallDebugCallback(NVNdevice* d, PFNNVNDEBUGCALLBACKPROC fn, void* data, bool enable)
@@ -267,29 +266,6 @@ hook nvnProgramSetSampleShading(NVNprogram* p, i32 mode)
 hook nvnProgramSetSubroutineLinkage(NVNprogram* p, i32 n, const NVNsubroutineLinkageMapPtr* maps) -> bool
 hook nvnProgramFinalize(NVNprogram* p)
 hook nvnProgramInitialize(NVNprogram* p, NVNdevice* d) -> bool
-hook nvnProgramBuilderSetDefaults(void* b)
-hook nvnProgramBuilderSetDevice(void* b, NVNdevice* d)
-hook nvnProgramBuilderGetDevice(const void* b) -> NVNdevice*
-hook nvnProgramBuilderSetSampleShading(void* b, i32 mode)
-hook nvnProgramBuilderGetSampleShading(const void* b) -> i32
-hook nvnProgramBuilderSetDebugDataHashes(void* b, i32 count, const void* hashes)
-hook nvnProgramBuilderGetDebugDataHashes(const void* b) -> const void*
-hook nvnProgramBuilderSetShaders(void* b, i32 count, const NVNshaderData* shaders)
-hook nvnProgramBuilderGetShaders(const void* b) -> const NVNshaderData*
-hook nvnProgramBuilderGetShaderCount(const void* b) -> i32
-hook nvnProgramBuilderSetRayTracingModules(void* b, i32 count, const void* modules)
-hook nvnProgramBuilderGetRayTracingModuleCount(const void* b) -> i32
-hook nvnProgramBuilderGetRayTracingModuleData(const void* b) -> const void*
-hook nvnProgramBuilderSetSubroutineLinkage(void* b, i32 count, const void* linkage)
-hook nvnProgramBuilderGetSubroutineLinkage(const void* b) -> const void*
-hook nvnProgramBuilderGetSubroutineLinkageCount(const void* b) -> i32
-hook nvnProgramBuilderSetMaxTraceRecursionDepth(void* b, i32 depth)
-hook nvnProgramBuilderGetMaxTraceRecursionDepth(const void* b) -> i32
-hook nvnProgramBuilderSetMaxCallableRecursionDepth(void* b, i32 depth)
-hook nvnProgramBuilderGetMaxCallableRecursionDepth(const void* b) -> i32
-hook nvnProgramBuilderSetProgramRayTracingFlags(void* b, i32 flags)
-hook nvnProgramBuilderGetProgramRayTracingFlags(const void* b) -> i32
-hook nvnProgramInitializeFromBuilder(NVNprogram* p, const void* b) -> bool
 hook nvnProgramSetShaders(NVNprogram* p, i32 n, const NVNshaderData* sd) -> bool
 hook nvnProgramSetShadersExt(NVNprogram* p, i32 n, const void* sd) -> bool
 # the Ounce's program builder (API 231+): a program is built, then nvnProgramInitializeFromBuilder makes it
@@ -357,7 +333,6 @@ hook nvnQueueBuilderSetComputeMemorySize(NVNqueueBuilder* b, usize size)
 hook nvnQueueBuilderSetControlMemorySize(NVNqueueBuilder* b, usize size)
 hook nvnQueueBuilderSetDefaults(NVNqueueBuilder* b)
 hook nvnQueueBuilderSetDevice(NVNqueueBuilder* b, NVNdevice* d)
-hook nvnQueueBuilderSetPrimaryQueue(NVNqueueBuilder* b, NVNqueue* primary)
 hook nvnQueueBuilderSetFlags(NVNqueueBuilder* b, i32 flags)
 hook nvnQueueBuilderGetQueuePriority(const NVNqueueBuilder* b) -> i32
 hook nvnQueueBuilderSetQueuePriority(NVNqueueBuilder* b, i32 priority)
@@ -441,11 +416,6 @@ hook nvnCommandBufferSetInnerTessellationLevels(NVNcommandBuffer* cb, const f32*
 hook nvnCommandBufferSetOuterTessellationLevels(NVNcommandBuffer* cb, const f32* levels)
 hook nvnCommandBufferSetProgramSubroutines(NVNcommandBuffer* cb, NVNprogram* program, NVNshaderStage stage, i32 first, i32 n, const i32* values)
 hook nvnCommandBufferSetProvokingVertexMode(NVNcommandBuffer* cb, i32 mode)
-hook nvnCommandBufferSetRecordingMode(NVNcommandBuffer* cb, i32 mode)
-hook nvnCommandBufferSetComputeOverlapMode(NVNcommandBuffer* cb, i32 mode)
-hook nvnCommandBufferShadingRateImagePalette(NVNcommandBuffer* cb, i32 index, i32 n, const u32* rates)
-hook nvnCommandBufferBindShadingRateImage(NVNcommandBuffer* cb, u64 image, u64 extra)
-hook nvnCommandBufferSetShadingRatePaletteMode(NVNcommandBuffer* cb, i32 mode)
 hook nvnCommandBufferSetSubpixelPrecisionBias(NVNcommandBuffer* cb, i32 x, i32 y)
 hook nvnCommandBufferSetZCullZF32CompressionEnable(NVNcommandBuffer* cb, bool on)
 hook nvnCommandBufferTiledDownsample(NVNcommandBuffer* cb, const NVNtexture* s, const NVNtexture* d)
@@ -603,10 +573,6 @@ hook nvnCommandBufferSetViewportSwizzles(NVNcommandBuffer* cb, i32 first, i32 n,
 hook nvnCommandBufferSetViewports(NVNcommandBuffer* cb, i32 first, i32 n, const f32* v)
 hook nvnCommandBufferSignalEvent(NVNcommandBuffer* cb, const NVNevent* e, NVNeventSignalMode mode, NVNeventSignalLocation location, i32 flags, u32 value)
 hook nvnCommandBufferUpdateUniformBuffer(NVNcommandBuffer* cb, u64 buffer, usize buffer_size, isize offset, usize size, const void* data)
-hook nvnCommandBufferPushGraphicsConstants(NVNcommandBuffer* cb, NVNshaderStage stage, u32 offset, u32 size, const void* data)
-hook nvnCommandBufferPushGraphicsConstantsDeferred(NVNcommandBuffer* cb, NVNshaderStage stage, u32 offset, u32 size, const void* data)
-hook nvnCommandBufferPushComputeConstants(NVNcommandBuffer* cb, NVNshaderStage stage, u32 offset, u32 size, const void* data)
-hook nvnCommandBufferPushComputeConstantsDeferred(NVNcommandBuffer* cb, NVNshaderStage stage, u32 offset, u32 size, const void* data)
 hook nvnCommandBufferWaitEvent(NVNcommandBuffer* cb, const NVNevent* e, NVNeventWaitMode mode, u32 value)
 hook nvnCommandBufferWaitSync(NVNcommandBuffer* cb, const NVNsync* sync)
 
