@@ -55,7 +55,7 @@ static bool parseResponse(const QByteArray& raw, Grid0Response* out) {
     QList<QByteArray> status = lines.value(0).trimmed().split(' ');
     bool ok = false;
     out->status = status.value(1).toInt(&ok);
-    if (!ok) return false;
+    if (!ok || out->status < 100 || out->status > 599) return false;
     QByteArray body = raw.mid(split + 4);
     bool chunked = false;
     int length = -1;
@@ -83,11 +83,9 @@ static bool parseResponse(const QByteArray& raw, Grid0Response* out) {
     return true;
 }
 
-using Grid0Attempt = std::function<void(const Grid0Response&, const QString&, bool)>;
-
 static void grid0Connect(const QString& address, quint16 port, const QString& tlsHost, bool publicAccount,
                          const QString& method, const QString& path, const QMap<QByteArray, QByteArray>& headers,
-                         const QByteArray& body, Grid0Attempt done) {
+                         const QByteArray& body, std::function<void(const Grid0Response&, const QString&)> done) {
     // OpenSSL's backend where Qt has it (the package ships it): the same checks on every system
     static const bool backend = [] {
         if (QSslSocket::availableBackends().contains("openssl")) QSslSocket::setActiveBackend("openssl");
@@ -113,16 +111,16 @@ static void grid0Connect(const QString& address, quint16 port, const QString& tl
     auto received = std::make_shared<QByteArray>();
     auto finished = std::make_shared<bool>(false);
     auto sent = std::make_shared<bool>(false);
-    auto finish = [socket, received, finished, sent, done](const QString& error) {
+    auto finish = [socket, received, finished, done](const QString& error) {
         if (*finished) return;
         *finished = true;
         Grid0Response r;
-        if (error.isEmpty() && !parseResponse(*received, &r)) {
-            done({}, "GRID0+ sent an answer inkypaint doesn't understand.", *sent);
-        } else if (!error.isEmpty() && received->isEmpty()) {
-            done({}, "Couldn't reach GRID0+: " + error, *sent);
+        if (!error.isEmpty()) {
+            done({}, "Couldn't reach GRID0+: " + error);
+        } else if (!parseResponse(*received, &r)) {
+            done({}, "GRID0+ sent an answer inkypaint doesn't understand.");
         } else {
-            done(r, QString(), *sent);
+            done(r, QString());
         }
         socket->disconnect();
         socket->abort();
@@ -165,27 +163,11 @@ void grid0Request(const QString& server, const QString& host, const QString& met
         done({}, QString("\"%1\" isn't a server address. Use host or host:port.").arg(server));
         return;
     }
-    const bool publicAccount = address == Grid0::defaultServer && port == 443 && host == Grid0::accountHost;
-    auto complete = [done](const Grid0Response& response, const QString& error, bool) {
-        done(response, error);
-    };
-    if (!publicAccount) {
-        grid0Connect(address, port, host, false, method, path, headers, body, complete);
-        return;
-    }
-
-    grid0Connect(Grid0::publicAccountHost, port, Grid0::publicAccountHost, true, method, path, headers, body,
-                 [=](const Grid0Response& response, const QString& error, bool sent) {
-        if (sent || error.isEmpty()) {
-            done(response, error);
-            return;
-        }
-        grid0Connect(address, port, host, false, method, path, headers, body,
-                     [done, error](const Grid0Response& fallback, const QString& fallbackError, bool) {
-            done(fallback, fallbackError.isEmpty() ? QString() :
-                 error + "\nRaw IP fallback failed. " + fallbackError);
-        });
-    });
+    const bool publicAccount = port == 443 &&
+        (address.compare(Grid0::defaultServer, Qt::CaseInsensitive) == 0 || address == Grid0::legacyServer);
+    if (publicAccount) address = Grid0::defaultServer;
+    grid0Connect(address, port, publicAccount ? Grid0::defaultServer : host, publicAccount,
+                 method, path, headers, body, done);
 }
 
 QVariantMap grid0Player(const QJsonObject& j) {
