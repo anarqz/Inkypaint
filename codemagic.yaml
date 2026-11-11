@@ -2,7 +2,7 @@
 # Copyright 2026 the inkypaint contributors
 #
 # inkypaint's release on Codemagic. Codemagic clones the repository from Forgejo at each build, so it builds the
-# commit that was pushed last. A version tag (v1.2.3, or v1.2.3-beta.1 for a prerelease) builds Linux x86_64 (in
+# commit that was pushed last. A version tag (v1.2.3, or v1.2.3-beta.1 or dev-v1.2.3 for a prerelease) builds Linux x86_64 (in
 # Ubuntu 22.04, for glibc 2.35) and Windows x86_64 (cross-built) on a Linux machine, and publishes them to the
 # Forgejo release of the tag with .circleci/publish-forgejo.py, which keeps only the newest release and the newest
 # prerelease. The same tag builds the macOS arm64 app on a Mac. That workflow waits until the release is published,
@@ -20,6 +20,8 @@ workflows:
         - tag
       tag_patterns:
         - pattern: "v*"
+          include: true
+        - pattern: "dev-*"
           include: true
     environment:
       groups:
@@ -42,7 +44,7 @@ workflows:
         script: |
           set -euo pipefail
           tag="${CM_TAG:?a release builds from a tag}"
-          [[ "$tag" =~ ^v[A-Za-z0-9._-]{1,95}$ ]]
+          [[ "$tag" =~ ^(v|dev-)[A-Za-z0-9._-]{1,90}$ ]]
           git fetch --tags --force origin
           test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$CM_COMMIT"
           python3 tests/tracked_material.py --self-test
@@ -93,6 +95,8 @@ workflows:
       tag_patterns:
         - pattern: "v*"
           include: true
+        - pattern: "dev-*"
+          include: true
     environment:
       xcode: latest
       groups:
@@ -112,7 +116,7 @@ workflows:
         script: |
           set -euo pipefail
           tag="${CM_TAG:?a release builds from a tag}"
-          [[ "$tag" =~ ^v[A-Za-z0-9._-]{1,95}$ ]]
+          [[ "$tag" =~ ^(v|dev-)[A-Za-z0-9._-]{1,90}$ ]]
           git fetch --tags --force origin
           test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$CM_COMMIT"
           python3 tests/tracked_material.py .
@@ -121,8 +125,9 @@ workflows:
           set -euo pipefail
           test "$(uname -m)" = arm64
           ./inkypaint.sh setup
-          # the app's version is the number alone (CFBundleShortVersionString)
-          INKY_VERSION="${CM_TAG#v}" ./inkypaint.sh launcher
+          # the app's version is the number alone (CFBundleShortVersionString): 1.2.3, or 0.0.0 for a dev tag
+          case "$CM_TAG" in v*) version="${CM_TAG#v}" ;; *) version=0.0.0 ;; esac
+          INKY_VERSION="$version" ./inkypaint.sh launcher
           app=build/launcher/inkypaint.app
           xattr -cr "$app"
           mkdir -p release/macos
