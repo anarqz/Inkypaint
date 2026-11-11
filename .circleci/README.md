@@ -35,7 +35,9 @@ exist on Forgejo so a manual run cannot create another automatic trigger.
 
 The publish job waits for all three build jobs. It uploads the Linux tarball,
 Windows ZIP and installer, macOS app ZIP, and `SHA256SUMS` to a draft, checks the attachment
-list, then publishes it. Rerun the failed publish job to resume an interrupted
+list, then publishes it. After that it deletes every older
+published release on Forgejo, keeping only the newest release and the newest
+prerelease. Git tags and drafts stay. Rerun the failed publish job to resume an interrupted
 draft. A published release with identical files is a no-op. Use a new tag to
 publish differing files. Existing macOS assets are preserved.
 

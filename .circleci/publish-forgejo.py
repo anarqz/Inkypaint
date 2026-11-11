@@ -189,6 +189,24 @@ def publish(forge, tag, commit, workspace, must_exist=False):
     print(f"Published {tag} with {len(files)} attachments")
 
 
+def prune(forge):
+    """Keep the newest release and the newest prerelease, and delete the other published releases with their
+    attachments. Drafts and git tags stay."""
+    releases, page = [], 1
+    while True:
+        batch = forge.api(f"/releases?limit=50&page={page}") or []
+        releases += batch
+        if len(batch) < 50:
+            break
+        page += 1
+    published = sorted((r for r in releases if not r["draft"]), key=lambda r: r["created_at"], reverse=True)
+    keep = {next((r["id"] for r in published if r["prerelease"] == pre), None) for pre in (False, True)}
+    for release in published:
+        if release["id"] not in keep:
+            forge.api(f"/releases/{release['id']}", "DELETE")
+            print(f"Deleted the old release {release['tag_name']}")
+
+
 def main():
     tag = os.environ["INKY_VERSION"]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -201,6 +219,7 @@ def main():
     )))
     publish(forge, tag, commit, Path(sys.argv[1]),
             must_exist=bool(os.environ.get("CIRCLE_TAG")) or tag.startswith("v"))
+    prune(forge)
 
 
 if __name__ == "__main__":
