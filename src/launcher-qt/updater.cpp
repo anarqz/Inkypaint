@@ -100,17 +100,28 @@ QString swapScript(bool windows, qint64 pid, const QString& installDir, const QS
         // Windows won't rename a folder that holds a running program, so the move itself waits for the launcher to end
         auto n = [](const QString& p) { return QDir::toNativeSeparators(p); };
         QString inst = n(installDir), staged = n(stagedDir), old = inst + ".old";
+        // Each move is checked: cmd's move puts a folder inside the target when the target exists, so a leftover
+        // .old or a failed first move must stop the swap instead of nesting one install inside the other. The script
+        // runs from its own folder, so its working directory does not hold the install folder open. swap.log says
+        // which step stopped.
         return QString("@echo off\r\n"
+                       "cd /d \"%~dp0\"\r\n"
+                       "echo swap %2 > swap.log\r\n"
                        "set tries=0\r\n"
                        "rmdir /s /q \"%1\" 2>nul\r\n"
+                       "if exist \"%1\" (echo %1 could not be removed >> swap.log & exit /b 1)\r\n"
                        ":retry\r\n"
                        "move \"%2\" \"%1\" >nul 2>&1 && goto moved\r\n"
                        "set /a tries+=1\r\n"
-                       "if %tries% GEQ 90 exit /b 1\r\n"
+                       "if %tries% GEQ 90 (echo the install folder stayed in use >> swap.log & exit /b 1)\r\n"
                        "timeout /t 1 /nobreak >nul\r\n"
                        "goto retry\r\n"
                        ":moved\r\n"
-                       "move \"%3\" \"%2\" >nul 2>&1 || (move \"%1\" \"%2\" >nul & exit /b 1)\r\n"
+                       "if exist \"%2\" (echo the install folder did not move >> swap.log & exit /b 1)\r\n"
+                       "if not exist \"%1\\%4\" (echo the old install is not at %1 >> swap.log & exit /b 1)\r\n"
+                       "move \"%3\" \"%2\" >nul 2>&1 || (echo the update could not move >> swap.log & move \"%1\" \"%2\" >nul & exit /b 1)\r\n"
+                       "if not exist \"%2\\%4\" (echo the update is not at %2, restoring >> swap.log & rmdir /s /q \"%2\" & move \"%1\" \"%2\" >nul & exit /b 1)\r\n"
+                       "echo done >> swap.log\r\n"
                        "start \"\" \"%2\\%4\"\r\n"
                        "rmdir /s /q \"%1\" 2>nul\r\n")
             .arg(old, inst, staged, exeName);
@@ -438,8 +449,8 @@ void Updater::swapAndQuit(const QString& stagedDir) {
                 .toUtf8());
     f.close();
     f.setPermissions(f.permissions() | QFileDevice::ExeOwner);
-    bool ok = windows ? QProcess::startDetached("cmd.exe", {"/c", QDir::toNativeSeparators(script)})
-                      : QProcess::startDetached("/bin/sh", {script});
+    bool ok = windows ? QProcess::startDetached("cmd.exe", {"/c", QDir::toNativeSeparators(script)}, workDir())
+                      : QProcess::startDetached("/bin/sh", {script}, workDir());
     if (!ok) return fail("Couldn't start the update.");
     QCoreApplication::quit();
 }
