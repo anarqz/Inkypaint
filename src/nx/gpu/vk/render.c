@@ -2321,32 +2321,6 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
     if (!set) return VK_NULL_HANDLE;
     g_vk_dset_new++;
     *e = (DescSetEntry){hash[0], hash[1], frame, set};
-    { /* TEMP: would the set be reused if buffer offsets were dynamic? (uniform only, and uniform + storage) */
-        static struct { u64 h, frame; } dyn[2][1u << 14];
-        static u64 hits[2], ubo_writes, n_new;
-        for (int kind = 0; kind < 2; kind++) {
-            size_t k = 1;
-            for (u32 i = 0; i < d->n; i++) {
-                const VkWriteDescriptorSet* w = &d->w[i];
-                k += 2;
-                for (u32 j = 0; j < w->descriptorCount; j++, k += 3)
-                    if (w->pBufferInfo && (w->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || kind))
-                        key[k + 1] = 0;
-            }
-            u64 h2[2];
-            vk_hash128(key, words * sizeof *key, h2);
-            u32 b = (u32)(h2[0] >> 50);
-            if (dyn[kind][b].frame == frame && dyn[kind][b].h == h2[1]) hits[kind]++;
-            dyn[kind][b].h = h2[1];
-            dyn[kind][b].frame = frame;
-        }
-        for (u32 i = 0; i < d->n; i++) ubo_writes += d->w[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        if (!(++n_new % 200000))
-            LOG("vulkan: TEMP %llu sets made: %llu would be reused with dynamic uniform offsets, %llu with dynamic "
-                "uniform and storage offsets; %.2f uniform buffers a set\n",
-                (unsigned long long)n_new, (unsigned long long)hits[0], (unsigned long long)hits[1],
-                (double)ubo_writes / (double)n_new);
-    }
     return set;
 }
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
