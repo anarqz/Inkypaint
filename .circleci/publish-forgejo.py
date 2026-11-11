@@ -37,6 +37,7 @@ class Forgejo:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
             raise ValueError("invalid Forgejo credential")
         self.origin = origin.rstrip("/")
+        self.web = f"{self.origin}/{owner}/{repo}"
         self.endpoint = f"{self.origin}/api/v1/repos/{owner}/{repo}"
         self.token = token
         self.client = urllib.request.build_opener(NoRedirect())
@@ -106,8 +107,11 @@ def assets_by_name(release):
     return result
 
 
-def release_notes(tag, commit):
-    notes = Path(".github/release-notes.md").read_text().replace("@VERSION@", tag)
+def release_notes(tag, commit, web):
+    """The release text and the full changes file. The text has one line for each commit of this repository since
+    the last release (the first parent only, so a merge of upstream is one line). The file has every commit with its
+    whole message, the commits of upstream too."""
+    notes = Path(".github/release-notes.md").read_text().replace("@VERSION@", tag).rstrip()
     tags = subprocess.check_output(
         ["git", "tag", "--list", "v*", "--sort=-version:refname"], text=True,
     ).splitlines()
@@ -120,7 +124,15 @@ def release_notes(tag, commit):
     changes = "\n".join(line for line in log.splitlines()
                         if not re.match(r"^ *(Co-Authored-By|Claude-Session):", line, re.I))
     heading = f"Every commit since {previous}:\n\n" if previous else ""
-    return f"{notes.rstrip()}\n\n## What changed\n\n{heading}{changes}\n"
+    full = f"{notes}\n\n## What changed\n\n{heading}{changes}\n"
+    lines = subprocess.check_output(
+        ["git", "log", "--reverse", "--first-parent", f"--format=- %s ([%h]({web}/commit/%H))", *revision],
+        text=True,
+    ).rstrip()
+    where = f"[{previous}...{tag}]({web}/compare/{previous}...{tag})" if previous else f"[the commits]({web}/commits/tag/{tag})"
+    short = (f"{notes}\n\n## What changed\n\n{lines}\n\nThe full message of every commit, upstream's included, is in "
+             f"**CHANGES-{tag}.md** below, and on Forgejo: {where}.\n")
+    return short, full
 
 
 def publish(forge, tag, commit, workspace, must_exist=False):
@@ -130,6 +142,10 @@ def publish(forge, tag, commit, workspace, must_exist=False):
         workspace / "windows" / f"inkypaint-{tag}-windows-x86_64-setup.exe",
         workspace / "macos" / f"inkypaint-{tag}-macos-arm64.zip",
     ]
+    short, full = release_notes(tag, commit, forge.web)
+    changes = workspace / f"CHANGES-{tag}.md"
+    changes.write_text(full)
+    files.append(changes)
     hashes = {}
     for file in files:
         if not file.is_file() or file.stat().st_size == 0:
@@ -141,10 +157,9 @@ def publish(forge, tag, commit, workspace, must_exist=False):
     path = "/releases/tags/" + urllib.parse.quote(tag, safe="")
     release = forge.api(path, missing=True)
     if release is None:
-        notes = release_notes(tag, commit)
         release = forge.api("/releases", "POST", {
             "tag_name": tag, "target_commitish": commit, "name": f"inkypaint {tag}",
-            "body": notes, "draft": True, "prerelease": "-" in tag,
+            "body": short, "draft": True, "prerelease": "-" in tag,
         })
     release_id = release["id"]
     if type(release_id) is not int or release_id <= 0 or release["tag_name"] != tag:
