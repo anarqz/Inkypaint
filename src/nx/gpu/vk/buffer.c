@@ -731,6 +731,13 @@ static void rebase_bytes(const Rebase* r, u64 at, u64 from, u64 n) {
         memcpy(&a, res + k, 8);
         memcpy(&b, org + k, 8);
         if (a == b) continue;
+        /* A result repeats the bytes it read, but where it differs it mostly differs in all eight of a word (a
+           storage buffer holds what the program wrote). Then the word goes in whole: no read of the bytes it
+           replaces, no mask */
+        if (a == ~b) {
+            memcpy(dst + k, &a, 8);
+            continue;
+        }
         memcpy(&d, dst + k, 8);
         m = a ^ b; /* the low bit of each byte becomes the OR of its byte's bits, then the byte becomes 0 or 0xFF */
         m |= m >> 4;
