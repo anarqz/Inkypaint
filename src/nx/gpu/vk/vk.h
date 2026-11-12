@@ -1098,6 +1098,12 @@ void vk_rt_reload(u64 gva);
    target parked or taken back), so what was found there can be kept until it changes */
 extern u32 g_vk_surf_epoch;
 u32 vk_surf_epoch_at(u64 gva); /* the same, for the surfaces of gva's bucket of the table only */
+/* The watched ranges (RENDERER_WATCHES of them, the texel readback cache's slots, nvn_copy.c): vk_watch_set gives one
+   a range, and every write, parking, taking or freeing of a surface over it raises its count, which vk_watch_stamp
+   answers without a lock. The copy of a readback overlays the targets over its source (owned.c vk_rt_overlay), so its
+   result follows their pixels: a cache of the bytes it read asks the watch before it answers */
+void vk_watch_set(int id, u64 gva, u64 size);
+u64 vk_watch_stamp(int id);
 Surf* vk_surf_first(u64 gva);
 void vk_surf_add(Surf* s); /* a texture, into the table and the textures' recency list */
 /* s used now: last_used is this present, and it moves to the recent end of its list */
@@ -1830,6 +1836,9 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
 /* 1 if [host, host+len) was written since the write-tracking clock read `since`, 0 if not, -1 when write tracking
    can't tell (no host pointer, or not available): then check the contents */
 int vk_written_since(const u8* host, u64 len, u32 since);
+/* the same, for guest memory [gva, gva + len): its host bytes in the runs the GPU's page table maps there. -1 as
+   vk_written_since */
+int vk_written_since_gva(u64 gva, u64 len, u32 since);
 /* fn(user, at, n) for each run of [host, host + len) on pages written after since, at the range's byte offset at: for
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user);

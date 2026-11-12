@@ -20,6 +20,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/resource_stats.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/renderer.h"
 #include "nx/gpu/texture/astc_bc.h"
 #include "nx/gpu/texture/blocklinear.h"
 #include "nx/memory/own.h"
@@ -364,6 +365,32 @@ VkImageView vk_rt_attachment(Surf* s, int srgb_write) {
 }
 
 Surf* vk_surf_first(u64 gva) { return g_surfh[hkey(gva)]; }
+/* ---- the watched ranges */
+/* The texel readback cache (nvn_copy.c) names a few ranges, one a slot. Every write of a surface over one, and every
+   surface that parks, comes back or goes there, raises its count: the copy of a readback overlays the targets over its
+   source (owned.c vk_rt_overlay), so what it reads follows their pixels. The check is a load (vk_watch_stamp), with no
+   vk_lock, which the GPU thread holds while it records a frame */
+static struct {
+    u64 gva, size, seq;
+} g_watch[RENDERER_WATCHES];
+static int watch_over(u64 a, u64 n, u64 b, u64 m) { return n && m && a < b + m && b < a + n; }
+/* the watched ranges over [gva, gva + size) changed. With vk_lock held, as every surface's write and table change is */
+static void watch_bump(u64 gva, u64 size) {
+    for (int i = 0; i < RENDERER_WATCHES; i++)
+        if (g_watch[i].size && watch_over(g_watch[i].gva, g_watch[i].size, gva, size))
+            __atomic_add_fetch(&g_watch[i].seq, 1, __ATOMIC_RELEASE);
+}
+void vk_watch_set(int id, u64 gva, u64 size) {
+    if (id < 0 || id >= RENDERER_WATCHES) return;
+    vk_lock();
+    g_watch[id].gva = gva;
+    g_watch[id].size = size;
+    __atomic_add_fetch(&g_watch[id].seq, 1, __ATOMIC_RELEASE);
+    vk_unlock();
+}
+u64 vk_watch_stamp(int id) {
+    return id >= 0 && id < RENDERER_WATCHES ? __atomic_load_n(&g_watch[id].seq, __ATOMIC_ACQUIRE) : 0;
+}
 void vk_surf_add(Surf* s) {
     u32 k = hkey(s->gva);
     s->next = g_surfh[k];
@@ -570,6 +597,7 @@ static void take_changed(Surf* s) {
 }
 void vk_surf_wrote(Surf* s) {
     take_changed(s);
+    watch_bump(s->gva, vk_surf_guest_size(s));
     s->wgen = vk_surf_gen();
     s->wseq = ++g_wseq;
 }
@@ -1755,9 +1783,11 @@ static Surf* rt_create_(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth, u32
             s->gva = gva | 1ull << 63;
             g_take_gen++;
             g_parked++;
+            watch_bump(s->gva, vk_surf_guest_size(s));
             surf_changed(gva);
         }
     if (parked) {
+        watch_bump(parked->gva, vk_surf_guest_size(parked));
         parked->gva = gva;
         g_take_gen++;
         rtx_add(parked);

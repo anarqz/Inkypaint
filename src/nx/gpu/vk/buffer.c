@@ -2318,7 +2318,6 @@ int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off) {
 }
 
 static int range_owned(u64 gva, u64 len);
-static int written_since_gva(u64 gva, u64 len, u32 since);
 /* Keep an owned input on the GPU. Only the baseline needed to merge later CPU edits
    is copied to host-cached staging, asynchronously with the draw. */
 static int writable_owned(GfxOut* o, u64 gva, u32 len, VkBuffer buf, u64 off) {
@@ -2656,7 +2655,7 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
     if (!pending && !back) gmem_need(gva, len);
     if (!pending && !back && keep_new(gva, len, bind_align, buf, off)) return 1;
     int owned = !pending && range_owned(gva, len);
-    if (owned) (void)written_since_gva(gva, len, 0); /* establish the CPU-write baseline before the GPU copy */
+    if (owned) (void)vk_written_since_gva(gva, len, 0); /* establish the CPU-write baseline before the GPU copy */
     o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), logged ? 0 : len);
     if (!o) return 0;
     o->back = back;
@@ -3249,7 +3248,7 @@ static const u8* entry_host(Vb* e, u64 gva, u64 len) {
 /* vk_written_since by GPU address, run by run of the host memory behind it: a range the GPU maps from several pieces
    of guest memory (a buffer of several memory handles) has no one host pointer, and had no answer, so it was hashed
    whole at every check. In one game's matches that was 140 GB every 600 frames, nearly all of its GPU thread */
-static int written_since_gva(u64 gva, u64 len, u32 since) {
+int vk_written_since_gva(u64 gva, u64 len, u32 since) {
     int any = 0;
     for (u64 o = 0; o < len;) {
         u64 cpu = 0, n = gmmu_run(gva + o, len - o, &cpu);
@@ -3432,7 +3431,7 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
            (mem_pool_any), and what a copy lands in keeps a stale byte for good */
         int tracked = e->own && !(strict == 2 && pool_pages(gva, len));
         const u8* host = tracked ? entry_host(e, gva, len) : NULL;
-        int w = !tracked ? -1 : host ? vk_written_since(host, len, e->wseen) : written_since_gva(gva, len, e->wseen);
+        int w = !tracked ? -1 : host ? vk_written_since(host, len, e->wseen) : vk_written_since_gva(gva, len, e->wseen);
         if (w == 1 && host && len >= PATCH_MIN) { /* the written pages, not the whole range again */
             u32 wnow = vk_ww_now();
             if (patch_own(i, host, e->wseen)) {

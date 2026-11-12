@@ -367,6 +367,12 @@ void gpu_set_write_watch(void (*fn)(u64 cpu, u64 n));
 u64 gpu_mem_generation(void);   /* the last generation fully published */
 void gpu_mem_written_all(void); /* a save state's load: every page written, after anything asked before */
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz); /* a GPU-side write after since touched [a, a + sz) */
+/* the same by GPU address alone, without the guest memory behind it (the CPU's writes of its pages): the GPU pages'
+   table answers over whole 16 MB leaves when it can, and the texel readback cache checks this often (memstamp.c) */
+int gpu_mem_gpu_written_since(u64 since, u64 a, u64 sz);
+/* the same by guest CPU address: a write of an engine that names CPU bytes (gpu_mem_written_cpu, VIC's pictures),
+   and every GPU write's page of guest memory (gpu_mem_written stamps both) */
+int gpu_mem_cpu_written_since(u64 since, u64 cpu, u64 sz);
 /* fn(ctx, at, n) for each run of [a, a + sz) on the GPU pages a GPU-side write after since touched, in order: what
    gpu_mem_dirty_since finds by GPU address (not its SNX_ALIAS_CHECK answers) */
 void gpu_mem_dirty_runs(u64 since, u64 a, u64 sz, void (*fn)(void* ctx, u64 at, u64 n), void* ctx);
@@ -382,8 +388,17 @@ void gpu_submit(const void* entries, u32 n, u32 channel, u32 incs, u32 wait_id, 
    chans[0..nchans) (n at most 4) are done. Other channels' jobs, queued before or after it, don't hold it back */
 void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans);
 void gpu_call_early(void (*fn)(void*), void* arg); /* gpu_call ahead of the queued jobs and calls (gpu.c) */
+/* the same for a call that writes guest memory [gva, gva + size): until it returns, a reader of that range that a
+   cache answers must not skip it (gpu_early_write_blocks), and gva 0 with size ~0 blocks every range */
+void gpu_call_early_write(void (*fn)(void*), void* arg, u64 gva, u64 size);
 /* on the GPU thread, inside a call's long stream: the early calls queued, run now (gpu.c) */
 void gpu_run_early(void);
+/* 1 when an early call that writes [gva, gva + size) is queued or running: a copy of that range made now would run
+   after it, so a cache of the range's bytes must not answer with bytes from before it (nvn_copy.c) */
+int gpu_early_write_blocks(u64 gva, u64 size);
+/* how many ranges the early writes hold now, and how many slots the table has: a game that writes a batch of texels
+   before it reads them sizes it (nvn_copy.c's report) */
+u32 gpu_early_writes_held(u32* cap);
 /* Cooperative calls return 0 while waiting and 1 when complete. A lane's calls stay ordered; other lanes and
    ordinary calls can run while it waits. The callback owns its resume cursor. Lane is in [0,63]. */
 void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane);

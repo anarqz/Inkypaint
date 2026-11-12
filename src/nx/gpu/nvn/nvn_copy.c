@@ -655,6 +655,32 @@ static int texel_copy(u64 t, u64 v, u64 region, i64 row, i64 image, TexelCopy* x
     *span = slice * (depth - 1) + last_slice;
     return 1;
 }
+/* the texture's whole storage in guest memory: a copy reads a part of it, and the storage is what a write changes */
+static int texel_storage(const NvnTexture* t, u64* base, u64* cpu, u64* size) {
+    NvnTexLayout l;
+    u64 at = 0;
+    if (t->magic != NVN_MAGIC('T', 'E', 'X', 0) || !t->gpu) return 0;
+    nvn_tex_layout(&t->d, &l);
+    if (!l.size) return 0;
+    /* the CPU bytes of the storage: one run of the GPU's page table, so that one CPU range is the range the read
+       touches (a sparse texture's tiles lie where their pages map them) */
+    if (gmmu_run(t->gpu, l.size, &at) != l.size || !at) return 0;
+    *base = t->gpu;
+    *cpu = at;
+    *size = l.size;
+    return 1;
+}
+/* the GPU range the texture's storage covers, whether or not the CPU's pages of it are one run: a texel write holds
+   the bytes it changes in guest memory, and a read only needs the GPU's side of that range (texel_storage) */
+static int texel_gpu_range(const NvnTexture* t, u64* base, u64* size) {
+    NvnTexLayout l;
+    if (t->magic != NVN_MAGIC('T', 'E', 'X', 0) || !t->gpu) return 0;
+    nvn_tex_layout(&t->d, &l);
+    if (!l.size) return 0;
+    *base = t->gpu;
+    *size = l.size;
+    return 1;
+}
 /* A texel write in flight to the GPU thread: one block, the copy and the source's bytes as they were when the game
    wrote. Its size is the game's (a whole texture's upload), and how many are in flight at once is how far the GPU
    thread is behind, so it is the heap's, not a pool's */
@@ -675,6 +701,18 @@ void nvn_write_texels(u64 t, u64 v, u64 region, u64 src, i64 row, i64 image) {
                   (unsigned long long)t, x.t.d.format, x.r.r.width, x.r.r.height);
         return;
     }
+    u64 base = 0, cpu, storage = 0;
+    if (!texel_storage(&x.t, &base, &cpu, &storage)) {
+        /* a storage the CPU's page table doesn't map in one run: the readback cache needs the CPU side, but its GPU
+           range is all a read's gate compares. Without it the write would hold every GPU range (a texture whose
+           pages the table splits one held every readback of the frame back from the cache) */
+        cpu = 0;
+        __atomic_add_fetch(&g_nvn.copy.write_whole, 1, __ATOMIC_RELAXED);
+        if (!texel_gpu_range(&x.t, &base, &storage)) { /* no storage to name at all: every read waits for the copy */
+            base = 0;
+            storage = ~0ull;
+        }
+    }
     TexelWrite* w = span <= SIZE_MAX - sizeof *w ? (TexelWrite*)malloc(sizeof *w + (size_t)span) : NULL;
     if (!w) fatal("nvn: out of memory for a texel write's %llu bytes", (unsigned long long)span);
     w->c = x;
@@ -684,7 +722,7 @@ void nvn_write_texels(u64 t, u64 v, u64 region, u64 src, i64 row, i64 image) {
         LOG("nvn: texel writes %llu, texture %llx region (%d,%d,%d) %dx%d, %llu bytes\n",
             (unsigned long long)calls, (unsigned long long)t, x.r.r.xoffset, x.r.r.yoffset,
             x.r.r.zoffset, x.r.r.width, x.r.r.height, (unsigned long long)span);
-    gpu_call_early(texel_write, w);
+    gpu_call_early_write(texel_write, w, base, storage);
 }
 
 void nvn_copy_early(void) {
@@ -699,6 +737,10 @@ typedef struct {
     TexelCopy c; /* the destination at c.r.buffer, guest memory [dst, dst + span) */
     u64 dst, span;
     u32 syncpt;
+    u64 base, cpu, storage; /* the texture's storage (GPU and CPU addresses), when the read's bytes are kept (0: not) */
+    int slot;          /* the cache slot the bytes go to, -1 when the read isn't kept */
+    int stamp_ok;      /* the GPU thread took stamp in the copy's place in the stream */
+    RendererMemStamp stamp;
 } TexelRead;
 /* whether all of guest memory [a, a + size) is GPU-owned, trapped until the CPU touches it */
 static int dst_owned(u64 a, u64 size) {
@@ -713,7 +755,10 @@ static int dst_owned(u64 a, u64 size) {
     return at == a + size;
 }
 static void texel_read(void* arg) {
-    const TexelRead* r = (const TexelRead*)arg;
+    TexelRead* r = (TexelRead*)arg;
+    /* the texture's storage as the stream has it here, before the copy: what the kept bytes stand for */
+    if (r->slot >= 0 && g_renderer->mem_stamp)
+        r->stamp_ok = g_renderer->mem_stamp(r->slot, r->base, r->cpu, r->storage, &r->stamp);
     copy_buffer_texture(&r->c.r, &r->c.t, 0, r->c.stride, NULL);
     if (g_nvn.copy.in_stream) {
         /* Inside a submission, whose stream holds its releases until it stops (release.c): a release of its own
@@ -760,15 +805,203 @@ static int dst_writable(u64 a, u64 size) {
     }
     return 1;
 }
+/* ---- the reads' cache */
+/* A readback's copy lands the texture's bytes in the game's destination through the GPU thread's stream, 300 us a
+   call, mostly the round trip. The game reads the same region again and again with nothing written between. An entry
+   is one read's destination bytes with the stamp of the texture's storage that the GPU thread took in the copy's
+   place in the stream (Renderer.mem_stamp): a read is the entry's when nothing wrote the storage since, and the
+   destination gets the bytes from host memory instead of through the GPU (docs/TODO-INKYPAINT.md) */
+#define READ_CACHE 24
+#define READ_CACHE_MOST 4096 /* the most bytes one entry keeps: a read of a big region changes each frame and never hits, so it is not cached */
+typedef struct {
+    int used;            /* a slot in use: the key and the stamp are set */
+    int busy;            /* a copy of its watch's read is in flight: its key and stamp aren't yet the new read's */
+    u64 texture;         /* the texture object */
+    u64 base, cpu, storage; /* the texture's storage in guest memory, at its GPU and CPU addresses */
+    NvnView vd;          /* the view's fields, when view isn't 0 */
+    NVNcopyRegion r;     /* the region, as copy_region lays it out */
+    i64 row, image;      /* the copy's row and image strides */
+    u64 span;            /* the read's bytes */
+    NvnTexDesc d;        /* the texture's description, and its initialization's serial: the same object reused with
+                            another description is another texture */
+    u64 serial;
+    u32 flags;           /* the copy's flags */
+    RendererMemStamp stamp;
+    u64 seen;            /* when it was last used, as the cache's count */
+    u64 cap;             /* bytes of the buffer */
+    u8* bytes;           /* the read's destination at span bytes */
+} ReadEntry;
+/* the parts of a read that its bytes depend on: the same texture, view, region and layout give the same bytes,
+   wherever they go */
+typedef struct {
+    u64 texture, base, cpu, storage, span, serial;
+    NvnTexDesc d;
+    NvnView vd;
+    NVNcopyRegion r;
+    i64 row, image;
+    u32 flags;
+} ReadKey;
+static struct {
+    PMutex lock;
+    u64 count, tried, hits, miss[4], lvl[7];
+    ReadEntry e[READ_CACHE];
+} g_rc = {.lock = PMUTEX_INIT};
+static void read_key(const TexelCopy* c, u64 t, u64 v, u64 base, u64 cpu, u64 storage, u64 span, ReadKey* k) {
+    memset(k, 0, sizeof *k);
+    k->texture = t;
+    k->base = base;
+    k->cpu = cpu;
+    k->storage = storage;
+    k->span = span;
+    k->r = copy_region(&c->t, &c->r.r);
+    k->row = c->stride[0];
+    k->image = c->stride[1];
+    k->d = c->t.d;
+    k->serial = c->t.serial;
+    k->flags = (u32)c->r.flags;
+    if (v) k->vd = c->r.view;
+}
+static int read_key_same(const ReadEntry* e, const ReadKey* k) {
+    if (e->texture != k->texture || e->base != k->base || e->storage != k->storage ||
+        e->cpu != k->cpu || e->span != k->span || e->row != k->row || e->image != k->image || e->flags != k->flags ||
+        e->serial != k->serial ||
+        memcmp(&e->d, &k->d, sizeof e->d) != 0 || memcmp(&e->r, &k->r, sizeof e->r) != 0)
+        return 0;
+    return memcmp(&e->vd, &k->vd, sizeof e->vd) == 0;
+}
+/* The read's bytes from the cache, into the game's destination: 1 when an entry is the read's and nothing wrote the
+   texture's storage since its stamp. 0 to make the copy on the GPU, with a slot reserved for its bytes (-1: none) */
+static int read_begin(const ReadKey* k, u64 dst, u64 span, int* slot) {
+    int hit = 0, same, match = -1;
+    *slot = -1;
+    pm_lock(&g_rc.lock);
+    for (int i = 0; i < READ_CACHE; i++) {
+        ReadEntry* e = &g_rc.e[i];
+        if (!e->used || e->busy || !read_key_same(e, k)) continue;
+        e->seen = ++g_rc.count;
+        match = i; /* its bytes are the read's, but not what the storage holds now: its slot takes the copy's */
+        same = g_renderer->mem_stamp_same ? g_renderer->mem_stamp_same(i, k->base, k->cpu, k->storage, &e->stamp) : 2;
+        if (same)
+            __atomic_add_fetch(&g_rc.miss[same & 3], 1, __ATOMIC_RELAXED); /* the log's misses, by what changed */
+        else {
+            own_acquire(dst, span); /* an older read's GPU copy holds these pages: land them first */
+            memcpy(GP(dst), e->bytes, (size_t)span);
+            hit = 1;
+        }
+        break;
+    }
+    if (!hit) {
+        /* the slot the copy's bytes go to, reserved while it runs: the watch it names is this slot's. The read's own
+           stale entry keeps it; else a free or the oldest one */
+        int i, free_slot = match, oldest = -1; /* a matching entry was not busy: the loop skipped those */
+        for (i = 0; free_slot < 0 && i < READ_CACHE; i++) {
+            ReadEntry* e = &g_rc.e[i];
+            if (e->busy) continue;
+            if (!e->used) {
+                free_slot = i;
+                break;
+            }
+            if (oldest < 0 || e->seen < g_rc.e[oldest].seen) oldest = i;
+        }
+        if (free_slot < 0) free_slot = oldest;
+        if (free_slot >= 0) {
+            g_rc.e[free_slot].busy = 1;
+            *slot = free_slot;
+        }
+    }
+    pm_unlock(&g_rc.lock);
+    return hit;
+}
+/* how far the best of the entries agrees with the read's key: the field that keeps it from matching (the log's
+   levels) */
+static int read_level(const ReadEntry* e, const ReadKey* k) {
+    if (e->texture != k->texture) return 0;
+    if (e->base != k->base || e->storage != k->storage) return 1;
+    if (memcmp(&e->d, &k->d, sizeof e->d) != 0) return 2;
+    if (e->serial != k->serial) return 3;
+    if (memcmp(&e->vd, &k->vd, sizeof e->vd) != 0) return 4;
+    if (e->cpu != k->cpu || e->row != k->row || e->image != k->image || e->span != k->span ||
+        e->flags != k->flags || memcmp(&e->r, &k->r, sizeof e->r) != 0)
+        return 5;
+    return 6;
+}
+static void read_levels(const ReadKey* k) {
+    int best = 0;
+    pm_lock(&g_rc.lock);
+    for (int i = 0; i < READ_CACHE; i++)
+        if (g_rc.e[i].used) {
+            int l = read_level(&g_rc.e[i], k);
+            if (l > best) best = l;
+        }
+    __atomic_add_fetch(&g_rc.lvl[best], 1, __ATOMIC_RELAXED);
+    pm_unlock(&g_rc.lock);
+}
+/* the read's destination bytes kept in its slot, with the stamp the GPU thread took of the storage */
+static void read_keep(int slot, const ReadKey* k, u64 dst, u64 span, const RendererMemStamp* st) {
+    ReadEntry* e;
+    own_acquire(dst, span); /* the copy made the destination GPU-owned: land it, then read it */
+    pm_lock(&g_rc.lock);
+    e = &g_rc.e[slot];
+    if (e->cap < span) {
+        u8* p = (u8*)realloc(e->bytes, (size_t)span);
+        if (!p) { /* the entry keeps what it had: the read goes through the GPU again next time */
+            e->used = 0;
+            e->busy = 0;
+            pm_unlock(&g_rc.lock);
+            return;
+        }
+        e->bytes = p;
+        e->cap = span;
+    }
+    e->used = 1;
+    e->busy = 0;
+    e->texture = k->texture;
+    e->base = k->base;
+    e->cpu = k->cpu;
+    e->storage = k->storage;
+    e->vd = k->vd;
+    e->r = k->r;
+    e->row = k->row;
+    e->image = k->image;
+    e->span = span;
+    e->d = k->d;
+    e->serial = k->serial;
+    e->flags = k->flags;
+    e->stamp = *st;
+    e->seen = ++g_rc.count;
+    memcpy(e->bytes, GP(dst), (size_t)span);
+    pm_unlock(&g_rc.lock);
+}
+
 void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
     u64 started = plat_ns();
     TexelRead r;
-    u64 span;
+    ReadKey key;
+    u64 span, base = 0, cpu = 0, storage = 0;
+    int keep, slot = -1;
     if (!texel_copy(t, v, region, row, image, &r.c, &span)) {
         LOG_LIMIT(4, "nvn: a texel read from texture %llx (format %#x) the runtime can't lay out\n",
                   (unsigned long long)t, r.c.t.d.format);
         return;
     }
+    /* The cache, when a copy of the GPU's early calls isn't pending (gpu_early_writes_idle): a texel write made before
+       this read lands before a copy of it would, and before these bytes */
+    keep = span && span <= READ_CACHE_MOST && texel_storage(&r.c.t, &base, &cpu, &storage) && dst_writable(dst, span);
+    if (keep) {
+        read_key(&r.c, t, v, base, cpu, storage, span, &key);
+        __atomic_add_fetch(&g_rc.tried, 1, __ATOMIC_RELAXED);
+        read_levels(&key);
+        if (gpu_early_write_blocks(base, storage)) __atomic_add_fetch(&g_nvn.copy.read_gate, 1, __ATOMIC_RELAXED);
+        else if (read_begin(&key, dst, span, &slot)) {
+            __atomic_add_fetch(&g_rc.hits, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    r.base = base;
+    r.cpu = cpu;
+    r.storage = keep ? storage : 0;
+    r.slot = slot;
+    r.stamp_ok = 0;
     /* the destination, mapped in the GPU's page table while the copy runs: the GPU writes it, and the CPU's read of
        it lands what the GPU wrote (a readback of host-cached memory the GPU copied into, gpu/vk/owned.c) */
     u64 first = dst & ~0xfffull;
@@ -776,25 +1009,25 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
         fatal("nvn: a texel readback's destination span overflows the guest address space");
     u64 size = (dst + span - first + 0xfff) & ~0xfffull;
     pm_lock(&g_read_maps.lock);
-    u32 slot = 0;
-    while (slot < READ_MAPS && !(g_read_maps.va[slot] && g_read_maps.first[slot] == first && g_read_maps.size[slot] == size))
-        slot++;
-    if (slot < READ_MAPS && !dst_writable(first, size)) { /* the game has unmapped it since: map it afresh when it is back */
-        gmmu_space_free(g_read_maps.va[slot], g_read_maps.size[slot]);
-        g_read_maps.va[slot] = 0;
-        slot = READ_MAPS;
+    u32 map = 0;
+    while (map < READ_MAPS && !(g_read_maps.va[map] && g_read_maps.first[map] == first && g_read_maps.size[map] == size))
+        map++;
+    if (map < READ_MAPS && !dst_writable(first, size)) { /* the game has unmapped it since: map it afresh when it is back */
+        gmmu_space_free(g_read_maps.va[map], g_read_maps.size[map]);
+        g_read_maps.va[map] = 0;
+        map = READ_MAPS;
     }
-    if (slot == READ_MAPS) {
-        slot = g_read_maps.next++ % READ_MAPS;
-        if (g_read_maps.va[slot]) gmmu_space_free(g_read_maps.va[slot], g_read_maps.size[slot]);
-        g_read_maps.va[slot] = gmmu_space_alloc(size, 0x1000);
-        if (!g_read_maps.va[slot])
+    if (map == READ_MAPS) {
+        map = g_read_maps.next++ % READ_MAPS;
+        if (g_read_maps.va[map]) gmmu_space_free(g_read_maps.va[map], g_read_maps.size[map]);
+        g_read_maps.va[map] = gmmu_space_alloc(size, 0x1000);
+        if (!g_read_maps.va[map])
             fatal("nvn: no GPU address space left for a texel read of %llu bytes", (unsigned long long)span);
-        gmmu_space_map(g_read_maps.va[slot], first, size);
-        g_read_maps.first[slot] = first;
-        g_read_maps.size[slot] = size;
+        gmmu_space_map(g_read_maps.va[map], first, size);
+        g_read_maps.first[map] = first;
+        g_read_maps.size[map] = size;
     }
-    u64 va = g_read_maps.va[slot];
+    u64 va = g_read_maps.va[map];
     r.c.r.buffer = va + (dst - first);
     u64 mapped = plat_ns();
     pm_lock(&g_nvn.copy.read_lock);
@@ -810,6 +1043,13 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
     u64 waited = plat_ns() - wait_started;
     pm_unlock(&g_read_maps.lock);
     u64 finished = plat_ns();
+    if (r.stamp_ok)
+        read_keep(r.slot, &key, dst, span, &r.stamp);
+    else if (r.slot >= 0) { /* the stamp wasn't taken: the slot goes back */
+        pm_lock(&g_rc.lock);
+        g_rc.e[r.slot].busy = 0;
+        pm_unlock(&g_rc.lock);
+    }
     __atomic_add_fetch(&g_nvn.copy.read_map_ns, mapped - started, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_nvn.copy.read_queue_ns, wait_started - mapped, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_nvn.copy.read_free_ns, finished - wait_started - waited, __ATOMIC_RELAXED);
@@ -828,18 +1068,44 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
             (double)__atomic_load_n(&g_nvn.copy.read_map_ns, __ATOMIC_RELAXED) / 1e9,
             (double)__atomic_load_n(&g_nvn.copy.read_queue_ns, __ATOMIC_RELAXED) / 1e9,
             (double)__atomic_load_n(&g_nvn.copy.read_free_ns, __ATOMIC_RELAXED) / 1e9);
-        LOG("nvn: last readback texture %llx region (%d,%d,%d), destination %llx\n",
-            (unsigned long long)t, r.c.r.r.xoffset, r.c.r.r.yoffset, r.c.r.r.zoffset,
+        LOG("nvn: last readback texture %llx region (%d,%d,%d) %dx%d, view %llx, serial %llu, storage %llx+%llx, "
+            "span %llu, row %lld image %lld, destination %llx\n",
+            (unsigned long long)t, r.c.r.r.xoffset, r.c.r.r.yoffset, r.c.r.r.zoffset, r.c.r.r.width, r.c.r.r.height,
+            (unsigned long long)v, (unsigned long long)r.c.t.serial, (unsigned long long)base,
+            (unsigned long long)storage, (unsigned long long)span, (long long)row, (long long)image,
             (unsigned long long)dst);
     }
 }
 
 void nvn_readback_report(void) {
     u64 calls = __atomic_load_n(&g_nvn.copy.read_calls, __ATOMIC_RELAXED);
-    if (!calls) return;
-    LOG("shutdown: NVN texture readbacks %llu, %.3f s waiting for GPU, %.3f s mapping, %.3f s queueing\n",
-        (unsigned long long)calls,
-        (double)__atomic_load_n(&g_nvn.copy.read_wait_ns, __ATOMIC_RELAXED) / 1e9,
-        (double)__atomic_load_n(&g_nvn.copy.read_map_ns, __ATOMIC_RELAXED) / 1e9,
-        (double)__atomic_load_n(&g_nvn.copy.read_queue_ns, __ATOMIC_RELAXED) / 1e9);
+    u64 tried = __atomic_load_n(&g_rc.tried, __ATOMIC_RELAXED), hits = __atomic_load_n(&g_rc.hits, __ATOMIC_RELAXED);
+    if (!calls && !tried) return;
+    if (calls)
+        LOG("shutdown: NVN texture readbacks %llu, %.3f s waiting for GPU, %.3f s mapping, %.3f s queueing\n",
+            (unsigned long long)calls,
+            (double)__atomic_load_n(&g_nvn.copy.read_wait_ns, __ATOMIC_RELAXED) / 1e9,
+            (double)__atomic_load_n(&g_nvn.copy.read_map_ns, __ATOMIC_RELAXED) / 1e9,
+            (double)__atomic_load_n(&g_nvn.copy.read_queue_ns, __ATOMIC_RELAXED) / 1e9);
+    /* the reads that the cache could keep, and those it answered: the rest went through the GPU as before */
+    if (tried)
+        LOG("shutdown: NVN texel readbacks from the cache %llu of %llu that could be kept (%.1f%%);"
+            " misses: key %llu, GPU pages %llu, surfaces %llu, CPU writes %llu\n",
+            (unsigned long long)hits, (unsigned long long)tried, 100.0 * (double)hits / (double)tried,
+            (unsigned long long)(tried - hits - g_rc.miss[1] - g_rc.miss[2] - g_rc.miss[3]),
+            (unsigned long long)g_rc.miss[1], (unsigned long long)g_rc.miss[2], (unsigned long long)g_rc.miss[3]);
+    if (tried)
+        LOG("shutdown: readback keys agree by texture %llu, storage %llu, description %llu, serial %llu, view %llu,"
+            " layout %llu, all %llu\n",
+            (unsigned long long)g_rc.lvl[0], (unsigned long long)g_rc.lvl[1], (unsigned long long)g_rc.lvl[2],
+            (unsigned long long)g_rc.lvl[3], (unsigned long long)g_rc.lvl[4], (unsigned long long)g_rc.lvl[5],
+            (unsigned long long)g_rc.lvl[6]);
+    if (__atomic_load_n(&g_nvn.copy.write_calls, __ATOMIC_RELAXED)) {
+        u32 held_cap = 0, held = gpu_early_writes_held(&held_cap);
+        LOG("shutdown: texel writes %llu, %llu of them without a one-run storage; reads the cache skipped for a write"
+            " in flight %llu; %u of the %u ranges still held\n",
+            (unsigned long long)__atomic_load_n(&g_nvn.copy.write_calls, __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&g_nvn.copy.write_whole, __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&g_nvn.copy.read_gate, __ATOMIC_RELAXED), held, held_cap);
+    }
 }

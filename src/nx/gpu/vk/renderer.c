@@ -33,6 +33,7 @@
 #include "nx/memory/own.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/present_quad.h"
+#include "nx/gpu/vk/memstamp.h"
 #include "nx/gpu/renderer.h"
 
 static VkSemaphore g_acquired[VK_FRAMES];
@@ -1208,6 +1209,8 @@ const Renderer vk_renderer = {
     .blit_mem = vkr_blit_mem,
     .rt_flush = vkr_rt_flush,
     .rt_reload = vkr_rt_reload,
+    .mem_stamp = vk_mem_stamp,
+    .mem_stamp_same = vk_mem_stamp_same,
     .dispatch = vkr_dispatch,
     .cs_mem_need = vk_compute_mem_need,
     .mem_pending = vkr_mem_pending,
