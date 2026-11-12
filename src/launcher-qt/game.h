@@ -18,6 +18,7 @@ struct GamePaths {
     QString data;
     QString titleID = Game::titleID;
     QString sourceFolder;
+    QString sourcePackage;
     bool raiders() const { return titleID == QStringLiteral("0400380020056000"); }
     QString name() const { return raiders() ? QStringLiteral("Splatoon Raiders") : Game::name; }
     QString version() const { return raiders() ? QStringLiteral("Experimental") : Game::version; }

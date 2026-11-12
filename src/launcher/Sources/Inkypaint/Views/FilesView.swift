@@ -63,8 +63,8 @@ struct FilesView: View {
     private var raidersSetup: some View {
         GlassCard {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Decrypted Raiders folder").font(.headline)
-                Text(model.paths.work.abbreviatedPath).textSelection(.enabled)
+                Text("Decrypted Raiders files").font(.headline)
+                Text((model.paths.sourcePackage ?? model.paths.work).abbreviatedPath).textSelection(.enabled)
                 Button("Choose folder…") {
                     let panel = NSOpenPanel()
                     panel.canChooseDirectories = true
@@ -74,9 +74,20 @@ struct FilesView: View {
                         folderError = model.useDecryptedFolder(url) ? nil : "Choose the folder containing exefs/main and the romfs directory."
                     }
                 }
+                Button("Choose NUP…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [UTType(filenameExtension: "nup") ?? .data]
+                    panel.canChooseDirectories = false
+                    panel.allowsMultipleSelection = false
+                    if panel.runModal() == .OK, let url = panel.url {
+                        folderError = model.useNupFile(url) ? nil : "Choose a readable NUP v1 file. Full validation runs during preparation."
+                    }
+                }
+                Text("NUP files are verified and extracted before compiling. Keep space for the extracted game as well as the package.")
+                    .font(.callout).foregroundStyle(.secondary)
                 if let folderError { Text(folderError).foregroundStyle(.red) }
                 Button("Prepare Splatoon Raiders") { model.requestPrepare() }
-                    .disabled(!model.paths.isExtracted)
+                    .disabled(!model.paths.isExtracted && model.paths.sourcePackage == nil)
             }
         }
     }
@@ -90,7 +101,7 @@ struct FilesView: View {
                     .font(.inkTitle(30))
                 Text(model.isPrepared
                      ? "Recompiled for Apple silicon, from your own copy of the game."
-                     : model.paths.isRaiders ? "Choose an already decrypted folder containing exefs and romfs. No decryption keys are needed."
+                     : model.paths.isRaiders ? "Choose a decrypted folder or NUP package. No decryption keys are needed."
                      : "inkypaint turns your copy of the game into an app for this Mac. You need the game, its 11.3.0 update and your console's keys.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

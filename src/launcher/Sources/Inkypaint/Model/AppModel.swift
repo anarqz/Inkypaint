@@ -72,7 +72,8 @@ final class AppModel {
             home.appendingPathComponent("projects/inkypaint/local/data"),
             home.appendingPathComponent(".local/share/scarletnx"),
         ])
-        let p = GamePaths(data: directData ?? data, titleID: title, sourceFolder: folder)
+        let package = UserDefaults.standard.string(forKey: "sourcePackage/\(title)").map { URL(fileURLWithPath: $0) }
+        let p = GamePaths(data: directData ?? data, titleID: title, sourceFolder: folder, sourcePackage: package)
         paths = p
         settings = GameSettings(url: p.settings, isRaiders: p.isRaiders)
         hideWhilePlaying = UserDefaults.standard.object(forKey: "hideWhilePlaying") as? Bool ?? true
@@ -123,7 +124,8 @@ final class AppModel {
         guard [Game.titleID, "0400380020056000"].contains(title),
               title != paths.titleID, !isPlaying, !preparer.isRunning else { return }
         let folder = UserDefaults.standard.string(forKey: "sourceFolder/\(title)").map { URL(fileURLWithPath: $0) }
-        paths = GamePaths(data: paths.data, titleID: title, sourceFolder: folder)
+        let package = UserDefaults.standard.string(forKey: "sourcePackage/\(title)").map { URL(fileURLWithPath: $0) }
+        paths = GamePaths(data: paths.data, titleID: title, sourceFolder: folder, sourcePackage: package)
         UserDefaults.standard.set(title, forKey: "selectedGame")
         settings = GameSettings(url: paths.settings, isRaiders: paths.isRaiders)
         online.settings = settings
@@ -144,7 +146,23 @@ final class AppModel {
               fm.fileExists(atPath: url.appendingPathComponent("romfs").path, isDirectory: &isDirectory),
               isDirectory.boolValue else { return false }
         paths.sourceFolder = url
+        paths.sourcePackage = nil
+        UserDefaults.standard.removeObject(forKey: "sourcePackage/\(paths.titleID)")
         UserDefaults.standard.set(url.path, forKey: "sourceFolder/\(paths.titleID)")
+        return true
+    }
+
+    @discardableResult
+    func useNupFile(_ url: URL) -> Bool {
+        guard paths.isRaiders, !isPlaying, !preparer.isRunning, url.pathExtension.lowercased() == "nup",
+              let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard (try? handle.read(upToCount: 4)) == Data([0x4e, 0x55, 0x50, 1]) else { return false }
+        paths.sourceFolder = nil
+        paths.sourcePackage = url.standardizedFileURL
+        UserDefaults.standard.removeObject(forKey: "sourceFolder/\(paths.titleID)")
+        UserDefaults.standard.set(paths.sourcePackage!.path, forKey: "sourcePackage/\(paths.titleID)")
+        preparer.reset()
         return true
     }
 

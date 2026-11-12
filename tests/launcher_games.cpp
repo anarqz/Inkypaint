@@ -14,6 +14,16 @@
 #define CHECK(x) do { if (!(x)) { qCritical() << __LINE__ << #x; return 1; } } while (0)
 int main(int argc, char** argv) {
     QCoreApplication app(argc, argv);
+    if (app.arguments().contains("-x")) {
+        const auto args = app.arguments();
+        QFile log(qEnvironmentVariable("INKY_TEST_EXTRACTOR_LOG"));
+        CHECK(log.open(QIODevice::WriteOnly));
+        log.write(QJsonDocument(QJsonArray::fromStringList(args)).toJson()); log.close();
+        int out = args.indexOf("--out"); CHECK(out >= 0 && out + 1 < args.size());
+        CHECK(QDir().mkpath(args[out + 1] + "/exefs") && QDir().mkpath(args[out + 1] + "/romfs"));
+        QFile main(args[out + 1] + "/exefs/main"); CHECK(main.open(QIODevice::WriteOnly)); main.write("fixture");
+        return 0;
+    }
     // A synthetic compiler subprocess: record the launcher's real arguments and make its completion marker.
     if (app.arguments().contains("-r")) {
         const QStringList args = app.arguments();
@@ -61,6 +71,25 @@ int main(int argc, char** argv) {
     CHECK(main.open(QIODevice::WriteOnly)); main.write("fixture"); main.close();
     CHECK(model.useDecryptedFolder(QUrl::fromLocalFile(input).toString()));
     CHECK(model.extracted());
+    // NUP selection is separate from loose folders and survives game switching.
+    QFile nup(temp.filePath("Raiders.NUP"));
+    CHECK(nup.open(QIODevice::WriteOnly)); nup.write("NUP\1", 4); nup.close();
+    CHECK(model.useNupFile(QUrl::fromLocalFile(nup.fileName()).toString()));
+    CHECK(model.sourceFolder().isEmpty() && model.sourcePackage() == nup.fileName());
+    CHECK(!model.extracted());
+    CHECK(QSettings().value("sourcePackage/0400380020056000").toString() == nup.fileName());
+    GamePaths packagePaths{data}; packagePaths.titleID = "0400380020056000"; packagePaths.sourcePackage = nup.fileName();
+    const QString oldWork = packagePaths.work();
+    CHECK(oldWork.contains("raiders-nup/"));
+    CHECK(nup.open(QIODevice::Append)); nup.write("changed header"); nup.close();
+    CHECK(packagePaths.work() != oldWork);
+    model.setGameIndex(0);
+    CHECK(!model.useNupFile(nup.fileName()));
+    model.setGameIndex(1);
+    CHECK(model.sourcePackage() == nup.fileName());
+    CHECK(!model.useNupFile(temp.filePath("missing.nup")));
+    CHECK(model.useDecryptedFolder(input));
+    CHECK(model.sourcePackage().isEmpty() && model.extracted());
     model.settings()->setRaw("fullscreen", "0", "Display");
     GamePaths raiders{data}; raiders.titleID = "0400380020056000";
     QFile raidersIni(raiders.settings()); CHECK(raidersIni.open(QIODevice::ReadOnly));
@@ -138,5 +167,19 @@ int main(int argc, char** argv) {
     CHECK(logged.open(QIODevice::ReadOnly));
     const auto reused = QJsonDocument::fromJson(logged.readAll()).array();
     CHECK(reused.contains("-r") && reused.contains(installed) && !reused.contains("-x"));
+    logged.close();
+    CHECK(model.useNupFile(nup.fileName()));
+    const QString extractorLog = temp.filePath("extractor-args.json");
+    qputenv("INKY_TEST_EXTRACTOR_LOG", extractorLog.toUtf8());
+    model.requestPrepare();
+    if (model.preparer()->running()) { deadline.start(10000); loop.exec(); }
+    CHECK(model.preparer()->phase() == "done" && model.extracted());
+    QFile extraction(extractorLog); CHECK(extraction.open(QIODevice::ReadOnly));
+    const auto extractedArgs = QJsonDocument::fromJson(extraction.readAll()).array();
+    CHECK(extractedArgs.contains("-x") && extractedArgs.contains(nup.fileName()));
+    CHECK(!extractedArgs.contains("--keys") && !extractedArgs.contains("--update"));
+    CHECK(logged.open(QIODevice::ReadOnly));
+    const auto nupCompile = QJsonDocument::fromJson(logged.readAll()).array();
+    CHECK(nupCompile.contains("-r") && nupCompile.contains(packagePaths.work()));
     return 0;
 }

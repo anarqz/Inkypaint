@@ -109,17 +109,20 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
             return;
         }
         if (paths.raiders()) {
-            fail("Choose a decrypted Raiders folder containing exefs/main and romfs. No keys are needed.");
-            return;
-        }
-        if (!sources->complete()) {
+            if (paths.sourcePackage.isEmpty()) {
+                fail("Choose a decrypted Raiders folder or NUP file. No keys are needed.");
+                return;
+            }
+            extractArgs_ = {"--data", paths.data, "-x", paths.sourcePackage, "--out", paths.work()};
+        } else if (!sources->complete()) {
             fail("Choose the game, its update and your prod.keys first.");
             return;
-        }
-        extractArgs_ = {"--data", paths.data, "-x", sources->base_, "--update", sources->update_, "--keys",
+        } else {
+            extractArgs_ = {"--data", paths.data, "-x", sources->base_, "--update", sources->update_, "--keys",
                         sources->prodKeys_};
-        if (!sources->titleKeys_.isEmpty()) extractArgs_ << "--title-keys" << sources->titleKeys_;
-        extractArgs_ << "--out" << paths.work();
+            if (!sources->titleKeys_.isEmpty()) extractArgs_ << "--title-keys" << sources->titleKeys_;
+            extractArgs_ << "--out" << paths.work();
+        }
     }
     phase_ = extractArgs_.isEmpty() ? "recompiling" : "extracting";
     emit changed();

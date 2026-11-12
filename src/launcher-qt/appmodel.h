@@ -38,6 +38,7 @@ class AppModel : public QObject {
     Q_PROPERTY(QVariantList games READ games NOTIFY changed)  // every game the launcher knows: index, name, version, installed, selected
     Q_PROPERTY(int installedCount READ installedCount NOTIFY changed) // how many are set up: one shows no game chooser
     Q_PROPERTY(QString sourceFolder READ sourceFolder NOTIFY changed)
+    Q_PROPERTY(QString sourcePackage READ sourcePackage NOTIFY changed)
     Q_PROPERTY(GameSettings* settings READ settings CONSTANT)
     Q_PROPERTY(Preparer* preparer READ preparer CONSTANT)
     Q_PROPERTY(GameSources* sources READ sources CONSTANT)
@@ -76,7 +77,9 @@ public:
     QVariantList games() const;
     int installedCount() const;
     QString sourceFolder() const { return displayPath(paths_.sourceFolder); }
+    QString sourcePackage() const { return paths_.sourcePackage; }
     Q_INVOKABLE bool useDecryptedFolder(const QString& folder);
+    Q_INVOKABLE bool useNupFile(const QString& file);
     static QString version();
     QString gameName() const { return paths_.name(); }
     QString gameVersion() const { return paths_.version(); }

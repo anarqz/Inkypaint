@@ -1,5 +1,9 @@
 # the macOS launcher!
 
+Raiders' **Game Files** accepts a decrypted ExeFS/RomFS folder or a `.nup` v1 package. Choose **Choose NUP…** and
+prepare the game to verify, extract and recompile it without decryption keys. See [NUP import](../../docs/dev/nup-import.md)
+for supported packages and limits.
+
 **Game shortcuts…** on Play creates a desktop app shortcut or adds the selected game to Steam with artwork.
 Both run the game without a launcher window, retaining settings and secure GRID0+ sign-in. See
 [shortcuts and gaming mode](../../docs/dev/shortcuts-gaming-mode.md) for usage and Steam Input/gyro details.

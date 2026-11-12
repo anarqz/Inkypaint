@@ -1552,12 +1552,19 @@ add_test(NAME run_ticking COMMAND snx-test-run-ticking)
 
 # C11 for hactool's headers, which build the synthetic dumps (hac_synth.h); extract.c itself stays C99 in the driver
 add_executable(snx-test-extract extract.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/extract.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/nup.cpp"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/inkypaint.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/container.c" "${PROJECT_SOURCE_DIR}/src/nx/loader/loader.c"
     "${PROJECT_SOURCE_DIR}/src/nx/loader/match.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/game_name.c")
 snx_test_target(snx-test-extract 11)
-target_link_libraries(snx-test-extract PRIVATE snx_test_common hactool_internals snx_lz4 OpenSSL::Crypto snx_nx_module)
+target_link_libraries(snx-test-extract PRIVATE snx_test_common hactool_internals snx_lz4 snx_zstd OpenSSL::Crypto snx_nx_module)
 add_test(NAME extraction_native COMMAND snx-test-extract)
+add_executable(snx-test-nup nup_main.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/nup.cpp")
+target_include_directories(snx-test-nup PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx-test-nup PRIVATE snx_zstd OpenSSL::Crypto)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME nup_import COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nup_import.py" "$<TARGET_FILE:snx-test-nup>")
+endif()
 
 add_executable(snx-test-loader loader_test.c "${PROJECT_SOURCE_DIR}/src/nx/loader/loader.c"
     "${PROJECT_SOURCE_DIR}/src/nx/loader/match.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/driver/game_name.c")

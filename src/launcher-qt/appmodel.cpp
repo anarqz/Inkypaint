@@ -16,6 +16,7 @@ AppModel::AppModel(QObject* parent) : QObject(parent) {
     if (s.value("selectedGame").toString() == QStringLiteral("0400380020056000"))
         paths_.titleID = QStringLiteral("0400380020056000");
     paths_.sourceFolder = s.value("sourceFolder/" + paths_.titleID).toString();
+    paths_.sourcePackage = s.value("sourcePackage/" + paths_.titleID).toString();
     hide_ = s.value("hideWhilePlaying", true).toBool();
     discord_ = s.value("discordPresence", true).toBool();
     settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
@@ -120,6 +121,7 @@ void AppModel::setGameIndex(int index) {
     if ((index != 0 && index != 1) || index == gameIndex() || playing() || preparer_.running()) return;
     paths_.titleID = index ? QStringLiteral("0400380020056000") : Game::titleID;
     paths_.sourceFolder = QSettings().value("sourceFolder/" + paths_.titleID).toString();
+    paths_.sourcePackage = QSettings().value("sourcePackage/" + paths_.titleID).toString();
     QSettings().setValue("selectedGame", paths_.titleID);
     settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
     settings_.setPath(paths_.settings());
@@ -158,7 +160,25 @@ bool AppModel::useDecryptedFolder(const QString& folder) {
     if (!QFileInfo(QDir(path).filePath("exefs/main")).isFile() ||
         !QFileInfo(QDir(path).filePath("romfs")).isDir()) return false;
     paths_.sourceFolder = path;
+    paths_.sourcePackage.clear();
+    QSettings().remove("sourcePackage/" + paths_.titleID);
     QSettings().setValue("sourceFolder/" + paths_.titleID, path);
+    emit changed();
+    return true;
+}
+
+bool AppModel::useNupFile(const QString& file) {
+    if (!paths_.raiders() || playing() || preparer_.running()) return false;
+    QUrl url(file);
+    QString path = QFileInfo(url.isLocalFile() ? url.toLocalFile() : file).absoluteFilePath();
+    QFile input(path);
+    if (QFileInfo(path).suffix().compare("nup", Qt::CaseInsensitive) != 0 || !input.open(QIODevice::ReadOnly)
+        || input.read(4) != QByteArray("NUP\1", 4)) return false;
+    paths_.sourceFolder.clear();
+    paths_.sourcePackage = path;
+    QSettings().remove("sourceFolder/" + paths_.titleID);
+    QSettings().setValue("sourcePackage/" + paths_.titleID, path);
+    preparer_.reset();
     emit changed();
     return true;
 }
@@ -351,6 +371,7 @@ bool AppModel::configureDirectLaunch(const QString& title, const QString& data) 
     paths_.titleID = title;
     if (!data.isEmpty()) paths_.data = data;
     paths_.sourceFolder = QSettings().value("sourceFolder/" + title).toString();
+    paths_.sourcePackage = QSettings().value("sourcePackage/" + title).toString();
     settings_.setGame(paths_.raiders() ? "raiders" : "splatoon3");
     settings_.setPath(paths_.settings());
     return true;
