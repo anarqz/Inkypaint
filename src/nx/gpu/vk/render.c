@@ -43,6 +43,9 @@
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/runtime/platform/tracy.h"
 
+/* The most surfaces one draw's prep queues for the pass it joins: its sampled slots, its storage images and the
+   entries of its indexed tables (SNX_TEX_ARRAY), with duplicates merged. Past it the pass does not hoist */
+#define PREP_SURFS 320
 static struct {
     Surf* rt[8];
     Surf* zt;
@@ -61,6 +64,15 @@ static struct {
     int clears; /* a load op clears: the pass is begun even with nothing drawn */
     VkRenderingAttachmentInfo ca[8], za, zs;
     u32 layers;
+    u64 serial; /* bumped when a pass opens: a surface it used as an image carries it (Surf.rp_use) */
+    int hoisted; /* commands go to the ring, in front of this pass (vk_render_hoist) */
+    /* A draw's images are marked on the pass the draw joins, which render_begin picks after the prep has resolved
+       them (stage_set runs before render_begin): the prep queues them here, and render_begin marks them once the
+       pass's serial is known. rp_all: the queue overflowed, so the pass may not hoist */
+    int prep;
+    u32 nprep, prep_many;
+    Surf* prep_s[PREP_SURFS];
+    int rp_all;
 } g_rp;
 u64 g_vk_fb_draws, g_vk_fb_barriers, g_vk_fb_restarts, g_vk_rt_copies;
 /* the open pass's resolution scale: its targets' (resolution scale applies to scene-sized targets alone,
@@ -74,7 +86,7 @@ static float targets_scale(Surf* const* rt, const Surf* zt, u32 n) {
 }
 static float rp_scf(float v) { return v * g_rp_scale; }
 
-u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads;
+u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads, g_vk_hoisted;
 
 /* the open pass begun, for a command recorded in it */
 static void rp_record(void) {
@@ -139,9 +151,15 @@ void vk_pass_ends_log(void) {
 }
 
 void vk_render_end_at(const char* file, int line) {
+    if (g_rp.hoisted) {
+        /* the pass's own commands come now: its end must follow them, not go in front of them */
+        g_rp.hoisted = 0;
+        vk_rec_hoist(0);
+    }
     if (!g_rp.open) return;
     if (g_rp.clears) rp_record(); /* clears with nothing drawn after them still clear */
     g_rp.open = 0;
+    g_rp.rp_all = 0; /* its images end with it */
     if (!g_rp.begun) return; /* nothing was recorded in it: its load and store would change nothing */
     g_rp.begun = 0;
     pass_end_count(file, line);
@@ -157,12 +175,98 @@ void vk_render_end_at(const char* file, int line) {
    held pass to go in front of (the recording thread is off, pass_hoist is 0, or the pass grew past what is held), and
    the pass is ended as for any copy */
 int vk_render_hoist(void) {
-    if (g_rp.open && g_rp.begun && vk_rec_hoist(1)) return 1;
+    if (g_rp.open && g_rp.begun && vk_rec_hoist(1)) {
+        g_rp.hoisted = 1;
+        return 1;
+    }
     vk_render_end();
     return 0;
 }
 void vk_render_unhoist(int hoisted) {
-    if (hoisted) vk_rec_hoist(0);
+    if (!hoisted) return;
+    g_rp.hoisted = 0;
+    vk_rec_hoist(0);
+}
+int vk_render_hoisted(void) { return g_rp.hoisted; }
+/* the draw's own commands follow: what went in front of the pass (vk_render_surf_outside) stays there, and the pass
+   takes them again */
+void vk_render_prep_end(void) {
+    if (g_rp.hoisted) vk_render_unhoist(1);
+}
+/* A draw's prep starts: the images it uses are queued for the pass the draw joins, which is not known until
+   render_begin (stage_set resolves the textures before it) */
+void vk_render_prep_begin(void) {
+    g_rp.prep = 1;
+    g_rp.nprep = 0;
+    g_rp.prep_many = 0;
+}
+/* the pass's serial is known now: its images carry it, so a command for one stays after the draws that read it */
+static void prep_marks_apply(void) {
+    for (u32 i = 0; i < g_rp.nprep; i++)
+        if (g_rp.prep_s[i]) g_rp.prep_s[i]->rp_use = g_rp.serial;
+    g_rp.nprep = 0;
+    g_rp.prep = 0;
+    g_rp.rp_all |= g_rp.prep_many; /* too many images for the queue: no hoisting in this pass, to its end */
+    g_rp.prep_many = 0;
+}
+/* no pass takes the prep's images (a draw that records nothing): they are not marked */
+static void prep_marks_drop(void) {
+    g_rp.nprep = 0;
+    g_rp.prep = 0;
+    g_rp.prep_many = 0;
+}
+/* s is freed before the prep's images are marked (surface.c surf_free): the queue forgets it */
+void vk_render_forget_surf(const Surf* s) {
+    for (u32 i = 0; i < g_rp.nprep; i++)
+        if (g_rp.prep_s[i] == s) g_rp.prep_s[i] = NULL;
+}
+/* A command for s (a barrier, an upload, a copy) goes in front of the open pass when the pass neither draws to s nor has
+   read it, and the pass stays open (vk_render_prep_end releases it when the draw's own commands come). On a tiling GPU
+   each pass end stores every attachment to memory and the next begin loads them again. Else the pass ends here */
+void vk_render_surf_outside(const Surf* s) {
+    if (g_rp.hoisted) {
+        if (!vk_render_surf_free(s)) vk_render_end(); /* the pass used it: the command stays after */
+        return;                                       /* else it goes in front with the rest */
+    }
+    (void)vk_render_hoist_surfs(&s, 1); /* it ends the pass itself when it can't put the command in front */
+}
+/* the open pass does not draw to s and has not read it (Surf.rp_use): a command that touches s can go in front of the
+   pass, which stays open. On a tiling GPU each pass end stores every attachment to memory and the next begin loads
+   them again, and one game's main target took 17 passes a frame that way, ended for copies and layout changes of
+   other targets */
+int vk_render_surf_free(const Surf* s) {
+    if (!g_rp.open || !g_rp.begun || g_rp.rp_all || s->rp_use == g_rp.serial) return 0;
+    for (u32 i = 0; i < g_rp.n; i++)
+        if (g_rp.rt[i] && g_rp.rt[i]->img == s->img) return 0;
+    return !(g_rp.zt && g_rp.zt->img == s->img);
+}
+/* s is used as an image in the open pass: a draw samples it, or a program writes it as a storage image. A barrier for
+   it comes after that use, so it cannot go in front of the pass */
+void vk_render_surf_used(Surf* s) {
+    if (g_rp.prep) { /* the prep runs before render_begin picks the pass: render_begin marks it */
+        for (u32 i = 0; i < g_rp.nprep; i++)
+            if (g_rp.prep_s[i] == s) return;
+        if (g_rp.nprep == PREP_SURFS) {
+            g_rp.prep_many = 1;
+            return;
+        }
+        g_rp.prep_s[g_rp.nprep++] = s;
+        return;
+    }
+    if (g_rp.open) s->rp_use = g_rp.serial;
+}
+int vk_render_hoist_surfs(const Surf* const* s, u32 n) {
+    /* a caller's own hoist puts what follows in front already, but only its own surfaces were checked: one the pass
+       used ends the pass here too */
+    for (u32 i = 0; i < n; i++)
+        if (!vk_render_surf_free(s[i])) {
+            vk_render_end();
+            return 0;
+        }
+    if (g_rp.hoisted) return 0; /* they go in front with the caller's hoist */
+    int hoisted = vk_render_hoist(); /* it ends the pass itself when the recorder holds nothing to put in front */
+    g_vk_hoisted += (u64)hoisted;
+    return hoisted;
 }
 /* the load op of an attachment s: its contents don't matter when they are undefined (never drawn, or new memory
    over it: surface.c vk_rt_reload) or discarded with nothing written since. undefined: s's layout before the pass */
@@ -263,12 +367,19 @@ static VkExtent2D target_extent(Surf* const* rt, const Surf* zt, u32 n) {
    attachment has a surface (a draw's color targets all sampled and none written, render_draw), the targets' the guest
    bound */
 static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u32 fb, VkExtent2D area) {
+    vk_render_prep_end(); /* a draw's prep went in front of the pass: its draw goes inside */
     srgb_write = !!srgb_write;
-    if (!n && !zt) return 0;
+    if (!n && !zt) {
+        prep_marks_drop(); /* no pass takes the draw: its images are not marked */
+        return 0;
+    }
     if (!zt) zt_ro = 0;
     int same = g_rp.open && g_rp.n == n && g_rp.zt == zt && g_rp.zt_ro == zt_ro && g_rp.srgb_write == srgb_write &&
                !memcmp(g_rp.rt, rt, sizeof g_rp.rt);
-    if (same && !(fb & ~g_rp.fb)) return 1;
+    if (same && !(fb & ~g_rp.fb)) {
+        prep_marks_apply(); /* the pass takes the draw: its images are this pass's */
+        return 1;
+    }
     if (same) g_vk_fb_restarts++; /* only a target's layout changes */
     vk_render_end();
     VkCommandBuffer cb = vk_cmd();
@@ -351,7 +462,9 @@ static int render_begin(Surf** rt, Surf* zt, u32 n, int zt_ro, int srgb_write, u
     g_rp.srgb_write = srgb_write;
     g_rp.fb = loops;
     g_rp.fb_written = g_rp.fb_read = 0;
+    g_rp.serial++;
     g_rp.open = 1;
+    prep_marks_apply(); /* the images of the draw's prep are this pass's */
     for (u32 i = 0; i < n; i++) vk_rtdump_bind(rt[i]);
     return 1;
 }
@@ -375,9 +488,12 @@ static int zt_written(Surf* zt, u32 pred, int undefined) {
 /* A pass with no attachments, for a draw that only captures its vertices (transform feedback with no target): its
    area is as large as a framebuffer may be, so the draw's viewport and scissor fit in it */
 static int render_begin_empty_area(VkExtent2D ext, u32 layers) {
+    vk_render_prep_end(); /* a draw's prep went in front of the pass: its draw goes inside */
     if (g_rp.open && !g_rp.n && !g_rp.zt && g_rp.ext.width == ext.width && g_rp.ext.height == ext.height &&
-        g_rp.layers == layers)
+        g_rp.layers == layers) {
+        prep_marks_apply(); /* the pass takes the draw: its images are this pass's */
         return 1;
+    }
     vk_render_end();
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, ext}, .layerCount = layers};
     vk_rec_pass_open();
@@ -394,7 +510,9 @@ static int render_begin_empty_area(VkExtent2D ext, u32 layers) {
     g_rp.zt_ro = 0;
     g_rp.srgb_write = 0;
     g_rp.fb = g_rp.fb_written = g_rp.fb_read = 0;
+    g_rp.serial++;
     g_rp.open = 1;
+    prep_marks_apply(); /* the images of the draw's prep are this pass's */
     return 1;
 }
 static int render_begin_empty(void) {
@@ -4495,6 +4613,7 @@ retry:
         screen_vp = vk_viewport_from(&ds->dyn, &ds->vp, 0);
         screen = (vs->si.screen_out_yneg_mask >> fs->si.screen_in & 1) ? screen_vp.height < 0 : screen_vp.height > 0;
     }
+    vk_render_prep_begin(); /* what the sets resolve as images belongs to the pass the draw joins */
     VkDescriptorSet vset =
         stage_set(ds, vs_bind, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage, &images, NULL, &xfb_stores);
     VkDescriptorSet fset =

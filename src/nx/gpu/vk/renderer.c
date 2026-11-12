@@ -867,10 +867,10 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                     (unsigned long long)g_vk_capture_draws, (unsigned long long)g_vk_capture_primitives,
                     (unsigned long long)g_vk_capture_capped, VK_CAPTURE_PRIMITIVES_MAX);
             LOG("vulkan: %llu rendering passes, %llu clear commands, %llu attachments cleared and %llu left undefined "
-                "by their load op; %llu buffers filled ahead of the passes\n",
+                "by their load op; %llu buffers filled ahead of the passes, %llu barriers hoisted in front of one\n",
                 (unsigned long long)g_vk_passes, (unsigned long long)g_vk_clear_cmds,
                 (unsigned long long)g_vk_clear_loads, (unsigned long long)g_vk_dontcare_loads,
-                (unsigned long long)vk_buf_ahead());
+                (unsigned long long)vk_buf_ahead(), (unsigned long long)g_vk_hoisted);
             if (g_vk_area_passes)
                 LOG("vulkan: %llu passes drew in part of their targets alone and took that for their render area, "
                     "%.0f%% of its pixels\n",

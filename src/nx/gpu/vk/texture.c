@@ -1090,7 +1090,7 @@ static int tex_upload_(Surf* t) {
     t->wgen = vk_surf_gen(); /* even a new texture at a reused address invalidates an old target's copy */
     t->took_drawn = 0;       /* memory's own texels again, until tex_take_drawn copies targets in */
     vk_surf_relist(t);
-    vk_render_end();                                     /* copies and clears happen outside rendering passes */
+    vk_render_surf_outside(t); /* in front of the open pass when it hasn't used t (copies and clears stay outside it) */
     if (t->msaa) return t->upload_valid = vk_ms_load(t); /* its samples drawn from the guest's layout of them */
     if (t->bricks) return t->upload_valid = resident_upload(t);
     /* held as BC7 and whole: RGBA8 again, made BC7 again between frames */
@@ -1629,6 +1629,10 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int guest) {
         c->crop_gen = rt->wgen;
     }
     if (c->crop_gen != rt->wgen) {
+        /* the copy goes in front of the open pass only when the pass draws to neither surface: a pass that draws to rt
+           must finish first, so the snapshot holds its draws (vk_render_hoist_surfs ends it otherwise) */
+        const Surf* outside[2] = {rt, c};
+        int hoisted = vk_render_hoist_surfs(outside, 2);
         VkCommandBuffer cb = vk_cmd();
         VkImageCopy r[2];
         vk_surf_use(cb, rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -1650,6 +1654,7 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int guest) {
         r[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         rec_CmdCopyImage(cb, rt->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c->img,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rt->f.stencil ? 2 : 1, r);
+        vk_render_unhoist(hoisted);
         c->crop_gen = rt->wgen;
     }
     return c;
@@ -2943,9 +2948,11 @@ static void mark_copied(Surf* s, Surf* t) {
     s->copied[0].wgen = s->wgen;
     s->copied[0].tgen = t->wgen;
 }
-/* the command buffer with s ready to be read from and t written to, by copies or blits */
-static VkCommandBuffer copy_begin(Surf* s, Surf* t) {
-    vk_render_end();
+/* the command buffer with s ready to be read from and t written to, by copies or blits. *hoisted: the open rendering
+   pass uses neither, so the copies go in front of it and it stays open (vk_render_unhoist after them) */
+static VkCommandBuffer copy_begin(Surf* s, Surf* t, int* hoisted) {
+    const Surf* free[2] = {s, t};
+    *hoisted = vk_render_hoist_surfs(free, 2); /* else it ended the pass, as for any copy */
     VkCommandBuffer cb = vk_cmd();
     vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -3071,7 +3078,8 @@ static void tex_take_drawn(Surf* t) {
                     settled = 0;
                     continue;
                 }
-                VkCommandBuffer cb = copy_begin(s, t);
+                int hoisted;
+                VkCommandBuffer cb = copy_begin(s, t, &hoisted);
                 if (scaled) {
                     VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, t->depth3d};
                     VkImageBlit b = {.srcSubresource = all,
@@ -3096,6 +3104,7 @@ static void tex_take_drawn(Surf* t) {
                     vk_defer_image(mid, mm, VK_NULL_HANDLE, VK_NULL_HANDLE); /* freed once the frame is done */
                 } else
                     copy_layers(cb, s, t, 0, 0, t->depth3d, t->w, t->h, 1);
+                vk_render_unhoist(hoisted);
                 mark_copied(s, t);
                 continue;
             }
@@ -3121,7 +3130,9 @@ static void tex_take_drawn(Surf* t) {
                     (lbd || source_size == slab) && vk_rt_drawn_fresh(s)) {
                     u64 z = ((off - lo) / slab << lbd) + (off - lo) % slab / step;
                     if (z < ld) {
-                        copy_layers(copy_begin(s, t), s, t, l, (u32)z, 1, lw, lh, 1);
+                        int hoisted;
+                        copy_layers(copy_begin(s, t, &hoisted), s, t, l, (u32)z, 1, lw, lh, 1);
+                        vk_render_unhoist(hoisted);
                         mark_copied(s, t);
                         break;
                     }
@@ -3153,7 +3164,9 @@ static void tex_take_drawn(Surf* t) {
                 u32 count = 1;
                 if (s->layers > 1 && !s->volume && s->layer_size == stride) /* a volume's are GOB slices */
                     count = s->layers < t->layers - layer ? s->layers : t->layers - layer;
-                copy_layers(copy_begin(s, t), s, t, l, layer, count, lw, lh, 0);
+                int hoisted;
+                copy_layers(copy_begin(s, t, &hoisted), s, t, l, layer, count, lw, lh, 0);
+                vk_render_unhoist(hoisted);
                 mark_copied(s, t);
                 break;
             }

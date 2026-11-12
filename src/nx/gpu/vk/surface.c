@@ -163,8 +163,20 @@ static void surf_barrier(VkCommandBuffer cb, const Surf* s, VkPipelineStageFlags
                                     .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &image};
     rec_CmdPipelineBarrier2(cb, &dependency);
 }
+/* Leaves the open rendering pass for a barrier. image: a draw of the pass samples or writes it, so the barrier must
+   stay after a use the pass made; a surface the pass has not used goes in front of it, and the pass stays open */
+static void surf_leave_pass(Surf* s, int image) {
+    if (image) {
+        vk_render_surf_outside(s); /* it ends the pass itself when the pass has used s */
+        return;
+    }
+    /* a copy or an upload follows this barrier: it is the caller's, and goes outside the pass, as before */
+    if (!vk_render_hoisted()) vk_render_end();
+}
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {
+    int image = (access & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0;
     int writes = (access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
                             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0;
@@ -176,20 +188,22 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
            the last write visible didn't name (a copy after a blit read it): a barrier from the earlier readers
            extends that visibility to it */
         if (stage & ~s->stage) {
-            vk_render_end();
+            surf_leave_pass(s, image);
             surf_barrier(cb, s, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                        layout, stage, access, layout);
         }
         s->stage |= stage;
         s->access |= access;
+        if (image) vk_render_surf_used(s); /* after the leave: the pass's own use of it from now on */
         return;
     }
-    vk_render_end(); /* no barriers on images inside a rendering pass */
+    surf_leave_pass(s, image); /* no barriers on images inside a rendering pass */
     surf_barrier(cb, s, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s->access,
                s->layout, stage, access, layout);
     s->layout = layout;
     s->stage = stage;
     s->access = access;
+    if (image) vk_render_surf_used(s); /* after the leave: the pass's own use of it from now on */
 }
 
 float g_vk_scale = 1.0f;
@@ -2095,6 +2109,8 @@ int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
 /* a surface's image and views go when the frame being recorded is done (descriptors in it may name them), the BC7
    image being made for it too */
 static void surf_free(Surf* s) {
+    vk_render_forget_surf(s); /* a draw's prep may have queued it as its pass's image */
+    watch_bump(s->gva, vk_surf_guest_size(s));
     vk_tex_later_forget(s);
     surf_changed(s->gva);
     vk_astc_forget(s, ~0u); /* the background encodes of its levels stop writing into it */

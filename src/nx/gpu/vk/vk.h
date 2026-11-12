@@ -879,6 +879,7 @@ typedef struct Surf {
     VkImageLayout layout;   /* the whole image is kept in one layout */
     VkPipelineStageFlags2 stage;
     VkAccessFlags2 access;
+    u64 rp_use; /* the open pass's serial (render.c) when it used it as an image: a barrier for it can't go in front */
     u64 last_used;
     u64 touched; /* when it last went to the recent end of its recency list: ties of last_used in the lists' order */
     u32 wgen;    /* render targets: bumped when drawn to */
@@ -2143,6 +2144,20 @@ void vk_render_end_at(const char* file, int line);
 #define vk_render_end() vk_render_end_at(__FILE__, __LINE__)
 int vk_render_hoist(void);           /* or vk_render_end: what follows goes in front of the open pass */
 void vk_render_unhoist(int hoisted); /* vk_render_hoist's result: commands go into the pass again */
+int vk_render_hoisted(void);         /* the pass is held open for commands that go in front of it */
+void vk_render_prep_end(void);       /* the draw's own commands follow: the pass takes them again */
+void vk_render_prep_begin(void);     /* a draw's prep starts: the images it uses are marked on the pass it joins */
+void vk_render_forget_surf(const Surf* s); /* s is freed: a prep's queue forgets it */
+/* whether the open pass neither draws to s nor has read it: a command that touches s can go in front of the pass */
+int vk_render_surf_free(const Surf* s);
+void vk_render_surf_used(Surf* s);
+/* the open pass uses none of these surfaces: the commands that follow (their barriers and copies) go in front of it, so
+   it stays open. 1: they do, and the caller ends them with vk_render_unhoist; 0: the pass ended as for any command
+   outside one */
+int vk_render_hoist_surfs(const Surf* const* s, u32 n);
+/* a command for s goes in front of the open pass when the pass neither draws to s nor has read it, and the pass stays
+   open (vk_render_prep_end releases it); else the pass ends */
+void vk_render_surf_outside(const Surf* s);
 void vk_pass_ends_log(void);
 /* the on-screen controls and the game's menu over a swapchain image in TRANSFER_DST_OPTIMAL, which it stays in;
    safe is the picture's part clear of the system's bars (gpu/vk/ui.c) */
@@ -2233,7 +2248,7 @@ extern u64 g_vk_targets_kept;
 extern u64 g_vk_fb_draws, g_vk_fb_barriers, g_vk_fb_restarts, g_vk_rt_copies;
 /* rendering passes begun; clears recorded as vkCmdClearAttachments; attachments a pass began by clearing (its load
    op) and by loading as DONT_CARE */
-extern u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads;
+extern u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads, g_vk_hoisted;
 /* a draw or dispatch stored to memory or images (or captured vertices) since the last full barrier, which the renderer's
    own tracking doesn't order: an NVN fragment or texture barrier ends the pass for them alone (renderer.c) */
 extern int g_vk_shader_stores;
