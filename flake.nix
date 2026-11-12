@@ -261,6 +261,16 @@
             # The runtime in bin/runtime has these in its RUNPATH.
             propagatedBuildInputs = [ llvm pkgs.stdenv.cc.cc.lib ] ++ runtimeLibs;
 
+            # The launcher's controller support fetches SDL3 itself, the same
+            # tarball that the runtime's CPM package pins, with the same
+            # SHA-256. The build is not allowed on the network, so the URL
+            # becomes the store path again.
+            postPatch = ''
+              substituteInPlace controller.cmake \
+                --replace ${lib.escapeShellArg "https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.18.tar.gz"} \
+                          ${lib.escapeShellArg "file://${deps.sdl3}"}
+            '';
+
             cmakeFlags = [
               "-DCMAKE_BUILD_TYPE=Release"
               "-DBUILD_TESTING=OFF"
