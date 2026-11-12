@@ -85,6 +85,7 @@ typedef struct {
     VkShaderModule fs; /* the fragment program, or the empty one */
     u32 arrays;        /* PipeKey.arrays' bit of the fragment set */
     u32 feedback;      /* 0 with the feedback loop's dynamic state */
+    u32 alpha_test;    /* the program's alpha test specialization (SNX_SPEC_ALPHA_TEST): compiled into this part */
     /* with sample shading, the multisample state the fragment output part has too (they must be the same) */
     u32 sample_shading, samples, sample_off, alpha_to_coverage, alpha_to_one;
     VkCoverage coverage;

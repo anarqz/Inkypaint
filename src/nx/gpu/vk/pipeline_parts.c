@@ -109,6 +109,7 @@ void vk_pipe_part_src(u32 part, const void* key, PipeKey* out) {
         out->fs = f->fs;
         out->arrays = f->arrays;
         out->feedback = f->feedback;
+        out->alpha_test = f->alpha_test;
         out->sample_shading = f->sample_shading;
         out->samples = f->samples;
         out->sample_off = f->sample_off;
@@ -227,6 +228,7 @@ void vk_pipe_split(const PipeKey* k, VkShaderModule fs, const PipeSplitDevice* d
     f->fs = fs;
     f->arrays = k->arrays & VK_ARRAYS_FS;
     if (!d->feedback_dynamic) f->feedback = k->feedback;
+    f->alpha_test = k->alpha_test;
     if (k->sample_shading) {
         f->sample_shading = k->sample_shading;
         f->samples = k->samples;
