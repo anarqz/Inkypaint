@@ -126,6 +126,7 @@ jobs:
         id: upload
         env:
           FORGEJO_URL: https://git.doughston.dev
+          FORGEJO_UPLOAD_URL: https://upload.doughston.dev
           FORGEJO_OWNER: GRID0-net
           FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
@@ -184,6 +185,7 @@ jobs:
         id: upload
         env:
           FORGEJO_URL: https://git.doughston.dev
+          FORGEJO_UPLOAD_URL: https://upload.doughston.dev
           FORGEJO_OWNER: GRID0-net
           FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
@@ -229,6 +231,7 @@ jobs:
         id: upload
         env:
           FORGEJO_URL: https://git.doughston.dev
+          FORGEJO_UPLOAD_URL: https://upload.doughston.dev
           FORGEJO_OWNER: GRID0-net
           FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}

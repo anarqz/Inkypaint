@@ -43,6 +43,15 @@ class Forgejo:
         self.origin = origin.rstrip("/")
         self.web = f"{self.origin}/{owner}/{repo}"
         self.endpoint = f"{self.origin}/api/v1/repos/{owner}/{repo}"
+        # Uploads may go to another name of the same server: a proxy in front of FORGEJO_URL can limit the size of a
+        # request (Cloudflare's is 100 MB), and the packages are larger. The download links stay on FORGEJO_URL.
+        uploads = os.environ.get("FORGEJO_UPLOAD_URL", "").rstrip("/")
+        if uploads:
+            parts = urllib.parse.urlsplit(uploads)
+            if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                    or parts.path or parts.query or parts.fragment):
+                raise ValueError("FORGEJO_UPLOAD_URL must be an HTTPS origin")
+        self.upload_endpoint = f"{uploads or self.origin}/api/v1/repos/{owner}/{repo}"
         self.token = token
         self.client = urllib.request.build_opener(NoRedirect())
 
@@ -63,7 +72,7 @@ class Forgejo:
 
     def upload(self, release, file):
         query = urllib.parse.urlencode({"name": file.name})
-        url = f"{self.endpoint}{release}/assets?{query}"
+        url = f"{self.upload_endpoint}{release}/assets?{query}"
         output = subprocess.check_output(
             ["curl", "--fail", "--silent", "--show-error", "--max-time", "600",
              "--config", "-", "--form", f"attachment=@{file}", url],
