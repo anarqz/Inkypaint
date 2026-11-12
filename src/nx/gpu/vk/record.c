@@ -198,14 +198,25 @@ static void area_draw(void) {
 }
 static void* rec_push(RecFn fn, u64 size);
 static void pass_flush(void) {
+    u64 at;
     if (!g_pass.on) return;
     g_pass.on = 0;
     g_pass.begin = 0;
-    for (u64 at = 0; at < g_pass.len;) {
-        const RecHdr* h = (const RecHdr*)(g_pass.buf + at);
-        u64 n = h->size - sizeof(RecHdr);
-        memcpy(rec_push(h->fn, n), h + 1, n);
-        at += h->size;
+    /* The held packets go into the ring in one copy when the whole block fits there without wrapping: a packet in buf
+       is already in the ring's layout, 16 aligned (pass_push rounds its size the same way), so the consumer reads the
+       block as it stands. A block that would wrap, or one the ring has no room for now, takes the packet loop below. */
+    at = g_pending & (REC_CAP - 1);
+    if (g_pass.len && at + g_pass.len <= REC_CAP &&
+        g_pending + g_pass.len - __atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) <= REC_CAP) {
+        memcpy(g_ring + at, g_pass.buf, g_pass.len);
+        g_pending += g_pass.len;
+    } else {
+        for (u64 p = 0; p < g_pass.len;) {
+            const RecHdr* h = (const RecHdr*)(g_pass.buf + p);
+            u64 n = h->size - sizeof(RecHdr);
+            snx_copy_small(rec_push(h->fn, n), h + 1, n);
+            p += h->size;
+        }
     }
     g_pass.len = 0;
     if (g_pending - g_published >= REC_PUBLISH) publish();
