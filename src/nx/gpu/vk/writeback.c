@@ -45,6 +45,22 @@ static u64 nonzero_bytes(u64 x) {
     x |= x >> 1;
     return (x & 0x0101010101010101ull) * 0xFF;
 }
+/* The bytes of a result are compared a chunk at a time, and a storage result of a frame spends this on megabytes: the
+   words below hold no call, and a comparison of a whole chunk is a compile-time count the vectorizer takes, where a
+   libc memcmp's call and its dispatch cost more than the 1024 bytes it compares. A shorter chunk, the last one, goes
+   to memcmp */
+#define WB_CHUNK 1024
+static int wb_same(const u8* a, const u8* b, u32 n) {
+    u64 d = 0;
+    if (n != WB_CHUNK) return memcmp(a, b, n) == 0;
+    for (u32 k = 0; k < WB_CHUNK; k += 8) {
+        u64 x, y;
+        memcpy(&x, a + k, 8);
+        memcpy(&y, b + k, 8);
+        d |= x ^ y;
+    }
+    return d == 0;
+}
 
 void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkChangedRun run, void* user) {
     /* res and org are host copies: the shader's output read back into host-cached memory, and the bytes it started
@@ -59,11 +75,11 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
     if (in_guest(res, size) || in_guest(org, size)) fatal("vulkan: a storage result compared in guest memory");
     g_wb_cmp_bytes += size;
     for (u32 i = 0; i < size;) {
-        u32 end = size - i < 1024 ? size - i : 1024;
+        u32 end = size - i < WB_CHUNK ? size - i : WB_CHUNK;
         end += i;
-        /* Large storage bindings often change only a few bytes: the host's vectorized comparison of the two host
+        /* Large storage bindings often change only a few bytes: the vectorized comparison of the two host
            copies skips their unchanged ranges, and guest memory is read only where the shader changed a byte */
-        if (!memcmp(res + i, org + i, end - i)) {
+        if (wb_same(res + i, org + i, end - i)) {
             i = end;
             continue;
         }
