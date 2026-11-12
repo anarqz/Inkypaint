@@ -8,6 +8,8 @@
    These hooks are limited to the measured SDK 21.4.4 signatures and MemoryInfo's 0x40 bytes. */
 #include "nx/hle/hle.h"
 #include "hle/hook/hooks.hook.h"
+#include "nx/hle/hook/hook.h"
+#include "nx/hle/kernel/kernel.h"
 #include "nx/runtime/platform/log.h"
 
 static void allocator(u64 out[4], u64 alloc, u64 free_fn, u64 realloc_fn, u64 user) {
@@ -50,6 +52,32 @@ void nv_initialize_graphics(CPU* c, u64 memory, u64 size) {
     g_hle.hook.nv_initialized = 1;
     LOG("nv: native graphics initialized, guest pool %llx + %llx (host NVN owns GPU resources)\n",
         (unsigned long long)memory, (unsigned long long)size);
+    /* The console's gs boot (nn::gs::sdk::BootGraphicsSystem, which this handler replaces) also boots the gsv
+       user session. A game's codec video (its movies) locks that session: without it nn::gsv::GetUserSession()
+       answers 0, and nn::codec::video::Initialize faults at the first movie. The native NVN backend needs no gs
+       backend, so boot only the session, with the region the game passed (its remote form is null and 0) */
+    {
+        u64 boot = kernel_find_symbol_exact("_ZN2nn3gsv20BootWithRemoteMemoryENS0_12MemoryRegionE");
+        if (!boot)
+            WARN("gsv: the game exports no nn::gsv::BootWithRemoteMemory, so a movie will find no user session\n");
+        else {
+            hook_guest_call(c, boot, memory, size, 0, 0);
+            LOG("gsv: booted the user session that the codec video's movies lock\n");
+        }
+    }
+    /* The same console boot (BootGraphicsSystem) initializes the SDK's syncpoint library, whose interface
+       nn::syncpt::sdk::CreateSyncPointEvent reaches through the table nn::syncpt::sdk::Initialize fills: with no
+       interface, a movie's event registration jumps through 0. Its zero-argument form initializes for the same
+       remote pool (null and 0) that the game passes here */
+    {
+        u64 syncpt = kernel_find_symbol_exact("_ZN2nn6syncpt3sdk10InitializeEv");
+        if (!syncpt)
+            WARN("syncpt: the game exports no nn::syncpt::sdk::Initialize, so a movie's events will find no library\n");
+        else {
+            hook_guest_call(c, syncpt, 0, 0, 0, 0);
+            LOG("syncpt: the SDK's syncpoint library is initialized for the movie's events\n");
+        }
+    }
 }
 void nv_finalize_graphics(CPU* c) {
     (void)c;
