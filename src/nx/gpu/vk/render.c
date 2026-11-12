@@ -5166,6 +5166,7 @@ retry:
         vk_render_end(); /* the next capture's begin waits for this end outside a pass, and readers for its writes */
     }
     if (late_depth) vk_depth_shadow_finish(zt);
+    if (vk_rtdump_split()) vk_render_end(); /* Pass dump split: each draw ends its pass, so each draw gets a picture */
     if (xfb_stores.range.declared) xfb_bind_done(o, &xfb_stores);
     vk_buf_writable_commit();
     draw_images_commit(&images);
