@@ -2,6 +2,7 @@
 // Copyright 2026 the inkypaint contributors
 import AppKit
 import Foundation
+import CryptoKit
 
 /// Supported game identities and the verified Splatoon 3 build.
 enum Game {
@@ -17,6 +18,7 @@ struct GamePaths: Equatable {
     var data: URL
     var titleID: String = Game.titleID
     var sourceFolder: URL? = nil
+    var sourcePackage: URL? = nil
 
     var isRaiders: Bool { titleID == "0400380020056000" }
     var name: String { isRaiders ? "Splatoon Raiders" : Game.name }
@@ -32,7 +34,21 @@ struct GamePaths: Equatable {
             .appendingPathComponent("Logs/inkypaint", isDirectory: true)
     }
 
-    var work: URL { sourceFolder ?? data.appendingPathComponent(isRaiders ? "work/raiders" : "work/splatoon3", isDirectory: true) }
+    var work: URL {
+        if let sourceFolder { return sourceFolder }
+        if isRaiders, let package = sourcePackage {
+            var identity = Data(package.standardizedFileURL.path.utf8)
+            if let handle = try? FileHandle(forReadingFrom: package) {
+                if let header = try? handle.read(upToCount: 128) { identity.append(header) }
+                try? handle.close()
+            }
+            let size = (try? package.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            identity.append(Data(String(size).utf8))
+            let key = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+            return data.appendingPathComponent("work/raiders-nup/\(key)", isDirectory: true)
+        }
+        return data.appendingPathComponent(isRaiders ? "work/raiders" : "work/splatoon3", isDirectory: true)
+    }
     var recompiled: URL { data.appendingPathComponent("recompiled", isDirectory: true) }
     var gameDir: URL { recompiled.appendingPathComponent(titleID, isDirectory: true) }
     var executable: URL { gameDir.appendingPathComponent(titleID) }

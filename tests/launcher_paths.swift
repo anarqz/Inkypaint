@@ -66,6 +66,17 @@ struct PathsTest {
         precondition(saves("game") == [global])
         let splatoon = GamePaths(data: data)
         precondition(splatoon.saveDirectories(userData: runtimeData) == [global])
+        let package = root.appendingPathComponent("Raiders.nup")
+        try Data([0x4e, 0x55, 0x50, 1]).write(to: package)
+        var nup = GamePaths(data: data, titleID: title, sourcePackage: package)
+        let oldWork = nup.work
+        precondition(oldWork.path.contains("work/raiders-nup/"))
+        precondition(nup.work == oldWork)
+        try Data([0x4e, 0x55, 0x50, 1, 0]).write(to: package)
+        precondition(nup.work != oldWork)
+        nup.sourceFolder = root.appendingPathComponent("loose")
+        precondition(nup.work == nup.sourceFolder)
+        precondition(GamePaths(data: data, sourcePackage: package).work == splatoon.work)
         print("PASS macOS paths: installation recovery, folder selection, save layouts and title isolation")
     }
 }

@@ -5,10 +5,12 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QUrl>
+#include <QCryptographicHash>
 
 #ifdef Q_OS_WIN
 static const QString exe = QStringLiteral(".exe");
@@ -24,6 +26,14 @@ QString GamePaths::appData() {
 QString GamePaths::defaultData() { return QDir(appData()).filePath(QStringLiteral("data")); }
 QString GamePaths::logs() { return QDir(appData()).filePath(QStringLiteral("logs")); }
 QString GamePaths::work() const {
+    if (raiders() && !sourcePackage.isEmpty() && sourceFolder.isEmpty()) {
+        QFile file(sourcePackage);
+        // Header/TOC digest and file size distinguish archives without hashing gigabytes in the UI.
+        QByteArray identity = QFileInfo(sourcePackage).absoluteFilePath().toUtf8();
+        if (file.open(QIODevice::ReadOnly)) identity += file.read(128);
+        identity += QByteArray::number(QFileInfo(sourcePackage).size());
+        return QDir(data).filePath("work/raiders-nup/" + QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex()));
+    }
     if (!sourceFolder.isEmpty()) return sourceFolder;
     return QDir(data).filePath(raiders() ? QStringLiteral("work/raiders") : QStringLiteral("work/splatoon3"));
 }

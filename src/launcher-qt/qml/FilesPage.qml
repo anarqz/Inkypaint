@@ -29,7 +29,7 @@ PageScroll {
     Hero {
         title: app.prepared ? app.gameName + " is ready" : "Set up " + app.gameName
         subtitle: app.prepared ? "Recompiled for this PC, from your own copy of the game."
-                               : app.raiders ? "Choose your decrypted folder containing exefs and romfs. No encryption keys are needed."
+                               : app.raiders ? "Choose a decrypted folder or NUP package. No encryption keys are needed."
                                : "inkypaint turns your copy of the game into an app for this PC. You need the game, its 11.3.0 update and your console's keys."
         glyph: "▤"
     }
@@ -45,9 +45,11 @@ PageScroll {
             Layout.fillWidth: true
             ColumnLayout {
                 width: parent.width
-                InkText { text: "Decrypted game folder"; kind: "title" }
-                InkText { text: app.sourceFolder || "Select the folder containing exefs/main and romfs."; kind: "secondary"; Layout.fillWidth: true }
+                InkText { text: "Decrypted game files"; kind: "title" }
+                InkText { text: app.sourcePackage || app.sourceFolder || "Select a .nup file or the folder containing exefs/main and romfs."; kind: "secondary"; Layout.fillWidth: true }
                 InkButton { text: "Choose Raiders Folder…"; onClicked: decryptedDialog.open() }
+                InkButton { text: "Choose NUP…"; onClicked: nupDialog.open() }
+                InkText { text: "NUP files are verified and extracted before compiling. Keep space for the extracted game as well as the package."; kind: "caption"; Layout.fillWidth: true }
             }
         }
         DropArea { // files or folders dropped anywhere on the steps
@@ -108,7 +110,7 @@ PageScroll {
                 large: true
                 text: "Prepare " + app.gameName
                 iconText: "✦"
-                enabled: ((!app.raiders && app.sources.complete) || app.extracted) && app.setupStep === "idle"
+                enabled: ((!app.raiders && app.sources.complete) || app.extracted || (app.raiders && app.sourcePackage !== "")) && app.setupStep === "idle"
                 onClicked: app.requestPrepare()
             }
             InkButton { visible: !app.raiders; text: "Find in a Folder…"; anchors.verticalCenter: parent.verticalCenter; onClicked: scanDialog.open() }
@@ -325,6 +327,12 @@ PageScroll {
         id: decryptedDialog
         title: "Choose the decrypted Raiders folder"
         onAccepted: page.dataMessage = app.useDecryptedFolder(selectedFolder.toString()) ? "" : "That folder must contain exefs/main and romfs."
+    }
+    FileDialog {
+        id: nupDialog
+        title: "Choose a decrypted Raiders NUP"
+        nameFilters: ["NX Packages (*.nup *.NUP)"]
+        onAccepted: page.dataMessage = app.useNupFile(selectedFile.toString()) ? "" : "Choose a readable NUP v1 file. Full validation runs when you prepare the game."
     }
     FolderDialog {
         id: scanDialog

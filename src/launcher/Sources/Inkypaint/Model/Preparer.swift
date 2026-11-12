@@ -167,18 +167,23 @@ final class Preparer {
                     phase = .failed("The extracted game is missing. Set up the game again from the Files page.")
                     return
                 }
-                guard !paths.isRaiders else {
-                    phase = .failed("Choose a decrypted Raiders folder containing exefs/main and romfs first.")
-                    return
-                }
-                guard let base = sources.base, let update = sources.update, let keys = sources.prodKeys else {
-                    phase = .failed("Choose the game, its update and your prod.keys first.")
-                    return
-                }
                 phase = .extracting
                 detail = "Reading the game"
-                var args = ["--data", data, "-x", base.path, "--update", update.path, "--keys", keys.path]
-                if let titleKeys = sources.titleKeys { args += ["--title-keys", titleKeys.path] }
+                var args: [String]
+                if paths.isRaiders {
+                    guard let package = paths.sourcePackage else {
+                        phase = .failed("Choose a decrypted Raiders folder or NUP file first.")
+                        return
+                    }
+                    args = ["--data", data, "-x", package.path]
+                } else {
+                    guard let base = sources.base, let update = sources.update, let keys = sources.prodKeys else {
+                        phase = .failed("Choose the game, its update and your prod.keys first.")
+                        return
+                    }
+                    args = ["--data", data, "-x", base.path, "--update", update.path, "--keys", keys.path]
+                    if let titleKeys = sources.titleKeys { args += ["--title-keys", titleKeys.path] }
+                }
                 args += ["--out", paths.work.path]
                 try await execute(runtime, args)
             }

@@ -4,6 +4,7 @@
    NSP, the ExeFS and RomFS written straight into the output. Nothing hactool prints reaches the console but its last
    error, keys left out */
 #include "nx/runtime/driver/extract.h"
+#include "nx/runtime/driver/nup.h"
 #include "nx/runtime/driver/inkypaint.h"
 #include "nx/runtime/driver/container.h"
 #include "nx/loader/loader.h"
@@ -32,8 +33,9 @@ typedef struct {
 } ExtractState;
 
 static void extract_help(void) {
-    puts("Usage: scarletnx -x BASE.xci|BASE.nsp|BASE.dxci|BASE.dnsp|FOLDER [options]\n"
+    puts("Usage: scarletnx -x BASE.xci|BASE.nsp|BASE.dxci|BASE.dnsp|RAIDERS.nup|FOLDER [options]\n"
          "  FOLDER, an extracted game (exefs/, romfs/), is copied into --out as it is\n"
+         "  RAIDERS.nup imports an unencrypted NUP v1 base/newest update; requires --out DIR\n"
          "  --update FILE       Apply a same-title update during extraction, or add a DLC's RomFS image\n"
          "  --name NAME         Output name (default: base dump stem)\n"
          "  --out DIR           Output folder (default: work/NAME of the data folder)\n"
@@ -511,6 +513,10 @@ int snx_extract(int argc, char** argv, const SnxPaths* paths) {
     int result;
     result = parse_options(argc, argv, &options);
     if (result) return result == 2 ? 0 : 1;
+    if (snx_ends_with_nocase(options.base, ".nup")) {
+        if (options.update || options.icon) return snx_error("NUP import takes its updates from the package, without --update or --icon");
+        return snx_nup_extract(options.base, options.out);
+    }
     if (snx_extracted_game(options.base)) return copy_extracted(&options) ? 1 : 0;
     if (!paths || !paths->repo) return snx_error("-x needs the data folder (--repo)");
     if (!options.keys) options.keys = paths->keys;
