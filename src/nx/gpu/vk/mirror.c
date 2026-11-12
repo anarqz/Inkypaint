@@ -175,67 +175,65 @@ fail:
     return NULL;
 }
 
-/* The bytes to copy into the mirror: gathered in host memory first, so that staging takes their size alone, then
-   copied from staging in one command */
+/* The bytes to copy into the mirror: each run of them is written straight into the staging ring, where the GPU reads
+   it, so that no byte of a page is copied twice on the CPU, and the copy of the run into the mirror is recorded as
+   the run is written */
 typedef struct {
-    VkBufferCopy* r; /* srcOffset: in data */
+    VkBufferCopy* r; /* srcOffset: in the staging buffer rb[i] */
+    VkBuffer* rb;
     u32 n, cap;
-    u8* data;
-    u64 used, dcap;
 } Up;
+/* room for n bytes of the copy at dst of the mirror, in staging: where the caller writes them */
 static u8* up_bytes(Up* u, u64 dst, u64 n) {
-    if (u->used + n > u->dcap) {
-        u64 cap = u->dcap ? u->dcap : 65536;
-        while (cap < u->used + n) cap *= 2;
-        u8* grown = realloc(u->data, cap);
-        if (!grown) fatal("Out of memory bringing the GPU mirror up to date");
-        u->data = grown;
-        u->dcap = cap;
-    }
-    if (u->n && u->r[u->n - 1].dstOffset + u->r[u->n - 1].size == dst &&
-        u->r[u->n - 1].srcOffset + u->r[u->n - 1].size == u->used)
-        u->r[u->n - 1].size += n; /* goes on from the last */
+    VkBuffer sb;
+    u64 so = 0;
+    u8* p = vk_stage_upload(n, 16, &sb, &so);
+    if (!p) fatal("vulkan: no staging to bring the GPU mirror up to date");
+    /* runs staging keeps next to one another, at consecutive addresses of the mirror, are one copy */
+    if (u->n && u->rb[u->n - 1] == sb && u->r[u->n - 1].srcOffset + u->r[u->n - 1].size == so &&
+        u->r[u->n - 1].dstOffset + u->r[u->n - 1].size == dst)
+        u->r[u->n - 1].size += n;
     else {
         if (u->n == u->cap) {
             u32 cap = u->cap ? u->cap * 2 : 256;
             VkBufferCopy* grown = realloc(u->r, (size_t)cap * sizeof *grown);
+            VkBuffer* bufs;
             if (!grown) fatal("Out of memory bringing the GPU mirror up to date");
             u->r = grown;
+            bufs = u->rb ? realloc(u->rb, (size_t)cap * sizeof *bufs) : malloc((size_t)cap * sizeof *bufs);
+            if (!bufs) fatal("Out of memory bringing the GPU mirror up to date");
+            u->rb = bufs;
             u->cap = cap;
         }
-        u->r[u->n++] = (VkBufferCopy){u->used, dst, n};
+        u->rb[u->n] = sb;
+        u->r[u->n++] = (VkBufferCopy){so, dst, n};
     }
-    u8* p = u->data + u->used;
-    u->used += n;
     return p;
 }
-/* the bytes gathered, into staging and recorded as one copy into the mirror; 0 when staging has no room */
-static int up_end(Up* u) {
-    int ok = 1;
+/* the copies of the bytes gathered, recorded before the work that binds the mirror */
+static void up_end(Up* u) {
     if (u->n) {
-        VkBuffer sb;
-        u64 so;
-        u8* sp = vk_stage_upload(u->used, 16, &sb, &so);
-        if (sp) {
-            memcpy(sp, u->data, u->used);
-            for (u32 i = 0; i < u->n; i++) u->r[i].srcOffset += so;
-            VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                                  .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                                  .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-                                  .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
-                                  .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT};
-            VkDependencyInfo d = {
-                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
-            vk_render_end();
-            rec_CmdPipelineBarrier2(vk_cmd(), &d);
-            for (u32 i = 0; i < u->n; i += MIR_REGIONS) /* commands of a size the recording ring takes */
-                rec_CmdCopyBuffer(vk_cmd(), sb, g_mir.buf, u->n - i < MIR_REGIONS ? u->n - i : MIR_REGIONS, u->r + i);
-        } else
-            ok = 0;
+        VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                              .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                              .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                              .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+                              .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT};
+        VkDependencyInfo d = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+        vk_render_end();
+        rec_CmdPipelineBarrier2(vk_cmd(), &d);
+        for (u32 i = 0; i < u->n;) { /* the runs of one staging buffer in one command, of a size the ring takes */
+            u32 j = i + 1;
+            while (j < u->n && u->rb[j] == u->rb[i] && j - i < MIR_REGIONS) j++;
+            rec_CmdCopyBuffer(vk_cmd(), u->rb[i], g_mir.buf, j - i, u->r + i);
+            i = j;
+        }
     }
     free(u->r);
-    free(u->data);
-    return ok;
+    free(u->rb);
+    u->r = NULL;
+    u->rb = NULL;
+    u->n = u->cap = 0;
 }
 
 /* whether the mirror owns a part of guest memory [cpu, cpu + n): its bytes there are the mirror's (own_entries) */
@@ -412,7 +410,7 @@ int vk_mirror_slice(u64 gva, u64 len, VkBuffer* buf, u64* off) {
         }
     }
     int copied = u.n != 0;
-    if (!up_end(&u)) fatal("vulkan: no staging to bring the GPU mirror up to date");
+    up_end(&u);
     /* the owners' bytes over the binding, when there are any: copied each time, as an owner's resource changes with
        each write of its producer (own_hash would tell, at the cost of the walk) */
     if ((owners || own_hash(cpu, len, &(u64){0})) && up_owned(cpu, len)) copied = 1;
@@ -857,7 +855,7 @@ void vk_mirror_publish(void) {
             a = b;
         }
     }
-    if (!up_end(&u)) fatal("vulkan: no staging to bring the GPU mirror up to date");
+    up_end(&u);
     /* those copies before whatever reads the mirror next */
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
