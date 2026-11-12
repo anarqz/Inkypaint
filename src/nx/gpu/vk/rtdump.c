@@ -8,6 +8,7 @@
    pixels but one in 200 are white, then gamma encoded, and index.txt gives the scale and the range of each picture;
    UNORM targets are written as they are. A debugging tool: the pictures are the game's frame and stay local */
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,11 +64,31 @@ static struct {
     FILE* index;
 } g_rtd = {.on = -1};
 
+/* Pass dump frame "signal": no frame is dumped until the process gets SIGUSR1, then the next frame is. A person who
+   plays to a scene can then dump that scene */
+static volatile sig_atomic_t g_rtd_signal;
+#ifdef SIGUSR1
+static void rtd_on_signal(int sig) {
+    (void)sig;
+    g_rtd_signal = 1;
+}
+#endif
+
 static int rtd_on(void) {
+    if (g_rtd_signal) {
+        g_rtd_signal = 0;
+        if (!g_rtd.done) g_rtd.at = g_vk_present + 1;
+    }
     if (g_rtd.on < 0) {
         g_rtd.dir = g_settings.pass_dump;
         const char* at = g_settings.pass_dump_frame;
         g_rtd.at = at && *at ? (u32)strtoul(at, NULL, 10) : 1500;
+        if (at && !strcmp(at, "signal")) {
+            g_rtd.at = ~0u;
+#ifdef SIGUSR1
+            signal(SIGUSR1, rtd_on_signal);
+#endif
+        }
         g_rtd.on = g_rtd.dir && *g_rtd.dir;
         const char* target = g_settings.pass_dump_target[0] ? g_settings.pass_dump_target : NULL;
         /* an address with 0x before it is an address too: "%ux%u" reads "0x68e5..." as a size of 0 by 68 */

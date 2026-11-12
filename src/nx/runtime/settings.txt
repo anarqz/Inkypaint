@@ -1407,6 +1407,7 @@ setting Pass dump frame
     default ""
     startup
     help The frame whose passes Pass dump writes. Empty: frame 1500. With a trigger, the frames to wait after it
+    help "signal": the frame after the process gets SIGUSR1 (kill -USR1 PID), not on Windows
 setting Pass dump target
     key rt_dump_target
     text 64
