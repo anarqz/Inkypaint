@@ -8,6 +8,8 @@
    These hooks are limited to the measured SDK 21.4.4 signatures and MemoryInfo's 0x40 bytes. */
 #include "nx/hle/hle.h"
 #include "hle/hook/hooks.hook.h"
+#include "nx/hle/hook/hook.h"
+#include "nx/hle/kernel/kernel.h"
 #include "nx/runtime/platform/log.h"
 
 static void allocator(u64 out[4], u64 alloc, u64 free_fn, u64 realloc_fn, u64 user) {
@@ -50,6 +52,25 @@ void nv_initialize_graphics(CPU* c, u64 memory, u64 size) {
     g_hle.hook.nv_initialized = 1;
     LOG("nv: native graphics initialized, guest pool %llx + %llx (host NVN owns GPU resources)\n",
         (unsigned long long)memory, (unsigned long long)size);
+    /* The function this handler replaces does one more thing than the native backend needs: SDK 21's
+       nv::InitializeGraphics is a check (remote memory at least 0x8000 bytes, page aligned) and then a tail call to
+       nn::gs::sdk::BootGraphicsSystem with the same arguments, since nn::gs::sdk::CanBootWithRemoteMemory answers 1.
+       A game's codec video (its movies) needs that boot: it starts the gsv user session, which nn::gsv::GetUserSession
+       must answer, and it initializes the SDK's syncpoint library through nn::syncpt::sdk::InitializeEx with the cache
+       region in the SDK's own memory, which also binds that cache to gsv (BindSyncpointMemory). The library's
+       nn::syncpt::sdk::TryWaitSyncPoint then reads the counters from the bound cache; a library initialized without
+       that region (nn::syncpt::sdk::Initialize) has no cache to read, so its first fence check on a movie frame
+       answers "not reached" and the movie's event callback asserts. The gsv service is this runtime's, so its boot
+       runs as on the console; the game's NNVN resources stay with the native backend */
+    {
+        u64 boot = kernel_find_symbol_exact("_ZN2nn2gs3sdk18BootGraphicsSystemEPvm");
+        if (!boot)
+            WARN("gs: the game exports no nn::gs::sdk::BootGraphicsSystem, so a movie will find no decoder session\n");
+        else {
+            hook_guest_call(c, boot, memory, size, 0, 0);
+            LOG("gs: the SDK's graphics system is booted, with the gsv session and the syncpoint cache it binds\n");
+        }
+    }
 }
 void nv_finalize_graphics(CPU* c) {
     (void)c;
