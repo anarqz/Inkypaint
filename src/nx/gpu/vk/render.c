@@ -1327,6 +1327,16 @@ typedef struct {
     u32 tic[8], tsc[8];
     Surf* t;
 } TexRes;
+/* Statistics of what the texture bindings of the draws cost the GPU thread: the sets stage_set builds, the slots it
+   binds, what tex_resolve answered from its memo, the views and samplers it found, and the descriptor writes and key
+   words desc_set_cached handles. They size the work of item 7 of docs/dev/draw-cost.md, which removes the slot bindings
+   from each draw's set. The GPU thread alone counts them */
+u64 g_vk_set_calls, g_vk_tex_slots, g_vk_tex_indexed_sets, g_vk_tex_resolved, g_vk_tex_resolve_hits, g_vk_tex_views,
+    g_vk_tex_samplers, g_vk_cb_ranges, g_vk_cb_bytes, g_vk_desc_writes, g_vk_desc_key_words;
+/* What cb_get copied into staging for the draws' constant buffers, and why a kept entry was not there: 0 no entry, 1
+   another address, 2 the CPU wrote since, 3 a submission ended, 4 a larger range, 5 a compute or buffer result was
+   added, 6 the range's memory was written by the GPU (item 2 of docs/dev/draw-cost.md) */
+u64 g_vk_cb_copies, g_vk_cb_copy_bytes, g_vk_cb_miss[7], g_vk_cb_buffer_path;
 /* A capture slice shares the original shader state but writes host-only scratch attachments. */
 static struct {
     VkCapture* images;
@@ -1440,11 +1450,13 @@ static void tex_resolve(const DsState* ds, u32 handle, TexRes* x) {
     /* a pending storage image over this texture's own memory invalidates it; one elsewhere does not. The global flag
        alone dropped every memo once any fragment program's storage image was pending, so a race that draws its
        targets and writes storage images in the same frame re-resolved every texture of every draw */
+    g_vk_tex_resolved++;
     if (m && m->surf_epoch == vk_surf_epoch_at(m->t_gva) && tex_memo_unwritten(m, tic_at, tsc_at, epoch, now) &&
         !(g_gfx_img_any && vk_gfx_image_pending(m->t->gva, vk_surf_guest_size(m->t))) &&
         tex_memo_unpended(m, tic_at, tsc_at, adds) &&
         (m->gw == gw || (!gpu_mem_dirty_since(m->gw, tic_at, 32) && !gpu_mem_dirty_since(m->gw, tsc_at, 32)))) {
         m->gw = gw;
+        g_vk_tex_resolve_hits++;
         m->used = ++g_tex_memo.use;
         memcpy(x->tic, m->tic, sizeof x->tic);
         memcpy(x->tsc, m->tsc, sizeof x->tsc);
@@ -1758,6 +1770,7 @@ static VkComponentMapping tex_map(const Surf* t, const u32* tic) {
 }
 
 VkImageView vk_tex_bind_view(Surf* t, VkImageViewType want, const u32* tic, const u32* tsc, int num) {
+    g_vk_tex_views++;
     int stencil = t && t->f.stencil && vk_tic_reads_stencil(tic);
     if (!t || (stencil ? 1 : t->f.is_int ? (t->f.sint ? 2 : 1) : 0) != num) return VK_NULL_HANDLE;
     VkComponentMapping map = tex_map(t, tic);
@@ -1776,6 +1789,7 @@ static int tex_map_identity(VkComponentMapping map) {
    mipmaps only, as the yuzu family and Ryujinx do (a cube, a 3D LUT or a copied target keeps the game's) */
 VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, int num, const Surf* tex,
                               VkImageViewType want) {
+    g_vk_tex_samplers++;
     u32 tc[8];
     memcpy(tc, tsc, sizeof tc);
     /* the compare mode is what the shader declares */
@@ -1871,6 +1885,8 @@ static int root_get(const DsState* ds, u32 sz, VkBuffer* buf, u64* off) {
     return 1;
 }
 static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
+    g_vk_cb_ranges++;
+    g_vk_cb_bytes += sz;
     static CbEntry c[DS_GFX_STAGES][18];
     static CbEntry by_addr[1024];
     DsCbBlock in = ds_cb_inline(ds, stage, (u32)i);
@@ -1883,9 +1899,14 @@ static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u6
         }
         u8* p = vk_stage(sz, vk_stage_align(), buf, off);
         if (!p) return 0;
+        u64 t = plat_ns();
         u32 n = sz < in.size ? sz : in.size;
         memcpy(p, in.bytes, n);
+        g_vk_cb_copies++;
+        g_vk_cb_copy_bytes += sz;
         memset(p + n, 0, sz - n); /* past the block: zeros, as an unbound buffer reads */
+        g_stage_cost_ns[STAGE_COST_CB] += plat_ns() - t;
+        g_stage_cost_bytes[STAGE_COST_CB] += sz;
         c[stage][i].a = 0;
         c[stage][i].in = in.bytes;
         c[stage][i].gen = ds->gen[DS_INLINE];
@@ -1915,6 +1936,21 @@ static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u6
         *off = e->off;
         return 1;
     }
+    /* statistics: why the kept entries did not hold, as item 2 of docs/dev/draw-cost.md needs to know */
+    if (!e->a && !x->a)
+        g_vk_cb_miss[0]++;
+    else if (e->a != a)
+        g_vk_cb_miss[1]++;
+    else if (e->epoch != epoch)
+        g_vk_cb_miss[2]++;
+    else if (e->frame != vk_submit_number())
+        g_vk_cb_miss[3]++;
+    else if (e->sz < sz)
+        g_vk_cb_miss[4]++;
+    else if (e->cs_adds != vk_compute_adds() || e->gfx_adds != vk_buf_adds())
+        g_vk_cb_miss[5]++;
+    else
+        g_vk_cb_miss[6]++;
     /* a constant buffer's bytes are usually the CPU's, in one run: copy them straight into staging. The general buffer
        path (the mirror, the cache, the hash) runs only where a result holds them, the mirror has them, the run isn't
        whole, or unified memory reads them in place */
@@ -1923,11 +1959,20 @@ static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u6
         if (src) {
             u8* p = vk_stage_upload(sz, vk_stage_align(), buf, off);
             if (!p) return 0;
+            u64 t = plat_ns();
             memcpy(p, src, sz);
+            g_vk_cb_copies++;
+            g_vk_cb_copy_bytes += sz;
+            g_stage_cost_ns[STAGE_COST_CB] += plat_ns() - t;
+            g_stage_cost_bytes[STAGE_COST_CB] += sz;
         } else if (!vk_buf_get_uniform(a, sz, buf, off))
             return 0;
+        else
+            g_vk_cb_buffer_path++;
     } else if (!(a ? vk_buf_get_uniform(a, sz, buf, off) : vk_buf_copy(a, sz, buf, off)))
         return 0;
+    else
+        g_vk_cb_buffer_path++;
     if (pending) {
         e->a = 0;
         return 1;
@@ -2421,6 +2466,8 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
        then hash them with the SIMD dispatcher instead of two serial multiply chains for every descriptor. */
     u64 key[VK_DESCRIPTOR_KEY_WORDS(SNX_VKB_END, SNX_VKB_END + 2 * SNX_TEX_ARRAY)];
     size_t words = vk_descriptor_key(key, layout, d->w, d->n);
+    g_vk_desc_writes += d->n;
+    g_vk_desc_key_words += words;
     u64 hash[2];
     vk_hash128(key, words * sizeof *key, hash);
     u64 frame = ((vk_frame_id() + 1) << 2) | (g_vk.has_descriptor_heaps ? 2 : g_vk.has_descriptor_buffers ? 1 : 0);
@@ -2470,6 +2517,7 @@ static u64 g_mesh_first_off;
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const VkViewport* screen, const XfbBind* xfb) {
+    g_vk_set_calls++;
     VkDescriptorSetLayout layout = g_vk_dslayout[s->indexed][shader_vk_set(s->stage)];
     VkDescriptorSet set = VK_NULL_HANDLE; /* the writes take it once their contents are known (desc_set_cached) */
     DescWrites d;
@@ -2559,6 +2607,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             }
         }
     }
+    if (table_count) g_vk_tex_indexed_sets++;
     if (table_count &&
         !tex_tables_set(ds, stage, s, table_first, table_count, rt, zt, n,
                         images->sampled_general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &d, set))
@@ -2678,6 +2727,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         VkSampler smp = vk_tex_bind_sampler(x->tsc, x->tic, st, num, sampled, want);
         if (!smp) return VK_NULL_HANDLE;
         u32 b = SNX_VKB_TEX + i;
+        g_vk_tex_slots++;
         d.ii[b] = (VkDescriptorImageInfo){smp, view, layout};
         d.w[d.n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                             .dstSet = set,

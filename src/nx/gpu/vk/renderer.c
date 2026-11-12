@@ -725,6 +725,23 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                 (unsigned long long)g_vk_dset_new, (unsigned long long)g_vk_dset_reused, vk_desc_pools(),
                 (unsigned long long)vk_desc_array_sets(), (unsigned long long)g_vk_draw_kept,
                 (unsigned long long)g_vk_draw_checked, (unsigned long long)g_vk_targets_kept);
+            LOG("vulkan: textures: %llu stage sets (%llu with indexed arrays) bound %llu slots; %llu resolves answered "
+                "from a memo %llu times, %llu views and %llu samplers; %llu constant buffer ranges of %llu bytes; "
+                "%llu descriptor writes over %llu key words\n",
+                (unsigned long long)g_vk_set_calls, (unsigned long long)g_vk_tex_indexed_sets,
+                (unsigned long long)g_vk_tex_slots, (unsigned long long)g_vk_tex_resolved,
+                (unsigned long long)g_vk_tex_resolve_hits, (unsigned long long)g_vk_tex_views,
+                (unsigned long long)g_vk_tex_samplers, (unsigned long long)g_vk_cb_ranges,
+                (unsigned long long)g_vk_cb_bytes, (unsigned long long)g_vk_desc_writes,
+                (unsigned long long)g_vk_desc_key_words);
+            LOG("vulkan: constant buffers: %llu copies of %llu MB into staging, %llu calls on the buffer path; kept "
+                "entry misses: none %llu, address %llu, CPU write %llu, submission %llu, size %llu, result added %llu, "
+                "GPU write %llu\n",
+                (unsigned long long)g_vk_cb_copies, (unsigned long long)(g_vk_cb_copy_bytes >> 20),
+                (unsigned long long)g_vk_cb_buffer_path, (unsigned long long)g_vk_cb_miss[0],
+                (unsigned long long)g_vk_cb_miss[1], (unsigned long long)g_vk_cb_miss[2],
+                (unsigned long long)g_vk_cb_miss[3], (unsigned long long)g_vk_cb_miss[4],
+                (unsigned long long)g_vk_cb_miss[5], (unsigned long long)g_vk_cb_miss[6]);
             {
                 static u64 synced_was;
                 if (g_rec_barriers_synced != synced_was)

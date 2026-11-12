@@ -6,6 +6,7 @@
    buffers), a ring its storage results are copied back into for the CPU, descriptor pools, and the resources to
    destroy once its work is done; none of them is reused before its last submission has finished. Ending a frame at a
    submit would reset them mid-draw, and wait for the GPU at every submit. */
+#define _GNU_SOURCE /* dladdr, before any header */
 #include "nx/gpu/vk/descriptor_objects.h"
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,12 @@
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/platform/tracy.h"
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 typedef struct {
     VkImage img;
@@ -500,6 +507,66 @@ VkCommandBuffer vk_cmd(void) {
 
 /* What the rings handed out, by ring and by where its memory is (above), for vk_buffer_stats */
 static u64 g_xfer[XRING_N][XFER_N];
+u64 g_stage_cost_bytes[STAGE_COST_N], g_stage_cost_ns[STAGE_COST_N];
+/* Which caller asked for a ring's bytes, for vk_buffer_stats: the CPU writes what it is handed, so these are the
+   copies of the GPU thread's frame. A caller names its symbol, where the platform has them */
+#define STAGE_CALLERS 64
+typedef struct {
+    void* pc;
+    u64 bytes, calls;
+} StageCaller;
+static StageCaller g_stage_caller[STAGE_CALLERS];
+static int g_stage_caller_quiet; /* a wrapper above noted the caller already (vk_stage_guest_input) */
+static void stage_note(void* pc, u64 size) {
+    u32 free_at = STAGE_CALLERS;
+    /* every ring allocation of the frame asks: the scan below is not in a run that doesn't report it */
+    if (!g_settings.buffer_copy_stats || !pc || g_stage_caller_quiet) return;
+    for (u32 i = 0; i < STAGE_CALLERS; i++) {
+        if (g_stage_caller[i].pc == pc) {
+            g_stage_caller[i].bytes += size;
+            g_stage_caller[i].calls++;
+            return;
+        }
+        if (!g_stage_caller[i].pc && free_at == STAGE_CALLERS) free_at = i;
+    }
+    if (free_at == STAGE_CALLERS) return; /* a handful of sites fill it; the rest go uncounted */
+    g_stage_caller[free_at].pc = pc;
+    g_stage_caller[free_at].bytes = size;
+    g_stage_caller[free_at].calls = 1;
+}
+static void stage_callers_report(void) {
+    /* the CPU's time in the marking of guest bytes for the GPU, by path, with its bytes: is a copy slow per byte
+       (page faults, mapped memory) or is there more of it than the counters above counted */
+    static const char* const cost[STAGE_COST_N] = {"guest read", "texture upload", "constant buffer", "buffer"};
+    for (u32 i = 0; i < STAGE_COST_N; i++)
+        if (g_stage_cost_bytes[i])
+            LOG("vulkan: %s: %llu MB in %.1f ms (%.2f GB/s)\n", cost[i],
+                (unsigned long long)(g_stage_cost_bytes[i] >> 20), (double)g_stage_cost_ns[i] / 1e6,
+                g_stage_cost_ns[i] ? (double)g_stage_cost_bytes[i] / (double)g_stage_cost_ns[i] : 0.0);
+    memset(g_stage_cost_bytes, 0, sizeof g_stage_cost_bytes);
+    memset(g_stage_cost_ns, 0, sizeof g_stage_cost_ns);
+    for (u32 n = 0; n < 8; n++) { /* the biggest first */
+        u32 top = STAGE_CALLERS;
+        for (u32 i = 0; i < STAGE_CALLERS; i++)
+            if (g_stage_caller[i].bytes && (top == STAGE_CALLERS || g_stage_caller[i].bytes > g_stage_caller[top].bytes))
+                top = i;
+        if (top == STAGE_CALLERS) break;
+        const StageCaller* c = &g_stage_caller[top];
+        const char* name = NULL;
+        u64 off = (u64)(uintptr_t)c->pc; /* the address the binary was linked at, when the platform names no symbol */
+#if defined(__linux__)
+        Dl_info info;
+        if (dladdr(c->pc, &info)) {
+            if (info.dli_sname) name = info.dli_sname, off = (u64)(uintptr_t)c->pc - (u64)(uintptr_t)info.dli_saddr;
+            else if (info.dli_fbase) off = (u64)(uintptr_t)c->pc - (u64)(uintptr_t)info.dli_fbase;
+        }
+#endif
+        LOG("vulkan: ring bytes from %s%s%#llx: %llu MB in %llu calls\n", name ? name : "", name ? "+" : "pc+",
+            (unsigned long long)off, (unsigned long long)(c->bytes >> 20), (unsigned long long)c->calls);
+        g_stage_caller[top].bytes = 0; /* printed once */
+    }
+    memset(g_stage_caller, 0, sizeof g_stage_caller);
+}
 static u32 xfer_where(const VmaAllocationInfo* info) {
     const VkPhysicalDeviceMemoryProperties* mp;
     VkMemoryPropertyFlags f;
@@ -522,6 +589,20 @@ void vk_stage_report(void) {
         "buffers made for them in all\n",
         line, (unsigned long long)(vk_ring_bytes() >> 20), (unsigned long long)g_cmd.made);
     memset(g_xfer, 0, sizeof g_xfer);
+    stage_callers_report();
+#if defined(__linux__) || defined(__APPLE__)
+    { /* this thread's page faults: the ring chunks it writes into are first touched there */
+        static u64 faults_was[2];
+        struct rusage ru;
+        if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+            u64 minor = (u64)ru.ru_minflt, major = (u64)ru.ru_majflt;
+            LOG("vulkan: this thread's page faults over 600 presents: %llu minor, %llu major\n",
+                (unsigned long long)(minor - faults_was[0]), (unsigned long long)(major - faults_was[1]));
+            faults_was[0] = minor;
+            faults_was[1] = major;
+        }
+    }
+#endif
 }
 
 /* a new buffer of size bytes for ring, handed out to slot (a frame slot plus one): in device memory the CPU maps when
@@ -748,11 +829,12 @@ static u8* stage_alloc(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocati
 }
 u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocation* mem)
 {
+	stage_note(__builtin_return_address(0), size);
 	return stage_alloc(size, align, buf, off, mem, 1);
 }
-
 u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off)
 {
+	stage_note(__builtin_return_address(0), size);
 	return stage_alloc(size, align, buf, off, NULL, 1);
 }
 
@@ -761,6 +843,7 @@ u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off)
  * snapshots in host memory; stable buffers get their own device-local copies. */
 u8* vk_stage_upload(u64 size, u64 align, VkBuffer* buf, u64* off)
 {
+	stage_note(__builtin_return_address(0), size);
 	return stage_alloc(size, align, buf, off, NULL, 0);
 }
 
@@ -782,7 +865,11 @@ u8* vk_stage_guest_input(u64 gva, u64 source_size, u64 bytes, VkBuffer* buf, u64
             }
             o += n;
         }
-    return gpu ? vk_stage(bytes, vk_stage_align(), buf, off) : vk_stage_upload(bytes, vk_stage_align(), buf, off);
+    stage_note(__builtin_return_address(0), bytes);
+    g_stage_caller_quiet = 1;
+    u8* p = gpu ? vk_stage(bytes, vk_stage_align(), buf, off) : vk_stage_upload(bytes, vk_stage_align(), buf, off);
+    g_stage_caller_quiet = 0;
+    return p;
 }
 
 /* The staging ring can be device-local memory behind the BAR, where every CPU read crosses PCIe uncached: comparing
@@ -790,6 +877,7 @@ u8* vk_stage_guest_input(u64 gva, u64 source_size, u64 bytes, VkBuffer* buf, u64
    on the GPU into host-cached memory instead, and read from there. */
 u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem) {
     vk_cmd();
+    stage_note(__builtin_return_address(0), size);
     return ring_alloc(&g_fr[g_cur], XRING_BACK, size, g_vk.props.limits.nonCoherentAtomSize, buf, off, mem);
 }
 
@@ -797,6 +885,7 @@ u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, VmaAllocation* mem) {
    crossed PCIe twice or more: written there by the GPU and read back by every draw that bound it */
 int vk_stage_device(u64 size, u64 align, VkBuffer* buf, u64* off) {
     vk_cmd();
+    stage_note(__builtin_return_address(0), size);
     return ring_take(&g_fr[g_cur], XRING_DEVICE, size, align, buf, off, NULL) != NULL;
 }
 

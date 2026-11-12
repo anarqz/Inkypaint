@@ -1770,6 +1770,22 @@ typedef struct {
 int vk_release_read_counts(u64 gva, void* dst, u64 len, SamplesCount* counts, u32 max, u32* n);
 extern u64 g_vk_release_forwards;           /* statistics: reads vk_release_read answered */
 extern u64 g_vk_dset_new, g_vk_dset_reused; /* statistics: descriptor sets written, reused for the same contents */
+/* Statistics of the draws' texture bindings, which item 7 of docs/dev/draw-cost.md removes: the stage_set calls, the
+   texture slots they bind, the sets with indexed texture arrays, tex_resolve calls and the ones its memo answered, the
+   views and samplers they found, the constant buffer ranges they staged (with their bytes), and the descriptor writes
+   and key words desc_set_cached handled. The GPU thread alone counts them */
+extern u64 g_vk_set_calls, g_vk_tex_slots, g_vk_tex_indexed_sets, g_vk_tex_resolved, g_vk_tex_resolve_hits,
+    g_vk_tex_views,     g_vk_tex_samplers, g_vk_cb_ranges, g_vk_cb_bytes, g_vk_desc_writes, g_vk_desc_key_words;
+/* What cb_get copied into staging for the draws' constant buffers, the calls it sent to the buffer path, and why a
+   kept entry was not there: 0 none, 1 another address, 2 a CPU write, 3 the end of a submission, 4 a larger range, 5 a
+   compute or buffer result added, 6 a GPU write of the range's memory (item 2 of docs/dev/draw-cost.md) */
+extern u64 g_vk_cb_copies, g_vk_cb_copy_bytes, g_vk_cb_buffer_path, g_vk_cb_miss[7];
+/* The CPU's time in marking guest bytes for the GPU, by path (printed under vk_buffer_stats): STAGE_COST_GUEST_READ is
+   vk_guest_read (owned.c), STAGE_COST_TEXTURE a block-linear level's upload (texture.c), STAGE_COST_CB a draw's
+   constant buffers (render.c), STAGE_COST_BUF a buffer's bytes (buffer.c). A copy slow per byte is page faults or
+   mapped memory; one fast is only large */
+enum { STAGE_COST_GUEST_READ, STAGE_COST_TEXTURE, STAGE_COST_CB, STAGE_COST_BUF, STAGE_COST_N };
+extern u64 g_stage_cost_bytes[STAGE_COST_N], g_stage_cost_ns[STAGE_COST_N];
 extern u64 g_vk_itable_uploads, g_vk_itable_reused, g_vk_itable_bytes; /* indexed uniform staging statistics */
 void vk_render_upload_cache_reset(void); /* renderer start: invalidate staging addresses from an earlier device */
 u32 vk_release_value(u32 id);

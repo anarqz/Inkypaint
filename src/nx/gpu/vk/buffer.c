@@ -3520,7 +3520,10 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     if (!e || !e->own) {
         if (e) e->buf = VK_NULL_HANDLE; /* a failed allocation must not leave the old snapshot reusable */
         if (!(staged = vk_stage_upload(len, vk_stage_align(), &sb, &so))) return 0;
+        u64 t = plat_ns();
         h = vk_hash_copy(staged, src, len);
+        g_stage_cost_ns[STAGE_COST_BUF] += plat_ns() - t;
+        g_stage_cost_bytes[STAGE_COST_BUF] += len;
     } else
         h = vk_hash(src, len);
     g_checks.hashes++;
@@ -3556,7 +3559,10 @@ static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 al
     if (!e->own) {
         if (!staged) { /* its own buffer was dropped above: the bytes changed */
             if (!(staged = vk_stage_upload(len, vk_stage_align(), &sb, &so))) return 0;
+            u64 t = plat_ns();
             memcpy(staged, src, len);
+            g_stage_cost_ns[STAGE_COST_BUF] += plat_ns() - t;
+            g_stage_cost_bytes[STAGE_COST_BUF] += len;
         }
         /* a big range takes its own buffer at once when writes are tracked: changes then patch it (patch_own) */
         if (ncounts || !((e->stable >= 2 || (len >= PATCH_MIN && g_ww > 0)) && make_own(i, sb, so))) {
