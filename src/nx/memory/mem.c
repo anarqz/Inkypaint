@@ -237,7 +237,10 @@ static u32 g_nblk, g_capblk;
    page run it touches, about two million times a second in one game, across more blocks than a few kept runs held:
    with one run kept, or a handful searched, it took g_mem_lk and searched the blocks for most of them */
 static u64 g_unmap_gen = 1;
-#define MEM_RUNS 64
+#define MEM_RUNS 2048 /* the GPU thread asks about thousands of 1 MiB granules a frame: 64 slots thrashed, and 512
+                         still lost runs to conflicts, and each miss takes the memory lock and searches the blocks.
+                         Each entry holds the generation its run was found in, so a change of the blocks empties the
+                         table without a memset */
 #define MEM_RUN_SLOT(a) (((a) >> 20) & (MEM_RUNS - 1))
 /* this thread's state */
 static _Thread_local struct {
@@ -245,8 +248,8 @@ static _Thread_local struct {
        report's queries (mem_query) read the list without taking the lock again */
     int held;
     struct {
-        u64 lo[MEM_RUNS], hi[MEM_RUNS], gen;
-    } runs;
+        u64 lo, hi, gen; /* the run found, and the g_unmap_gen it stays mapped for (0: never written) */
+    } runs[MEM_RUNS];
 } t_mem;
 static void runs_stale_nl(void) { __atomic_add_fetch(&g_unmap_gen, 1, __ATOMIC_RELEASE); }
 static void mem_lock(void) {
@@ -1234,8 +1237,8 @@ u64 mem_mapped_run(u64 addr, u64 size) {
     int mine;
     if (!size) return 0;
     i = MEM_RUN_SLOT(addr);
-    if (__atomic_load_n(&g_unmap_gen, __ATOMIC_ACQUIRE) == t_mem.runs.gen && addr >= t_mem.runs.lo[i] &&
-        addr < t_mem.runs.hi[i] && size <= t_mem.runs.hi[i] - addr)
+    if (__atomic_load_n(&g_unmap_gen, __ATOMIC_ACQUIRE) == t_mem.runs[i].gen && addr >= t_mem.runs[i].lo &&
+        addr < t_mem.runs[i].hi && size <= t_mem.runs[i].hi - addr)
         return size;
     /* after the kept runs: each thread-local is a call on macOS (_tlv_get_addr), on a path taken millions of times a
        second. A crash report's queries come from the thread that holds the lock */
@@ -1258,13 +1261,10 @@ u64 mem_mapped_run(u64 addr, u64 size) {
             lim = blk_end(&g_blk[b]);
         }
         run = (lim < end ? lim : end) - addr;
-        if (lim > addr) {
-            if (t_mem.runs.gen != gen) { /* the runs kept are of an older generation */
-                memset(&t_mem.runs, 0, sizeof t_mem.runs);
-                t_mem.runs.gen = gen;
-            }
-            t_mem.runs.lo[i] = lo;
-            t_mem.runs.hi[i] = lim;
+        if (lim > addr) { /* the entry's generation goes last: until it does, the run looked at is the old one */
+            t_mem.runs[i].lo = lo;
+            t_mem.runs[i].hi = lim;
+            __atomic_store_n(&t_mem.runs[i].gen, gen, __ATOMIC_RELAXED);
         }
     }
     if (mine) mem_unlock();
