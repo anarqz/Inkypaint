@@ -416,6 +416,8 @@ void AppModel::play() {
     askingQuit_ = false;
     game_ = new QProcess(this);
     game_->setProgram(paths_.executable());
+    // the launch setting the runtime documents as "GDB stub": -S opens it on port 1234 without stopping the game
+    if (settings_.raw("gdbstub") == "on") game_->setArguments({QStringLiteral("-S")});
     game_->setWorkingDirectory(paths_.gameDir());
     auto environment = Bundled::environment(!password.isNull());
     if (direct_ || gamingMode()) environment.remove("INKYPAINT_LAUNCHER");
