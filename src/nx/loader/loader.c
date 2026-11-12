@@ -415,9 +415,23 @@ static int read_relocations(Parse* p, const Dynamic* d, unsigned table, unsigned
     return 0;
 }
 
+/* the name of the symbol a relocation's info names, from the module's dynamic string table, or NULL outside it */
+static const char* imported_name(const Parse* p, const Dynamic* d, SnxU64 info) {
+    SnxModuleImage* m = p->m;
+    SnxU64 entry = p->is64 ? 24 : 16, index = p->is64 ? info >> 32 : info >> 8, at, name, strsz;
+    if (!d->have[DT_SYMTAB] || !d->have[DT_STRTAB]) return NULL;
+    if (d->have[DT_SYMENT] && d->value[DT_SYMENT] != entry) return NULL;
+    at = d->value[DT_SYMTAB] + index * entry;
+    if (!inside(at, p->word == 8 ? 16 : 12, m->image_size)) return NULL;
+    name = snx_ld_le32(m->image + at);
+    strsz = d->have[DT_STRSZ] ? d->value[DT_STRSZ] : 0;
+    if (!strsz || name >= strsz || !inside(d->value[DT_STRTAB], strsz, m->image_size)) return NULL;
+    if (!memchr(m->image + d->value[DT_STRTAB] + name, 0, (size_t)(strsz - name))) return NULL;
+    return (const char*)m->image + d->value[DT_STRTAB] + name;
+}
 /* DT_JMPREL, the imports' JUMP_SLOTs (RELA or REL, as DT_PLTREL says). Until the game's linker binds an import, its
    slot holds the module's own code that calls the linker (the PLT's first entry), which nothing else points at: a
-   seed, as a relative relocation's code address is */
+   seed, as a relative relocation's code address is. Each slot and its import's name are kept for the dump */
 static int read_jump_slots(Parse* p, const Dynamic* d) {
     SnxModuleImage* m = p->m;
     unsigned words = d->have[DT_PLTREL] ? (d->value[DT_PLTREL] == DT_RELA ? 3u : 2u) : p->is64 ? 3u : 2u;
@@ -431,7 +445,24 @@ static int read_jump_slots(Parse* p, const Dynamic* d) {
     for (at = d->value[DT_JMPREL]; at < d->value[DT_JMPREL] + size; at += entry) {
         info = word_at(p, at + p->word);
         type = p->is64 ? info & 0xFFFFFFFFUL : info & 0xFF;
-        if (type == slot && relocate(p, word_at(p, at), 0, 0)) return -1;
+        if (type != slot) continue;
+        {
+            const char* name = imported_name(p, d, info);
+            if (name) {
+                if (m->slot_count == m->slot_cap) {
+                    size_t cap = m->slot_cap ? m->slot_cap * 2 : 32;
+                    SnxImportSlot* grown = (SnxImportSlot*)snx_realloc(m->slots, cap * sizeof(*grown));
+                    if (!grown)
+                        return fail(p->error, p->error_size, snx_format("%s: out of memory for its imports", m->path));
+                    m->slots = grown;
+                    m->slot_cap = cap;
+                }
+                m->slots[m->slot_count].slot = word_at(p, at);
+                m->slots[m->slot_count].name = name;
+                m->slot_count++;
+            }
+        }
+        if (relocate(p, word_at(p, at), 0, 0)) return -1;
     }
     return 0;
 }
@@ -742,6 +773,7 @@ void snx_free_module(SnxModuleImage* module) {
     free(module->image);
     free(module->nacp_data);
     free(module->symbols);   /* the imports too */
+    free(module->slots);
     free(module->functions); /* the relptrs, the routed functions and the FDEs too */
     free(module->eh_error);
     memset(module, 0, sizeof(*module));
@@ -1370,6 +1402,9 @@ int snx_dump_program(const char* entry, const char* outdir, char* error, size_t 
             fprintf(f, "symbol %llx %llx %llx %s\n", (unsigned long long)m->symbols[j].value,
                     (unsigned long long)m->symbols[j].size, (unsigned long long)m->symbols[j].type,
                     m->symbols[j].name);
+        /* where its linker writes each import's address: the slot of the code that calls it, and what it calls */
+        for (j = 0; j < m->slot_count; ++j)
+            fprintf(f, "import %llx %s\n", (unsigned long long)m->slots[j].slot, m->slots[j].name);
         for (; k < nmatch && match[k].addr < m->base + m->size; ++k)
             fprintf(f, "match %llx %u %s\n", (unsigned long long)(match[k].addr - m->base), (unsigned)match[k].words,
                     program.modules[st.sdk].symbols[match[k].symbol].name);
