@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "common/utilities/common.h"
+#include "common/utilities/copy.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
@@ -440,8 +441,8 @@ static void submit_run(const void* p) {
 void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
                    const VkSemaphoreSubmitInfo* s, u32 ns) {
     Submit x = {.up = up, .cb = cb, .nw = nw, .ns = ns, .timeline = s[0].semaphore, .value = s[0].value};
-    memcpy(x.w, w, nw * sizeof *w);
-    memcpy(x.s, s, ns * sizeof *s);
+    snx_copy_small(x.w, w, nw * sizeof *w);
+    snx_copy_small(x.s, s, ns * sizeof *s);
     pass_flush();
     g_rec_cb = VK_NULL_HANDLE;
     if (!rec_enabled()) {
@@ -457,7 +458,7 @@ void vk_rec_call(void (*fn)(const void* arg), const void* arg, u64 size) {
         fn(arg);
         return;
     }
-    memcpy(rec_push(fn, size), arg, size);
+    snx_copy_small(rec_push(fn, size), arg, size);
     rec_commit();
 }
 
@@ -1089,7 +1090,7 @@ void rec_CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderS
     }
     PushArgs* x = rec_push(push_run, REC_AL(sizeof *x) + size);
     *x = (PushArgs){cb, layout, stages, offset, size};
-    memcpy((u8*)x + REC_AL(sizeof *x), data, size);
+    snx_copy_small((u8*)x + REC_AL(sizeof *x), data, size);
     snx_le32_array((u8*)x + REC_AL(sizeof *x), size / 4);
     rec_commit();
 }
@@ -1120,7 +1121,7 @@ void rec_CmdPushDataEXT(VkCommandBuffer cb, u32 offset, u32 size, const void* da
     }
     HeapPushArgs* x = rec_push(heap_push_run, REC_AL(sizeof *x) + size);
     *x = (HeapPushArgs){cb, offset, size};
-    memcpy((u8*)x + REC_AL(sizeof *x), data, size);
+    snx_copy_small((u8*)x + REC_AL(sizeof *x), data, size);
     snx_le32_array((u8*)x + REC_AL(sizeof *x), size / 4);
     rec_commit();
 }
@@ -1174,8 +1175,8 @@ void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPip
     u64 so = REC_AL(sizeof(SetsArgs)), dof = so + REC_AL(n * sizeof *sets);
     SetsArgs* x = rec_push(sets_run, dof + ndyn * sizeof *dyn);
     *x = (SetsArgs){cb, bp, layout, first, n, ndyn};
-    memcpy((u8*)x + so, sets, n * sizeof *sets);
-    if (ndyn) memcpy((u8*)x + dof, dyn, ndyn * sizeof *dyn);
+    snx_copy_small((u8*)x + so, sets, n * sizeof *sets);
+    if (ndyn) snx_copy_small((u8*)x + dof, dyn, ndyn * sizeof *dyn);
     rec_commit();
 }
 
@@ -1251,10 +1252,10 @@ void rec_CmdBindVertexBuffers2(VkCommandBuffer cb, u32 first, u32 n, const VkBuf
     VbArgs* x = rec_push(vb_run, h + bn + dn * (1 + !!sizes + !!strides));
     u8* q = (u8*)x + h;
     *x = (VbArgs){cb, first, n, !!sizes, !!strides};
-    memcpy(q, bufs, n * sizeof *bufs);
-    memcpy(q + bn, offs, n * sizeof *offs);
-    if (sizes) memcpy(q + bn + dn, sizes, n * sizeof *sizes);
-    if (strides) memcpy(q + bn + dn * (1 + !!sizes), strides, n * sizeof *strides);
+    snx_copy_small(q, bufs, n * sizeof *bufs);
+    snx_copy_small(q + bn, offs, n * sizeof *offs);
+    if (sizes) snx_copy_small(q + bn + dn, sizes, n * sizeof *sizes);
+    if (strides) snx_copy_small(q + bn + dn * (1 + !!sizes), strides, n * sizeof *strides);
     rec_commit();
 }
 void rec_CmdBindVertexBuffers(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs, const VkDeviceSize* offs) {
@@ -1281,8 +1282,8 @@ void rec_CmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBin
     u64 h = REC_AL(sizeof(VertexInputArgs)), bn = REC_AL(nb * sizeof *b);
     VertexInputArgs* x = rec_push(vertex_input_run, h + bn + na * sizeof *a);
     *x = (VertexInputArgs){cb, nb, na};
-    if (nb) memcpy((u8*)x + h, b, nb * sizeof *b);
-    if (na) memcpy((u8*)x + h + bn, a, na * sizeof *a);
+    if (nb) snx_copy_small((u8*)x + h, b, nb * sizeof *b);
+    if (na) snx_copy_small((u8*)x + h + bn, a, na * sizeof *a);
     rec_commit();
 }
 
@@ -1326,10 +1327,10 @@ static void xfb_rec(VkCommandBuffer cb, int what, u32 first, u32 n, const VkBuff
     q = (u8*)x + h;
     *x = (XfbArgs){cb, first, n, what, counters};
     if (counters) {
-        memcpy(q, bufs, n * sizeof *bufs);
-        memcpy(q + bn, offs, n * sizeof *offs);
+        snx_copy_small(q, bufs, n * sizeof *bufs);
+        snx_copy_small(q + bn, offs, n * sizeof *offs);
     }
-    if (sizes) memcpy(q + bn + dn, sizes, n * sizeof *sizes);
+    if (sizes) snx_copy_small(q + bn + dn, sizes, n * sizeof *sizes);
     rec_commit();
 }
 void rec_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs,
@@ -1368,7 +1369,7 @@ static void scissor_run(const void* p) {
 static void rec_array(RecFn fn, VkCommandBuffer cb, u32 first, u32 n, const void* a, u64 size) {
     ViewportArgs* x = rec_push(fn, REC_AL(sizeof *x) + size);
     *x = (ViewportArgs){cb, first, n};
-    memcpy((u8*)x + REC_AL(sizeof *x), a, size);
+    snx_copy_small((u8*)x + REC_AL(sizeof *x), a, size);
     rec_commit();
 }
 void rec_CmdSetViewportWithCount(VkCommandBuffer cb, u32 n, const VkViewport* v) {
@@ -1509,7 +1510,7 @@ static XferArgs* rec_xfer(RecFn fn, VkCommandBuffer cb, u64 h1, VkImageLayout l1
     x->l1 = l1;
     x->l2 = l2;
     x->n = n;
-    memcpy((u8*)x + REC_AL(sizeof *x), regions, size);
+    snx_copy_small((u8*)x + REC_AL(sizeof *x), regions, size);
     return x;
 }
 static void rec_CmdCopyBuffer_raw(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
@@ -1640,8 +1641,8 @@ void rec_CmdClearAttachments(VkCommandBuffer cb, u32 na, const VkClearAttachment
     u64 h = REC_AL(sizeof(ClearArgs)), an = REC_AL(na * sizeof *a);
     ClearArgs* x = rec_push(clear_att_run, h + an + nr * sizeof *r);
     *x = (ClearArgs){cb, na, nr};
-    memcpy((u8*)x + h, a, na * sizeof *a);
-    memcpy((u8*)x + h + an, r, nr * sizeof *r);
+    snx_copy_small((u8*)x + h, a, na * sizeof *a);
+    snx_copy_small((u8*)x + h + an, r, nr * sizeof *r);
     rec_commit();
 }
 
@@ -1716,10 +1717,10 @@ void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
     u8* q = (u8*)x + h;
     *x = (BarrierArgs){cb, d->dependencyFlags, d->memoryBarrierCount, d->bufferMemoryBarrierCount,
                        d->imageMemoryBarrierCount};
-    memcpy(q, d->pMemoryBarriers, d->memoryBarrierCount * sizeof(VkMemoryBarrier2));
+    snx_copy_small(q, d->pMemoryBarriers, d->memoryBarrierCount * sizeof(VkMemoryBarrier2));
     host_strip((VkMemoryBarrier2*)q, d->memoryBarrierCount);
-    memcpy(q + mn, d->pBufferMemoryBarriers, d->bufferMemoryBarrierCount * sizeof(VkBufferMemoryBarrier2));
-    memcpy(q + mn + bn, d->pImageMemoryBarriers, d->imageMemoryBarrierCount * sizeof(VkImageMemoryBarrier2));
+    snx_copy_small(q + mn, d->pBufferMemoryBarriers, d->bufferMemoryBarrierCount * sizeof(VkBufferMemoryBarrier2));
+    snx_copy_small(q + mn + bn, d->pImageMemoryBarriers, d->imageMemoryBarrierCount * sizeof(VkImageMemoryBarrier2));
     rec_commit();
 }
 
@@ -1762,7 +1763,7 @@ void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
         if (all[i] && all[i]->imageView &&
             (all[i]->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || all[i]->resolveMode != VK_RESOLVE_MODE_NONE))
             g_area.whole = 1;
-    memcpy(a, ri->pColorAttachments, n * sizeof *a);
+    snx_copy_small(a, ri->pColorAttachments, n * sizeof *a);
     if (ri->pDepthAttachment) a[n] = *ri->pDepthAttachment;
     if (ri->pStencilAttachment) a[n + 1] = *ri->pStencilAttachment;
     rec_commit();
@@ -1945,10 +1946,10 @@ VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWrit
     u8* info = (u8*)c + REC_AL(n * sizeof *c);
     u32 id = g_rset_next++ & (REC_SETS - 1);
     *x = (NewSetArgs){n, slot, id, layout};
-    memcpy(c, w, n * sizeof *w);
+    snx_copy_small(c, w, n * sizeof *w);
     for (u32 i = 0; i < n; i++) {
         u64 s = write_info_size(&w[i]);
-        memcpy(info, write_info(&w[i]), s);
+        snx_copy_small(info, write_info(&w[i]), s);
         info += REC_AL(s);
     }
     g_frame_sets[slot]++;

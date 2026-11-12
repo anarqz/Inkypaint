@@ -11,6 +11,7 @@
    stream increment gpu.c makes after a GPFIFO job's work). A window present shows the presented texture once the
    work before it is replayed, and its point on the presents' own syncpoint is reached once the display shows it (the
    renderer learns when, renderer.h present_buffer's shown_syncpt) */
+#include "common/utilities/copy.h"
 #include "nx/gpu/nvn/nvn_replay.h"
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/nvn/nvn_copy.h"
@@ -188,7 +189,7 @@ static void snapshot(void* ctx, u32 op, u64 payload, u32 size) {
         if (size < sizeof(NvnReplayWait) || s->wait >= s->nwaits) fatal("nvn: invalid sync wait snapshot");
         memcpy(s->data + s->size + sizeof h, &s->waits[s->wait++], sizeof(NvnReplayWait));
     } else if (size)
-        memcpy(s->data + s->size + sizeof h, GP(payload), size);
+        snx_copy_small(s->data + s->size + sizeof h, GP(payload), size);
     nvn_record_relocate((u64)(uintptr_t)(s->data + s->size) - (u64)(uintptr_t)g_mem, payload - sizeof h, op, h.size);
     s->size = end;
 }
