@@ -11,6 +11,7 @@ Button {
     property bool large: false
     property bool destructive: false
     property string iconText: "" // a glyph before the text
+    property bool onInk: false // glass on the splats: dark under the text, so it reads on any ink
     font.family: Theme.family
     font.pixelSize: large ? 18 : 14
     font.weight: prominent ? Font.Bold : Font.DemiBold
@@ -43,6 +44,8 @@ Button {
     background: Rectangle {
         radius: height / 2
         color: control.prominent ? (control.down ? Qt.darker(control.tint, 1.2) : control.hovered ? Qt.lighter(control.tint, 1.08) : control.tint)
+               : control.onInk ? Qt.tint(Qt.rgba(Theme.night.r, Theme.night.g, Theme.night.b, 0.82),
+                                         Qt.rgba(1, 1, 1, control.down ? 0.2 : control.hovered ? 0.15 : 0.09))
                : control.down ? Qt.rgba(1, 1, 1, 0.2) : control.hovered ? Qt.rgba(1, 1, 1, 0.15) : Qt.rgba(1, 1, 1, 0.09)
         border.color: control.activeFocus ? Theme.lime : control.prominent ? Qt.lighter(control.tint, 1.25) : Theme.glassBorder
         border.width: control.activeFocus ? 3 : 1

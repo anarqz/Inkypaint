@@ -57,15 +57,23 @@ Item {
     Column {
         anchors { right: parent.right; bottom: parent.bottom; margins: 36 }
         spacing: 10
-        InkText {
+        Rectangle { // the note on a dark backing, so it reads on the splats as the buttons do
             visible: app.saveNote.length > 0
             anchors.right: parent.right
-            width: Math.min(360, page.width - 72)
-            horizontalAlignment: Text.AlignRight
-            wrapMode: Text.WordWrap
-            kind: "caption"
-            color: Theme.orange
-            text: app.saveNote
+            width: note.implicitWidth + 24
+            height: note.implicitHeight + 14
+            radius: 12
+            color: Qt.rgba(Theme.night.r, Theme.night.g, Theme.night.b, 0.82)
+            InkText {
+                id: note
+                anchors.centerIn: parent
+                width: Math.min(implicitWidth, 360, page.width - 96)
+                horizontalAlignment: Text.AlignRight
+                wrapMode: Text.WordWrap
+                kind: "caption"
+                color: Theme.orange
+                text: app.saveNote
+            }
         }
         Grid {
             anchors.right: parent.right
@@ -75,12 +83,14 @@ Item {
             InkButton {
                 text: "Show Game Folder"
                 iconText: "📁"
+                onInk: true
                 enabled: app.prepared
                 onClicked: app.revealGameFolder()
             }
             InkButton {
                 text: "Show Save Location"
                 iconText: "💾"
+                onInk: true
                 enabled: app.prepared
                 onClicked: app.revealSaveLocation()
             }
