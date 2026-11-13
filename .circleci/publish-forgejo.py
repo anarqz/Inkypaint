@@ -25,6 +25,10 @@ def digest(stream):
     return sha.hexdigest()
 
 
+# Cloudflare, in front of FORGEJO_URL, answers Python's own User-Agent (Python-urllib) with 403, error 1010
+USER_AGENT = "inkypaint-release"
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         return None
@@ -59,7 +63,8 @@ class Forgejo:
         request = urllib.request.Request(
             self.endpoint + path, method=method,
             data=json.dumps(payload).encode() if payload is not None else None,
-            headers={"Authorization": f"token {self.token}", "Content-Type": "application/json"},
+            headers={"Authorization": f"token {self.token}", "Content-Type": "application/json",
+                     "User-Agent": USER_AGENT},
         )
         try:
             with self.client.open(request, timeout=45) as response:
@@ -88,7 +93,8 @@ class Forgejo:
             raise ValueError("unexpected Forgejo attachment origin")
         try:
             # These are public releases. Do not send credentials to asset download URLs.
-            with urllib.request.urlopen(url, timeout=120) as response:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": USER_AGENT}),
+                                        timeout=120) as response:
                 return digest(response)
         except urllib.error.HTTPError as error:
             if error.code in (401, 403, 404):
