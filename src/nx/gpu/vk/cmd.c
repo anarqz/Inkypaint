@@ -832,6 +832,7 @@ u8* vk_stage_output(u64 size, u64 align, VkBuffer* buf, u64* off, VmaAllocation*
 	stage_note(__builtin_return_address(0), size);
 	return stage_alloc(size, align, buf, off, mem, 1);
 }
+
 u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off)
 {
 	stage_note(__builtin_return_address(0), size);

@@ -2161,6 +2161,7 @@ void vk_render_end_at(const char* file, int line);
 int vk_render_hoist(void);           /* or vk_render_end: what follows goes in front of the open pass */
 void vk_render_unhoist(int hoisted); /* vk_render_hoist's result: commands go into the pass again */
 int vk_render_hoisted(void);         /* the pass is held open for commands that go in front of it */
+int vk_render_pass_begun(void);      /* a pass has recorded commands that a copy now would run in front of */
 void vk_render_prep_end(void);       /* the draw's own commands follow: the pass takes them again */
 void vk_render_prep_begin(void);     /* a draw's prep starts: the images it uses are marked on the pass it joins */
 void vk_render_forget_surf(const Surf* s); /* s is freed: a prep's queue forgets it */

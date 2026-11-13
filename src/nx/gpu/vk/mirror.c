@@ -801,7 +801,8 @@ void vk_mirror_publish(void) {
     g_mir_q = NULL;
     g_mir_nq = g_mir_capq = 0;
     u64* pages = malloc((size_t)n * sizeof *pages);
-    if (!pages) fatal("Out of memory keeping the GPU mirror's writes");
+    u8* own = calloc(n, 1); /* the pages whose owners' bytes go in after the host's (up_owned below) */
+    if (!pages || !own) fatal("Out of memory keeping the GPU mirror's writes");
     Up u = {0};
     for (u32 i = 0; i < n; i++) {
         const u32* e = q + i * MIR_ENTRY_PAGE;
@@ -829,8 +830,8 @@ void vk_mirror_publish(void) {
                 memcpy(up_bytes(&u, cpu + a, b - a), page + a, b - a);
                 a = b;
             }
-            /* owned parts: their owners' bytes, copied in after these (up_owned) */
-            if (owned) up_owned(cpu, 4096);
+            /* owned parts: their owners' bytes, copied in after these (up_owned below, after up_end) */
+            own[i] = owned != 0;
             continue;
         }
         for (u32 k = 0; k < owned; k++) memcpy(page + (o[k].addr - cpu), sh + (o[k].addr - cpu), o[k].size);
@@ -856,6 +857,11 @@ void vk_mirror_publish(void) {
         }
     }
     up_end(&u);
+    /* the owners' bytes over the pages that have them, after the host's copies above: own_stage leaves those ranges
+       as guest memory has them, which their owner's resource no longer holds */
+    for (u32 i = 0; i < n; i++)
+        if (own[i]) up_owned(pages[i] << 12, 4096);
+    free(own);
     /* those copies before whatever reads the mirror next */
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,

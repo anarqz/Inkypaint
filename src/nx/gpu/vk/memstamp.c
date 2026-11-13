@@ -16,6 +16,7 @@ int vk_mem_stamp(int watch, u64 gva, u64 cpu, u64 size, RendererMemStamp* s) {
     s->gpu = gpu_mem_generation();
     s->surf = vk_watch_stamp(watch);
     s->ww = vk_ww_now();
+    s->mirror = vk_mirror_write_gen(); /* a program's write through the mirror does not raise any of those */
     return 1;
 }
 
@@ -25,6 +26,9 @@ int vk_mem_stamp_same(int watch, u64 gva, u64 cpu, u64 size, const RendererMemSt
     /* the GPU's pages of the range after the stamp: the counter their write raised is above the stamp's */
     if (gpu_mem_gpu_written_since(s->gpu, gva, size) || gpu_mem_cpu_written_since(s->gpu, cpu, size)) return 1;
     if (vk_watch_stamp(watch) != s->surf) return 2;
+    /* a program wrote the mirror: the read's bytes come from the mirror when its pages are pending there
+       (buffer.c buf_get), and its pages' GPU stamps do not move until the write lands */
+    if (vk_mirror_write_gen() != s->mirror) return 4;
     /* 1 when the CPU wrote the range since the stamp's clock, -1 when the tracking can't tell: then the cache keeps
        nothing, and the reads go through the GPU as before */
     w = vk_written_since(GP(cpu), size, s->ww);

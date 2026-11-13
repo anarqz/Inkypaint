@@ -188,14 +188,19 @@ void vk_render_unhoist(int hoisted) {
     vk_rec_hoist(0);
 }
 int vk_render_hoisted(void) { return g_rp.hoisted; }
+/* the open pass has commands recorded (its draws), which are held back in the recorder: a command's place in the ring
+   now is in front of them, whatever its recording order */
+int vk_render_pass_begun(void) { return g_rp.open && g_rp.begun; }
 /* the draw's own commands follow: what went in front of the pass (vk_render_surf_outside) stays there, and the pass
    takes them again */
 void vk_render_prep_end(void) {
     if (g_rp.hoisted) vk_render_unhoist(1);
 }
 /* A draw's prep starts: the images it uses are queued for the pass the draw joins, which is not known until
-   render_begin (stage_set resolves the textures before it) */
+   render_begin (stage_set resolves the textures before it). A hoist left by a draw that bailed (draw_images_discard
+   ends it) must not reach this prep: its commands would go in front of a pass that they follow */
 void vk_render_prep_begin(void) {
+    vk_render_prep_end();
     g_rp.prep = 1;
     g_rp.nprep = 0;
     g_rp.prep_many = 0;
@@ -2074,6 +2079,11 @@ static void draw_images_discard(DrawImages* images) {
         if (images->keep[i].held) vk_own_res_unref(images->keep[i].held);
     }
     images->n = 0;
+    /* the draw bails out: its prep's queued images are not this (or any) pass's, and the flag must not outlive the
+       draw, or a later surface use would queue into a stale list instead of marking the pass (vk_render_prep_begin).
+       The hoist the prep opened ends here too: the commands after it belong after the open pass's own commands */
+    prep_marks_drop();
+    vk_render_prep_end();
 }
 static void draw_images_commit(DrawImages* images) {
     for (int i = 0; i < images->n; i++) {

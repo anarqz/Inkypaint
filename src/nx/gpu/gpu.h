@@ -399,6 +399,9 @@ int gpu_early_write_blocks(u64 gva, u64 size);
 /* how many ranges the early writes hold now, and how many slots the table has: a game that writes a batch of texels
    before it reads them sizes it (nvn_copy.c's report) */
 u32 gpu_early_writes_held(u32* cap);
+/* the count of the early writes taken (gpu.c wr_take): a texel readback's cache reads it before its checks and again
+   after, so a hit whose value changed is stale and goes to the GPU instead (nvn_copy.c) */
+u64 gpu_early_writes_seq(void);
 /* Cooperative calls return 0 while waiting and 1 when complete. A lane's calls stay ordered; other lanes and
    ordinary calls can run while it waits. The callback owns its resume cursor. Lane is in [0,63]. */
 void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane);

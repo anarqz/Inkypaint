@@ -3335,7 +3335,10 @@ static int buf_get_owned(u32 i, Vb* e, u64 gva, u64 len, int strict, u32 epoch, 
         /* in device memory, where the GPU's bytes stay on the GPU and the draws read all of it: in staging, the GPU
            copied its own bytes out over PCIe and every draw read them back over it */
         if (!vk_stage_device(len, vk_stage_align(), &sb, &so)) return 0;
-        if (vk_guest_read_ahead(gva, len, sb, so))
+        /* An open pass's commands are held back in the recorder, so they run after the upload command buffer that the
+           ahead copy goes to, however they were recorded: the copy would read the bytes from before the pass's draws,
+           which may write them (a program's storage). With a pass begun, end it and copy in order instead */
+        if (!vk_render_pass_begun() && vk_guest_read_ahead(gva, len, sb, so))
             g_buffer.ahead++;
         else {
             vk_render_end(); /* the GPU's copies happen outside rendering passes */

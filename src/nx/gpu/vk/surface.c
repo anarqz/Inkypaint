@@ -170,8 +170,10 @@ static void surf_leave_pass(Surf* s, int image) {
         vk_render_surf_outside(s); /* it ends the pass itself when the pass has used s */
         return;
     }
-    /* a copy or an upload follows this barrier: it is the caller's, and goes outside the pass, as before */
-    if (!vk_render_hoisted()) vk_render_end();
+    /* a copy or an upload follows this barrier: it is the caller's, and goes outside the pass, as before. While a
+       hoist holds the pass open (a draw's prep, texture.c and surface.c), the same rule applies to it: the command
+       goes in front of the pass only when the pass neither draws to s nor has read it */
+    if (!vk_render_hoisted() || !vk_render_surf_free(s)) vk_render_end();
 }
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {

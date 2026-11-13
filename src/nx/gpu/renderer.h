@@ -33,12 +33,15 @@ typedef struct RendererPrepare {
    surfaces over each */
 #define RENDERER_WATCHES 24
 /* The GPU's side of guest memory [gva, gva + size) for the texel readback cache (nvn_copy.c): the GPU's writes of
-   its pages, the render targets over it and their last writes, and the CPU's writes of it. mem_stamp takes it on the
-   GPU thread, in the copy's place in the stream. mem_stamp_same compares it on any thread. */
+   its pages, the render targets over it and their last writes, the CPU's writes of it, and the programs' writes that
+   the mirror holds. mem_stamp takes it on the GPU thread, in the copy's place in the stream. mem_stamp_same compares
+   it on any thread. */
 typedef struct {
-    u64 gpu;  /* gpu_mem_generation: a later GPU write to the range makes the value differ */
-    u64 surf; /* the hash of the surfaces over the range and their write counts (vk_surf_stamps) */
-    u32 ww;   /* the CPU's write clock at the stamp (vk_ww_now) */
+    u64 gpu;    /* gpu_mem_generation: a later GPU write to the range makes the value differ */
+    u64 surf;   /* vk_watch_stamp: each write, parking, taking or freeing of a surface over the range raises it */
+    u32 ww;     /* the CPU's write clock at the stamp (vk_ww_now) */
+    u64 mirror; /* vk_mirror_write_gen: the programs' writes, which the mirror holds until they land. A read of such a
+                   page takes the mirror's bytes (buffer.c buf_get), so a later program write makes the value differ */
 } RendererMemStamp;
 typedef struct Renderer {
     const char* name;
@@ -124,8 +127,9 @@ typedef struct Renderer {
        CPU address of the same bytes, and their size. 1 when it is taken, 0 when the renderer cannot watch the range
        then. On the GPU thread, before the copy that reads the range */
     int (*mem_stamp)(int watch, u64 gva, u64 cpu, u64 size, RendererMemStamp* s);
-    /* 0 when no GPU command after the stamp wrote [gva, gva + size), and the CPU did not write [cpu, cpu + size). 1,
-       2 or 3 name what did: the GPU's pages, the surfaces over them, the CPU. Any thread */
+    /* 0 when no GPU command after the stamp wrote [gva, gva + size), the CPU did not write [cpu, cpu + size), and no
+       program wrote the range through the mirror. 1, 2, 3 or 4 name what did: the GPU's pages, the surfaces over
+       them, the CPU, the programs' writes. Any thread */
     int (*mem_stamp_same)(int watch, u64 gva, u64 cpu, u64 size, const RendererMemStamp* s);
     /* A compute dispatch of the state d (gpu/draw_state.h), which the front end fills for the call (the compute
        engine's launch description, the NVN replay's own fill) and the renderer only reads: the program, the grid,

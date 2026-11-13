@@ -706,7 +706,6 @@ void nvn_write_texels(u64 t, u64 v, u64 region, u64 src, i64 row, i64 image) {
         /* a storage the CPU's page table doesn't map in one run: the readback cache needs the CPU side, but its GPU
            range is all a read's gate compares. Without it the write would hold every GPU range (a texture whose
            pages the table splits one held every readback of the frame back from the cache) */
-        cpu = 0;
         __atomic_add_fetch(&g_nvn.copy.write_whole, 1, __ATOMIC_RELAXED);
         if (!texel_gpu_range(&x.t, &base, &storage)) { /* no storage to name at all: every read waits for the copy */
             base = 0;
@@ -843,7 +842,7 @@ typedef struct {
 } ReadKey;
 static struct {
     PMutex lock;
-    u64 count, tried, hits, miss[4], lvl[7];
+    u64 count, tried, hits, miss[8], lvl[7];
     ReadEntry e[READ_CACHE];
 } g_rc = {.lock = PMUTEX_INIT};
 static void read_key(const TexelCopy* c, u64 t, u64 v, u64 base, u64 cpu, u64 storage, u64 span, ReadKey* k) {
@@ -871,7 +870,7 @@ static int read_key_same(const ReadEntry* e, const ReadKey* k) {
 }
 /* The read's bytes from the cache, into the game's destination: 1 when an entry is the read's and nothing wrote the
    texture's storage since its stamp. 0 to make the copy on the GPU, with a slot reserved for its bytes (-1: none) */
-static int read_begin(const ReadKey* k, u64 dst, u64 span, int* slot) {
+static int read_begin(const ReadKey* k, u64 dst, u64 span, int* slot, u64 wr0) {
     int hit = 0, same, match = -1;
     *slot = -1;
     pm_lock(&g_rc.lock);
@@ -882,8 +881,11 @@ static int read_begin(const ReadKey* k, u64 dst, u64 span, int* slot) {
         match = i; /* its bytes are the read's, but not what the storage holds now: its slot takes the copy's */
         same = g_renderer->mem_stamp_same ? g_renderer->mem_stamp_same(i, k->base, k->cpu, k->storage, &e->stamp) : 2;
         if (same)
-            __atomic_add_fetch(&g_rc.miss[same & 3], 1, __ATOMIC_RELAXED); /* the log's misses, by what changed */
-        else {
+            __atomic_add_fetch(&g_rc.miss[same & 7], 1, __ATOMIC_RELAXED); /* the log's misses, by what changed */
+        else if (gpu_early_writes_seq() != wr0) {
+            /* a texel write was queued while this read was being checked: the kept bytes are from before it, so the
+               read goes to the GPU (its slot below becomes the copy's), and the seq check was captured outside */
+        } else {
             own_acquire(dst, span); /* an older read's GPU copy holds these pages: land them first */
             memcpy(GP(dst), e->bytes, (size_t)span);
             hit = 1;
@@ -984,15 +986,16 @@ void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
                   (unsigned long long)t, r.c.t.d.format);
         return;
     }
-    /* The cache, when a copy of the GPU's early calls isn't pending (gpu_early_writes_idle): a texel write made before
-       this read lands before a copy of it would, and before these bytes */
+    /* The cache, when no early texel write holds the storage (gpu_early_write_blocks): a texel write made before this
+       read lands before a copy of it would, and before these bytes */
     keep = span && span <= READ_CACHE_MOST && texel_storage(&r.c.t, &base, &cpu, &storage) && dst_writable(dst, span);
     if (keep) {
         read_key(&r.c, t, v, base, cpu, storage, span, &key);
         __atomic_add_fetch(&g_rc.tried, 1, __ATOMIC_RELAXED);
         read_levels(&key);
+        u64 wr = gpu_early_writes_seq(); /* a texel write queued after this invalidates the read's cache answer */
         if (gpu_early_write_blocks(base, storage)) __atomic_add_fetch(&g_nvn.copy.read_gate, 1, __ATOMIC_RELAXED);
-        else if (read_begin(&key, dst, span, &slot)) {
+        else if (read_begin(&key, dst, span, &slot, wr)) {
             __atomic_add_fetch(&g_rc.hits, 1, __ATOMIC_RELAXED);
             return;
         }
@@ -1090,10 +1093,11 @@ void nvn_readback_report(void) {
     /* the reads that the cache could keep, and those it answered: the rest went through the GPU as before */
     if (tried)
         LOG("shutdown: NVN texel readbacks from the cache %llu of %llu that could be kept (%.1f%%);"
-            " misses: key %llu, GPU pages %llu, surfaces %llu, CPU writes %llu\n",
+            " misses: key %llu, GPU pages %llu, surfaces %llu, CPU writes %llu, program writes %llu\n",
             (unsigned long long)hits, (unsigned long long)tried, 100.0 * (double)hits / (double)tried,
-            (unsigned long long)(tried - hits - g_rc.miss[1] - g_rc.miss[2] - g_rc.miss[3]),
-            (unsigned long long)g_rc.miss[1], (unsigned long long)g_rc.miss[2], (unsigned long long)g_rc.miss[3]);
+            (unsigned long long)(tried - hits - g_rc.miss[1] - g_rc.miss[2] - g_rc.miss[3] - g_rc.miss[4]),
+            (unsigned long long)g_rc.miss[1], (unsigned long long)g_rc.miss[2], (unsigned long long)g_rc.miss[3],
+            (unsigned long long)g_rc.miss[4]);
     if (tried)
         LOG("shutdown: readback keys agree by texture %llu, storage %llu, description %llu, serial %llu, view %llu,"
             " layout %llu, all %llu\n",

@@ -767,6 +767,8 @@ static struct {
     u64 gva, size; /* size 0: the slot is free */
 }* g_wr;
 static u32 g_wr_cap, g_wr_next; /* the slots, and where the search for a free one goes on */
+static u64 g_wr_seq;            /* bumped by each wr_take: a reader's cache can tell whether a write was queued while it
+                                   answered, which gpu_mem_gpu_written_since alone cannot, as the write hasn't run yet */
 static int wr_take(u64 gva, u64 size) {
     u32 k, at;
     int slot = -1;
@@ -789,6 +791,7 @@ static int wr_take(u64 gva, u64 size) {
     g_wr[slot].gva = gva;
     g_wr[slot].size = size;
     g_wr_next = (u32)slot + 1 < g_wr_cap ? (u32)slot + 1 : 0;
+    __atomic_add_fetch(&g_wr_seq, 1, __ATOMIC_RELEASE); /* after the range is in: a later read sees a new number */
     pm_unlock(&g_wr_lk);
     return slot;
 }
@@ -796,6 +799,13 @@ static void wr_drop(int slot) {
     if (slot < 0) return;
     pm_lock(&g_wr_lk);
     g_wr[slot].gva = g_wr[slot].size = 0;
+    pm_unlock(&g_wr_lk);
+}
+/* every range goes: the queue's items (gpu_state_drop), whose slots would otherwise stay held for good. The caller
+   holds the GPU thread, so no call is running and every range is one of the dropped items */
+static void wr_drop_all(void) {
+    pm_lock(&g_wr_lk);
+    if (g_wr_cap) memset(g_wr, 0, (size_t)g_wr_cap * sizeof *g_wr);
     pm_unlock(&g_wr_lk);
 }
 int gpu_early_write_blocks(u64 gva, u64 size) {
@@ -810,6 +820,9 @@ int gpu_early_write_blocks(u64 gva, u64 size) {
     pm_unlock(&g_wr_lk);
     return r;
 }
+/* the queue's count of the texel writes taken (wr_take): a read that captured it before its checks and reads the same
+   value after knows no write was queued in between, and its cache hit is not stale (nvn_copy.c) */
+u64 gpu_early_writes_seq(void) { return __atomic_load_n(&g_wr_seq, __ATOMIC_ACQUIRE); }
 /* the ranges the early writes hold now, and the table's slots: a game that writes a batch of texels before it reads
    them sizes the table, and the reads it holds back (nvn_copy.c's report) */
 u32 gpu_early_writes_held(u32* cap) {
@@ -1238,6 +1251,7 @@ void gpu_kick(void) {
 void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) {
     GpuItem* it = (GpuItem*)calloc(1, sizeof *it);
     if (!it) fatal("gpu: out of memory queueing a call\n");
+    it->wslot = -1; /* a call that is not an early write holds no range: calloc's 0 was slot 0, another's write */
     it->fn = fn;
     it->arg = arg;
     if (nchans > 4) nchans = 4;
@@ -1252,6 +1266,7 @@ void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane) {
     if (lane >= 64 || !fn) fatal("gpu: invalid cooperative call lane %u\n", lane);
     GpuItem* it = calloc(1, sizeof *it);
     if (!it) fatal("gpu: out of memory queueing a cooperative call\n");
+    it->wslot = -1; /* as gpu_call: calloc's 0 is slot 0, which a texel write may hold */
     it->poll = fn;
     it->arg = arg;
     it->lane = lane;
@@ -1292,7 +1307,6 @@ void gpu_call_early_write(void (*fn)(void*), void* arg, u64 gva, u64 size) {
     }
     pm_unlock(&g_qlk);
 }
-
 
 /* On the GPU thread, in a call that runs a long stream (nvn_replay.c's submissions): the early calls queued now, in
    their order, between two of its commands. The queue holds them at its head */
@@ -1611,10 +1625,10 @@ static void gpu_state_drop(void) {
     g_qtail = NULL;
     g_qtotal = 0;
     __atomic_store_n(&g_qearly, 0, __ATOMIC_RELAXED);
-
     memset(g_qjobs, 0, sizeof g_qjobs);
     memset(g_qparked, 0, sizeof g_qparked);
     pm_unlock(&g_qlk);
+    wr_drop_all(); /* the dropped items' ranges: a state load holds the GPU thread, so none is being written */
     for (c = 0; c < 128; c++) gpu_channel_close(c);
 }
 /* a GPU section read, not yet in place */
