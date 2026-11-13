@@ -267,19 +267,23 @@ void Updater::loadReleaseDetails(const QString& tag) {
         previous = i + 1 < history_.size() ? history_[i + 1].toMap().value("value").toString() : QString();
         break;
     }
-    loadCommits(tag, previous, 1, requestId);
+    loadCommits(tag, previous, requestId);
 }
 
-void Updater::loadCommits(const QString& tag, const QString& previous, int page, int requestId) {
+void Updater::loadCommits(const QString& tag, const QString& previous, int requestId) {
+    constexpr int firstReleaseCommits = 50;
     const auto encode = [](const QString& ref) { return QString::fromLatin1(QUrl::toPercentEncoding(ref)); };
+    // With no earlier release to compare with, only the newest commits of the tag: its whole history is thousands of
+    // commits (upstream's with it), a hundred pages, and the list rebuilt every row of it again after each one
     const QString path = previous.isEmpty()
-        ? QStringLiteral("commits?sha=%1&limit=50&page=%2").arg(encode(tag)).arg(page)
+        ? QStringLiteral("commits?sha=%1&limit=%2&page=1&stat=false&files=false&verification=false")
+              .arg(encode(tag)).arg(firstReleaseCommits)
         : QStringLiteral("compare/") + encode(previous) + "..." + encode(tag);
     const QString repo = QString(releaseApi).chopped(QStringLiteral("releases/latest").size());
     QNetworkRequest request{QUrl(repo + path)};
     request.setTransferTimeout(15000);
     auto* reply = net_.get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, tag, previous, page, requestId] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, previous, requestId] {
         reply->deleteLater();
         if (requestId != detailsRequest_) return;
         const auto doc = QJsonDocument::fromJson(reply->readAll());
@@ -299,8 +303,10 @@ void Updater::loadCommits(const QString& tag, const QString& previous, int page,
                 releaseCommits_.append(QVariantMap{{"id", id.left(8)}, {"title", message.section('\n', 0, 0)},
                                                    {"message", message}});
         }
-        if (previous.isEmpty() && commits.size() == 50) loadCommits(tag, previous, page + 1, requestId);
-        else commitStatus_ = releaseCommits_.isEmpty() ? "No new commits." : QString();
+        commitStatus_ = releaseCommits_.isEmpty() ? QStringLiteral("No new commits.")
+            : previous.isEmpty() && commits.size() >= firstReleaseCommits
+            ? QStringLiteral("The %1 newest commits. There is no earlier release to compare with.").arg(firstReleaseCommits)
+            : QString();
         emit detailsChanged();
     });
 }

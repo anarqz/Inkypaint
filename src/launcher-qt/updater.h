@@ -85,7 +85,7 @@ private:
     QVariantList history_, releaseCommits_;
     QString releaseNote_, commitStatus_;
     int detailsRequest_ = 0;
-    void loadCommits(const QString& tag, const QString& previous, int page, int requestId);
+    void loadCommits(const QString& tag, const QString& previous, int requestId);
     QString historyStatus_;
     bool historyLoading_ = false;
     void fail(const QString& why);
