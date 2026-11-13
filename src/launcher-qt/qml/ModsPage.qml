@@ -60,7 +60,7 @@ PageScroll {
                 tint: Theme.lime
                 text: "Recompile Now"
                 enabled: !app.preparer.running && !app.playing && app.setupStep === "idle"
-                onClicked: app.recompile()
+                onClicked: app.askRecompile()
             }
         }
     }
@@ -164,7 +164,7 @@ PageScroll {
                 InkButton {
                     text: "Prepare Patch Support"
                     enabled: mods.coxxNeedsPreparation && !app.playing && !app.preparer.running && app.setupStep === "idle"
-                    onClicked: app.recompile()
+                    onClicked: app.askRecompile()
                 }
             }
             Repeater {

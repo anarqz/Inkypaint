@@ -85,7 +85,7 @@ struct ModsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 12)
-                Button("Recompile Now") { model.recompile() }
+                RecompileButton("Recompile Now")
                     .buttonStyle(.glassProminent)
                     .tint(Ink.lime)
                     .foregroundStyle(.black)
@@ -150,7 +150,7 @@ struct ModsView: View {
                             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                             model.mods.importCoxxPatches(url, model.paths, model.settings)
                         }
-                    Button("Prepare Patch Support") { model.recompile() }
+                    RecompileButton("Prepare Patch Support")
                         .disabled(!model.mods.coxxNeedsPreparation || model.isPlaying || model.preparer.isRunning || model.setupStep != .idle)
                 }
                 ForEach(model.mods.coxxPatches) { patch in

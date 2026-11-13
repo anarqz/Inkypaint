@@ -526,10 +526,11 @@ private struct ReadyCard: View {
         .fileImporter(isPresented: $choosingData, allowedContentTypes: [.folder]) { result in
             if case .success(let url) = result { model.useDataFolder(url) }
         }
-        .confirmationDialog("Recompile \(model.paths.name)?", isPresented: $confirmRecompile) {
+        .confirmationDialog(RecompileQuestion.title(model.paths.name), isPresented: $confirmRecompile) {
             Button("Recompile") { model.requestPrepare() }
+            Button("Cancel", role: .cancel) {}
         } message: {
-            Text((model.isPrepared ? "The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay. " : "") + "The game can't be played until it finishes.")
+            Text(RecompileQuestion.message(prepared: model.isPrepared))
         }
     }
 }

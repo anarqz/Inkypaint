@@ -285,7 +285,7 @@ PageScroll {
                 }
                 Row {
                     spacing: 10
-                    InkButton { text: "Recompile…"; enabled: app.extracted && app.setupStep === "idle"; onClicked: confirmRecompile.open() }
+                    InkButton { text: "Recompile…"; enabled: app.extracted && app.setupStep === "idle"; onClicked: app.askRecompile(true) }
                     InkButton { text: "Use Another Data Folder…"; onClicked: dataDialog.open() }
                 }
             }
@@ -346,21 +346,6 @@ PageScroll {
             app.useDataFolder(selectedFolder.toString())
             page.dataMessage = app.prepared ? "" : "No prepared game there yet: preparing puts it in this folder."
         }
-    }
-    Dialog {
-        id: confirmRecompile
-        anchors.centerIn: Overlay.overlay
-        modal: true
-        title: "Recompile " + app.gameName + "?"
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        InkText {
-            width: Math.min(420, confirmRecompile.availableWidth)
-            wrapMode: Text.WordWrap
-            text: (app.prepared ? "The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay. " : "")
-                  + "The game can't be played until it finishes."
-            color: "#222"
-        }
-        onAccepted: app.requestPrepare()
     }
 
     // ---- before setting up: play online? Signed in, GRID0+'s patches are downloaded first and compiled in with the

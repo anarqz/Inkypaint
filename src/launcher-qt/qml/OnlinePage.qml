@@ -139,7 +139,7 @@ PageScroll {
                 tint: Theme.lime
                 text: "Recompile Now"
                 enabled: !app.preparer.running && !app.playing
-                onClicked: app.recompile()
+                onClicked: app.askRecompile()
             }
             InkButton {
                 visible: patches.status !== "failed" && patches.status !== "checking" && !patchCard.recompile

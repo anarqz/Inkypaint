@@ -163,6 +163,16 @@ int main(int argc, char** argv) {
     QFile cachedMain(installed + "/exefs/main");
     CHECK(cachedMain.open(QIODevice::WriteOnly));
     cachedMain.close();
+    // a Recompile button asks first: nothing runs until the answer is yes, and Cancel leaves the game as it is
+    CHECK(model.recompileAsk().isEmpty());
+    model.askRecompile();
+    CHECK(model.recompileAsk() == "code" && !model.preparer()->running());
+    model.answerRecompile(false);
+    CHECK(model.recompileAsk().isEmpty() && !model.preparer()->running() && model.prepared());
+    model.askRecompile(true);
+    CHECK(model.recompileAsk() == "full");
+    model.answerRecompile(false);
+    CHECK(model.recompileAsk().isEmpty() && !model.preparer()->running() && model.setupStep() == "idle");
     // set up with no work/ folder: the extraction its data folder keeps is the one the Recompile button uses
     CHECK(raiders.isExtracted() && raiders.work() == installed);
     model.preparer()->reset();

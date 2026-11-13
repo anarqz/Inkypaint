@@ -189,7 +189,7 @@ Item {
             InkButton {
                 text: "Recompile game"
                 enabled: !app.playing && !app.preparer.running
-                onClicked: app.recompile()
+                onClicked: app.askRecompile()
             }
         }
 

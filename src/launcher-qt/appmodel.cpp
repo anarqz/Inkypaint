@@ -236,6 +236,21 @@ void AppModel::recompile() {
     preparer_.start(&sources_, paths_, true);
 }
 
+void AppModel::askRecompile(bool full) {
+    if (playing() || preparer_.running() || setupStep_ != "idle" || !recompileAsk_.isEmpty()) return;
+    recompileAsk_ = full ? QStringLiteral("full") : QStringLiteral("code");
+    emit changed();
+}
+void AppModel::answerRecompile(bool yes) {
+    const QString asked = recompileAsk_;
+    if (asked.isEmpty()) return;
+    recompileAsk_.clear();
+    emit changed();
+    if (!yes) return;
+    if (asked == "full") requestPrepare();
+    else recompile();
+}
+
 void AppModel::setSetupStep(const QString& step) {
     if (setupStep_ == step) return;
     setupStep_ = step;

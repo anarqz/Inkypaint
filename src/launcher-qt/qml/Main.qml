@@ -187,6 +187,66 @@ ApplicationWindow {
         }
     }
 
+    // ---- every Recompile button asks here first (app.askRecompile): Cancel, in focus, and Escape change nothing
+    Connections {
+        target: app
+        function onChanged() {
+            if (app.recompileAsk.length > 0 && !recompilePopup.visible) recompilePopup.open()
+            else if (app.recompileAsk.length === 0 && recompilePopup.visible) recompilePopup.close()
+        }
+    }
+    Popup {
+        id: recompilePopup
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: 460
+        padding: 0
+        closePolicy: Popup.CloseOnEscape
+        onClosed: app.answerRecompile(false) // Escape; answered already, it does nothing
+        onAboutToShow: cancelRecompile.forceActiveFocus()
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
+        background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
+        contentItem: ColumnLayout {
+            spacing: 14
+            InkText {
+                text: "Are you sure you want to recompile " + app.gameName + "?"
+                kind: "title"
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0
+            }
+            InkText {
+                text: (app.prepared ? "The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay. " : "")
+                      + "The game can't be played until it finishes, which can take a while."
+                kind: "secondary"
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.margins: 24
+                Layout.topMargin: 6
+                spacing: 10
+                Item { Layout.fillWidth: true }
+                InkButton {
+                    text: "Recompile"
+                    destructive: true
+                    onClicked: app.answerRecompile(true)
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                }
+                InkButton {
+                    id: cancelRecompile
+                    text: "Cancel"
+                    prominent: true
+                    onClicked: app.answerRecompile(false)
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                }
+            }
+        }
+    }
+
     Popup {
         id: quitPopup
         modal: true

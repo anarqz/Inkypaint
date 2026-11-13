@@ -45,6 +45,7 @@ class AppModel : public QObject {
     Q_PROPERTY(OnlineModel* online READ online CONSTANT)
     Q_PROPERTY(ModsModel* mods READ mods CONSTANT)
     Q_PROPERTY(QString setupStep READ setupStep NOTIFY changed) // idle, askingOnline, downloadingPatches
+    Q_PROPERTY(QString recompileAsk READ recompileAsk NOTIFY changed) // "", or the recompile waiting for a yes: code, full
 public:
     explicit AppModel(QObject* parent = nullptr);
     QString pane() const { return pane_; }
@@ -89,6 +90,7 @@ public:
     OnlineModel* online() { return &online_; }
     ModsModel* mods() { return &mods_; }
     QString setupStep() const { return setupStep_; }
+    QString recompileAsk() const { return recompileAsk_; }
 
     Q_INVOKABLE void play();
     // Selects a shortcut's game without changing launcher preferences.
@@ -100,6 +102,10 @@ public:
     Q_INVOKABLE void installDlc(const QString& file);
     Q_INVOKABLE void installDlcs(const QStringList& files);
     Q_INVOKABLE void recompile(); // for the GRID0+ patches: the extraction is kept, so it is the recompile alone
+    // Every Recompile button asks first, and nothing changes until the answer is yes: the old code is deleted as the
+    // recompile starts. full is the Files page's, which sets the game up again as requestPrepare does
+    Q_INVOKABLE void askRecompile(bool full = false);
+    Q_INVOKABLE void answerRecompile(bool yes);
     // Setting up asks about online play first: signed in, GRID0+'s patches are downloaded before the recompile, so they
     // are compiled in the first time instead of needing a second recompile after signing in
     Q_INVOKABLE void requestPrepare(); // signed in: patches, then prepare. Otherwise asks (setupStep askingOnline)
@@ -130,6 +136,7 @@ private:
     void startPrepare(); // prepare, from the start again if the last one ended
     QString pane_ = "play";
     QString setupStep_ = "idle";
+    QString recompileAsk_;
     bool setupOnline_ = false; // this setup chose online: play online once it is done
     QMetaObject::Connection patchesWait_;
     GamePaths paths_;

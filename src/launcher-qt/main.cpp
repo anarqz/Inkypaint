@@ -80,9 +80,11 @@ int main(int argc, char** argv) {
         window->raise();
         window->requestActivate();
     });
-    // for working on the UI: INKYPAINT_PANE opens a pane, INKYPAINT_SCREENSHOT=file.png saves the window once it has
+    // for working on the UI: INKYPAINT_PANE opens a pane, INKYPAINT_ASK=recompile asks the recompile's question,
+    // INKYPAINT_SCREENSHOT=file.png saves the window once it has
     // settled and quits
     if (!qEnvironmentVariable("INKYPAINT_PANE").isEmpty()) model.setPane(qEnvironmentVariable("INKYPAINT_PANE"));
+    if (qEnvironmentVariable("INKYPAINT_ASK") == "recompile") model.askRecompile(); // the question, for its screenshot
     QString shot = qEnvironmentVariable("INKYPAINT_SCREENSHOT");
     if (!shot.isEmpty())
         QTimer::singleShot(2500, window, [window, shot] {

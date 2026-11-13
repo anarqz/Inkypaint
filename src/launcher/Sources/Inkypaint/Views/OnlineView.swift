@@ -285,7 +285,7 @@ private struct PatchesCard: View {
                     Button("Try Again") { Task { await patches.update(model.paths) } }.buttonStyle(.glass)
                 default:
                     if recompile {
-                        Button("Recompile Now") { model.recompile() }
+                        RecompileButton("Recompile Now")
                             .buttonStyle(.glassProminent)
                             .tint(Ink.lime)
                             .foregroundStyle(.black)
