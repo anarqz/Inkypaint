@@ -36,7 +36,7 @@ set(INKYPAINT_DISCORD_APP_ID_RAIDERS "1568601372507508756" CACHE STRING "Discord
 # for the update banner. A plain variable, not a cache entry: a cache entry keeps the value of the first configure, so
 # a bump here never reached a build folder made before it. The unset drops such an old entry
 unset(INKYPAINT_VERSION CACHE)
-set(INKYPAINT_VERSION "0.2.5")
+set(INKYPAINT_VERSION "0.2.6")
 target_compile_definitions(inkypaint PRIVATE INKYPAINT_DISCORD_APP_ID="${INKYPAINT_DISCORD_APP_ID}"
     INKYPAINT_DISCORD_APP_ID_RAIDERS="${INKYPAINT_DISCORD_APP_ID_RAIDERS}" INKYPAINT_VERSION="${INKYPAINT_VERSION}")
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
