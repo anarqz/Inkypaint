@@ -25,6 +25,7 @@ class AppModel : public QObject {
     Q_PROPERTY(bool playing READ playing NOTIFY changed)
     Q_PROPERTY(QString statusLine READ statusLine NOTIFY changed)
     Q_PROPERTY(QString lastExit READ lastExit NOTIFY changed)
+    Q_PROPERTY(QString saveNote READ saveNote NOTIFY changed)
     Q_PROPERTY(QString dataFolder READ dataFolder NOTIFY changed)
     Q_PROPERTY(QString spaceLine READ spaceLine NOTIFY changed)
     Q_PROPERTY(bool hideWhilePlaying READ hideWhilePlaying WRITE setHideWhilePlaying NOTIFY changed)
@@ -57,6 +58,7 @@ public:
     bool playing() const { return game_ != nullptr; }
     QString statusLine() const;
     QString lastExit() const { return lastExit_; }
+    QString saveNote() const { return saveNote_; }
     QString dataFolder() const { return displayPath(paths_.data); }
     QString launchDataFolder() const { return paths_.data; }
     QString spaceLine() const;
@@ -117,6 +119,8 @@ public:
     Q_INVOKABLE void revealGameFolder() { revealInFileManager(paths_.gameDir()); }
     Q_INVOKABLE void uploadSupportLogs();
     Q_INVOKABLE void revealGameLog() { revealInFileManager(paths_.gameLog()); }
+    // The folders that hold this game's saves, opened in the file manager; none yet, saveNote says where they will be
+    Q_INVOKABLE void revealSaveLocation();
     Q_INVOKABLE void updatePatches() { online_.patches()->update(paths_); }
     Q_INVOKABLE bool patchesNeedRecompile() { return online_.patches()->needsRecompile(paths_); }
 
@@ -150,6 +154,7 @@ private:
     QDateTime started_;
     QString launchLog_;
     QString lastExit_;
+    QString saveNote_;
     bool hide_ = true;
     bool direct_ = false;
     bool discord_ = true;

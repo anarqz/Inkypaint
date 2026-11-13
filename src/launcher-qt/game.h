@@ -36,6 +36,14 @@ struct GamePaths {
     QString kindDir(const QString& xdgVariable, const QString& fallback) const;
     QString gameLog() const;
 
+    // Where the runtime keeps this game's saves. save_layout=global (the default) is one save/ folder of every game's,
+    // in the runtime's own user folder or a .scarletnx folder above the game, never in the launcher's data folder:
+    // save/user.<user ID>/<title ID>/. save_layout=game is <title ID>_data/save in the game's folder. A save the other
+    // layout holds is played where it is, so both are listed when both hold one, the layout's own first
+    static QString runtimeUserData(); // <XDG data>/scarletnx, %APPDATA%\scarletnx, ~/Library/Application Support/scarletnx
+    QString sharedSaveDirectory() const;
+    QStringList saveDirectories(const QString& layout) const;
+
     bool isExtracted() const; // exefs/main and romfs/ are both there
     bool isPrepared() const;  // the runtime's copy and the game's code: a recompile deletes the old code first
 };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "appmodel.h"
+#include "inifile.h"
 #include "../common/utilities/codegen_rev.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -236,6 +237,24 @@ void AppModel::recompile() {
     preparer_.start(&sources_, paths_, true);
 }
 
+void AppModel::revealSaveLocation() {
+    const QString layout = IniFile::load(paths_.settings()).value(QStringLiteral("save_layout"));
+    saveNote_.clear();
+    for (QString folder : paths_.saveDirectories(layout.isEmpty() ? QStringLiteral("global") : layout)) {
+        if (!QFileInfo(folder).isDir()) {
+            saveNote_ = "No save yet. The game will keep its saves in " + displayPath(folder) + ".";
+            break;
+        }
+        // the shared folder holds every game's: this game's own save in it, when one user has one
+        QStringList own;
+        for (const QString& user : QDir(folder).entryList({QStringLiteral("user.*")}, QDir::Dirs | QDir::NoDotAndDotDot))
+            if (QFileInfo(QDir(folder).filePath(user + '/' + paths_.titleID)).isDir())
+                own << QDir(folder).filePath(user + '/' + paths_.titleID);
+        if (own.size() == 1) folder = own.first();
+        revealInFileManager(folder);
+    }
+    emit changed();
+}
 void AppModel::askRecompile(bool full) {
     if (playing() || preparer_.running() || setupStep_ != "idle" || !recompileAsk_.isEmpty()) return;
     recompileAsk_ = full ? QStringLiteral("full") : QStringLiteral("code");

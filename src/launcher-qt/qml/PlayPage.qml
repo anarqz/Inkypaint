@@ -50,14 +50,41 @@ Item {
             InkButton { text: "Done"; onClicked: shortcutPopup.close() }
         }
     }
-    InkBackdrop { anchors.fill: parent }
+    InkBackdrop { anchors.fill: parent; clip: true } // its splats are larger than the page: they stay inside it
 
-    InkButton { // the game's folder, top right
-        anchors { top: parent.top; right: parent.right; margins: 18 }
-        text: "Show Game Folder"
-        iconText: "📁"
-        enabled: app.prepared
-        onClicked: app.revealGameFolder()
+    // the game's folder and its saves, bottom right, on the line of the page's last row; one over the other when the
+    // window is narrow
+    Column {
+        anchors { right: parent.right; bottom: parent.bottom; margins: 36 }
+        spacing: 10
+        InkText {
+            visible: app.saveNote.length > 0
+            anchors.right: parent.right
+            width: Math.min(360, page.width - 72)
+            horizontalAlignment: Text.AlignRight
+            wrapMode: Text.WordWrap
+            kind: "caption"
+            color: Theme.orange
+            text: app.saveNote
+        }
+        Grid {
+            anchors.right: parent.right
+            columns: page.width < 820 ? 1 : 2
+            spacing: 10
+            horizontalItemAlignment: Grid.AlignRight
+            InkButton {
+                text: "Show Game Folder"
+                iconText: "📁"
+                enabled: app.prepared
+                onClicked: app.revealGameFolder()
+            }
+            InkButton {
+                text: "Show Save Location"
+                iconText: "💾"
+                enabled: app.prepared
+                onClicked: app.revealSaveLocation()
+            }
+        }
     }
 
     ColumnLayout {

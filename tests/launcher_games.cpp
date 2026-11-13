@@ -196,5 +196,25 @@ int main(int argc, char** argv) {
     CHECK(logged.open(QIODevice::ReadOnly));
     const auto nupCompile = QJsonDocument::fromJson(logged.readAll()).array();
     CHECK(nupCompile.contains("-r") && nupCompile.contains(packagePaths.work()));
+#ifdef Q_OS_LINUX
+    { // the saves' folders, as the runtime picks them: the user folder's save/ unless a .scarletnx folder holds the game
+        qputenv("XDG_DATA_HOME", temp.filePath("xdg").toUtf8());
+        GamePaths saves{data}; saves.titleID = "0100C2500FC20000";
+        const QString global = temp.filePath("xdg/scarletnx/save"), own = saves.gameDir() + "/0100C2500FC20000_data/save";
+        CHECK(saves.saveDirectories("global") == QStringList{global});
+        CHECK(saves.saveDirectories("game") == QStringList{own});
+        CHECK(QDir().mkpath(own + "/user")); // a folder a mount made, with no save in it
+        CHECK(QDir().mkpath(global + "/user.0123/0100C2500FC20000"));
+        { QFile file(global + "/user.0123/0100C2500FC20000/save.dat"); CHECK(file.open(QIODevice::WriteOnly)); }
+        CHECK(saves.saveDirectories("game") == QStringList{global}); // the other layout's save is the one played
+        { QFile file(own + "/user/save.dat"); CHECK(file.open(QIODevice::WriteOnly)); }
+        CHECK(saves.saveDirectories("game") == (QStringList{own, global}));
+        CHECK(saves.saveDirectories("global") == (QStringList{global, own}));
+        GamePaths portable{temp.filePath("portable/.scarletnx/data")}; portable.titleID = "0100C2500FC20000";
+        CHECK(QDir().mkpath(portable.gameDir()));
+        CHECK(portable.sharedSaveDirectory() == temp.filePath("portable/.scarletnx/save"));
+        qunsetenv("XDG_DATA_HOME");
+    }
+#endif
     return 0;
 }

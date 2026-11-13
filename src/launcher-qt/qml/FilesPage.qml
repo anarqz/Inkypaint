@@ -253,6 +253,15 @@ PageScroll {
                     spacing: 10
                     InkButton { text: Qt.platform.os === "windows" ? "Show in Explorer" : "Show in Files"; onClicked: app.revealGameFolder() }
                     InkButton { text: "Show Game Log"; onClicked: app.revealGameLog() }
+                    InkButton { text: "Show Save Location"; onClicked: app.revealSaveLocation() }
+                }
+                InkText {
+                    visible: app.saveNote.length > 0
+                    text: app.saveNote
+                    kind: "caption"
+                    color: Theme.orange
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
                 }
                 InkButton {
                     text: "Send Logs to GRID0+ Support…"

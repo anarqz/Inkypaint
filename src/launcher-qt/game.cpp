@@ -66,6 +66,49 @@ QString GamePaths::kindDir(const QString& xdgVariable, const QString& fallback) 
 #endif
     return gameDir();
 }
+QString GamePaths::runtimeUserData() {
+#if defined(Q_OS_WIN)
+    const QString base = QDir::fromNativeSeparators(qEnvironmentVariable("APPDATA"));
+#elif defined(Q_OS_MACOS)
+    const QString base = QDir::home().filePath(QStringLiteral("Library/Application Support"));
+#else
+    const QString xdg = qEnvironmentVariable("XDG_DATA_HOME");
+    const QString base = xdg.startsWith('/') ? xdg : QDir::home().filePath(QStringLiteral(".local/share"));
+#endif
+    return QDir::cleanPath(QDir(base).filePath(QStringLiteral("scarletnx")));
+}
+// As the runtime's snx_menu_dir: only its own user folder or a .scarletnx folder above the game is a shared data root
+QString GamePaths::sharedSaveDirectory() const {
+    QString user = QFileInfo(runtimeUserData()).canonicalFilePath();
+    if (user.isEmpty()) user = runtimeUserData();
+    QString resolved = QFileInfo(gameDir()).canonicalFilePath();
+    QDir folder(resolved.isEmpty() ? QDir::cleanPath(gameDir()) : resolved);
+    do {
+        if (folder.absolutePath() == user || folder.dirName() == QStringLiteral(".scarletnx"))
+            return folder.filePath(QStringLiteral("save"));
+    } while (folder.cdUp() && !folder.isRoot());
+    return QDir(user).filePath(QStringLiteral("save"));
+}
+QStringList GamePaths::saveDirectories(const QString& layout) const {
+    const QString global = sharedSaveDirectory();
+    const QString game = QDir(gameDir()).filePath(titleID + QStringLiteral("_data/save"));
+    auto holds = [](const QString& folder) {
+        return !QDir(folder).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden).isEmpty();
+    };
+    bool hasGlobal = false;
+    for (const QString& kind : QDir(global).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+        if (kind.startsWith(QStringLiteral("user.")) || kind == QStringLiteral("device") || kind == QStringLiteral("bcat") ||
+            kind == QStringLiteral("cache"))
+            hasGlobal = hasGlobal || holds(QDir(global).filePath(kind + '/' + titleID));
+    bool hasGame = false; // a save, not the empty folders a mount made
+    for (const QString& kind : QDir(game).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+        hasGame = hasGame || holds(QDir(game).filePath(kind));
+    const bool own = layout == QStringLiteral("game");
+    QStringList found;
+    if (own ? hasGame : hasGlobal) found << (own ? game : global);
+    if (own ? hasGlobal : hasGame) found << (own ? global : game);
+    return found.isEmpty() ? QStringList{own ? game : global} : found;
+}
 QString GamePaths::settings() const {
     return QDir(kindDir("XDG_CONFIG_HOME", ".config")).filePath(titleID + QStringLiteral(".ini"));
 }
