@@ -50,7 +50,7 @@ Item {
             InkButton { text: "Done"; onClicked: shortcutPopup.close() }
         }
     }
-    InkBackdrop { anchors.fill: parent; clip: true } // its splats are larger than the page: they stay inside it
+    // the ink backdrop is Main's, behind the update banner too: the banner sits on the ink as the page's buttons do
 
     // the game's folder and its saves, bottom right, on the line of the page's last row; one over the other when the
     // window is narrow

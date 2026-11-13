@@ -392,20 +392,23 @@ ApplicationWindow {
             }
         }
 
-        ColumnLayout {
+        Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            // the Play screen's ink, under the update banner and the page alike: the banner is one more card on it, as
+            // the Play button is, and the splats cross the banner's line as they cross the page
+            InkBackdrop { anchors.fill: parent; clip: true; visible: app.pane === "play" }
+        ColumnLayout {
+            anchors.fill: parent
             spacing: 0
             Rectangle { // a newer release on Forgejo, or the update's progress
                 visible: updater.state !== "idle"
-                z: 2 // in front of the page under it, whose ink is drawn after it
                 Layout.fillWidth: true
                 Layout.margins: visible ? 12 : 0
                 Layout.bottomMargin: 0
                 implicitHeight: visible ? updateRow.implicitHeight + 20 : 0
                 radius: 16
-                // opaque: the window's night under the purple, so nothing of a page shows through it
-                color: Qt.tint(Theme.night, Qt.rgba(Theme.purple.r, Theme.purple.g, Theme.purple.b, 0.2))
+                color: Qt.rgba(Theme.purple.r, Theme.purple.g, Theme.purple.b, 0.2)
                 border.color: Qt.rgba(Theme.purple.r, Theme.purple.g, Theme.purple.b, 0.5)
                 RowLayout {
                     id: updateRow
@@ -446,6 +449,7 @@ ApplicationWindow {
                 SettingsPage { inputPage: "keyboard" }
                 SettingsPage { inputPage: "controller" }
             }
+        }
         }
     }
 }
