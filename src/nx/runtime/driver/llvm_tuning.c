@@ -68,6 +68,9 @@ static struct {
     char pipeline[1 << 16];
     char clean[sizeof SNX_IR_CLEAN_PASSES];
     char text[1 << 17]; /* tuning.text: the pipeline that runs, then each LLVM Internals key and its value */
+    SnxIrTuning big; /* tuning.big, with its pipeline and the passes of each function */
+    char big_pipeline[256];
+    char big_clean[sizeof SNX_IR_CLEAN_PASSES];
 } g_llvm_tuning;
 static void builder(LLVMPassBuilderOptionsRef options) { settings_llvm_builder(&g_settings, options); }
 static void machine(LLVMTargetMachineRef target) { settings_llvm_machine(&g_settings, target); }
@@ -104,6 +107,9 @@ static int describe(char* error, size_t error_size) {
    can't see through */
 static const char fast_pipeline[] =
     "cgscc(inline),function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,simplifycfg,dse)";
+/* the same for a big function's unit (SnxIrTuning.big), and what each function runs as it is emitted under either */
+static const char fast_big_pipeline[] = "cgscc(inline),function(sroa,early-cse<memssa>,simplifycfg,dse)";
+static const char big_clean_passes[] = "sroa,early-cse,simplifycfg";
 
 const struct SnxIrTuning* snx_llvm_tuning(char opt, char* error, size_t error_size) {
     SnxIrTuning* tuning = &g_llvm_tuning.tuning;
@@ -113,6 +119,7 @@ const struct SnxIrTuning* snx_llvm_tuning(char opt, char* error, size_t error_si
     const char* text = ipo ? SNX_IR_IPO_PASSES : fast ? fast_pipeline : settings_llvm_pipeline(opt);
     Cut clean;
     tuning->pipeline = NULL;
+    tuning->light = ipo || fast;
     tuning->opt = opt;
     tuning->builder = builder;
     tuning->machine = machine;
@@ -146,10 +153,35 @@ const struct SnxIrTuning* snx_llvm_tuning(char opt, char* error, size_t error_si
         /* opt's own text when nothing was cut: default<O?> runs the same, and doesn't depend on the text */
         if (ipo || fast || strcmp(pipeline, text)) tuning->pipeline = pipeline;
     }
-    clean.p = SNX_IR_CLEAN_PASSES;
+    /* Under the fast pipeline no function runs InstCombine as it is emitted: the unit's pipeline runs it over every
+       function once its calls are inlined, and the first run only took time, 3.5% of six units': their objects
+       are a quarter of a percent smaller without it */
+    clean.p = fast ? big_clean_passes : SNX_IR_CLEAN_PASSES;
     clean.out = g_llvm_tuning.clean;
     clean.at = 0;
     tuning->clean = cut_list(&clean) ? g_llvm_tuning.clean : NULL;
     g_llvm_tuning.clean[clean.at] = 0;
-    return describe(error, error_size) ? NULL : tuning;
+    tuning->big = NULL;
+    if (fast) {
+        SnxIrTuning* big = &g_llvm_tuning.big;
+        Cut c;
+        *big = *tuning;
+        c.p = fast_big_pipeline;
+        c.out = g_llvm_tuning.big_pipeline;
+        c.at = 0;
+        /* every pass of it turned off: the big functions go with the others */
+        if (cut_list(&c)) {
+            g_llvm_tuning.big_pipeline[c.at] = 0;
+            big->pipeline = g_llvm_tuning.big_pipeline;
+            c.p = big_clean_passes;
+            c.out = g_llvm_tuning.big_clean;
+            c.at = 0;
+            big->clean = cut_list(&c) ? g_llvm_tuning.big_clean : NULL;
+            g_llvm_tuning.big_clean[c.at] = 0;
+            tuning->big = big;
+        }
+    }
+    if (describe(error, error_size)) return NULL;
+    g_llvm_tuning.big.text = tuning->text;
+    return tuning;
 }

@@ -2288,8 +2288,8 @@ setting AOT threads
     int 0 1024
     default 0
     words Auto|#
-    help The threads compiling the game's code when it is recompiled: 0 (Auto) = the cores with the last quarter
-    help left free, so the machine stays responsive; N = that many
+    help The threads compiling the game's code when it is recompiled: 0 (Auto) = every processor the memory has
+    help room for (768 MB a thread, 2 GB left free), at a low priority so the machine stays responsive; N = that many
 setting Unit size
     key unit_instructions
     int 1 INT_MAX
@@ -2316,8 +2316,9 @@ setting Big function size
     words No limit|# instructions
     help Functions of more instructions than this are optimized at O1 when the rest is optimized more, each in a unit of
     help its own: LLVM's O2 passes (value numbering, the SLP vectorizer) take time that grows faster than a function's
-    help size, and a handful of giant functions took a quarter of one game's compile. 0 = every function at the
-    help optimization level
+    help size, and a handful of giant functions took a quarter of one game's compile. With Fast pipeline on or LLVM
+    help batch at IPO only, which run none of those passes, such a function keeps the level and is only compiled on
+    help its own, among the first. 0 = every function at the optimization level, in the units of the others
 setting Unit cache limit
     key unit_cache_gb
     int 0 100000

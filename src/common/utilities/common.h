@@ -269,9 +269,9 @@ SnxU64 snx_file_time(const char* path);
 int snx_set_file_time(const char* path, SnxU64 seconds);
 int snx_make_executable(const char* path);
 unsigned snx_cpu_count(void);
-/* the threads an AOT pass (a game's recompile) is given when its count is left open: the physical cores where the
-   system says them, else the processors, capped at 75% of that (a reserve of one whole core, or a quarter), so a
-   part of the computer stays free; at least 1, never more than snx_cpu_count() */
+/* the threads an AOT pass (a game's recompile) is given when its count is left open: every processor, as far as the
+   memory goes (2 GB left to the machine, 768 MB a thread); on a phone 75% of the physical cores. At least 1, never
+   more than snx_cpu_count() */
 unsigned snx_build_threads(void);
 /* plat_ns in seconds, for durations */
 double snx_seconds(void);

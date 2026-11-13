@@ -141,12 +141,18 @@ static int pointer_uses(SnxIr* ir, Scan* s, LLVMValueRef pointer, size_t offset)
     return 0;
 }
 
-/* every pointer the call is given is a local of the function (ir_local's allocas) */
+/* every pointer the call is given is a local of the function (ir_local's allocas), or a place in one: the second and
+   third operands of snx_fp_host_lanes are offsets into the scratch its first is (ir_vec_fp.c's scratch_offset). Taken
+   for the CPU structure's, each such call stored and loaded every register the function keeps in locals: 14 stores,
+   as many loads and 20 PHIs at each of one function's 7152 vector operations, a million lines of IR for its 19589
+   instructions */
 static int locals_only(LLVMValueRef call) {
     unsigned n = LLVMGetNumArgOperands(call);
     for (unsigned i = 0; i < n; ++i) {
         LLVMValueRef arg = LLVMGetOperand(call, i);
-        if (LLVMGetTypeKind(LLVMTypeOf(arg)) == LLVMPointerTypeKind && !LLVMIsAAllocaInst(arg)) return 0;
+        if (LLVMGetTypeKind(LLVMTypeOf(arg)) != LLVMPointerTypeKind) continue;
+        while (LLVMIsAGetElementPtrInst(arg)) arg = LLVMGetOperand(arg, 0);
+        if (!LLVMIsAAllocaInst(arg)) return 0;
     }
     return 1;
 }

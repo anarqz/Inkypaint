@@ -24,6 +24,8 @@ static struct {
     int slp_off;
     int domain_off; /* snx_ir_init's, of X86DomainReassignment */
     int region_budget; /* snx_ir_init's, of the greedy allocator's growRegion */
+    int coalesce_limit; /* snx_ir_init's, of the register coalescer's joins to a large interval */
+    int sched_off; /* snx_ir_init's, of the machine schedulers */
     int fpsr_loose; /* snx_ir_fpsr_flags(0)'s */
     int volatile_memory; /* snx_ir_volatile_memory's */
     int abi_contract; /* snx_ir_abi_contract's */
@@ -152,6 +154,24 @@ int snx_ir_init(char* error, size_t error_size) {
         static const char* const budget[] = {"scarletnx", "-grow-region-complexity-budget=2000"};
         LLVMParseCommandLineOptions(2, budget, NULL);
         g_ir.region_budget = 1;
+    }
+    if (!g_ir.coalesce_limit) {
+        /* The register coalescer updates an interval's whole range each time it joins a copy to it, and a function of
+           thousands of blocks has intervals that live through all of them (the CPU structure's pointer, the guest
+           memory's base, FPCR's value): 20 s of the 78 s one 19589-instruction function took, a fifth of a
+           floating-point unit's code generation. LLVM stops joining to an interval of more than 100 segments after 256 joins;
+           at 16 that function's coalescing takes 4 s, and three units' objects are 0.8% bigger */
+        static const char* const limit[] = {"scarletnx", "-large-interval-freq-threshold=16"};
+        LLVMParseCommandLineOptions(2, limit, NULL);
+        g_ir.coalesce_limit = 1;
+    }
+    if (!g_ir.sched_off) {
+        /* The machine schedulers put each block's instructions in the order a CPU model likes, before and after the
+           registers are allocated: 3% of the code generation for an order that the out-of-order hosts a game runs on
+           make themselves. The objects of five units are 0.1% bigger without them */
+        static const char* const off[] = {"scarletnx", "-enable-misched=false", "-enable-post-misched=false"};
+        LLVMParseCommandLineOptions(3, off, NULL);
+        g_ir.sched_off = 1;
     }
     if (x86 && !snx_ir_host.x86) {
         char* f = snx_ir_host_features();

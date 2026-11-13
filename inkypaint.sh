@@ -71,10 +71,10 @@ logged() {
 
 brew_prefix() { command -v brew >/dev/null && brew --prefix || echo /opt/homebrew; }
 mem_gb() { echo $(( $(sysctl -n hw.memsize) / 1073741824 )); }
-default_jobs() { # a compile takes up to about 2 GB and macOS keeps 4: two on 8 GB, more with more memory
+default_jobs() { # the recompiler holds its compiles to a memory budget (3 GB of 8) and macOS keeps 4: four on 8 GB
     local m; m=$(mem_gb)
     local cpus; cpus=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
-    if [ "$m" -le 8 ]; then echo 2; else local j=$(( (m - 4) / 2 )); [ "$j" -gt "$cpus" ] && j=$cpus; echo "$j"; fi
+    if [ "$m" -le 8 ]; then echo 4; else local j=$(( m - 4 )); [ "$j" -gt "$cpus" ] && j=$cpus; echo "$j"; fi
 }
 
 find_one() { # the file in dir $1 whose name matches the glob $2

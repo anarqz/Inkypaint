@@ -2018,16 +2018,29 @@ static unsigned snx_physical_cores(void) {
     return 0;
 #endif
 }
-/* The threads an AOT pass (a game's recompile) is given when its count is left open, the recompile setting's Auto: a
-   core each, the physical cores where the system says them, else the processors, capped so a part of the machine
-   stays free for the rest of it. A pass that took every core would make the computer it shares stutter for the
-   minutes a large game's recompile runs and heat a phone, and an LLVM pass gains little from a hyperthread anyway:
-   two threads on one physical core only split its throughput. The cap is a reserve of one whole core, or a quarter
-   of the machine where that is more, which is at most 75% rounded down: a machine of 4 keeps a thread off, 6 and 8
-   keep two, 16 keep four, 32 keep eight. Never 0, and never more than the online processors */
+/* The threads an AOT pass (a game's recompile) is given when its count is left open, the recompile setting's Auto:
+   every processor, hyperthreads too, as far as the memory goes. A recompile is LLVM's code generation almost alone,
+   which scales with threads: on 8 cores of 2 threads each, one game took 623 s on 8 threads, 575 s on 12 and 546 s on
+   16, where the rule before (75% of the physical cores) gave it 6. The computer
+   stays usable because the compile threads run below the normal priority (module_llvm.c), not because cores stay
+   idle. A thread compiling a unit holds up to about 1 GB (one function of 19589 instructions) and a third of that on
+   average, so the count leaves 2 GB to the rest of the machine and takes 768 MB a thread: 8 GB gives 8 threads at
+   most, 4 GB two. A phone keeps the old rule, a quarter of its cores free, as every core at once heats it. Never 0,
+   and never more than the online processors */
 unsigned snx_build_threads(void) {
-    unsigned logical = snx_cpu_count(), cores = snx_physical_cores();
-    unsigned jobs = (cores ? cores : logical) * 75u / 100u;
+    unsigned logical = snx_cpu_count(), jobs = logical;
+    SnxU64 memory = 0;
+    unsigned cores = snx_physical_cores();
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+    jobs = (cores ? cores : logical) * 75u / 100u;
+#else
+    (void)cores;
+#endif
+    if (snx_memory_total(&memory)) {
+        const SnxU64 reserve = (SnxU64)2 << 30, each = (SnxU64)768 << 20;
+        SnxU64 fit = memory > reserve ? (memory - reserve) / each : 0;
+        if (fit < jobs) jobs = (unsigned)fit;
+    }
     if (jobs < 1u) jobs = 1u;
     if (jobs > logical) jobs = logical;
     return jobs;

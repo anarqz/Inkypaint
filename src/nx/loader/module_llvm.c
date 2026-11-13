@@ -23,6 +23,9 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #endif
 
 typedef struct {
@@ -31,6 +34,9 @@ typedef struct {
     size_t size;
     int reused; /* the object came from the unit cache */
     char opt;   /* the build's optimization level, or O1 for a function too big for it alone (unit_plan) */
+    char big;   /* a function of more than big_function instructions, alone (unit_plan) */
+    char taken; /* a thread took it (worker) */
+    SnxU64 memory; /* what compiling it holds at most, as far as unit_plan can tell */
     SnxIrStats stats;
     /* a pack's unit the unit cache holds whole: its key, which the pack's write reads the object back by (object NULL
        until then). Empty for one in memory */
@@ -47,12 +53,20 @@ typedef struct {
     size_t* order; /* the units by their estimated compile time, the longest first (unit_plan) */
     size_t* rank; /* per function: its place in the --layout order, or NO_RANK. NULL without one */
     size_t count, next, done, functions_done;
+    /* the memory the units being compiled may hold together (memory_budget), what those hold now by unit_plan's
+       count, and how many they are: a thread takes the first unit of the order that fits, and waits for one to end
+       when none does. The big functions together (big_in_use) get six tenths of it, so that the threads they leave
+       without room go on with the other units: with all of it, seven of them filled it and nine threads waited */
+    SnxU64 budget, in_use, big_in_use;
+    size_t running;
     int failed;
     char error[1024];
 #ifdef _WIN32
     CRITICAL_SECTION lock;
+    CONDITION_VARIABLE fits;
 #else
     pthread_mutex_t lock;
+    pthread_cond_t fits;
 #endif
 } Queue;
 
@@ -68,6 +82,21 @@ static void unlock(Queue* q) {
     LeaveCriticalSection(&q->lock);
 #else
     pthread_mutex_unlock(&q->lock);
+#endif
+}
+/* with the lock held: until a unit ends (ended) */
+static void wait_ended(Queue* q) {
+#ifdef _WIN32
+    SleepConditionVariableCS(&q->fits, &q->lock, INFINITE);
+#else
+    pthread_cond_wait(&q->fits, &q->lock);
+#endif
+}
+static void ended(Queue* q) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&q->fits);
+#else
+    pthread_cond_broadcast(&q->fits);
 #endif
 }
 
@@ -178,7 +207,9 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
     sprintf(name, "code_%03lu", (unsigned long)index);
     ir = new_ir(q->build, name, error, error_size);
     if (!ir) return -1;
-    snx_ir_tune(ir, q->build->tuning);
+    /* a big function without InstCombine, where the pipeline is the recompile's own (SnxIrTuning.big) */
+    int big = u->big && q->build->tuning && q->build->tuning->light && q->build->tuning->big;
+    snx_ir_tune(ir, big ? q->build->tuning->big : q->build->tuning);
     snx_ir_stale_checks(ir);
     order = callees_first(q->codegen, u->first, u->last);
     for (size_t k = u->first; k < u->last; ++k) {
@@ -195,6 +226,11 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
         /* the unit cache's key is the IR's: the same IR at another level is another object */
         LLVMValueRef level = LLVMConstInt(ir->t_i32, (unsigned char)u->opt, 0);
         LLVMAddModuleFlag(ir->mod, LLVMModuleFlagBehaviorOverride, "snx.unit_opt", 12, LLVMValueAsMetadata(level));
+    }
+    if (big) {
+        /* the same for the other pipeline: the same IR, were a function emitted the same under both, is another object */
+        LLVMValueRef one = LLVMConstInt(ir->t_i32, 1, 0);
+        LLVMAddModuleFlag(ir->mod, LLVMModuleFlagBehaviorOverride, "snx.unit_big", 12, LLVMValueAsMetadata(one));
     }
     u->stats = ir->stats;
     rc = q->build->keep_ir && save_ir(ir, q->build->keep_ir, name);
@@ -226,11 +262,35 @@ static void worker(Queue* q) {
             snprintf(q->error, sizeof(q->error), "aborted by the player, %zu of %zu code units compiled", q->done,
                      q->count);
         }
+        while (q->next < q->count && q->units[q->order[q->next]].taken) ++q->next;
         if (q->failed || q->next == q->count) {
+            ended(q); /* the threads waiting for room end too */
             unlock(q);
             return;
         }
-        i = q->order[q->next++];
+        /* the first unit of the order that the budget has room for; the first of all when nothing is being compiled,
+           whatever it holds, so a unit bigger than the budget is compiled alone */
+        {
+            size_t k = q->next;
+            while (q->running && k < q->count) {
+                const Unit* u = &q->units[q->order[k]];
+                SnxU64 share = q->budget / 10 * 6;
+                if (!u->taken && u->memory <= q->budget && q->in_use <= q->budget - u->memory &&
+                    !(u->big && q->big_in_use && (u->memory > share || q->big_in_use > share - u->memory)))
+                    break;
+                ++k;
+            }
+            if (k == q->count) {
+                wait_ended(q);
+                unlock(q);
+                continue;
+            }
+            i = q->order[k];
+        }
+        q->units[i].taken = 1;
+        q->in_use += q->units[i].memory;
+        if (q->units[i].big) q->big_in_use += q->units[i].memory;
+        ++q->running;
         unlock(q);
         error[0] = 0;
         start = snx_seconds();
@@ -244,6 +304,10 @@ static void worker(Queue* q) {
         }
         lock(q);
         ++q->done;
+        q->in_use -= q->units[i].memory;
+        if (q->units[i].big) q->big_in_use -= q->units[i].memory;
+        --q->running;
+        ended(q);
         if (!rc) q->functions_done += q->units[i].last - q->units[i].first;
         if (rc && !q->failed) {
             q->failed = 1;
@@ -275,13 +339,21 @@ static void worker(Queue* q) {
         free(label);
     }
 }
+/* The threads run() starts compile below the normal priority: a recompile takes every processor (snx_build_threads),
+   and whatever else the computer does goes before it. Not the caller's thread, which is the driver's or the app's and
+   could not raise its priority again on Linux. Linux gives each thread its own nice value; macOS has one for the
+   process, so its threads keep theirs */
 #ifdef _WIN32
 static DWORD WINAPI thread_main(LPVOID p) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     worker((Queue*)p);
     return 0;
 }
 #else
 static void* thread_main(void* p) {
+#ifdef __linux__
+    (void)setpriority(PRIO_PROCESS, 0, 10);
+#endif
     worker((Queue*)p);
     return NULL;
 }
@@ -292,9 +364,11 @@ static void run(Queue* q, unsigned jobs) {
 #ifdef _WIN32
     HANDLE* threads;
     InitializeCriticalSection(&q->lock);
+    InitializeConditionVariable(&q->fits);
 #else
     pthread_t* threads;
     pthread_mutex_init(&q->lock, NULL);
+    pthread_cond_init(&q->fits, NULL);
 #endif
     if (jobs > q->count) jobs = (unsigned)q->count;
     if (jobs < 1) jobs = 1;
@@ -322,6 +396,7 @@ static void run(Queue* q, unsigned jobs) {
     DeleteCriticalSection(&q->lock);
 #else
     pthread_mutex_destroy(&q->lock);
+    pthread_cond_destroy(&q->fits);
 #endif
     free(threads);
 }
@@ -633,14 +708,44 @@ static void report_units(const Queue* q, const SnxLlvmBuild* build, int quiet) {
    function's size: four times the instructions of one giant function took 6.4 to 6.6 times as long, value numbering
    (GVN) and the SLP vectorizer most of it, where O1 (without either) took 1.8 to 2.9 times as long, a fifth to a
    third of O2's time */
-static double unit_cost(const SnxCodegen* codegen, const Unit* u) {
+static double unit_cost(const SnxCodegen* codegen, const Unit* u, int light) {
     double cost = 0;
     size_t i;
+    /* Under the recompile's own short pipeline the time is the code generator's, which takes a big function about
+       ten times as long an instruction as the others: 13 s for a unit of 90000 instructions in 900 functions, 6 to
+       13 s for one function of 5600 to 12000, 45 s for one of 19589. Counted at O1's 0.4, those were the last units
+       taken, and a recompile ended with one thread on the longest unit of all while the others had nothing left */
+    if (light && u->big) return (double)codegen->functions[u->first].count * 10.0;
     for (i = u->first; i < u->last; ++i) {
         double n = (double)codegen->functions[i].count;
         cost += u->opt == '1' || u->opt == '0' ? n * 0.4 : n * (1.0 + n / 8192.0);
     }
     return cost;
+}
+/* What compiling a unit holds at most, counted high. One function of 19589 instructions, all vector arithmetic, held
+   950 MB while LLVM made its code, 48 KB an instruction; units of 90000 instructions in 900 functions held 70 MB, and
+   one of mostly floating point 480 MB. LLVM's memory is a function's at a time, so a big function is the case that
+   counts */
+static SnxU64 unit_memory(const SnxCodegen* codegen, const Unit* u) {
+    SnxU64 instructions = 0, most = 0;
+    size_t i;
+    for (i = u->first; i < u->last; ++i) {
+        instructions += codegen->functions[i].count;
+        if (codegen->functions[i].count > most) most = codegen->functions[i].count;
+    }
+    return ((SnxU64)64 << 20) + instructions * 1024 + most * 48 * 1024;
+}
+/* The memory the units being compiled may hold together: half the machine's less 1 GB (3 GB of 8, 7 GB of 16), at
+   least 1 GB, and no limit where the system does not say what it has. With a sixth more, the three of 16 threads
+   that had no unit that fit found one, and the recompile took as long: the machine's memory is what 16 threads of
+   LLVM wait for, and the process held 7.6 GB for 6.8 GB. The rest is the module's own (its objects until the link, 1.5 GB for a
+   game of 22 million instructions) and the machine's. Taken longest first without it, 16 threads began with one
+   function of 10000 to 20000 instructions each and held 10.7 GB between them; the 6 threads of the rule before held
+   9.7 GB when the same functions came last */
+static SnxU64 memory_budget(void) {
+    SnxU64 total = 0, floor = (SnxU64)1 << 30;
+    if (!snx_memory_total(&total)) return ~(SnxU64)0;
+    return total / 2 > 2 * floor ? total / 2 - floor : floor;
 }
 typedef struct {
     double cost;
@@ -664,12 +769,15 @@ static size_t module_of(const SnxCodegen* codegen, SnxU64 address) {
 
 /* Units of whole functions in their order, each about limit instructions, but for a function of more than big (0 for
    none) when the build optimizes past O1: alone, at O1. A handful of giant functions took a quarter of one game's
-   compile, single units of them up to four minutes at O2. A unit ends where its first function's module does: a unit
+   compile, single units of them up to four minutes at O2. Under a light pipeline (SnxIrTuning.light), which has none
+   of the passes that made O2 slow there, such a function is alone still, for the order, and at the build's level:
+   LLVM's default<O1> took 19 s over four of them where the short pipeline took 3 s, for objects of the same size.
+   A unit ends where its first function's module does: a unit
    holding the end of one module and the start of the next names the next's addresses, so replacing that module (a
    mod's own sdk) would miss the unit cache for code of the first that did not change. The threads take the units the
    longest first, so the slowest don't start last and leave every other thread waiting at the end (longest processing
    time first) */
-static void unit_plan(Queue* q, const SnxCodegen* codegen, size_t limit, size_t big, char opt) {
+static void unit_plan(Queue* q, const SnxCodegen* codegen, size_t limit, size_t big, char opt, int light) {
     size_t first, last, count, i;
     UnitCost* costs;
     if (opt == '0' || opt == '1') big = 0;
@@ -687,12 +795,14 @@ static void unit_plan(Queue* q, const SnxCodegen* codegen, size_t limit, size_t 
                                                                         module);
         u->first = first;
         u->last = last;
-        u->opt = big && codegen->functions[first].count > big ? '1' : opt;
+        u->big = big && codegen->functions[first].count > big;
+        u->opt = u->big && !light ? '1' : opt;
     }
     q->order = (size_t*)snx_alloc((q->count + 1) * sizeof *q->order);
     costs = (UnitCost*)snx_alloc((q->count + 1) * sizeof *costs);
     for (i = 0; i < q->count; ++i) {
-        costs[i].cost = unit_cost(codegen, &q->units[i]);
+        costs[i].cost = unit_cost(codegen, &q->units[i], light);
+        q->units[i].memory = unit_memory(codegen, &q->units[i]);
         costs[i].unit = i;
     }
     qsort(costs, q->count, sizeof *costs, by_cost);
@@ -751,9 +861,10 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     limit = options->chunk_instrs ? options->chunk_instrs : (size_t)g_settings.unit_size;
     q.units = (Unit*)snx_alloc((codegen.function_count + 1) * sizeof(*q.units));
     memset(q.units, 0, (codegen.function_count + 1) * sizeof(*q.units));
-    unit_plan(&q, &codegen, limit, options->big_function, build->opt);
+    unit_plan(&q, &codegen, limit, options->big_function, build->opt, build->tuning && build->tuning->light);
     q.codegen = &codegen;
     q.build = build;
+    q.budget = memory_budget();
     if (build->layout_count) {
 #if defined(_WIN32) || defined(__APPLE__)
         int elf = 0;
