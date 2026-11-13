@@ -52,7 +52,21 @@ int main(int argc, char** argv) {
             return directMain(argc, argv);
     QGuiApplication::setApplicationDisplayName("inkypaint");
     QGuiApplication::setDesktopFileName("inkypaint"); // Wayland matches the window to inkypaint.desktop by it
+#if defined(Q_OS_UNIX) && !defined(Q_OS_DARWIN)
+    // The system's file chooser for every FileDialog and FolderDialog, through the XDG desktop portal (the platform
+    // theme the package ships). Qt picks a theme from the desktop or QT_QPA_PLATFORMTHEME, and most (qt6ct, none on a
+    // tiling compositor) have no native dialogs: Qt then draws its own. With no portal running, the portal theme
+    // falls back to that same one. Windows and macOS use their own dialogs already. The variable is read once, here,
+    // then put back, so what the launcher starts (the game, a file manager) keeps the player's theme
+    const QByteArray playerTheme = qgetenv("QT_QPA_PLATFORMTHEME");
+    const bool hadTheme = qEnvironmentVariableIsSet("QT_QPA_PLATFORMTHEME");
+    qputenv("QT_QPA_PLATFORMTHEME", "xdgdesktopportal");
+#endif
     QGuiApplication app(argc, argv);
+#if defined(Q_OS_UNIX) && !defined(Q_OS_DARWIN)
+    if (hadTheme) qputenv("QT_QPA_PLATFORMTHEME", playerTheme);
+    else qunsetenv("QT_QPA_PLATFORMTHEME");
+#endif
     app.setWindowIcon(QIcon(":/inkypaint/assets/AppIcon.png"));
     QQuickStyle::setStyle("Basic"); // drawn by the app's own components, the same on every system
     migrateLauncherSettings();
