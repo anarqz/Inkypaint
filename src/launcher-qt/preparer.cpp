@@ -69,10 +69,12 @@ int Preparer::jobs() {
     long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
     if (pages > 0 && size > 0) gb = (qint64(pages) * size) >> 30;
 #endif
-    /* a compile takes up to about 2 GB (giant functions are compiled at O1, which used to take the most), and the
-       system keeps 4: two on 8 GB, six on 16 GB, every thread of an 8-core, 16-thread CPU from 36 GB */
-    if (gb <= 8) return 2;
-    return int(qBound<qint64>(2, (gb - 4) / 2, qint64(qMax(2, QThread::idealThreadCount()))));
+    /* the recompiler holds its compiles to a memory budget (half of the memory less 1 GB), so the threads only
+       bound how many small compiles run at once: four on 8 GB, else one for each 768 MB past 2 GB, up to every
+       thread of the CPU (snx_build_threads, which --jobs 0 would ask for) */
+    const qint64 threads = qMax(2, QThread::idealThreadCount());
+    if (gb <= 8) return int(qMin<qint64>(4, threads));
+    return int(qBound<qint64>(2, (gb - 2) * 1024 / 768, threads));
 }
 
 void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly) {
@@ -138,7 +140,7 @@ void Preparer::step() {
         detail_ = "Translating the game for this PC";
         QString outdir = paths_.recompiled();
         const QFileInfo installed(paths_.gameDir());
-        if (installed.isSymLink() && paths_.isPrepared()) {
+        if (installed.isSymLink()) { // also a game whose old code a stopped recompile deleted: it is made there again
             const QFileInfo target(installed.canonicalFilePath());
             if (target.isDir() && target.fileName() == paths_.titleID)
                 outdir = target.absolutePath();

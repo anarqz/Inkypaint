@@ -31,12 +31,13 @@ struct GamePaths {
     QString recompiled() const;
     QString gameDir() const;
     QString executable() const; // the game's copy of the runtime, named after it (.exe on Windows)
+    QString code() const;       // the game's recompiled code, beside it
     QString settings() const;
     QString kindDir(const QString& xdgVariable, const QString& fallback) const;
     QString gameLog() const;
 
     bool isExtracted() const; // exefs/main and romfs/ are both there
-    bool isPrepared() const;  // the runtime's copy is deployed last, so it marks a whole recompile
+    bool isPrepared() const;  // the runtime's copy and the game's code: a recompile deletes the old code first
 };
 
 /// What the launcher carries beside itself (scripts/package-windows.sh puts it there): the runtime, runtime/scarletnx(.exe).

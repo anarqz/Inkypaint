@@ -353,7 +353,13 @@ PageScroll {
         modal: true
         title: "Recompile " + app.gameName + "?"
         standardButtons: Dialog.Ok | Dialog.Cancel
-        InkText { text: "The game can't be played until it finishes."; color: "#222" }
+        InkText {
+            width: Math.min(420, confirmRecompile.availableWidth)
+            wrapMode: Text.WordWrap
+            text: (app.prepared ? "The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay. " : "")
+                  + "The game can't be played until it finishes."
+            color: "#222"
+        }
         onAccepted: app.requestPrepare()
     }
 

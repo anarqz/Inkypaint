@@ -25,6 +25,11 @@ QString GamePaths::appData() {
 }
 QString GamePaths::defaultData() { return QDir(appData()).filePath(QStringLiteral("data")); }
 QString GamePaths::logs() { return QDir(appData()).filePath(QStringLiteral("logs")); }
+/// An extraction is whole: exefs/main and romfs/ are both there
+static bool holdsGame(const QString& folder) {
+    return QFileInfo(QDir(folder).filePath(QStringLiteral("exefs/main"))).isFile() &&
+           QFileInfo(QDir(folder).filePath(QStringLiteral("romfs"))).isDir();
+}
 QString GamePaths::work() const {
     if (raiders() && !sourcePackage.isEmpty() && sourceFolder.isEmpty()) {
         QFile file(sourcePackage);
@@ -35,7 +40,10 @@ QString GamePaths::work() const {
         return QDir(data).filePath("work/raiders-nup/" + QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex()));
     }
     if (!sourceFolder.isEmpty()) return sourceFolder;
-    return QDir(data).filePath(raiders() ? QStringLiteral("work/raiders") : QStringLiteral("work/splatoon3"));
+    // a game set up without a work/ folder keeps its extraction in its own data folder: it is recompiled from there
+    const QString own = QDir(data).filePath(raiders() ? QStringLiteral("work/raiders") : QStringLiteral("work/splatoon3"));
+    const QString kept = QDir(gameDir()).filePath(titleID + QStringLiteral("_data"));
+    return !holdsGame(own) && holdsGame(kept) ? kept : own;
 }
 QString GamePaths::recompiled() const { return QDir(data).filePath(QStringLiteral("recompiled")); }
 QString GamePaths::gameDir() const { return QDir(recompiled()).filePath(titleID); }
@@ -64,13 +72,17 @@ QString GamePaths::settings() const {
 QString GamePaths::gameLog() const {
     return QDir(kindDir("XDG_STATE_HOME", ".local/state")).filePath(titleID + QStringLiteral(".log"));
 }
-bool GamePaths::isExtracted() const {
-    return QFileInfo(QDir(work()).filePath(QStringLiteral("exefs/main"))).isFile() &&
-           QFileInfo(QDir(work()).filePath(QStringLiteral("romfs"))).isDir();
+bool GamePaths::isExtracted() const { return holdsGame(work()); }
+QString GamePaths::code() const {
+#ifdef Q_OS_WIN
+    return QDir(gameDir()).filePath(titleID + QStringLiteral("_code.dll"));
+#else
+    return QDir(gameDir()).filePath(titleID + QStringLiteral("_code.so"));
+#endif
 }
 bool GamePaths::isPrepared() const {
     QFileInfo f(executable());
-    return f.isFile() && f.isExecutable();
+    return f.isFile() && f.isExecutable() && QFileInfo(code()).isFile();
 }
 
 QString Bundled::runtimeIn(const QString& applicationDirectory) {

@@ -78,12 +78,14 @@ final class Preparer {
         return (floor(fraction * 10000) / 10000).formatted(.percent.precision(.fractionLength(2)))
     }
 
-    /// Parallel compiles: two on an 8 GB Mac, which otherwise swaps; with more memory, one for each 2 GB past 4 GB,
-    /// up to one for each core (giant functions are compiled at O1, which used to take the most memory).
+    /// Parallel compiles. The recompiler holds its compiles to a memory budget (half of the memory less 1 GB), so the
+    /// count only bounds how many small compiles run at once: four on an 8 GB Mac, else one for each 768 MB past
+    /// 2 GB, up to one for each core.
     static var jobs: Int {
         let gb = Int(ProcessInfo.processInfo.physicalMemory >> 30)
-        if gb <= 8 { return 2 }
-        return max(2, min(ProcessInfo.processInfo.activeProcessorCount, (gb - 4) / 2))
+        let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
+        if gb <= 8 { return min(4, cores) }
+        return max(2, min(cores, (gb - 2) * 1024 / 768))
     }
 
     func start(sources: GameSources, paths: GamePaths, recompileOnly: Bool = false) {
@@ -190,8 +192,8 @@ final class Preparer {
             phase = .recompiling
             detail = "Translating the game for Apple silicon"
             let target = paths.gameDir.resolvingSymlinksInPath()
-            let outdir = paths.isPrepared && target.lastPathComponent == paths.titleID
-                ? target.deletingLastPathComponent() : paths.recompiled
+            // not only a prepared game's: a stopped recompile deleted the old code, and the game is made there again
+            let outdir = target.lastPathComponent == paths.titleID ? target.deletingLastPathComponent() : paths.recompiled
             try await execute(runtime, ["--data", data, "-r", paths.work.path, "--outdir", outdir.path,
                                         "--runtime", runtime.path, "--jobs", String(Self.jobs), "-O", "2"],
                               expectedTitle: paths.titleID)

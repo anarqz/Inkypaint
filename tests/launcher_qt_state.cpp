@@ -30,6 +30,8 @@ int main(int argc, char** argv) {
             QFile exe(paths.executable());
             if (!exe.open(QIODevice::WriteOnly)) return 2;
             exe.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            QFile code(paths.code()); // a prepared game holds its recompiled code beside its runtime
+            if (!code.open(QIODevice::WriteOnly)) return 2;
         } else {
             if (settings.value("dataFolder").toString() != data ||
                 settings.value("grid0User").toString() != "fixture-user" ||

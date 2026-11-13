@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
         GamePaths fixture{args[dataIndex + 1]}; fixture.titleID = "0400380020056000";
         CHECK(QDir().mkpath(fixture.gameDir()));
         CHECK(QFile::exists(fixture.executable()) || QFile::copy(QCoreApplication::applicationFilePath(), fixture.executable()));
+        { QFile code(fixture.code()); CHECK(code.open(QIODevice::WriteOnly)); } // the recompile's code, made last
         return 0;
     }
     QCoreApplication::setOrganizationName("InkypaintTests");
@@ -61,6 +62,8 @@ int main(int argc, char** argv) {
         QFile exe(one.executable());
         CHECK(exe.open(QIODevice::WriteOnly)); exe.write("x"); exe.close();
         exe.setPermissions(exe.permissions() | QFileDevice::ExeOwner);
+        CHECK(model.installedCount() == 0); // the runtime's copy alone: a recompile that stopped deleted the code
+        { QFile code(one.code()); CHECK(code.open(QIODevice::WriteOnly)); }
         CHECK(model.installedCount() == 1 && model.games().at(1).toMap().value("installed").toBool());
         CHECK(QFile::remove(one.executable()));
         CHECK(model.installedCount() == 0);
@@ -111,6 +114,7 @@ int main(int argc, char** argv) {
     CHECK(splatoonExe.open(QIODevice::WriteOnly));
     splatoonExe.close();
     CHECK(splatoonExe.setPermissions(splatoonExe.permissions() | QFileDevice::ExeOwner));
+    { QFile code(splatoon.code()); CHECK(code.open(QIODevice::WriteOnly)); }
     model.mods()->importCoxxPatches(QUrl::fromLocalFile(catalog.fileName()));
     CHECK(model.mods()->coxxPatches().size() == 2 && model.mods()->coxxNeedsPreparation() && !model.mods()->needsRecompile());
     CHECK(!model.mods()->coxxPatches().first().toMap().value("on").toBool());
@@ -159,9 +163,10 @@ int main(int argc, char** argv) {
     QFile cachedMain(installed + "/exefs/main");
     CHECK(cachedMain.open(QIODevice::WriteOnly));
     cachedMain.close();
-    CHECK(!raiders.isExtracted());
+    // set up with no work/ folder: the extraction its data folder keeps is the one the Recompile button uses
+    CHECK(raiders.isExtracted() && raiders.work() == installed);
     model.preparer()->reset();
-    model.preparer()->start(nullptr, raiders, true);
+    model.preparer()->start(nullptr, raiders);
     if (model.preparer()->running()) { deadline.start(10000); loop.exec(); }
     CHECK(model.preparer()->phase() == "done");
     CHECK(logged.open(QIODevice::ReadOnly));

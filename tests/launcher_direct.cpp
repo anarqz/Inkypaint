@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
     CHECK(QDir().mkpath(paths.gameDir()));
     CHECK(QFile::copy(QCoreApplication::applicationFilePath(), paths.executable()));
     QFile(paths.executable()).setPermissions(QFile::permissions(paths.executable()) | QFileDevice::ExeOwner);
+    { QFile code(paths.code()); CHECK(code.open(QIODevice::WriteOnly)); } // a prepared game holds its code too
     qputenv("INKYPAINT_RUNTIME", QCoreApplication::applicationFilePath().toUtf8());
     qputenv("INKY_TEST_DIRECT_CHILD", "1");
     qputenv("INKYPAINT_LAUNCHER", "1");

@@ -614,10 +614,23 @@ static int make_program(const MakeArgs* a, int index) {
     /* Invalidate the completion stamp before touching an existing game's data
        or module. Failed recompilation must never leave a trusted checkpoint. */
     if (!no_build) {
-        char* stamp = snx_format("%s.abi", base);
-        int failed = snx_is_file(stamp) && snx_remove_tree(stamp);
-        free(stamp);
+        /* and the old code with it, said first: a game made already is replaced, never mixed with its old module, and
+           its room on the disk is free for the new one. Its data (saves, mods), settings and hints stay */
+        static const char* const made[] = {".abi", "_code.so", "_code.dll", "_code.dylib"};
+        size_t part;
+        int failed = 0, said = 0;
+        for (part = 0; !failed && part < sizeof made / sizeof *made; ++part) {
+            char* old = snx_format("%s%s", base, made[part]);
+            if (part && snx_is_file(old) && !said++)
+                printf("WARNING: %s is recompiled already. Its old version is deleted now, and the new one is "
+                       "recompiled in its place. Its saves, mods and settings stay.\n",
+                       title);
+            failed = snx_is_file(old) && snx_remove_tree(old);
+            if (failed) snx_error("cannot delete %s", old);
+            free(old);
+        }
         if (failed) goto done;
+        if (said) fflush(stdout);
     }
     data = snx_format("%s_data", base);
     if (snx_is_link(data)) {

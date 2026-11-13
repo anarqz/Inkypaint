@@ -529,7 +529,7 @@ private struct ReadyCard: View {
         .confirmationDialog("Recompile \(model.paths.name)?", isPresented: $confirmRecompile) {
             Button("Recompile") { model.requestPrepare() }
         } message: {
-            Text("The game can't be played until it finishes.")
+            Text((model.isPrepared ? "The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay. " : "") + "The game can't be played until it finishes.")
         }
     }
 }

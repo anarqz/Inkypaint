@@ -47,7 +47,16 @@ struct GamePaths: Equatable {
             let key = SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
             return data.appendingPathComponent("work/raiders-nup/\(key)", isDirectory: true)
         }
-        return data.appendingPathComponent(isRaiders ? "work/raiders" : "work/splatoon3", isDirectory: true)
+        // a game set up without a work/ folder keeps its extraction in its own data folder: it is recompiled from there
+        let own = data.appendingPathComponent(isRaiders ? "work/raiders" : "work/splatoon3", isDirectory: true)
+        let kept = gameDir.appendingPathComponent("\(titleID)_data", isDirectory: true)
+        return !Self.holdsGame(own) && Self.holdsGame(kept) ? kept : own
+    }
+    /// An extraction is whole: the executable and the RomFS are both there.
+    static func holdsGame(_ folder: URL) -> Bool {
+        let main = try? folder.appendingPathComponent("exefs/main").resourceValues(forKeys: [.isRegularFileKey])
+        let romfs = try? folder.appendingPathComponent("romfs").resourceValues(forKeys: [.isDirectoryKey])
+        return main?.isRegularFile == true && romfs?.isDirectory == true
     }
     var recompiled: URL { data.appendingPathComponent("recompiled", isDirectory: true) }
     var gameDir: URL { recompiled.appendingPathComponent(titleID, isDirectory: true) }
@@ -94,11 +103,7 @@ struct GamePaths: Equatable {
     }
 
     /// The extraction is whole: the executable and the RomFS are both there.
-    var isExtracted: Bool {
-        let main = try? work.appendingPathComponent("exefs/main").resourceValues(forKeys: [.isRegularFileKey])
-        let romfs = try? work.appendingPathComponent("romfs").resourceValues(forKeys: [.isDirectoryKey])
-        return main?.isRegularFile == true && romfs?.isDirectory == true
-    }
+    var isExtracted: Bool { Self.holdsGame(work) }
     /// A runtime alone cannot start a game: its compiled module and main program must also exist.
     var isPrepared: Bool {
         let fm = FileManager.default
