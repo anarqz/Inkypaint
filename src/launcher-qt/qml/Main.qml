@@ -43,9 +43,8 @@ ApplicationWindow {
 
     GameChooser { id: chooser }
 
-    // two games set up: ask which to play before showing either; one game goes straight to its menu
+    // the launcher opens on the game picked last; the game card at the top left opens the chooser
     Component.onCompleted: {
-        if (app.installedCount > 1 && !app.playing) chooser.open()
         if (updater.justUpdated) updater.changed()
     }
 

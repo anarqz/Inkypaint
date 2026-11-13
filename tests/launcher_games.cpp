@@ -49,14 +49,14 @@ int main(int argc, char** argv) {
     QSettings().setValue("dataFolder", data);
     AppModel model;
     CHECK(model.gameIndex() == 0);
-    // nothing is set up: two entries, none installed, so the game chooser has nothing to ask at the start
+    // nothing is set up: two entries, none installed
     CHECK(model.games().size() == 2 && model.installedCount() == 0);
     CHECK(model.games().at(0).toMap().value("selected").toBool() && !model.games().at(1).toMap().value("selected").toBool());
     model.settings()->setRaw("fullscreen", "1", "Display");
     model.setGameIndex(1);
     CHECK(model.gameName() == "Splatoon Raiders");
     CHECK(model.games().at(1).toMap().value("selected").toBool());
-    {   // a recompiled game is installed: two of them make the chooser show at the start, one does not
+    {   // a recompiled game is installed and counted
         GamePaths one{data}; one.titleID = "0400380020056000";
         CHECK(QDir().mkpath(one.gameDir()));
         QFile exe(one.executable());

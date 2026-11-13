@@ -37,7 +37,7 @@ class AppModel : public QObject {
     Q_PROPERTY(int gameIndex READ gameIndex WRITE setGameIndex NOTIFY changed)
     Q_PROPERTY(bool raiders READ raiders NOTIFY changed)
     Q_PROPERTY(QVariantList games READ games NOTIFY changed)  // every game the launcher knows: index, name, version, installed, selected
-    Q_PROPERTY(int installedCount READ installedCount NOTIFY changed) // how many are set up: one shows no game chooser
+    Q_PROPERTY(int installedCount READ installedCount NOTIFY changed) // how many are set up
     Q_PROPERTY(QString sourceFolder READ sourceFolder NOTIFY changed)
     Q_PROPERTY(QString sourcePackage READ sourcePackage NOTIFY changed)
     Q_PROPERTY(GameSettings* settings READ settings CONSTANT)
