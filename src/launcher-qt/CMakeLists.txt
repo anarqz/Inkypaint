@@ -32,8 +32,11 @@ set(INKYPAINT_DISCORD_APP_ID "1566012059571982356" CACHE STRING "Discord applica
 # The application Discord shows while Splatoon Raiders is the game ("Splatoon Raiders with Inkypaint"). Empty: the launcher
 # keeps the first application for both games. The environment's INKYPAINT_DISCORD_APP_ID_RAIDERS overrides it
 set(INKYPAINT_DISCORD_APP_ID_RAIDERS "1568601372507508756" CACHE STRING "Discord application ID of the Raiders rich presence (empty: the first one)")
-# inkypaint's version, shown in the launcher and on the presence's large image
-set(INKYPAINT_VERSION "0.2.5" CACHE STRING "inkypaint's version, shown by the launcher and in Discord")
+# inkypaint's version, shown in the launcher and on the presence's large image, and compared with the newest release
+# for the update banner. A plain variable, not a cache entry: a cache entry keeps the value of the first configure, so
+# a bump here never reached a build folder made before it. The unset drops such an old entry
+unset(INKYPAINT_VERSION CACHE)
+set(INKYPAINT_VERSION "0.2.5")
 target_compile_definitions(inkypaint PRIVATE INKYPAINT_DISCORD_APP_ID="${INKYPAINT_DISCORD_APP_ID}"
     INKYPAINT_DISCORD_APP_ID_RAIDERS="${INKYPAINT_DISCORD_APP_ID_RAIDERS}" INKYPAINT_VERSION="${INKYPAINT_VERSION}")
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
