@@ -196,7 +196,46 @@ static void area_draw(void) {
     }
     for (u32 i = 0; i < g_scs.n; i++) area_add(&g_scs.r[i]);
 }
+/* a packet's arrays follow its arguments, each at a multiple of 16 */
+#define REC_AL(n) (((n) + 15) & ~(u64)15)
+
+/* The stage descriptor sets a draw makes are updated together: every set that desc_set_cached found no copy of is held
+   here until a command that is not a set follows, and the recording thread then updates them all with one
+   vkUpdateDescriptorSets. One call per set cost the driver's update path 10.7M times in a run of one game (2,011 sets a
+   frame, about 1.6 sets a draw), and the writes of the sets of a draw name the same buffers and views. An update is
+   recorded before every command that can use the set (rec_push flushes this first), so the order holds. */
+#define REC_SET_BATCH   16
+#define REC_WRITE_BATCH 256
+typedef struct {
+    u32 sets, writes, slot;
+} NewSetsHdr;
+typedef struct {
+    VkDescriptorSetLayout layout;
+    u32 first, n, id, slot;
+} NewSetOne;
+typedef struct {
+    NewSetOne one[REC_SET_BATCH];
+    VkWriteDescriptorSet w[REC_WRITE_BATCH];
+    u8* info;
+    u64 info_len, info_cap;
+    u32 nsets, nw, slot;
+} SetBatch;
+static _Thread_local SetBatch g_sb;
+static int g_sb_flushing;
+static void new_sets_run(const void* p);
+static void rec_commit(void);
+static void sets_flush(void);
 static void* rec_push(RecFn fn, u64 size);
+/* The packets that use or retire a held stage set: a bind resolves its stand-in, and a submission, a pool reset or a
+   frame's reset must have the set recorded before it. Any other packet between two sets (a copy, a state) leaves the
+   batch held, so the sets of a draw update together */
+static void sets_run(const void* p);
+static void submit_run(const void* p);
+static void reset_pool_run(const void* p);
+static void frame_reset_run(const void* p);
+static int set_user(RecFn fn) {
+    return fn == sets_run || fn == submit_run || fn == reset_pool_run || fn == frame_reset_run;
+}
 static void pass_flush(void) {
     u64 at;
     if (!g_pass.on) return;
@@ -283,6 +322,7 @@ int vk_rec_hoist(int on) {
 }
 /* room for a packet of size bytes of arguments, filled in and then made known by rec_commit */
 static void* rec_push(RecFn fn, u64 size) {
+    if (g_sb.nsets && !g_sb_flushing && set_user(fn)) sets_flush(); /* the sets a command names come before it */
     if (g_pass.on == 1) {
         if (g_pass.len > PASS_HOLD) pass_flush(); /* the packets before are filled in: their callers are done */
         void* p = g_pass.on == 1 ? pass_push(fn, size) : NULL;
@@ -317,6 +357,25 @@ static void* rec_push(RecFn fn, u64 size) {
 static void rec_commit(void) {
     if (g_pending - g_published >= REC_PUBLISH) publish();
 }
+/* the held stage sets as one packet, which new_sets_run allocates and updates together */
+static void sets_flush(void) {
+    if (!g_sb.nsets || g_sb_flushing) return;
+    g_sb_flushing = 1;
+    u64 hdr = REC_AL(sizeof(NewSetsHdr)), sets = REC_AL((u64)g_sb.nsets * sizeof(NewSetOne)),
+        wr = REC_AL((u64)g_sb.nw * sizeof(VkWriteDescriptorSet)), info = wr + g_sb.info_len;
+    NewSetsHdr* h = rec_push(new_sets_run, hdr + sets + info);
+    u8* p = (u8*)h;
+    h->sets = g_sb.nsets;
+    h->writes = g_sb.nw;
+    h->slot = g_sb.slot;
+    memcpy(p + hdr, g_sb.one, g_sb.nsets * sizeof(NewSetOne));
+    memcpy(p + hdr + sets, g_sb.w, g_sb.nw * sizeof(VkWriteDescriptorSet));
+    memcpy(p + hdr + sets + wr, g_sb.info, g_sb.info_len);
+    g_sb.nsets = g_sb.nw = 0;
+    g_sb.info_len = 0;
+    g_sb_flushing = 0;
+    rec_commit();
+}
 
 void vk_rec_sync(void) {
     if (g_rec <= 0) return;
@@ -326,6 +385,7 @@ void vk_rec_sync(void) {
        packet before this one is already recorded, and the packet after it is not part of what the caller asks for */
     u32 self = plat_tid();
     if (__atomic_load_n(&g_rec_tid, __ATOMIC_ACQUIRE) == self) return;
+    sets_flush(); /* a held set must be recorded before the commands that wait for */
     vk_lock(); /* no command is added meanwhile. An open pass stays held: none of it is submitted before it ends */
     publish();
     while (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) != g_pending) plat_yield();
@@ -1049,8 +1109,6 @@ void rec_CmdBeginConditionalRenderingEXT(VkCommandBuffer cb, VkBuffer buf, VkDev
 }
 
 /* ------------------------------------------------------------ commands with arrays, copied after their arguments */
-/* the packet's arrays follow its arguments, each at a multiple of 16 */
-#define REC_AL(n) (((n) + 15) & ~(u64)15)
 
 typedef struct {
     VkCommandBuffer cb;
@@ -1907,42 +1965,76 @@ static const void* write_info(const VkWriteDescriptorSet* w) {
         default: return w->pImageInfo;
     }
 }
-typedef struct {
-    u32 n, slot, id;
-    VkDescriptorSetLayout layout;
-} NewSetArgs;
-static void new_set_run(const void* p) {
-    const NewSetArgs* x = p;
-    /* the packet is the recording thread's now: the copied writes are pointed at their copied descriptors in place */
-    VkWriteDescriptorSet* w = (VkWriteDescriptorSet*)((u8*)p + REC_AL(sizeof *x));
-    u8* info = (u8*)w + REC_AL(x->n * sizeof *w);
-    VkDescriptorSet set = rec_alloc(&g_rpools[x->slot], x->layout);
-    g_rset[x->id] = set;
-    if (!set) {
+/* the recording thread's side: every held set of the packet is allocated, then one update carries all their writes */
+static void new_sets_run(const void* p) {
+    const NewSetsHdr* h = p;
+    const NewSetOne* one = (const void*)((const u8*)p + REC_AL(sizeof *h));
+    VkWriteDescriptorSet* w = (VkWriteDescriptorSet*)((u8*)one + REC_AL(h->sets * sizeof *one));
+    u8* info = (u8*)w + REC_AL(h->writes * sizeof *w);
+    RecPools* pool = &g_rpools[h->slot];
+    VkDescriptorSet made[REC_SET_BATCH];
+    int all = 1;
+    for (u32 i = 0; i < h->sets; i++) {
+        made[i] = rec_alloc(pool, one[i].layout);
+        g_rset[one[i].id] = made[i];
+        if (!made[i]) all = 0;
+    }
+    for (u32 i = 0; i < h->sets; i++) {
+        for (u32 j = one[i].first; j < one[i].first + one[i].n; j++) {
+            if (made[i]) {
+                w[j].dstSet = made[i];
+                w[j].pBufferInfo = (const void*)info;
+                w[j].pImageInfo = (const void*)info;
+                w[j].pTexelBufferView = (const void*)info;
+            }
+            info += REC_AL(write_info_size(&w[j]));
+        }
+    }
+    if (!all) { /* one set a call for the ones the pools had room for, as a set that is not held would take */
         LOG_LIMIT(1, "vulkan: a frame used all its descriptor pools (draws are drawn without their resources)\n");
+        for (u32 i = 0; i < h->sets; i++)
+            if (made[i] && one[i].n) vkUpdateDescriptorSets(g_vk.dev, one[i].n, &w[one[i].first], 0, NULL);
         return;
     }
-    for (u32 i = 0; i < x->n; i++) {
-        w[i].dstSet = set;
-        w[i].pBufferInfo = (const void*)info;
-        w[i].pImageInfo = (const void*)info;
-        w[i].pTexelBufferView = (const void*)info;
-        info += REC_AL(write_info_size(&w[i]));
+    if (h->writes) vkUpdateDescriptorSets(g_vk.dev, h->writes, w, 0, NULL);
+}
+/* a set's writes held for the packet that follows: the packet goes before anything else that is recorded */
+static void sets_add(VkDescriptorSetLayout layout, u32 slot, u32 n, const VkWriteDescriptorSet* w, u32 id) {
+    if (g_sb.nsets && (g_sb.slot != slot || g_sb.nsets == REC_SET_BATCH || g_sb.nw + n > REC_WRITE_BATCH))
+        sets_flush();
+    u64 need = 0;
+    for (u32 i = 0; i < n; i++) need += REC_AL(write_info_size(&w[i]));
+    if (g_sb.info_len + need > g_sb.info_cap) {
+        u64 cap = g_sb.info_cap ? g_sb.info_cap : 4096;
+        while (cap < g_sb.info_len + need) cap <<= 1;
+        u8* grown = realloc(g_sb.info, (size_t)cap);
+        if (!grown) fatal("vulkan: out of memory for descriptor writes");
+        g_sb.info = grown;
+        g_sb.info_cap = cap;
     }
-    if (x->n) vkUpdateDescriptorSets(g_vk.dev, x->n, w, 0, NULL);
+    NewSetOne* one = &g_sb.one[g_sb.nsets++];
+    one->layout = layout;
+    one->first = g_sb.nw;
+    one->n = n;
+    one->id = id;
+    one->slot = slot;
+    g_sb.slot = slot;
+    for (u32 i = 0; i < n; i++) {
+        u64 s = write_info_size(&w[i]);
+        snx_copy_small(g_sb.info + g_sb.info_len, write_info(&w[i]), s);
+        g_sb.w[g_sb.nw++] = w[i];
+        g_sb.info_len += REC_AL(s);
+    }
+    g_frame_sets[slot]++;
 }
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w) {
-    u64 size = REC_AL(sizeof(NewSetArgs)) + REC_AL(n * sizeof *w);
     int chained = 0;
     /* a slot's pools are reset when its frame starts, in the first vk_cmd (frame_recycle): before the frame's first
        set is made from them, not after it, which freed the set its draw then bound */
     vk_cmd();
     u32 slot = vk_frame_slot();
-    for (u32 i = 0; i < n; i++) {
-        size += REC_AL(write_info_size(&w[i]));
-        chained |= w[i].pNext != NULL;
-    }
-    if (g_rec <= 0 || chained) { /* allocated and written here, from the frame's own pools */
+    for (u32 i = 0; i < n; i++) chained |= w[i].pNext != NULL;
+    if (g_rec <= 0 || chained || n > REC_WRITE_BATCH) { /* allocated and written here, from the frame's own pools */
         VkDescriptorSet set = vk_desc_alloc(layout);
         VkWriteDescriptorSet c[SNX_VKB_END];
         if (!set || n > SNX_VKB_END) return VK_NULL_HANDLE;
@@ -1952,18 +2044,7 @@ VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWrit
         if (n) vkUpdateDescriptorSets(g_vk.dev, n, c, 0, NULL);
         return set;
     }
-    NewSetArgs* x = rec_push(new_set_run, size);
-    VkWriteDescriptorSet* c = (VkWriteDescriptorSet*)((u8*)x + REC_AL(sizeof *x));
-    u8* info = (u8*)c + REC_AL(n * sizeof *c);
     u32 id = g_rset_next++ & (REC_SETS - 1);
-    *x = (NewSetArgs){n, slot, id, layout};
-    snx_copy_small(c, w, n * sizeof *w);
-    for (u32 i = 0; i < n; i++) {
-        u64 s = write_info_size(&w[i]);
-        snx_copy_small(info, write_info(&w[i]), s);
-        info += REC_AL(s);
-    }
-    g_frame_sets[slot]++;
-    rec_commit();
+    sets_add(layout, slot, n, w, id);
     return (VkDescriptorSet)(uintptr_t)(REC_STANDIN | id);
 }

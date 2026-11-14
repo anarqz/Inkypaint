@@ -2867,6 +2867,12 @@ static struct {
     int vi_set;
     VertexLayout vi;
     VkDeviceSize vi_stride[33];
+    /* the push constants and vertex buffers the command buffer holds: a draw of the same state sends them again only
+       when they differ. Consecutive draws of a mesh keep both, and each was a driver call a draw */
+    float pc[32];
+    u32 pc_size, nvb;
+    VkBuffer vb[33];
+    VkDeviceSize vbo[33], vbs[33], vbst[33];
 } g_dyn;
 #define DYN(field, value, call)                                                                                        \
     do {                                                                                                               \
@@ -5053,9 +5059,24 @@ retry:
         }
     if (g_vk.vertex_input_dynamic && !mesh) vertex_input_set(cb, pl, fresh);
     /* the strides: the layout's with dynamic vertex input, else dynamic state of their own where the device has it */
-    if (pl->vi.nbind)
-        rec_CmdBindVertexBuffers2(cb, 0, pl->vi.nbind, vbuf, voff, vsize,
-                                  !g_vk.vertex_input_dynamic && g_vk.has_dynamic_stride ? pl->stride : NULL);
+    if (pl->vi.nbind) {
+        const VkDeviceSize* vstr =
+            !g_vk.vertex_input_dynamic && g_vk.has_dynamic_stride ? pl->stride : NULL;
+        int same = !fresh && g_dyn.nvb == pl->vi.nbind;
+        for (u32 v = 0; same && v < pl->vi.nbind; v++)
+            same = g_dyn.vb[v] == vbuf[v] && g_dyn.vbo[v] == voff[v] && g_dyn.vbs[v] == vsize[v] &&
+                   (!vstr || g_dyn.vbst[v] == vstr[v]);
+        if (!same) {
+            rec_CmdBindVertexBuffers2(cb, 0, pl->vi.nbind, vbuf, voff, vsize, vstr);
+            g_dyn.nvb = pl->vi.nbind;
+            for (u32 v = 0; v < pl->vi.nbind; v++) {
+                g_dyn.vb[v] = vbuf[v];
+                g_dyn.vbo[v] = voff[v];
+                g_dyn.vbs[v] = vsize[v];
+                g_dyn.vbst[v] = vstr ? vstr[v] : 0;
+            }
+        }
+    }
 
     u32 viewports = last->si.writes_viewport ? GUEST_VIEWPORTS : 1;
     /* Empty viewports still run pre-raster stages and transform feedback. The zero scissor below suppresses pixels. */
@@ -5262,8 +5283,12 @@ retry:
         pc[22] = viewport[0].width;
         pc[23] = viewport[0].height;
     }
-    rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0,
-                         g_vk.has_descriptor_heaps && capture ? sizeof pc : (varying ? 24 : 20) * sizeof pc[0], pc);
+    u32 pcs = g_vk.has_descriptor_heaps && capture ? (u32)sizeof pc : (varying ? 24u : 20u) * (u32)sizeof pc[0];
+    if (fresh || g_dyn.pc_size != pcs || memcmp(g_dyn.pc, pc, pcs)) {
+        memcpy(g_dyn.pc, pc, pcs);
+        g_dyn.pc_size = pcs;
+        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, pcs, pc);
+    }
     if (texture) {
         Surf* source = fres[0].t;
         if (!source || !rt[0]) {
