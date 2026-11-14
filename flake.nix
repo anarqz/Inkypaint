@@ -53,6 +53,8 @@
               "84e352092e5cd6aab7f66de62ddb66beb5e6f18d412ca9d12950d7a55bfef25a";
             xxhash = fetch "https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz"
               "5738270935e7c3d38a79b3adf7c9692566ce7895a25f67de43ad52ab504acd32";
+            tracy = fetch "https://github.com/wolfpld/tracy/archive/refs/tags/v0.14.1.tar.gz"
+              "sha256-v0r1Z+nHUk0H88qnRfrQL7M71WlPEZEHUDgtHvuyUcE=";
             enet = fetch "https://github.com/lsalzman/enet/archive/refs/tags/v1.3.18.tar.gz"
               "28603c895f9ed24a846478180ee72c7376b39b4bb1287b73877e5eae7d96b0dd";
             zstd = fetch "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
@@ -119,6 +121,7 @@
             { from = "https://github.com/ibireme/yyjson/archive/refs/tags/0.13.0.tar.gz"; to = deps.yyjson; }
             { from = "https://github.com/jkuhlmann/cgltf/archive/refs/tags/v1.15.tar.gz"; to = deps.cgltf; }
             { from = "https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz"; to = deps.xxhash; }
+            { from = "https://github.com/wolfpld/tracy/archive/refs/tags/v0.14.1.tar.gz"; to = deps.tracy; }
             { from = "https://github.com/lsalzman/enet/archive/refs/tags/v1.3.18.tar.gz"; to = deps.enet; }
             { from = "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"; to = deps.zstd; }
             { from = "https://github.com/openssl/openssl/releases/download/openssl-4.0.3/openssl-4.0.3.tar.gz"; to = deps.openssl; }
@@ -139,9 +142,11 @@
           ];
 
           # Build the runtime from this checkout. FetchContent validates each
-          # URL_HASH after it copies the file from the store.
-          scarletnx = pkgs.stdenv.mkDerivation {
-            pname = "scarletnx";
+          # URL_HASH after it copies the file from the store. The Tracy variant
+          # is the development build that a profile run uses: it keeps frame
+          # pointers and debug info and is not deployed by the launcher.
+          mkScarletnx = tracy: pkgs.stdenv.mkDerivation {
+            pname = if tracy then "scarletnx-tracy" else "scarletnx";
             version = version;
 
             src = repoSrc pkgs;
@@ -206,7 +211,7 @@
               urlPatches;
 
             cmakeFlags = [
-              "-DCMAKE_BUILD_TYPE=Release"
+              (if tracy then "-DCMAKE_BUILD_TYPE=RelWithDebInfo" else "-DCMAKE_BUILD_TYPE=Release")
               "-DCMAKE_C_COMPILER=${pkgs.clang}/bin/clang"
               "-DCMAKE_CXX_COMPILER=${pkgs.clang}/bin/clang++"
               "-DLLVM_DIR=${llvm.dev}/lib/cmake/llvm"
@@ -216,8 +221,8 @@
               "-DSNX_BUILD_GUI=OFF"
               "-DSNX_DEPLOY=OFF"
               "-DSNX_JEMALLOC=OFF"
-              "-DSNX_TRACY=OFF"
-            ];
+              (if tracy then "-DSNX_TRACY=ON" else "-DSNX_TRACY=OFF")
+            ] ++ lib.optionals tracy [ "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer" "-DCMAKE_CXX_FLAGS=-fno-omit-frame-pointer" ];
 
             buildPhase = ''
               runHook preBuild
@@ -245,6 +250,8 @@
               platforms = systems;
             };
           };
+          scarletnx = mkScarletnx false;
+          scarletnx-tracy = mkScarletnx true;
 
           mkLauncher = runtime: pkgs.stdenv.mkDerivation {
             pname = "inkypaint-launcher";
@@ -363,7 +370,7 @@
           };
         in
         {
-          inherit scarletnx;
+          inherit scarletnx scarletnx-tracy;
           inkypaint = mkLauncher scarletnx;
           inkypaint-launcher = mkLauncher null;
           default = self.packages.${system}.inkypaint;
