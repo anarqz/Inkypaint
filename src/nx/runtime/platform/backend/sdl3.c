@@ -537,6 +537,51 @@ static const SnxVulkanDriver* vulkan_driver(void) {
     return &pick;
 }
 
+int backend_gamescope(void) {
+#if defined(__linux__) && !defined(__ANDROID__)
+    static int known = -1;
+    if (known < 0) {
+        const char* desktop = getenv("XDG_CURRENT_DESKTOP");
+        const char* wayland = getenv("GAMESCOPE_WAYLAND_DISPLAY");
+        known = (wayland && *wayland) || (desktop && strstr(desktop, "gamescope"));
+    }
+    return known;
+#else
+    return 0;
+#endif
+}
+
+/* the frame shown, about how dark it is, twice in a run: a report of a black screen with the game heard then says
+   whether the game drew black (the renderer) or what it drew didn't reach the screen (the compositor), with nothing
+   asked of the player */
+static void shown_frame_report(void) {
+    static u64 start;
+    static int said;
+    enum { TW = 32, TH = 18 };
+    u64 now = plat_ns();
+    if (said >= 2 || !g_renderer->thumbnail) return;
+    if (!start) start = now;
+    if (now - start < (said ? 60ull : 20ull) * 1000000000ull) return;
+    said++;
+    static u8 px[TW * TH * 4];
+    if (g_renderer->thumbnail(px, TW, TH)) {
+        LOG("display: the shown frame at %d s: none presented yet\n", said == 1 ? 20 : 60);
+        return;
+    }
+    u64 sum[3] = {0, 0, 0};
+    u32 lit = 0;
+    for (u32 i = 0; i < TW * TH; i++) {
+        u32 r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+        sum[0] += r;
+        sum[1] += g;
+        sum[2] += b;
+        lit += r + g + b > 24;
+    }
+    LOG("display: the shown frame at %d s: mean RGB %llu %llu %llu, %u%% of it not black\n", said == 1 ? 20 : 60,
+        (unsigned long long)(sum[0] / (TW * TH)), (unsigned long long)(sum[1] / (TW * TH)),
+        (unsigned long long)(sum[2] / (TW * TH)), lit * 100 / (TW * TH));
+}
+
 void video_init(const char* title, const char* addons) {
     renderer_select();
     int metal = g_settings.renderer == 1;
@@ -563,13 +608,17 @@ void video_init(const char* title, const char* addons) {
        while respecting the player's SDL_* overrides (including Steam Input device selection).
        Deck HIDAPI and Ally sensor fusion are already handled by SDL's device-specific defaults. */
     SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1", SDL_HINT_DEFAULT);
+    /* gamescope composites X11 windows (Xwayland) as its games' own; its Wayland side is newer, and a ROG Ally in game
+       mode showed black with the game heard. X11 first there, Wayland if it isn't */
+    if (backend_gamescope()) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) fatal("SDL could not start its video: %s", SDL_GetError());
     gamepad_scan();
     /* SDL subsystem initialization belongs to the main thread, before the guest can open audout sessions. */
     g_audio_ready = SDL_InitSubSystem(SDL_INIT_AUDIO);
     if (!g_audio_ready) WARN("audio: SDL could not start its audio: %s\n", SDL_GetError());
-    LOG("video: SDL %d.%d.%d on %s\n", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()), SDL_VERSIONNUM_MINOR(SDL_GetVersion()),
-        SDL_VERSIONNUM_MICRO(SDL_GetVersion()), SDL_GetCurrentVideoDriver());
+    LOG("video: SDL %d.%d.%d on %s%s\n", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()), SDL_VERSIONNUM_MINOR(SDL_GetVersion()),
+        SDL_VERSIONNUM_MICRO(SDL_GetVersion()), SDL_GetCurrentVideoDriver(),
+        backend_gamescope() ? ", under gamescope (presents the plain way, fullscreen)" : "");
     unattended_start();
     SDL_AddEventWatch(lifecycle, NULL);
 #ifdef SDL_PLATFORM_APPLE
@@ -613,7 +662,8 @@ void video_init(const char* title, const char* addons) {
     if (!g_renderer->start()) renderer_failed("Renderer could not start");
     LOG("renderer: %s\n", g_renderer->name);
     /* not for an unattended run: nobody is at the screen, and it would cover the desktop of whoever is */
-    if (g_settings.fullscreen && !unattended_active()) set_fullscreen(1);
+    /* gamescope shows a game fullscreen whatever its window says; a window of its own size lets it scale nothing */
+    if ((g_settings.fullscreen || backend_gamescope()) && !unattended_active()) set_fullscreen(1);
 #ifdef _WIN32
     /* keep the display and the system awake while playing (it was set with the crash handler, headless runs too) */
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
@@ -2092,6 +2142,7 @@ void frontend_frame(void) {
         ui_unlock();
     }
     if (unattended_periodic_shot(p, sizeof p)) g_renderer->screenshot(p);
+    shown_frame_report();
     if (unattended_done()) {
         /* the size of the image the renderer saved isn't known here: the window's would be a different one */
         unattended_exit(g_renderer->screenshot(unattended_shot()), 0, 0);

@@ -1104,6 +1104,16 @@ static int create_device(void) {
     g_vk.has_present_timing = g_vk.has_present_wait && has_present_v2 && qpid2.presentId2 && qpwait2.presentWait2 &&
                               qtiming.presentTiming && qtiming.presentAtAbsoluteTime;
     g_vk.has_display_timing = has_google_timing && !g_vk.has_present_wait;
+    /* gamescope, and RADV on Linux: no timed or held presents and no waits for the display, the FIFO swapchain the
+       builds that showed the game on a ROG Ally had (the device is then made without those extensions). The Ally
+       showed black with the game heard in game mode (gamescope) and in desktop mode (KWin) alike, at 60 frames a
+       second and every present reaching the display by its timings */
+    if ((backend_gamescope() || p12.driverID == VK_DRIVER_ID_MESA_RADV) &&
+        (g_vk.has_present_wait || g_vk.has_display_timing)) {
+        g_vk.has_present_wait = g_vk.has_present_timing = g_vk.has_display_timing = 0;
+        LOG("vulkan: %s, presents are neither timed nor waited for\n",
+            backend_gamescope() ? "under gamescope" : "on RADV");
+    }
     g_vk.has_vertex_robustness2 = qpipeline.pipelineRobustness && qrobust.robustBufferAccess2;
     g_vk.has_cond_render = has_cond && qcond.conditionalRendering;
     g_vk.has_fault = has_fault && qfault.deviceFault;
