@@ -39,6 +39,7 @@
 #include "nx/gpu/maxwell/fermi2d_regs.h"
 #include "nx/gpu/texture/blocklinear.h"
 #include "nx/gpu/renderer.h"
+#include "nx/gpu/nvn/nvn_state.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
 #include "nx/runtime/clock.h"
@@ -1545,7 +1546,7 @@ void gpu_release_retire(u32 channel) {
    their offsets, the words fetched at submission and late, and where it stopped; a call (vi's present of a queued
    buffer, a closed channel's retire) by its function and argument. The submission scans and the copy snapshots go
    with them, so the jobs run as they would have */
-#define GPU_STATE_VERSION 2
+#define GPU_STATE_VERSION 3
 static u64 job_words_total(const GpuItem* j) {
     u64 w = 0;
     u32 e;
@@ -1577,9 +1578,14 @@ int gpu_state_save(StateIo* io) {
     r |= io_put32(io, n);
     for (it = g_qhead; it && !r; it = it->next) {
         if (it->poll) {
-            WARN("gpu: a cooperative call is still pending and cannot be saved\n");
-            r = -1;
-            break;
+            u32 slot;
+            if (it->poll != nvn_replay_run || (slot = nvn_replay_job_slot(it->arg)) == NVN_JOBS) {
+                WARN("gpu: an unknown cooperative call is still pending and cannot be saved\n");
+                r = -1;
+                break;
+            }
+            r |= io_put32(io, 2) | io_put32(io, it->lane) | io_put32(io, slot);
+            continue;
         }
         r |= io_put32(io, it->fn ? 1 : 0);
         if (it->fn) {
@@ -1703,7 +1709,20 @@ GpuStaged* gpu_state_parse(StateIo* io) {
     for (i = 0; i < n; i++) {
         GpuItem* it;
         if (io_get32(io, &kind)) goto bad;
-        if (kind) {
+        if (kind == 2) {
+            u32 lane, slot;
+            if (io_get32(io, &lane) || io_get32(io, &slot) || lane > NVN_QUEUES ||
+                !(it = (GpuItem*)calloc(1, sizeof *it)))
+                goto bad;
+            it->poll = nvn_replay_run;
+            it->lane = lane;
+            it->wslot = -1;
+            if (!(it->arg = nvn_replay_job_arg(slot))) {
+                free(it);
+                goto bad;
+            }
+            staged_append(s, it);
+        } else if (kind == 1) {
             char name[256];
             u32 len;
             u64 arg;
@@ -1721,7 +1740,8 @@ GpuStaged* gpu_state_parse(StateIo* io) {
                 goto bad;
             it->fn = (void (*)(void*))f;
             it->arg = (void*)(uintptr_t)arg;
-        } else {
+            it->wslot = -1;
+        } else if (!kind) {
             u32 h[10]; /* chan, incs, wait_id, wait_val, expect, n, pf, entry, word, started */
             u64 id, words, size;
             GpuItem* big;
@@ -1763,7 +1783,8 @@ GpuStaged* gpu_state_parse(StateIo* io) {
                 it->late_cap = (u32)w;
                 if (io_get(io, it->late, w * 4)) goto bad;
             }
-        }
+        } else
+            goto bad;
     }
     if (io_get(io, s->scan, sizeof s->scan) || io_get(io, s->scan_stale, sizeof s->scan_stale) ||
         !(s->dma = dma_snap_parse(io)))
@@ -1772,6 +1793,26 @@ GpuStaged* gpu_state_parse(StateIo* io) {
 bad:
     gpu_state_staged_free(s);
     return NULL;
+}
+int gpu_state_nvn_ok(const GpuStaged* s, const NvnReplayState* replay) {
+    u8 seen[NVN_JOBS] = {0};
+    const GpuItem* it;
+    u32 i;
+    for (it = s->head; it; it = it->next) {
+        const NvnJob* j;
+        u32 slot, lane;
+        if (!it->poll) continue;
+        if (!replay || it->poll != nvn_replay_run || (slot = nvn_replay_job_slot(it->arg)) == NVN_JOBS || seen[slot])
+            return 0;
+        j = &replay->jobs[slot];
+        lane = j->kind == JOB_SETTLE ? NVN_QUEUES : j->queue - 1;
+        if (!j->queue || it->lane != lane) return 0;
+        seen[slot] = 1;
+    }
+    if (replay)
+        for (i = 0; i < NVN_JOBS; i++)
+            if (!!replay->jobs[i].queue != !!seen[i]) return 0;
+    return 1;
 }
 void gpu_state_install(GpuStaged* s) {
     u64 now = plat_ns();
@@ -1789,7 +1830,7 @@ void gpu_state_install(GpuStaged* s) {
             s->chan[c] = NULL;
         }
     for (it = s->head; it; it = it->next)
-        if (!it->fn) {
+        if (!it->fn && !it->poll) {
             g_qjobs[it->chan]++;
             g_qtotal++;
             /* the channel's oldest job, stopped at a wait: it waits again */

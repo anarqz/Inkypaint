@@ -54,6 +54,8 @@ extern const StateFnTable g_audio_state_fns;  /* audio.c */
 extern const StateFnTable g_audren_state_fns; /* audren.c */
 extern const StateFnTable g_ldr_state_fns;    /* ldr.c */
 extern const StateFnTable g_misc_state_fns;   /* misc.c */
+extern const StateFnTable g_hid_state_fns;    /* hid.c */
+extern const StateFnTable g_time_state_fns;   /* time.c */
 /* how many nn::settings::Language values set knows, to check the language the settings file names */
 int set_language_count(void);
 #include "common/utilities/users.h" /* SNX_USERS_MAX, the .ini's user at most */

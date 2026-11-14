@@ -625,3 +625,4 @@ static int nn_ntc_detail_service_IStaticService_OpenEnsureNetworkClockAvailabili
 SvcObj* new_ntc(void) {
     return nn_ntc_detail_service_IStaticService_new_data(g_hle.time.objs, g_hle.time.obj_next, "time objects");
 }
+STATE_FN_TABLE(g_time_state_fns, STATE_FN("time", ntc_destroy));

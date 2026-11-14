@@ -24,6 +24,7 @@
 
 /* ============================================================ IServiceCreator */
 static void service_destroy(SvcObj* o) { kobj_unref(kobj_at(((FriendService*)o->data)->done)); }
+STATE_FN_TABLE(g_friends_state_fns, STATE_FN("friends", service_destroy));
 static int nn_friends_detail_ipc_IServiceCreator_CreateFriendService(SvcObj* self, SvcObj** service) {
     SvcObj* o = nn_friends_detail_ipc_IFriendService_new_data(g_hle.friends.services, g_hle.friends.service_next,
                                                               "friend services");

@@ -281,5 +281,6 @@ extern const StateFnTable g_bsd_state_fns;
 extern const StateFnTable g_ldn_state_fns;
 extern const StateFnTable g_nifm_state_fns;
 extern const StateFnTable g_ssl_state_fns;
+extern const StateFnTable g_friends_state_fns;
 
 #endif

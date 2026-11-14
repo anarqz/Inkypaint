@@ -6,9 +6,8 @@
    which hold in any process: the NVN objects and the command records are in the game's memory, which the state holds
    beside it, and the syncpoints its queues count on are g_hle's.
 
-   What a state can't hold yet is refused at the save, never written to fail at the load: work a queue has waiting on
-   the GPU thread (a submission stopped at a sync or event wait, a present behind another queue's), which only the GPU
-   thread's own queue holds.
+   Work a queue has waiting on the GPU thread is in the GPU section, by job slot. A waiting submission's flattened
+   command records follow here, with their internal pointers and resume cursors moved to the load's new allocation.
 
    A load checks the state's copy before the running game is touched (a state may come from another player, as
    state.c's hle_check says of g_hle's): every index into the runtime's own tables in range, every chain of them ending.
@@ -28,12 +27,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NVN_STATE_VERSION 2
+#define NVN_STATE_VERSION 4
 /* the heap memory g_nvn's members own, after it: g_nvn.object's program metadata and linkage maps, and the blocks the
    small store of g_nvn.cmd was given back */
-enum { NH_END, NH_XFB, NH_TESS, NH_SUBPROGRAM, NH_SUBLINKAGE, NH_SMALL };
+enum { NH_END, NH_XFB, NH_TESS, NH_SUBPROGRAM, NH_SUBLINKAGE, NH_SMALL, NH_JOB_SNAPSHOT, NH_OUNCE };
 /* the most entries a state's heap array may hold: far above what a game makes (one program's metadata each) */
 #define NH_MAX (1u << 24)
+#define NH_SNAPSHOT_MAX (64u << 20)
 
 struct NvnStaged {
     u64 now; /* the pacer's clock at the save */
@@ -54,9 +54,11 @@ static void nil_host(Nvn* c) {
     memset(&c->object.xfb_lock, 0, sizeof c->object.xfb_lock);
     c->object.xfb = NULL;
     c->object.tess = NULL;
+    c->object.ounce = NULL;
     c->object.subprogram = NULL;
     c->object.sublinkage = NULL;
-    c->object.xfb_capacity = c->object.tess_capacity = c->object.subprogram_capacity = 0;
+    c->object.xfb_capacity = c->object.tess_capacity = c->object.ounce_capacity = 0;
+    c->object.subprogram_capacity = 0;
     c->object.sublinkage_capacity = 0;
     memset(&c->cmd.lock, 0, sizeof c->cmd.lock);
     for (i = 0; i < NVN_SMALL_CLASSES; i++) { /* written from their first, which the load's arrays start at */
@@ -74,30 +76,98 @@ static void nil_host(Nvn* c) {
 static int heap_put(StateIo* io, u32 kind, u32 slot, const void* p, u64 n) {
     return io_put32(io, kind) | io_put32(io, slot) | io_put64(io, n) | io_put(io, p, n);
 }
+/* nvn_record_relocate and the wait replay read these payloads directly. */
+static int snapshot_record_ok(u32 op, u32 size) {
+    u64 need = sizeof(NvnRecHdr);
+    switch (op) {
+        case OP_JUMP:
+        case OP_CALL:
+        case OP_BEGIN: return 0; /* snapshots are flattened */
+        case OP_SET_RT: need += sizeof(NvnPSetRT); break;
+        case OP_COPY_B2T:
+        case OP_COPY_T2B: need += sizeof(NvnPCopyB2T); break;
+        case OP_COPY_T2T: need += sizeof(NvnPCopyT2T); break;
+        case OP_CLEAR_TEX: need += sizeof(NvnPClearTex); break;
+        case OP_WAIT_SYNC: need += sizeof(NvnReplayWait); break;
+        case OP_WAIT_EVENT: need += sizeof(NvnPWaitEvent); break;
+    }
+    return size >= need;
+}
+/* A live snapshot's allocation has no separate length: its final END determines the bytes the state writes. */
+static int snapshot_size(const u8* p, u64* size) {
+    u64 at = 0;
+    for (;;) {
+        NvnRecHdr h;
+        u32 op;
+        if (NH_SNAPSHOT_MAX - at < sizeof h) return 0;
+        memcpy(&h, p + at, sizeof h);
+        op = NVN_REC_OP(h.op);
+        if (op >= OP_COUNT_ || h.size < sizeof h || (h.size & 7) || h.size > NH_SNAPSHOT_MAX - at ||
+            !snapshot_record_ok(op, h.size))
+            return 0;
+        at += h.size;
+        if (op == OP_END) {
+            if (h.op != OP_END || h.size != sizeof h) return 0;
+            *size = at;
+            return 1;
+        }
+    }
+}
+static int snapshot_boundary(const u8* p, u64 size, u64 base, u64 address) {
+    u64 at;
+    if (!address) return 1;
+    if (address < base || address - base >= size || ((address - base) & 7)) return 0;
+    for (at = 0; at < size;) {
+        NvnRecHdr h;
+        if (address - base == at) return 1;
+        memcpy(&h, p + at, sizeof h);
+        at += h.size;
+    }
+    return 0;
+}
+static int snapshot_relocate(NvnJob* j, u8* p, u64 size) {
+    u64 old = j->handles[0], new = (u64)(uintptr_t)p - (u64)(uintptr_t)g_mem;
+    u64 at = 0;
+    u32 d;
+    int ended = 0;
+    if (!old || (old & 7) || j->depth > 1) return 0;
+    while (at < size) {
+        NvnRecHdr h;
+        u32 op;
+        if (size - at < sizeof h) return 0;
+        memcpy(&h, p + at, sizeof h);
+        op = NVN_REC_OP(h.op);
+        if (op >= OP_COUNT_ || h.size < sizeof h || (h.size & 7) || h.size > size - at || ended ||
+            !snapshot_record_ok(op, h.size))
+            return 0;
+        at += h.size;
+        ended = op == OP_END;
+        if (ended && (h.op != OP_END || h.size != sizeof h)) return 0;
+    }
+    if (!ended || j->n != 1) return 0;
+    for (d = 0; d < j->depth; d++)
+        if (!snapshot_boundary(p, size, old, j->cursor[d].pc) ||
+            !snapshot_boundary(p, size, old, j->cursor[d].piece))
+            return 0;
+    for (at = 0; at < size;) {
+        NvnRecHdr h;
+        memcpy(&h, p + at, sizeof h);
+        nvn_record_relocate(new + at, old + at, NVN_REC_OP(h.op), h.size);
+        at += h.size;
+    }
+    j->handles[0] = new;
+    for (d = 0; d < j->depth; d++) {
+        if (j->cursor[d].pc) j->cursor[d].pc += new - old;
+        if (j->cursor[d].piece) j->cursor[d].piece += new - old;
+    }
+    j->snapshot = p;
+    return 1;
+}
 int nvn_state_save(StateIo* io, char* why, size_t whysize) {
     const NvnObjectState* o = &g_nvn.object;
     Nvn* c;
-    u32 i, settling = 0;
+    u32 i;
     int r;
-    for (i = 0; i < NVN_JOBS; i++) {
-        u32 queue = g_nvn.replay.jobs[i].queue;
-        if (queue > NVN_QUEUES) { /* nvn_replay_finish_all's: named only when no queue's work waits */
-            settling = 1;
-            continue;
-        }
-        if (queue) {
-            snprintf(why, whysize,
-                     "the game's NVN queue %u has work waiting on the GPU for a sync, an event or another queue's "
-                     "present, which states don't hold yet",
-                     queue);
-            return -1;
-        }
-    }
-    if (settling) {
-        snprintf(why, whysize,
-                 "the game waits on the GPU for all its NVN queues' submitted work, which states don't hold yet");
-        return -1;
-    }
     if (!(c = (Nvn*)malloc(sizeof *c))) {
         snprintf(why, whysize, "there is no memory for a copy of the game's NVN state (%zu bytes)", sizeof *c);
         return -1;
@@ -111,6 +181,7 @@ int nvn_state_save(StateIo* io, char* why, size_t whysize) {
     r = io_put32(io, NVN_STATE_VERSION) | io_put64(io, nvn_now()) | io_put(io, c, sizeof *c);
     if (o->nxfb) r |= heap_put(io, NH_XFB, 0, o->xfb, (u64)o->nxfb * sizeof *o->xfb);
     if (o->ntess) r |= heap_put(io, NH_TESS, 0, o->tess, (u64)o->ntess * sizeof *o->tess);
+    if (o->nounce) r |= heap_put(io, NH_OUNCE, 0, o->ounce, (u64)o->nounce * sizeof *o->ounce);
     if (o->nsubprogram) r |= heap_put(io, NH_SUBPROGRAM, 0, o->subprogram, (u64)o->nsubprogram * sizeof *o->subprogram);
     for (i = 0; i < o->nsublinkage; i++)
         r |= heap_put(io, NH_SUBLINKAGE, i, o->sublinkage[i],
@@ -118,6 +189,17 @@ int nvn_state_save(StateIo* io, char* why, size_t whysize) {
     for (i = 0; i < NVN_SMALL_CLASSES; i++) {
         const NvnSmallClass* k = &g_nvn.cmd.small[i];
         if (k->n) r |= heap_put(io, NH_SMALL, i, k->given + k->first, (u64)k->n * sizeof *k->given);
+    }
+    for (i = 0; i < NVN_JOBS; i++) {
+        const NvnJob* j = &g_nvn.replay.jobs[i];
+        u64 size;
+        if (!j->snapshot) continue;
+        if (!snapshot_size(j->snapshot, &size)) {
+            r = -1;
+            snprintf(why, whysize, "the game's NVN job %u has invalid saved command records", i);
+            break;
+        }
+        r |= heap_put(io, NH_JOB_SNAPSHOT, i, j->snapshot, size);
     }
     r |= io_put32(io, NH_END);
     pm_unlock(&g_nvn.object.xfb_lock);
@@ -133,10 +215,12 @@ static void heap_free(Nvn* n) {
     u32 i;
     free(n->object.xfb);
     free(n->object.tess);
+    free(n->object.ounce);
     free(n->object.subprogram);
     for (i = 0; n->object.sublinkage && i < n->object.nsublinkage; i++) free(n->object.sublinkage[i]);
     free(n->object.sublinkage);
     for (i = 0; i < NVN_SMALL_CLASSES; i++) free(n->cmd.small[i].given);
+    for (i = 0; i < NVN_JOBS; i++) free(n->replay.jobs[i].snapshot);
 }
 void nvn_state_staged_free(NvnStaged* s) {
     if (!s) return;
@@ -176,23 +260,70 @@ static int cmd_ok(NvnCmdState* c) {
     }
     if (live != c->np) return 0;
     links = c->slots; /* a slot is in one bucket's chain or the free list, through next */
-    for (i = 0; i < NVN_SPILL_BUCKETS; i++)
+    for (i = 0; i < NVN_SPILL_STATE_BUCKETS; i++)
         if (!chain_ok(c, c->bucket[i], 0, &links)) return 0;
     if (!chain_ok(c, c->free, 0, &links)) return 0;
     links = c->slots;
-    for (i = 0; i < NVN_SPILL_BUCKETS; i++)
+    for (i = 0; i < NVN_SPILL_STATE_BUCKETS; i++)
         if (!chain_ok(c, c->cbucket[i], 1, &links)) return 0;
     memset(&c->p[c->slots + 1], 0, (NVN_SPILL_PIECES - c->slots) * sizeof *c->p);
     memset(&c->s[c->ns], 0, (NVN_SPILL_SEGS - c->ns) * sizeof *c->s);
     return 1;
 }
-/* g_nvn.replay: no work queued (a save refuses a state with any), each live queue's draws its own owner as renderer.h
-   numbers them, and the retired ones all zero, as the runtime finds a free queue */
+static void cmd_rehash(NvnCmdState* c) {
+    memset(c->bucket, 0, sizeof c->bucket);
+    memset(c->cbucket, 0, sizeof c->cbucket);
+    for (u32 i = 1; i <= c->slots; i++) {
+        NvnSpillPiece* q = &c->p[i];
+        if (!q->anchor) continue;
+        u32 b = NVN_SPILL_BUCKET(q->anchor);
+        q->next = c->bucket[b];
+        c->bucket[b] = i;
+        q->cnext = 0;
+        if (q->canchor) {
+            b = NVN_SPILL_BUCKET(q->canchor);
+            q->cnext = c->cbucket[b];
+            c->cbucket[b] = i;
+        }
+    }
+}
+/* g_nvn.replay's queued work, submission and present order, and each live queue's draws its own owner as renderer.h
+   numbers them. Retired jobs and queues are all zero, as the runtime finds their slots free. */
 static int replay_ok(NvnReplayState* r) {
-    u32 i;
-    for (i = 0; i < NVN_JOBS; i++)
-        if (r->jobs[i].queue) return 0;
-    memset(r->jobs, 0, sizeof r->jobs);
+    u32 i, k, presents = 0;
+    if (r->next_job >= NVN_JOBS || r->present_walked > r->present_submitted || r->walked > r->submitted) return 0;
+    for (i = 0; i < NVN_JOBS; i++) {
+        NvnJob* j = &r->jobs[i];
+        if (!j->queue) {
+            memset(j, 0, sizeof *j);
+            continue;
+        }
+        if (j->queue > NVN_QUEUES + 1 || j->kind > JOB_SETTLE || j->n > NVN_JOB_HANDLES || j->handle > j->n ||
+            j->depth > 9 || j->waiting > 1 || ((j->kind == JOB_SETTLE) != (j->queue == NVN_QUEUES + 1)) ||
+            (j->kind != JOB_SETTLE && !r->q[j->queue - 1].syncpt) || (j->depth && j->handle == j->n))
+            return 0;
+        if (j->kind == JOB_SUBMIT) {
+            if (!j->n || !j->serial || j->serial > r->submitted || j->serial <= r->walked ||
+                (j->snapshot && (j->n != 1 || j->depth > 1)) || (j->waiting && (!j->snapshot || !j->depth)))
+                return 0;
+            for (k = 0; k < j->n; k++)
+                if (!j->handles[k] || (j->handles[k] & 7)) return 0;
+            for (k = 0; k < i; k++)
+                if (r->jobs[k].serial == j->serial) return 0;
+        } else {
+            if (j->n || j->handle || j->depth || j->serial || j->snapshot ||
+                (j->waiting && j->kind != JOB_WAIT) || (j->kind == JOB_WAIT && (!j->wait.syncpt || !j->wait.value)))
+                return 0;
+        }
+        if (j->kind == JOB_PRESENT) {
+            if (j->present_order <= r->present_walked || j->present_order > r->present_submitted) return 0;
+            for (k = 0; k < i; k++)
+                if (r->jobs[k].present_order == j->present_order) return 0;
+            presents++;
+        } else if (j->present_order)
+            return 0;
+    }
+    if (presents != r->present_submitted - r->present_walked) return 0;
     for (i = 0; i < NVN_QUEUES; i++) {
         NvnReplayQueue* q = &r->q[i];
         if (!q->syncpt)
@@ -216,7 +347,8 @@ NvnStaged* nvn_state_parse(StateIo* io) {
         return NULL;
     }
     nil_host(n);
-    if (o->nxfb > NH_MAX || o->ntess > NH_MAX || o->nsubprogram > NH_MAX || o->nsublinkage > NH_MAX) goto bad;
+    if (o->nxfb > NH_MAX || o->ntess > NH_MAX || o->nounce > NH_MAX || o->nsubprogram > NH_MAX ||
+        o->nsublinkage > NH_MAX) goto bad;
     for (i = 0; i < NVN_SMALL_CLASSES; i++)
         if (n->cmd.small[i].n > NH_MAX) goto bad;
     if (o->nsublinkage && !(o->sublinkage = (NvnSubLinkage**)calloc(o->nsublinkage, sizeof *o->sublinkage))) goto bad;
@@ -243,6 +375,12 @@ NvnStaged* nvn_state_parse(StateIo* io) {
                     goto bad;
                 o->subprogram_capacity = o->nsubprogram;
                 break;
+            case NH_OUNCE:
+                if (o->ounce || size != (u64)o->nounce * sizeof *o->ounce ||
+                    !(o->ounce = (NvnOunceEntry*)heap_get(io, size)))
+                    goto bad;
+                o->ounce_capacity = o->nounce;
+                break;
             case NH_SUBLINKAGE: {
                 NvnSubLinkage* l;
                 if (slot >= o->nsublinkage || o->sublinkage[slot] || size < offsetof(NvnSubLinkage, data) + 80 ||
@@ -262,20 +400,36 @@ NvnStaged* nvn_state_parse(StateIo* io) {
                 k->cap = k->n;
                 break;
             }
+            case NH_JOB_SNAPSHOT: {
+                NvnJob* j = slot < NVN_JOBS ? &n->replay.jobs[slot] : NULL;
+                u8* p = NULL;
+                if (!j || j->kind != JOB_SUBMIT || !j->queue || j->snapshot || size < sizeof(NvnRecHdr) ||
+                    size > NH_SNAPSHOT_MAX || (size & 7) || !(p = heap_get(io, size)) || !snapshot_relocate(j, p, size)) {
+                    free(p);
+                    goto bad;
+                }
+                break;
+            }
             default: goto bad;
         }
     }
     /* each array its count says it has */
-    if ((o->nxfb && !o->xfb) || (o->ntess && !o->tess) || (o->nsubprogram && !o->subprogram)) goto bad;
+    if ((o->nxfb && !o->xfb) || (o->ntess && !o->tess) || (o->nounce && !o->ounce) ||
+        (o->nsubprogram && !o->subprogram)) goto bad;
     for (i = 0; i < o->nsublinkage; i++)
         if (!o->sublinkage[i]) goto bad;
     for (i = 0; i < NVN_SMALL_CLASSES; i++)
         if (n->cmd.small[i].n && !n->cmd.small[i].given) goto bad;
     if (!cmd_ok(&n->cmd) || !replay_ok(&n->replay) || !nvn_loader_state_ok(&n->loader)) goto bad;
+    cmd_rehash(&n->cmd);
     return s;
 bad:
     nvn_state_staged_free(s);
     return NULL;
+}
+
+int nvn_state_gpu_ok(const NvnStaged* s, const struct GpuStaged* gpu) {
+    return gpu_state_nvn_ok(gpu, s ? &s->n.replay : NULL);
 }
 
 void nvn_state_install(NvnStaged* s) {
@@ -288,7 +442,6 @@ void nvn_state_install(NvnStaged* s) {
         if (g_nvn.replay.q[i].syncpt && d->own.pred && g_renderer->render_predicate_drop)
             g_renderer->render_predicate_drop(d->own.pred);
     }
-    for (i = 0; i < NVN_JOBS; i++) free(g_nvn.replay.jobs[i].snapshot);
     heap_free(&g_nvn);
     /* what the state's queues had of the renderer was the saving process's renderer's */
     for (i = 0; i < NVN_QUEUES; i++) {
@@ -326,6 +479,7 @@ void nvn_state_schema(int (*dump)(u64* h, const char* fmt, ...), u64* h) {
     static const NvnSmallFree given;
     static const NvnXfbEntry xfb;
     static const NvnTessEntry tess;
+    static const NvnOunceEntry ounce;
     static const NvnSubProgram subprogram;
     static const NvnSubLinkage sublinkage;
     static const NvnReplayQueue queue;
@@ -343,6 +497,7 @@ void nvn_state_schema(int (*dump)(u64* h, const char* fmt, ...), u64* h) {
     __builtin_dump_struct(&given, dump, h);
     __builtin_dump_struct(&xfb, dump, h);
     __builtin_dump_struct(&tess, dump, h);
+    __builtin_dump_struct(&ounce, dump, h);
     __builtin_dump_struct(&subprogram, dump, h);
     __builtin_dump_struct(&sublinkage, dump, h);
     __builtin_dump_struct(&queue, dump, h);

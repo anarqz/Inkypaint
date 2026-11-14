@@ -32,8 +32,6 @@
    writes, an event's add of v to what is there) */
 enum { FX_FENCE, FX_WRITE, FX_ADD };
 
-enum { JOB_SUBMIT, JOB_FENCE, JOB_PRESENT, JOB_DESTROY, JOB_WAIT, JOB_SETTLE };
-
 u32 nvn_replay_queue(void) {
     u32 i;
     pm_lock(&g_nvn.replay.lock);
@@ -491,6 +489,13 @@ static int run(void* arg) {
     pm_unlock(&g_nvn.replay.lock);
     return 1;
 }
+int nvn_replay_run(void* arg) { return run(arg); }
+u32 nvn_replay_job_slot(const void* arg) {
+    uintptr_t at = (uintptr_t)arg, base = (uintptr_t)g_nvn.replay.jobs;
+    if (at < base || at - base >= sizeof g_nvn.replay.jobs || (at - base) % sizeof(NvnJob)) return NVN_JOBS;
+    return (u32)((at - base) / sizeof(NvnJob));
+}
+void* nvn_replay_job_arg(u32 slot) { return slot < NVN_JOBS ? &g_nvn.replay.jobs[slot] : NULL; }
 
 /* work for the GPU thread, from the pool (under g_nvn.replay.lock): non-zero before the lock is let go, as its queue
    is 1 up */
@@ -536,7 +541,7 @@ void nvn_replay_submit(u32 queue, u32 n, u64 handles, u64* ready, u32* shown) {
     }
     free(p.waits);
     j->serial = __atomic_add_fetch(&g_nvn.replay.submitted, 1, __ATOMIC_RELEASE);
-    gpu_call_poll(run, j, queue - 1);
+    gpu_call_poll(nvn_replay_run, j, queue - 1);
     pm_unlock(&g_nvn.replay.lock);
     *ready = p.ready;
     *shown = p.shown;
@@ -548,7 +553,7 @@ void nvn_replay_wait(u32 queue, const NvnSync* s) {
     pm_lock(&g_nvn.replay.lock);
     NvnJob* j = job(queue, JOB_WAIT, 0);
     j->wait = (NvnReplayWait){s->syncpt, s->value};
-    gpu_call_poll(run, j, queue - 1);
+    gpu_call_poll(nvn_replay_run, j, queue - 1);
     pm_unlock(&g_nvn.replay.lock);
 }
 void nvn_replay_fence(u32 queue, u64 sync, u64 ready, u32 shown) {
@@ -559,14 +564,14 @@ void nvn_replay_fence(u32 queue, u64 sync, u64 ready, u32 shown) {
     s->ready = ready;
     s->shown = shown;
     __atomic_store_n(&s->fenced, 1, __ATOMIC_RELEASE);
-    gpu_call_poll(run, job(queue, JOB_FENCE, 0), queue - 1);
+    gpu_call_poll(nvn_replay_run, job(queue, JOB_FENCE, 0), queue - 1);
     pm_unlock(&g_nvn.replay.lock);
 }
 void nvn_replay_queue_free(u32 queue) {
     u32 id = nvn_replay_syncpt(queue), value;
     pm_lock(&g_nvn.replay.lock);
     value = syncpt_promise(id, 1);
-    gpu_call_poll(run, job(queue, JOB_DESTROY, 0), queue - 1);
+    gpu_call_poll(nvn_replay_run, job(queue, JOB_DESTROY, 0), queue - 1);
     pm_unlock(&g_nvn.replay.lock);
     syncpt_wait(id, value, -1);
     pm_lock(&g_nvn.replay.lock);
@@ -578,7 +583,7 @@ void nvn_replay_finish(u32 queue) {
     u32 id = nvn_replay_syncpt(queue), value;
     pm_lock(&g_nvn.replay.lock);
     value = syncpt_promise(id, 1);
-    gpu_call_poll(run, job(queue, JOB_FENCE, 0), queue - 1);
+    gpu_call_poll(nvn_replay_run, job(queue, JOB_FENCE, 0), queue - 1);
     pm_unlock(&g_nvn.replay.lock);
     syncpt_wait(id, value, -1);
 }
@@ -598,7 +603,7 @@ void nvn_replay_finish_all(void) {
     if (!st->settled) st->settled = syncpt_alloc();
     id = st->settled;
     value = syncpt_promise(id, 1);
-    gpu_call_poll(run, job(NVN_QUEUES + 1, JOB_SETTLE, 0), NVN_QUEUES);
+    gpu_call_poll(nvn_replay_run, job(NVN_QUEUES + 1, JOB_SETTLE, 0), NVN_QUEUES);
     pm_unlock(&st->lock);
     syncpt_wait(id, value, -1);
 }
@@ -610,7 +615,7 @@ u32 nvn_replay_present(u32 queue, const NvnReplayPresent* p, u32* shown) {
     j->present_order = ++g_nvn.replay.present_submitted;
     value = syncpt_promise(nvn_replay_syncpt(queue), 1);
     *shown = syncpt_promise(g_nvn.replay.shown, 1); /* the presents reach the display in the order queued here */
-    gpu_call_poll(run, j, queue - 1);
+    gpu_call_poll(nvn_replay_run, j, queue - 1);
     pm_unlock(&g_nvn.replay.lock);
     return value;
 }

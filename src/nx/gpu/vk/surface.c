@@ -1799,11 +1799,11 @@ static Surf* rt_create_(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth, u32
             s->gva = gva | 1ull << 63;
             g_take_gen++;
             g_parked++;
-            watch_bump(s->gva, vk_surf_guest_size(s));
+            watch_bump(gva, vk_surf_guest_size(s));
             surf_changed(gva);
         }
     if (parked) {
-        watch_bump(parked->gva, vk_surf_guest_size(parked));
+        watch_bump(gva, vk_surf_guest_size(parked));
         parked->gva = gva;
         g_take_gen++;
         rtx_add(parked);
@@ -2780,8 +2780,8 @@ void vk_surf_forget_all(void) {
 /* a save state's save: every render target whose pixels memory doesn't hold yet writes them back, so the state's guest
    memory has them (one a format the CPU can't take, a depth target or a scaled one, can't: it has none to write) */
 static int flush_wanted(const Surf* s) {
-    return s->is_rt && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED && s->mem_wgen != s->wgen &&
-           flush_bytes(s);
+    return s->is_rt && !s->f.depth && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+           s->mem_wgen != s->wgen && flush_bytes(s);
 }
 u32 vk_rt_flush_all(void) {
     u32 n = 0, i;
@@ -2806,9 +2806,12 @@ u32 vk_rt_flush_all(void) {
 typedef struct {
     u64 gva;
     u32 w, h, sw, sh, fkey, vk, layers;
+    u32 tile, pitch;
+    u64 layer_size;
     u64 dsize, ssize; /* the depth aspect's bytes and the stencil's (0 for none), all layers */
     u8* bytes;        /* the depth's, then the stencil's */
 } ZtSaved;
+#define ZT_STATE_VERSION 2
 static ZtSaved* g_zt;
 static u32 g_nzt;
 /* the bytes a texel of each aspect takes in a buffer copy, and whether it has stencil */
@@ -2821,6 +2824,7 @@ static int zt_saved(const Surf* s) {
     return s->is_rt && s->f.depth && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED && !s->volume &&
            s->type != VK_IMAGE_VIEW_TYPE_3D && !s->msaa;
 }
+static u32 zt_tile(const Surf* s) { return s->bl ? (s->bd << 8) | (s->bh << 4) : 0x1000; }
 static void zt_drop(void) {
     u32 i;
     for (i = 0; i < g_nzt; i++) free(g_zt[i].bytes);
@@ -2847,12 +2851,10 @@ static void zt_copy(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, int out) 
         }
 }
 int vk_zt_save(StateIo* io) {
-    u64 total = 0, at = 0;
-    u32 n = 0, i;
+    u64 total = 0;
+    u32 n = 0, i, saved = 0;
     int list, r = 0;
     Surf** all;
-    VkBuffer buf;
-    u8* p;
     for (list = VK_LRU_RT; list <= VK_LRU_RT + LRU_AGED; list += LRU_AGED)
         for (Surf* s = g_lru[list].head; s; s = s->lru_next)
             if (zt_saved(s)) {
@@ -2865,13 +2867,14 @@ int vk_zt_save(StateIo* io) {
     for (list = VK_LRU_RT; list <= VK_LRU_RT + LRU_AGED; list += LRU_AGED)
         for (Surf* s = g_lru[list].head; s; s = s->lru_next)
             if (zt_saved(s)) all[n++] = s;
-    if (!(p = vk_readback_buffer(total, &buf))) {
-        free(all);
-        return -1;
-    }
-    vk_render_end(); /* the copies can't be recorded inside a rendering pass */
-    {
-        VkCommandBuffer cb = vk_cmd();
+    r |= io_put32(io, ZT_STATE_VERSION) | io_put32(io, n);
+    for (i = 0; i < n && !r; i++) {
+        Surf* s = all[i];
+        u64 dsize = (u64)s->sw * s->sh * s->layers * zt_depth_bytes(s->f.vk),
+            ssize = zt_stencil(s->f.vk) ? (u64)s->sw * s->sh * s->layers : 0;
+        VkBuffer buf;
+        u8* p = vk_readback_buffer(dsize + ssize, &buf);
+        VkCommandBuffer cb;
         VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                                .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
                                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -2879,46 +2882,76 @@ int vk_zt_save(StateIo* io) {
                                .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
         VkDependencyInfo di = {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-        for (i = 0; i < n; i++) {
-            Surf* s = all[i];
-            vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                        VK_ACCESS_2_TRANSFER_READ_BIT);
-            zt_copy(cb, s, buf, at, 1);
-            at += (u64)s->sw * s->sh * s->layers * (zt_depth_bytes(s->f.vk) + (zt_stencil(s->f.vk) ? 1u : 0u));
+        if (!p) {
+            WARN("vulkan: depth target %u needs %llu KB for its save-state readback, over the %llu KB allocation cap\n",
+                 i, (unsigned long long)((dsize + ssize) >> 10), (unsigned long long)(g_vk.alloc_cap >> 10));
+            r = -1;
+            break;
         }
+        vk_render_end();
+        cb = vk_cmd();
+        vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        zt_copy(cb, s, buf, 0, 1);
         rec_CmdPipelineBarrier2(cb, &di);
-    }
-    vk_finish();
-    vk_readback_ready();
-    r |= io_put32(io, n);
-    for (i = 0, at = 0; i < n && !r; i++) {
-        Surf* s = all[i];
-        u64 dsize = (u64)s->sw * s->sh * s->layers * zt_depth_bytes(s->f.vk),
-            ssize = zt_stencil(s->f.vk) ? (u64)s->sw * s->sh * s->layers : 0;
+        vk_finish();
+        vk_readback_ready();
         r |= io_put64(io, s->gva) | io_put32(io, s->w) | io_put32(io, s->h) | io_put32(io, s->sw) | io_put32(io, s->sh);
-        r |= io_put32(io, s->fkey) | io_put32(io, (u32)s->f.vk) | io_put32(io, s->layers) | io_put64(io, dsize) |
-             io_put64(io, ssize) | io_put(io, p + at, dsize + ssize);
-        at += dsize + ssize;
+        r |= io_put32(io, s->fkey) | io_put32(io, (u32)s->f.vk) | io_put32(io, s->layers) |
+             io_put32(io, zt_tile(s)) | io_put32(io, s->pitch) | io_put64(io, s->layer_size) | io_put64(io, dsize) |
+             io_put64(io, ssize) | io_put(io, p, dsize + ssize);
+        saved++;
     }
     free(all);
-    LOG("vulkan: %u depth targets saved (%llu KB)\n", n, (unsigned long long)(total >> 10));
+    LOG("vulkan: %u depth targets saved (%llu KB)\n", saved, (unsigned long long)(total >> 10));
     return r ? -1 : 0;
 }
 int vk_zt_load(StateIo* io) {
-    u32 n, i;
+    u32 n, i, version;
     zt_drop();
-    if (io_get32(io, &n) || n > 4096) return -1;
+    if (io_get32(io, &version)) return -1;
+    if (version == ZT_STATE_VERSION) {
+        if (io_get32(io, &n)) return -1;
+    } else {
+        n = version;
+        version = 1;
+    }
+    if (n > 4096) return -1;
     if (!n) return 0;
     if (!(g_zt = (ZtSaved*)calloc(n, sizeof *g_zt))) return -1;
-    for (i = 0; i < n; i++, g_nzt++) {
+    g_nzt = n;
+    for (i = 0; i < n; i++) {
         ZtSaved* z = &g_zt[i];
         if (io_get64(io, &z->gva) || io_get32(io, &z->w) || io_get32(io, &z->h) || io_get32(io, &z->sw) ||
             io_get32(io, &z->sh) || io_get32(io, &z->fkey) || io_get32(io, &z->vk) || io_get32(io, &z->layers) ||
+            (version == ZT_STATE_VERSION &&
+             (io_get32(io, &z->tile) || io_get32(io, &z->pitch) || io_get64(io, &z->layer_size))) ||
             io_get64(io, &z->dsize) || io_get64(io, &z->ssize) || z->dsize + z->ssize > (1ull << 32) ||
             !(z->bytes = (u8*)malloc((size_t)(z->dsize + z->ssize + 1))) || io_get(io, z->bytes, z->dsize + z->ssize)) {
             zt_drop();
             return -1;
         }
+    }
+    if (version == ZT_STATE_VERSION) {
+        while (g_nzt) {
+            ZtSaved* z = &g_zt[0];
+            u32 before = g_nzt;
+            Surf* s = rt_create(z->gva, z->w, z->h, z->fkey & 0xffff, z->tile, 1, z->pitch, z->layers,
+                                z->layer_size, 0, DS_MSAA_1X1);
+            if (!s || g_nzt == before) {
+                WARN("vulkan: the saved depth target at %llx couldn't be restored before the game resumes\n",
+                     (unsigned long long)z->gva);
+                if (s)
+                    WARN("vulkan: saved %ux%u samples %ux%u format %x/%x layers %u bytes %llu; made %ux%u samples "
+                         "%ux%u format %x/%x layers %u msaa %u bytes %llu\n",
+                         z->w, z->h, z->sw, z->sh, z->fkey, z->vk, z->layers, (unsigned long long)z->dsize, s->w,
+                         s->h, s->sw, s->sh, s->fkey, s->f.vk, s->layers, s->msaa,
+                         (unsigned long long)((u64)s->sw * s->sh * s->layers * zt_depth_bytes(s->f.vk)));
+                zt_drop();
+                return -1;
+            }
+        }
+        zt_drop();
     }
     return 0;
 }
