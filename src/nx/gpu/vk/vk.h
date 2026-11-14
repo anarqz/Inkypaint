@@ -1698,7 +1698,6 @@ static inline int vk_draw_storage_any(const VkDrawStorage* draw) {
         if (draw->n[s]) return 1;
     return 0;
 }
-int vk_buf_draw_has_alias(const VkDrawStorage* draw);
 int vk_buf_draw_prepare(VkDrawStorage* draw);
 void vk_buf_writable_abort(void);
 void vk_buf_writable_commit(void);
@@ -2048,6 +2047,10 @@ typedef struct {
     u32 conservative;   /* DsRasterKey's (has_conservative): 0 off, else 1 plus the dilation in quarter pixels */
     u32 alpha_test;     /* the alpha test is on: the fragment program's SNX_SPEC_ALPHA_TEST */
 } PipeKey;
+/* A cheap fingerprint of the key's fields that most often differ. A draw that changes pipeline compares the whole
+   key, over a kilobyte, only when the fingerprint matches: a match that is another key falls through to the table,
+   so the fingerprint costs time, never correctness */
+u64 vk_pipe_key_fp(const PipeKey* k);
 /* the overestimation of conservative rasterization of a PipeKey.conservative, within the device's most (pipeline.c) */
 float vk_conservative_extra(u32 conservative);
 #define PIPE_MESH_WHOLE(stage) (2u << ((stage) == ST_TS)) /* PipeKey.mesh's bit of a whole stage's workgroup */
@@ -2060,6 +2063,8 @@ void vk_pipeline_file_key(char* out, size_t n, size_t* guest);
 /* a draw's pipeline: the pipeline, or a stand-in the recording thread waits for at its bind (vk_pipeline_resolve, the
    pipeline a stand-in names, or h itself) */
 VkPipeline vk_pipeline_get_deferred(const PipeKey* k);
+/* with the key's fingerprint, for a caller that has it (render_draw compares it with the last draw's) */
+VkPipeline vk_pipeline_get_deferred_fp(const PipeKey* k, u64 fp);
 VkPipeline vk_pipeline_resolve(VkPipeline h);
 /* the pipeline h names when it is ready, else h itself, without waiting: a stand-in and its pipeline are one */
 VkPipeline vk_pipeline_ready(VkPipeline h);

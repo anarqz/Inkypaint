@@ -1325,6 +1325,32 @@ static u32 tex_handle(const DsState* ds, int stage, u32 tcb, const ShaderInfo* s
     if (si->tex[i].flags & SNX_TEX_MEMORY) return memh_handle(ds, stage, si, i);
     return tex_handle_cb(ds, stage, tcb, &si->tex[i]);
 }
+/* Read the one-word handles of a stage's plain texture slots from their bank in one guest read: each slot's cb_word
+   cost a gmmu_run of its own, and the same constant buffer supplies ten handles. Sets h[i] for the slots whose handle
+   is one word of the bank and returns their bits; the others (bindless or from memory) take tex_handle. 0 when the
+   bank is inline, or the slots are too few or too scattered to gain */
+static u32 tex_handles_batch(const DsState* ds, int stage, u32 tcb, const ShaderInfo* si, int nt, u32* h) {
+    u32 bank = tcb & 31;
+    u64 a = bank < DS_CBUFS ? ds->bind.cb_addr[stage][bank] : 0;
+    if (!a || ds_cb_inline(ds, stage, bank).bytes) return 0;
+    u32 lo = ~0u, hi = 0, mask = 0;
+    int n = 0;
+    for (int i = 0; i < nt; i++) {
+        const ShTex* st = &si->tex[i];
+        if ((st->flags & SNX_TEX_MEMORY) || st->bindless) continue;
+        if (st->cbuf_off < lo) lo = st->cbuf_off;
+        if (st->cbuf_off > hi) hi = st->cbuf_off;
+        mask |= 1u << i;
+        n++;
+    }
+    if (n < 3 || hi - lo >= 256) return 0; /* few or scattered: a word's own read costs less */
+    u32 words = hi - lo + 1, buf[256];
+    gmem_read(a + (u64)lo * 4, buf, words * 4);
+    snx_le32_array(buf, words);
+    for (int i = 0; i < nt; i++)
+        if (mask >> i & 1) h[i] = buf[si->tex[i].cbuf_off - lo];
+    return mask;
+}
 
 /* a texture binding of a draw: the headers its handle names, and the texture */
 typedef struct {
@@ -1673,9 +1699,11 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
     u32 nd = 0;
     *fk = (FsKey){.rm = rt_int, .rs = rt_sint, .unfed = s0->si.in_mask & ~last_out};
     int nt = s0->si.ntex > SH_MAXTEX ? SH_MAXTEX : s0->si.ntex;
+    u32 hb[SH_MAXTEX] = {0}, hmask = tex_handles_batch(ds, 4, ds->bind.tex_bank, &s0->si, nt, hb);
     for (int i = 0; i < nt; i++) {
         const ShTex* st = &s0->si.tex[i];
-        tex_resolve(ds, tex_handle(ds, 4, ds->bind.tex_bank, &s0->si, i), &res[i]);
+        u32 handle = ((hmask >> i) & 1) ? hb[i] : tex_handle(ds, 4, ds->bind.tex_bank, &s0->si, i);
+        tex_resolve(ds, handle, &res[i]);
         if (!(st->flags & (SNX_TEX_INDEXED | 1)) && vk_tic_unnormalized(res[i].tic) == 1) fk->rect |= 1ull << i;
         /* a texture only a TXQ names: a 2D query until the header says what it is (a 3D query answers its depth,
            which a 2D slot can't bind) */
@@ -2422,16 +2450,53 @@ __attribute__((noinline)) static int tex_tables_set(const DsState* ds, int stage
     return 1;
 }
 
+/* The descriptors of a stage's global buffers are words of a constant buffer, and a program packs them: read all the
+   slots of one bank in one guest read when their offsets share a small span, and let the caller read the rest. Bit i
+   of the result says v[i] holds slot i's words (3 for bank 0, 2 for another bank). 0 for nothing batched */
+static u32 gbuf_desc_batch(const DsState* ds, int stage, const VkSh* sh, int n, u32 v[16][3]) {
+    u32 mask = 0;
+    for (int i = 0; i < n; i++) {
+        u32 desc = sh->si.gbuf_cbuf_off[i];
+        if ((mask >> i) & 1) continue;
+        u32 bank = SH_GBUF_BANK(desc), k = bank ? 2u : 3u, off = SH_GBUF_OFFSET(desc);
+        if (ds_cb_inline(ds, stage, bank).bytes) continue;
+        u64 cb = ds->bind.cb_addr[stage][bank];
+        if (!cb) continue;
+        u32 lo = off, hi = off + 4 * k, group = 0;
+        for (int j = i; j < n; j++) {
+            u32 dj = sh->si.gbuf_cbuf_off[j];
+            if (SH_GBUF_BANK(dj) != bank) continue;
+            u32 o = SH_GBUF_OFFSET(dj);
+            if (o < lo) lo = o;
+            if (o + 4 * k > hi) hi = o + 4 * k;
+            group |= 1u << j;
+        }
+        if (group == (1u << i) || hi - lo > 128) continue; /* one slot, or too scattered to gain */
+        u8 raw[128];
+        gmem_read(cb + lo, raw, hi - lo);
+        for (int j = 0; j < n; j++)
+            if ((group >> j) & 1) {
+                u32 o = SH_GBUF_OFFSET(sh->si.gbuf_cbuf_off[j]) - lo;
+                for (u32 w = 0; w < k; w++) v[j][w] = snx_ld_le32(raw + o + 4 * w);
+                mask |= 1u << j;
+            }
+    }
+    return mask;
+}
 /* the global memory each stage of the draw reads or writes, sh[] by stage (vertex, the tessellation stages, geometry,
    fragment) */
 static void draw_storage_read(const DsState* ds, VkDrawStorage* draw, VkSh* const sh[VK_DRAW_STAGES]) {
-    memset(draw, 0, sizeof *draw);
+    /* Only n[] is cleared: the slots below n[s] get their fields here, aliased among them, and
+       vk_buf_draw_prepare sets the map fields of every stage that has storage. The 4 KiB clear was most of a draw's
+       storage work */
+    for (int s = 0; s < VK_DRAW_STAGES; s++) draw->n[s] = 0;
     for (int s = 0; s < VK_DRAW_STAGES; s++) {
         if (!sh[s]) continue;
         int stage = s;
         u64 cb0 = ds_cb_inline(ds, stage, 0).bytes ? 0 : ds->bind.cb_addr[stage][0];
         draw->n[s] = sh[s]->si.ngbuf < 16 ? sh[s]->si.ngbuf : 16;
         if (cb0 && draw->n[s]) vk_buf_mem_need(cb0, 0x610);
+        u32 dv[16][3], bmask = draw->n[s] > 1 ? gbuf_desc_batch(ds, stage, sh[s], draw->n[s], dv) : 0;
         for (int i = 0; i < draw->n[s]; i++) {
             VkDrawGbuf* b = &draw->b[s][i];
             u32 v[3] = {0, 0, 0}, desc = sh[s]->si.gbuf_cbuf_off[i];
@@ -2441,13 +2506,18 @@ static void draw_storage_read(const DsState* ds, VkDrawStorage* draw, VkSh* cons
             DsCbBlock in = ds_cb_inline(ds, stage, SH_GBUF_BANK(desc));
             u64 cb = in.bytes ? 0 : ds->bind.cb_addr[stage][SH_GBUF_BANK(desc)];
             if (cb && SH_GBUF_BANK(desc)) vk_buf_mem_need(cb + SH_GBUF_OFFSET(desc), 8);
-            if (cb) { /* words of a constant buffer, not a header: a pending write there is waited for */
+            if ((bmask >> i) & 1) { /* read with the stage's other slots of this bank */
+                v[0] = dv[i][0];
+                v[1] = dv[i][1];
+                if (!SH_GBUF_BANK(desc)) v[2] = dv[i][2];
+            } else if (cb) { /* words of a constant buffer, not a header: a pending write there is waited for */
                 gmem_read(cb + SH_GBUF_OFFSET(desc), v, SH_GBUF_BANK(desc) ? 8 : 12);
                 snx_le32_array(v, SH_GBUF_BANK(desc) ? 2 : 3);
             }
             for (u32 w = 0; in.bytes && w < (SH_GBUF_BANK(desc) ? 2u : 3u); w++)
                 v[w] = ds_inline_word(in, SH_GBUF_OFFSET(desc) + 4 * w);
             b->size = vk_gbuf_desc(sh[s]->stage, desc, v, &b->addr);
+            b->aliased = 0; /* vk_buf_draw_prepare sets the page-atlas bindings */
             b->bare = SH_GBUF_BANK(desc) != 0 || SH_GBUF_INDIRECT(desc);
             b->writable = (sh[s]->si.gbuf_wmask >> i) & 1;
         }
@@ -2532,44 +2602,51 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     VkDescriptorSet set = VK_NULL_HANDLE; /* the writes take it once their contents are known (desc_set_cached) */
     DescWrites d;
     d.n = 0;
-    for (int i = 0; i < 18; i++) {
-        if (!(s->si.cbuf_mask & (1u << i))) continue;
-        u32 sz = cb_range(ds, stage, s, i);
-        VkBuffer b;
-        u64 o;
-        if (!cb_get(ds, stage, i, sz, &b, &o)) return VK_NULL_HANDLE;
-        dw_buffer(&d, set, SNX_VKB_CB + i, vk_cbuf_type((u32)i), b, o, sz);
+    {
+        SNX_ZONE(z_cb, "ss cbufs");
+        for (int i = 0; i < 18; i++) {
+            if (!(s->si.cbuf_mask & (1u << i))) continue;
+            u32 sz = cb_range(ds, stage, s, i);
+            VkBuffer b;
+            u64 o;
+            if (!cb_get(ds, stage, i, sz, &b, &o)) return VK_NULL_HANDLE;
+            dw_buffer(&d, set, SNX_VKB_CB + i, vk_cbuf_type((u32)i), b, o, sz);
+        }
+        if (s->si.root_max) {
+            u32 sz = (s->si.root_max + 15u) & ~15u;
+            VkBuffer b;
+            u64 o;
+            if (!root_get(ds, sz, &b, &o)) return VK_NULL_HANDLE;
+            dw_buffer(&d, set, SNX_VKB_ROOT, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b, o, sz);
+        }
     }
-    if (s->si.root_max) {
-        u32 sz = (s->si.root_max + 15u) & ~15u;
-        VkBuffer b;
-        u64 o;
-        if (!root_get(ds, sz, &b, &o)) return VK_NULL_HANDLE;
-        dw_buffer(&d, set, SNX_VKB_ROOT, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b, o, sz);
+    {
+        SNX_ZONE(z_gb, "ss gbufs");
+        int ordered = !(ds->owner & 0x80000000u) || !g_settings.nvn_storage_ordering;
+        for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
+            const VkDrawGbuf* gb = &draw->b[stage][i];
+            u64 addr = gb->addr;
+            u32 size = gb->size;
+            u64 sa = g_vk.props.limits.minStorageBufferOffsetAlignment; /* an earlier draw's result is read in place */
+            VkBuffer b;
+            u64 o;
+            int ok = gb->aliased            ? (b = gb->buf, o = gb->off, 1)
+                     : addr && gb->writable ? vk_buf_copy_writable(addr, size, &b, &o, ordered)
+                     : addr && gb->bare     ? vk_buf_get_window(addr, size, &b, &o)
+                     : addr                 ? vk_buf_get_input(addr, size, sa, &b, &o)
+                                            : vk_buf_copy(0, size, &b, &o);
+            if (!ok) return VK_NULL_HANDLE;
+            dw_buffer(&d, set, SNX_VKB_SSBO + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, b, o,
+                      gb->aliased ? gb->range : size);
+        }
+        if (s->si.ngbuf)
+            dw_buffer(&d, set, SNX_VKB_SMAP, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, draw->map_buf[stage],
+                      draw->map_off[stage], draw->map_size[stage]);
+        for (u32 b = 0; xfb && xfb->range.declared && b < 5; b++)
+            if (b == 4 || xfb->range.declared >> b & 1)
+                dw_buffer(&d, set, b == 4 ? SNX_VKB_XFB_PARAMS : SNX_VKB_XFB + b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                          xfb->buf[b], xfb->off[b], xfb->size[b]);
     }
-    int ordered = !(ds->owner & 0x80000000u) || !g_settings.nvn_storage_ordering;
-    for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
-        const VkDrawGbuf* gb = &draw->b[stage][i];
-        u64 addr = gb->addr;
-        u32 size = gb->size;
-        u64 sa = g_vk.props.limits.minStorageBufferOffsetAlignment; /* an earlier draw's result is read in place */
-        VkBuffer b;
-        u64 o;
-        int ok = gb->aliased            ? (b = gb->buf, o = gb->off, 1)
-                 : addr && gb->writable ? vk_buf_copy_writable(addr, size, &b, &o, ordered)
-                 : addr && gb->bare     ? vk_buf_get_window(addr, size, &b, &o)
-                 : addr                 ? vk_buf_get_input(addr, size, sa, &b, &o)
-                                        : vk_buf_copy(0, size, &b, &o);
-        if (!ok) return VK_NULL_HANDLE;
-        dw_buffer(&d, set, SNX_VKB_SSBO + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, b, o, gb->aliased ? gb->range : size);
-    }
-    if (s->si.ngbuf)
-        dw_buffer(&d, set, SNX_VKB_SMAP, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, draw->map_buf[stage], draw->map_off[stage],
-                  draw->map_size[stage]);
-    for (u32 b = 0; xfb && xfb->range.declared && b < 5; b++)
-        if (b == 4 || xfb->range.declared >> b & 1)
-            dw_buffer(&d, set, b == 4 ? SNX_VKB_XFB_PARAMS : SNX_VKB_XFB + b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                      xfb->buf[b], xfb->off[b], xfb->size[b]);
     VkBuffer cb;
     u64 co;
     if (stage == 4 && frame_consts(&cb, &co, targets_scale(rt, zt, n) != 1.0f))
@@ -2605,7 +2682,11 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     }
     u32 tcb = ds->bind.tex_bank;
     int nt = s->si.ntex > SH_MAXTEX ? SH_MAXTEX : s->si.ntex;
+    /* a stage whose slots fs_key did not resolve reads the plain handles in one guest read */
+    u32 hb[SH_MAXTEX] = {0}, hmask = res ? 0 : tex_handles_batch(ds, stage, tcb, &s->si, nt, hb);
     int table_first[SH_INDEXED_TABLES] = {0}, table_count = 0;
+    {
+        SNX_ZONE(z_tex, "ss tex");
     for (int i = 0; i < nt; i++) {
         ShTex* st = &s->si.tex[i];
         if (st->flags & SNX_TEX_INDEXED) {
@@ -2633,7 +2714,9 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
         /* the fragment stage's handle as fs_key read it from the same constant buffer in this draw, which the key it
            made was built from */
-        u32 handle = res && res[i].have ? res[i].handle : tex_handle(ds, stage, tcb, &s->si, i);
+        u32 handle = res && res[i].have ? res[i].handle
+                   : ((hmask >> i) & 1) ? hb[i]
+                                        : tex_handle(ds, stage, tcb, &s->si, i);
         /* what fs_key resolved, unless it is a render target or a copy of one: a crop of the same target at
            another size, for another stage, replaces it. Other textures stay until the next present */
         TexRes own, *x = res ? &res[i] : NULL;
@@ -2746,12 +2829,15 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                             .pImageInfo = &d.ii[b]};
     }
+    }
     /* by the bindings' stage (DsBindings): an Ounce's task and mesh programs' last */
     static const VkPipelineStageFlags2 image_stages[DS_GFX_STAGES] = {
         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT,
         VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT, VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT,
         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
         VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT};
+    {
+        SNX_ZONE(z_img, "ss images");
     for (int i = 0; i < s->si.nimg; i++) {
         const u32 bank = s->si.img[i].bindless ? s->si.img[i].bl_cbuf : tcb;
         u64 cba = bank < 18 ? ds->bind.cb_addr[stage][bank] : 0;
@@ -2834,7 +2920,11 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                             .pImageInfo = &d.ii[binding]};
     }
-    return desc_set_cached(layout, &d);
+    }
+    {
+        SNX_ZONE(z_wr, "ss writes");
+        return desc_set_cached(layout, &d);
+    }
 }
 
 /* ------------------------------------------------------------ draws */
@@ -3110,6 +3200,7 @@ static struct {
     VertexPlan plan;
     TargetFormats tf;
     PipeKey k; /* k and pipe hold together whenever pipe is set */
+    u64 fp;    /* the fingerprint of k, to skip its full comparison */
     VkPipeline pipe;
     /* the vertex format the state was made from, for a change that leaves what it read as it was: attributes and
        streams the vertex program doesn't read. The attributes changed in a third of one game's draws, and comparing
@@ -4119,10 +4210,16 @@ retry:
     /* kept: the state the last draw made holds for this one, as far as each check below tells. Each part is made
        here when it doesn't (and when draw_state_check compares) */
     int capture = g_capture_draw.images != NULL;
-    int kept = !texture && !capture && draw_kept(ds, draw_topo, mesh, epoch);
+    int kept;
+    {
+        SNX_ZONE(z_kept, "rd kept");
+        kept = !texture && !capture && draw_kept(ds, draw_topo, mesh, epoch);
+    }
     if (kept && g_draw.check) g_vk_draw_checked++;
     DrawShaders sh;
     if (kept) sh = g_draw.sh;
+    {
+        SNX_ZONE(z_sh, "rd shaders");
     if (!kept || g_draw.check) {
         DrawShaders made = {0};
         int shaders_ok;
@@ -4147,6 +4244,7 @@ retry:
             kept = 0;
         }
         sh = made;
+    }
     }
     topology = sh.topology;
     vs = sh.vs;
@@ -4287,6 +4385,8 @@ retry:
     /* and the vertex program, or the geometry program, of a per-vertex pass (draw_varying) */
     VkSh *fs = NULL, *varying_vs = NULL, *varying_gs = NULL;
     FsKey fk = {0};
+    {
+        SNX_ZONE(z_fk, "rd fskey");
     if (sh.fs0) {
         if (texture) {
             tex_resolve(ds, texture->handle, &fres[0]);
@@ -4361,6 +4461,7 @@ retry:
             return;
         }
         if (!texture && fs && fs != sh.fs0) res = fs_slot_res(ds, sh.fs0, fres, fs, vres);
+    }
     }
     DrawShaders drawn = sh; /* the stages drawn: sh's, with a per-vertex pass's vertex or geometry program */
     if (varying_vs) drawn.vs = vs = last = varying_vs;
@@ -4486,6 +4587,8 @@ retry:
     VertexPlan made_pl;
     const PipeKey* k = &g_draw.k;
     const VertexPlan* pl = &g_draw.plan;
+    {
+        SNX_ZONE(z_key, "rd key");
     if (!kept || g_draw.check) {
         if (!draw_key(ds, &drawn, fs, rt, zt, n, &made_k, &made_pl)) {
             if (kept) {
@@ -4528,6 +4631,7 @@ retry:
         }
         k = &made_k;
         pl = &made_pl;
+    }
     }
     /* each binding's buffer: all of them prefetched first (vk_buf_prefetch), then looked up */
     VkBuffer vbuf[33];
@@ -4626,6 +4730,8 @@ retry:
         staged[DS_MESH] = vs;
         staged[DS_TASK] = tcs;
     }
+    {
+        SNX_ZONE(z_st, "rd storage");
     draw_storage_read(ds, &storage, staged);
     if (late_depth) {
         int overlaps = 0;
@@ -4640,14 +4746,10 @@ retry:
             return;
         }
     }
-    int alias = vk_draw_storage_any(&storage) ? vk_buf_draw_has_alias(&storage) : 0;
-    if (alias < 0) {
-        g_vk_skipped++;
-        return;
-    }
     if (vk_draw_storage_any(&storage) && !vk_buf_draw_prepare(&storage)) {
         g_vk_skipped++;
         return;
+    }
     }
     if (late_depth && !vk_depth_shadow_reserve(zt, &g_capture_draw.shadow)) {
         vk_depth_shadow_cancel();
@@ -4888,6 +4990,7 @@ retry:
        the key, where the table hashed all of it each draw. Pipelines and modules live as long as the run, so the
        handle stays good, a stand-in for one still being made too (vk_pipeline_get_deferred) */
     VkPipeline pipe;
+    u64 fp = 0;
     if (kept) {
         pipe = g_draw.pipe;
         if (g_draw.check) {
@@ -4898,10 +5001,13 @@ retry:
                 pipe = made;
             }
         }
-    } else if (g_draw.pipe && !memcmp(k, &g_draw.k, sizeof *k))
-        pipe = g_draw.pipe;
-    else
-        pipe = vk_pipeline_get_deferred(k);
+    } else {
+        fp = vk_pipe_key_fp(k);
+        if (g_draw.pipe && g_draw.fp == fp && !memcmp(k, &g_draw.k, sizeof *k))
+            pipe = g_draw.pipe;
+        else
+            pipe = vk_pipeline_get_deferred_fp(k, fp);
+    }
     if (!pipe) {
         draw_images_discard(&images);
         if (late_depth) vk_depth_shadow_cancel();
@@ -4930,6 +5036,7 @@ retry:
         g_draw.tf = tf;
         if (pl != &g_draw.plan) g_draw.plan = *pl;
         if (k != &g_draw.k) g_draw.k = *k;
+        g_draw.fp = fp ? fp : vk_pipe_key_fp(&g_draw.k);
         g_draw.pipe = pipe;
         g_draw.ch_id = ds->owner;
         memcpy(g_draw.gen, ds->gen, sizeof g_draw.gen);
@@ -5011,6 +5118,7 @@ retry:
         zt->sample_locations = sample_locations.samples ? sample_locations
                                                         : vk_sample_locations_standard(raster_samples);
     rp_record();
+    SNX_ZONE(z_state, "rd state");
     VkCommandBuffer cb = vk_cmd();
     /* only what differs from the previous draw's in this command buffer (g_dyn) */
     u64 heap_epoch = vk_descriptor_heaps_epoch();
@@ -5289,6 +5397,7 @@ retry:
         g_dyn.pc_size = pcs;
         rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, pcs, pc);
     }
+    SNX_ZONE_END(z_state);
     if (texture) {
         Surf* source = fres[0].t;
         if (!source || !rt[0]) {
@@ -5308,6 +5417,8 @@ retry:
     if (capture && !g_vk.has_descriptor_heaps)
         rec_CmdPushConstants(cb, layout, VK_PUSH_STAGES, 112, sizeof g_capture_draw.primitive, &g_capture_draw.primitive);
 
+    {
+    SNX_ZONE(z_rdrec, "rd record");
     /* counted by the channel's samples-passed counter when it runs: the targets' samples, which the guest's are */
     vk_query_draw(cb, ds->owner);
     VkBuffer counters[4] = {g_xfb.buf, g_xfb.buf, g_xfb.buf, g_xfb.buf};
@@ -5374,6 +5485,7 @@ retry:
     if (xfb_stores.range.declared) xfb_bind_done(o, &xfb_stores);
     vk_buf_writable_commit();
     draw_images_commit(&images);
+    }
     feedback_done(fb, writes);
     if (fb) g_vk_fb_draws++;
     for (u32 i = 0; i < n; i++)

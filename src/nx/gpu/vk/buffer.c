@@ -2833,16 +2833,6 @@ static int draw_may_alias(const VkDrawStorage* draw) {
         }
     return 0;
 }
-int vk_buf_draw_has_alias(const VkDrawStorage* draw) {
-    if (!draw_has_writable(draw) || !draw_may_alias(draw)) return 0;
-    size_t n;
-    DrawPage* p = draw_pages(draw, &n);
-    if (!p) return -1;
-    u8 active[VK_DRAW_STAGES * 16];
-    int alias = draw_alias_bindings(p, n, active);
-    free(p);
-    return alias;
-}
 static u32 draw_page_index(const DrawPage* p, size_t n, u64 key) {
     size_t lo = 0, hi = n;
     while (lo < hi) {
@@ -2969,6 +2959,10 @@ static int atlas_fill(const DrawPage* p, size_t unique, u8* ptr, VkBuffer atlas,
 /* All bindings of an aliasing draw index one page atlas. This also covers fragmented GPU mappings: the shader's
    word index is translated through its binding's page list, so a write through either VA reaches the same word. */
 int vk_buf_draw_prepare(VkDrawStorage* draw) {
+    /* the page table of a draw whose bindings do not alias: the same 48 words for every stage of every such draw. One
+       staging block a submission, not one per stage set (its 192 bytes were most of the map's staging) */
+    static VkBuffer def_map;
+    static u64 def_map_off, def_map_frame = ~0ull;
     size_t n = 0;
     int writable = draw_has_writable(draw) && draw_may_alias(draw);
     DrawPage* p = writable ? draw_pages(draw, &n) : NULL;
@@ -3016,6 +3010,23 @@ int vk_buf_draw_prepare(VkDrawStorage* draw) {
     }
     for (int s = 0; s < VK_DRAW_STAGES; s++) {
         if (!draw->n[s]) continue;
+        if (!alias) {
+            if (def_map_frame != vk_submit_number()) {
+                u32* dm = (u32*)vk_stage(48 * 4, vk_stage_align(), &def_map, &def_map_off);
+                if (!dm) {
+                    free(p);
+                    return 0;
+                }
+                for (int i = 0; i < 16; i++) dm[i] = ~0u;
+                for (int i = 16; i < 48; i++) dm[i] = 0;
+                snx_le32_array(dm, 48);
+                def_map_frame = vk_submit_number();
+            }
+            draw->map_buf[s] = def_map;
+            draw->map_off[s] = def_map_off;
+            draw->map_size[s] = 48 * 4;
+            continue;
+        }
         size_t words = 48;
         if (alias)
             for (int i = 0; i < draw->n[s]; i++) {

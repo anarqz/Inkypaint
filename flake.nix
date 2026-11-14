@@ -222,7 +222,8 @@
               "-DSNX_DEPLOY=OFF"
               "-DSNX_JEMALLOC=OFF"
               (if tracy then "-DSNX_TRACY=ON" else "-DSNX_TRACY=OFF")
-            ] ++ lib.optionals tracy [ "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer" "-DCMAKE_CXX_FLAGS=-fno-omit-frame-pointer" ];
+            ] ++ (if tracy then [ "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer" "-DCMAKE_CXX_FLAGS=-fno-omit-frame-pointer" ]
+                  else [ "-DCMAKE_C_FLAGS=-march=native" "-DCMAKE_CXX_FLAGS=-march=native" ]);
 
             buildPhase = ''
               runHook preBuild

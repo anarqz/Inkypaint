@@ -2058,27 +2058,84 @@ static VkPipeline pipe_wait_here(Pipe* p) {
     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
     return got;
 }
-/* k's entry, found or added (NULL with no memory): *found says whether it was there */
-static Pipe* pipe_entry(const PipeKey* k, int* found) {
-    /* The last entries looked up: a draw that changes pipeline mostly goes back to one of a few, and the hash of a key
-       this size was two thirds of the hashes of one game's draws. A pipe is never freed */
-    static Pipe* recent[4];
-    static u32 recent_next;
-    pf_merge();
-    for (u32 i = 0; i < 4 && recent[i]; i++)
-        if (!memcmp(&recent[i]->k, k, sizeof *k)) {
-            *found = 1;
-            return recent[i];
+/* A fingerprint of the fields of a draw's pipeline key that most often differ. The key is over a kilobyte (the vertex
+   layout and the blends), and a draw that changes pipeline mostly goes back to one of a few. Comparing this first
+   keeps the full comparison for a key that may be the same. A fingerprint that matches another key falls through to
+   the table: it costs time, never correctness */
+static u64 fp_mix(u64 h, u64 v) { return (h ^ v) * 0x100000001B3ull; }
+u64 vk_pipe_key_fp(const PipeKey* k) {
+    u64 h = 0xCBF29CE484222325ull;
+    h = fp_mix(h, (u64)(uintptr_t)k->vs);
+    h = fp_mix(h, (u64)(uintptr_t)k->fs);
+    h = fp_mix(h, (u64)(uintptr_t)k->tcs);
+    h = fp_mix(h, (u64)(uintptr_t)k->tes);
+    h = fp_mix(h, (u64)(uintptr_t)k->gs);
+    h = fp_mix(h, ((u64)k->patch << 32) | k->mesh);
+    h = fp_mix(h, ((u64)k->topo_class << 32) | k->polygon);
+    h = fp_mix(h, ((u64)k->depth_clamp << 32) | k->ncolor);
+    for (u32 i = 0; i < 8; i++) h = fp_mix(h, k->color[i]);
+    h = fp_mix(h, ((u64)k->depth << 32) | k->stencil);
+    for (u32 i = 0; i < 8; i++)
+        h = fp_mix(h, ((u64)k->blend[i].en << 56) | ((u64)k->blend[i].sc << 48) | ((u64)k->blend[i].dc << 40) |
+                       ((u64)k->blend[i].cop << 32) | ((u64)k->blend[i].sa << 24) | ((u64)k->blend[i].da << 16) |
+                       ((u64)k->blend[i].aop << 8) | k->blend[i].mask);
+    h = fp_mix(h, ((u64)k->advanced.operation << 32) | k->advanced.src_premultiplied);
+    h = fp_mix(h, ((u64)k->advanced.overlap << 32) | k->feedback);
+    h = fp_mix(h, ((u64)k->provoking_last << 32) | k->logic_op);
+    h = fp_mix(h, ((u64)k->arrays << 32) | k->heaps);
+    h = fp_mix(h, ((u64)k->samples << 32) | k->coverage.raster_samples);
+    h = fp_mix(h, ((u64)k->coverage.mode << 32) | k->coverage.table_enable);
+    h = fp_mix(h, ((u64)k->sample_locations.samples << 32) | k->sample_locations.width);
+    h = fp_mix(h, k->sample_locations.height);
+    h = fp_mix(h, ((u64)k->coverage_to_color << 32) | k->sample_off);
+    h = fp_mix(h, ((u64)k->alpha_to_coverage << 16) | ((u64)k->alpha_to_one << 8) | k->sample_shading);
+    h = fp_mix(h, ((u64)k->conservative << 32) | k->alpha_test);
+    /* the vertex layout is zero with dynamic vertex input, which each draw sets alone */
+    if (!g_vk.vertex_input_dynamic) {
+        h = fp_mix(h, k->vi.nattr);
+        h = fp_mix(h, k->vi.nbind);
+        for (u32 i = 0; i < k->vi.nattr && i < 32; i++) {
+            h = fp_mix(h, ((u64)k->vi.attr[i].loc << 32) | k->vi.attr[i].binding);
+            h = fp_mix(h, ((u64)k->vi.attr[i].format << 32) | k->vi.attr[i].offset);
         }
+        for (u32 i = 0; i < k->vi.nbind && i < 33; i++)
+            h = fp_mix(h, ((u64)k->vi.bind[i].divisor << 32) | k->vi.bind[i].stride);
+    }
+    return h;
+}
+/* The last pipelines looked up, by fingerprint: a draw that changes pipeline mostly goes back to one of a few */
+#define PIPE_RECENT 64
+typedef struct {
+    u64 fp;
+    Pipe* p;
+} PipeRecent;
+static PipeRecent g_pipe_recent[PIPE_RECENT];
+static Pipe* pipe_recent(u64 fp, const PipeKey* k) {
+    PipeRecent* e = &g_pipe_recent[(u32)(fp ^ (fp >> 32)) & (PIPE_RECENT - 1)];
+    return e->p && e->fp == fp && !memcmp(&e->p->k, k, sizeof *k) ? e->p : NULL;
+}
+static void pipe_recent_put(u64 fp, Pipe* p) {
+    g_pipe_recent[(u32)(fp ^ (fp >> 32)) & (PIPE_RECENT - 1)] = (PipeRecent){fp, p};
+}
+/* k's entry, found or added (NULL with no memory): *found says whether it was there */
+static Pipe* pipe_entry(const PipeKey* k, u64 fp, int* found) {
+    /* A draw that changes pipeline mostly goes back to one of a few, and the hash of a key this size was two thirds
+       of the hashes of one game's draws. A pipe is never freed */
+    pf_merge();
+    Pipe* p = pipe_recent(fp, k);
+    if (p) {
+        *found = 1;
+        return p;
+    }
     u64 h = vk_hash(k, sizeof *k);
     u32 b = (u32)(h ^ (h >> 32)) & (PIPEH - 1);
-    for (Pipe* p = g_pipeh[b]; p; p = p->next)
+    for (p = g_pipeh[b]; p; p = p->next)
         if (p->h == h && !memcmp(&p->k, k, sizeof *k)) {
             *found = 1;
-            recent[recent_next++ & 3] = p;
+            pipe_recent_put(fp, p);
             return p;
         }
-    Pipe* p = calloc(1, sizeof *p);
+    p = calloc(1, sizeof *p);
     *found = 0;
     if (!p) return NULL;
     p->k = *k;
@@ -2089,7 +2146,7 @@ static Pipe* pipe_entry(const PipeKey* k, int* found) {
     p->next = g_pipeh[b];
     g_pipeh[b] = p;
     g_pipes_new++;
-    recent[recent_next++ & 3] = p;
+    pipe_recent_put(fp, p);
     return p;
 }
 /* a pipeline made here, on the thread that asks for it: with pipeline libraries its fast link, and the optimized one
@@ -2112,7 +2169,7 @@ static VkPipeline pipe_make_here(Pipe* p, int record) {
 /* the pipeline for k: made here when new, waited for when one of the file's is still being made */
 VkPipeline vk_pipeline_get(const PipeKey* k) {
     int found;
-    Pipe* p = pipe_entry(k, &found);
+    Pipe* p = pipe_entry(k, vk_pipe_key_fp(k), &found);
     if (!p) return VK_NULL_HANDLE;
     if (found) {
         if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) {
@@ -2131,10 +2188,10 @@ VkPipeline vk_pipeline_get(const PipeKey* k) {
    and stopped the game for 45 s once. No draw is skipped for them. With pipeline libraries a pipeline whose optimized
    one is still being made is a stand-in too, so that a draw that keeps the handle binds the optimized one once it is
    there */
-VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
+VkPipeline vk_pipeline_get_deferred_fp(const PipeKey* k, u64 fp) {
     if (!vk_rec_threaded()) return vk_pipeline_get(k);
     int found;
-    Pipe* p = pipe_entry(k, &found);
+    Pipe* p = pipe_entry(k, fp, &found);
     if (!p) return VK_NULL_HANDLE;
     if (found) {
         if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) {
@@ -2156,6 +2213,11 @@ VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
     }
     VkPipeline s = pipe_standin(p);
     return s ? s : pipe_wait_here(p);
+}
+/* vk_pipeline_get_deferred with the key's fingerprint, which a draw that compares the key with the last draw's
+   computes anyway */
+VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
+    return vk_pipeline_get_deferred_fp(k, vk_pipe_key_fp(k));
 }
 /* on the recording thread: the pipeline a handle from vk_pipeline_get_deferred names, waited for while a worker makes
    it. VK_NULL_HANDLE when it couldn't be made */
