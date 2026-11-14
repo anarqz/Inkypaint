@@ -1939,7 +1939,7 @@ static void pipe_worker(void* low) {
         g_pj_busy--;
         __atomic_store_n(&e->p, p, __ATOMIC_RELEASE);
         __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
-        if (p && e->lib[0] && !g_vk.gpl_hold) pipe_queue(e, 3); /* a test's hold: the link stays */
+        if (p && e->lib[0] && !g_vk.gpl_hold && g_settings.pipeline_background_optimization) pipe_queue(e, 3);
         pc_broadcast(&g_pj_done);
         pm_unlock(&g_pj_lock);
     }
@@ -2100,7 +2100,7 @@ static VkPipeline pipe_make_here(Pipe* p, int record) {
     __atomic_store_n(&p->p, made, __ATOMIC_RELEASE);
     __atomic_store_n(&p->ready, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
-    if (made && p->lib[0] && !g_vk.gpl_hold) { /* a test's hold: the link stays */
+    if (made && p->lib[0] && !g_vk.gpl_hold && g_settings.pipeline_background_optimization) {
         pm_lock(&g_pj_lock);
         int queued = pipe_workers() != 0;
         if (queued) pipe_queue(p, 3);
@@ -2139,7 +2139,8 @@ VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
     if (found) {
         if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) {
             VkPipeline made = __atomic_load_n(&p->p, __ATOMIC_ACQUIRE);
-            if (!p->lib[0] || !made || __atomic_load_n(&p->opt, __ATOMIC_ACQUIRE)) return made;
+            if (!p->lib[0] || !made || !g_settings.pipeline_background_optimization ||
+                __atomic_load_n(&p->opt, __ATOMIC_ACQUIRE)) return made;
         } else if (p->prewarm)
             pipe_promote(p);
     } else {
@@ -2774,6 +2775,7 @@ static u8* ship_window(const u8* p, size_t avail) {
    (seconds). The program's indexed bit and its clip word are the ship pass's guesses, so a draw whose key differs
    still translates and compiles its own, as now (docs/layers/gpu/pipeline-libraries.md, step 8) */
 static void ship_warm(int stage, int indexed, const u32* spv, u32 nw) {
+    if (!g_settings.pipeline_speculative_warming) return;
     VkShaderModule mod = vk_module_spv(spv, nw);
     if (!mod) return;
     WarmItem* w = calloc(1, sizeof *w);

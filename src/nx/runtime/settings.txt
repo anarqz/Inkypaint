@@ -549,6 +549,22 @@ setting Pipeline libraries
     help 1 = where the GPU has graphics pipeline libraries, a new pipeline links parts of its shaders that compile
     help once, and an optimized one is made in the background: a new state of a known shader no longer stalls the
     help game for a compile. 0 = each pipeline compiles its shaders whole
+setting Pipeline background optimization
+    key pipeline_optimize
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = a pipeline linked from shader libraries is optimized in the background. 0 keeps the fast link and avoids
+    help compiling its shaders again; GPU execution can be slower. Draws still wait for every required pipeline
+setting Pipeline speculative warming
+    key pipeline_warm
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = large shaders found during preparation are compiled into the driver's cache in the background, before a
+    help draw asks for them. 0 compiles only the pipelines draws or an earlier session's pipeline cache need
 setting Prepare shaders
     key prepare_shaders
     int 0 2
