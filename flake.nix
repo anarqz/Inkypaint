@@ -383,6 +383,8 @@
         {
           default = pkgs.mkShell {
             packages = [ pkgs.ccache ];
+            # Volk and the frame-capture integration use dlopen; local builds have no package RPATH for them.
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader pkgs.renderdoc ];
             inputsFrom = [
               self.packages.${system}.scarletnx
               self.packages.${system}.inkypaint-launcher
