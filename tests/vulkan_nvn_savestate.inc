@@ -6,8 +6,8 @@
    back), the state loaded, a new recording made as a game makes them after a load, and the first recording presented
    again: the same frame as before the save, as g_nvn's record memory, which the state holds, keeps the first
    recording's block in use; and the window's textures come as they did, the pacer's clock going on from the save
-   though the saving process had run an hour longer. A save while a queue's work waits on the GPU is refused, and so
-   is the load of a state saved without NVN, or whose NVN state indexes past the runtime's tables. Runs alone
+   though the saving process had run an hour longer. A queue's pending event wait and its snapshot survive a load, but
+   a state saved without NVN, or whose NVN state indexes past the runtime's tables, is refused. Runs alone
    (SNX_TEST_NVN_CASE=savestate): a load replaces the process's guest memory */
 #include "nx/runtime/state.h"
 #include "nx/runtime/state_io.h"
@@ -86,8 +86,8 @@ static int nvn_parses(const NvnSection* saved, const NvnChange* change, u32 n) {
     free(b.p);
     return took;
 }
-/* A state may come from another player: one whose NVN state indexes past the runtime's tables, or whose chains of
-   them loop, is damaged, as is one that holds work for the GPU thread, which a save never writes */
+/* A state may come from another player: one whose NVN state indexes past the runtime's tables, whose chains of them
+   loop, or whose queued work is inconsistent is damaged */
 static int check_nvn_state_damage(void) {
     NvnSection saved = {0};
     char why[256];
@@ -106,6 +106,7 @@ static int check_nvn_state_damage(void) {
                                    {offsetof(Nvn, cmd.free), &none, 4}},
                      3) == 0);
     CHECK(nvn_parses(&saved, (NvnChange[]){{offsetof(Nvn, replay.jobs[3].queue), &one, 4}}, 1) == 0);
+    CHECK(nvn_parses(&saved, (NvnChange[]){{offsetof(Nvn, object.nounce), &many, 4}}, 1) == 0);
     CHECK(nvn_parses(&saved, (NvnChange[]){{offsetof(Nvn, replay.q[0].d.ds.owner), &owner, 4}}, 1) == 0);
     /* a function resolved outside the game's code, which a load would take (gpu/nvn/nvn_loader.c) */
     const char name[] = "nvnQueueFinish";
@@ -188,19 +189,28 @@ static int check_nvn_savestate(const char* shot) {
     CHECK(code[0] != driver_code && code[1] != driver_code && code[2] != driver_code && code[3] == driver_code);
     CHECK(g_nvn.loader.getproc_original == driver_code);
 
-    /* work waiting on the GPU for an event isn't saved: the state is refused, naming the queue's */
+    /* work waiting on the GPU for an event goes into the state, and resumes at its saved snapshot after a load */
     *NVN_OBJ(NvnEvent, event) =
         (NvnEvent){.magic = NVN_MAGIC('E', 'V', 'N', 'T'), .value = cpu + 0x3000, .gpu = gpu + 0x3000};
     gw32(cpu + 0x3000, 0);
     nvn_CommandBufferAddCommandMemory(NULL, cmd, pool, 0x800, 0x100);
     nvn_CommandBufferBeginRecording(NULL, cmd);
+    nvn_CommandBufferSetRenderTargets(NULL, cmd, 1, targets, 0, 0, 0);
     nvn_CommandBufferWaitEvent(NULL, cmd, event, NVN_EVENT_WAIT_MODE_EQUAL, 1);
     gw64(handles, nvn_CommandBufferEndRecording(NULL, cmd));
     nvn_QueueSubmitCommands(NULL, queue, 1, handles);
-    CHECK(state_save(path, why, sizeof why) == -1);
-    if (!strstr(why, "NVN queue 1 has work waiting")) fprintf(stderr, "NVN state save refused: %s\n", why);
-    CHECK(strstr(why, "NVN queue 1 has work waiting") != NULL);
-    gw32(cpu + 0x3000, 1); /* the CPU signals it, and the work goes on */
+    NvnOunceEntry* oe = (NvnOunceEntry*)calloc(1, sizeof *oe);
+    CHECK(oe);
+    oe->serial = 42;
+    for (u32 i = 0; i < NVN_C0_RECORD; i++) oe->c0[i] = (u8)(i ^ 0xa5);
+    g_nvn.object.ounce = oe;
+    g_nvn.object.nounce = g_nvn.object.ounce_capacity = 1;
+    CHECK(!state_save(path, why, sizeof why));
+    CHECK(!state_load(path, why, sizeof why));
+    u8 c0[NVN_C0_RECORD];
+    nvn_program_c0(42, c0);
+    for (u32 i = 0; i < NVN_C0_RECORD; i++) CHECK(c0[i] == (u8)(i ^ 0xa5));
+    gw32(cpu + 0x3000, 1); /* the CPU signals it, and the restored work goes on */
     nvn_QueueFinish(NULL, queue);
 
     /* the frame before the save, which the load brings back */

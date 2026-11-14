@@ -250,6 +250,8 @@ if(TARGET hactool_internals)
     add_test(NAME filesystem_mods_stale COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> mods-stale)
     add_test(NAME filesystem_folder_source
              COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> folder-source)
+    add_test(NAME filesystem_folder_local_exefs
+             COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> folder-local-exefs)
     add_test(NAME filesystem_folder_gone COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> folder-gone)
     if(NOT WIN32) # the dump's link: Windows makes one only with the right to
         add_test(NAME filesystem_dump COMMAND snx-test-fs-fixture $<TARGET_FILE:snx-test-fs-service> dump)
@@ -1251,6 +1253,7 @@ endif()
 # generated and checked in (the controls' atlas, their shaders): their sources must still make them
 if(Python3_Interpreter_FOUND)
     add_test(NAME cpu_sample_recovery COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cpu_sample.py")
+    add_test(NAME profile_game_tools COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/profile_game_test.py")
     add_test(NAME nvn_coverage COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nvn_coverage.py")
     add_test(NAME nvn_rendering_harness COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/check_nvn_rendering_test.py")
     add_test(NAME nvn_contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nvn_contracts_test.py")

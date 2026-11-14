@@ -429,6 +429,21 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
         target_link_libraries(snx-test-vulkan PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,snx_jemalloc>")
     endif()
     add_test(NAME vulkan_headless COMMAND snx-test-vulkan -H)
+    add_test(NAME vulkan_headless_no_pipeline_background COMMAND snx-test-vulkan -H
+        --pipeline_libraries=1 --pipeline_warm=0 --pipeline_optimize=0 --vk_descriptors_mode=0)
+    add_test(NAME vulkan_pipeline_background_direct COMMAND snx-test-vulkan -H
+        --pipeline_libraries=1 --pipeline_warm=0 --pipeline_optimize=0 --vk_descriptors_mode=0 --vk_record=0)
+    add_test(NAME vulkan_pipeline_background_buffers COMMAND snx-test-vulkan -H
+        --pipeline_libraries=1 --pipeline_warm=0 --pipeline_optimize=0 --vk_descriptors_mode=1)
+    set_tests_properties(vulkan_headless_no_pipeline_background vulkan_pipeline_background_direct
+        vulkan_pipeline_background_buffers PROPERTIES TIMEOUT 120
+        ENVIRONMENT "SNX_TEST_PIPELINE_BACKGROUND_ONLY=1" SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "PASS headless Vulkan pipeline background controls"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_rt_watch COMMAND snx-test-vulkan -H)
+    set_tests_properties(vulkan_rt_watch PROPERTIES TIMEOUT 30 ENVIRONMENT "SNX_TEST_RT_WATCH_ONLY=1"
+        PASS_REGULAR_EXPRESSION "PASS headless Vulkan render-target watches"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_index_restart COMMAND snx-test-vulkan -H)
     set_tests_properties(vulkan_index_restart PROPERTIES TIMEOUT 120 ENVIRONMENT "SNX_TEST_INDEX_RESTART=1"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")

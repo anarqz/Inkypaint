@@ -5061,6 +5061,31 @@ static int check_targets_kept(void) {
     free(ch);
     return 0;
 }
+/* Switching the surface at an address changes readback overlays without a memory write. Both parking the current
+   target and restoring an older target must invalidate a watch of the real guest address, not its parked tag. */
+static int check_rt_watch_switch(void) {
+    const u64 gva = DMA_GA + 0x60000;
+    vk_lock();
+    Surf* first = vk_rt(gva, 16, 16, 0xD5, 0x1000, 0, 64);
+    CHECK(first);
+    vk_unlock();
+    vk_watch_set(0, gva, 4096);
+    u64 before = vk_watch_stamp(0);
+    vk_lock();
+    Surf* second = vk_rt(gva, 32, 16, 0xD5, 0x1000, 0, 128);
+    CHECK(second && second != first);
+    CHECK(vk_watch_stamp(0) > before); /* first parks; the new target may also upload guest pixels */
+    before = vk_watch_stamp(0);
+    CHECK(vk_rt(gva, 16, 16, 0xD5, 0x1000, 0, 64) == first);
+    CHECK(vk_watch_stamp(0) == before + 2); /* second parks, first comes back */
+    before = vk_watch_stamp(0);
+    CHECK(vk_rt(gva, 16, 16, 0xD5, 0x1000, 0, 64) == first);
+    CHECK(vk_watch_stamp(0) == before); /* no change */
+    vk_unlock();
+    vk_watch_set(0, 0, 0);
+    return 0;
+}
+
 static int check_rt_overlap(void) {
     GpuChannel* ch = calloc(1, sizeof *ch);
     GpuDmaOp o;
@@ -5699,6 +5724,13 @@ static int run_headless(int argc, char** argv) {
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
     CHECK(!check_vk12_way());
+    if (getenv("SNX_TEST_RT_WATCH_ONLY")) {
+        CHECK(!check_rt_watch_switch());
+        vk_finish();
+        vk_pipeline_quiesce();
+        printf("PASS headless Vulkan render-target watches: %u validation messages\n", g_vk_validation_messages);
+        return 0;
+    }
     if (pipeline_probe) {
         int result = probe_pipeline_compile(pipeline_probe, pipeline_probe_disable);
         vk_pipeline_quiesce();
@@ -5968,6 +6000,23 @@ static int run_headless(int argc, char** argv) {
         vk_finish();
         vk_pipeline_quiesce();
         printf("PASS headless Vulkan resolution scale only: %u validation messages\n", g_vk_validation_messages);
+        return 0;
+    }
+    if (getenv("SNX_TEST_PIPELINE_BACKGROUND_ONLY")) {
+        if (!g_vk.has_gpl) {
+            puts("SKIP pipeline background controls: graphics pipeline libraries unavailable");
+            return 77;
+        }
+        CHECK(!check_viewport_orientation());
+        CHECK(!check_maxwell_viewport_swizzle()); /* actual draws and pixel readbacks through fast library links */
+        vk_finish();
+        vk_pipeline_quiesce();
+        u64 made[4], hits[4], ms[4], links, link_ms, opts, opt_ms, warm, warm_hits, warm_ms;
+        vk_pipeline_lib_stats(made, hits, ms, &links, &link_ms, &opts, &opt_ms);
+        vk_pipeline_lib_warm_stats(&warm, &warm_hits, &warm_ms);
+        CHECK(links && !opts && !warm);
+        printf("PASS headless Vulkan pipeline background controls: %llu links, no optimized or warmed pipelines\n",
+               (unsigned long long)links);
         return 0;
     }
     if (getenv("SNX_TEST_PASS_BREAKS_ONLY")) { /* vulkan_pass_breaks.inc's checks alone */
@@ -6330,6 +6379,16 @@ static int run_headless(int argc, char** argv) {
                "%d worker(s) at most on optimized pipelines\n",
                (unsigned long long)waits, (unsigned long long)wait_ms, (unsigned long long)max_ms, opt_workers);
         CHECK(opt_workers <= 1);
+        if (!g_settings.pipeline_background_optimization) {
+            u64 made[4], hits[4], ms[4], links, link_ms, opts, opt_ms;
+            vk_pipeline_lib_stats(made, hits, ms, &links, &link_ms, &opts, &opt_ms);
+            CHECK(!opts && !opt_workers);
+        }
+        if (!g_settings.pipeline_speculative_warming) {
+            u64 made, hits, ms;
+            vk_pipeline_lib_warm_stats(&made, &hits, &ms);
+            CHECK(!made);
+        }
     }
     CHECK(!snx_remove_tree(root));
     CHECK(!ini_dir || !snx_remove_tree(ini_dir));
