@@ -72,7 +72,7 @@ const QVariantList& catalog() {
                    setting("vsync", "Graphics", "VSync", "Waits for the display: no tearing.", "toggle", "1", false),
                    setting("anisotropy", "Graphics", "Texture filtering", "Sharper textures at a glancing angle.", "choice",
                            "0", true, {option("0", "As the game asks"), option("1", "Off"), option("2", "2×"), option("4", "4×"), option("8", "8×"), option("16", "16×")}),
-                   setting("shadows", "Graphics", "Shadows", "Disable shadow maps and shadow post-processing in the engine.", "toggle", "1", true),
+                   setting("shadows", "Graphics", "Shadows", "Toggle shadow maps and shadow post-processing in the engine.", "toggle", "1", true),
                    setting("bloom", "Graphics", "Bloom", "Bright lights glow.", "toggle", "1", true),
                    setting("depth_of_field", "Graphics", "Depth of field", "The game's focus blur.", "toggle", "1", true),
                    setting("vignette", "Graphics", "Vignette", "The game's vignette pass.", "toggle", "1", true),
