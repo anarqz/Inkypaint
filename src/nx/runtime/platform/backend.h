@@ -27,6 +27,9 @@ void backend_window_safe(int* x, int* y, int* w, int* h);
 /* 0 while nothing presented can be seen: the window minimized or covered, or its surface taken away (Android in the
    background) */
 int backend_window_shown(void);
+/* 1 under gamescope (SteamOS's game mode, a Steam Deck's or a ROG Ally's), which composites the game itself: the
+   renderer presents there the plain way, as it did when it showed the game on such a device */
+int backend_gamescope(void);
 /* For a screen before the game starts that a press skips: what was pressed since the last call ("the key Return"),
    NULL for nothing. The presses that count are a key that types, an arrow or the keypad (not Esc, the function keys,
    modifiers, or a key with Ctrl, Alt or the system key), a finger on the screen, a pad's button but Home, or ZL or
