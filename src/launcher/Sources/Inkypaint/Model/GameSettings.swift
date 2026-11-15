@@ -112,7 +112,7 @@ enum SettingsCatalog {
                        kind: .choice([("0", "As the game asks"), ("1", "Off"), ("2", "2×"), ("4", "4×"), ("8", "8×"), ("16", "16×")]),
                        defaultValue: "0", nextLaunch: true),
             SettingDef(key: "shadows", section: "Graphics", title: "Shadows",
-                       detail: "Disable shadow maps and shadow post-processing in the engine.", kind: .toggle, defaultValue: "1", nextLaunch: true),
+                       detail: "Toggle shadow maps and shadow post-processing in the engine.", kind: .toggle, defaultValue: "1", nextLaunch: true),
             SettingDef(key: "bloom", section: "Graphics", title: "Bloom", detail: "Bright lights glow.", kind: .toggle, defaultValue: "1", nextLaunch: true),
             SettingDef(key: "depth_of_field", section: "Graphics", title: "Depth of field", detail: "The game's focus blur.", kind: .toggle, defaultValue: "1", nextLaunch: true),
             SettingDef(key: "vignette", section: "Graphics", title: "Vignette", detail: "The game's vignette pass.", kind: .toggle, defaultValue: "1", nextLaunch: true),
