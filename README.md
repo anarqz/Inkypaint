@@ -16,7 +16,7 @@ you'll need your own game dump and your own console's keys, none of that comes w
 
 ## Download
 
-check [releases](https://github.com/GRID0-net/Inkypaint/releases) for the downloads!
+check [releases](https://git.doughston.dev/GRID0-net/Inkypaint/releases) for the downloads!
 
 | System | Package |
 | --- | --- |
