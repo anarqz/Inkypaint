@@ -1316,6 +1316,14 @@ setting Frame graphics hold off
     startup
     words Off|On
     help For a bisection: 1 = GameGfx's visual-time counter advances on each frame Smooth motion draws
+setting Frame effect clock
+    key frame_effect_clock
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help For a bisection: 1 = each effect module's calculation advances by the game time since its own last
+    help calculation. 0 = it takes the game's frame time on each frame Smooth motion draws
 setting Frame gate allowed
     key frame_gate_allow
     text 256
