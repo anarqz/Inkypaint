@@ -1,0 +1,10 @@
+base_runtime,host,order,leaf_mib,mean_fps,minimum_window_fps,worst_p99_ms,capture_status,comparison_status,notes
+6cd88d01,local,1,4,53.777778,50.0,40.042,accepted,screen_inconclusive_drifting_controls,Original PGO; two binaries; ABBA; 720p scene/1080p output; controls differ by 4.11 FPS; paired effects disagree; unmerged
+6cd88d01,local,2,1,59.733333,57.2,37.41,accepted,screen_inconclusive_drifting_controls,Original PGO; two binaries; ABBA; 720p scene/1080p output; controls differ by 4.11 FPS; paired effects disagree; unmerged
+6cd88d01,local,3,1,56.422222,49.8,39.109,accepted,screen_inconclusive_drifting_controls,Original PGO; two binaries; ABBA; 720p scene/1080p output; controls differ by 4.11 FPS; paired effects disagree; unmerged
+6cd88d01,local,4,4,57.888889,55.0,39.047,accepted,screen_inconclusive_drifting_controls,Original PGO; two binaries; ABBA; 720p scene/1080p output; controls differ by 4.11 FPS; paired effects disagree; unmerged
+6cd88d01,srs,1,4,66.000000,65.6,22.359,accepted,screen_no_material_gain,Original PGO; two binaries; ABBA; same 32 MiB maximum scan batch; 1 MiB +0.130 percent; unmerged
+6cd88d01,srs,2,1,66.142857,65.8,20.94,accepted,screen_no_material_gain,Original PGO; two binaries; ABBA; same 32 MiB maximum scan batch; 1 MiB +0.130 percent; unmerged
+6cd88d01,srs,3,1,65.800000,65.6,21.059,accepted,screen_no_material_gain,Original PGO; two binaries; ABBA; same 32 MiB maximum scan batch; 1 MiB +0.130 percent; unmerged
+6cd88d01,srs,4,4,65.771429,65.6,20.87,accepted,screen_no_material_gain,Original PGO; two binaries; ABBA; same 32 MiB maximum scan batch; 1 MiB +0.130 percent; unmerged
+6cd88d01,doloroo-main,,,,,,not_run,idle_gpu_policy_clarification_pending,Other GPU applications remain open; currently block idle contexts under conservative interpretation of user instruction

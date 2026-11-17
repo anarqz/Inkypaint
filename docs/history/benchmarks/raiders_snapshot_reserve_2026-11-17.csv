@@ -1,0 +1,9 @@
+base_runtime,host,order,reserve,mean_fps,minimum_window_fps,worst_p99_ms,capture_status,comparison_status,notes
+6cd88d01,srs,1,0,65.8,65.4,20.964,accepted,complete_tie,Old PGO screen; same binary OFF/ON/ON/OFF; no average FPS gain
+6cd88d01,srs,2,1,65.714286,65.4,20.934,accepted,complete_tie,Old PGO screen; same binary OFF/ON/ON/OFF; no average FPS gain
+6cd88d01,srs,3,1,65.942857,65.8,21.087,accepted,complete_tie,Old PGO screen; same binary OFF/ON/ON/OFF; no average FPS gain
+6cd88d01,srs,4,0,65.857143,65.6,20.86,accepted,complete_tie,Old PGO screen; same binary OFF/ON/ON/OFF; no average FPS gain
+6cd88d01,local,1,0,58.888889,56,34.596,accepted,incomplete,Normal boot; comparison stopped after third run failed scene validation
+6cd88d01,local,2,1,57.733333,57,38.906,accepted,incomplete,Normal boot; comparison stopped after third run failed scene validation
+6cd88d01,local,3,1,,,,rejected,incomplete,Preexisting startup stall at 35 presents; no hub HUD; no performance result
+6cd88d01,doloroo-main,all,,,,,excluded,excluded,OBS observed at 29 percent GPU utilization; interference start unknown; stopped owned workload and excluded batch
