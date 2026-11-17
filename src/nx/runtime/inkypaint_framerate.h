@@ -10,4 +10,7 @@ int inkypaint_framerate_target(void);
    between steps; outside the hooked jobs 3 while the frame being built steps, 4 while it is an extra one (other
    threads' work can straddle frames); 0 without the experiment */
 int inkypaint_framerate_phase(void);
+/* 1 while the frame being built carries no simulation step, else 0. A thread outside the hooked jobs reads the
+   last sampled frame, which is what the drawing of that frame uses. */
+int inkypaint_framerate_extra_frame(void);
 #endif

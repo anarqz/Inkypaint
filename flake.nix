@@ -147,7 +147,19 @@
             src = repoSrc pkgs;
             sourceRoot = "source";
 
+            # ccache keeps compiled objects between builds. Its folder is outside
+            # the store, so the shell gives CCACHE_DIR to the build (sandbox off).
+            # With the default sandbox the folder is inside the build and starts empty.
+            impureEnvVars = [ "CCACHE_DIR" ];
+            preConfigure = ''
+              if [ -z "''${CCACHE_DIR-}" ]; then
+                export CCACHE_DIR="''${NIX_BUILD_TOP}/ccache"
+              fi
+              mkdir -p "$CCACHE_DIR"
+            '';
+
             nativeBuildInputs = with pkgs; [
+              ccache
               clang
               cmake
               ninja

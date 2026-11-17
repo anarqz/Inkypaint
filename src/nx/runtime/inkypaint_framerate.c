@@ -29,7 +29,6 @@
 #define SCENE_CAMERA_VIEW 0xc65aec4ull
 #define RENDER_CAMERA_VIEW 0xc74d7c8ull
 #define GAME_GFX_CALC 0x9364490ull
-#define GFX_VISUAL_CALC 0xb7082e0ull
 #define GSYS_GLOBAL_SLOT 0xdf25148ull
 #define SCENE_RESET 0xc6db710ull
 #define ACTOR_CALC2 0x91d3db0ull
@@ -59,6 +58,13 @@
    walker takes the model's owner from [model+0x40] when the model has one animation set (u16 at +0x288 is 1) and
    reads through it. */
 #define MODEL_READY 0xc687250ull
+/* The Effect module's calculation: (module, the frame's time record). It adds `int(delta * the game's step
+   rate)` to its own clock at +0x118 (`fcvtzs` at 0xcd59f24 drops the fraction). */
+#define PARTICLE_ANIM 0x8a5df50ull
+/* a ui2d layout animation that advances by a count of drawn frames, with its object as the argument */
+#define UI2D_FRAME_ANIM 0x93427d0ull
+#define EFFECT_CALC 0xcd59b70ull
+#define CALC_SLOTS 64u
 #define JOB_SLOTS 2048
 static const u64 executors[] = {
     0xcda24e0, 0x9367870, 0xc7b56f0, 0xcda23a0, 0xcce1080, 0xcce119c, 0xccdd6d0,
@@ -68,6 +74,13 @@ typedef struct {
     u64 object, calls, skips;
     u32 role;
     int simulation, run;
+    /* frame_trace: the frame time that the job read on each call, to compare its advance with real time */
+    double delta_sum;
+    u64 delta_calls;
+    double seen_sum;
+    u64 seen_calls;
+    u64 time_object;
+    u64 executor;
     InkypaintFrameSample sample;
     u64 frame;
     char name[65];
@@ -91,9 +104,9 @@ static _Thread_local struct {
 } t_frame;
 static struct {
     GuestFn build_graph, module_calc, frame, calc, input_calc;
-    GuestFn camera_view, scene_camera_view, render_camera_view, game_gfx_calc, gfx_visual_calc, scene_reset;
+    GuestFn camera_view, scene_camera_view, render_camera_view, game_gfx_calc, scene_reset;
     GuestFn actor_schedule, actor_calc2, actor_after_calc2, actor_special_calc2;
-    GuestFn model_set_mtx, model_calc, anim_advance, model_ready;
+    GuestFn model_set_mtx, model_calc, anim_advance, model_ready, particle_anim, ui2d_frame_anim;
     GuestFn execute[sizeof executors / sizeof *executors];
     PMutex lock;
     FrameJob jobs[JOB_SLOTS];
@@ -106,6 +119,7 @@ static struct {
     int target, trace, simulating, camera_enabled, plaza60;
     /* bisection switches for the plaza's horizontal line (environment, see inkypaint_framerate_init) */
     int keep_alternation, no_gate, no_gfx_hold;
+    int effect_clock; /* frame_effect_clock=0: the effect modules take the game's frame time, as without the fix */
     char allow[1024]; /* frame_gate_allow: ",name,name," of gated jobs that run on every frame anyway ("*": all) */
     char extra[1024]; /* frame_gate_extra: ",name,name," of jobs gated though their graph's aren't */
     unsigned max_steps; /* frame_max_steps: a frame's simulation steps at most, 0 for the clock's (up to 6) */
@@ -122,6 +136,18 @@ static struct {
     int anim_enabled; /* INKYPAINT_ANIM_ADVANCE=0: animations advance a step every frame, as the game asks */
     u64 anim_calls;
     double anim_scale_sum;
+    /* the game's frame time from the frame time object, and the game time it gave since the last report */
+    u64 info, frame_delta;
+    InkypaintFrameSample prev_sample;
+    double frame_seconds;
+    /* frame_trace: the particle hook's own time, and the sprite-sequence holds that it took */
+    u64 particle_calls, particle_holds, particle_reversals;
+    u64 ui2d_holds;
+    u64 particle_dt_calls, particle_dt_extra_calls;
+    double particle_dt_sum, particle_dt_extra;
+    /* the effect calculation, and each module's game time at its last call: what its next one advances by */
+    GuestFn effect_calc;
+    struct { u64 module, tick; float alpha; } calcs[CALC_SLOTS];
     FrameModel models[MODEL_SLOTS];
     u64 module;
     struct { u64 address, hash; } seen[128];
@@ -129,6 +155,10 @@ static struct {
 } g_framerate = {.lock = PMUTEX_INIT};
 
 int inkypaint_framerate_target(void) { return g_framerate.target; }
+int inkypaint_framerate_extra_frame(void) {
+    if (!g_framerate.target || g_framerate.no_gate) return 0;
+    return !__atomic_load_n(&g_framerate.simulating, __ATOMIC_RELAXED);
+}
 int inkypaint_framerate_phase(void) {
     if (t_frame.owner) return t_frame.sample.steps ? 1 : 2;
     if (!g_framerate.target || g_framerate.no_gate) return 0;
@@ -147,35 +177,65 @@ static void execute_job(CPU* c, u64 entry) {
        would make model/animation hooks fall back to a newer global sample. */
     InkypaintFrameSample sample = t_frame.sample;
     u64 owner = t_frame.owner, frame = t_frame.frame;
+    int every_frame = 0;
     pm_lock(&g_framerate.lock);
     FrameJob* job = find_job(c->x[0]);
     if (job && job->object) {
         run = !g_framerate.target || job->run;
+        every_frame = !job->simulation;
         sample = job->sample;
         owner = job->object;
         frame = job->frame;
         if (run) job->calls++; else job->skips++;
-        if (run && g_framerate.trace && job->calls == 1 &&
-            (!strcmp(job->name, "Controller") || !strcmp(job->name, "ControllerCheck"))) {
-            u64 module = job->object, vt = gr64(module);
-            LOG("frame-input-module: %s object=%llx vtable=%llx calc=%llx first=%llx second=%llx\n",
-                job->name, (unsigned long long)module, (unsigned long long)vt,
-                (unsigned long long)(readable(vt, 0x70) ? gr64(vt + 0x58) : 0),
-                (unsigned long long)(readable(vt, 0x70) ? gr64(vt + 0x60) : 0),
-                (unsigned long long)(readable(vt, 0x70) ? gr64(vt + 0x68) : 0));
-        }
-        if (run && g_framerate.trace && job->calls == 1 &&
-            (!strcmp(job->name, "ControllerCheck") || !strncmp(job->name, "GameUIFactory", 13)) &&
-            readable(job->object, 0x30)) {
-            LOG("frame-delegate: %s executor=%llx delegate=%llx owner=%llx member=%llx adjustment=%llx\n",
-                job->name, (unsigned long long)entry, (unsigned long long)gr64(job->object + 0x10),
-                (unsigned long long)gr64(job->object + 0x18), (unsigned long long)gr64(job->object + 0x20),
-                (unsigned long long)gr64(job->object + 0x28));
-        }
-
     }
     pm_unlock(&g_framerate.lock);
     if (!run) { c->pc = c->x[30]; return; }
+    /* The job's frame time sits at +0x10 of the job, and its head is that fixed delta and a 1.0 scale. */
+    u64 info = readable(c->x[0] + 0x10, 8) ? gr64(c->x[0] + 0x10) : 0;
+
+    /* The head has the game's fixed step on the first call, and the time that the frame wrote there on
+       later calls. Learn the address on the first call. After that, the address is the proof that this
+       object is the frame time. */
+    if (info && g_framerate.info != info) {
+        u32 bits = readable(info, 8) ? gr32(info) : 0;
+        float d;
+        memcpy(&d, &bits, 4);
+        int known = readable(info, 8) && gr32(info + 4) == 0x3f800000;
+        if (known && bits != 0x3c888989) known = d > 0 && d <= 0.1f;
+        if (!known) info = 0;
+    }
+    if (info) g_framerate.info = info;
+    int held = 0;
+    /* frame_trace: the frame time that this job reads, to compute how much game time it advances in a second */
+    if (g_framerate.trace && job && info && readable(info, 4)) {
+        if (!job->time_object) job->time_object = info;
+        u32 bits = gr32(info);
+        float d;
+        memcpy(&d, &bits, 4);
+        if (d > 0 && d < 1) {
+            job->delta_sum += d;
+            job->delta_calls++;
+        }
+    }
+    /* The game writes its fixed 1/60 back into the frame time during the frame, so a job that runs on each
+       drawn frame got a whole step at each of them: at 200 frames a second its parts ran 3.3 times too fast.
+       Give such a job the time of this drawn frame, and a fixed-step job one step of the game's clock. Put
+       the game's value back after the call. */
+    if (g_framerate.target && !g_framerate.no_gate && info && g_framerate.frame_delta) {
+        u32 put = every_frame ? g_framerate.frame_delta : 0x3c888989;
+        gw32(info, put);
+        held = 1;
+    }
+    /* frame_trace: how much game time each job advances in a second, after the frame time above */
+    if (g_framerate.trace && job && info && readable(info, 4)) {
+        u32 bits = gr32(info);
+        float d;
+        memcpy(&d, &bits, 4);
+        if (d > 0 && d < 1) {
+            job->seen_sum += d;
+            job->seen_calls++;
+        }
+    }
     InkypaintFrameSample before = t_frame.sample;
     u64 old_owner = t_frame.owner, old_frame = t_frame.frame;
     t_frame.sample = sample;
@@ -184,6 +244,9 @@ static void execute_job(CPU* c, u64 entry) {
     for (u32 i = 0; i < sizeof executors / sizeof *executors; i++) {
         if (executors[i] != entry) continue;
         g_framerate.execute[i](c, entry);
+        /* After the call the object has the game's value again, and on a step it is that step. The jobs
+           that run on each drawn frame come after it, so leave the time of this drawn frame there. */
+        if (held) gw32(info, g_framerate.frame_delta);
         t_frame.sample = before;
         t_frame.owner = old_owner;
         t_frame.frame = old_frame;
@@ -208,6 +271,7 @@ static void frame(CPU* c, u64 entry) {
         g_framerate.logic_steps += sample.steps;
         g_framerate.extra_frames += sample.steps == 0;
         g_framerate.discarded_steps += sample.discarded;
+        g_framerate.prev_sample = g_framerate.sample;
         g_framerate.sample = sample;
         __atomic_store_n(&g_framerate.simulating, sample.steps > 0, __ATOMIC_RELAXED);
     }
@@ -216,25 +280,69 @@ static void frame(CPU* c, u64 entry) {
         *(u8*)GP(c->x[0] + 0x222) &= (u8)~3u;
         gw32(c->x[0] + 0x88, 0);
     }
+    /* The game's frame time is the fixed 1/60 of a step, and every system that runs once per drawn frame
+       advances by it: at 200 frames a second the particles, the effects and the UI ran 3.3 times too fast.
+       Put the real time since the previous frame there instead. The fixed-step jobs get one step back.
+       The game writes its own step into this object during the frame, so this runs again for each job. */
+    g_framerate.frame_delta = 0;
+    u64 info = g_framerate.info;
+    InkypaintFrameSample cur = g_framerate.sample, prev = g_framerate.prev_sample;
+    if (g_framerate.target && !g_framerate.no_gate && info && readable(info, 8) &&
+        gr32(info + 4) == 0x3f800000 && !cur.reset && cur.tick && prev.tick) {
+        float since = (float)(cur.tick - prev.tick) + cur.alpha - prev.alpha;
+        if (since > 0 && since <= 6) {
+            float delta = since / 60.f;
+            u32 bits;
+            memcpy(&bits, &delta, 4);
+            gw32(info, bits);
+            g_framerate.frame_delta = bits;
+            g_framerate.frame_seconds += delta;
+        }
+    }
     g_framerate.frame(c, entry);
     u64 now = plat_ns();
     if (!g_framerate.report_ns) g_framerate.report_ns = now;
     if (now - g_framerate.report_ns >= 5000000000ull) {
         double seconds = (double)(now - g_framerate.report_ns) / 1e9;
+        /* the interval ends below, and the lines after it still name the rate of the frames */
+        double updates = g_framerate.sampled_frames / seconds;
         pm_lock(&g_framerate.lock);
         if (g_framerate.target)
-            LOG("frame-clock: %.2f render updates/s, %.2f logic steps/s, %llu render-only, %llu discarded after stalls\n",
-                g_framerate.sampled_frames / seconds, g_framerate.logic_steps / seconds,
+            LOG("frame-clock: %.2f render updates/s, %.2f logic steps/s, the frame time %.2f s, %llu render-only, %llu discarded after stalls\n",
+                g_framerate.sampled_frames / seconds, g_framerate.logic_steps / seconds, g_framerate.frame_seconds,
                 (unsigned long long)g_framerate.extra_frames, (unsigned long long)g_framerate.discarded_steps);
+        g_framerate.frame_seconds = 0;
         g_framerate.sampled_frames = g_framerate.logic_steps = g_framerate.extra_frames = g_framerate.discarded_steps = 0;
         for (u32 i = 0; i < JOB_SLOTS; i++) {
             FrameJob* job = &g_framerate.jobs[i];
-            if (job->object && (job->calls || job->skips) && (job->name[0] || job->simulation))
-                LOG("frame-audit: %s role=%s graph=%x %.2f calls/s, %llu gated\n",
-                    job->name[0] ? job->name : "(unnamed)",
-                    job->simulation ? "gated graph task" : "render preparation", job->role, job->calls / seconds,
-                    (unsigned long long)job->skips);
+            if (job->object && (job->calls || job->skips) && (job->name[0] || job->simulation)) {
+                if (g_framerate.trace && job->delta_calls)
+                    LOG("frame-audit: %s role=%s graph=%x %.2f calls/s, %llu gated, %.5f s given, %.5f s seen, %.2f of the game's pace, time=%llx exec=%llx\n",
+                        job->name[0] ? job->name : "(unnamed)",
+                        job->simulation ? "gated graph task" : "render preparation", job->role,
+                        job->calls / seconds, (unsigned long long)job->skips,
+                        job->delta_sum / (double)job->delta_calls,
+                        job->seen_calls ? job->seen_sum / (double)job->seen_calls : 0,
+                        job->calls / seconds * (job->seen_calls ? job->seen_sum / (double)job->seen_calls : 0),
+                        (unsigned long long)job->time_object, (unsigned long long)job->executor);
+                else if (g_framerate.trace)
+                    LOG("frame-audit: %s role=%s graph=%x %.2f calls/s, %llu gated, exec=%llx\n",
+                        job->name[0] ? job->name : "(unnamed)",
+                        job->simulation ? "gated graph task" : "render preparation", job->role,
+                        job->calls / seconds, (unsigned long long)job->skips,
+                        (unsigned long long)job->executor);
+                else
+                    LOG("frame-audit: %s role=%s graph=%x %.2f calls/s, %llu gated\n",
+                        job->name[0] ? job->name : "(unnamed)",
+                        job->simulation ? "gated graph task" : "render preparation", job->role, job->calls / seconds,
+                        (unsigned long long)job->skips);
+            }
             job->calls = job->skips = 0;
+            job->delta_sum = 0;
+            job->delta_calls = 0;
+            job->seen_sum = 0;
+            job->seen_calls = 0;
+            job->time_object = 0;
         }
         if (g_framerate.actor_render)
             LOG("frame-actors: extra frames: %llu cut to actor phase 1, %llu in the split mode's phase 1 already\n",
@@ -263,6 +371,23 @@ static void frame(CPU* c, u64 entry) {
         if (g_framerate.anim_enabled && g_framerate.anim_calls)
             LOG("frame-anims: %llu advances, by %.3f of the game's delta on average\n",
                 (unsigned long long)g_framerate.anim_calls, g_framerate.anim_scale_sum / (double)g_framerate.anim_calls);
+        if (g_framerate.trace && g_framerate.particle_calls)
+            LOG("frame-particles: %llu updates, %llu held, %llu walked back, their sequences advance %.1f a "
+                "second at %.2f render updates/s, the time %.4f steps a call and %.4f on a held frame\n",
+                (unsigned long long)g_framerate.particle_calls, (unsigned long long)g_framerate.particle_holds,
+                (unsigned long long)g_framerate.particle_reversals,
+                (double)(g_framerate.particle_calls - g_framerate.particle_holds) / seconds, updates,
+                g_framerate.particle_dt_calls
+                    ? g_framerate.particle_dt_sum / (double)g_framerate.particle_dt_calls : 0,
+                g_framerate.particle_dt_extra_calls
+                    ? g_framerate.particle_dt_extra / (double)g_framerate.particle_dt_extra_calls : 0);
+        g_framerate.particle_dt_sum = g_framerate.particle_dt_extra = 0;
+        g_framerate.particle_dt_calls = g_framerate.particle_dt_extra_calls = 0;
+        if (g_framerate.trace && g_framerate.ui2d_holds)
+            LOG("frame-ui2d: %llu drawn frames repeated the last step's pose\n",
+                (unsigned long long)g_framerate.ui2d_holds);
+        g_framerate.ui2d_holds = 0;
+        g_framerate.particle_calls = g_framerate.particle_holds = g_framerate.particle_reversals = 0;
         g_framerate.anim_calls = 0;
         g_framerate.anim_scale_sum = 0;
         pm_unlock(&g_framerate.lock);
@@ -321,6 +446,7 @@ static void inspect_graph(u64 graph, u64 caller) {
         /* Refresh after address reuse. A name is diagnostic, never an object-lifetime identifier. */
         if (!name_at(gr64(object + 8), job->name)) job->name[0] = 0;
         job->role = role;
+        job->executor = gr64(gr64(object) + 16);
         job->simulation = inkypaint_frame_simulation_job(role, job->name, gr64(gr64(object) + 16));
         /* The Actor module job fills each frame's actor work, which the render graph then runs: an extra frame
            without it draws without the actors' per-frame work (the plaza's flash). It runs on every frame, and on an
@@ -336,6 +462,9 @@ static void inspect_graph(u64 graph, u64 caller) {
         /* jobs with no name are allowed as "unnamed" (or by "*"), for the bisection */
         if (!job->name[0] && g_framerate.allow[0] && (strstr(g_framerate.allow, ",unnamed,") || !strcmp(g_framerate.allow, ",*,")))
             job->simulation = 0;
+        /* and they are gated as "unnamed" too: a render-only frame then advances nothing that a graph runs */
+        if (!job->name[0] && g_framerate.extra[0] && (strstr(g_framerate.extra, ",unnamed,") || !strcmp(g_framerate.extra, ",*,")))
+            job->simulation = 1;
         job->run = !job->simulation || g_framerate.simulating;
         job->sample = g_framerate.sample;
         job->frame = g_framerate.frame_serial;
@@ -642,20 +771,100 @@ static void anim_advance(CPU* c, u64 entry) {
         g_framerate.anims[slot].alpha = sample.alpha;
         g_framerate.anim_calls++;
         g_framerate.anim_scale_sum += scale;
-        pm_unlock(&g_framerate.lock);
         float scaled = delta * scale;
+        pm_unlock(&g_framerate.lock);
         u32 bits;
         memcpy(&bits, &scaled, 4);
         SNX_VSET_S(c->v[0], 0, bits);
     }
     g_framerate.anim_advance(c, entry);
 }
-/* This counter is also consumed by render work. Repeating it on an extra frame
-   can reuse the previous render's prepared state. Leave the native render serial
-   alone and publish fixed-clock visual time independently instead. The store at
-   93645e4 enqueues this parameter by address for GSYS's later uniform upload. */
+/* The per-particle animation (0x8a5df50) takes its time in s0, counted in steps of the game's 60 Hz logic:
+   the caller gives one whole step for each drawn frame, so a particle loses one step of its life for each
+   frame that the machine draws. The life ratio at particle+0x78 rises by that time over the life in
+   [config+0xaac], and the size and the alpha follow the same time, so at 300 frames a second everything a
+   particle does runs five times too fast. A frame that carries no simulation step has no logic time: give
+   it none. The sprite sequence index at particle+0xa90 also gets one more for each call, whatever its time,
+   so take the game's one step back on such a frame. Both divisions of this time (0x8a5e3e0, 0x8a5e43c) use
+   it as the numerator, so a zero is safe. */
+static void particle_anim(CPU* c, u64 entry) {
+    int extra = 0;
+    if (g_framerate.target && !g_framerate.no_gate) extra = inkypaint_framerate_extra_frame();
+    if (extra) SNX_VSET_S(c->v[0], 0, 0);
+    if (g_framerate.trace) {
+        float dt = float_argument(c, 0);
+        g_framerate.particle_calls++;
+        if (isfinite(dt) && dt >= 0) {
+            g_framerate.particle_dt_sum += dt;
+            g_framerate.particle_dt_calls++;
+            if (extra) g_framerate.particle_dt_extra += dt, g_framerate.particle_dt_extra_calls++;
+        }
+    }
+    u64 held = 0;
+    u32 before = 0;
+    if (extra) {
+        u64 particle = c->x[0];
+        /* the index and the count are 0x58 apart: one range covers the read and the write */
+        if (readable(particle + 0xa90, 0x5c)) {
+            u32 count = gr32(particle + 0xae8), index = gr32(particle + 0xa90);
+            if (count > 1 && index < count) {
+                gw32(particle + 0xa90, index ? index - 1 : count - 1);
+                held = particle + 0xa90;
+                before = index;
+                if (g_framerate.trace) g_framerate.particle_holds++;
+            }
+        }
+    }
+    g_framerate.particle_anim(c, entry);
+    /* the call puts the index back where it was. A different value means that it did not add one this time,
+       and that the hold would walk the sequence back */
+    if (held && g_framerate.trace && gr32(held) != before) g_framerate.particle_reversals++;
+}
+/* A ui2d layout animation that advances by a count of drawn frames (0x93427d0). The game's ui2d pass calls it
+   once for each drawn frame, with the object in x0 (0x9362100), and the object counts the frames in a word at
+   +0x57c. That count builds the whole pose: an angle of the count times the step that the layout node holds, a
+   triangle wave from two more node fields, and the frame that each material animation evaluates, which is the
+   flipbook of the layout. The function takes no time argument: the count is its only clock, so the animation runs
+   at the drawn frame rate, and at 240 frames a second the loading screen's icon turns four times too fast.
+   A frame that carries no simulation step shows the pose of the last step, so take one off the count before the
+   call. The call reads the count and puts its own one back (0x9343104), which leaves the count where the step
+   left it and repeats the pose. A count of one is left alone: the call reads zero as its first call and binds
+   the panes again (0x934280c), so the hold never goes down to it.
+   The hold is per object, because the object comes in x0. The class is the loading icon's (its setup loads the
+   layout by name, 0x9341d1c), and the other per-frame updates of the same pass are other functions with their
+   own counters (0x93cc740, 0x9264360), so this hook covers the objects of this class only. */
+static void ui2d_frame_anim(CPU* c, u64 entry) {
+    u64 object = c->x[0];
+    if (inkypaint_framerate_extra_frame() && readable(object + 0x57c, 4)) {
+        u32 frame = gr32(object + 0x57c);
+        if (frame > 1) {
+            gw32(object + 0x57c, frame - 1);
+            if (g_framerate.trace) g_framerate.ui2d_holds++;
+        }
+    }
+    g_framerate.ui2d_frame_anim(c, entry);
+}
+/* The job counts a frame for each of its calls in a word at +0x470 of its object. From that one word the
+   game divides a 60 Hz seconds value into the GSYS state at +0xc34 and gives the same count to the graphics
+   effect's phase calculation (0xb7082e0), which writes three animation phases at +0xc28, +0xc2c and +0xc30.
+   That calculation has no vtable entry: the job calls it with one direct branch, so a hook on it never runs.
+   An extra drawn frame must not count. Give the call the step's tick, so the game computes the phases and the
+   seconds of the step, and put the serial one step further after it: the file records that a repeated serial
+   makes render work reuse prepared state, so the serial still advances with every call. */
 static void game_gfx_calc(CPU* c, u64 entry) {
+    u64 counter = c->x[0] + 0x470;
+    u32 saved = 0;
+    int held = 0;
+    if (g_framerate.target && !g_framerate.no_gfx_hold && t_frame.owner && readable(counter, 4)) {
+        u32 tick = (u32)t_frame.sample.tick;
+        if (tick) {
+            saved = gr32(counter);
+            gw32(counter, tick - 1);
+            held = 1;
+        }
+    }
     g_framerate.game_gfx_calc(c, entry);
+    if (held) gw32(counter, saved + 1);
     if (!g_framerate.target || g_framerate.no_gfx_hold || !t_frame.owner) return;
     u64 slot = readable(GSYS_GLOBAL_SLOT, 8) ? gr64(GSYS_GLOBAL_SLOT) : 0;
     u64 global = readable(slot, 8) ? gr64(slot) : 0;
@@ -667,12 +876,49 @@ static void game_gfx_calc(CPU* c, u64 entry) {
         gw32(global + 0xc34, bits);
     }
 }
-/* The graphics effect's phase calculation takes a 60 Hz tick value, not the
-   native render serial passed by GameGfx. It has no gameplay/input updates. */
-static void gfx_visual_calc(CPU* c, u64 entry) {
-    if (g_framerate.target && !g_framerate.no_gfx_hold && t_frame.owner)
-        c->x[1] = (u32)t_frame.sample.tick;
-    g_framerate.gfx_visual_calc(c, entry);
+/* The dispatcher calls an effect module's calculation 200 to 600 times a second, once for each drawn frame
+   and once for each step, and each call adds the whole frame time to the module's clock. Give the module the
+   game time since its own last calculation instead, as the animation hook does: the sum over a second is then
+   one second whatever the frame rate. The call takes that time as a frame time and as a count of steps for the
+   work that it drives. Both get the same elapsed time. The game's values are put back afterwards. */
+static void effect_calc(CPU* c, u64 entry) {
+    u64 module = c->x[0], arg = c->x[1];
+    if (g_framerate.target && g_framerate.effect_clock && !g_framerate.no_gate && readable(arg, 8)) {
+        InkypaintFrameSample sample = t_frame.owner ? t_frame.sample : g_framerate.sample;
+        pm_lock(&g_framerate.lock);
+        u32 start = (u32)((module * 0x9e3779b97f4a7c15ull) >> 40) & (CALC_SLOTS - 1), slot = start;
+        for (u32 n = 0; n < 8; n++) {
+            u32 i = (start + n) & (CALC_SLOTS - 1);
+            if (g_framerate.calcs[i].module == module) {
+                slot = i;
+                break;
+            }
+            if (!g_framerate.calcs[i].module || g_framerate.calcs[i].tick + 120 < sample.tick) slot = i;
+        }
+        float since = 1;
+        if (g_framerate.calcs[slot].module == module && !sample.reset) {
+            since = (float)(sample.tick - g_framerate.calcs[slot].tick) + sample.alpha - g_framerate.calcs[slot].alpha;
+            since = since < 0 ? 0 : since > 6 ? 6 : since;
+        }
+        g_framerate.calcs[slot].module = module;
+        g_framerate.calcs[slot].tick = sample.tick;
+        g_framerate.calcs[slot].alpha = sample.alpha;
+        /* the call reads a frame time and a count of steps from its argument. The game gives one step for each
+           drawn frame. Give the count of the game time since this module's last call, so the work that the count
+           drives advances at 60 Hz whatever the frame rate. The delta above does the same for the clock. */
+        float delta = since / 60.f;
+        u32 bits, saved = gr32(arg), saved_scale = gr32(arg + 4);
+        memcpy(&bits, &delta, 4);
+        gw32(arg, bits);
+        memcpy(&bits, &since, 4);
+        gw32(arg + 4, bits);
+        pm_unlock(&g_framerate.lock);
+        g_framerate.effect_calc(c, entry);
+        gw32(arg, saved);
+        gw32(arg + 4, saved_scale);
+        return;
+    }
+    g_framerate.effect_calc(c, entry);
 }
 static void actor_schedule(CPU* c, u64 entry) {
     /* an extra frame (no simulation step due) of the Actor module job: phase 1 alone, never the simulation's phase 0 */
@@ -770,6 +1016,17 @@ static void model_ready(CPU* c, u64 entry) {
     }
     g_framerate.model_ready(c, entry);
 }
+/* How a function hook works. g_disp has one entry for each 4-byte slot of the game's code range, and a guest
+   call or branch to an address runs the entry of its slot when the entry is not null. hook() prepares the slot
+   first: jit_code_changed() marks the code that a build compiled from the address stale, so the sites that
+   called it directly resolve it again, and jit_wait() gives the original function, from the build's pack or
+   from the runtime JIT. The wrapper takes its place in the slot, and it has the guest's own signature: c is
+   the register state of the call (x0..x30, v0..v31, sp) and entry is the address that the guest called.
+   The wrapper can read or change the argument registers before it calls the original through g_framerate.
+   <name>, and the result registers after the call returns. The original returns through the guest, so a
+   wrapper that answers the call itself must set c->pc = c->x[30] and must not call the original. Every hook
+   in this file has that shape: the original does the work of the game, and the wrapper does the work of
+   smooth motion around it. */
 static GuestFn hook(u64 a, GuestFn wrapper) {
     jit_code_changed(a, 4);
     GuestFn original = jit_wait(a);
@@ -808,11 +1065,12 @@ void inkypaint_framerate_init(void) {
     /* Bisection of the plaza's horizontal line, one part of the experiment left native each:
        frame_keep_alternation=1 keeps the framework's half-rate render alternation (+0x222) and vblank wait,
        frame_no_gate=1 runs the simulation on every frame (the game runs fast: for looking only),
-       frame_no_gfx_hold=1 lets GameGfx's visual-time counter advance on every frame */
+       frame_no_gfx_hold=1 lets GameGfx's frame counter, its visual time and its effect phases advance on every frame */
     g_framerate.keep_alternation = g_settings.frame_alternation_kept;
     g_framerate.no_gate = g_settings.frame_gate_off;
     g_framerate.plaza60 = g_settings.plaza_at_60;
     g_framerate.no_gfx_hold = g_settings.frame_graphics_hold_off;
+    g_framerate.effect_clock = g_settings.frame_effect_clock;
     {
         const char* allow = g_settings.frame_gate_allowed;
         if (allow && *allow && strlen(allow) + 3 < sizeof g_framerate.allow) {
@@ -864,10 +1122,11 @@ void inkypaint_framerate_init(void) {
         g_framerate.render_camera_view = hook(RENDER_CAMERA_VIEW, render_camera_view);
         if (!g_framerate.render_camera_view) fatal("Could not install render camera hook");
         g_framerate.game_gfx_calc = hook(GAME_GFX_CALC, game_gfx_calc);
-        if (gr32(GFX_VISUAL_CALC) != 0xf9450808)
-            fatal("Smooth motion: graphics visual-time hook does not match this executable");
-        g_framerate.gfx_visual_calc = hook(GFX_VISUAL_CALC, gfx_visual_calc);
-        if (!g_framerate.gfx_visual_calc) fatal("Could not install graphics visual-time hook");
+        if (gr32(EFFECT_CALC) != 0xd102c3ff)
+            fatal("Smooth motion: the effect clock hook does not match this executable");
+        g_framerate.effect_calc = hook(EFFECT_CALC, effect_calc);
+        if (!g_framerate.effect_calc) fatal("Could not install the effect clock hook");
+        LOG("framerate: each effect module advances by the game time since its own last calculation\n");
         /* Native setup runs per render, but its mixed actor phase is split at
            the stateful leaves rather than repeating gameplay on extra frames. */
         g_framerate.actor_render = g_settings.actor_render;
@@ -914,6 +1173,18 @@ void inkypaint_framerate_init(void) {
             if (!g_framerate.anim_advance) fatal("Could not install the animation advance hook");
             LOG("framerate: animations advance by the game time each frame shows\n");
         }
+        if (gr32(PARTICLE_ANIM) != 0xd10303ff || gr32(PARTICLE_ANIM + 0x90) != 0xb94a9268)
+            fatal("Smooth motion: the particle sequence hook does not match this executable");
+        g_framerate.particle_anim = hook(PARTICLE_ANIM, particle_anim);
+        if (!g_framerate.particle_anim) fatal("Could not install the particle sequence hook");
+        LOG("framerate: a particle sequence advances one frame for each simulation step, 60 a second\n");
+        if (UI2D_FRAME_ANIM < g_code_lo || UI2D_FRAME_ANIM >= g_code_hi || gr32(UI2D_FRAME_ANIM) != 0xd10343ff ||
+            gr32(UI2D_FRAME_ANIM + 0x3c) != 0xb9457e68 || gr32(UI2D_FRAME_ANIM + 0x934) != 0xb9057e68)
+            fatal("Smooth motion: the ui2d frame animation hook does not match this executable");
+        g_framerate.ui2d_frame_anim = hook(UI2D_FRAME_ANIM, ui2d_frame_anim);
+        if (!g_framerate.ui2d_frame_anim) fatal("Could not install the ui2d frame animation hook");
+        LOG("framerate: a ui2d layout animation advances by the simulation steps, 60 a second\n");
+        LOG("framerate: the jobs that run on every frame advance by that frame's real time\n");
     }
     for (u32 i = 0; i < sizeof executors / sizeof *executors; i++) {
         g_framerate.execute[i] = hook(executors[i], execute_job);
