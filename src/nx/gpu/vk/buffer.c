@@ -3881,7 +3881,8 @@ void vk_buf_frame(void) {
 void vk_buf_forget_all(void) {
     u32 i;
     vk_uma_forget_all();
-    for (i = 0; i < g_nvb; i++)
+    /* Entry zero is reserved, never initialized, and owns no allocation. */
+    for (i = 1; i < g_nvb; i++)
         if (g_vb[i].len) {
             drop_own(i);
             vb_free(i);

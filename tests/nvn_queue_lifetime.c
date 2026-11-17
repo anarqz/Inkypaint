@@ -22,6 +22,11 @@
 #include <time.h>
 
 static u8 memory[65536];
+static int batch_active;
+static int draw_batch(int action) {
+    if (action >= 0) batch_active = action;
+    return 1;
+}
 u8* g_mem = memory;
 Settings g_settings;
 int g_renderer_up;
@@ -105,6 +110,7 @@ static int pump(void) {
             done = fixture.jobs[i].poll(fixture.jobs[i].arg);
         else
             fixture.jobs[i].fn(fixture.jobs[i].arg);
+        assert(!batch_active); /* every job exit, including an unmet wait, closes its span */
         fixture.in_gpu = 0;
         if (!done) {
             blocked |= 1ull << fixture.jobs[i].lane;
@@ -136,10 +142,12 @@ int syncpt_wait(u32 id, u32 value, i64 timeout) {
     return 0;
 }
 static void stream_incr(u32 id) {
+    assert(!batch_active);
     assert(fixture.in_gpu && fixture.npending < 32);
     fixture.pending[fixture.npending++] = id;
 }
 static void stream_end(void) {
+    assert(!batch_active);
     assert(fixture.in_gpu);
     for (u32 i = 0; i < fixture.npending; i++) {
         if (!fixture.hold) {
@@ -174,6 +182,7 @@ static void present_buffer(u64 cpu, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl
     syncpt_incr(shown);
 }
 static const Renderer renderer = {.stream_incr = stream_incr,
+                                  .draw_batch = draw_batch,
                                   .stream_end = stream_end,
                                   .release_value = release_value,
                                   .present_buffer = present_buffer};
@@ -191,6 +200,7 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
     (void)size;
     assert(fixture.in_gpu && d);
     if (op == OP_SET_RT) {
+        assert(!batch_active);
         const NvnPSetRT* r = NVN_OBJ(const NvnPSetRT, payload);
         const NvnTexture* t = NVN_OBJ(const NvnTexture, r->color[0]);
         assert(r->count == 1 && t->magic == NVN_MAGIC('T', 'E', 'X', 0));
@@ -199,12 +209,14 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
         return 1;
     }
     if (op != OP_DRAW) return 0;
+    assert(batch_active);
     fixture.draws++;
     return 1;
 }
 int nvn_copy_record(u32 op, u64 payload, u32 size, i64 stride[2]) {
     (void)size;
     assert(op == OP_COPY_STRIDE);
+    assert(!batch_active);
     if (!stride[0] && !stride[1]) fixture.zero_strides++;
     stride[0] = (i64)gr64(payload);
     stride[1] = (i64)gr64(payload + 8);

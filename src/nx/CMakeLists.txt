@@ -34,6 +34,7 @@ function(snx_component name)
 endfunction()
 
 snx_component(core runtime/main.c runtime/maintenance.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/hints.c runtime/clock.c runtime/pause.c runtime/state.c runtime/state_fns.c runtime/state_file.c runtime/crash.c runtime/options.c runtime/deprecated_env.c
+              runtime/profile.c
               runtime/startup.c runtime/gdbstub.c runtime/present.c runtime/guest_jit.c runtime/guest_stats.c
               runtime/cheats.c runtime/nce/nce.c runtime/nce/nce_host.c runtime/nce/nce_net.c runtime/inkypaint_display.c runtime/inkypaint_mouselook.c runtime/inkypaint_presence.c runtime/inkypaint_launcher.c runtime/inkypaint_graphics.c runtime/inkypaint_heapscale.c runtime/inkypaint_framerate.c runtime/inkypaint_calltrace.c runtime/inkypaint_ui.c)
 target_link_libraries(snx_core PRIVATE snx_driver snx_lz4 snx_zstd snx_build_info)
@@ -235,6 +236,7 @@ if(SNX_IOS_AOT_ONLY)
             "$<TARGET_BUNDLE_DIR:scarletnx>/Frameworks/InkypaintGame.framework" VERBATIM)
 endif()
 list(TRANSFORM components PREPEND snx_)
+include("${PROJECT_SOURCE_DIR}/cmake/runtime_pgo.cmake")
 add_library(scarletnx-nx STATIC)
 set_target_properties(scarletnx-nx PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(scarletnx-nx PUBLIC snx_nx_flags ${components} snx_driver)
@@ -429,6 +431,16 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
         target_link_libraries(snx-test-vulkan PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,snx_jemalloc>")
     endif()
     add_test(NAME vulkan_headless COMMAND snx-test-vulkan -H)
+    add_test(NAME vulkan_uniform_batch COMMAND snx-test-vulkan -H --vk_descriptors_mode=0 --vk_record=1)
+    set_tests_properties(vulkan_uniform_batch PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_UNIFORM_BATCH_ONLY=1;SNX_UNIFORM_BATCH=1;SNX_SUBMIT_NS=1000000000"
+        PASS_REGULAR_EXPRESSION "PASS uniform draw batching"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_uniform_batch_splits COMMAND snx-test-vulkan -H --vk_descriptors_mode=0 --vk_record=1)
+    set_tests_properties(vulkan_uniform_batch_splits PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_UNIFORM_BATCH_ONLY=1;SNX_UNIFORM_BATCH=1;SNX_SUBMIT_NS=1;SNX_TEST_UNIFORM_FALLBACK=1"
+        PASS_REGULAR_EXPRESSION "PASS uniform draw batching"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_descriptor_pass_batch COMMAND snx-test-vulkan -H
         --vk_record=1 --pass_hoist=1 --vk_descriptors_mode=0)
     add_test(NAME vulkan_descriptor_pass_batch_control COMMAND snx-test-vulkan -H

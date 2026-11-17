@@ -132,6 +132,14 @@ the game's image read from that image.
   as lld's `CallGraphSort.cpp`) and writes their guest addresses. `module_llvm.c` gives each listed function a code
   section of its own (`SNX_LINK_HOT_TEXT` and its rank), and `link_elf.c` puts those sections first, in rank order.
   No instruction changes. ELF modules for this host only, and only when no object needs veneers.
+- `-r --ir_branch_counts=1 --layout FILE` adds atomic taken/fallthrough counters to the guest conditional branches
+  of the profile's hot functions. Each pair is a local ELF object named by guest PC and instruction word. The native
+  module ABI stays the same. `tools/profile_game.py GAME --branch-counts --branch-counts-start=30` reads only those
+  host objects from its child process, subtracts the first snapshot, and writes `branch-profile.txt` and its capture
+  metadata. Set the start after the measured scene has loaded. Recompile the same guest program with
+  `--ir_branch_counts=0 --ir_branch_profile=/path/to/branch-profile.txt` to apply the measured branch weights through
+  `ir_profile.c`. Keep the same layout for the control and weighted modules. Counters add overhead: qualify FPS only
+  after recompiling without them. Collection needs Linux, a native ELF module, and a directly launched child.
 - The generated code polls `CPU.poll` on backward branches inside a function and at the `D_` dispatch, as `codegen.c`'s C
   does, so a loop without SVCs gives its core to a waiting thread of higher priority. A backward branch's poll then
   leaves the function: it calls the function itself at the branch's target, which its entry and `D_` send to the

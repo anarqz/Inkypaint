@@ -5,6 +5,7 @@
    then the frontend's loop at the display's rate until the run ends, saving what outlives it */
 #include "nx/runtime/driver/driver.h"
 #include "nx/runtime/main.h"
+#include "nx/runtime/profile.h"
 #include "nx/loader/platform.h"
 #include "nx/runtime/maintenance.h"
 #include "nx/runtime/inkypaint_display.h"
@@ -859,6 +860,7 @@ static void frontend_loop(void) {
             __atomic_load_n(&g_frames, __ATOMIC_RELAXED));
     LOG("Exit.\n");
     snx_tracy_shutdown();
+    snx_runtime_profile_write();
     plat_exit_now(0);
 }
 

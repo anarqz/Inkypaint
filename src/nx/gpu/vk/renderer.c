@@ -378,6 +378,12 @@ static void frame_time_sample(u64 ns) {
     previous_draws = g_vk_drawn;
     previous_dispatches = g_vk_dispatches;
     previous_copies = g_vk_cb_copies;
+    if (g_vk_uniform_batch_draws)
+        LOG("vulkan: uniform batches: %llu captured draws, %llu groups, %llu requested ranges, "
+            "%llu source reads, %llu prepared bindings, %llu snapshot bytes\n",
+            (unsigned long long)g_vk_uniform_batch_draws, (unsigned long long)g_vk_uniform_batches,
+            (unsigned long long)g_vk_uniform_requests, (unsigned long long)g_vk_uniform_reads,
+            (unsigned long long)g_vk_uniform_hits, (unsigned long long)g_vk_uniform_snapshot_bytes);
     qsort(samples, count, sizeof *samples, frame_time_compare);
     LOG("vulkan: frame times: 600 frames in %.3f s: p50 %.3f ms, p95 %.3f ms, p99 %.3f ms, max %.3f ms\n",
         sum / 1e9, samples[299] / 1e6, samples[569] / 1e6, samples[593] / 1e6, samples[599] / 1e6);
@@ -1243,6 +1249,7 @@ const Renderer vk_renderer = {
     .start_failure = vk_start_failure,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .stream_run = vk_ww_stream,
+    .draw_batch = vk_render_uniform_batch,
     .mem_seen = vk_ww_seen,
     .ready = vk_frame_ready,
     .clear = vkr_clear,

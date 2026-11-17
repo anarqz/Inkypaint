@@ -61,6 +61,9 @@ typedef struct Renderer {
        before the submissions and wait ends so far (mem_may_have_changed), and from before those its own waits end,
        but not those a later submission makes meanwhile */
     void (*stream_run)(int on);
+    /* Optional bounded NVN draw spans: -1 queries availability, 1 precedes a
+       pure state/draw record, 0 closes the span before any observable effect. */
+    int (*draw_batch)(int action);
     /* the GPU thread is about to run a call or a job, with no lock held: what its next command waits for anyway (the
        GPU's work on the frame slot it records in next) is waited for here, not with the renderer's lock held.
        Optional */

@@ -766,6 +766,14 @@ static int make_program(const MakeArgs* a, int index) {
             goto done;
         }
         if (layout) llvm.layout = read_addresses(layout, 1, &llvm.layout_count);
+        llvm.branch_counts = index == a->primary && g_settings.ir_branch_counters;
+        if (llvm.branch_counts && (!llvm.layout_count || !program.npdm.is64)) {
+            snx_error("ir_branch_counts=1 needs an AArch64 program and a nonempty --layout profile");
+            free(kept);
+            free(units);
+            free((void*)llvm.layout);
+            goto done;
+        }
         {
             /* the user's cache folder, or a portable copy's: every game's recompile shares it */
             char* folder = snx_menu_dir(paths->repo, SNX_USER_CACHE);

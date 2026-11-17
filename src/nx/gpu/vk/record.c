@@ -219,7 +219,7 @@ typedef struct {
 } NewSetOne;
 typedef struct {
     NewSetOne one[REC_SET_BATCH];
-    VkWriteDescriptorSet w[REC_WRITE_BATCH];
+    struct RecWrite { u32 binding, element, count, type; } w[REC_WRITE_BATCH];
     u8* info;
     u64 info_len, info_cap;
     u32 nsets, nw, slot;
@@ -378,14 +378,14 @@ static void sets_flush(void) {
     int held = g_pass_set_batch && g_pass.on == 1;
     if (held) g_pass.on = 2;
     u64 hdr = REC_AL(sizeof(NewSetsHdr)), sets = REC_AL((u64)g_sb.nsets * sizeof(NewSetOne)),
-        wr = REC_AL((u64)g_sb.nw * sizeof(VkWriteDescriptorSet)), info = wr + g_sb.info_len;
+        wr = REC_AL((u64)g_sb.nw * sizeof(struct RecWrite)), info = wr + g_sb.info_len;
     NewSetsHdr* h = rec_push(new_sets_run, hdr + sets + info);
     u8* p = (u8*)h;
     h->sets = g_sb.nsets;
     h->writes = g_sb.nw;
     h->slot = g_sb.slot;
     memcpy(p + hdr, g_sb.one, g_sb.nsets * sizeof(NewSetOne));
-    memcpy(p + hdr + sets, g_sb.w, g_sb.nw * sizeof(VkWriteDescriptorSet));
+    memcpy(p + hdr + sets, g_sb.w, g_sb.nw * sizeof(struct RecWrite));
     memcpy(p + hdr + sets + wr, g_sb.info, g_sb.info_len);
     g_sb.nsets = g_sb.nw = 0;
     g_sb.info_len = 0;
@@ -2003,8 +2003,15 @@ static void new_sets_run(const void* p) {
     const NewSetsHdr* h = p;
     SNX_ZONE_V(z_sets, "descriptor update batch", h->sets);
     const NewSetOne* one = (const void*)((const u8*)p + REC_AL(sizeof *h));
-    VkWriteDescriptorSet* w = (VkWriteDescriptorSet*)((u8*)one + REC_AL(h->sets * sizeof *one));
-    u8* info = (u8*)w + REC_AL(h->writes * sizeof *w);
+    const struct RecWrite* packed = (const void*)((const u8*)one + REC_AL(h->sets * sizeof *one));
+    u8* info = (u8*)packed + REC_AL(h->writes * sizeof *packed);
+    VkWriteDescriptorSet w[REC_WRITE_BATCH];
+    /* The ring carries scalar metadata; the owning thread supplies handles. */
+    for (u32 j = 0; j < h->writes; j++) {
+        w[j] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstBinding = packed[j].binding, .dstArrayElement = packed[j].element,
+            .descriptorCount = packed[j].count, .descriptorType = packed[j].type};
+    }
     RecPools* pool = &g_rpools[h->slot];
     VkDescriptorSet made[REC_SET_BATCH];
     int all = 1;
@@ -2056,7 +2063,8 @@ static void sets_add(VkDescriptorSetLayout layout, u32 slot, u32 n, const VkWrit
     for (u32 i = 0; i < n; i++) {
         u64 s = write_info_size(&w[i]);
         snx_copy_small(g_sb.info + g_sb.info_len, write_info(&w[i]), s);
-        g_sb.w[g_sb.nw++] = w[i];
+        g_sb.w[g_sb.nw++] = (struct RecWrite){w[i].dstBinding, w[i].dstArrayElement,
+            w[i].descriptorCount, w[i].descriptorType};
         g_sb.info_len += REC_AL(s);
     }
     g_frame_sets[slot]++;

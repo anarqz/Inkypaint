@@ -5440,6 +5440,7 @@ static int check_uma_page_changes(void) {
 
 #include "vulkan_descriptor_bench.inc"
 #include "vulkan_descriptor_pass_batch.inc"
+#include "vulkan_uniform_batch.inc"
 #include "vulkan_pipeline_probe.inc"
 #include "vulkan_indexed_map_bench.inc"
 #include "vulkan_nvn_storage.inc"
@@ -6023,6 +6024,10 @@ static int run_headless(int argc, char** argv) {
     if (getenv("SNX_TEST_DESCRIPTOR_PASS_BATCH_ONLY")) {
         CHECK(!check_descriptor_pass_batch());
         CHECK(!g_vk_validation_messages);
+        return 0;
+    }
+    if (getenv("SNX_TEST_UNIFORM_BATCH_ONLY")) {
+        CHECK(!check_uniform_draw_batch());
         return 0;
     }
     if (getenv("SNX_TEST_PASS_BREAKS_ONLY")) { /* vulkan_pass_breaks.inc's checks alone */

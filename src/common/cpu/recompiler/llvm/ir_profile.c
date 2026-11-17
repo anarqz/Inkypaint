@@ -126,7 +126,34 @@ static const BranchProfile* branch_profile(void) {
     return atomic_load_explicit(&g_profile.published, memory_order_acquire);
 }
 
+/* A named local ELF object keeps the two counters discoverable without a new runtime ABI or an imported helper.
+   Different code units can contain the same guest branch. The collector sums those local objects by PC and word.
+   The atomic add counts concurrent guest threads too. Only a profiling build emits it. */
+static void count_branch(SnxIr* ir, LLVMValueRef branch, SnxU64 pc, SnxU32 word) {
+    char name[80];
+    snprintf(name, sizeof name, "snx_bp_v1_%llx_%08x", (unsigned long long)pc, (unsigned)word);
+    LLVMTypeRef type = LLVMArrayType(ir->t_i64, 2);
+    LLVMValueRef counts = LLVMGetNamedGlobal(ir->mod, name);
+    if (!counts) {
+        counts = LLVMAddGlobal(ir->mod, type, name);
+        LLVMSetLinkage(counts, LLVMInternalLinkage);
+        LLVMSetInitializer(counts, LLVMConstNull(type));
+        LLVMSetAlignment(counts, 8);
+    }
+    LLVMValueRef zero = ir_i32(ir, 0), one = ir_i32(ir, 1);
+    LLVMValueRef yes_index[] = {zero, zero}, no_index[] = {zero, one};
+    LLVMValueRef yes = LLVMConstInBoundsGEP2(type, counts, yes_index, 2);
+    LLVMValueRef no = LLVMConstInBoundsGEP2(type, counts, no_index, 2);
+    LLVMPositionBuilderBefore(ir->b, branch);
+    LLVMValueRef counter = LLVMBuildSelect(ir->b, LLVMGetCondition(branch), yes, no, "");
+    LLVMValueRef add = LLVMBuildAtomicRMW(ir->b, LLVMAtomicRMWBinOpAdd, counter, ir_i64(ir, 1),
+                                         LLVMAtomicOrderingMonotonic, 0);
+    LLVMSetAlignment(add, 8);
+    LLVMPositionBuilderAtEnd(ir->b, LLVMGetInstructionParent(branch));
+}
+
 void ir_profile_branch(SnxIr* ir, LLVMValueRef branch, SnxU64 pc, SnxU32 word) {
+    if (ir->count_branches) count_branch(ir, branch, pc, word);
     const BranchProfile* profile = branch_profile();
     if (!profile) return;
     size_t lo = 0, hi = profile->count;

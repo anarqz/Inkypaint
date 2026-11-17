@@ -214,6 +214,7 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
     order = callees_first(q->codegen, u->first, u->last);
     for (size_t k = u->first; k < u->last; ++k) {
         i = order ? order[k - u->first] : k;
+        ir->count_branches = q->build->branch_counts && q->rank && q->rank[i] != NO_RANK;
         snx_ir_emit(ir, q->codegen, &q->codegen->functions[i]);
         if (q->rank && q->rank[i] != NO_RANK) {
             char section[sizeof(SNX_LINK_HOT_TEXT) + 24];
@@ -829,6 +830,14 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     memset(&q, 0, sizeof(q));
     memset(&linked, 0, sizeof(linked));
     if (!loaded->module_count) return snx_error("no modules to generate");
+    if (build->branch_counts) {
+#if defined(_WIN32) || defined(__APPLE__)
+        return snx_error("branch counters need a host ELF module");
+#else
+        if (build->triple || !build->layout || !build->layout_count)
+            return snx_error("branch counters need a nonempty --layout profile for a host ELF module");
+#endif
+    }
     if (snx_ir_init(error, sizeof(error))) return snx_error("%s", error);
     if (options->jit_cache && build->triple) {
         snx_error("--jit-cache cannot go with --target %s: a JIT cache is this host's", build->triple);
@@ -885,6 +894,10 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
         if (elf && !options->quiet)
             printf("layout: %lu functions first, in the order of %lu addresses\n", (unsigned long)placed,
                    (unsigned long)build->layout_count);
+        if (build->branch_counts && !placed) {
+            snx_error("branch counters: no function matches the layout profile");
+            goto done;
+        }
     }
     if (build->unit_cache) {
         char llvm[128];

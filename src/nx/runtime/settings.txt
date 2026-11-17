@@ -1636,6 +1636,16 @@ setting IR branch profile
     help A file of branch counts, a line each: the branch's address and instruction word in hex, then how many times
     help it was taken and not taken. The recompiler gives LLVM those odds for each branch whose address and word
     help match. Empty: none. It applies to the next recompile, and to the JIT's next run
+setting IR branch counters
+    key ir_branch_counts
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    recompile
+    help 1 = instrument conditional branches in hot functions listed by --layout for profile collection.
+    help The instrumented host ELF module has atomic counters. Use profile_game.py --branch-counts to collect them.
+    help Recompile without counters for performance measurements. No runtime ABI change is needed
 setting GDB JIT symbols
     key gdb_jit
     int 0 1

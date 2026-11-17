@@ -168,6 +168,7 @@ typedef struct SnxIr {
     int windows;
     int promote; /* ir_promote_registers at this level (O1 and above): at O0 SROA and mem2reg leave its slots on
                     the stack */
+    unsigned count_branches : 1; /* diagnostic counters for guest conditional branches, host ELF AOT only */
     unsigned abi_contract : 1; /* the setting abi_contract: guest BL and BLR sites follow AAPCS64 (ir_promote.c) */
     const SnxIrFeatures* features;
     SnxIrStats stats;
@@ -283,7 +284,7 @@ int snx_ir_object(SnxIr* ir, char opt, unsigned char** data, size_t* size, char*
 /* What makes an object of a module besides its IR, LLVM, the target machine's triple, CPU and features, the -O letter
    and the tuning: new_ir's other target machine settings and what snx_ir_module_object does around LLVM's passes. The
    unit cache's key holds it (unit_cache.c), so a change there that changes the object of the same IR bumps it */
-#define SNX_IR_OBJECT_VERSION 6
+#define SNX_IR_OBJECT_VERSION 7
 /* The same for another module of the SnxIr's context, made with its target and data layout (the A32 executor's
    blocks, common/cpu/arm/exec.c): verified, optimized and compiled with its target machine. The module stays the
    caller's */
@@ -418,14 +419,11 @@ LLVMValueRef ir_intrinsic(SnxIr* ir, const char* name, LLVMTypeRef type, LLVMVal
 /* memory effects of a declared function: none (pure), or only memory reached through its pointer arguments */
 void ir_pure(SnxIr* ir, LLVMValueRef function);
 void ir_argmem(SnxIr* ir, LLVMValueRef function);
-/* memory(none) alone: a call whose effect is invisible to this module but which must not be deleted, unlike
-   ir_pure's, whose willreturn lets LLVM remove it when its result goes unused (snx_fp_env) */
-void ir_no_memory(SnxIr* ir, LLVMValueRef function);
 /* a helper that takes c but touches none of its registers (X, SP, NZCV, V), only FPCR, FPSR or the exclusive
    monitor: ir_promote_registers needs the CPU structure to hold none of them around its calls */
 void ir_noregs(SnxIr* ir, LLVMValueRef function);
-/* a helper that is not given c and reaches no part of the CPU structure, only guest memory through M (DC ZVA's):
-   ir_promote_registers makes no site of its calls, as of a guest store */
+/* a helper that reaches no part of the CPU structure: a host environment check, or guest memory through M
+   (DC ZVA). ir_promote_registers makes no site of its calls */
 void ir_nocpu(SnxIr* ir, LLVMValueRef function);
 /* if (condition) { then() } else { otherwise() }: blocks positioned by the caller */
 LLVMBasicBlockRef ir_block(SnxIr* ir, const char* name);

@@ -333,9 +333,25 @@ static int wait_over(const NvnJob* j, u32 op, u64 pc, u32 size, NvnReplayWait* s
 
 /* Replay resumes at an unmet event or captured sync wait. Waiting submissions retain flattened command records;
    direct submissions keep CALL cursors so nested recordings do not repeat earlier draws. */
+static int batch_record(u32 op, u64 payload) {
+    switch (op) {
+        case OP_DRAW: case OP_DRAW_IDX: case OP_BIND_PROGRAM: case OP_BIND_VATTR:
+        case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_UBO: case OP_BIND_SSBO:
+        case OP_PUSH_CONSTANTS: case OP_PRIM_RESTART: case OP_VIEWPORTS: case OP_SCISSOR:
+        case OP_DEPTH_RANGE: case OP_SCISSORS: case OP_DEPTH_RANGES: case OP_VP_SWIZZLE:
+        case OP_STENCIL: case OP_BLEND_COLOR: case OP_POLY_OFFSET: case OP_RAST_DISCARD:
+        case OP_DEPTH_CLAMP: case OP_SAMPLE_MASK: case OP_PATCH_SIZE: case OP_SET_STATE:
+        case OP_LINE_WIDTH: case OP_PROVOKING: case OP_CONSERVATIVE: case OP_BIND_TEX1:
+            return 1;
+        case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
+            return !NVN_OBJ(const NvnPBindHandles, payload)->defer;
+        default: return 0; /* memory access, copies, dispatches, waits, fences and unknown records */
+    }
+}
 static int replay_records(NvnJob* j, NvnReplayQueue* q) {
     SNX_ZONE(z_replay, "nvn replay records");
     Replay replay_context = {.q = q, .submit_ticks = j->submit_ticks};
+    int batching = g_renderer->draw_batch && g_renderer->draw_batch(-1);
     while (j->handle < j->n) {
         if (!j->depth) {
             j->cursor[0].pc = j->cursor[0].piece = j->handles[j->handle];
@@ -356,12 +372,14 @@ static int replay_records(NvnJob* j, NvnReplayQueue* q) {
             if (op >= OP_COUNT_ || h.size < 8 || (h.size & 7))
                 fatal("nvn: invalid resumed record at %llx: op %u size %u after %u", (unsigned long long)pc, op, h.size,
                       j->cursor[level].previous);
+            if (batching) g_renderer->draw_batch(batch_record(op, pc + 8));
             if (op == OP_WAIT_EVENT || op == OP_WAIT_SYNC) {
                 effects(q);
                 if (!j->waiting && g_renderer->stream_end) g_renderer->stream_end();
                 NvnReplayWait sync;
                 if (!wait_over(j, op, pc, h.size, &sync)) {
                     j->waiting = 1;
+                    if (batching) g_renderer->draw_batch(0);
                     return 0;
                 }
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -401,6 +419,7 @@ static int replay_records(NvnJob* j, NvnReplayQueue* q) {
         }
         j->handle++;
     }
+    if (batching) g_renderer->draw_batch(0);
     return 1;
 }
 /* JOB_SETTLE's look. The GPU thread starts its pass again after any work that ran (gpu.c's run_pass), so it comes

@@ -7,6 +7,7 @@
 #include "common/utilities/common.h"
 #include "nx/runtime/ini.h"
 #include "nx/runtime/main.h"
+#include "nx/runtime/profile.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
@@ -465,6 +466,7 @@ void unattended_exit(u64 hash, int w, int h) {
     snx_save_before_exit();
     /* The same close as process_exit: it ends the frontend's open zone and lets the capture write. */
     snx_tracy_shutdown();
+    snx_runtime_profile_write();
     plat_exit_now(0);
 }
 

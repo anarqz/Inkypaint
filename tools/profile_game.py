@@ -434,7 +434,7 @@ def cgroup_memory_max(pid):
         return None
 
 
-def run_capture(command, out, environment, timeout, memory_limit=None):
+def run_capture(command, out, environment, timeout, memory_limit=None, branches=None):
     start = time.monotonic_ns()
     write_json(out / 'clock.json', {'start_ns': start})
     telemetry = None
@@ -453,6 +453,8 @@ def run_capture(command, out, environment, timeout, memory_limit=None):
             try:
                 while process.poll() is None:
                     now = time.monotonic_ns()
+                    if branches is not None:
+                        branches.poll(process.pid, (now - start) / 1e9)
                     # systemd-run moves itself into its scope before it execs the game: read until the limit shows
                     if memory_limit is not None and memory_max != str(memory_limit):
                         memory_max = cgroup_memory_max(process.pid) or memory_max
@@ -649,6 +651,8 @@ def analyze(out, start=0, end=math.inf, thread=None):
     report['gpu_windows'] = [{'frames': int(frames), 'passes_ms_per_frame': float(ms), 'untimed_passes': int(lost)}
         for frames, ms, lost in re.findall(r'GPU over (\d+) frames: ([0-9.]+) ms a frame in passes,.*?(\d+) passes untimed', text)]
     quality = []
+    if (out / 'manifest.json').is_file() and manifest.get('branch_counts', {}).get('enabled'):
+        quality.append('Guest branch counters are enabled; this capture does not qualify steady-state FPS.')
     if any(row['untimed_passes'] for row in report['gpu_windows']):
         quality.append('GPU reports contain untimed passes; their time totals are partial.')
     sampler = report['capture'].get('sampler', {})
@@ -704,6 +708,10 @@ def main(argv=None):
                         help="cap the game's memory at MB in a systemd user scope (MemoryMax), as on a machine with less "
                              'RAM; past it the kernel swaps or kills the game')
     parser.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
+    parser.add_argument('--branch-counts', action='store_true',
+                        help='collect an ir_branch_counts module for --ir_branch_profile; adds profiling overhead')
+    parser.add_argument('--branch-counts-start', type=float, default=30,
+                        help='start collecting branch count deltas this many seconds after launch (default: 30)')
     parser.add_argument('--start', type=float, default=0)
     parser.add_argument('--end', type=float, default=math.inf)
     parser.add_argument('--thread', help='CPU thread name substring or numeric TID for the report')
@@ -712,6 +720,10 @@ def main(argv=None):
         args.seconds = 60 if args.headless else 0
     if not math.isfinite(args.start) or args.start < 0 or math.isnan(args.end) or args.end <= args.start:
         parser.error('invalid analysis time window')
+    if not math.isfinite(args.branch_counts_start) or args.branch_counts_start < 0:
+        parser.error('--branch-counts-start must be nonnegative and finite')
+    if args.branch_counts and args.ram_limit is not None:
+        parser.error('--branch-counts needs a directly launched child, without --ram-limit')
     if args.analyze:
         analyze(args.analyze.resolve(), args.start, args.end, args.thread)
         print(args.analyze.resolve() / 'report.txt')
@@ -867,6 +879,7 @@ def main(argv=None):
                   'shared': str(shared_cache), 'driver_cache': str(driver_cache)},
         'asset_source': asset_source,
         'headless': args.headless,
+        'branch_counts': {'enabled': args.branch_counts, 'start_seconds': args.branch_counts_start},
         'constraints': {'vram_budget_mb': args.vram_budget, 'ram_limit_mb': args.ram_limit},
         'base_save': str(args.base_save) if args.base_save else None,
         'save_name': args.save_name if args.base_save and args.base_save.is_file() else None,
@@ -887,7 +900,13 @@ def main(argv=None):
     if args.renderdoc:
         print('Ctrl+Shift+F12 captures a GPU frame into ' + str(out / 'renderdoc'), flush=True)
     timeout = args.timeout if args.timeout is not None else 2 * args.seconds + 90 if args.seconds else None
-    status = run_capture(command, out, environment, timeout, memory_limit)
+    branches = None
+    if args.branch_counts:
+        from branch_counts import Capture
+        branches = Capture(module, out / 'branch-profile.txt', args.branch_counts_start, module_key)
+    status = run_capture(command, out, environment, timeout, memory_limit, branches)
+    if branches is not None:
+        branches.finish()
     write_json(out / 'capture.json', status)
     if memory_limit is not None and status['memory_max'] != str(memory_limit):
         print(f"the RAM limit did not take effect: the game's cgroup had memory.max {status['memory_max']}, not "

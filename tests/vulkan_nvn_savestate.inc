@@ -217,6 +217,15 @@ static int check_nvn_savestate(const char* shot) {
     put_rgba(rgba, 1, 0, 0);
     u64 first = nvn_clear(cmd, pool, 0, targets, rgba);
     CHECK(nvn_frame(queue, window, handles, first, shot) == red);
+    /* A restored state's block identities must not match the current process's
+       cached uploads, even when their saved numbers happen to coincide. */
+    for (u32 s = 0; s < DS_GFX_STAGES; s++)
+        for (u32 b = 0; b < 2; b++) {
+            g_nvn.replay.q[0].d.ds.inline_gen.bank[s][b] = ds_generation_next();
+            g_nvn.replay.q[0].d.scratch.inline_gen.bank[s][b] = ds_generation_next();
+        }
+    g_nvn.replay.q[0].d.ds.inline_gen.root = ds_generation_next();
+    g_nvn.replay.q[0].d.scratch.inline_gen.root = ds_generation_next();
     CHECK(!state_save(path, why, sizeof why));
     g_nvn.queue.clock = 0; /* from here as a process that started an hour later: on its own plat_ns */
 
@@ -242,6 +251,12 @@ static int check_nvn_savestate(const char* shot) {
     CHECK(!loaded);
     /* what the renderer built from the queue's draw state is keyed by generations this process hands out */
     for (u32 g = 0; g < DS_GENS; g++) CHECK(g_nvn.replay.q[0].d.ds.gen[g] > before);
+    CHECK(!g_nvn.replay.q[0].d.ds.inline_gen.root && !g_nvn.replay.q[0].d.scratch.inline_gen.root);
+    for (u32 s = 0; s < DS_GFX_STAGES; s++)
+        for (u32 b = 0; b < 2; b++) {
+            CHECK(!g_nvn.replay.q[0].d.ds.inline_gen.bank[s][b]);
+            CHECK(!g_nvn.replay.q[0].d.scratch.inline_gen.bank[s][b]);
+        }
     /* the pacer's clock goes on from the save, and the window's next texture comes at once: its last present's slot
        is behind that clock, not an hour ahead of the process's */
     CHECK(nvn_now() >= NVN_OBJ(const NvnWindow, window)->pace);

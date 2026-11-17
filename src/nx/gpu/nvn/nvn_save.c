@@ -454,6 +454,10 @@ void nvn_state_install(NvnStaged* s) {
             d->ds.gen[g] = ds_generation_next();
             d->scratch.gen[g] = ds_generation_next();
         }
+        /* Optional block versions belonged to the
+           saving process too. The fresh group version is the safe fallback. */
+        memset(&d->ds.inline_gen, 0, sizeof d->ds.inline_gen);
+        memset(&d->scratch.inline_gen, 0, sizeof d->scratch.inline_gen);
     }
     /* the running process's: its locks, and its loader, once it has taken the state's game's functions (a process
        that loads the state as the game starts hasn't) */

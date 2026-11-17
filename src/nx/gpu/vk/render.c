@@ -35,6 +35,8 @@
 #include "nx/gpu/vk/draw_texture_shader.h"
 #include "nx/gpu/vk/lookup_ways.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/draw_snapshot.h"
+#include "nx/gpu/vk/uniform_plan.h"
 #include "nx/gpu/vk/tess_passthrough.h"
 #include "nx/gpu/vk/varying_geometry.h"
 #include "nx/gpu/vk/quad_indices.h"
@@ -1896,6 +1898,7 @@ typedef struct {
     const u8* in; /* or the inline block staged, of generation gen */
     u64 gen;
 } CbEntry;
+static const u8* uniform_batch_identity(const DsState* ds, const u8* bytes);
 /* e holds a's bytes, sz of them at least, for this draw: checked as it is cached, and with adds, with no compute or
    graphics result added since (none can cover it, and only a write of its memory leaves the copy stale) */
 static int cb_kept(const CbEntry* e, u64 a, u32 sz, int adds, u32 epoch) {
@@ -1907,8 +1910,9 @@ static int cb_kept(const CbEntry* e, u64 a, u32 sz, int adds, u32 epoch) {
    generation holds: every graphics stage reads the same tables */
 static int root_get(const DsState* ds, u32 sz, VkBuffer* buf, u64* off) {
     static CbEntry e;
+    const u8* identity = uniform_batch_identity(ds, ds->inl.root);
     u64 gen = ds->inline_gen.root ? ds->inline_gen.root : ds->gen[DS_INLINE];
-    if (e.in == ds->inl.root && e.gen == gen && e.frame == vk_submit_number() && e.sz >= sz) {
+    if (e.in == identity && e.gen == gen && e.frame == vk_submit_number() && e.sz >= sz) {
         *buf = e.buf;
         *off = e.off;
         return 1;
@@ -1916,20 +1920,23 @@ static int root_get(const DsState* ds, u32 sz, VkBuffer* buf, u64* off) {
     u8* p = vk_stage(sz, vk_stage_align(), buf, off);
     if (!p) return 0;
     memcpy(p, ds->inl.root, sz);
-    e = (CbEntry){.frame = vk_submit_number(), .sz = sz, .buf = *buf, .off = *off, .in = ds->inl.root,
+    e = (CbEntry){.frame = vk_submit_number(), .sz = sz, .buf = *buf, .off = *off, .in = identity,
                   .gen = gen};
     return 1;
 }
+static int uniform_batch_get(const DsState* ds, u64 address, u32 size, VkBuffer* buf, u64* off);
 static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
     g_vk_cb_ranges++;
     g_vk_cb_bytes += sz;
     static CbEntry c[DS_GFX_STAGES][18];
     static CbEntry by_addr[1024];
     DsCbBlock in = ds_cb_inline(ds, stage, (u32)i);
+    if (!in.bytes && uniform_batch_get(ds, ds->bind.cb_addr[stage][i], sz, buf, off)) return 1;
     if (in.bytes) {
+        const u8* identity = uniform_batch_identity(ds, in.bytes);
         u64 gen = ds->inline_gen.bank[stage][ds->bind.cb_inline[stage][i] == DS_CB_BANK2];
         if (!gen) gen = ds->gen[DS_INLINE];
-        if (c[stage][i].in == in.bytes && c[stage][i].gen == gen &&
+        if (c[stage][i].in == identity && c[stage][i].gen == gen &&
             c[stage][i].frame == vk_submit_number() && c[stage][i].sz >= sz) {
             *buf = c[stage][i].buf;
             *off = c[stage][i].off;
@@ -1946,7 +1953,7 @@ static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u6
         g_stage_cost_ns[STAGE_COST_CB] += plat_ns() - t;
         g_stage_cost_bytes[STAGE_COST_CB] += sz;
         c[stage][i].a = 0;
-        c[stage][i].in = in.bytes;
+        c[stage][i].in = identity;
         c[stage][i].gen = gen;
         c[stage][i].frame = vk_submit_number();
         c[stage][i].sz = sz;
@@ -4147,9 +4154,186 @@ static int late_depth_supported(const DsState* ds, const DrawCall* dc, const Dra
     return viewport.minDepth == 0 && viewport.maxDepth == 1;
 }
 
+/* Bounded read-only draw spans. State records remain owned by the replay
+   thread under vk_lock; observable commands close the scope before execution. */
+#define UNIFORM_DRAWS 8
+static struct {
+    int active, flushing, initialized[UNIFORM_DRAWS];
+    u32 count, records;
+    struct { DsState state; DrawCall call; DrawOwner owner; const DsState* source; } draw[UNIFORM_DRAWS];
+    VkSh* shaders[3];
+    u64 target[9], target_size[9];
+    u32 targets;
+    VkUniformPlan plan;
+    VkBuffer buffer;
+    u64 base, frame, submit, writes, compute, graphics;
+    u32 epoch;
+    const DsState *current, *source;
+} g_uniform_batch;
+u64 g_vk_uniform_batch_draws, g_vk_uniform_batches, g_vk_uniform_reads, g_vk_uniform_hits;
+u64 g_vk_uniform_requests, g_vk_uniform_snapshot_bytes;
+static void render_draw(const DsState*, const DrawCall*, DrawOwner*, const DrawTexture*);
+static int uniform_version_holds(void) {
+    return g_uniform_batch.frame == vk_frame_id() && g_uniform_batch.submit == vk_submit_number() &&
+        g_uniform_batch.writes == gpu_mem_generation() && g_uniform_batch.epoch == vk_ww_epoch() &&
+        g_uniform_batch.compute == vk_compute_adds() && g_uniform_batch.graphics == vk_buf_adds();
+}
+static const u8* uniform_batch_identity(const DsState* ds, const u8* bytes) {
+    if (ds == g_uniform_batch.current)
+        return (const u8*)g_uniform_batch.source + (bytes - (const u8*)ds);
+    return bytes;
+}
+static int uniform_batch_get(const DsState* ds, u64 address, u32 size, VkBuffer* buf, u64* off) {
+    if (!g_uniform_batch.buffer || ds != g_uniform_batch.current || !uniform_version_holds() ||
+        (address & (vk_stage_align() - 1))) return 0;
+    const VkUniformPlan* p = &g_uniform_batch.plan;
+    u32 lo = 0, hi = p->count;
+    while (lo < hi) { u32 mid = lo + (hi - lo) / 2;
+        if (p->span[mid].address <= address) lo = mid + 1; else hi = mid;
+    }
+    if (lo) {
+        const VkUniformSpan* span = &p->span[lo - 1];
+        if (span->size && address >= span->address && address - span->address < span->size &&
+            size <= span->size - (address - span->address)) {
+            *buf = g_uniform_batch.buffer;
+            *off = g_uniform_batch.base + span->offset + address - span->address;
+            g_vk_uniform_hits++;
+            return 1;
+        }
+    }
+    return 0;
+}
+static int uniform_target_overlap(u64 address, u64 size) {
+    for (u32 i = 0; i < g_uniform_batch.targets; i++) {
+        u64 a = g_uniform_batch.target[i], n = g_uniform_batch.target_size[i];
+        if (!n) continue;
+        if (address < a ? size > a - address : address - a < n) return 1;
+    }
+    return 0;
+}
+static void uniform_prepare(void) {
+    VkUniformPlan* plan = &g_uniform_batch.plan;
+    memset(plan, 0, sizeof *plan);
+    u64 align = vk_stage_align();
+    for (u32 d = 0; d < g_uniform_batch.count; d++) {
+        const DsState* ds = &g_uniform_batch.draw[d].state;
+        for (u32 s = 0; s < 2; s++) {
+            const VkSh *shader = g_uniform_batch.shaders[s], *variant = s ? g_uniform_batch.shaders[2] : NULL;
+            int stage = s ? ST_FS : ST_VS;
+            u32 mask = (shader ? shader->si.cbuf_mask : 0) | (variant ? variant->si.cbuf_mask : 0);
+            for (u32 m = mask & 0x3ffff; m; m &= m - 1) {
+                u32 i = snx_ctz32(m);
+                if (ds_cb_inline(ds, stage, i).bytes) continue;
+                g_vk_uniform_requests++;
+                u32 bytes = shader && (shader->si.cbuf_mask >> i & 1) ? cb_range(ds, stage, shader, i) : 0;
+                u32 other = variant && (variant->si.cbuf_mask >> i & 1) ? cb_range(ds, stage, variant, i) : 0;
+                vk_uniform_plan_add(plan, ds->bind.cb_addr[stage][i], bytes > other ? bytes : other, align);
+            }
+        }
+    }
+    if (!plan->count) return;
+    g_uniform_batch.frame = vk_frame_id(); g_uniform_batch.submit = vk_submit_number();
+    g_uniform_batch.writes = gpu_mem_generation(); g_uniform_batch.epoch = vk_ww_epoch();
+    g_uniform_batch.compute = vk_compute_adds(); g_uniform_batch.graphics = vk_buf_adds();
+    const u8* source[VK_UNIFORM_SPANS];
+    u64 size = 0;
+    for (u32 i = 0; i < plan->count; i++) {
+        VkUniformSpan* span = &plan->span[i];
+        source[i] = !uniform_target_overlap(span->address, span->size) && gmem_quiet(span->address, span->size)
+                        ? gmem_host(span->address, span->size) : NULL;
+        if (!source[i]) { span->size = 0; continue; }
+        span->offset = size;
+        size += (span->size + align - 1) / align * align;
+    }
+    if (!size || !uniform_version_holds()) return;
+    VkBuffer buffer;
+    u64 offset;
+    u8* out = vk_stage_upload(size, align, &buffer, &offset);
+    if (!out) return;
+    u64 copied = 0, begin = plat_ns();
+    for (u32 i = 0; i < plan->count; i++) if (plan->span[i].size) {
+        memcpy(out + plan->span[i].offset, source[i], plan->span[i].size);
+        g_vk_uniform_reads++; g_vk_cb_copies++; g_vk_cb_copy_bytes += plan->span[i].size;
+        copied += plan->span[i].size;
+    }
+    g_stage_cost_ns[STAGE_COST_CB] += plat_ns() - begin;
+    g_stage_cost_bytes[STAGE_COST_CB] += copied;
+    if (!uniform_version_holds()) return;
+    g_uniform_batch.buffer = buffer; g_uniform_batch.base = offset;
+}
+static void uniform_flush(void) {
+    if (!g_uniform_batch.count) return;
+    g_uniform_batch.flushing = 1;
+    vk_frame_check();
+    if (g_uniform_batch.count > 1) { g_vk_uniform_batches++; uniform_prepare(); }
+    for (u32 i = 0; i < g_uniform_batch.count; i++) {
+        g_uniform_batch.current = &g_uniform_batch.draw[i].state;
+        g_uniform_batch.source = g_uniform_batch.draw[i].source;
+        vk_render_draw(g_uniform_batch.current, &g_uniform_batch.draw[i].call, &g_uniform_batch.draw[i].owner);
+    }
+    g_uniform_batch.current = g_uniform_batch.source = NULL;
+    g_uniform_batch.buffer = VK_NULL_HANDLE;
+    g_uniform_batch.count = 0; g_uniform_batch.flushing = 0;
+}
+int vk_render_uniform_batch(int action) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("SNX_UNIFORM_BATCH") && strcmp(getenv("SNX_UNIFORM_BATCH"), "0");
+    if (!enabled || action < 0) return enabled;
+    if (!action) {
+        if (g_uniform_batch.active) { uniform_flush(); g_uniform_batch.active = 0; vk_unlock(); }
+    } else {
+        if (!g_uniform_batch.active) { vk_lock(); g_uniform_batch.active = 1; g_uniform_batch.records = 0; }
+        if (++g_uniform_batch.records == 512) {
+            uniform_flush(); vk_unlock(); vk_lock(); g_uniform_batch.records = 0;
+        }
+    }
+    return enabled;
+}
+static int uniform_queue(const DsState* ds, const DrawCall* dc, const DrawOwner* owner) {
+    if (!g_uniform_batch.active || g_uniform_batch.flushing) return 0;
+    int eligible = !dc->mesh && !dc->indirect && !owner->pred && !owner->xfb_reload && !owner->xfb_started &&
+        g_rp.open && g_draw.sh.vs && !g_draw.sh.xfb_on && !g_draw.sh.tcs && !g_draw.sh.tes && !g_draw.sh.gs &&
+        ds->gen[DS_TARGETS] && g_targets.gen == ds->gen[DS_TARGETS] && g_targets.epoch == g_vk_surf_epoch &&
+        g_rp.n == g_targets.n && g_rp.zt == g_targets.zt &&
+        !memcmp(g_rp.rt, g_targets.rt, g_rp.n * sizeof g_rp.rt[0]) &&
+        ds->owner == g_draw.ch_id && ds->owner & 0x80000000u &&
+        g_draw.shader_generation == g_vk.shader_generation && g_draw.epoch == vk_ww_epoch();
+    for (u32 i = 0; i < sizeof g_draw_groups && eligible; i++)
+        if (g_draw.gen[g_draw_groups[i]] != ds->gen[g_draw_groups[i]]) eligible = 0;
+    VkSh* shaders[3] = {g_draw.sh.vs, g_draw.sh.fs0, g_draw.fs};
+    for (u32 i = 0; i < 3 && eligible; i++) if (shaders[i]) {
+        const ShaderInfo* si = &shaders[i]->si;
+        if (shaders[i]->cbr.n || si->gbuf_wmask || si->nimg || si->advanced_blend || si->late_depth) eligible = 0;
+    }
+    if (!eligible) { uniform_flush(); return 0; }
+    if (g_uniform_batch.count && (g_uniform_batch.draw[0].state.gen[DS_TARGETS] != ds->gen[DS_TARGETS] ||
+        g_uniform_batch.shaders[0] != shaders[0] || g_uniform_batch.shaders[1] != shaders[1] ||
+        g_uniform_batch.shaders[2] != shaders[2])) { uniform_flush(); return 0; }
+    if (!g_uniform_batch.count) {
+        memcpy(g_uniform_batch.shaders, shaders, sizeof shaders);
+        g_uniform_batch.targets = 0;
+        for (u32 i = 0; i < 9; i++) {
+            Surf* s = i == 8 ? g_rp.zt : i < g_rp.n ? g_rp.rt[i] : NULL;
+            if (s && s->gva) {
+                u32 n = g_uniform_batch.targets++;
+                g_uniform_batch.target[n] = s->gva; g_uniform_batch.target_size[n] = vk_surf_guest_size(s);
+            }
+        }
+    }
+    u32 at = g_uniform_batch.count++;
+    g_vk_uniform_snapshot_bytes += ds_snapshot(&g_uniform_batch.draw[at].state, ds, (1u << ST_VS) | (1u << ST_FS),
+                                               !g_uniform_batch.initialized[at]);
+    g_uniform_batch.initialized[at] = 1;
+    g_uniform_batch.draw[at].call = *dc; g_uniform_batch.draw[at].owner = *owner;
+    g_uniform_batch.draw[at].source = ds; g_vk_uniform_batch_draws++;
+    if (g_uniform_batch.count == UNIFORM_DRAWS) uniform_flush();
+    return 1;
+}
+
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
 void vk_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     SNX_ZONE(z, "draw");
+    if (uniform_queue(ds, dc, o)) return;
     int heaps = g_vk.has_descriptor_heaps;
     render_draw(ds, dc, o, NULL);
     g_vk.has_descriptor_heaps = heaps;
