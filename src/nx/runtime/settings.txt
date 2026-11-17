@@ -1742,6 +1742,14 @@ setting Hook families verified
     help every call: the function's own code runs on copies of the memory it writes, then the handler on the game's,
     help and the log names each call whose result, registers or bytes differ (docs/platforms/nx/hooks.md). Slow: for checking a
     help hook, never for playing. Empty: none
+setting UI aspect trace
+    key ui_aspect_trace
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help With Fill wide windows, log each vertex shader that draws into the final 16:9 image without the UI
+    help correction, one line for each new shader with its draw count at 1, 16, 256 and 4096 draws
 setting Shader corpus
     key shader_corpus
     text 1024

@@ -83,6 +83,26 @@ int inkypaint_display_ui_scale(uint64_t vertex_shader, float* x, float* y) {
     factors(x, y);
     return 1;
 }
+/* The ui_aspect_trace setting: the vertex programs that draw into the final 16:9 image and get no UI correction.
+   The present stretches their output to the window. Only the GPU thread calls this. */
+void inkypaint_display_trace(uint64_t vertex_shader) {
+    static struct {
+        u64 hash;
+        u32 draws;
+    } seen[256];
+    static u32 count;
+    if (!enabled || !g_settings.ui_aspect_trace) return;
+    u32 i = 0;
+    while (i < count && seen[i].hash != vertex_shader) i++;
+    if (i == count) {
+        if (count == 256) return;
+        seen[count++].hash = vertex_shader;
+    }
+    u32 n = ++seen[i].draws;
+    if (n == 1 || n == 16 || n == 256 || n == 4096)
+        LOG("display: vertex program %016llx draws to the final image without the UI correction (%u draws)\n",
+            (unsigned long long)vertex_shader, n);
+}
 static int adaptive_projection(u64 object) {
     /* The world camera uses a near plane below one. The temporary UI perspective camera uses near=1 and also
        renders intermediate textures: adapting it would move its contents relative to their masks. */
