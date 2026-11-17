@@ -1804,6 +1804,19 @@ if(NOT SNX_TOOLS_ONLY)
     snx_test_target(snx-test-vk-pipeline-parts 23)
     target_link_libraries(snx-test-vk-pipeline-parts PRIVATE snx_nx_flags)
     add_test(NAME vk_pipeline_parts COMMAND snx-test-vk-pipeline-parts)
+    add_executable(snx-test-vk-gpuprof-queries vk_gpuprof_queries.c)
+    snx_test_target(snx-test-vk-gpuprof-queries 23)
+    target_include_directories(snx-test-vk-gpuprof-queries PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(snx-test-vk-gpuprof-queries PRIVATE snx_nx_flags)
+    # Exercise allocation independently of the Tracy client, including in SNX_TRACY builds.
+    target_compile_options(snx-test-vk-gpuprof-queries PRIVATE -USNX_TRACY -ffunction-sections -fdata-sections
+        -Wno-unused-variable -Wno-string-concatenation)
+    if(APPLE)
+        target_link_options(snx-test-vk-gpuprof-queries PRIVATE -Wl,-dead_strip)
+    else()
+        target_link_options(snx-test-vk-gpuprof-queries PRIVATE -Wl,--gc-sections)
+    endif()
+    add_test(NAME vk_gpuprof_queries COMMAND snx-test-vk-gpuprof-queries)
     # the drivers known to break an extension or feature (gpu/vk/extension_bans.c), with no GPU: the table's errors,
     # each driver's versions at every bound's edge, the filter and the features asked for against stand-in devices,
     # the table the build carries, and vulkan_ban_ignore read from a .ini. With --devices it lists the lines that hold

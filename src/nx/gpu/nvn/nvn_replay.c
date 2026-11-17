@@ -25,6 +25,7 @@
 #include "nx/runtime/clock.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/runtime/platform/tracy.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -251,13 +252,27 @@ static void effects(NvnReplayQueue* q) {
     }
     st->nfx = 0;
 }
+#if defined(SNX_TRACY)
+/* The next fence's value, including effects not yet handed to the renderer. Evaluated only for an attached trace. */
+static u64 fence_trace_value(const NvnReplayQueue* q) {
+    u32 value = g_renderer->release_value ? g_renderer->release_value(q->syncpt) : syncpt_read(q->syncpt);
+    for (u32 i = 0; i < g_nvn.replay.nfx; i++)
+        if (g_nvn.replay.fx[i].kind == FX_FENCE) value++;
+    return (u64)q->syncpt << 32 | (u32)(value + 1);
+}
+#endif
 static void replay(void* ctx, u32 op, u64 payload, u32 size) {
     NvnReplayQueue* q = ((Replay*)ctx)->q;
     /* the CPU's texel reads and writes take effect when the CPU makes them, not after the submission: a read waited
        for the whole replay (3 ms a submission, 1.7 ms a read) */
     nvn_copy_early();
     switch (op) {
-        case OP_FENCE_SYNC: effect(FX_FENCE, 0, NULL, 0); break;
+        case OP_FENCE_SYNC: {
+            SNX_ZONE_V(z_fence, "nvn recorded fence reached", fence_trace_value(q));
+            SNX_ZONE_TEXT(z_fence, "%llu", (unsigned long long)fence_trace_value(q));
+            effect(FX_FENCE, 0, NULL, 0);
+            break;
+        }
         case OP_REPORT_COUNTER: {
             /* {counter, timestamp}, written in order with the stream, as the 3D engine's reports are (a render enable
                later in the same submission reads it, maxwell/engines.c): samples passed as the renderer counts the
@@ -319,6 +334,7 @@ static int wait_over(const NvnJob* j, u32 op, u64 pc, u32 size, NvnReplayWait* s
 /* Replay resumes at an unmet event or captured sync wait. Waiting submissions retain flattened command records;
    direct submissions keep CALL cursors so nested recordings do not repeat earlier draws. */
 static int replay_records(NvnJob* j, NvnReplayQueue* q) {
+    SNX_ZONE(z_replay, "nvn replay records");
     Replay replay_context = {.q = q, .submit_ticks = j->submit_ticks};
     while (j->handle < j->n) {
         if (!j->depth) {
@@ -444,7 +460,12 @@ static int run(void* arg) {
                 return 0;
             }
             break;
-        case JOB_FENCE: stream_incr(q->syncpt); break;
+        case JOB_FENCE: {
+            SNX_ZONE_V(z_fence, "nvn queue fence reached", fence_trace_value(q));
+            SNX_ZONE_TEXT(z_fence, "%llu", (unsigned long long)fence_trace_value(q));
+            stream_incr(q->syncpt);
+            break;
+        }
         case JOB_SETTLE:
             if (!settled()) return 0;
             stream_incr(g_nvn.replay.settled);

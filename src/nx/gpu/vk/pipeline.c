@@ -1646,7 +1646,7 @@ static VkPipeline lib_create(const PipeLib* l, int* hit) {
         cache = g_pcache;
         break;
     case VK_PART_FS:
-        gl.pNext = pipe_tail(&o, 0);
+        gl.pNext = pipe_tail(&o, 1);
         gi.flags |= feedback;
         gi.stageCount = o.nst - o.npr;
         gi.pStages = o.st + o.npr;

@@ -963,7 +963,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
     g_sub_ns = plat_ns();
     f->recording = 0;
     f->icb++;
-    SNX_ZONE_VALUE(z_submit, f->icb);
+    SNX_ZONE_VALUE(z_submit, g_gval);
     f->last = g_gval;
     g_rec_unsafe--;
     /* results of submissions the GPU has finished land now, so a later release doesn't find them pending */
@@ -986,10 +986,20 @@ void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore s
 }
 /* The upload command buffer runs first in its submission, so its copies need no rendering pass of the frame's command
    buffer to end. A pool is used by one thread at a time: its commands go through the recording thread's ring like the
-   frame's, and it is made from the frame's pool with the ring drained, as vk_cmd makes its command buffers */
+   frame's, and it is made from the frame's pool with the ring drained, as vk_cmd makes its command buffers.
+
+   Its begin and its first barrier go into the ring in front of a rendering pass that the recorder holds back (record.c's
+   pass hold, which is for the frame's commands): the upload commands after them go in front of the pass whenever it is
+   hoisted (vk_render_hoist), as a draw's buffers' first copies do once its textures went there (vk_render_surf_outside).
+   A begin held behind the pass came after those copies in the ring, so the recording thread recorded them into a command
+   buffer not yet begun, and the begin then started it over. NVIDIA's driver lost them: a buffer of its own (buffer.c
+   make_own) kept its new memory's zeros as long as its range held still, and its meshes were drawn as spikes. The
+   commands between the begin and the submit can change places when some are held and some hoisted: each writes memory
+   that no other one in this command buffer reads */
 VkCommandBuffer vk_cmd_upload(int gpu) {
     Frame* f = &g_fr[g_cur];
     vk_cmd(); /* the frame's command buffer recording too: every submit then takes this one with it */
+    int front = (!f->up || (gpu && f->up == 1)) && vk_rec_hoist(1); /* in front of a held pass, until the end */
     if (!f->up) {
         if (f->icb >= f->nup) { /* up to this submission's: the ones before it may have had none */
             vk_rec_sync();
@@ -1011,6 +1021,7 @@ VkCommandBuffer vk_cmd_upload(int gpu) {
                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
         f->up = 2;
     }
+    if (front) vk_rec_hoist(0);
     return f->ups[f->icb];
 }
 VkCommandBuffer vk_cmd_upload_recording(void) {

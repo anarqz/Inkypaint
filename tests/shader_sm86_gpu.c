@@ -313,6 +313,45 @@ static void float_program(Prog* p) {
     for (u32 k = 20; k < 26; k++) store(p, k, 28 + (k - 20) + (k == 25)); /* R28-R32, then R34 */
     epilogue(p);
 }
+
+/* Chained FTZ values and false/true predicates, including a destination that is also a source. The two halves
+   of the workgroup select opposite writes. No subnormal cases are exempted from the reference comparison. */
+static void ftz_predicated_program(Prog* p) {
+    p->outputs = p->approx_from = 4;
+    prologue(p);
+    emit(p, rr(0x002, 8, 255, 4));
+    for (u32 i = 0; i < 8; i++) {
+        Sm86Word w = ri(0x020, 8, 8, 0x3f000000, 255); /* FMUL.FTZ R8, R8, 0.5 */
+        f(&w, 80, 1, 1);
+        f(&w, 84, 3, 4);
+        emit(p, w);
+    }
+    Sm86Word w = ri(0x00c, 0, 2, 16, 255); /* ISETP.LT.U32.AND P0, PT, R2, 16, PT */
+    f(&w, 76, 3, 1);
+    f(&w, 81, 3, 0);
+    f(&w, 84, 3, 7);
+    f(&w, 87, 4, 7);
+    f(&w, 68, 4, 7);
+    emit(p, w);
+    emit(p, rr(0x002, 9, 255, 4));
+    w = ri(0x020, 9, 9, 0x40000000, 255); /* @P0 FMUL.FTZ R9, R9, 2 */
+    f(&w, 12, 3, 0);
+    f(&w, 80, 1, 1);
+    f(&w, 84, 3, 4);
+    emit(p, w);
+    emit(p, rr(0x002, 10, 255, 5));
+    w = rr(0x002, 10, 255, 4); /* @!P0 MOV R10, R4 */
+    f(&w, 12, 3, 0);
+    f(&w, 15, 1, 1);
+    emit(p, w);
+    emit(p, ri(0x002, 11, 255, 0x00400000, 255));
+    w = ri(0x020, 11, 11, 0x40000000, 255); /* FTZ must flush the newly written subnormal input */
+    f(&w, 80, 1, 1);
+    f(&w, 84, 3, 4);
+    emit(p, w);
+    for (u32 k = 0; k < p->outputs; k++) store(p, k, 8 + k);
+    epilogue(p);
+}
 /* control flow: a loop that BRA closes, a BSSY and BSYNC around an if, CS2R, shared memory through STS and LDS with
    a scaled offset, and an EXIT that some invocations take */
 static void flow_program(Prog* p) {
@@ -1539,6 +1578,7 @@ int main(void) {
     printf("device: %s\n", g.name);
     int ok = run_program(&g, "integer", integer_program);
     ok &= run_program(&g, "float", float_program);
+    ok &= run_program(&g, "ftz-predicated", ftz_predicated_program);
     ok &= run_program(&g, "flow", flow_program);
     ok &= run_program(&g, "wide", wide_program);
     ok &= run_program(&g, "stores", stores_program);

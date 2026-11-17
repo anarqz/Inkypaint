@@ -719,6 +719,9 @@ void rec_CmdSetBlendConstants(VkCommandBuffer cb, const float c[4]);
 /* data is host-order 32-bit words (every block the runtime pushes is), stored little-endian for the device */
 void rec_CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderStageFlags stages, u32 offset, u32 size,
                           const void* data);
+/* All recorded or immediate push-constant/push-data writes, including internal compute and partial writes.
+   A draw may reuse its cached values only while no other writer has changed this serial. */
+u64 vk_rec_push_writes(void);
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first, u32 n,
                                const VkDescriptorSet* sets, u32 ndyn, const u32* dyn);
 /* descriptor sets bound so far (rec_CmdBindDescriptorSets): one bound for any pipeline unbinds the descriptor buffers

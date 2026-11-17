@@ -3,6 +3,7 @@
 # Copyright 2026 the ScarletNX contributors
 """Check profile isolation, offline time windows, and symbols across map changes."""
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -19,6 +20,95 @@ class ProfileTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+
+    def test_runtime_identity_comes_from_binary_and_build_cache(self):
+        source = self.root / 'old-build/scarletnx'
+        source.parent.mkdir()
+        (source.parent / 'CMakeCache.txt').write_text('CMAKE_HOME_DIRECTORY:INTERNAL=/other/checkout\n')
+        snapshot = self.root / 'runtime'
+        build = 'ScarletNX mega-optimization e47cfbf-dirty, committed 2026-11-13 (clang 21.1.8, Linux x86_64)'
+        snapshot.write_bytes(b'\x7fELF\x00' + build.encode() + b'\x00')
+        info = profile.runtime_metadata(source, snapshot)
+        self.assertEqual(info['source'], str(source))
+        self.assertEqual(info['build'], build)
+        self.assertEqual(info['cmake_source_directory'], '/other/checkout')
+        self.assertEqual(info['sha256'], profile.sha256_file(snapshot))
+
+    def test_preflight_rejects_old_or_foreign_builds(self):
+        info = {'cmake_source_directory': str(profile.ROOT),
+                'build': 'ScarletNX branch e47cfbf-dirty, committed 2026-11-13 (clang, Linux)'}
+        with self.assertRaisesRegex(ValueError, 'binary build is e47cfbf'):
+            profile.validate_runtime(info, '2f1e4741042a50f1f4093a67e1da2c40c29e065d')
+        info['build'] = None
+        info['cmake_source_directory'] = '/another/checkout'
+        with self.assertRaisesRegex(ValueError, 'CMake source is'):
+            profile.validate_runtime(info, '2f1e4741')
+        profile.validate_runtime(info, '2f1e4741', allow_stale=True)
+
+    def test_automatic_build_selects_clang_and_cli_without_deploy(self):
+        build, out = self.root / 'build', self.root / 'capture'
+        out.mkdir()
+        commands = []
+        def run(command, **kwargs):
+            commands.append(command)
+            if '--build' in command:
+                build.mkdir()
+                (build / 'scarletnx').write_bytes(b'compiled')
+            return type('Result', (), {'returncode': 0})()
+        with patch.object(profile.shutil, 'which', side_effect=lambda name: '/tools/' + name), \
+                patch.object(profile.subprocess, 'run', side_effect=run):
+            self.assertEqual(profile.build_runtime(build, out, 3), build / 'scarletnx')
+        self.assertIn('-DCMAKE_C_COMPILER=/tools/clang', commands[0])
+        self.assertIn('-DCMAKE_CXX_COMPILER=/tools/clang++', commands[0])
+        self.assertIn('-DSNX_BUILD_GUI=OFF', commands[0])
+        self.assertIn('-DSNX_DEPLOY=OFF', commands[0])
+        self.assertIn('-DSNX_GLSLANG=/tools/glslangValidator', commands[0])
+        self.assertEqual(commands[1][-3:], ['scarletnx', '-j', '3'])
+
+    def test_automatic_build_rejects_foreign_cache_before_configure(self):
+        build = self.root / 'build'
+        build.mkdir()
+        (build / 'CMakeCache.txt').write_text('CMAKE_HOME_DIRECTORY:INTERNAL=/another/checkout\n')
+        with patch.object(profile.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'choose a new --build-dir'):
+                profile.build_runtime(build, self.root, 4)
+            run.assert_not_called()
+
+    def test_automatic_build_failure_reports_log_and_stops(self):
+        def fail(command, stdout, **kwargs):
+            stdout.write('a missing dependency\n')
+            return type('Result', (), {'returncode': 1})()
+        with patch.object(profile.shutil, 'which', side_effect=lambda name: '/tools/' + name), \
+                patch.object(profile.subprocess, 'run', side_effect=fail) as run:
+            with self.assertRaisesRegex(ValueError, 'missing dependency'):
+                profile.build_runtime(self.root / 'build', self.root, 4)
+            self.assertEqual(run.call_count, 1)
+
+    def test_default_launch_builds_and_records_the_runtime_snapshot(self):
+        game, build, out = self.root / 'game', self.root / 'build', self.root / 'capture'
+        game.mkdir()
+        build.mkdir()
+        (game / 'game_code.so').write_bytes(b'fixture')
+        runtime = build / 'scarletnx'
+        runtime.write_text(f'#!{sys.executable}\nprint("frames=1 hash=abcd", flush=True)\n')
+        runtime.chmod(0o755)
+        original = runtime.read_bytes()
+        def prepare(*args):
+            # A driver invoked during preparation can deploy a different runtime. The selected snapshot must survive.
+            runtime.write_text(f'#!{sys.executable}\nraise SystemExit(1)\n')
+            return game / 'game_code.so', None
+        with patch.object(profile, 'build_runtime', return_value=runtime) as make, \
+                patch.object(profile, 'resolve_game', side_effect=prepare):
+            self.assertEqual(profile.main([str(game), '--build-dir', str(build), '--build-jobs', '2',
+                '--cpu', 'off', '--seconds', '1', '--cache-dir', str(self.root / 'cache'), '--out', str(out)]), 0)
+        make.assert_called_once_with(build, out, 2)
+        preflight = json.loads((out / 'preflight.json').read_text())
+        manifest = json.loads((out / 'manifest.json').read_text())
+        self.assertTrue(preflight['automatic_build'])
+        self.assertEqual(manifest['runtime']['source'], str(runtime))
+        self.assertEqual(manifest['runtime_sha256'], profile.sha256_file(out / 'runtime'))
+        self.assertEqual(manifest['command'][0], str(out / 'runtime'))
+        self.assertEqual((out / 'runtime').read_bytes(), original)
 
     def test_stage_does_not_write_original_save_or_settings(self):
         source = self.root / 'original'
@@ -194,6 +284,39 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(any(s.startswith('--seconds=') for s in manifest['command']), mode == 'headless')
             if mode == 'windowed':
                 self.assertEqual(manifest['settings']['renderdoc'], str(out / 'renderdoc/frame'))
+                self.assertEqual(manifest['environment']['ENABLE_VULKAN_RENDERDOC_CAPTURE'], '1')
+                self.assertEqual(manifest['environment']['RENDERDOC_DEBUG_LOG_FILE'],
+                                 str(out / 'renderdoc/renderdoc.log'))
+
+    def test_vram_budget_and_ram_limit_reach_the_runtime(self):
+        game = self.root / 'game'
+        game.mkdir()
+        (game / 'game_code.so').write_bytes(b'fixture')
+        runtime = self.root / 'fake-runtime'
+        runtime.write_text(f'#!{sys.executable}\nprint("frames=1 hash=abcd", flush=True)\n')
+        runtime.chmod(0o755)
+        # a stand-in for systemd-run --scope: it execs the command after --, as the real one does after the scope
+        tools = self.root / 'bin'
+        tools.mkdir()
+        (tools / 'systemd-run').write_text(f'#!{sys.executable}\nimport os, sys\n'
+                                           'a = sys.argv[sys.argv.index("--") + 1:]\nos.execvp(a[0], a)\n')
+        (tools / 'systemd-run').chmod(0o755)
+        out = self.root / 'limited'
+        options = [str(game), '--runtime', str(runtime), '--cpu', 'off', '--headless', '--seconds', '1',
+                   '--cache-dir', str(self.root / 'cache'), '--out', str(out), '--vram-budget', '6144',
+                   '--ram-limit', '24000']
+        with patch.dict(os.environ, {'PATH': f'{tools}{os.pathsep}{os.environ["PATH"]}'}):
+            self.assertEqual(profile.main(options), 0)
+        manifest = json.loads((out / 'manifest.json').read_text())
+        self.assertEqual(manifest['settings']['vk_budget_mb'], '6144')
+        self.assertIn('--vk_budget_mb=6144', manifest['command'])
+        self.assertEqual(manifest['command'][:4], ['systemd-run', '--user', '--scope', '--quiet'])
+        self.assertIn(f'MemoryMax={24000 * 1024 * 1024}', manifest['command'])
+        self.assertEqual(manifest['constraints'], {'vram_budget_mb': 6144, 'ram_limit_mb': 24000})
+        self.assertIn('memory_max', json.loads((out / 'capture.json').read_text()))
+        for bad in (['--vram-budget', '0'], ['--ram-limit', '-1']):
+            with self.assertRaises(SystemExit):
+                profile.main(options[:-4] + bad)
 
     def test_renderdoc_missing_dependency_is_actionable(self):
         failed = type('Result', (), {'returncode': 1, 'stderr': 'OSError: librenderdoc.so: missing'})()

@@ -4,6 +4,7 @@
 """Launch a game directory without the launcher and keep an offline profile.
 
   python3 tools/profile_game.py /path/to/recompiled/GAME
+  python3 tools/profile_game.py GAME --cpu off --gpu-profile 0 --buffer-stats 0 --background-pipelines off --set pipeline_optimize=1
   python3 tools/profile_game.py /path/to/recompiled/GAME --renderdoc
   python3 tools/profile_game.py /path/to/recompiled/GAME --base-save /path/to/save.dat
   python3 tools/profile_game.py GAME --background-pipelines off --cache-from /path/to/previous/capture
@@ -18,10 +19,14 @@ finish and save the profile. There is no time limit unless --seconds or --timeou
 is supplied. --headless keeps unattended runs (60 seconds by default).
 With --renderdoc, Ctrl+Shift+F12 captures a GPU frame for inspecting broken
 meshes or shadows; the runtime must be able to load RenderDoc's library.
+Leave --renderdoc out of performance runs: its Vulkan layer adds overhead
+throughout the run, even when no frame is captured.
 
-Build first: cmake -S . -B build -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DSNX_BUILD_GUI=OFF -DSNX_DEPLOY=OFF
-             cmake --build build --target scarletnx -j4
-On NixOS, run these commands and this tool inside `nix develop`.
+The CLI is configured and built automatically from this checkout, with Clang,
+in build/profile-cli (four build jobs). On NixOS, run this tool inside `nix develop`.
+--build-dir and --build-jobs change the build location and concurrency. --runtime
+uses an existing binary instead; its build identity and CMake source are checked.
+--allow-stale-runtime permits an intentionally different build for comparison.
 
 Accepts a recompiled directory (including a parent with exactly one game), or
 an extracted directory with exefs/main (or ExeFS/main). It reuses a local compiled
@@ -30,7 +35,7 @@ driver recompiles it. A partial extraction without main.npdm needs such a match.
 The supplied RomFS is used when complete. Missing files from an interrupted
 extraction can be supplied by the matched local game only after SHA-256 checks
 of every finished input file; .partial files are ignored for this check.
-The default runtime is build/scarletnx. Linux CPU sampling needs Clang; no perf
+Linux CPU sampling needs Clang; no perf
 permissions or extra Python packages are needed. --cpu off uses only runtime
 and OS counters. Output defaults to local/profiles/<timestamp>.
 
@@ -43,6 +48,9 @@ own application cache; a completed run updates a small index for the next run.
 --background-pipelines off avoids speculative warming and background optimized
 links. Required pipelines still compile; this option does not skip draws. GPU execution
 can be slower without optimized links; compare the same scene with warm caches.
+For steady-state FPS tests, keep optimized links enabled while disabling warming:
+--background-pipelines off --set pipeline_optimize=1. Allow optimization to finish
+before measuring; cold compilation and steady-state rendering are separate tests.
 --base-save replaces the session's initial saves with a copy of the given file
 (named save.dat in game, or --save-name), account save directory, or full save/
 tree containing user.<uid>/, device/, etc. The base is never written back.
@@ -127,6 +135,68 @@ def extracted_exefs(folder):
 def sha256_file(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def runtime_metadata(source, snapshot):
+    """Identify the actual binary separately from the checkout whose diff we save."""
+    data = snapshot.read_bytes()
+    build = re.search(rb'ScarletNX [^\x00\n]{1,100} [0-9a-f]{7,40}(?:-dirty)?, committed '
+                      rb'[0-9-]{10} \([^\x00\n)]{1,160}\)', data)
+    cache = source.parent / 'CMakeCache.txt'
+    home = re.search(r'^CMAKE_HOME_DIRECTORY:[^=]+=(.+)$', cache.read_text(), re.M) if cache.is_file() else None
+    return {'source': str(source), 'sha256': hashlib.sha256(data).hexdigest(),
+            'build': build[0].decode('utf-8', errors='replace') if build else None,
+            'cmake_source_directory': home[1] if home else None}
+
+
+def validate_runtime(info, revision, allow_stale=False):
+    problems = []
+    home = info['cmake_source_directory']
+    if home and Path(home).resolve() != ROOT:
+        problems.append('its CMake source is ' + home + ', not ' + str(ROOT))
+    commit = re.search(r' ([0-9a-f]{7,40})(?:-dirty)?, committed ', info['build'] or '')
+    if commit and revision and not revision.startswith(commit[1]):
+        problems.append('its binary build is ' + commit[1] + ', but this checkout is ' + revision[:8])
+    if problems and not allow_stale:
+        raise ValueError('Runtime preflight failed: ' + '; '.join(problems) +
+                         '. Omit --runtime to build this checkout automatically, or use '
+                         '--allow-stale-runtime for an intentional prebuilt comparison.')
+    for problem in problems:
+        print('Warning: allowing prebuilt runtime: ' + problem, flush=True)
+
+
+def build_runtime(build, out, jobs):
+    cache = build / 'CMakeCache.txt'
+    if cache.is_file():
+        home = re.search(r'^CMAKE_HOME_DIRECTORY:[^=]+=(.+)$', cache.read_text(), re.M)
+        if home and Path(home[1]).resolve() != ROOT:
+            raise ValueError(f'{build} was configured from {home[1]}; choose a new --build-dir for {ROOT}')
+    cmake, clang, clangxx = (shutil.which(name) for name in ('cmake', 'clang', 'clang++'))
+    if not all((cmake, clang, clangxx)):
+        raise ValueError('Automatic CLI builds need cmake, clang and clang++ on PATH. '
+                         'On NixOS run: nix develop -c python3 tools/profile_game.py GAME')
+    commands = [([cmake, '-S', str(ROOT), '-B', str(build),
+                  '-DCMAKE_C_COMPILER=' + clang, '-DCMAKE_CXX_COMPILER=' + clangxx,
+                  '-DCMAKE_BUILD_TYPE=RelWithDebInfo', '-DSNX_BUILD_GUI=OFF', '-DSNX_DEPLOY=OFF',
+                  '-DSNX_BUILD_TESTING=OFF'], out / 'runtime-configure.log'),
+                ([cmake, '--build', str(build), '--target', 'scarletnx', '-j', str(jobs)], out / 'runtime-build.log')]
+    # The pinned release executable needs a conventional ELF loader. Nix supplies a native glslang instead.
+    glslang = shutil.which('glslangValidator') or shutil.which('glslang')
+    if glslang:
+        commands[0][0].append('-DSNX_GLSLANG=' + glslang)
+    if not cache.exists() and shutil.which('ninja'):
+        commands[0][0].extend(['-G', 'Ninja'])
+    for command, logfile in commands:
+        print('Building CLI: ' + ' '.join(command) + '\nLog: ' + str(logfile), flush=True)
+        with logfile.open('w') as log:
+            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+        if result.returncode:
+            tail = '\n'.join(logfile.read_text(errors='replace').splitlines()[-20:])
+            raise ValueError(f'CLI build failed; see {logfile}\n{tail}')
+    runtime = build / 'scarletnx'
+    if not runtime.is_file():
+        raise ValueError(f'CLI build completed without producing {runtime}; see {out / "runtime-build.log"}')
+    return runtime
 
 
 def compiled_roots(folder):
@@ -355,7 +425,16 @@ def proc_snapshot(pid):
     return tasks
 
 
-def run_capture(command, out, environment, timeout):
+def cgroup_memory_max(pid):
+    """memory.max of the cgroup v2 that pid is in ('max' or a byte count), or None while it cannot be read."""
+    try:
+        path = next(line[3:] for line in Path(f'/proc/{pid}/cgroup').read_text().splitlines() if line.startswith('0::'))
+        return (Path('/sys/fs/cgroup' + path) / 'memory.max').read_text().strip()
+    except (OSError, StopIteration):
+        return None
+
+
+def run_capture(command, out, environment, timeout, memory_limit=None):
     start = time.monotonic_ns()
     write_json(out / 'clock.json', {'start_ns': start})
     telemetry = None
@@ -370,9 +449,13 @@ def run_capture(command, out, environment, timeout):
             process = subprocess.Popen(command, cwd=out, env=environment, stdout=log,
                                        stderr=subprocess.STDOUT, start_new_session=True)
             last_maps = None
+            memory_max = None
             try:
                 while process.poll() is None:
                     now = time.monotonic_ns()
+                    # systemd-run moves itself into its scope before it execs the game: read until the limit shows
+                    if memory_limit is not None and memory_max != str(memory_limit):
+                        memory_max = cgroup_memory_max(process.pid) or memory_max
                     sched.write(json.dumps([now, proc_snapshot(process.pid)]) + '\n')
                     try:
                         raw_maps = Path(f'/proc/{process.pid}/maps').read_text()
@@ -400,8 +483,11 @@ def run_capture(command, out, environment, timeout):
                     except subprocess.TimeoutExpired:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
-        return {'exit_code': process.returncode, 'timeout': expired, 'interrupted': interrupted,
-                'wall_seconds': (time.monotonic_ns() - start) / 1e9}
+        status = {'exit_code': process.returncode, 'timeout': expired, 'interrupted': interrupted,
+                  'wall_seconds': (time.monotonic_ns() - start) / 1e9}
+        if memory_limit is not None:
+            status['memory_max'] = memory_max
+        return status
     finally:
         if telemetry:
             telemetry.terminate()
@@ -590,7 +676,10 @@ def main(argv=None):
                                      allow_abbrev=False)
     parser.add_argument('game', nargs='?', type=Path)
     parser.add_argument('--analyze', type=Path, help='regenerate reports without launching a game')
-    parser.add_argument('--runtime', type=Path, default=ROOT / 'build/scarletnx')
+    parser.add_argument('--runtime', type=Path, help='use a prebuilt runtime instead of automatically building the CLI')
+    parser.add_argument('--build-dir', type=Path, default=ROOT / 'build/profile-cli', help='automatic CLI build directory')
+    parser.add_argument('--build-jobs', type=int, default=4, help='automatic CLI build jobs (default: 4)')
+    parser.add_argument('--allow-stale-runtime', action='store_true', help='allow --runtime from another checkout or commit')
     parser.add_argument('--out', type=Path)
     parser.add_argument('--headless', action='store_true', help='run without a game window (default: windowed)')
     parser.add_argument('--seconds', type=int, help='game time limit; 0 = unlimited (default: unlimited windowed, 60 headless)')
@@ -609,6 +698,11 @@ def main(argv=None):
     parser.add_argument('--interval-ms', type=float, default=1)
     parser.add_argument('--gpu-profile', type=int, choices=(0, 1, 2), default=1)
     parser.add_argument('--buffer-stats', type=int, choices=(0, 1), default=1)
+    parser.add_argument('--vram-budget', type=int, metavar='MB',
+                        help="keep the renderer's caches within MB of GPU memory (vk_budget_mb), as on a smaller GPU")
+    parser.add_argument('--ram-limit', type=int, metavar='MB',
+                        help="cap the game's memory at MB in a systemd user scope (MemoryMax), as on a machine with less "
+                             'RAM; past it the kernel swaps or kills the game')
     parser.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
     parser.add_argument('--start', type=float, default=0)
     parser.add_argument('--end', type=float, default=math.inf)
@@ -634,15 +728,45 @@ def main(argv=None):
             parser.error(f'base save does not exist: {args.base_save}')
     if args.save_name in ('', '.', '..') or '/' in args.save_name or '\\' in args.save_name:
         parser.error('--save-name must be a filename without path separators')
-    runtime = args.runtime.expanduser().resolve()
-    if not runtime.is_file():
-        parser.error(f'build the CLI runtime first: {runtime}')
+    if args.build_jobs < 1:
+        parser.error('--build-jobs must be positive')
+    if args.allow_stale_runtime and args.runtime is None:
+        parser.error('--allow-stale-runtime requires --runtime')
+    if args.vram_budget is not None and args.vram_budget < 1:
+        parser.error('--vram-budget must be positive')
+    if args.ram_limit is not None:
+        if args.ram_limit < 1:
+            parser.error('--ram-limit must be positive')
+        if not shutil.which('systemd-run'):
+            parser.error('--ram-limit needs systemd-run and a systemd user manager')
+    game_folder = args.game.expanduser().resolve()
+    if not game_folder.is_dir():
+        parser.error(f'game directory does not exist: {game_folder}')
     if args.renderdoc:
         ensure_renderdoc()
     if args.cold_cache and args.cache_from:
         parser.error('--cold-cache cannot be combined with --cache-from')
     out = (args.out or ROOT / 'local/profiles' / datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')).resolve()
     out.mkdir(parents=True, exist_ok=False)
+    if args.runtime is None:
+        runtime = build_runtime(args.build_dir.expanduser().resolve(), out, args.build_jobs)
+    else:
+        runtime = args.runtime.expanduser().resolve()
+    if not runtime.is_file() or not os.access(runtime, os.X_OK):
+        raise ValueError(f'the selected runtime is missing or not executable: {runtime}')
+    # Freeze the selected build before game preparation can invoke the driver or deploy any binaries.
+    saved_runtime = out / 'runtime'
+    shutil.copy2(runtime, saved_runtime)
+    runtime_info = runtime_metadata(runtime, saved_runtime)
+    revision = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+    write_json(out / 'preflight.json', {'runtime': runtime_info, 'revision': revision,
+                                     'automatic_build': args.runtime is None})
+    print('Runtime: ' + str(runtime), flush=True)
+    if runtime_info['build']:
+        print('Binary build: ' + runtime_info['build'], flush=True)
+    if runtime_info['cmake_source_directory']:
+        print('CMake source: ' + runtime_info['cmake_source_directory'], flush=True)
+    validate_runtime(runtime_info, revision, args.allow_stale_runtime)
     build = runtime.parent
     library = None
     if args.cpu == 'sample':
@@ -653,7 +777,7 @@ def main(argv=None):
         with (out / 'sampler-build.log').open('w') as log:
             subprocess.run([clang, '-std=c99', '-O2', '-shared', '-fPIC', str(ROOT / 'tools/cpu_sample.c'),
                             '-pthread', '-ldl', '-lrt', '-o', str(library)], check=True, stdout=log, stderr=subprocess.STDOUT)
-    module, raw_source = resolve_game(args.game.expanduser().resolve(), runtime, out)
+    module, raw_source = resolve_game(game_folder, runtime, out)
     asset_source = raw_asset_source(raw_source, module) if raw_source else None
     module_key = sha256_file(module)
     shared_cache = args.cache_dir.expanduser().resolve() / module_key
@@ -680,9 +804,7 @@ def main(argv=None):
             raise ValueError(f'the selected save state is missing: {source}')
         (game / 'states').mkdir()
         shutil.copy2(source, game / 'states' / source.name)
-    # Keep the exact runtime for later source/disassembly lookup. The original game module stays in place.
-    saved_runtime = out / 'runtime'
-    shutil.copy2(runtime, saved_runtime)
+    # The original game module stays in place; the runtime snapshot was made at preflight.
     shutil.copy2(__file__, out / 'profile_game.py')
     settings = {'seconds': str(args.seconds), 'log': '2', 'vk_gpu_profile': str(args.gpu_profile),
                 'vk_buffer_stats': str(args.buffer_stats), 'save_layout': 'game', 'shot': str(out / 'frame')}
@@ -702,6 +824,8 @@ def main(argv=None):
         settings['script'] = args.script
     if args.state:
         settings['state_load'] = '0:' + args.state
+    if args.vram_budget is not None:
+        settings['vk_budget_mb'] = str(args.vram_budget)
     for value in args.set:
         key, separator, val = value.partition('=')
         if not separator or not re.fullmatch(r'[a-z][a-z0-9_]*', key) or not val or key in ('game', 'headless', 'seconds', 'save_layout'):
@@ -711,6 +835,9 @@ def main(argv=None):
     # The CLI parser requires a positive --seconds; omitting it uses the runtime's unlimited default.
     command += [f'--{key}={value}' for key, value in settings.items() if key != 'seconds' or args.seconds > 0]
     environment = dict(os.environ)
+    if args.renderdoc:
+        environment['ENABLE_VULKAN_RENDERDOC_CAPTURE'] = '1'
+        environment['RENDERDOC_DEBUG_LOG_FILE'] = str(out / 'renderdoc/renderdoc.log')
     for kind in ('DATA', 'CONFIG', 'CACHE', 'STATE'):
         environment[f'XDG_{kind}_HOME'] = str(out / ('user-' + kind.lower()))
     driver_cache = (out / 'user-cache') if args.cold_cache else shared_cache / 'driver-cache'
@@ -724,7 +851,13 @@ def main(argv=None):
         environment.update(SNX_SAMPLE_PARENT_PID=str(os.getpid()), SNX_SAMPLE_PATH=str(out / 'samples.bin'),
             SNX_SAMPLE_CAPACITY='4096', SNX_SAMPLE_POLL_NS='2000000',
             SNX_SAMPLE_INTERVAL_NS=str(round(args.interval_ms * 1e6)))
-    revision = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+    memory_limit = args.ram_limit * 1024 * 1024 if args.ram_limit is not None else None
+    if memory_limit is not None:
+        # systemd-run --scope moves itself into the new scope and then execs the command, so the game keeps the PID
+        # that the sampling loop reads. The CPU sampler goes into the game through env, not into systemd-run.
+        preload = environment.pop('LD_PRELOAD', None)
+        command = (['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', f'MemoryMax={memory_limit}', '--'] +
+                   (['env', 'LD_PRELOAD=' + preload] if preload else []) + command)
     with (out / 'source.patch').open('w') as patch:
         subprocess.run(['git', '-C', str(ROOT), 'diff', 'HEAD', '--', 'src', 'tools', 'CMakeLists.txt'], stdout=patch, check=True)
     write_json(out / 'manifest.json', {'command': command, 'settings': settings, 'game_module': str(module),
@@ -734,13 +867,17 @@ def main(argv=None):
                   'shared': str(shared_cache), 'driver_cache': str(driver_cache)},
         'asset_source': asset_source,
         'headless': args.headless,
+        'constraints': {'vram_budget_mb': args.vram_budget, 'ram_limit_mb': args.ram_limit},
         'base_save': str(args.base_save) if args.base_save else None,
         'save_name': args.save_name if args.base_save and args.base_save.is_file() else None,
-        'runtime_sha256': hashlib.sha256(saved_runtime.read_bytes()).hexdigest(), 'revision': revision,
+        'runtime_sha256': runtime_info['sha256'], 'runtime': runtime_info, 'revision': revision,
+        'automatic_build': args.runtime is None,
         'platform': platform.platform(), 'python': sys.version, 'sampling': args.cpu,
         'interval_ms': args.interval_ms, 'ring_capacity': 4096,
         'environment': {key: environment[key] for key in ('LD_LIBRARY_PATH', 'VK_ICD_FILENAMES', 'VK_DRIVER_FILES',
-                       'VK_LAYER_PATH', 'VK_INSTANCE_LAYERS', '__GL_SHADER_DISK_CACHE',
+            'VK_ADD_IMPLICIT_LAYER_PATH', 'VK_IMPLICIT_LAYER_PATH', 'VK_LAYER_PATH', 'VK_INSTANCE_LAYERS',
+            'ENABLE_VULKAN_RENDERDOC_CAPTURE', 'RENDERDOC_DEBUG_LOG_FILE', 'XDG_DATA_DIRS',
+                       '__GL_SHADER_DISK_CACHE',
                        '__GL_SHADER_DISK_CACHE_PATH', 'XDG_CACHE_HOME') if key in environment},
         'limits': 'Flat CPU samples; no call stacks. Instrumentation changes timings. Global saves are not imported.'})
     duration = f'{args.seconds}s' if args.seconds else 'until the game exits'
@@ -750,8 +887,11 @@ def main(argv=None):
     if args.renderdoc:
         print('Ctrl+Shift+F12 captures a GPU frame into ' + str(out / 'renderdoc'), flush=True)
     timeout = args.timeout if args.timeout is not None else 2 * args.seconds + 90 if args.seconds else None
-    status = run_capture(command, out, environment, timeout)
+    status = run_capture(command, out, environment, timeout, memory_limit)
     write_json(out / 'capture.json', status)
+    if memory_limit is not None and status['memory_max'] != str(memory_limit):
+        print(f"the RAM limit did not take effect: the game's cgroup had memory.max {status['memory_max']}, not "
+              f'{memory_limit}; the user manager may not have the memory controller delegated', file=sys.stderr)
     if library:
         from profile_cpu import recover
         try:

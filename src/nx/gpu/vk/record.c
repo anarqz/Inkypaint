@@ -39,6 +39,7 @@ typedef struct {
 
 static u8* g_ring;
 static int g_rec = -1; /* recording on the thread: 1, at once: 0, not decided yet: -1 */
+static int g_pass_set_batch; /* opt-in experiment: fresh sets updated before the held pass */
 static VkCommandBuffer g_rec_cb;
 /* written by the producer: the end of what it has added, and the consumer: the end of what it has made */
 static u64 g_head;
@@ -65,6 +66,7 @@ static void rec_thread(void* arg) {
            a publish every 4 KiB kept it from sleeping at all: a host core spent on waiting (0.8 of one in Tears of
            the Kingdom, 0.26 with this) */
         if (head == tail) {
+            SNX_ZONE(z_idle, "vk recorder idle");
             pm_lock(&g_m);
             __atomic_store_n(&g_sleep, 1, __ATOMIC_SEQ_CST);
             while ((head = __atomic_load_n(&g_head, __ATOMIC_SEQ_CST)) == tail) pc_wait(&g_cv, &g_m, -1);
@@ -87,6 +89,8 @@ static void rec_thread(void* arg) {
 
 static int rec_enabled(void) {
     if (g_rec < 0) {
+        const char* batch = getenv("SNX_PASS_SET_BATCH");
+        g_pass_set_batch = batch && strcmp(batch, "0"); /* leave the normal path until FPS gains repeat */
         g_rec = g_settings.vulkan_recording_thread;
         if (g_rec) {
             g_ring = malloc(REC_CAP);
@@ -239,6 +243,9 @@ static int set_user(RecFn fn) {
 static void pass_flush(void) {
     u64 at;
     if (!g_pass.on) return;
+    /* A bind in the held block can name a fresh set still in the batch. Allocate
+       and update it before publishing any packet that can resolve its stand-in. */
+    if (g_pass_set_batch) sets_flush();
     g_pass.on = 0;
     g_pass.begin = 0;
     /* The held packets go into the ring in one copy when the whole block fits there without wrapping: a packet in buf
@@ -322,7 +329,11 @@ int vk_rec_hoist(int on) {
 }
 /* room for a packet of size bytes of arguments, filled in and then made known by rec_commit */
 static void* rec_push(RecFn fn, u64 size) {
-    if (g_sb.nsets && !g_sb_flushing && set_user(fn)) sets_flush(); /* the sets a command names come before it */
+    /* A held bind cannot run yet. Keep its fresh descriptor writes batched with
+       later draws, bounded by REC_SET_BATCH/REC_WRITE_BATCH and the held pass.
+       Hoisted or immediate binds must still flush before their first use. */
+    int held_bind = g_pass_set_batch && g_pass.on == 1 && fn == sets_run;
+    if (g_sb.nsets && !g_sb_flushing && set_user(fn) && !held_bind) sets_flush();
     if (g_pass.on == 1) {
         if (g_pass.len > PASS_HOLD) pass_flush(); /* the packets before are filled in: their callers are done */
         void* p = g_pass.on == 1 ? pass_push(fn, size) : NULL;
@@ -361,6 +372,11 @@ static void rec_commit(void) {
 static void sets_flush(void) {
     if (!g_sb.nsets || g_sb_flushing) return;
     g_sb_flushing = 1;
+    /* Only newly allocated sets are written here. They may be initialized ahead
+       of every held draw: no earlier recorded command references their handles.
+       Updating after a recorded bind would invalidate that command buffer. */
+    int held = g_pass_set_batch && g_pass.on == 1;
+    if (held) g_pass.on = 2;
     u64 hdr = REC_AL(sizeof(NewSetsHdr)), sets = REC_AL((u64)g_sb.nsets * sizeof(NewSetOne)),
         wr = REC_AL((u64)g_sb.nw * sizeof(VkWriteDescriptorSet)), info = wr + g_sb.info_len;
     NewSetsHdr* h = rec_push(new_sets_run, hdr + sets + info);
@@ -375,6 +391,7 @@ static void sets_flush(void) {
     g_sb.info_len = 0;
     g_sb_flushing = 0;
     rec_commit();
+    if (held) g_pass.on = 1;
 }
 
 void vk_rec_sync(void) {
@@ -385,9 +402,11 @@ void vk_rec_sync(void) {
        packet before this one is already recorded, and the packet after it is not part of what the caller asks for */
     u32 self = plat_tid();
     if (__atomic_load_n(&g_rec_tid, __ATOMIC_ACQUIRE) == self) return;
+    SNX_ZONE(z_sync, "vk recorder sync");
     sets_flush(); /* a held set must be recorded before the commands that wait for */
     vk_lock(); /* no command is added meanwhile. An open pass stays held: none of it is submitted before it ends */
     publish();
+    SNX_ZONE_VALUE(z_sync, g_pending - __atomic_load_n(&g_tail, __ATOMIC_ACQUIRE));
     while (__atomic_load_n(&g_tail, __ATOMIC_ACQUIRE) != g_pending) plat_yield();
     vk_unlock();
 }
@@ -477,6 +496,7 @@ static u64 g_gfx_queued;
 u64 vk_rec_gfx_queued(void) { return __atomic_load_n(&g_gfx_queued, __ATOMIC_ACQUIRE); }
 static void submit_run(const void* p) {
     const Submit* x = p;
+    SNX_ZONE_V(z_run, "graphics submit run", x->value);
     VkCommandBufferSubmitInfo c[2] = {{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = x->up},
                                       {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = x->cb}};
     if (x->up) VK_OK(vkEndCommandBuffer(x->up));
@@ -489,8 +509,16 @@ static void submit_run(const void* p) {
                         .signalSemaphoreInfoCount = x->ns,
                         .pSignalSemaphoreInfos = x->s};
     vk_wait_foreground();
-    vk_queue_lock(g_vk.gfx);
-    VkResult r = vkQueueSubmit2(g_vk.gfx, 1, &si, VK_NULL_HANDLE);
+    {
+        SNX_ZONE(z_lock, "graphics queue lock");
+        vk_queue_lock(g_vk.gfx);
+    }
+    VkResult r;
+    {
+        SNX_ZONE(z_api, "graphics driver submit");
+        SNX_ZONE_VALUE(z_api, g_vk.has_calibrated_qpc ? plat_ns() : plat_monotonic_ns());
+        r = vkQueueSubmit2(g_vk.gfx, 1, &si, VK_NULL_HANDLE);
+    }
     vk_queue_unlock(g_vk.gfx);
     if (r == VK_SUCCESS && x->timeline == vk_gfx_timeline())
         __atomic_store_n(&g_gfx_queued, x->value, __ATOMIC_RELEASE);
@@ -511,6 +539,7 @@ static void submit_run(const void* p) {
 }
 void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
                    const VkSemaphoreSubmitInfo* s, u32 ns) {
+    SNX_ZONE_V(z_enqueue, "graphics submit enqueue", s[0].value);
     Submit x = {.up = up, .cb = cb, .nw = nw, .ns = ns, .timeline = s[0].semaphore, .value = s[0].value};
     snx_copy_small(x.w, w, nw * sizeof *w);
     snx_copy_small(x.s, s, ns * sizeof *s);
@@ -1135,6 +1164,8 @@ typedef struct {
     VkShaderStageFlags stages;
     u32 offset, size;
 } PushArgs;
+static u64 g_push_writes;
+u64 vk_rec_push_writes(void) { return __atomic_load_n(&g_push_writes, __ATOMIC_RELAXED); }
 static void push_run(const void* p) {
     const PushArgs* x = p;
     vkCmdPushConstants(x->cb, x->layout, x->stages, x->offset, x->size, (const u8*)p + REC_AL(sizeof *x));
@@ -1145,6 +1176,7 @@ void rec_CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderS
         rec_CmdPushDataEXT(cb, offset, size, data);
         return;
     }
+    __atomic_add_fetch(&g_push_writes, 1, __ATOMIC_RELAXED);
     vk_descriptor_heaps_invalidate();
     /* the device reads push constants as it reads memory, little-endian: a big-endian host swaps the words */
     if (!rec_on(cb)) {
@@ -1175,6 +1207,7 @@ static void heap_push_run(const void* p) {
     vkCmdPushDataEXT(x->cb, &info);
 }
 void rec_CmdPushDataEXT(VkCommandBuffer cb, u32 offset, u32 size, const void* data) {
+    __atomic_add_fetch(&g_push_writes, 1, __ATOMIC_RELAXED);
     vk_descriptors_invalidate();
     if (!rec_on(cb)) {
         u32 le[64];
@@ -1968,6 +2001,7 @@ static const void* write_info(const VkWriteDescriptorSet* w) {
 /* the recording thread's side: every held set of the packet is allocated, then one update carries all their writes */
 static void new_sets_run(const void* p) {
     const NewSetsHdr* h = p;
+    SNX_ZONE_V(z_sets, "descriptor update batch", h->sets);
     const NewSetOne* one = (const void*)((const u8*)p + REC_AL(sizeof *h));
     VkWriteDescriptorSet* w = (VkWriteDescriptorSet*)((u8*)one + REC_AL(h->sets * sizeof *one));
     u8* info = (u8*)w + REC_AL(h->writes * sizeof *w);

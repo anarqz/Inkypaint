@@ -1440,6 +1440,7 @@ static int tex_memo_unpended(TexMemo* m, u64 tic_at, u64 tsc_at, u64 adds) {
     return 1;
 }
 static void tex_resolve(const DsState* ds, u32 handle, TexRes* x) {
+    SNX_ZONE(z_resolve, "texture resolve");
     const DsBindings* b = &ds->bind;
     if (b->smp_mode) {
         /* samplers are taken by the handle's sampler index. Ryujinx reads this register as the sampler index mode,
@@ -1696,6 +1697,7 @@ static void rt_int_targets(const DsTargets* tg, u32* rm, u32* rs) {
    the variant they and the targets (rt_int, rt_sint) key. last_out: the generic outputs the stage before rasterization
    writes */
 static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out, u32 rt_int, u32 rt_sint, FsKey* fk) {
+    SNX_ZONE(z_key, "fragment texture key");
     u32 nd = 0;
     *fk = (FsKey){.rm = rt_int, .rs = rt_sint, .unfed = s0->si.in_mask & ~last_out};
     int nt = s0->si.ntex > SH_MAXTEX ? SH_MAXTEX : s0->si.ntex;
@@ -1905,7 +1907,8 @@ static int cb_kept(const CbEntry* e, u64 a, u32 sz, int adds, u32 epoch) {
    generation holds: every graphics stage reads the same tables */
 static int root_get(const DsState* ds, u32 sz, VkBuffer* buf, u64* off) {
     static CbEntry e;
-    if (e.in == ds->inl.root && e.gen == ds->gen[DS_INLINE] && e.frame == vk_submit_number() && e.sz >= sz) {
+    u64 gen = ds->inline_gen.root ? ds->inline_gen.root : ds->gen[DS_INLINE];
+    if (e.in == ds->inl.root && e.gen == gen && e.frame == vk_submit_number() && e.sz >= sz) {
         *buf = e.buf;
         *off = e.off;
         return 1;
@@ -1914,7 +1917,7 @@ static int root_get(const DsState* ds, u32 sz, VkBuffer* buf, u64* off) {
     if (!p) return 0;
     memcpy(p, ds->inl.root, sz);
     e = (CbEntry){.frame = vk_submit_number(), .sz = sz, .buf = *buf, .off = *off, .in = ds->inl.root,
-                  .gen = ds->gen[DS_INLINE]};
+                  .gen = gen};
     return 1;
 }
 static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u64* off) {
@@ -1924,7 +1927,9 @@ static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u6
     static CbEntry by_addr[1024];
     DsCbBlock in = ds_cb_inline(ds, stage, (u32)i);
     if (in.bytes) {
-        if (c[stage][i].in == in.bytes && c[stage][i].gen == ds->gen[DS_INLINE] &&
+        u64 gen = ds->inline_gen.bank[stage][ds->bind.cb_inline[stage][i] == DS_CB_BANK2];
+        if (!gen) gen = ds->gen[DS_INLINE];
+        if (c[stage][i].in == in.bytes && c[stage][i].gen == gen &&
             c[stage][i].frame == vk_submit_number() && c[stage][i].sz >= sz) {
             *buf = c[stage][i].buf;
             *off = c[stage][i].off;
@@ -1942,7 +1947,7 @@ static int cb_get(const DsState* ds, int stage, int i, u32 sz, VkBuffer* buf, u6
         g_stage_cost_bytes[STAGE_COST_CB] += sz;
         c[stage][i].a = 0;
         c[stage][i].in = in.bytes;
-        c[stage][i].gen = ds->gen[DS_INLINE];
+        c[stage][i].gen = gen;
         c[stage][i].frame = vk_submit_number();
         c[stage][i].sz = sz;
         c[stage][i].buf = *buf;
@@ -2539,9 +2544,10 @@ typedef struct {
     VkDescriptorSet set;
 } DescSetEntry;
 static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites* d) {
+    SNX_ZONE(z_descriptor, "descriptor cache");
     /* Two ways share one cache line on 64-bit hosts. A collision need not discard a live descriptor set.
        Both ways remain scoped to the frame whose pools and resources keep the sets alive. */
-    static DescSetEntry cache[1u << 14][2];
+    static DescSetEntry cache[1u << 14][2] __attribute__((aligned(64)));
     /* Two indexed image arrays and otherwise at most one element per write. Serialize only initialized fields,
        then hash them with the SIMD dispatcher instead of two serial multiply chains for every descriptor. */
     u64 key[VK_DESCRIPTOR_KEY_WORDS(SNX_VKB_END, SNX_VKB_END + 2 * SNX_TEX_ARRAY)];
@@ -2960,6 +2966,7 @@ static struct {
     /* the push constants and vertex buffers the command buffer holds: a draw of the same state sends them again only
        when they differ. Consecutive draws of a mesh keep both, and each was a driver call a draw */
     float pc[32];
+    u64 push_writes;
     u32 pc_size, nvb;
     VkBuffer vb[33];
     VkDeviceSize vbo[33], vbs[33], vbst[33];
@@ -5392,10 +5399,11 @@ retry:
         pc[23] = viewport[0].height;
     }
     u32 pcs = g_vk.has_descriptor_heaps && capture ? (u32)sizeof pc : (varying ? 24u : 20u) * (u32)sizeof pc[0];
-    if (fresh || g_dyn.pc_size != pcs || memcmp(g_dyn.pc, pc, pcs)) {
+    if (fresh || g_dyn.push_writes != vk_rec_push_writes() || g_dyn.pc_size != pcs || memcmp(g_dyn.pc, pc, pcs)) {
         memcpy(g_dyn.pc, pc, pcs);
         g_dyn.pc_size = pcs;
         rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, pcs, pc);
+        g_dyn.push_writes = vk_rec_push_writes();
     }
     SNX_ZONE_END(z_state);
     if (texture) {

@@ -349,6 +349,41 @@ static void vkr_before_syncwait(void) {
 }
 static void vkr_stream_incr(u32 id) { vk_release_incr(id); }
 
+static int frame_time_compare(const void* a, const void* b) {
+    u64 x = *(const u64*)a, y = *(const u64*)b;
+    return x > y ? 1 : x < y ? -1 : 0;
+}
+/* Debug logs keep bounded windows of actual present intervals, without GPU timestamps or per-frame file writes. */
+static void frame_time_sample(u64 ns) {
+    static u64 samples[600], sum;
+    static u64 previous_cpu, previous_draws, previous_dispatches, previous_copies;
+    static u32 count;
+    samples[count++] = ns;
+    sum += ns;
+    if (count != 600) return;
+    /* Read once per window: CPU time and work share the same two present boundaries, without sampling skew. */
+    SnxU64 cpu = 0, clock = snx_thread_clock();
+    if (clock) {
+        if (!snx_thread_cpu_ns(clock, &cpu) && previous_cpu && cpu >= previous_cpu) {
+            u64 used = cpu - previous_cpu, draws = g_vk_drawn - previous_draws;
+            LOG("vulkan: render CPU: 600 presents, %llu draws, %llu dispatches, %llu constant copies, "
+                "%.3f ms CPU, %.3f ms/present, %.3f us/draw\n",
+                (unsigned long long)draws, (unsigned long long)(g_vk_dispatches - previous_dispatches),
+                (unsigned long long)(g_vk_cb_copies - previous_copies), used / 1e6, used / 6e8,
+                draws ? (double)used / (1000.0 * draws) : 0.0);
+        }
+        snx_thread_clock_close(clock);
+    }
+    previous_cpu = cpu;
+    previous_draws = g_vk_drawn;
+    previous_dispatches = g_vk_dispatches;
+    previous_copies = g_vk_cb_copies;
+    qsort(samples, count, sizeof *samples, frame_time_compare);
+    LOG("vulkan: frame times: 600 frames in %.3f s: p50 %.3f ms, p95 %.3f ms, p99 %.3f ms, max %.3f ms\n",
+        sum / 1e9, samples[299] / 1e6, samples[569] / 1e6, samples[593] / 1e6, samples[599] / 1e6);
+    sum = count = 0;
+}
+
 /* ------------------------------------------------------------ presenting */
 /* the frame from memory when no render target holds it (the game drew it on the CPU, or a video frame): staged as it
    is, deswizzled and converted on the GPU (vk/blocklinear.c, vk/texconv.c) */
@@ -618,6 +653,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
         for (u32 k = 0; k < VK_WAIT_N; k++) is[12 + k] = g_vk_wait_ns[k];
         if (last_present_ns) {
             u64 d = now_ns - last_present_ns;
+            if (g_settings.log_level >= 2) frame_time_sample(d);
             SNX_PLOT("frame ms", (double)d / 1e6);
 #if defined(SNX_TRACY)
             gpu_memory_plots();

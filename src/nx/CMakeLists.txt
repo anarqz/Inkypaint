@@ -429,6 +429,18 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
         target_link_libraries(snx-test-vulkan PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,snx_jemalloc>")
     endif()
     add_test(NAME vulkan_headless COMMAND snx-test-vulkan -H)
+    add_test(NAME vulkan_descriptor_pass_batch COMMAND snx-test-vulkan -H
+        --vk_record=1 --pass_hoist=1 --vk_descriptors_mode=0)
+    add_test(NAME vulkan_descriptor_pass_batch_control COMMAND snx-test-vulkan -H
+        --vk_record=1 --pass_hoist=1 --vk_descriptors_mode=0)
+    set_tests_properties(vulkan_descriptor_pass_batch PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_DESCRIPTOR_PASS_BATCH_ONLY=1;SNX_PASS_SET_BATCH=1"
+        PASS_REGULAR_EXPRESSION "PASS descriptor pass batching"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    set_tests_properties(vulkan_descriptor_pass_batch_control PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_DESCRIPTOR_PASS_BATCH_ONLY=1;SNX_PASS_SET_BATCH=0"
+        PASS_REGULAR_EXPRESSION "PASS descriptor pass batching"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_headless_no_pipeline_background COMMAND snx-test-vulkan -H
         --pipeline_libraries=1 --pipeline_warm=0 --pipeline_optimize=0 --vk_descriptors_mode=0)
     add_test(NAME vulkan_pipeline_background_direct COMMAND snx-test-vulkan -H
