@@ -166,6 +166,17 @@ static struct {
 /* why keep_new turned a writable binding away (temporary diagnosis of the writeback cost) */
 enum { KF_NONE, KF_TRAPS_OFF, KF_UMA, KF_EMPTY, KF_UNALIGNED, KF_NOT_CONTIG, KF_CPU_READ, KF_N };
 static u64 g_keep_fail[KF_N];
+#define KEEP_CPU_PRESENTS 1200 /* as long as compute.c's storage buffers stay off the GPU once the CPU read them */
+static int keep_partial_on(void) {
+    static int enabled = -1;
+    int on = __atomic_load_n(&enabled, __ATOMIC_ACQUIRE);
+    if (on < 0) {
+        const char* value = getenv("SNX_GFX_PARTIAL_KEEP");
+        on = value && *value && strcmp(value, "0");
+        __atomic_store_n(&enabled, on, __ATOMIC_RELEASE);
+    }
+    return on;
+}
 static void own_link(u32 i) {
     Vb* e = &g_vb[i];
     e->own_next = 0;
@@ -1076,7 +1087,28 @@ static void out_near(OutList* l, u64 gva, u64 len, const RangePages* q) {
     if (g_outx.gpu.n && len) outx_find(l, &g_outx.gpu, gva >> 12, (gva + len - 1) >> 12);
     out_list_sort(l);
 }
-static void mem_need_reason(u64 gva, u64 len, int reason) {
+/* A bounded snapshot of the ranges behind a forced landing. Keep this out of
+   callers so enabling the existing copy diagnostics does not alter their CFG. */
+__attribute__((noinline, no_profile_instrument_function))
+static void wait_note(u64 gva, u64 len, int reason, int recording, const OutList* l) {
+    static u64 last = ~0ull;
+    u64 window = g_vk_present / 600;
+    if (!recording || !copy_stats_on() || window == last) return;
+    last = window;
+    LOG("vulkan: buffer landing request %llx+%llx reason %d, %u nearby results\n",
+        (unsigned long long)gva, (unsigned long long)len, reason, l->n);
+    for (u32 i = 0; i < l->n && i < 8; i++) {
+        const GfxOut* o = l->v[i];
+        LOG("vulkan:   landing candidate %llx+%x cpu %llx, pages %u, kept %d, logs %u, baseline pending %d, "
+            "CPU read recently %d\n", (unsigned long long)o->addr, o->size, (unsigned long long)o->cpu,
+            o->npages, o->keep != NULL, o->nlogs, o->initial != NULL,
+            o->cpu != ~0ull && vk_own_cpu_read(o->cpu, o->size, KEEP_CPU_PRESENTS));
+    }
+}
+static int keep_intact(const GfxOut* o);
+static void copy_barrier(VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+                         VkAccessFlags2 dst_access);
+static void mem_need_reason(u64 gva, u64 len, int reason, int device) {
     RangePages q;
     OutList l;
     u64 local[16], *rmap = NULL;
@@ -1094,15 +1126,20 @@ static void mem_need_reason(u64 gva, u64 len, int reason) {
     /* the results over the range land: those of submits already made by waiting for the newest of them, the GPU
        going on with what came after, and only one in the commands being recorded by finishing them all */
     u64 newest = 0;
-    int recording = 0;
+    int recording = 0, kept = 0;
     for (u32 i = 0; i < l.n; i++) {
         const GfxOut* o = l.v[i];
         if (reason == WB_MAP ? (gva < o->addr + o->size && o->addr < gva + len) || backing_overlap(&q, o)
                              : out_meets(o, gva, len, &q, &rmap, local)) {
+            if (device && o->keep && keep_intact(o)) {
+                kept = 1;
+                continue;
+            }
             if (o->frame > vk_last_submit()) recording = 1;
             if (o->frame > newest) newest = o->frame;
         }
     }
+    wait_note(gva, len, reason, recording, &l);
     out_list_free(&l);
     if (recording)
         wait_finish(reason);
@@ -1110,10 +1147,19 @@ static void mem_need_reason(u64 gva, u64 len, int reason) {
         vk_wait_submit(newest);
         vk_land_through(newest);
     }
+    if (kept) {
+        /* The mirror copies intact owners on the graphics queue, or reads
+           them in place when they already live in its buffer. Order both
+           consumers after the graphics writes without landing on the CPU. */
+        vk_render_end();
+        copy_barrier(out_stages(), out_access(), VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    }
     if (rmap && rmap != local) free(rmap);
     vk_unlock();
 }
-void vk_buf_mem_need(u64 gva, u64 len) { mem_need_reason(gva, len, WB_READ); }
+void vk_buf_mem_need(u64 gva, u64 len) { mem_need_reason(gva, len, WB_READ, 0); }
+void vk_buf_mirror_need(u64 gva, u64 len) { mem_need_reason(gva, len, WB_READ, keep_partial_on()); }
 int vk_buf_pending_any(void) { return g_gfx_any; }
 u64 vk_buf_adds(void) { return g_out_pages.adds + vk_uma_out_adds(); } /* a write in place is one too */
 int vk_buf_pending_unsubmitted(void) {
@@ -1133,10 +1179,10 @@ int vk_buf_pending(u64 gva, u64 len) {
     out_list_free(&l);
     return hit;
 }
-void vk_buf_mem_need_map(u64 gva, u64 len) { mem_need_reason(gva, len, WB_MAP); }
+void vk_buf_mem_need_map(u64 gva, u64 len) { mem_need_reason(gva, len, WB_MAP, 0); }
 void vk_buf_before_write(u64 gva, u64 len) {
     if (len)
-        mem_need_reason(gva, len, WB_WRITE);
+        mem_need_reason(gva, len, WB_WRITE, 0);
     else
         land_reason(WB_SIGNAL);
 }
@@ -1244,10 +1290,31 @@ static int org_holds(const u8* host, const u8* untracked, const u8* org, u64 n, 
 /* A kept result's bytes are still where its draws wrote them: the owner it writes holds all of its range, as its bind
    left it. The CPU touching them landed that owner, after those draws, and let go of it: a draw writing it again would
    write bytes nothing lands */
+static int owner_view(u64 cpu, u64 len, VkOwnRes** res, u64* off) {
+    OwnRange r[16];
+    *res = NULL;
+    *off = 0;
+    if (!len || cpu >= AS_SIZE || len > AS_SIZE - cpu) return 0;
+    u64 at = cpu, end = cpu + len;
+    while (at < end) {
+        u32 n = own_lookup(at, end - at, r, 16);
+        if (!n) return 0;
+        for (u32 i = 0; i < n && i < 16; i++) {
+            if (r[i].addr != at || !r[i].size) return 0;
+            if (!*res) {
+                *res = (VkOwnRes*)r[i].res;
+                *off = r[i].res_off;
+            }
+            if (r[i].res != *res || r[i].res_off != *off + at - cpu) return 0;
+            at += r[i].size;
+        }
+    }
+    return at == end;
+}
 static int keep_intact(const GfxOut* o) {
-    OwnRange r[2];
-    return own_lookup(o->cpu, o->size, r, 2) == 1 && r[0].res == o->keep && r[0].addr == o->cpu &&
-           r[0].size == o->size && r[0].res_off == o->keep_off;
+    VkOwnRes* res;
+    u64 off;
+    return owner_view(o->cpu, o->size, &res, &off) && res == o->keep && off == o->keep_off;
 }
 /* a pending result can be copied over guest memory on the GPU: this frame's staging or the last one's still holds
    it, and the guest hasn't written the bytes it covers in [lo, hi) since it was snapshotted (a kept one: its owner
@@ -2367,9 +2434,7 @@ static int writable_owned(GfxOut* o, u64 gva, u32 len, VkBuffer buf, u64 off) {
    for the GPU each time, which the copies never do) and no unified memory, where the shader writes guest memory
    itself (vk_uma_write). 1 with the owner's place in *buf, *off and the result in g_prep, 0 when the binding takes
    the copies */
-#define KEEP_CPU_PRESENTS 1200 /* as long as compute.c's storage buffers stay off the GPU once the CPU read them */
 static int keep_new(u64 gva, u32 len, u64 align, VkBuffer* buf, u64* off) {
-    OwnRange r[2];
     u64 cpu = 0, at = 0;
     VkOwnRes* res;
     GfxOut* o;
@@ -2380,20 +2445,17 @@ static int keep_new(u64 gva, u32 len, u64 align, VkBuffer* buf, u64* off) {
         why = KF_UMA;
     else if (!len)
         why = KF_EMPTY;
-    else if ((gva | len) & 0xFFF)
+    else if (((gva | len) & 0xFFF) && !keep_partial_on())
         why = KF_UNALIGNED;
     else if (gmmu_run(gva, len, &cpu) != len)
         why = KF_NOT_CONTIG;
-    else if (vk_own_cpu_read(cpu, len, KEEP_CPU_PRESENTS))
+    else if (vk_own_cpu_read(cpu, len, KEEP_CPU_PRESENTS) && !(((gva | len) & 0xFFF) && keep_partial_on()))
         why = KF_CPU_READ;
     if (why) {
         g_keep_fail[why]++;
         return 0;
     }
-    if (own_lookup(cpu, len, r, 2) == 1 && r[0].addr == cpu && r[0].size == len) {
-        if (r[0].res_off & (align - 1)) return 0;
-        res = (VkOwnRes*)r[0].res;
-        at = r[0].res_off;
+    if (owner_view(cpu, len, &res, &at) && !(at & (align - 1))) {
         if (res->read > g_buffer.order.owner_reads_ordered) { /* draws read it where it is, inside a pass maybe */
             vk_render_end();
             copy_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0,
@@ -2403,19 +2465,27 @@ static int keep_new(u64 gva, u32 len, u64 align, VkBuffer* buf, u64* off) {
         vk_own_res_ref(res);
         vk_own_res_wrote(res);
     } else {
+        /* An existing owner may place this byte range at an offset a storage
+           binding cannot use. Copy it into a new aligned owner on the GPU. */
+        at = 0;
         if (!(res = vk_own_res_new(len))) return 0;
         if (!vk_guest_read_device(gva, len, res->buf, 0)) { /* the CPU's bytes staged, the GPU's copied there */
             vk_own_res_unref(res);
             return 0;
         }
         vk_own_publish(cpu, len, res, 0);
-        if (own_lookup(cpu, len, r, 2) != 1 || r[0].res != res || r[0].addr != cpu || r[0].size != len) {
+        VkOwnRes* actual;
+        u64 actual_off;
+        if (!owner_view(cpu, len, &actual, &actual_off) || actual != res || actual_off) {
+            if (copy_stats_on())
+                LOG_LIMIT(8, "vulkan: GPU keep publish unavailable at %llx+%x (%u owner pieces)\n",
+                          (unsigned long long)gva, len, own_lookup(cpu, len, NULL, 0));
             vk_own_res_unref(res); /* landed at once instead: memory has its bytes */
             return 0;
         }
         g_buffer.wstat.copied += len; /* the range staged once, as memory held it */
     }
-    if (!(o = gfx_out_new(len >> 12, 0))) {
+    if (!(o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), 0))) {
         vk_own_res_unref(res);
         return 0;
     }

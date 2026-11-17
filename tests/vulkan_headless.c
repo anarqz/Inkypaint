@@ -5398,6 +5398,7 @@ static int check_uma_page_changes(void) {
 #include "vulkan_shared_clamp.inc"
 #include "vulkan_index_draws.inc"
 #include "vulkan_pass_breaks.inc"
+#include "vulkan_output_scale.inc"
 #include "vulkan_storage_formats.inc"
 #include "vulkan_scaled_compute.inc"
 #include "vulkan_storage_atomics.inc"
@@ -5726,6 +5727,18 @@ static int run_headless(int argc, char** argv) {
     video_init("Headless Vulkan fixture", "");
     CHECK(g_opt_headless && g_renderer_up && g_vk.dev && !g_vk.surface && !g_vk.swapchain && !g_vk.sc_count);
     CHECK(!check_vk12_way());
+    if (getenv("SNX_TEST_SAMPLES_ONLY")) {
+        CHECK(!check_samples_only());
+        vk_pipeline_quiesce();
+        CHECK(!g_vk_validation_messages);
+        return 0;
+    }
+    if (getenv("SNX_TEST_OUTPUT_SCALE_ONLY")) {
+        CHECK(!check_output_scale());
+        vk_pipeline_quiesce();
+        CHECK(!g_vk_validation_messages);
+        return 0;
+    }
     if (getenv("SNX_TEST_RT_WATCH_ONLY")) {
         CHECK(!check_rt_watch_switch());
         vk_finish();

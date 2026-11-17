@@ -168,12 +168,22 @@ static void vkr_mapping_end(void) {
 
 /* 0 when Vulkan can't run here */
 static int vkr_start(void) {
+    const char* output = getenv("SNX_VK_OUTPUT_1080P");
+    g_vk_output_1080p = output && !strcmp(output, "1");
+    if (g_vk_output_1080p && g_settings.resolution_scale != 1.f) {
+        LOG("vulkan: SNX_VK_OUTPUT_1080P requires resolution=1 to preserve the scene\n");
+        return 0;
+    }
     if (!vk_init()) return 0;
     g_vk_scale = inkypaint_graphics_engine_scale() ? 1.f : g_settings.resolution_scale;       /* the .ini keeps resolution within 0.25 to 16 (options.c) */
+    if (g_vk_output_1080p) {
+        g_vk_scale = .5f;
+        LOG("vulkan: 3840x2160 composition targets at 1920x1080; other targets unchanged\n");
+    }
     g_vk_anisotropy = g_settings.anisotropic_filtering; /* the sampler table keeps what it makes: anisotropy applies at start */
     if (g_vk_anisotropy > 1 && !g_vk.feat.samplerAnisotropy)
         LOG("vulkan: this GPU has no anisotropic filtering, so anisotropy=%d does nothing\n", g_vk_anisotropy);
-    if (g_vk_scale != 1.0f) LOG("vulkan: render targets at %.2fx\n", g_vk_scale);
+    if (g_vk_scale != 1.0f && !g_vk_output_1080p) LOG("vulkan: render targets at %.2fx\n", g_vk_scale);
     vk_cmd_init();
     vk_render_upload_cache_reset();
     vk_pipeline_init();

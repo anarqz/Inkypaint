@@ -980,6 +980,9 @@ typedef struct Surf {
 enum { VK_LRU_NONE, VK_LRU_TEX, VK_LRU_RT };
 /* resolution= in the .ini: render targets are made this much bigger (read once, at startup) */
 extern float g_vk_scale;
+/* SNX_VK_OUTPUT_1080P=1: experimental half-size 3840x2160 composition, including window buffers.
+   Requires resolution=1; every other target keeps its guest size. Read once at renderer startup. */
+extern int g_vk_output_1080p;
 u32 vk_sc(u32 v);      /* a size or coordinate scaled, at least 1 */
 float vk_scf(float v); /* the same for viewport values */
 /* v scaled as surface s is: the resolution scale applies to scene-sized targets alone (surface.c surf_create) */
@@ -1705,6 +1708,9 @@ int vk_buf_draw_prepare(VkDrawStorage* draw);
 void vk_buf_writable_abort(void);
 void vk_buf_writable_commit(void);
 void vk_buf_mem_need(u64 gva, u64 len);
+/* The GPU mirror consumes intact owners through device copies, ordered before
+   its dispatch. CPU consumers must continue to use vk_buf_mem_need. */
+void vk_buf_mirror_need(u64 gva, u64 len);
 /* own buffers last used before the present `before`, the least recently used first, dropped until `want` bytes went
    (their ranges are copied again when next read). Returns the bytes */
 u64 vk_buf_reclaim(u32 before, u64 want);
@@ -1804,7 +1810,7 @@ void vk_release_drain(void);
 /* query.c: the samples-passed counter with occlusion queries (renderer.h samples_*), under vk_lock. vk_query_draw before
    a game's draw in a rendering pass, vk_query_pass_end before the pass ends or a draw of the renderer's own in it
    (render.c), vk_query_flush outside a pass before a submit (cmd.c), where the reports' copies are recorded */
-void vk_query_draw(VkCommandBuffer cb, u32 owner); /* counted as the targets' samples, the guest's */
+void vk_query_draw(VkCommandBuffer cb, u32 owner, float pass_scale); /* counted as the guest's samples */
 void vk_query_pass_end(VkCommandBuffer cb);
 void vk_query_flush(VkCommandBuffer cb);
 void vk_query_reset(u32 owner);

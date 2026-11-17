@@ -57,6 +57,8 @@ static u64* g_qres;   /* segment s's count at s % QN, once its copy has run */
 static int g_qfailed; /* the pool couldn't be made: reports keep the made-up value */
 /* each slot's segment: its counter (1 + its index in g_qc, 0 none) */
 static u8 g_qown[QN];
+/* Half-size composition counts one host sample as four guest samples; native passes stay at one. */
+static u8 g_qweight[QN];
 static struct {
     u64 next;   /* segments begun */
     u64 copied; /* segments whose results have their copy recorded */
@@ -166,17 +168,18 @@ static void fold_done(void) {
             c->sum = 0;
         }
         for (u64 s = c->sum_end; s < upto; s++)
-            if (g_qown[s % QN] == i + 1) c->sum += snx_le64(g_qres[s % QN]);
+            if (g_qown[s % QN] == i + 1) c->sum += snx_le64(g_qres[s % QN]) * g_qweight[s % QN];
         if (upto > c->sum_end) c->sum_end = upto;
         c->reported = c->sum_end;
     }
 }
-void vk_query_draw(VkCommandBuffer cb, u32 owner) {
+void vk_query_draw(VkCommandBuffer cb, u32 owner, float pass_scale) {
+    u8 weight = g_vk_output_1080p && pass_scale == .5f ? 4 : 1;
     QCounter* c = counter(owner, 0);
     int own = c ? (int)(c - g_qc) + 1 : 0;
     if (g_q.open) {
         u32 at = (u32)((g_q.next - 1) % QN);
-        if (g_qown[at] == own) return; /* the segment open now counts this draw too */
+        if (g_qown[at] == own && g_qweight[at] == weight) return; /* the segment open now counts this draw too */
         vk_query_pass_end(cb);
     }
     if (!c || !c->started || c->disabled || c->bad) return;
@@ -189,6 +192,7 @@ void vk_query_draw(VkCommandBuffer cb, u32 owner) {
     }
     u32 at = (u32)(g_q.next % QN);
     g_qown[at] = (u8)own;
+    g_qweight[at] = weight;
     rec_CmdBeginQuery(cb, g_qpool, at, g_vk.feat.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     g_q.next++;
     g_q.open = 1;
@@ -286,10 +290,10 @@ u64 vk_query_value(u32 ci, u64 first, u64 end) {
         c->sum = 0;
     }
     for (u64 s = c->sum_end; s < end; s++)
-        if (g_qown[s % QN] == ci % QCH + 1) c->sum += snx_le64(g_qres[s % QN]); /* the device's */
+        if (g_qown[s % QN] == ci % QCH + 1) c->sum += snx_le64(g_qres[s % QN]) * g_qweight[s % QN]; /* the device's */
     if (end > c->sum_end) c->sum_end = end;
     if (c->whead != c->wtail) c->wtail++;
-    double area = (double)g_vk_scale * (double)g_vk_scale;
+    double area = g_vk_output_1080p ? 1.0 : (double)g_vk_scale * (double)g_vk_scale;
     u64 v = area == 1.0 ? c->sum : (u64)((double)c->sum / area + 0.5);
     return c->sum && !v ? 1 : v;
 }
@@ -306,8 +310,8 @@ u64 vk_query_peek(u32 ci, u64 first, u64 end) {
         from = c->sum_end;
     }
     for (u64 s = from; s < end; s++)
-        if (g_qown[s % QN] == ci % QCH + 1) sum += snx_le64(g_qres[s % QN]);
-    double area = (double)g_vk_scale * (double)g_vk_scale;
+        if (g_qown[s % QN] == ci % QCH + 1) sum += snx_le64(g_qres[s % QN]) * g_qweight[s % QN];
+    double area = g_vk_output_1080p ? 1.0 : (double)g_vk_scale * (double)g_vk_scale;
     u64 v = area == 1.0 ? sum : (u64)((double)sum / area + 0.5);
     return sum && !v ? 1 : v;
 }
@@ -446,6 +450,7 @@ int vk_query_pred_job(u32 ci, u64 first, u64 end, u64 prev_end, int prev, u32 pr
             if (prev == VK_PRED_PREV_SLOT) init = prev_slot;
             from = prev_end;
         }
+        /* This shader only tests zero/nonzero, unchanged by a segment's positive sample weight. */
         for (s = from; s < end; s++) n += g_qown[s % QN] == own;
         if (!n && init == ~0u) return 0;
         n = 0;
@@ -705,12 +710,12 @@ int vk_query_counts(VkBuffer buf, u64 off, const SamplesCount* counts, u32 n) {
     u32 words = n, k, at;
     VkBuffer jobs;
     if (!n) return 1;
-    if (g_vk_scale != 1.0f || !count_init()) return 0;
+    if ((g_vk_scale != 1.0f && !g_vk_output_1080p) || !count_init()) return 0;
     for (k = 0; k < n; k++) {
         const SamplesCount* r = &counts[k];
         if (!count_range(r, &from, &sum)) return 0;
         words += 5;
-        for (s = from; s < r->end; s++) words += g_qown[s % QN] == r->counter % QCH + 1;
+        for (s = from; s < r->end; s++) words += g_qown[s % QN] == r->counter % QCH + 1 ? g_qweight[s % QN] : 0;
         if (r->at + r->len > end) end = r->at + r->len;
     }
     size = (u64)words * sizeof(u32);
@@ -723,7 +728,9 @@ int vk_query_counts(VkBuffer buf, u64 off, const SamplesCount* counts, u32 n) {
         u32 segs = 0;
         count_range(r, &from, &sum);
         for (s = from; s < r->end; s++)
-            if (g_qown[s % QN] == r->counter % QCH + 1) w[at + 5 + segs++] = (u32)(s % QN);
+            if (g_qown[s % QN] == r->counter % QCH + 1)
+                for (u32 repeat = 0; repeat < g_qweight[s % QN]; repeat++)
+                    w[at + 5 + segs++] = (u32)(s % QN);
         w[k] = at;
         w[at] = (u32)sum;
         w[at + 1] = (u32)(sum >> 32);

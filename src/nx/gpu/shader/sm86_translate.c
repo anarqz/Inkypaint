@@ -2540,12 +2540,13 @@ static u32 hmma_zero(Ctx* c) {
     u32 never = spv_emit_binary(&c->e, SPV_OP_I_EQUAL, c->t_bool, builtin_vec3(c, &c->num_groups, 24, 0), c->zero);
     return spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, never, cu(c, group + 1), c->zero);
 }
-/* HMMA on the device's matrix unit (g_shader_hmma_coop): one OpCooperativeMatrixMulAddKHR of 16x16 f16 A and B into
-   a 16x16 f32 accumulator, in place of hmma's 16 B gathers and 32 dot products. SPV_KHR_cooperative_matrix leaves
+/* HMMA on the device's matrix unit (g_shader_hmma_coop): one OpCooperativeMatrixMulAddKHR of f16 A and B into
+   a 16xN f32 accumulator, in place of hmma's 16 B gathers and 32 dot products. SPV_KHR_cooperative_matrix leaves
    which lane holds which element to the driver, with no query, so the fragments go through shared memory: each
    subgroup has a slot of its own (SubgroupId) in an array after the program's, where A is row-major (8 words a row
    of 16 halves), B column-major (8 words a column) and D row-major in f32 (16 words a row). The product has 16
-   columns for HMMA's 8: B's columns 8-15 are whatever the 64 words after its 8 hold (the start of D's), which only
+   columns only on devices without a 16x8 product; the native 8-column product avoids the unused half. With 16,
+   B's columns 8-15 are whatever the 64 words after its 8 hold (the start of D's), which only
    reach D's columns 8-15, never read back. The .1688 forms' k of 8 pads to 16 with zeros in A's columns and B's rows
    8-15, as stale words there could be infinities or NaNs, and 0 times those poisons the sums. The accumulator starts
    at zero and C is added to the lane's four elements of D after the product: staging C as well (4 stores, 8 loads)
@@ -2596,8 +2597,9 @@ static void hmma_coop(Ctx* c, const Sm86Insn* in, int k16, int f32, u32 ra, u32 
     spv_emit_extension(&c->e, "SPV_KHR_cooperative_matrix");
     u32 t_h = spv_emit_type_float(&c->e, 16);
     u32 t_a = spv_emit_type_cooperative_matrix(&c->e, t_h, 3 /* Subgroup */, 16, 16, 0 /* MatrixAKHR */);
-    u32 t_b = spv_emit_type_cooperative_matrix(&c->e, t_h, 3, 16, 16, 1 /* MatrixBKHR */);
-    u32 t_acc = spv_emit_type_cooperative_matrix(&c->e, c->t_f32, 3, 16, 16, 2 /* MatrixAccumulatorKHR */);
+    u32 cols = g_shader_hmma_coop_cols == 8 ? 8 : 16;
+    u32 t_b = spv_emit_type_cooperative_matrix(&c->e, t_h, 3, 16, cols, 1 /* MatrixBKHR */);
+    u32 t_acc = spv_emit_type_cooperative_matrix(&c->e, c->t_f32, 3, 16, cols, 2 /* MatrixAccumulatorKHR */);
     if (!c->coop_slots) {
         u32 lanes = (u32)(c->si->cs_local[0] * c->si->cs_local[1] * c->si->cs_local[2]);
         u32 array = spv_emit_type_array_u32(&c->e, c->t_u32, lanes / 32 * COOP_WORDS);

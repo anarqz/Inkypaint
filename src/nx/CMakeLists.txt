@@ -486,6 +486,14 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     # 120 as its variants: the aarch64 runner's lavapipe takes 55 to 58 s for it
     set_tests_properties(vulkan_headless PROPERTIES TIMEOUT 120
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_samples COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_samples PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_SAMPLES_ONLY=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_output_scale COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_output_scale PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_OUTPUT_SCALE_ONLY=1;SNX_VK_OUTPUT_1080P=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_linear_readback COMMAND snx-test-vulkan -H --memory_traps=2)
     set_tests_properties(vulkan_linear_readback PROPERTIES TIMEOUT 60
         ENVIRONMENT "SNX_TEST_LINEAR_READBACK_ONLY=1"
@@ -502,6 +510,14 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     add_test(NAME vulkan_storage_buffer_keep COMMAND snx-test-vulkan -H --vk_memory=1)
     set_tests_properties(vulkan_storage_buffer_keep PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_BUFFER_KEEP_ONLY=1"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    foreach(record IN ITEMS 0 1)
+        add_test(NAME vulkan_storage_partial_keep_${record} COMMAND snx-test-vulkan -H --vk_memory=1 --vk_record=${record})
+        set_tests_properties(vulkan_storage_partial_keep_${record} PROPERTIES TIMEOUT 60
+            ENVIRONMENT "SNX_TEST_BUFFER_KEEP_ONLY=1;SNX_GFX_PARTIAL_KEEP=1"
+            PASS_REGULAR_EXPRESSION "PASS partial storage handoff"
+            SKIP_REGULAR_EXPRESSION "SKIP partial storage handoff"
+            FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    endforeach()
     # the budget's trim alone (tests/vulkan_trim.inc): a trim that wants more than everything held would take what the
     # other checks hold
     add_test(NAME vulkan_trim COMMAND snx-test-vulkan -H)

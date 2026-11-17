@@ -5612,7 +5612,7 @@ retry:
     {
     SNX_ZONE(z_rdrec, "rd record");
     /* counted by the channel's samples-passed counter when it runs: the targets' samples, which the guest's are */
-    vk_query_draw(cb, ds->owner);
+    vk_query_draw(cb, ds->owner, g_rp_scale);
     VkBuffer counters[4] = {g_xfb.buf, g_xfb.buf, g_xfb.buf, g_xfb.buf};
     u64 counter_base = xfb_counter_offset(ds->owner);
     VkDeviceSize counter_offs[4] = {counter_base, counter_base + 4, counter_base + 8, counter_base + 12};

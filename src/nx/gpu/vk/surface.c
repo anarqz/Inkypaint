@@ -209,6 +209,8 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
 }
 
 float g_vk_scale = 1.0f;
+/* Diagnostic composition scaling: scene and neural-upscale targets keep their guest size. */
+int g_vk_output_1080p;
 u32 vk_sc(u32 v) {
     u32 r = (u32)((float)v * g_vk_scale + 0.5f);
     return r ? r : 1;
@@ -241,7 +243,8 @@ static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 
        UI into (they stay sharp, and the game's own pass to them upscales the scene), nor small data targets
        (exposure, lookup tables, a mip chain's tail), whose texels a program addresses one by one */
     int scaled = is_rt && g_vk_scale != 1.0f && w >= 320 && h >= 180;
-    for (int i = 0; i < 8 && scaled; i++)
+    if (g_vk_output_1080p) scaled = is_rt && w == 3840 && h == 2160;
+    for (int i = 0; i < 8 && scaled && !g_vk_output_1080p; i++)
         if (g_gpu.window_tex[i] && g_gpu.window_tex[i] == gva) scaled = 0;
     s->sw = scaled ? vk_sc(w) : w;
     s->sh = scaled ? vk_sc(h) : h;

@@ -1,0 +1,12 @@
+revision,host,cpu,gpu,protocol,scene_width,scene_height,composition_width,composition_height,submit_ns,runs,mean_fps,minimum_5s_fps,worst_window_p99_ms,notes
+6cd88d01,doloroo-main,Ryzen 7 5800X,RTX 2070,fixed hub state,1280,720,3840,2160,1000000,2,50.285714,48.8,25.076,"Fresh host PGO; paired captures 1 and 6; full scene; zero skipped work; uncapped"
+6cd88d01,doloroo-main,Ryzen 7 5800X,RTX 2070,fixed hub state,1280,720,1920,1080,1000000,2,54.200000,53.2,27.390,"Same frozen runtime; paired captures 2 and 5; full scene; zero skipped work; uncapped"
+6cd88d01,doloroo-main,Ryzen 7 5800X,RTX 2070,fixed hub state,1280,720,1920,1080,500000,2,56.228571,55.2,26.201,"Same frozen runtime; paired captures 3 and 4; stable 60 FPS goal NOT met"
+6cd88d01,srs,Threadripper 9975WX,RTX 3060,fixed hub state,1280,720,3840,2160,1000000,2,58.000000,57.2,22.007,"Fresh host PGO; output comparison; full scene; zero skipped work; uncapped"
+6cd88d01,srs,Threadripper 9975WX,RTX 3060,fixed hub state,1280,720,1920,1080,1000000,2,64.371429,64.0,20.903,"Same output-comparison runtime; p99 exceeds 16.67 ms; average FPS alone is not stable-60 proof"
+6cd88d01,srs,Threadripper 9975WX,RTX 3060,fixed hub state,1280,720,1920,1080,1000000,2,64.385714,64.0,20.976,"Cadence repeat controls; same frozen PGO runtime; full scene; zero skipped work"
+6cd88d01,srs,Threadripper 9975WX,RTX 3060,fixed hub state,1280,720,1920,1080,500000,2,65.757143,65.4,21.691,"Cadence repeat candidates; +2.13% mean FPS; worst frame-time tail did not improve"
+6cd88d01,local,Ryzen 9 9950X,RX 9070 XT,normal boot,1280,720,3840,2160,1000000,2,56.583333,33.0,59.863,"Fresh host PGO; strong run variation; differs from remote restore protocol; not an isolated hardware comparison"
+6cd88d01,local,Ryzen 9 9950X,RX 9070 XT,normal boot,1280,720,1920,1080,1000000,2,55.850000,37.1,70.874,"Same output comparison; no demonstrated output-scaling gain locally; full scene and zero skipped work"
+6cd88d01,local,Ryzen 9 9950X,RX 9070 XT,normal boot,1280,720,1920,1080,1000000,2,56.344444,49.6,39.453,"Cadence controls drifted from 57.87 to 54.82 FPS; no robust cadence conclusion"
+6cd88d01,local,Ryzen 9 9950X,RX 9070 XT,normal boot,1280,720,1920,1080,500000,1,57.488889,53.4,34.734,"Single candidate between drifting controls; not evidence of a reliable gain"

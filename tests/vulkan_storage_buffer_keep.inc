@@ -139,6 +139,85 @@ static GpuChannel* bufkeep_channel(u64 address) {
     return channel;
 }
 
+static int check_storage_partial_keep(void) {
+    if (!own_traps() || vk_uma() || !vk_mirror_on()) {
+        puts("SKIP partial storage handoff: trapping device buffers and the mirror are required");
+        return 0;
+    }
+    const u64 range = 0x70300, len = 0x5b40, cpu = BUFKEEP_CPU + range, gva = BUFKEEP_GVA + range;
+    const u32 gpu = 0x51debeef, head = 0x11223344, tail = 0x55667788;
+    for (u64 i = 0x70000; i < 0x78000; i += 4) snx_st_le32(GP(BUFKEEP_CPU + i), bufkeep_pattern(i));
+    /* A second GPU address names the same partial range. */
+    gmmu_map(BUFKEEP_GVA + 0x90000, BUFKEEP_CPU + 0x70000, 0x8000);
+    vk_lock();
+    vk_own_cpu_touched(BUFKEEP_CPU + 0x70000, 0x10000); /* coarse history includes neighboring bytes */
+    u64 alignment = g_vk.props.limits.minStorageBufferOffsetAlignment;
+    if (alignment < g_vk.props.limits.minTexelBufferOffsetAlignment)
+        alignment = g_vk.props.limits.minTexelBufferOffsetAlignment;
+    if (alignment > 4) {
+        /* GPU-owned input can start at an offset unsuitable for an SSBO. The
+           writable binding must realign it by GPU copy rather than land it. */
+        VkOwnRes* seed = vk_own_res_new(len + 4);
+        CHECK(seed && vk_guest_read_device(gva, len, seed->buf, 4));
+        vk_own_publish_owned(cpu, 0x2000, seed, 4);
+        vk_own_publish_owned(cpu + 0x2000, len - 0x2000, seed, 4 + 0x2000);
+        vk_own_res_unref(seed);
+    }
+    BufCount was = bufkeep_since((BufCount){0});
+    VkBuffer buffer, mirror, back;
+    u64 off, moff;
+    CHECK(vk_buf_copy_writable(gva, len, &buffer, &off, 1));
+    vk_buf_writable_commit();
+    CHECK(!bufkeep_store(buffer, off + 0x10, gpu));
+    CHECK(own_lookup(cpu, len, NULL, 0) == 1);
+    OwnRange held;
+    CHECK(own_lookup(cpu, len, &held, 1) == 1);
+    vk_own_publish_owned(cpu, 0x2000, (VkOwnRes*)held.res, held.res_off);
+    vk_own_publish_owned(cpu + 0x2000, len - 0x2000, (VkOwnRes*)held.res, held.res_off + 0x2000);
+    CHECK(own_lookup(cpu, len, NULL, 0) == 2); /* one GPU view across distinct ownership pieces */
+    u64 finishes = g_vk_finishes;
+    vk_buf_mirror_need(gva, len);
+    CHECK(g_vk_finishes == finishes); /* a GPU consumer does not need a CPU landing */
+    CHECK(vk_mirror_slice(gva, len, &mirror, &moff));
+    u8* readback = vk_readback_buffer(len, &back);
+    CHECK(readback);
+    VkMemoryBarrier2 barrier = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+    VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+    rec_CmdPipelineBarrier2(vk_cmd(), &dependency);
+    VkBufferCopy copy = {moff, 0, len};
+    rec_CmdCopyBuffer(vk_cmd(), mirror, back, 1, &copy);
+    vk_finish();
+    vk_readback_ready();
+    for (u32 i = 0; i < len; i += 4)
+        CHECK(snx_ld_le32(readback + i) == (i == 0x10 ? gpu : bufkeep_pattern(range + i)));
+    BufCount delta = bufkeep_since(was);
+    CHECK(!delta.back && !delta.merged && own_lookup(cpu, len, NULL, 0) == 2);
+    vk_unlock();
+    /* CPU stores in both edge pages must preserve the GPU's bytes between them. */
+    snx_st_le32(GP(cpu - 4), head);
+    snx_st_le32(GP(cpu + len), tail);
+    CHECK(snx_ld_le32(GP(cpu - 4)) == head && snx_ld_le32(GP(cpu + len)) == tail);
+    static u8 got[0x5b40];
+    CHECK(!gmem_read(BUFKEEP_GVA + 0x90300, got, len));
+    for (u32 i = 0; i < len; i += 4)
+        CHECK(snx_ld_le32(got + i) == (i == 0x10 ? gpu : bufkeep_pattern(range + i)));
+    CHECK(own_lookup(cpu, len, NULL, 0) == 0);
+    /* A later CPU write over a new GPU store wins, while the adjacent GPU store stays. */
+    vk_lock();
+    CHECK(vk_buf_copy_writable(gva, len, &buffer, &off, 1));
+    vk_buf_writable_commit();
+    CHECK(!bufkeep_store(buffer, off + 0x10, 0xabcdef01));
+    CHECK(!bufkeep_store(buffer, off + 0x14, 0xabcdef02));
+    vk_unlock();
+    snx_st_le32(GP(cpu + 0x10), 0xc0ffee00);
+    bufkeep_finish();
+    CHECK(snx_ld_le32(GP(cpu + 0x10)) == 0xc0ffee00 && snx_ld_le32(GP(cpu + 0x14)) == 0xabcdef02);
+    puts("PASS partial storage handoff: GPU consumer, aliased reads and CPU edge/overlapping writes agree");
+    return 0;
+}
 static int check_storage_buffer_keep(void) {
     const u64 a = 0, b = 0x10000, c = 0x20000, dd = 0x30000, e = 0x40000, f = 0x50000, code = 0x60000;
     const u64 sa = g_vk.props.limits.minStorageBufferOffsetAlignment;
@@ -206,16 +285,18 @@ static int check_storage_buffer_keep(void) {
                                            {0x18, bufkeep_cpu(b, 0x18)},
                                            {0x2000, bufkeep_cpu(b, 0x2000)}},
                           4));
-    /* the CPU wrote that range lately: its next binding takes the copies, and a CPU write beside its store on the
-       same page keeps both */
+    /* A write-only fault does not count as CPU read history. The next binding
+       may keep a fresh owner; a CPU write beside its store must preserve both
+       paths. The actual CPU-read fallback is checked in the next case. */
     was = bufkeep_since((BufCount){0});
     CHECK(!bufkeep_draw(b, (const u32[][2]){{0x30, 0x5eed0005}}, 1, &b1, &o1));
     d = bufkeep_since(was);
-    if (!uma && d.copied != 2 * BUFKEEP_LEN)
+    int b_kept = own_lookup(BUFKEEP_CPU + b, BUFKEEP_LEN, NULL, 0) == 1;
+    u64 b_copied = (b_kept ? 1u : 2u) * BUFKEEP_LEN;
+    if (!uma && d.copied != b_copied)
         fprintf(stderr, "storage buffer the CPU wrote: its binding copied %llu bytes before the draw, expected %u\n",
-                (unsigned long long)d.copied, 2 * BUFKEEP_LEN);
-    CHECK(uma || d.copied == 2 * BUFKEEP_LEN);
-    CHECK(own_lookup(BUFKEEP_CPU + b, BUFKEEP_LEN, NULL, 0) == 0);
+                (unsigned long long)d.copied, (u32)b_copied);
+    CHECK(uma || d.copied == b_copied);
     snx_st_le32(GP(BUFKEEP_CPU + b + 0x34), bufkeep_cpu(b, 0x34));
     bufkeep_finish();
     CHECK(!bufkeep_expect("written by the CPU beside the store", b,
@@ -305,6 +386,8 @@ static int check_storage_buffer_keep(void) {
     }
     free(channel);
     CHECK(!bufkeep_expect("stored by two draws", e, (const u32[][2]){{0x10, 0x5eed0011}}, 1));
+    const char* partial = getenv("SNX_GFX_PARTIAL_KEEP");
+    if (partial && *partial && strcmp(partial, "0")) CHECK(!check_storage_partial_keep());
     vk_lock();
     vk_finish();
     CHECK(g_vk_validation_messages == validation);

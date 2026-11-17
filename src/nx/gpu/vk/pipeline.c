@@ -2623,10 +2623,10 @@ static void pf_key(char* out, size_t n, size_t* guest) {
     *guest = g > 0 && (size_t)g < n ? (size_t)g : 0;
     if (*guest)
         snprintf(out + *guest, n - *guest,
-                 " %s%s driver=%u api=%u uuid=%s ftz=%d quad=%d,%d mixed_dot=%d hmma_coop=%d sizes=%u,%u "
+                 " %s%s driver=%u api=%u uuid=%s ftz=%d quad=%d,%d mixed_dot=%d hmma_coop=%d,%d sizes=%u,%u "
                  "vertex_bounds=%d",
                  snx_build_info(), exe, d->driverVersion, d->apiVersion, uuid, g_vk_ftz, g_shader_quad,
-                 g_shader_quad_compute, g_shader_mixed_dot, g_shader_hmma_coop, (unsigned)sizeof(ShaderInfo),
+                 g_shader_quad_compute, g_shader_mixed_dot, g_shader_hmma_coop, g_shader_hmma_coop_cols, (unsigned)sizeof(ShaderInfo),
                  (unsigned)sizeof(PfShader), g_vk.has_vertex_robustness2);
 }
 
