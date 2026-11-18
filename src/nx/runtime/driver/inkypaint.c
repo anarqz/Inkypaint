@@ -58,8 +58,7 @@ int inkypaint_skip_draw(SnxU64 title, SnxU64 program) {
     unsigned i;
     if (!g_skip.read) {
         g_skip.read = 1;
-        skip_map_read("skip_render_map.ini");
-        if (!g_skip.n) skip_map_read("../skip_render_map.ini"); /* one file for the games of a folder */
+        skip_map_read("skip_render_map.ini"); /* the build writes it beside the game: src/nx/runtime's */
     }
     for (i = 0; i < g_skip.n; i++)
         if (g_skip.at[i].title == title && g_skip.at[i].program == program) return 1;

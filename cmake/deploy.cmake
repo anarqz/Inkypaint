@@ -65,6 +65,7 @@ function(deploy folder game)
         set(runtime "${VITA_RUNTIME}")
     elseif(system STREQUAL "switch")
         set(runtime "${RUNTIME}")
+        set(switch_game 1)
     elseif(NOT system STREQUAL "")
         message(STATUS "Runtime not deployed to ${folder}: its ${game}.ini says system=${system}, which is none of "
                        "switch, 3ds, vita and gba")
@@ -75,6 +76,7 @@ function(deploy folder game)
         set(runtime "${VITA_RUNTIME}")
     else()
         set(runtime "${RUNTIME}")
+        set(switch_game 1) # a Switch title's folder, whose .ini names no system
     endif()
     if(NOT runtime) # another console's game, whose driver deploys its own
         math(EXPR others "${others} + 1")
@@ -85,6 +87,12 @@ function(deploy folder game)
     file(CHMOD "${folder}/.${game}.tmp" FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
          WORLD_READ WORLD_EXECUTE)
     file(RENAME "${folder}/.${game}.tmp" "${folder}/${game}${exe_ext}")
+    if(switch_game)
+        # The vertex programs whose draws a host GPU cannot take, which the runtime reads beside the game. It is the
+        # runtime's file: a build writes it again over the copy in the folder, so a fix reaches the game with the fix
+        file(COPY_FILE "${CMAKE_CURRENT_LIST_DIR}/../src/nx/runtime/skip_render_map.ini" "${folder}/.skip.tmp")
+        file(RENAME "${folder}/.skip.tmp" "${folder}/skip_render_map.ini")
+    endif()
     message(STATUS "Runtime deployed to ${folder}/${game}${exe_ext}")
     math(EXPR deployed "${deployed} + 1")
     set(deployed "${deployed}" PARENT_SCOPE)
