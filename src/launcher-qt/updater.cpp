@@ -97,43 +97,60 @@ static QString shellQuote(const QString& s) { return "'" + QString(s).replace("'
 
 QString swapScript(bool windows, qint64 pid, const QString& installDir, const QString& stagedDir, const QString& exeName) {
     if (windows) {
-        // Windows won't rename a folder that holds a running program, so the move itself waits for the launcher to end
-        auto n = [](const QString& p) { return QDir::toNativeSeparators(p); };
-        QString inst = n(installDir), staged = n(stagedDir), old = inst + ".old";
+        // Windows won't rename a folder that holds a running program, so the move itself waits for the launcher to end.
         // Each move is checked: cmd's move puts a folder inside the target when the target exists, so a leftover
         // .old or a failed first move must stop the swap instead of nesting one install inside the other. The script
         // runs from its own folder, so its working directory does not hold the install folder open. swap.log says
-        // which step stopped.
+        // which step stopped. The paths come from the environment (swapEnvironment), not from the file: cmd reads a
+        // batch file in the OEM code page, so a path with a character outside it (C:\Users\José) named no folder.
         return QString("@echo off\r\n"
                        "cd /d \"%~dp0\"\r\n"
-                       "echo swap %2 > swap.log\r\n"
+                       "echo swap > swap.log\r\n"
                        "set tries=0\r\n"
-                       "rmdir /s /q \"%1\" 2>nul\r\n"
-                       "if exist \"%1\" (echo %1 could not be removed >> swap.log & exit /b 1)\r\n"
+                       "rmdir /s /q \"%INKY_OLD%\" 2>nul\r\n"
+                       "if exist \"%INKY_OLD%\" (echo the old install from an earlier update could not be removed >> swap.log & exit /b 1)\r\n"
+                       "if not exist \"%INKY_INST%\\%INKY_EXE%\" (echo the install folder was not found >> swap.log & exit /b 1)\r\n"
                        ":retry\r\n"
-                       "move \"%2\" \"%1\" >nul 2>&1 && goto moved\r\n"
+                       "move \"%INKY_INST%\" \"%INKY_OLD%\" >nul 2>&1 && goto moved\r\n"
                        "set /a tries+=1\r\n"
                        "if %tries% GEQ 90 (echo the install folder stayed in use >> swap.log & exit /b 1)\r\n"
                        "timeout /t 1 /nobreak >nul\r\n"
                        "goto retry\r\n"
                        ":moved\r\n"
-                       "if exist \"%2\" (echo the install folder did not move >> swap.log & exit /b 1)\r\n"
-                       "if not exist \"%1\\%4\" (echo the old install is not at %1 >> swap.log & exit /b 1)\r\n"
-                       "move \"%3\" \"%2\" >nul 2>&1 || (echo the update could not move >> swap.log & move \"%1\" \"%2\" >nul & exit /b 1)\r\n"
-                       "if not exist \"%2\\%4\" (echo the update is not at %2, restoring >> swap.log & rmdir /s /q \"%2\" & move \"%1\" \"%2\" >nul & exit /b 1)\r\n"
+                       "if exist \"%INKY_INST%\" (echo the install folder did not move >> swap.log & exit /b 1)\r\n"
+                       "if not exist \"%INKY_OLD%\\%INKY_EXE%\" (echo the old install did not move to its .old folder >> swap.log & exit /b 1)\r\n"
+                       "move \"%INKY_NEW%\" \"%INKY_INST%\" >nul 2>&1 || (echo the update could not move >> swap.log & move \"%INKY_OLD%\" \"%INKY_INST%\" >nul & exit /b 1)\r\n"
+                       "if not exist \"%INKY_INST%\\%INKY_EXE%\" (echo the update was not in place, so the old install was put back >> swap.log & rmdir /s /q \"%INKY_INST%\" & move \"%INKY_OLD%\" \"%INKY_INST%\" >nul & exit /b 1)\r\n"
                        "echo done >> swap.log\r\n"
-                       "start \"\" \"%2\\%4\"\r\n"
-                       "rmdir /s /q \"%1\" 2>nul\r\n")
-            .arg(old, inst, staged, exeName);
+                       "start \"\" \"%INKY_INST%\\%INKY_EXE%\"\r\n"
+                       "rmdir /s /q \"%INKY_OLD%\" 2>nul\r\n");
     }
+    // The shell reads the paths as the bytes they are, so they can stay in the script
     return QString("#!/bin/sh\n"
+                   "echo swap > swap.log\n"
                    "while kill -0 %1 2>/dev/null; do sleep 0.5; done\n"
                    "rm -rf %2.old\n"
-                   "mv %2 %2.old || exit 1\n"
-                   "mv %3 %2 || { mv %2.old %2; exit 1; }\n"
+                   "mv %2 %2.old || { echo the install folder did not move >> swap.log; exit 1; }\n"
+                   "mv %3 %2 || { echo the update could not move >> swap.log; mv %2.old %2; exit 1; }\n"
+                   "echo done >> swap.log\n"
                    "nohup %2/%4 >/dev/null 2>&1 &\n"
                    "rm -rf %2.old\n")
         .arg(QString::number(pid), shellQuote(installDir), shellQuote(stagedDir), exeName);
+}
+
+QStringList swapEnvironment(const QString& installDir, const QString& stagedDir, const QString& exeName) {
+    QString inst = QDir::toNativeSeparators(installDir);
+    return {"INKY_INST=" + inst, "INKY_OLD=" + inst + ".old", "INKY_NEW=" + QDir::toNativeSeparators(stagedDir),
+            "INKY_EXE=" + exeName};
+}
+
+QString swapFailure(const QString& log) {
+    QStringList lines = log.split('\n', Qt::SkipEmptyParts);
+    for (QString& l : lines) l = l.trimmed();
+    lines.removeAll(QString());
+    // No log, a finished swap, or one that still runs (a launcher started before the swap ended): nothing to report
+    if (lines.isEmpty() || lines.last() == "done" || lines.last() == "swap") return {};
+    return lines.last();
 }
 
 } // namespace UpdateLogic
@@ -142,8 +159,24 @@ Updater::Updater(const QString& currentVersion, QObject* parent) : QObject(paren
     enabled_ = QSettings().value("checkForUpdates", true).toBool();
     net_.setRedirectPolicy(QNetworkRequest::NoLessSafeRedirectPolicy);
     net_.setTransferTimeout(20000);
-    // The notes the last update stored when it began: shown now if this is the version it fetched (or a later one)
     QSettings settings;
+    // A swap that stopped leaves the old launcher in place and starts nothing, so this start is the first chance to say
+    QFile log(workDir() + "/swap.log");
+    if (log.open(QIODevice::ReadOnly)) {
+        QString text = QString::fromLocal8Bit(log.readAll());
+        QString why = UpdateLogic::swapFailure(text);
+        log.close();
+        if (!why.isEmpty()) {
+            log.remove();
+            settings.remove("pendingNotes");
+            state_ = "failed";
+            error_ = "The last update didn't finish (" + why + "), so this is still the old version. Download it from "
+                     "the release page and unpack it over this install's folder.";
+        } else if (text.trimmed().endsWith("done")) {
+            log.remove(); // a swap that still runs keeps its log
+        }
+    }
+    // The notes the last update stored when it began: shown now if this is the version it fetched (or a later one)
     QString tag = settings.value("pendingNotes/version").toString();
     if (!tag.isEmpty() && !UpdateLogic::newer(tag, current_)) {
         updatedVersion_ = tag;
@@ -455,8 +488,19 @@ void Updater::swapAndQuit(const QString& stagedDir) {
                 .toUtf8());
     f.close();
     f.setPermissions(f.permissions() | QFileDevice::ExeOwner);
-    bool ok = windows ? QProcess::startDetached("cmd.exe", {"/c", QDir::toNativeSeparators(script)}, workDir())
-                      : QProcess::startDetached("/bin/sh", {script}, workDir());
-    if (!ok) return fail("Couldn't start the update.");
+    QFile::remove(workDir() + "/swap.log"); // the log of an earlier swap must not stand for this one
+    QProcess swap;
+    swap.setWorkingDirectory(workDir());
+    if (windows) {
+        QStringList env = QProcess::systemEnvironment();
+        env << UpdateLogic::swapEnvironment(QCoreApplication::applicationDirPath(), stagedDir, exe);
+        swap.setEnvironment(env);
+        swap.setProgram("cmd.exe");
+        swap.setArguments({"/c", QDir::toNativeSeparators(script)});
+    } else {
+        swap.setProgram("/bin/sh");
+        swap.setArguments({script});
+    }
+    if (!swap.startDetached()) return fail("Couldn't start the update.");
     QCoreApplication::quit();
 }

@@ -32,6 +32,10 @@ Asset checksumAsset(const Release& release);
 QString checksumOf(const QByteArray& sums, const QString& name);
 /// The script that swaps the new install in after process pid ended and starts it again (shell or batch by system)
 QString swapScript(bool windows, qint64 pid, const QString& installDir, const QString& stagedDir, const QString& exeName);
+/// The variables ("NAME=value") that give the Windows script its paths: cmd reads the environment in UTF-16
+QStringList swapEnvironment(const QString& installDir, const QString& stagedDir, const QString& exeName);
+/// Why the last swap stopped, from its swap.log, or empty when it finished (or there is no log)
+QString swapFailure(const QString& log);
 } // namespace UpdateLogic
 
 class Updater : public QObject {

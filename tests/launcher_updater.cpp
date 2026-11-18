@@ -2,6 +2,7 @@
 // Copyright 2026 the inkypaint contributors
 #include "updater.h"
 #include <QCoreApplication>
+#include <QDir>
 #include <QDebug>
 #define CHECK(x) do { if (!(x)) { qCritical() << __LINE__ << #x; return 1; } } while (0)
 using namespace UpdateLogic;
@@ -37,7 +38,16 @@ int main(int argc, char** argv) {
     CHECK(sh.contains("kill -0 4242") && sh.contains("'/opt/in ky/inkypaint.new'"));
     CHECK(sh.indexOf("kill -0") < sh.indexOf("mv ") && sh.contains("nohup '/opt/in ky/inkypaint'/inkypaint"));
     QString bat = swapScript(true, 1, "C:/Apps/inkypaint", "C:/Apps/inkypaint.new", "inkypaint.exe");
-    CHECK(bat.contains("inkypaint.old") && bat.contains("goto retry") && bat.contains("start \"\"") && bat.contains("inkypaint.exe"));
+    CHECK(bat.contains("goto retry") && bat.contains("start \"\"") && bat.contains("%INKY_INST%"));
+    // cmd reads a batch file in the OEM code page: the Windows script holds no path, the environment gives them
+    CHECK(!bat.contains("C:") && !bat.contains("inkypaint"));
+    QStringList env = swapEnvironment("C:/Users/José/inkypaint", "C:/Users/José/inkypaint.new", "inkypaint.exe");
+    CHECK(env.contains(QString("INKY_INST=") + QDir::toNativeSeparators("C:/Users/José/inkypaint")));
+    CHECK(env.contains(QString("INKY_OLD=") + QDir::toNativeSeparators("C:/Users/José/inkypaint.old")));
+    CHECK(env.contains("INKY_EXE=inkypaint.exe"));
+    // a stopped swap names its step on the next start; a finished one, or one that still runs, names nothing
+    CHECK(swapFailure("swap \r\nthe install folder stayed in use  \r\n") == "the install folder stayed in use");
+    CHECK(swapFailure("swap \r\ndone \r\n").isEmpty() && swapFailure("swap \r\n").isEmpty() && swapFailure("").isEmpty());
     qInfo("PASS launcher updater: versions, Forgejo release, package choice, checksums and swap scripts");
     return 0;
 }
