@@ -47,6 +47,15 @@ final class AppModel {
     private(set) var playStarted: Date?
     private(set) var lastExit: String?
     private(set) var hideWhilePlaying: Bool
+    /// LLVM's optimization of the game's code when it is recompiled, which the recompile passes as -O: 0 is the
+    /// fastest recompile and the slowest game, 3 the opposite. It applies at the next recompile.
+    private(set) var recompileOptimization: Int
+    func setRecompileOptimization(_ level: Int) {
+        let level = min(3, max(0, level))
+        guard level != recompileOptimization else { return }
+        recompileOptimization = level
+        UserDefaults.standard.set(level, forKey: "recompileOptimization")
+    }
     let directLaunch: Bool
     var onDirectExit: ((Int32) -> Void)?
 
@@ -77,6 +86,7 @@ final class AppModel {
         paths = p
         settings = GameSettings(url: p.settings, isRaiders: p.isRaiders)
         hideWhilePlaying = UserDefaults.standard.object(forKey: "hideWhilePlaying") as? Bool ?? true
+        recompileOptimization = min(3, max(0, UserDefaults.standard.object(forKey: "recompileOptimization") as? Int ?? 3))
         online.settings = settings
         if !p.isPrepared { pane = .files }
     }
@@ -192,10 +202,10 @@ final class AppModel {
     func recompile() {
         pane = .files
         preparer.reset()
-        preparer.start(sources: sources, paths: paths, recompileOnly: true)
+        preparer.start(sources: sources, paths: paths, recompileOnly: true, optimization: recompileOptimization)
     }
 
-    func prepare() { preparer.start(sources: sources, paths: paths) }
+    func prepare() { preparer.start(sources: sources, paths: paths, optimization: recompileOptimization) }
 
     // MARK: online play before the preparation
 

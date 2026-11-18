@@ -14,6 +14,7 @@ struct FilesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 hero
+                if model.preparer.phase == .idle { OptimizationCard() }
                 if model.preparer.isRunning || model.preparer.phase != .idle {
                     PrepareProgress()
                 } else if model.isPrepared {
@@ -108,6 +109,40 @@ struct FilesView: View {
             }
         }
         .padding(.bottom, 4)
+    }
+}
+
+/// The recompile's level for the game's code (AppModel.recompileOptimization): a stepped slider from the fastest
+/// recompile to the fastest game.
+private struct OptimizationCard: View {
+    @Environment(AppModel.self) private var model
+    private static let words = ["the fastest recompile, the slowest game", "a quick recompile with some optimization",
+                                "a balanced recompile and game", "the fastest game, the slowest recompile"]
+
+    var body: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Recompile optimization").font(.headline)
+                Text("How hard the recompiler works on the game's code. A higher level takes longer to recompile and makes the game faster. The level applies when the game is recompiled next.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Text("Faster recompile").font(.caption).foregroundStyle(.secondary)
+                    Slider(value: Binding(get: { Double(model.recompileOptimization) },
+                                          set: { model.setRecompileOptimization(Int($0.rounded())) }),
+                           in: 0...3, step: 1)
+                        .accessibilityLabel("Recompile optimization")
+                    Text("Faster game").font(.caption).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 0) { // the track's labels, each under its step
+                    ForEach(0..<4, id: \.self) { level in
+                        Text("O\(level)").font(.caption2).foregroundStyle(.secondary)
+                        if level < 3 { Spacer() }
+                    }
+                }
+                Text("O\(model.recompileOptimization): \(Self.words[model.recompileOptimization])").font(.callout)
+            }
+        }
     }
 }
 

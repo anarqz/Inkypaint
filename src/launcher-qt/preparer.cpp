@@ -77,6 +77,8 @@ int Preparer::jobs() {
     return int(qBound<qint64>(2, (gb - 2) * 1024 / 768, threads));
 }
 
+void Preparer::setOptimization(int level) { optimization_ = qBound(0, level, 3); }
+
 void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly) {
     if (running()) return;
     if (!Bundled::isComplete()) {
@@ -145,11 +147,12 @@ void Preparer::step() {
             if (target.isDir() && target.fileName() == paths_.titleID)
                 outdir = target.absolutePath();
         }
-        /* -O 3: LLVM's most aggressive optimization of the game's code. The runtime's own JIT keeps its level from
-           the game's ini (optimization_level, 2 by default), which only an AOT pack needs to match. A game that is
-           made already keeps its code until it is prepared again: the level is part of what the module records */
+        /* -O <optimization_>: LLVM's level for the game's code, which the player picks on the Files page. The runtime's
+           own JIT keeps its level from the game's ini (optimization_level, 2 by default), which only an AOT pack needs
+           to match. A game that is made already keeps its code until it is prepared again: the level is part of what
+           the module records */
         run({"--data", paths_.data, "-r", paths_.work(), "--outdir", outdir, "--runtime", Bundled::runtime(), "--jobs",
-             QString::number(jobs()), "-O", "3"});
+             QString::number(jobs()), "-O", QString::number(optimization_)});
     }
     emit changed();
 }

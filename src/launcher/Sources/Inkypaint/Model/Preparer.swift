@@ -88,7 +88,7 @@ final class Preparer {
         return max(2, min(cores, (gb - 2) * 1024 / 768))
     }
 
-    func start(sources: GameSources, paths: GamePaths, recompileOnly: Bool = false) {
+    func start(sources: GameSources, paths: GamePaths, recompileOnly: Bool = false, optimization: Int = 3) {
         guard !isRunning else { return }
         guard let runtime = Bundled.runtime else {
             phase = .failed("This copy of inkypaint doesn't contain the runtime. Build the app with ./inkypaint.sh launcher.")
@@ -101,7 +101,8 @@ final class Preparer {
         extractFraction = 0
         compileFraction = 0
         functionProgress = false
-        Task { await run(runtime: runtime, sources: sources, paths: paths, recompileOnly: recompileOnly) }
+        Task { await run(runtime: runtime, sources: sources, paths: paths, recompileOnly: recompileOnly,
+                         optimization: min(3, max(0, optimization))) }
     }
 
     func cancel() {
@@ -153,7 +154,8 @@ final class Preparer {
         }
     }
 
-    private func run(runtime: URL, sources: GameSources, paths original: GamePaths, recompileOnly: Bool) async {
+    private func run(runtime: URL, sources: GameSources, paths original: GamePaths, recompileOnly: Bool,
+                     optimization: Int) async {
         var paths = original
         if recompileOnly && !paths.isExtracted && paths.isPrepared {
             paths.sourceFolder = paths.gameDir.appendingPathComponent("\(paths.titleID)_data", isDirectory: true)
@@ -194,8 +196,12 @@ final class Preparer {
             let target = paths.gameDir.resolvingSymlinksInPath()
             // not only a prepared game's: a stopped recompile deleted the old code, and the game is made there again
             let outdir = target.lastPathComponent == paths.titleID ? target.deletingLastPathComponent() : paths.recompiled
+            // -O <optimization>: LLVM's level for the game's code, which the player picks on the Files page. The
+            // runtime's own JIT keeps its level from the game's ini (optimization_level, 2 by default), which only an
+            // AOT pack built from the game's JIT cache needs to match. A game that is made already keeps its code
+            // until it is prepared again: the level is part of what the module records
             try await execute(runtime, ["--data", data, "-r", paths.work.path, "--outdir", outdir.path,
-                                        "--runtime", runtime.path, "--jobs", String(Self.jobs), "-O", "2"],
+                                        "--runtime", runtime.path, "--jobs", String(Self.jobs), "-O", String(optimization)],
                               expectedTitle: paths.titleID)
             compileFraction = 1
             phase = paths.isPrepared ? .done : .failed("The recompile ended without making the game. See the details.")

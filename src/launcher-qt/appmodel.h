@@ -47,6 +47,8 @@ class AppModel : public QObject {
     Q_PROPERTY(ModsModel* mods READ mods CONSTANT)
     Q_PROPERTY(QString setupStep READ setupStep NOTIFY changed) // idle, askingOnline, downloadingPatches
     Q_PROPERTY(QString recompileAsk READ recompileAsk NOTIFY changed) // "", or the recompile waiting for a yes: code, full
+    // the recompile's -O: 0 is its fastest level and the game's slowest, 3 the opposite (the Files page's slider)
+    Q_PROPERTY(int recompileOptimization READ recompileOptimization WRITE setRecompileOptimization NOTIFY changed)
 public:
     explicit AppModel(QObject* parent = nullptr);
     QString pane() const { return pane_; }
@@ -93,6 +95,8 @@ public:
     ModsModel* mods() { return &mods_; }
     QString setupStep() const { return setupStep_; }
     QString recompileAsk() const { return recompileAsk_; }
+    int recompileOptimization() const { return optimization_; }
+    void setRecompileOptimization(int level);
 
     Q_INVOKABLE void play();
     // Selects a shortcut's game without changing launcher preferences.
@@ -159,6 +163,7 @@ private:
     bool direct_ = false;
     bool discord_ = true;
     bool gameOnline_ = false; // the running game got the GRID0+ password: it plays online
+    int optimization_ = 3;    // the recompile's level for the game's code, kept for the next recompile
     bool stopping_ = false; // Quit was asked for: its end is no surprise
     bool askingQuit_ = false; // quitRequested is waiting for answerQuit: a second request does not ask again
     QTimer* quitPoll_ = nullptr;

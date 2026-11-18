@@ -20,6 +20,8 @@ AppModel::AppModel(QObject* parent) : QObject(parent) {
     paths_.sourcePackage = s.value("sourcePackage/" + paths_.titleID).toString();
     hide_ = s.value("hideWhilePlaying", true).toBool();
     discord_ = s.value("discordPresence", true).toBool();
+    optimization_ = qBound(0, s.value("recompileOptimization", 3).toInt(), 3);
+    preparer_.setOptimization(optimization_);
     settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
     settings_.setPath(paths_.settings());
     online_.setSettings(&settings_);
@@ -67,6 +69,15 @@ QString AppModel::spaceLine() const {
     qint64 free = freeSpace(paths_.data);
     if (free < 0) return "Needs about 13 GB.";
     return "Needs about 13 GB, " + QLocale().formattedDataSize(free, 1, QLocale::DataSizeTraditionalFormat) + " free.";
+}
+
+void AppModel::setRecompileOptimization(int level) {
+    level = qBound(0, level, 3);
+    if (level == optimization_) return;
+    optimization_ = level;
+    QSettings().setValue("recompileOptimization", level);
+    preparer_.setOptimization(level);
+    emit changed();
 }
 
 void AppModel::setDiscordPresence(bool on) {

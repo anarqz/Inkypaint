@@ -57,6 +57,9 @@ public:
     QString started() const;
     /// Parallel compiles: two with 8 GB or less, which otherwise swaps; more with more memory
     static int jobs();
+    /// LLVM's level for the game's code, which the recompile passes as -O: 0 is the fastest recompile and the slowest
+    /// game, 3 the opposite (AppModel's recompileOptimization)
+    void setOptimization(int level);
 
     void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false);
     void installDlc(const QString& file, const GameSources* sources, const GamePaths& paths);
@@ -88,6 +91,7 @@ private:
     QString partial_;
     bool cancelled_ = false;
     bool dlc_ = false;
+    int optimization_ = 3; // the recompile's -O
     QStringList dlcQueue_; // the packages still to install after the one running
     GamePaths paths_;
     QStringList extractArgs_;
