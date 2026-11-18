@@ -5731,6 +5731,8 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
                 spv_emit_execution_mode(e, fn, 5298 /* OutputTrianglesEXT */, 0, 0);
             }
         }
+        if (!c->failed && stage == ST_VS && si->writes_point_size)
+            spv_emit_execution_mode(e, fn, 20 /* OutputPoints */, 0, 0); /* without it a point list's size is undefined */
         if (!c->failed) {
             SpvShaderStage model = stage == ST_TS   ? SPV_STAGE_TASK
                                    : stage == ST_MS ? SPV_STAGE_MESH

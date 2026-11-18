@@ -1832,8 +1832,11 @@ VkSampler vk_tex_bind_sampler(const u32* tsc, const u32* tic, const ShTex* st, i
     g_vk_tex_samplers++;
     u32 tc[8];
     memcpy(tc, tsc, sizeof tc);
-    /* the compare mode is what the shader declares */
-    if (st->shadow) {
+    /* The compare mode is what the shader declares, and only a depth view compares: when the texture is a color one,
+       fs_key's dm has the program compare its first component itself, so its sampler must not compare. A sampler that
+       does on a color view is undefined (VUID-vkCmdDrawIndexed-None-06479, which one game's draws hit on R32_SFLOAT) */
+    int compare = st->shadow && !num && !(tex && !tex->f.depth && !tex->f.is_int);
+    if (compare) {
         if (!((tc[0] >> 9) & 1)) tc[0] = (tc[0] & ~(7u << 10)) | 1u << 9 | 3u << 10; /* LEQUAL */
     } else
         tc[0] &= ~(1u << 9);
