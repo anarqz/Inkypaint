@@ -3074,6 +3074,27 @@ static void pf_load(void* arg) {
     g_pf.ship.max = SHIP_MAX;
     g_pf.ship.pack = g_settings.compress_prepared_shaders ? PF_PACK_SHADERS : 0;
     g_pf.file.pack = g_settings.compress_shader_cache ? PF_PACK_UNITS : 0;
+    /* A seed contains complete pipeline keys and their shader records. Import it only for an empty local cache;
+       from then on the local cache is appended to normally, including discoveries from this run. */
+    if (g_settings.prepare_shaders == 2 && g_settings.startup_pipeline_seed && g_datadir[0] &&
+        !snx_path_exists(g_pf.path)) {
+        const char* data = g_addondir[0] ? g_addondir : g_datadir;
+        char* folder = snx_path_join(data, "pipeline-warmup");
+        char path[sizeof g_pf.path], why[256];
+        u64 bytes;
+        if (folder) {
+            pf_driver_path(path, sizeof path, folder, g_exename, g_driver_tag, ".vkshaders");
+            snx_path_native(path);
+            if (pf_matches(path, key)) {
+                int imported = pf_adopt(g_pf.path, path, &bytes, why, sizeof why);
+                if (imported > 0)
+                    LOG("vulkan: using startup pipeline seed %s (%llu bytes)\n", path, (unsigned long long)bytes);
+                else if (imported < 0)
+                    WARN("vulkan: could not import startup pipeline seed %s (%s)\n", path, why);
+            }
+            free(folder);
+        }
+    }
     {
         FILE* there = fopen(g_pf.path, "rb");
         if (there)

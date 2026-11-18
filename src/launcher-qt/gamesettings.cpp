@@ -156,6 +156,9 @@ const QVariantList& catalog() {
                    setting("prepare_shaders", "Performance", "Shaders of earlier runs",
                            "Made before the game starts for no stutter, or while it plays to start sooner.", "choice", "2", true,
                            {option("2", "Before starting"), option("1", "While playing"), option("0", "Off")}),
+                   setting("startup_pipeline_seed", "Performance", "Startup shader seed",
+                           "Uses the prepared pipeline seed in the game's data folder when no shader cache exists yet. "
+                           "Works with Shaders of earlier runs set to Before starting.", "toggle", "1", true),
                    setting("precise_float", "Performance", "Shader math",
                            "Fast lets the driver optimize the game's shaders. Exact rounds as the Switch does.", "choice",
                            "2", false,

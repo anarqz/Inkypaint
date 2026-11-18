@@ -173,6 +173,19 @@ static u8* pf_header(const char* key, size_t* size) {
     return h;
 }
 
+int pf_matches(const char* path, const char* key) {
+    size_t size;
+    u8* expected = pf_header(key, &size);
+    if (!expected) return 0;
+    FILE* file = fopen(path, "rb");
+    u8* actual = file ? malloc(size) : NULL;
+    int matches = actual && fread(actual, 1, size, file) == size && !memcmp(actual, expected, size);
+    free(actual);
+    if (file) fclose(file);
+    free(expected);
+    return matches;
+}
+
 /* The open unit's records (pf->open to the end, whole records), once they reach PF_UNIT_BYTES: read back, checked,
    packed and written over themselves as one PF_UNIT record, the file cut after it, and the next unit opened there.
    Records that can't be read back or don't come out smaller are left unpacked, and the next unit starts after them; a
