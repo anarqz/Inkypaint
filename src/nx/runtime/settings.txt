@@ -1637,6 +1637,13 @@ setting IR branch profile
     help it was taken and not taken. The recompiler gives LLVM those odds for each branch whose address and word
     help match. Empty: select a matching manifested profile in the game's data folder. off disables branch weights.
     help It applies to the next recompile, and to the JIT's next run
+setting Profile-guided AOT tiers
+    key aot_profile_tiers
+    int 0 1
+    default 0
+    words Off|On
+    recompile
+    help 1 with -O2 and --layout keeps ranked functions at O2 and compiles other functions with LLVM's O1 pipeline.
 setting IR branch counters
     key ir_branch_counts
     int 0 1

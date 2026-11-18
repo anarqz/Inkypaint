@@ -777,6 +777,7 @@ static int make_program(const MakeArgs* a, int index) {
             goto done;
         }
         if (layout) llvm.layout = read_addresses(layout, 1, &llvm.layout_count);
+        llvm.profile_tiers = g_settings.profile_guided_aot_tiers && llvm.opt == '2' && llvm.layout_count;
         llvm.branch_counts = index == a->primary && g_settings.ir_branch_counters;
         llvm.profile_identity = llvm.branch_counts && profile_modules ? profile_identity : NULL;
         if (llvm.branch_counts && (!llvm.layout_count || !program.npdm.is64)) {

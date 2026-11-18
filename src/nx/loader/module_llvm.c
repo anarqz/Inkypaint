@@ -52,6 +52,8 @@ typedef struct {
     Unit* units;
     size_t* order; /* the units by their estimated compile time, the longest first (unit_plan) */
     size_t* rank; /* per function: its place in the --layout order, or NO_RANK. NULL without one */
+    size_t* functions; /* tiered unit slots to original function indices, NULL for address order */
+    size_t* slots; /* inverse of functions */
     size_t count, next, done, functions_done;
     /* the memory the units being compiled may hold together (memory_budget), what those hold now by unit_plan's
        count, and how many they are: a thread takes the first unit of the order that fits, and waits for one to end
@@ -135,16 +137,19 @@ static void written_unit(void* arg, size_t index) {
     p->units[index - p->first].object = NULL;
 }
 
-static SnxIr* new_ir(const SnxLlvmBuild* build, const char* name, char* error, size_t error_size) {
-    return build->triple ? snx_ir_new_target(name, build->opt, build->triple, error, error_size)
-                         : snx_ir_new(name, build->opt, error, error_size);
+static SnxIr* new_ir(const SnxLlvmBuild* build, const char* name, char opt, char* error, size_t error_size) {
+    return build->triple ? snx_ir_new_target(name, opt, build->triple, error, error_size)
+                         : snx_ir_new(name, opt, error, error_size);
 }
+
+static size_t function_index(const Queue* q, size_t slot) { return q->functions ? q->functions[slot] : slot; }
 
 /* The unit's functions [first, last) in an order that emits each one after the functions of the unit it calls
    directly (BL) or jumps to (B): a post-order of those calls, so ir_promote.c has a callee's summary when it promotes
    the calls of it. In a cycle of calls the first one reached goes before the callers it summarizes, which then call
    it as they call any other function. NULL out of memory (the address order then) */
-static size_t* callees_first(SnxCodegen* codegen, size_t first, size_t last) {
+static size_t* callees_first(const Queue* q, size_t first, size_t last) {
+    SnxCodegen* codegen = q->codegen;
     size_t n = last - first, top = 0, done = 0;
     size_t *order = (size_t*)malloc((n ? n : 1) * sizeof(size_t)),
            *stack = (size_t*)malloc((n ? n : 1) * sizeof(size_t));
@@ -161,7 +166,7 @@ static size_t* callees_first(SnxCodegen* codegen, size_t first, size_t last) {
         stack[top++] = root;
         while (top) {
             size_t f = stack[top - 1];
-            const SnxFunction* fn = &codegen->functions[first + f];
+            const SnxFunction* fn = &codegen->functions[function_index(q, first + f)];
             size_t callee = n;
             while (next[f] < fn->count && callee == n) {
                 SnxU64 address = snx_function_address(fn, next[f]++), target;
@@ -174,16 +179,16 @@ static size_t* callees_first(SnxCodegen* codegen, size_t first, size_t last) {
                 target = snx_a64_branch_target(&insn, address);
                 to = snx_codegen_function(codegen, target);
                 if (!to || to->start != target) continue;
-                if ((size_t)(to - codegen->functions) < first || (size_t)(to - codegen->functions) >= last) continue;
-                if (!state[(size_t)(to - codegen->functions) - first])
-                    callee = (size_t)(to - codegen->functions) - first;
+                size_t index = (size_t)(to - codegen->functions);
+                size_t slot = q->slots ? q->slots[index] : index;
+                if (slot >= first && slot < last && !state[slot - first]) callee = slot - first;
             }
             if (callee < n) {
                 state[callee] = 1;
                 stack[top++] = callee;
             } else {
                 state[f] = 2;
-                order[done++] = first + f;
+                order[done++] = function_index(q, first + f);
                 --top;
             }
         }
@@ -205,15 +210,16 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
     int rc;
     size_t* order;
     sprintf(name, "code_%03lu", (unsigned long)index);
-    ir = new_ir(q->build, name, error, error_size);
+    int cold = q->functions && u->opt == '1';
+    ir = new_ir(q->build, name, cold ? '1' : q->build->opt, error, error_size);
     if (!ir) return -1;
     /* a big function without InstCombine, where the pipeline is the recompile's own (SnxIrTuning.big) */
-    int big = u->big && q->build->tuning && q->build->tuning->light && q->build->tuning->big;
-    snx_ir_tune(ir, big ? q->build->tuning->big : q->build->tuning);
+    int big = !cold && u->big && q->build->tuning && q->build->tuning->light && q->build->tuning->big;
+    if (!cold) snx_ir_tune(ir, big ? q->build->tuning->big : q->build->tuning);
     snx_ir_stale_checks(ir);
-    order = callees_first(q->codegen, u->first, u->last);
+    order = callees_first(q, u->first, u->last);
     for (size_t k = u->first; k < u->last; ++k) {
-        i = order ? order[k - u->first] : k;
+        i = order ? order[k - u->first] : function_index(q, k);
         ir->count_branches = q->build->branch_counts && q->rank && q->rank[i] != NO_RANK;
         snx_ir_emit(ir, q->codegen, &q->codegen->functions[i]);
         if (q->rank && q->rank[i] != NO_RANK) {
@@ -301,7 +307,11 @@ static void worker(Queue* q) {
         start = snx_seconds();
         rc = compile_unit(q, i, error, sizeof(error));
         seconds = snx_seconds() - start;
-        label = rc || q->build->quiet ? NULL : snx_chunk_label(q->codegen, q->units[i].first, q->units[i].last);
+        const Unit* built = &q->units[i];
+        label = NULL;
+        if (!rc && !q->build->quiet)
+            label = q->functions ? snx_format("%zu functions", built->last - built->first)
+                                 : snx_chunk_label(q->codegen, built->first, built->last);
         if (label && q->units[i].opt != q->build->opt) {
             char* at = snx_format("%s, at O%c", label, q->units[i].opt);
             free(label);
@@ -713,16 +723,16 @@ static void report_units(const Queue* q, const SnxLlvmBuild* build, int quiet) {
    function's size: four times the instructions of one giant function took 6.4 to 6.6 times as long, value numbering
    (GVN) and the SLP vectorizer most of it, where O1 (without either) took 1.8 to 2.9 times as long, a fifth to a
    third of O2's time */
-static double unit_cost(const SnxCodegen* codegen, const Unit* u, int light) {
+static double unit_cost(const Queue* q, const Unit* u, int light) {
     double cost = 0;
     size_t i;
     /* Under the recompile's own short pipeline the time is the code generator's, which takes a big function about
        ten times as long an instruction as the others: 13 s for a unit of 90000 instructions in 900 functions, 6 to
        13 s for one function of 5600 to 12000, 45 s for one of 19589. Counted at O1's 0.4, those were the last units
        taken, and a recompile ended with one thread on the longest unit of all while the others had nothing left */
-    if (light && u->big) return (double)codegen->functions[u->first].count * 10.0;
+    if (light && u->big) return (double)q->codegen->functions[function_index(q, u->first)].count * 10.0;
     for (i = u->first; i < u->last; ++i) {
-        double n = (double)codegen->functions[i].count;
+        double n = (double)q->codegen->functions[function_index(q, i)].count;
         cost += u->opt == '1' || u->opt == '0' ? n * 0.4 : n * (1.0 + n / 8192.0);
     }
     return cost;
@@ -731,12 +741,13 @@ static double unit_cost(const SnxCodegen* codegen, const Unit* u, int light) {
    950 MB while LLVM made its code, 48 KB an instruction; units of 90000 instructions in 900 functions held 70 MB, and
    one of mostly floating point 480 MB. LLVM's memory is a function's at a time, so a big function is the case that
    counts */
-static SnxU64 unit_memory(const SnxCodegen* codegen, const Unit* u) {
+static SnxU64 unit_memory(const Queue* q, const Unit* u) {
     SnxU64 instructions = 0, most = 0;
     size_t i;
     for (i = u->first; i < u->last; ++i) {
-        instructions += codegen->functions[i].count;
-        if (codegen->functions[i].count > most) most = codegen->functions[i].count;
+        size_t count = q->codegen->functions[function_index(q, i)].count;
+        instructions += count;
+        if (count > most) most = count;
     }
     return ((SnxU64)64 << 20) + instructions * 1024 + most * 48 * 1024;
 }
@@ -785,29 +796,59 @@ static size_t module_of(const SnxCodegen* codegen, SnxU64 address) {
 static void unit_plan(Queue* q, const SnxCodegen* codegen, size_t limit, size_t big, char opt, int light) {
     size_t first, last, count, i;
     UnitCost* costs;
+    size_t hot = 0, cold = 0;
+    if (q->build->profile_tiers && q->rank && opt == '2') {
+        size_t n = codegen->function_count, slot = 0;
+        q->functions = (size_t*)snx_alloc(n * sizeof *q->functions);
+        q->slots = (size_t*)snx_alloc(n * sizeof *q->slots);
+        /* Partition within each module so scattered hot addresses don't create one unit per hot function. */
+        for (first = 0; first < n; first = last) {
+            size_t module = module_of(codegen, codegen->functions[first].start);
+            for (last = first + 1; last < n && module_of(codegen, codegen->functions[last].start) == module; ++last) {}
+            for (int ranked = 1; ranked >= 0; --ranked)
+                for (i = first; i < last; ++i)
+                    if (ranked == (q->rank[i] != NO_RANK)) {
+                        q->slots[i] = slot;
+                        q->functions[slot++] = i;
+                    }
+        }
+    }
+    int tiered = q->functions != NULL;
     if (opt == '0' || opt == '1') big = 0;
     for (first = 0; first < codegen->function_count; first = last) {
         Unit* u = &q->units[q->count++];
-        size_t module = module_of(codegen, codegen->functions[first].start);
+        size_t index = function_index(q, first);
+        size_t module = module_of(codegen, codegen->functions[index].start);
+        int ranked = tiered && q->rank[index] != NO_RANK;
         last = first;
         count = 0;
-        if (big && codegen->functions[first].count > big)
+        if (big && codegen->functions[index].count > big)
             last = first + 1;
-        else
-            do { count += codegen->functions[last++].count; } while (last < codegen->function_count && count < limit &&
-                                                                    !(big && codegen->functions[last].count > big) &&
-                                                                    module_of(codegen, codegen->functions[last].start) ==
-                                                                        module);
+        else {
+            while (last < codegen->function_count) {
+                size_t next = function_index(q, last);
+                if (last > first && (count >= limit || (tiered && ranked != (q->rank[next] != NO_RANK)) ||
+                                     (big && codegen->functions[next].count > big) ||
+                                     module_of(codegen, codegen->functions[next].start) != module))
+                    break;
+                count += codegen->functions[next].count;
+                ++last;
+            }
+        }
         u->first = first;
         u->last = last;
-        u->big = big && codegen->functions[first].count > big;
-        u->opt = u->big && !light ? '1' : opt;
+        u->big = big && codegen->functions[index].count > big;
+        u->opt = tiered ? (ranked ? '2' : '1') : (u->big && !light ? '1' : opt);
+        if (ranked) hot += last - first;
+        else cold += last - first;
     }
+    if (tiered && !q->build->quiet)
+        printf("AOT tiers: %zu functions at O2, %zu at O1\n", hot, cold);
     q->order = (size_t*)snx_alloc((q->count + 1) * sizeof *q->order);
     costs = (UnitCost*)snx_alloc((q->count + 1) * sizeof *costs);
     for (i = 0; i < q->count; ++i) {
-        costs[i].cost = unit_cost(codegen, &q->units[i], light);
-        q->units[i].memory = unit_memory(codegen, &q->units[i]);
+        costs[i].cost = unit_cost(q, &q->units[i], light && (!tiered || q->units[i].opt == '2'));
+        q->units[i].memory = unit_memory(q, &q->units[i]);
         costs[i].unit = i;
     }
     qsort(costs, q->count, sizeof *costs, by_cost);
@@ -874,7 +915,6 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     limit = options->chunk_instrs ? options->chunk_instrs : (size_t)g_settings.unit_size;
     q.units = (Unit*)snx_alloc((codegen.function_count + 1) * sizeof(*q.units));
     memset(q.units, 0, (codegen.function_count + 1) * sizeof(*q.units));
-    unit_plan(&q, &codegen, limit, options->big_function, build->opt, build->tuning && build->tuning->light);
     q.codegen = &codegen;
     q.build = build;
     q.budget = memory_budget();
@@ -902,7 +942,12 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
             snx_error("branch counters: no function matches the layout profile");
             goto done;
         }
+        if (!placed) {
+            free(q.rank);
+            q.rank = NULL;
+        }
     }
+    unit_plan(&q, &codegen, limit, options->big_function, build->opt, build->tuning && build->tuning->light);
     if (build->unit_cache) {
         char llvm[128];
         SnxUnitIdentity identity;
@@ -927,7 +972,7 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     }
     /* the module descriptor */
     start = snx_seconds();
-    ir = new_ir(build, "module", error, sizeof(error));
+    ir = new_ir(build, "module", build->opt, error, sizeof(error));
     if (!ir) {
         snx_error("LLVM backend: %s", error);
         goto done;
@@ -1054,6 +1099,8 @@ done:
     free(q.units);
     free(q.order);
     free(q.rank);
+    free(q.functions);
+    free(q.slots);
     free(inputs);
     free(module_object);
     free(rtlib_object);

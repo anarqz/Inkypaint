@@ -59,6 +59,7 @@ static struct {
     char disk_touch[512];
     size_t disk_cut;
     const char* triple; /* the next builds' SnxLlvmBuild.triple: a pack */
+    const char* tier_ir;
 } g_unit_cache;
 
 #define CHECK(x)                                                                                                       \
@@ -168,6 +169,7 @@ static int build(const char* folder, const char* output, SnxU64 limit) {
     SnxProgram loaded = {0};
     SnxCodegenOptions options = {0};
     SnxLlvmBuild llvm = {0};
+    const SnxU64 hot = SNX_CODE_BASE + TEXT_OFF + F1;
     image.name = "test";
     image.base = SNX_CODE_BASE;
     image.size = sizeof g_unit_cache.memory;
@@ -196,6 +198,13 @@ static int build(const char* folder, const char* output, SnxU64 limit) {
     llvm.unit_cache_limit = limit;
     llvm.wrappers = &g_unit_cache.wrappers;
     llvm.unit_cache_disk = g_unit_cache.disk ? g_unit_cache.disk : roomy_disk;
+    if (g_unit_cache.tier_ir) {
+        options.chunk_instrs = 32; /* without tiering both functions would be in one unit */
+        llvm.keep_ir = g_unit_cache.tier_ir;
+        llvm.layout = &hot;
+        llvm.layout_count = 1;
+        llvm.profile_tiers = 1;
+    }
     return snx_build_module_llvm(&loaded, &options, &llvm);
 }
 
@@ -817,6 +826,26 @@ int main(void) {
     pack_records();
     pack_units();
     free_room();
+#if !defined(_WIN32) && !defined(__APPLE__)
+    {
+        const char* tier = "snx-test-unit-cache.tier";
+        snx_remove_tree(tier);
+        CHECK(!snx_mkdirs(tier));
+        g_unit_cache.tier_ir = tier;
+        program(1);
+        CHECK(!build(NULL, "snx-test-unit-cache.tier/module.so", 0));
+        CHECK(run("snx-test-unit-cache.tier/module.so") == 42);
+        size_t bytes;
+        char* hot = (char*)snx_read_file("snx-test-unit-cache.tier/code_000.ll", &bytes);
+        char* cold = (char*)snx_read_file("snx-test-unit-cache.tier/code_001.ll", &bytes);
+        CHECK(hot && !strstr(hot, "snx.unit_opt"));
+        CHECK(cold && strstr(cold, "!\"snx.unit_opt\", i32 49"));
+        free(hot);
+        free(cold);
+        g_unit_cache.tier_ir = NULL;
+        snx_remove_tree(tier);
+    }
+#endif
     snx_remove_tree(folder);
     for (i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
         snx_remove_tree(dirs[i]);

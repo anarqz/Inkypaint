@@ -142,6 +142,8 @@ the game's image read from that image.
   decoder, LLVM version, and ABI. Recompile with `--ir_branch_counts=0`; use `--ir_branch_profile=off` for the
   unweighted control. Keep the same layout for both comparisons and reserve a separate route for validation.
   Collection needs Linux, a native ELF module, and a directly launched child.
+  With `-O2 --layout FILE --aot_profile_tiers=1`, the recompiler groups ranked and unranked functions separately
+  within each module, compiling the unranked units at `-O1`.
 - The generated code polls `CPU.poll` on backward branches inside a function and at the `D_` dispatch, as `codegen.c`'s C
   does, so a loop without SVCs gives its core to a waiting thread of higher priority. A backward branch's poll then
   leaves the function: it calls the function itself at the branch's target, which its entry and `D_` send to the
