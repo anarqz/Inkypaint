@@ -12,6 +12,8 @@
 
 /* Indexes the game's data folder and maps RomFS and ExeFS for the run. Called once, before any guest file is loaded */
 void fs_init(const char* keys, const char* title_keys);
+/* the mods played change ExeFS files that the program was not recompiled with, for a notice to recompile */
+int fs_mods_stale(void);
 /* save_layout=global's saves under root (the data folder's save/), this title's folders there now grafted: after the
    users are known, before the game runs (fs.c's save_global) */
 void fs_saves_init(const char* root);
