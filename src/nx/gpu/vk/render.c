@@ -20,6 +20,9 @@
 #include "nx/gpu/shader/sm86.h"
 #include "nx/gpu/shader/advanced_blend_spirv.h"
 #include "nx/hle/services/nvdrv.h"
+#include "nx/hle/hle.h"
+#include "nx/hle/kernel/kernel.h"
+#include "nx/runtime/driver/inkypaint.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pipeline_parts.h"
@@ -5636,6 +5639,28 @@ retry:
     vk_rtdump_draw(vs ? vs->hash : 0, fs ? fs->hash : 0);
     pred_begin(cb, o->pred);
     rec_draw_tag(vs ? vs->hash : 0, fs ? fs->hash : 0); /* the vertex or mesh program, the fragment program */
+    /* A vertex program that the host's GPU cannot take, left out: skip_draw_program's, or one that
+       skip_render_map.ini names for this title. The console's rasterizer drops the primitive that a NaN or infinite
+       position describes, and an NVIDIA GPU stops responding on one */
+    {
+        static u64 skip_hash;
+        static int skip_read;
+        const char* why = NULL;
+        if (!skip_read) {
+            skip_read = 1;
+            if (g_settings.skip_draw_program[0]) skip_hash = strtoull(g_settings.skip_draw_program, NULL, 16);
+        }
+        if (vs && skip_hash && vs->hash == skip_hash)
+            why = "skip_draw_program";
+        else if (vs && inkypaint_skip_draw(g_hle.kernel.title_id, vs->hash))
+            why = "skip_render_map.ini";
+        if (why) {
+            WARN("vulkan: the draw of %016llx is skipped (%s)\n", (unsigned long long)vs->hash, why);
+            g_vk_skipped++;
+            pred_end(cb, o->pred);
+            return;
+        }
+    }
     if (mesh && dc->indirect)
         rec_CmdDrawMeshTasksIndirect(cb, abuf, aoff);
     else if (mesh)

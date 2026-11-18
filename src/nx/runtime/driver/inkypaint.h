@@ -21,5 +21,10 @@ int inkypaint_supported_title(SnxU64 title);
 /* 0 when dump is Splatoon 3's base with the 11.3.0 update over it, else nonzero with a line saying what is wrong
    and what to give instead */
 int inkypaint_check_dump(const SnxDump* dump);
+/* 1 when the draws of a vertex program are left out for a title: skip_render_map.ini, a line "<title id in hex> =
+   <program's hash>, ..." for each game whose programs the host's GPU cannot take. The console's rasterizer drops the
+   primitive that a NaN or infinite position describes, and an NVIDIA GPU stops responding on one, so the renderer
+   leaves those draws out (runtime/settings.txt's skip_draw_program, which names one program at a time) */
+int inkypaint_skip_draw(SnxU64 title, SnxU64 program);
 
 #endif

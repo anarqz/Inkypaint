@@ -398,3 +398,10 @@ flourishes. This rule does not apply to code comments. The Claude files follow A
 - An Ounce game calls about 170 NVN functions that the Switch does not have. `tools/nvn_missing.py work/Game`
   lists the functions that `nvn.hook` does not implement for the API version of the game. Read the body of each
   function in the driver before you write its handler. Many are setters that store at a fixed offset.
+- A vertex program can make a NaN position with 0 times an infinity. One game makes the infinity with the hardware's
+  reciprocal of a zero parameter. The console's rasterizer drops the primitive that such a position describes.
+  An NVIDIA GPU stops responding on one: no work for 15 s, then the loss of the device. The runtime cannot stop the
+  driver, so the draws of such a program are left out. `skip_render_map.ini`, beside the game or one folder above it,
+  names the programs of each title id, and the setting `skip_draw_program` names one program for any game. Both log a
+  warning for each draw they leave out. Get a program's hash from the stall's checkpoint (`--vk_checkpoints`) and its
+  vertex program from `--diag_draw`.

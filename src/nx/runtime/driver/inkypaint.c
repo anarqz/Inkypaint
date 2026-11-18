@@ -14,6 +14,58 @@ int inkypaint_supported_title(SnxU64 title) {
     return title == INKYPAINT_TITLE_ID || title == INKYPAINT_RAIDERS_TITLE_ID;
 }
 
+/* skip_render_map.ini, read once: the title and the vertex programs whose draws it leaves out */
+#define SKIP_MAX 16
+static struct {
+    int read;
+    unsigned n;
+    struct {
+        SnxU64 title, program;
+    } at[SKIP_MAX];
+} g_skip;
+
+static void skip_map_read(const char* path) {
+    FILE* f = fopen(path, "r");
+    char line[512];
+    if (!f) return;
+    while (g_skip.n < SKIP_MAX && fgets(line, sizeof line, f)) {
+        char* p = line;
+        char* start;
+        SnxU64 title;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '\0' || *p == '\n' || *p == '\r' || *p == ';' || *p == '#') continue; /* a blank line or a comment */
+        start = p;
+        title = strtoull(p, &p, 16);
+        if (p == start) continue;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '=') continue;
+        for (p++; *p;) {
+            SnxU64 program = strtoull(p, &p, 16);
+            while (*p == ' ' || *p == '\t') p++;
+            if (program && g_skip.n < SKIP_MAX) {
+                g_skip.at[g_skip.n].title = title;
+                g_skip.at[g_skip.n].program = program;
+                g_skip.n++;
+            }
+            if (*p != ',') break;
+            p++;
+        }
+    }
+    fclose(f);
+}
+
+int inkypaint_skip_draw(SnxU64 title, SnxU64 program) {
+    unsigned i;
+    if (!g_skip.read) {
+        g_skip.read = 1;
+        skip_map_read("skip_render_map.ini");
+        if (!g_skip.n) skip_map_read("../skip_render_map.ini"); /* one file for the games of a folder */
+    }
+    for (i = 0; i < g_skip.n; i++)
+        if (g_skip.at[i].title == title && g_skip.at[i].program == program) return 1;
+    return 0;
+}
+
 int inkypaint_check_dump(const SnxDump* dump) {
     char title[17];
     if (inkypaint_any_title()) return 0;

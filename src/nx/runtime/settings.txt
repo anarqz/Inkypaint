@@ -1505,6 +1505,27 @@ setting Shader captures
     words Off|On
     help 1 = saves each new compute shader's data to captures/compute, and each new shader to captures/shaders
     help (snx-shaderc's corpus)
+setting Draw vertex data
+    key diag_draw
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = logs a draw whose vertex stream would make the GPU repeat a loop billions of times, and a draw of more
+    help than a million vertices. An SM86 vertex program repeats its loop as many times as one attribute says, and the
+    help count saturates at 2^31 - 1, so a stream the renderer reads at the wrong address stops the GPU for the
+    help driver's timeout. The log gives the stream, its stride, its format and the words of its first vertex
+# A vertex program that the host's GPU cannot take, left out. Its position reaches the rasterizer as an infinity or a
+# NaN: the console's discards the primitive that such a position describes, and an NVIDIA GPU stops responding on it.
+setting Skip draw program
+    key skip_draw_program
+    text 32
+    default ""
+    help A vertex program, by its hash in hex, whose draws are not recorded. Empty draws them all. One game's particle
+    help program gets an infinity from the hardware's reciprocal of a zero parameter, and 0 times an infinity makes
+    help the position's x and y NaN. The console's rasterizer drops the primitive that a NaN position describes, and
+    help an NVIDIA GPU stops responding on it: no work for 15 s, then the loss of the device. The draw writes depth
+    help only, in the shadows of the particles, so the rest of the pass keeps its picture. This setting stands in
+    help until the translation gives that program the coordinates that the console's rasterizer would drop
 setting Vulkan validation layer
     key vk_validation
     int 0 2
