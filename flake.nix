@@ -33,10 +33,14 @@
             libxkbcommon wayland libdecor alsa-lib vulkan-loader libGL
           ];
           runtimeRpath = pkgs.lib.makeLibraryPath runtimeLibs;
-          versionLine = lib.findFirst (line: lib.hasInfix "set(INKYPAINT_VERSION" line) ""
-            (lib.splitString "\n" (builtins.readFile ./src/launcher-qt/CMakeLists.txt));
-          versionMatch = builtins.match ".*INKYPAINT_VERSION \"([0-9.]+)\".*" versionLine;
-          version = if versionMatch == null then "0.2.3" else builtins.head versionMatch;
+          # The launcher's version, from the line that sets it. The file also has "unset(INKYPAINT_VERSION CACHE)",
+          # whose text holds "set(INKYPAINT_VERSION" too, so the match is on the whole line.
+          launcherLines = lib.splitString "\n" (builtins.readFile ./src/launcher-qt/CMakeLists.txt);
+          versionMatch = lib.findFirst (m: m != null) null
+            (map (line: builtins.match "set\\(INKYPAINT_VERSION \"([0-9.]+)\"\\).*" line) launcherLines);
+          version = if versionMatch == null then
+            lib.warn "flake: src/launcher-qt/CMakeLists.txt has no set(INKYPAINT_VERSION \"x.y.z\") line" "0.0.0"
+          else builtins.head versionMatch;
 
           # The runtime's dependencies, pinned in cmake/dependencies.cmake. The
           # build is not allowed on the network, so every download becomes a
