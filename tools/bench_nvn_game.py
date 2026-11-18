@@ -53,6 +53,13 @@ import time
 
 MARKER = re.compile(r'^frames=(\d+) hash=([0-9a-fA-F]{16})(?: (\d+)x(\d+))?$', re.MULTILINE)
 INTERVAL = re.compile(r'^unattended_ns=(\d+)$', re.MULTILINE)
+PREPARE = re.compile(r'^(?:\[\s*\d+(?:\.\d+)?\]\s*)?prepare: (\d+) ms before the game started '
+                     r'\(\d+ shaders translated from its files, (\d+) of (\d+) pipelines of earlier runs made\)',
+                     re.MULTILINE)
+PRESENT_TIMES = re.compile(r'vulkan: frame times: 600 frames in [\d.]+ s: p50 ([\d.]+) ms, '
+                           r'p95 ([\d.]+) ms, p99 ([\d.]+) ms, max ([\d.]+) ms')
+GUEST_PROFILE = re.compile(r'guest branch profile: ([0-9a-f]{16})\b')
+DRAW_COUNTS = re.compile(r'vulkan: (\d+) draws, (\d+) skipped \((\d+) mesh draws, (\d+) skipped\)')
 VERSION = re.compile(r'^(?:\[\s*\d+(?:\.\d+)?\]\s*)?game: [0-9a-fA-F]{16}, version ([^\r\n]+)$', re.MULTILINE)
 MODULE_SUFFIXES = ('_code.so', '_code.dll', '_code.snxobj')
 TAS_LINE = re.compile(r'(\d+):([0-9a-fA-F]{1,16}):(-?\d+),(-?\d+),(-?\d+),(-?\d+)')
@@ -324,6 +331,15 @@ def validate_result(code, text, image, frames, dimensions=None, seconds=None):
         raise ValueError('runtime game/version metadata is missing or ambiguous')
     result = {'frames': actual, 'dimensions': [width, height], 'screenshot_sha256': sha256(image),
               'game_version': versions[0], 'runtime_frame_hash': matches[0][2]}
+    preparation = PREPARE.search(text)
+    if preparation:
+        ms, made, total = map(int, preparation.groups())
+        result['shader_preparation'] = {'wait_ms': ms, 'pipelines_made': made, 'pipelines_total': total}
+    present_windows = [dict(zip(('p50', 'p95', 'p99', 'max'), map(float, times)))
+                       for times in PRESENT_TIMES.findall(text)]
+    if present_windows:
+        result['first_600_present_intervals_ms'] = present_windows[0]
+        result['present_interval_windows_ms'] = present_windows
     intervals = INTERVAL.findall(text)
     if frames is None and not intervals:
         raise ValueError('timed throughput requires one unattended_ns game-interval marker')
@@ -415,6 +431,13 @@ def summarize(runs):
         }
     else:
         result['game_interval'] = {'status': 'unavailable', 'reason': 'not every runtime emitted unattended_ns'}
+    for field in ('shader_preparation', 'first_600_present_intervals_ms'):
+        if all(field in row for row in runs):
+            result[field + '_median'] = {
+                variant: {metric: statistics.median(row[field][metric] for row in runs if row['variant'] == variant)
+                          for metric in runs[0][field]}
+                for variant in ('baseline', 'candidate')
+            }
     return result
 
 
@@ -495,6 +518,17 @@ def main(argv=None):
     parser.add_argument('--keys', type=Path, help='prod.keys to copy privately; default: data folder, then ~/.switch')
     parser.add_argument('--title-keys', type=Path, help='title.keys to copy privately; default: data folder, then ~/.switch')
     parser.add_argument('--uncapped', action='store_true', help='apply fps_limit=0 and vsync=0 equally to both builds')
+    parser.add_argument('--present-timing', action='store_true',
+                        help='collect present interval percentiles for both builds')
+    for variant in ('baseline', 'candidate'):
+        parser.add_argument(f'--{variant}-module', type=Path,
+                            help=f'use this separately recompiled module in {variant} runs')
+    parser.add_argument('--baseline-branch-profile-off', action='store_true',
+                        help='compare baseline JIT without weights to automatic profile selection')
+    parser.add_argument('--baseline-startup-seed-off', action='store_true',
+                        help='prepare shaders at startup in both runs and use a pipeline seed only in the candidate')
+    parser.add_argument('--compare-quick-pipelines', action='store_true',
+                        help='compare monolithic pipelines with quick pipelines enabled only in the candidate')
     parser.add_argument('--native', type=Path, help='external native end-to-end samples and required workload metadata')
     parser.add_argument('--workload', help='description identifying the measured workload')
     parser.add_argument('--scene', help='description identifying the final scene/save route')
@@ -524,6 +558,11 @@ def main(argv=None):
     try:
         module = find_game(args.game)
         binaries = {name: getattr(args, name).resolve(strict=True) for name in ('baseline', 'candidate')}
+        overrides = {name: getattr(args, name + '_module') for name in binaries}
+        modules = {name: path.resolve(strict=True) if path else module for name, path in overrides.items()}
+        if any(not path.is_file() or path.name != module.name for path in modules.values()):
+            raise ValueError('module overrides must be files with the original game module name')
+        module_hashes = {name: sha256(path) for name, path in modules.items()}
         if any(not binary.is_file() or not os.access(binary, os.X_OK) for binary in binaries.values()):
             raise ValueError('baseline and candidate must be executable runtime files')
         script = validate_script(None, 2147483647) if timed else validate_script(args.script, args.frames)
@@ -534,6 +573,7 @@ def main(argv=None):
         output.chmod(0o700)
         report.update({'binary_sha256': {name: sha256(binary) for name, binary in binaries.items()},
                        'binaries': {name: str(binary) for name, binary in binaries.items()},
+                       'module_sha256': module_hashes, 'modules': {name: str(path) for name, path in modules.items()},
                        'frames_requested': args.frames, 'rounds': args.rounds, 'seed': args.seed,
                        'seconds_requested': args.seconds, 'runtime_seconds_limit': seconds_limit,
                        'script_sha256': hashlib.sha256(script.encode()).hexdigest(),
@@ -551,57 +591,107 @@ def main(argv=None):
         dimensions = None
         for round_number, order in enumerate(paired_orders(args.rounds, args.seed), 1):
             for variant in order:
-                run = output / f'round{round_number}-{variant}'
-                run.mkdir()
-                row = {'round': round_number, 'variant': variant, 'directory': str(run)}
-                report['active_run'] = row
-                save_json(output / 'results.json', report)
-                private_module, config = prepare_run(seed, relative, run, script)
-                command = [str(binaries[variant]), f'--game={private_module}', '-H',
-                           f'--frames={-1 if timed else args.frames}', f'--seconds={seconds_limit}',
-                           f'--shot={run / "final"}', '--shot_every=0', '--script=',
-                           '--input_record=0', '--input_replay=9']
-                if args.uncapped:
-                    command.extend(('--fps_limit=0', '--vsync=0'))
-                for name, flag in (('prod.keys', '--keys'), ('title.keys', '--title-keys')):
-                    if (run / '.scarletnx' / name).is_file():
-                        command.append(f'{flag}={run / ".scarletnx" / name}')
-                row.update({'command': command, 'module_sha256': sha256(private_module),
-                            'settings_sha256': hashes_under(config)})
-                if row['module_sha256'] != evidence['module_sha256']:
-                    raise ValueError('compiled module changed while the benchmark was being prepared')
-                if sha256(binaries[variant]) != report['binary_sha256'][variant]:
-                    raise ValueError('runtime binary changed during the benchmark')
-                if row['settings_sha256'] != evidence['settings_sha256']:
-                    raise ValueError('initial settings differ from the shared snapshot')
-                save_json(run / 'run.json', row)
-                try:
-                    code, elapsed = run_process(command, run, args.timeout)
-                finally:
-                    # Verify after even the last run: a fast result from self-modified code cannot compete.
-                    row['binary_sha256_after'] = {name: sha256(binary) for name, binary in binaries.items()}
-                    row['module_sha256_after'] = sha256(private_module)
+                for retry in (False, True):
+                    suffix = '-retry' if retry else ''
+                    run = output / f'round{round_number}-{variant}{suffix}'
+                    run.mkdir()
+                    row = {'round': round_number, 'variant': variant, 'directory': str(run)}
+                    report['active_run'] = row
+                    save_json(output / 'results.json', report)
+                    private_module, config = prepare_run(seed, relative, run, script)
+                    if overrides[variant]:
+                        private_module.unlink()
+                        clone_file(modules[variant], private_module)
+                    command = [str(binaries[variant]), f'--game={private_module}', '-H',
+                               f'--frames={-1 if timed else args.frames}',
+                               f'--shot={run / "final"}', '--shot_every=0',
+                               '--input_record=0', '--input_replay=9']
+                    if timed:
+                        command.append(f'--seconds={seconds_limit}')
+                    if args.uncapped:
+                        command.extend(('--fps_limit=0', '--vsync=0'))
+                    if args.present_timing or args.baseline_startup_seed_off or args.compare_quick_pipelines:
+                        command.append('--log=2')
+                    if args.baseline_startup_seed_off:
+                        command.extend(('--prepare_shaders=2',
+                                        f'--startup_pipeline_seed={int(variant == "candidate")}'))
+                    if args.baseline_branch_profile_off:
+                        command.append('--ir_branch_profile=off' if variant == 'baseline' else '--ir_branch_profile=')
+                    if args.compare_quick_pipelines:
+                        command.extend(('--pipeline_libraries=0', '--vk_record=1',
+                                        f'--quick_pipelines={int(variant == "candidate")}'))
+                    for name, flag in (('prod.keys', '--keys'), ('title.keys', '--title-keys')):
+                        if (run / '.scarletnx' / name).is_file():
+                            command.append(f'{flag}={run / ".scarletnx" / name}')
+                    row.update({'command': command, 'module_sha256': sha256(private_module),
+                                'settings_sha256': hashes_under(config)})
+                    if row['module_sha256'] != module_hashes[variant]:
+                        raise ValueError('compiled module changed while the benchmark was being prepared')
+                    if sha256(binaries[variant]) != report['binary_sha256'][variant]:
+                        raise ValueError('runtime binary changed during the benchmark')
+                    if row['settings_sha256'] != evidence['settings_sha256']:
+                        raise ValueError('initial settings differ from the shared snapshot')
                     save_json(run / 'run.json', row)
-                if row['binary_sha256_after'] != report['binary_sha256']:
-                    raise ValueError('runtime binary changed during the measured run')
-                if row['module_sha256_after'] != evidence['module_sha256']:
-                    raise ValueError('compiled module changed during the measured run')
-                row.update({'returncode': code, 'elapsed_ns': elapsed})
-                text = '\n'.join((run / name).read_text(errors='replace') for name in ('stdout.log', 'stderr.log'))
-                row.update(validate_result(code, text, run / 'final.ppm', args.frames, dimensions,
-                                           seconds=seconds_limit if timed else None))
-                row['runtime_hardware'] = [line for line in text.splitlines() if line.startswith('system: ') or
-                                           (line.startswith('vulkan: ') and (', Vulkan ' in line or
-                                                                            'the driver that runs:' in line))]
-                dimensions = row['dimensions']
-                if report['runs'] and row['game_version'] != report['runs'][0]['game_version']:
-                    raise ValueError('game version changed across benchmark runs')
-                report['runs'].append(row)
-                report.pop('active_run', None)
-                save_json(run / 'run.json', row)
-                save_json(output / 'results.json', report)
-                print(f'round {round_number} {variant}: {elapsed / 1e9:.3f}s, '
-                      f'{row["frames"]} frames, {dimensions[0]}x{dimensions[1]}', flush=True)
+                    try:
+                        code, elapsed = run_process(command, run, args.timeout)
+                    finally:
+                        # Verify after even the last run: a fast result from self-modified code cannot compete.
+                        row['binary_sha256_after'] = {name: sha256(binary) for name, binary in binaries.items()}
+                        row['module_sha256_after'] = sha256(private_module)
+                        save_json(run / 'run.json', row)
+                    if row['binary_sha256_after'] != report['binary_sha256']:
+                        raise ValueError('runtime binary changed during the measured run')
+                    if row['module_sha256_after'] != module_hashes[variant]:
+                        raise ValueError('compiled module changed during the measured run')
+                    row.update({'returncode': code, 'elapsed_ns': elapsed})
+                    text = '\n'.join((run / name).read_text(errors='replace') for name in ('stdout.log', 'stderr.log'))
+                    markers = MARKER.findall(text)
+                    if (not timed and not retry and code == 0 and len(markers) == 1
+                            and int(markers[0][0]) == args.frames + 1):
+                        # The backend polls the frame limit, so a present can race the final screenshot.
+                        # Keep that run's evidence and replay from a fresh snapshot.
+                        row['reason'] = f'frame limit overrun: {markers[0][0]} frames'
+                        report.setdefault('discarded_frame_overruns', []).append(row)
+                        save_json(run / 'run.json', row)
+                        save_json(output / 'results.json', report)
+                        continue
+                    row.update(validate_result(code, text, run / 'final.ppm', args.frames, dimensions,
+                                               seconds=seconds_limit if timed else None))
+                    profile = GUEST_PROFILE.search(text)
+                    if profile:
+                        row['guest_branch_profile'] = profile[1]
+                    row['startup_pipeline_seed_used'] = 'vulkan: using startup pipeline seed ' in text
+                    expected_feature = variant == 'candidate'
+                    if args.baseline_branch_profile_off and bool(profile) != expected_feature:
+                        raise ValueError(f'{variant} did not run with the requested branch-profile state')
+                    if args.baseline_startup_seed_off and row['startup_pipeline_seed_used'] != expected_feature:
+                        raise ValueError(f'{variant} did not run with the requested startup pipeline seed state')
+                    if args.compare_quick_pipelines:
+                        row['quick_pipeline_used'] = 'vulkan: made a quick pipeline for a waiting draw' in text
+                        row['quick_pipeline_replaced'] = 'vulkan: replaced a quick pipeline with an optimized one' in text
+                        if (row['quick_pipeline_used'] != expected_feature or
+                                row['quick_pipeline_replaced'] != expected_feature):
+                            raise ValueError(f'{variant} did not run with the requested quick-pipeline state')
+                        counts = DRAW_COUNTS.findall(text)
+                        if not counts:
+                            raise ValueError(f'{variant} did not report draw counts')
+                        row['draws_skipped'] = int(counts[-1][1])
+                        row['mesh_draws_skipped'] = int(counts[-1][3])
+                        if row['draws_skipped'] or row['mesh_draws_skipped']:
+                            raise ValueError(f'{variant} skipped draws in the quick-pipeline comparison')
+                    row['runtime_hardware'] = [line for line in text.splitlines() if line.startswith('system: ') or
+                                               (line.startswith('vulkan: ') and (', Vulkan ' in line or
+                                                                                'the driver that runs:' in line))]
+                    dimensions = row['dimensions']
+                    if report['runs'] and row['game_version'] != report['runs'][0]['game_version']:
+                        raise ValueError('game version changed across benchmark runs')
+                    report['runs'].append(row)
+                    report.pop('active_run', None)
+                    save_json(run / 'run.json', row)
+                    save_json(output / 'results.json', report)
+                    print(f'round {round_number} {variant}: {elapsed / 1e9:.3f}s, '
+                          f'{row["frames"]} frames, {dimensions[0]}x{dimensions[1]}', flush=True)
+                    break
         report['summary'] = summarize_timed(report['runs']) if timed else summarize(report['runs'])
         report['native_comparison'] = native_comparison(args.native, report, args)
         report['status'] = 'complete'

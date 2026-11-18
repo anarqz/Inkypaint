@@ -166,6 +166,22 @@ The probe uses a fresh application cache and requests disabled driver disk cache
 only inside the test fixture. It measures compilation without draws and cannot establish rendering correctness or
 justify enabling those flags for gameplay. Captured packages contain game-derived shaders and must stay local.
 
+The probe uses monolithic pipelines so each sample measures one driver create call. For a fixed-input cold
+gameplay comparison, `tools/bench_nvn_game.py --compare-quick-pipelines` uses the same monolithic path and threaded
+recording in both variants. The candidate waits for the temporary pipeline before recording its draw, then uses
+the optimized pipeline after the background worker publishes it.
+
+To warm recurring graphics and compute pipelines at startup, capture two cold runs of one fixed route and pass their main
+`.vkshaders` files to `tools/prepare_pipeline_warmup.py`. Keep any adjoining `.vkshipped` files in place.
+Place the output in the game's `GAME_data/pipeline-warmup/` folder using the source cache's basename.
+The runtime uses it with `prepare_shaders=2` when its cache is absent and the full cache key matches. The seed
+contains game shader data and stays local.
+
+Compare the same game and binary with `tools/bench_nvn_game.py --baseline-startup-seed-off`, using at least
+601 frames on the fixed route. Each run records shader preparation wait and the first 600 present intervals
+from the runtime log when available. Use `--baseline-module` and `--candidate-module` to compare separately
+recompiled modules with the same game data and settings.
+
 ## Measure NVN storage ordering
 
 `nvn_storage_order=2` is the default. It defers each storage-order requirement until a dependent buffer use.

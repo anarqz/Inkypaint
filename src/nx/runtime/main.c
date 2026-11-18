@@ -890,6 +890,8 @@ static void prepare_wait(const char* title) {
     if (g_settings.prepare_shaders != 2 || !g_renderer->prepare) return;
     g_renderer->prepare(&p);
     if (p.done) { /* nothing to make (shaders are recorded, or the renderer makes none) */
+        LOG("prepare: 0 ms before the game started (%u shaders translated from its files, %u of %u pipelines of "
+            "earlier runs made)\n", p.shipped, p.pipes_made, p.pipes);
         unattended_start();
         return;
     }

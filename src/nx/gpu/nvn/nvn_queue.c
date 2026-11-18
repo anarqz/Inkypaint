@@ -661,6 +661,19 @@ void nvn_QueuePresentTexture(CPU* c, u64 q, u64 w, i32 index) {
     /* the game's pace for the renderer's holds, with interval 0 or fps_limit none, as vi's present_pace gives it */
     p.period_ns = __atomic_load_n(&g_opt_fps, __ATOMIC_RELAXED) == SNX_FPS_GAME ? period : 0;
     p.released_ns = index >= 0 && index < 4 ? host_ns(o->released[index]) : 0;
+    if (g_settings.frames >= 0) {
+        /* The backend polls for exit off-thread. Reserve the last present before enqueueing it so that a guest
+           which submits faster than that poll cannot replace the frame the benchmark requested. */
+        static int reserved;
+        int seen = __atomic_load_n(&reserved, __ATOMIC_RELAXED);
+        for (;;) {
+            int shown_frames = __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
+            int used = seen > shown_frames ? seen : shown_frames;
+            if (used >= g_settings.frames) return;
+            if (__atomic_compare_exchange_n(&reserved, &seen, used + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                break;
+        }
+    }
     value = nvn_replay_present(queue->replay, &p, &shown);
     o->on_display[1] = o->on_display[0];
     o->on_display[0] = paced ? shown : 0;

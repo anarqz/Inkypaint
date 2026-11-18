@@ -18,6 +18,7 @@
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/loader.h"
 #include "nx/runtime/main.h"
+#include "nx/runtime/options.h"
 
 #include "gpu/nvn/nvn.hook.h"
 #include <stdarg.h>
@@ -36,6 +37,7 @@ static u8 memory[4 << 20];
 u8* g_mem = memory; /* guest address a is memory + a */
 u64 g_code_lo, g_code_hi;
 int g_frames, g_opt_fps;
+Settings g_settings = {.frames = -1};
 
 /* the memory: a pool's storage at POOL_MEM, objects below it */
 #define POOL      0x1000u

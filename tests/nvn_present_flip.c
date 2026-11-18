@@ -35,6 +35,7 @@ u32 nvn_replay_present(u32 queue, const NvnReplayPresent* p, u32* shown) {
 }
 int g_opt_fps; /* 0: no pace, so a present neither waits nor holds */
 int g_frames;
+Settings g_settings = {.frames = -1};
 void pm_init(PMutex* m) { (void)m; }
 u64 plat_ns(void) { return 0; }
 void plat_sleep_ns(i64 ns) { (void)ns; }
@@ -180,6 +181,12 @@ int main(void) {
     test_lower_left();
     test_upper_left();
     test_no_texture();
+    g_settings.frames = g_frames + 1;
+    setup(NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT);
+    present(0);
+    present(0);
+    check(presents == 1 && g_frames == g_settings.frames, "frame limit: queued %d presents at count %d",
+          presents, g_frames);
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;
