@@ -12,6 +12,7 @@
 #include "nx/runtime/inkypaint_framerate.h"
 #include "nx/runtime/inkypaint_mouselook.h"
 #include "nx/runtime/inkypaint_presence.h"
+#include "nx/runtime/inkypaint_teamlight.h"
 #include "nx/runtime/inkypaint_calltrace.h"
 #include "nx/runtime/inkypaint_ui.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
@@ -774,6 +775,7 @@ static void frontend_loop(void) {
         if (++tick % 60 == 0) {
             ini_poll(0);
             inkypaint_presence_tick();
+            inkypaint_teamlight_tick();
         }
         frontend_frame();
         phase = frontend_phase("settings/overlay/capture", phase);
