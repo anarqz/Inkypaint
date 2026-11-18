@@ -17,6 +17,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "common/gpu/vk/vk_common.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/runtime/platform/overlay.h"
 #include "nx/gpu/shader/advanced_blend_spirv.h"
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/descriptor_heaps.h"
@@ -1839,6 +1840,9 @@ static Pipe *g_pj_head, *g_pj_tail; /* a draw's */
 static Pipe *g_pw_head, *g_pw_tail; /* the file's */
 static Pipe *g_po_head, *g_po_tail; /* the optimized pipelines to make after their fast links, last */
 static int g_po_busy;               /* the workers making an optimized pipeline now (g_pj_lock) */
+/* the draws' and the file's pipeline jobs queued since the last of them finished, and those done: the picture's toast
+   of what is compiling (pipe_toast), under g_pj_lock */
+static u32 g_pj_queued, g_pj_finished;
 /* a shipped program's part to make into the pipeline cache ahead of its draws (ship_warm): with the part warm, a draw
    that meets the same program links it in about a millisecond instead of waiting seconds for its compile. The module is
    made from the shipped SPIR-V and destroyed by the worker once the part is in the cache. On the lowest queue, after
@@ -1863,6 +1867,25 @@ static int g_warm_busy;                      /* the workers warming a part now (
    shader's parts waited (docs/layers/gpu/pipeline-libraries.md, "Results"). One worker optimizes, the others stay free */
 #define PIPE_OPT_WORKERS 1
 static void pipe_queue(Pipe* e, int queue);
+/* the picture's toast of the pipelines compiling: done of total in the top right, gone when the last finishes. Called
+   with g_pj_lock free, as it posts the toast (overlay_toast_post) */
+#define PIPE_TOAST_ID 1u
+static void pipe_toast(int completed) {
+    char text[64];
+    u32 done, total;
+    pm_lock(&g_pj_lock);
+    if (completed) ++g_pj_finished;
+    done = g_pj_finished;
+    total = g_pj_queued;
+    if (total && done >= total) g_pj_queued = g_pj_finished = 0; /* the next job counts a new burst */
+    pm_unlock(&g_pj_lock);
+    if (!total || done >= total) {
+        overlay_toast_post(PIPE_TOAST_ID, "", plat_ns(), 0);
+        return;
+    }
+    snprintf(text, sizeof text, "Compiling pipelines %u/%u", done, total);
+    overlay_toast_post(PIPE_TOAST_ID, text, plat_ns(), 0);
+}
 /* on a worker: make a shipped program's part into the pipeline cache, then drop the module and the part pipeline (a
    draw's own module later hits the cache by its SPIR-V, which is the cache's key) */
 static void warm_run(WarmItem* w) {
@@ -1916,6 +1939,7 @@ static void pipe_worker(void* low) {
         *head = e->job;
         if (!*head) *tail = NULL;
         int optimize = e->queued == 3;
+        int kind = e->queued;
         int quick = e->queued == 1 && !e->prewarm && !e->lib[0] && g_settings.quick_pipelines;
         if (e->queued == 1) {
             u64 waited = plat_ns() - e->queued_ns;
@@ -1929,6 +1953,7 @@ static void pipe_worker(void* low) {
         g_po_busy += optimize;
         if (g_po_busy > g_plib.opt_busy_max) g_plib.opt_busy_max = g_po_busy;
         pm_unlock(&g_pj_lock);
+        if (kind <= 2) pipe_toast(0); /* the toast of the draws' and the file's pipelines: this one compiling */
         if (optimize) {
             pipe_optimize(e);
             pm_lock(&g_pj_lock);
@@ -1937,6 +1962,7 @@ static void pipe_worker(void* low) {
             pc_broadcast(&g_pj_done);
             if (g_po_head) pc_signal(&g_pj_work); /* the next optimized pipeline, to a worker that waits */
             pm_unlock(&g_pj_lock);
+            if (kind <= 2) pipe_toast(1);
             continue;
         }
         p = VK_NULL_HANDLE;
@@ -1955,6 +1981,7 @@ static void pipe_worker(void* low) {
             pipe_queue(e, 3);
         pc_broadcast(&g_pj_done);
         pm_unlock(&g_pj_lock);
+        if (kind <= 2) pipe_toast(1);
     }
 }
 void vk_pipeline_quiesce(void) {
@@ -1969,7 +1996,9 @@ void vk_pipeline_quiesce(void) {
     for (Pipe* e = g_po_head; e; e = e->job) e->queued = 0;
     g_po_head = g_po_tail = NULL;
     while (g_pj_threads && (g_pj_head || g_pw_head || g_pj_busy)) pc_wait(&g_pj_done, &g_pj_lock, -1);
+    g_pj_queued = g_pj_finished = 0; /* jobs left unsaid: the toast goes with them */
     pm_unlock(&g_pj_lock);
+    overlay_toast_post(PIPE_TOAST_ID, "", plat_ns(), 0);
 }
 /* the workers, started the first time one is needed: how many there are (g_pj_lock) */
 static int pipe_workers(void) {
@@ -2006,6 +2035,7 @@ static void pipe_queue(Pipe* e, int queue) {
         *head = e;
     *tail = e;
     e->queued = queue;
+    if (queue <= 2) ++g_pj_queued; /* one more in the toast of what is compiling */
     if (queue == 1) {
         e->queued_ns = plat_ns();
         e->behind_opt = g_pj_busy >= g_pj_threads && g_po_busy > 0;
