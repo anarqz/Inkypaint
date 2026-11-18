@@ -1943,23 +1943,17 @@ static void test_tld_multisample(const char* dir) {
     CHECK(spv_find(spv, count, 25 /* OpTypeImage */, at, 4) == 1 && spv[at[0] + 6] == 1); /* MS */
     CHECK(spv_find(spv, count, 104 /* OpImageQuerySize */, at, 4) == 1);
     CHECK(spv_find(spv, count, 103 /* OpImageQuerySizeLod */, at, 4) == 0);
-    /* the fetch's Sample operand (0x40) is R9 as an int: a bitcast of a load of R9's variable */
+    /* R9 was set to 1: the Sample operand must retain that value when register forwarding removes its load. */
     CHECK(spv_find(spv, count, 95 /* OpImageFetch */, at, 4) == 1);
     const u32* f = spv + at[0];
-    u32 r9 = 0;
-    {
-        u32 vars[64], nv = spv_find(spv, count, 59 /* OpVariable */, vars, 64), k = 0;
-        for (u32 j = 0; j < nv; j++)
-            if (spv[vars[j] + 3] == 7 /* Function */ && k++ == 9) r9 = spv[vars[j] + 2];
-    }
     int sample_r9 = 0;
     if ((f[0] >> 16) == 7 && f[5] == 0x40) {
-        u32 casts[64], nc = spv_find(spv, count, 124 /* OpBitcast */, casts, 64), loads[256],
-                       nl = spv_find(spv, count, 61 /* OpLoad */, loads, 256);
+        u32 casts[64], nc = spv_find(spv, count, 124 /* OpBitcast */, casts, 64), constants[256],
+                       nk = spv_find(spv, count, 43 /* OpConstant */, constants, 256);
         for (u32 j = 0; j < nc; j++)
             if (spv[casts[j] + 2] == f[6])
-                for (u32 l = 0; l < nl; l++)
-                    if (spv[loads[l] + 2] == spv[casts[j] + 3] && spv[loads[l] + 3] == r9) sample_r9 = 1;
+                for (u32 k = 0; k < nk; k++)
+                    if (spv[constants[k] + 2] == spv[casts[j] + 3] && spv[constants[k] + 3] == 1) sample_r9 = 1;
     }
     CHECK(sample_r9);
     CHECK(keep_module(dir, "fs_tld_ms", spv, count));
@@ -3775,6 +3769,123 @@ static void test_warp_matrix_coop(const char* dir) {
     g_shader_quad_compute = quad_was, g_shader_mixed_dot = mixed_was, g_shader_hmma_coop = coop_was;
 }
 
+/* A long register chain should not send its intermediate loads and stores to the driver. Check its result too,
+   including both sides of a predicated write: cached values must not cross the selection's merge. */
+static void test_register_values(const char* dir) {
+    u8 code[16 * 80] = {0};
+    u32 n = 0;
+    put(code, n++, mov_imm(0, 1));
+    for (u32 i = 0; i < 64; i++) put(code, n++, iadd3_imm(0, 0, 1));
+    put(code, n++, exit_insn());
+    u32 sph[32] = {0};
+    sph[0] = sph0(2, 5);
+    sph[18] = 15;
+    ShaderInfo si = {0};
+    size_t count = 0;
+    u32* spv = sm86_to_spirv(code, n * 16, ST_FS, sph, &si, &count);
+    CHECK(spv != NULL);
+    if (spv) {
+        CHECK(spv_count(spv, count, 61 /* OpLoad */) < 8);
+        CHECK(spv_count(spv, count, 62 /* OpStore */) < 8);
+        CHECK(keep_module(dir, "register_chain", spv, count));
+    }
+    free(spv);
+    u32 out[4];
+    CHECK(run_fs_at(code, n, 0, NULL, 0, out) && out[0] == 65);
+    for (int negate = 0; negate < 2; negate++) {
+        n = 0;
+        put(code, n++, mov_imm(0, 11));
+        put(code, n++, mov_imm(1, 23));
+        put(code, n++, mov_if(0, 1, 0, negate)); /* P0 starts false */
+        put(code, n++, iadd3_imm(0, 0, 1));
+        put(code, n++, exit_insn());
+        CHECK(run_fs_at(code, n, 0, NULL, 0, out) && out[0] == (negate ? 24u : 12u));
+    }
+}
+
+/* Maxwell keeps flushed-value facts. SM86 must likewise avoid flushing each FTZ result again as the next
+   instruction's operand, while a non-FTZ writer or a predicated write must still admit subnormal bits. */
+static Word fmul_ftz(u32 dst, u32 src, u32 multiplier, int on) {
+    Word x = alu(0x020, 4, dst, src);
+    set(&x, 32, 32, multiplier);
+    set(&x, 80, 1, (u64)on);
+    set(&x, 84, 3, 4);
+    return x;
+}
+static void test_ftz_values(const char* dir) {
+    u8 code[16 * 24] = {0};
+    u32 n = 0;
+    put(code, n++, ldc(0, 255, 1, 0, 4));
+    for (u32 i = 0; i < 8; i++) put(code, n++, fmul_ftz(0, 0, f2u(0.5f), 1));
+    put(code, n++, exit_insn());
+    u32 sph[32] = {0};
+    sph[0] = sph0(2, 5);
+    sph[18] = 15;
+    ShaderInfo si = {0};
+    size_t count = 0;
+    u32* spv = sm86_to_spirv(code, n * 16, ST_FS, sph, &si, &count);
+    CHECK(spv != NULL);
+    if (spv) {
+        int mode, tests;
+        spv_ftz_counts(spv, count, &mode, &tests);
+        CHECK(!mode && tests == 9); /* first input and eight results, no repeated operand checks */
+        CHECK(keep_module(dir, "ftz_values", spv, count));
+    }
+    free(spv);
+    static const u32 inputs[] = {0x3f800000, 0xbf800000, 0x00800000, 0x80800000,
+                                 0x00000001, 0x80000001, 0, 0x80000000, 0x7f800000, 0xff800000};
+    static const u32 outputs[] = {0x3b800000, 0xbb800000, 0, 0x80000000,
+                                  0, 0x80000000, 0, 0x80000000, 0x7f800000, 0xff800000};
+    for (u32 i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+        u32 out[4];
+        CHECK(run_fs_at(code, n, 0, &inputs[i], 1, out) && out[0] == outputs[i]);
+    }
+    for (int negate = 0; negate < 2; negate++) {
+        n = 0;
+        put(code, n++, mov_imm(0, f2u(1.0f)));
+        put(code, n++, fmul_ftz(0, 0, f2u(1.0f), 1));
+        put(code, n++, mov_imm(1, 0x00400000));
+        put(code, n++, mov_if(0, 1, 0, negate)); /* P0 starts false */
+        put(code, n++, fmul_ftz(0, 0, f2u(2.0f), 1));
+        put(code, n++, exit_insn());
+        u32 out[4];
+        CHECK(run_fs_at(code, n, 0, NULL, 0, out) && out[0] == (negate ? 0u : f2u(2.0f)));
+    }
+    n = 0;
+    put(code, n++, mov_imm(0, 0x00800000));
+    put(code, n++, fmul_ftz(0, 0, f2u(0.5f), 0)); /* a non-FTZ result is subnormal */
+    put(code, n++, fmul_ftz(0, 0, f2u(2.0f), 1));
+    put(code, n++, exit_insn());
+    u32 out[4];
+    CHECK(run_fs_at(code, n, 0, NULL, 0, out) && out[0] == 0);
+}
+
+static void test_predicated_alu_values(const char* dir) {
+    for (int negate = 0; negate < 2; negate++) {
+        u8 code[16 * 8] = {0};
+        put(code, 0, mov_imm(0, f2u(3.0f)));
+        Word x = fmul_ftz(0, 0, f2u(2.0f), 1); /* destination also a source */
+        set(&x, 12, 3, 0);
+        set(&x, 15, 1, (u64)negate);
+        put(code, 1, x);
+        put(code, 2, exit_insn());
+        u32 sph[32] = {0};
+        sph[0] = sph0(2, 5);
+        sph[18] = 15;
+        ShaderInfo si = {0};
+        size_t count = 0;
+        u32* spv = sm86_to_spirv(code, 3 * 16, ST_FS, sph, &si, &count);
+        CHECK(spv != NULL);
+        if (spv) {
+            CHECK(spv_count(spv, count, 250 /* OpBranchConditional */) == 0);
+            CHECK(keep_module(dir, negate ? "alu_select_true" : "alu_select_false", spv, count));
+        }
+        free(spv);
+        u32 out[4];
+        CHECK(run_fs_at(code, 3, 0, NULL, 0, out) && out[0] == f2u(negate ? 6.0f : 3.0f));
+    }
+}
+
 int main(int argc, char** argv) {
     const char* dir = argc > 1 ? argv[1] : ".";
     test_alu_forms();
@@ -3835,6 +3946,9 @@ int main(int argc, char** argv) {
     test_warp_matrix(dir);
     test_warp_matrix_coop(dir);
     test_ftz_modes(dir);
+    test_register_values(dir);
+    test_ftz_values(dir);
+    test_predicated_alu_values(dir);
     if (failures) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;

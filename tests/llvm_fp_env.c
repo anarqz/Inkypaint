@@ -26,11 +26,12 @@ static u64 control_mask(void) { return 0; }
 static u64 altered(unsigned n) { (void)n; return 0; }
 #endif
 
-static int run(int jit, char opt, int benchmark) {
+/* Check floating-point and integer-only entries, including host exception flags. */
+static int run(int jit, char opt, int benchmark, int kind) {
     LlvmSteps steps;
     char error[1024];
     if (llvm_steps_begin_opt(&steps, jit, 0, opt, error, sizeof error)) return snx_error("%s", error);
-    llvm_steps_add(&steps, 0x4e22d420u, 0x1000, 0); /* FADD V0.4S,V1.4S,V2.4S requires the host environment. */
+    llvm_steps_add(&steps, kind ? 0x91000400u : 0x4e22d420u, 0x1000, 0); /* ADD X0,X0,#1 or FADD V0.4S,V1.4S,V2.4S */
     if (llvm_steps_load(&steps, error, sizeof error)) return snx_error("%s", error);
     CPU cpu = {0};
     cpu.pc = 0x1000;
@@ -43,13 +44,17 @@ static int run(int jit, char opt, int benchmark) {
     int failed = 0;
     for (unsigned n = 0; n < 32; n++) {
         u64 input = altered(n);
+        cpu.x[0] = 41;
         host_set(input);
         u64 next = steps.steps[0](&cpu), control = host_control();
-        int values = 1;
-        for (unsigned lane = 0; lane < 4; lane++) values &= cpu.v[0].s[lane] == 0x3f800000;
+        u64 integer_control = (input & control_mask()) == default_control() ? input : default_control();
+        int values = kind ? cpu.x[0] == 42 : 1;
+        if (!kind)
+            for (unsigned lane = 0; lane < 4; lane++) values &= cpu.v[0].s[lane] == 0x3f800000;
         host_set(saved);
-        if (next != 0x1004 || (control & control_mask()) != default_control() || !values) {
-            fprintf(stderr, "entry control O%c jit%d mode%u: %llx\n", opt, jit, n, (unsigned long long)control);
+        if (next != 0x1004 || (control & control_mask()) != default_control() || !values ||
+            (kind && control != integer_control) || cpu.fpsr != 16) {
+            fprintf(stderr, "entry control O%c jit%d kind%d mode%u: %llx\n", opt, jit, kind, n, (unsigned long long)control);
             failed = 1;
             break;
         }
@@ -67,9 +72,11 @@ static int run(int jit, char opt, int benchmark) {
     return failed;
 }
 int main(int argc, char** argv) {
-    if (argc > 1 && !strcmp(argv[1], "--bench")) return run(1, argc > 2 ? argv[2][0] : '2', 1);
+    if (argc > 1 && !strcmp(argv[1], "--bench")) return run(1, argc > 2 ? argv[2][0] : '2', 1, 0);
+    if (argc > 1 && !strcmp(argv[1], "--bench-integer")) return run(1, argc > 2 ? argv[2][0] : '2', 1, 1);
     for (int jit = 0; jit < 2; jit++)
-        for (unsigned level = 0; level < 3; level++)
-            if (run(jit, (char)('0' + level), 0)) return 1;
+        for (unsigned level = 0; level < 4; level++)
+            for (int kind = 0; kind < 2; kind++)
+                if (run(jit, (char)('0' + level), 0, kind)) return 1;
     return 0;
 }

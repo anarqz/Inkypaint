@@ -92,6 +92,10 @@ void overlay_draw(SnxUiList* l, int sw, int sh, u64 now_ns);
 #define SNX_OVERLAY_TOAST_MS 3000
 void overlay_toast(const char* text, u64 now_ns);
 int overlay_toasting(u64 now_ns); /* one shows */
+/* the toasts of the picture's top right, the older above the newer, a row each: an id that shows has its text and its
+   life replaced, and text "" removes it. ms is how long it shows; 0 keeps it until an empty text removes it. Any
+   thread may post one, with or without ui_lock */
+void overlay_toast_post(u32 id, const char* text, u64 now_ns, u32 ms);
 /* the same from any thread, with or without ui_lock (RenderDoc's notices, gpu/vk/renderdoc.c): its time starts as the
    next frame draws it, the last one given before then shown */
 void overlay_notice(const char* text);

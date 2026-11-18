@@ -28,6 +28,12 @@ typedef struct {
     SnxU64 off, dynamic, bss_start, bss_end, ehf_start, ehf_end;
 } SnxMod0;
 
+/* A JUMP_SLOT relocation: where the module's linker writes an import's address (module-relative, as symbols are), and
+   the name of the symbol it imports, in the module's image */
+typedef struct {
+    SnxU64 slot;
+    const char* name;
+} SnxImportSlot;
 /* One decoded module. Every offset in it is from the module's start, and base is where it sits in the guest */
 typedef struct {
     char *name, *path;
@@ -49,6 +55,9 @@ typedef struct {
     size_t fde_count;
     char** imports; /* undefined symbols' names */
     size_t import_count;
+    /* its JUMP_SLOT relocations: where its linker puts each import's address, and the import's name (in the image) */
+    SnxImportSlot* slots;
+    size_t slot_count, slot_cap;
     int is_nro, has_mod0;
     SnxMod0 mod0;
     char* eh_error; /* why the unwind table was read only partly, or NULL */
@@ -138,6 +147,7 @@ int snx_load_npdm(const char* entry, SnxNpdm* npdm, char* error, size_t error_si
        program 1 <is64: 1 or 0>
        module <name> <base> <size> <image size>
        symbol <value> <size> <type> <name>
+       import <slot> <name>
        match <value> <instructions> <name>
        matched <functions named> <signatures> <ambiguous> <repeated> <skipped>
 

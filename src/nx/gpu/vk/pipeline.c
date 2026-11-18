@@ -17,6 +17,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "common/gpu/vk/vk_common.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/runtime/platform/overlay.h"
 #include "nx/gpu/shader/advanced_blend_spirv.h"
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/descriptor_heaps.h"
@@ -1066,6 +1067,7 @@ typedef struct Pipe {
        does for the run: the draws keep the handles they had (render.c's g_draw), and a link freed once gave its handle
        to a new pipeline, which the headless test's watch then took for the link */
     int opt;
+    int quick; /* p starts as an unoptimized monolithic pipeline, published with ready */
     VkPipelineLayout layout;
     VkShaderModule fs; /* k.fs, or the empty fragment shader */
     int prewarm;       /* one of the file's, made before a draw asked for it */
@@ -1418,7 +1420,7 @@ static void* pipe_tail(PipeInfo* o, int robust) {
     }
     return &o->fi;
 }
-static VkPipeline pipe_create(const Pipe* e, int* hit) {
+static VkPipeline pipe_create(const Pipe* e, int* hit, int quick) {
     PipeInfo o;
     pipe_info(&e->k, e->fs, &o);
     VkDynamicState dyn[VK_PIPE_DYN_MAX];
@@ -1451,12 +1453,14 @@ static VkPipeline pipe_create(const Pipe* e, int* hit) {
         .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT |
                  (e->k.feedback ? VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0)};
     if (e->k.heaps) {
+        if (quick) flags2.flags |= VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT;
         gi.pNext = &flags2;
         gi.flags = 0;
         gi.layout = VK_NULL_HANDLE;
-    }
+    } else if (quick)
+        gi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     VkPipeline p = VK_NULL_HANDLE;
-    VK_OK(vkCreateGraphicsPipelines(g_vk.dev, g_pcache, 1, &gi, NULL, &p));
+    VK_OK(vkCreateGraphicsPipelines(g_vk.dev, quick ? VK_NULL_HANDLE : g_pcache, 1, &gi, NULL, &p));
     *hit = (o.made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
     if (*hit) __atomic_add_fetch(e->prewarm ? &g_pf.hits : &g_pipe_hits, 1, __ATOMIC_RELAXED);
     return p;
@@ -1646,7 +1650,7 @@ static VkPipeline lib_create(const PipeLib* l, int* hit) {
         cache = g_pcache;
         break;
     case VK_PART_FS:
-        gl.pNext = pipe_tail(&o, 0);
+        gl.pNext = pipe_tail(&o, 1);
         gi.flags |= feedback;
         gi.stageCount = o.nst - o.npr;
         gi.pStages = o.st + o.npr;
@@ -1761,7 +1765,7 @@ static void pipe_optimize(Pipe* e) {
     SNX_ZONE_T(z, "pipeline optimize", "hash %016llx", (unsigned long long)e->h);
     int hit = 0;
     pcache_note(); /* before the driver, as pipe_make */
-    VkPipeline o = gpl_link(e, 1, &hit);
+    VkPipeline o = e->quick ? pipe_create(e, &hit, 0) : gpl_link(e, 1, &hit);
     SNX_ZONE_END(z);
     u64 ns = plat_ns() - t0;
     const VkShaderModule modules[5] = {e->k.vs, e->k.tcs, e->k.tes, e->k.gs, e->fs};
@@ -1770,15 +1774,16 @@ static void pipe_optimize(Pipe* e) {
     __atomic_add_fetch(&g_plib.opts, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_plib.opt_ns, ns, __ATOMIC_RELAXED);
     if (hit) __atomic_add_fetch(&g_plib.opt_hits, 1, __ATOMIC_RELAXED);
-    if (!o) { /* the fast link stays */
+    if (!o) { /* the temporary pipeline stays */
         char stages[320];
         stages_text(modules, stages, sizeof stages);
-        LOG_LIMIT(16, "vulkan: an optimized pipeline could not be made: its link without optimization stays%s\n",
+        LOG_LIMIT(16, "vulkan: an optimized pipeline could not be made: its temporary pipeline stays%s\n",
                   stages);
         return;
     }
     __atomic_store_n(&e->p, o, __ATOMIC_RELEASE);
     __atomic_store_n(&e->opt, 1, __ATOMIC_RELEASE);
+    if (e->quick) LOG_LIMIT(1, "vulkan: replaced a quick pipeline with an optimized one\n");
 }
 void vk_pipeline_lib_waits(u64* waits, u64* wait_ms, u64* behind_opt_ms, u64* max_ms, int* opt_workers) {
     pm_lock(&g_pj_lock);
@@ -1816,7 +1821,7 @@ static VkPipeline pipe_make(const Pipe* e, int record) {
        cache snapshot doesn't mistake an in-flight compile for idleness and contend for the driver's cache lock. */
     pcache_note();
     int hit = 0;
-    VkPipeline p = e->lib[0] ? gpl_fast(e, &hit) : pipe_create(e, &hit);
+    VkPipeline p = e->lib[0] ? gpl_fast(e, &hit) : pipe_create(e, &hit, 0);
     SNX_ZONE_END(z);
     pipe_slow_say(e, plat_ns() - t0, hit);
     pcache_note();
@@ -1835,6 +1840,9 @@ static Pipe *g_pj_head, *g_pj_tail; /* a draw's */
 static Pipe *g_pw_head, *g_pw_tail; /* the file's */
 static Pipe *g_po_head, *g_po_tail; /* the optimized pipelines to make after their fast links, last */
 static int g_po_busy;               /* the workers making an optimized pipeline now (g_pj_lock) */
+/* the draws' and the file's pipeline jobs queued since the last of them finished, and those done: the picture's toast
+   of what is compiling (pipe_toast), under g_pj_lock */
+static u32 g_pj_queued, g_pj_finished;
 /* a shipped program's part to make into the pipeline cache ahead of its draws (ship_warm): with the part warm, a draw
    that meets the same program links it in about a millisecond instead of waiting seconds for its compile. The module is
    made from the shipped SPIR-V and destroyed by the worker once the part is in the cache. On the lowest queue, after
@@ -1859,6 +1867,25 @@ static int g_warm_busy;                      /* the workers warming a part now (
    shader's parts waited (docs/layers/gpu/pipeline-libraries.md, "Results"). One worker optimizes, the others stay free */
 #define PIPE_OPT_WORKERS 1
 static void pipe_queue(Pipe* e, int queue);
+/* the picture's toast of the pipelines compiling: done of total in the top right, gone when the last finishes. Called
+   with g_pj_lock free, as it posts the toast (overlay_toast_post) */
+#define PIPE_TOAST_ID 1u
+static void pipe_toast(int completed) {
+    char text[64];
+    u32 done, total;
+    pm_lock(&g_pj_lock);
+    if (completed) ++g_pj_finished;
+    done = g_pj_finished;
+    total = g_pj_queued;
+    if (total && done >= total) g_pj_queued = g_pj_finished = 0; /* the next job counts a new burst */
+    pm_unlock(&g_pj_lock);
+    if (!total || done >= total) {
+        overlay_toast_post(PIPE_TOAST_ID, "", plat_ns(), 0);
+        return;
+    }
+    snprintf(text, sizeof text, "Compiling pipelines %u/%u", done, total);
+    overlay_toast_post(PIPE_TOAST_ID, text, plat_ns(), 0);
+}
 /* on a worker: make a shipped program's part into the pipeline cache, then drop the module and the part pipeline (a
    draw's own module later hits the cache by its SPIR-V, which is the cache's key) */
 static void warm_run(WarmItem* w) {
@@ -1912,6 +1939,8 @@ static void pipe_worker(void* low) {
         *head = e->job;
         if (!*head) *tail = NULL;
         int optimize = e->queued == 3;
+        int kind = e->queued;
+        int quick = e->queued == 1 && !e->prewarm && !e->lib[0] && g_settings.quick_pipelines;
         if (e->queued == 1) {
             u64 waited = plat_ns() - e->queued_ns;
             g_plib.job_waits++;
@@ -1924,6 +1953,7 @@ static void pipe_worker(void* low) {
         g_po_busy += optimize;
         if (g_po_busy > g_plib.opt_busy_max) g_plib.opt_busy_max = g_po_busy;
         pm_unlock(&g_pj_lock);
+        if (kind <= 2) pipe_toast(0); /* the toast of the draws' and the file's pipelines: this one compiling */
         if (optimize) {
             pipe_optimize(e);
             pm_lock(&g_pj_lock);
@@ -1932,16 +1962,26 @@ static void pipe_worker(void* low) {
             pc_broadcast(&g_pj_done);
             if (g_po_head) pc_signal(&g_pj_work); /* the next optimized pipeline, to a worker that waits */
             pm_unlock(&g_pj_lock);
+            if (kind <= 2) pipe_toast(1);
             continue;
         }
-        p = pipe_make(e, 0);
+        p = VK_NULL_HANDLE;
+        if (quick) {
+            int hit = 0;
+            p = pipe_create(e, &hit, 1);
+            if (p) LOG_LIMIT(1, "vulkan: made a quick pipeline for a waiting draw\n");
+        }
+        e->quick = quick && p;
+        if (!p) p = pipe_make(e, 0);
         pm_lock(&g_pj_lock);
         g_pj_busy--;
         __atomic_store_n(&e->p, p, __ATOMIC_RELEASE);
         __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
-        if (p && e->lib[0] && !g_vk.gpl_hold) pipe_queue(e, 3); /* a test's hold: the link stays */
+        if (e->quick || (p && e->lib[0] && !g_vk.gpl_hold && g_settings.pipeline_background_optimization))
+            pipe_queue(e, 3);
         pc_broadcast(&g_pj_done);
         pm_unlock(&g_pj_lock);
+        if (kind <= 2) pipe_toast(1);
     }
 }
 void vk_pipeline_quiesce(void) {
@@ -1956,7 +1996,9 @@ void vk_pipeline_quiesce(void) {
     for (Pipe* e = g_po_head; e; e = e->job) e->queued = 0;
     g_po_head = g_po_tail = NULL;
     while (g_pj_threads && (g_pj_head || g_pw_head || g_pj_busy)) pc_wait(&g_pj_done, &g_pj_lock, -1);
+    g_pj_queued = g_pj_finished = 0; /* jobs left unsaid: the toast goes with them */
     pm_unlock(&g_pj_lock);
+    overlay_toast_post(PIPE_TOAST_ID, "", plat_ns(), 0);
 }
 /* the workers, started the first time one is needed: how many there are (g_pj_lock) */
 static int pipe_workers(void) {
@@ -1993,6 +2035,7 @@ static void pipe_queue(Pipe* e, int queue) {
         *head = e;
     *tail = e;
     e->queued = queue;
+    if (queue <= 2) ++g_pj_queued; /* one more in the toast of what is compiling */
     if (queue == 1) {
         e->queued_ns = plat_ns();
         e->behind_opt = g_pj_busy >= g_pj_threads && g_po_busy > 0;
@@ -2058,27 +2101,84 @@ static VkPipeline pipe_wait_here(Pipe* p) {
     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
     return got;
 }
-/* k's entry, found or added (NULL with no memory): *found says whether it was there */
-static Pipe* pipe_entry(const PipeKey* k, int* found) {
-    /* The last entries looked up: a draw that changes pipeline mostly goes back to one of a few, and the hash of a key
-       this size was two thirds of the hashes of one game's draws. A pipe is never freed */
-    static Pipe* recent[4];
-    static u32 recent_next;
-    pf_merge();
-    for (u32 i = 0; i < 4 && recent[i]; i++)
-        if (!memcmp(&recent[i]->k, k, sizeof *k)) {
-            *found = 1;
-            return recent[i];
+/* A fingerprint of the fields of a draw's pipeline key that most often differ. The key is over a kilobyte (the vertex
+   layout and the blends), and a draw that changes pipeline mostly goes back to one of a few. Comparing this first
+   keeps the full comparison for a key that may be the same. A fingerprint that matches another key falls through to
+   the table: it costs time, never correctness */
+static u64 fp_mix(u64 h, u64 v) { return (h ^ v) * 0x100000001B3ull; }
+u64 vk_pipe_key_fp(const PipeKey* k) {
+    u64 h = 0xCBF29CE484222325ull;
+    h = fp_mix(h, (u64)(uintptr_t)k->vs);
+    h = fp_mix(h, (u64)(uintptr_t)k->fs);
+    h = fp_mix(h, (u64)(uintptr_t)k->tcs);
+    h = fp_mix(h, (u64)(uintptr_t)k->tes);
+    h = fp_mix(h, (u64)(uintptr_t)k->gs);
+    h = fp_mix(h, ((u64)k->patch << 32) | k->mesh);
+    h = fp_mix(h, ((u64)k->topo_class << 32) | k->polygon);
+    h = fp_mix(h, ((u64)k->depth_clamp << 32) | k->ncolor);
+    for (u32 i = 0; i < 8; i++) h = fp_mix(h, k->color[i]);
+    h = fp_mix(h, ((u64)k->depth << 32) | k->stencil);
+    for (u32 i = 0; i < 8; i++)
+        h = fp_mix(h, ((u64)k->blend[i].en << 56) | ((u64)k->blend[i].sc << 48) | ((u64)k->blend[i].dc << 40) |
+                       ((u64)k->blend[i].cop << 32) | ((u64)k->blend[i].sa << 24) | ((u64)k->blend[i].da << 16) |
+                       ((u64)k->blend[i].aop << 8) | k->blend[i].mask);
+    h = fp_mix(h, ((u64)k->advanced.operation << 32) | k->advanced.src_premultiplied);
+    h = fp_mix(h, ((u64)k->advanced.overlap << 32) | k->feedback);
+    h = fp_mix(h, ((u64)k->provoking_last << 32) | k->logic_op);
+    h = fp_mix(h, ((u64)k->arrays << 32) | k->heaps);
+    h = fp_mix(h, ((u64)k->samples << 32) | k->coverage.raster_samples);
+    h = fp_mix(h, ((u64)k->coverage.mode << 32) | k->coverage.table_enable);
+    h = fp_mix(h, ((u64)k->sample_locations.samples << 32) | k->sample_locations.width);
+    h = fp_mix(h, k->sample_locations.height);
+    h = fp_mix(h, ((u64)k->coverage_to_color << 32) | k->sample_off);
+    h = fp_mix(h, ((u64)k->alpha_to_coverage << 16) | ((u64)k->alpha_to_one << 8) | k->sample_shading);
+    h = fp_mix(h, ((u64)k->conservative << 32) | k->alpha_test);
+    /* the vertex layout is zero with dynamic vertex input, which each draw sets alone */
+    if (!g_vk.vertex_input_dynamic) {
+        h = fp_mix(h, k->vi.nattr);
+        h = fp_mix(h, k->vi.nbind);
+        for (u32 i = 0; i < k->vi.nattr && i < 32; i++) {
+            h = fp_mix(h, ((u64)k->vi.attr[i].loc << 32) | k->vi.attr[i].binding);
+            h = fp_mix(h, ((u64)k->vi.attr[i].format << 32) | k->vi.attr[i].offset);
         }
+        for (u32 i = 0; i < k->vi.nbind && i < 33; i++)
+            h = fp_mix(h, ((u64)k->vi.bind[i].divisor << 32) | k->vi.bind[i].stride);
+    }
+    return h;
+}
+/* The last pipelines looked up, by fingerprint: a draw that changes pipeline mostly goes back to one of a few */
+#define PIPE_RECENT 64
+typedef struct {
+    u64 fp;
+    Pipe* p;
+} PipeRecent;
+static PipeRecent g_pipe_recent[PIPE_RECENT];
+static Pipe* pipe_recent(u64 fp, const PipeKey* k) {
+    PipeRecent* e = &g_pipe_recent[(u32)(fp ^ (fp >> 32)) & (PIPE_RECENT - 1)];
+    return e->p && e->fp == fp && !memcmp(&e->p->k, k, sizeof *k) ? e->p : NULL;
+}
+static void pipe_recent_put(u64 fp, Pipe* p) {
+    g_pipe_recent[(u32)(fp ^ (fp >> 32)) & (PIPE_RECENT - 1)] = (PipeRecent){fp, p};
+}
+/* k's entry, found or added (NULL with no memory): *found says whether it was there */
+static Pipe* pipe_entry(const PipeKey* k, u64 fp, int* found) {
+    /* A draw that changes pipeline mostly goes back to one of a few, and the hash of a key this size was two thirds
+       of the hashes of one game's draws. A pipe is never freed */
+    pf_merge();
+    Pipe* p = pipe_recent(fp, k);
+    if (p) {
+        *found = 1;
+        return p;
+    }
     u64 h = vk_hash(k, sizeof *k);
     u32 b = (u32)(h ^ (h >> 32)) & (PIPEH - 1);
-    for (Pipe* p = g_pipeh[b]; p; p = p->next)
+    for (p = g_pipeh[b]; p; p = p->next)
         if (p->h == h && !memcmp(&p->k, k, sizeof *k)) {
             *found = 1;
-            recent[recent_next++ & 3] = p;
+            pipe_recent_put(fp, p);
             return p;
         }
-    Pipe* p = calloc(1, sizeof *p);
+    p = calloc(1, sizeof *p);
     *found = 0;
     if (!p) return NULL;
     p->k = *k;
@@ -2089,7 +2189,7 @@ static Pipe* pipe_entry(const PipeKey* k, int* found) {
     p->next = g_pipeh[b];
     g_pipeh[b] = p;
     g_pipes_new++;
-    recent[recent_next++ & 3] = p;
+    pipe_recent_put(fp, p);
     return p;
 }
 /* a pipeline made here, on the thread that asks for it: with pipeline libraries its fast link, and the optimized one
@@ -2100,7 +2200,7 @@ static VkPipeline pipe_make_here(Pipe* p, int record) {
     __atomic_store_n(&p->p, made, __ATOMIC_RELEASE);
     __atomic_store_n(&p->ready, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_pipe_wait_ns, plat_ns() - t0, __ATOMIC_RELAXED);
-    if (made && p->lib[0] && !g_vk.gpl_hold) { /* a test's hold: the link stays */
+    if (made && p->lib[0] && !g_vk.gpl_hold && g_settings.pipeline_background_optimization) {
         pm_lock(&g_pj_lock);
         int queued = pipe_workers() != 0;
         if (queued) pipe_queue(p, 3);
@@ -2112,7 +2212,7 @@ static VkPipeline pipe_make_here(Pipe* p, int record) {
 /* the pipeline for k: made here when new, waited for when one of the file's is still being made */
 VkPipeline vk_pipeline_get(const PipeKey* k) {
     int found;
-    Pipe* p = pipe_entry(k, &found);
+    Pipe* p = pipe_entry(k, vk_pipe_key_fp(k), &found);
     if (!p) return VK_NULL_HANDLE;
     if (found) {
         if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) {
@@ -2131,15 +2231,16 @@ VkPipeline vk_pipeline_get(const PipeKey* k) {
    and stopped the game for 45 s once. No draw is skipped for them. With pipeline libraries a pipeline whose optimized
    one is still being made is a stand-in too, so that a draw that keeps the handle binds the optimized one once it is
    there */
-VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
+VkPipeline vk_pipeline_get_deferred_fp(const PipeKey* k, u64 fp) {
     if (!vk_rec_threaded()) return vk_pipeline_get(k);
     int found;
-    Pipe* p = pipe_entry(k, &found);
+    Pipe* p = pipe_entry(k, fp, &found);
     if (!p) return VK_NULL_HANDLE;
     if (found) {
         if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) {
             VkPipeline made = __atomic_load_n(&p->p, __ATOMIC_ACQUIRE);
-            if (!p->lib[0] || !made || __atomic_load_n(&p->opt, __ATOMIC_ACQUIRE)) return made;
+            if (!made || (!p->quick && (!p->lib[0] || !g_settings.pipeline_background_optimization)) ||
+                __atomic_load_n(&p->opt, __ATOMIC_ACQUIRE)) return made;
         } else if (p->prewarm)
             pipe_promote(p);
     } else {
@@ -2155,6 +2256,11 @@ VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
     }
     VkPipeline s = pipe_standin(p);
     return s ? s : pipe_wait_here(p);
+}
+/* vk_pipeline_get_deferred with the key's fingerprint, which a draw that compares the key with the last draw's
+   computes anyway */
+VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
+    return vk_pipeline_get_deferred_fp(k, vk_pipe_key_fp(k));
 }
 /* on the recording thread: the pipeline a handle from vk_pipeline_get_deferred names, waited for while a worker makes
    it. VK_NULL_HANDLE when it couldn't be made */
@@ -2560,10 +2666,10 @@ static void pf_key(char* out, size_t n, size_t* guest) {
     *guest = g > 0 && (size_t)g < n ? (size_t)g : 0;
     if (*guest)
         snprintf(out + *guest, n - *guest,
-                 " %s%s driver=%u api=%u uuid=%s ftz=%d quad=%d,%d mixed_dot=%d hmma_coop=%d sizes=%u,%u "
+                 " %s%s driver=%u api=%u uuid=%s ftz=%d quad=%d,%d mixed_dot=%d hmma_coop=%d,%d sizes=%u,%u "
                  "vertex_bounds=%d",
                  snx_build_info(), exe, d->driverVersion, d->apiVersion, uuid, g_vk_ftz, g_shader_quad,
-                 g_shader_quad_compute, g_shader_mixed_dot, g_shader_hmma_coop, (unsigned)sizeof(ShaderInfo),
+                 g_shader_quad_compute, g_shader_mixed_dot, g_shader_hmma_coop, g_shader_hmma_coop_cols, (unsigned)sizeof(ShaderInfo),
                  (unsigned)sizeof(PfShader), g_vk.has_vertex_robustness2);
 }
 
@@ -2774,6 +2880,7 @@ static u8* ship_window(const u8* p, size_t avail) {
    (seconds). The program's indexed bit and its clip word are the ship pass's guesses, so a draw whose key differs
    still translates and compiles its own, as now (docs/layers/gpu/pipeline-libraries.md, step 8) */
 static void ship_warm(int stage, int indexed, const u32* spv, u32 nw) {
+    if (!g_settings.pipeline_speculative_warming) return;
     VkShaderModule mod = vk_module_spv(spv, nw);
     if (!mod) return;
     WarmItem* w = calloc(1, sizeof *w);
@@ -3010,6 +3117,27 @@ static void pf_load(void* arg) {
     g_pf.ship.max = SHIP_MAX;
     g_pf.ship.pack = g_settings.compress_prepared_shaders ? PF_PACK_SHADERS : 0;
     g_pf.file.pack = g_settings.compress_shader_cache ? PF_PACK_UNITS : 0;
+    /* A seed contains complete pipeline keys and their shader records. Import it only for an empty local cache;
+       from then on the local cache is appended to normally, including discoveries from this run. */
+    if (g_settings.prepare_shaders == 2 && g_settings.startup_pipeline_seed && g_datadir[0] &&
+        !snx_path_exists(g_pf.path)) {
+        const char* data = g_addondir[0] ? g_addondir : g_datadir;
+        char* folder = snx_path_join(data, "pipeline-warmup");
+        char path[sizeof g_pf.path], why[256];
+        u64 bytes;
+        if (folder) {
+            pf_driver_path(path, sizeof path, folder, g_exename, g_driver_tag, ".vkshaders");
+            snx_path_native(path);
+            if (pf_matches(path, key)) {
+                int imported = pf_adopt(g_pf.path, path, &bytes, why, sizeof why);
+                if (imported > 0)
+                    LOG("vulkan: using startup pipeline seed %s (%llu bytes)\n", path, (unsigned long long)bytes);
+                else if (imported < 0)
+                    WARN("vulkan: could not import startup pipeline seed %s (%s)\n", path, why);
+            }
+            free(folder);
+        }
+    }
     {
         FILE* there = fopen(g_pf.path, "rb");
         if (there)

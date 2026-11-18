@@ -46,11 +46,13 @@ LLVMValueRef snx_ir_guest_function(SnxIr* ir, SnxU64 address) {
 }
 
 /* The host FP environment the fast paths assume (cpu.h's snx_fp_env): this thread's control word must be the IEEE
-   default, and entering any generated function is the one point every guest instruction passes. The call is
-   memory(none) but not willreturn, so ir_promote_registers makes no site of it and LLVM may not delete it */
+   default, and entering any generated function is the one point every guest instruction passes. Its effect on
+   host control registers is inaccessible memory. memory(none) lets FastISel drop a void call even at O0.
+   The helper reaches no CPU structure, so register promotion needs no stores around the call. */
 static void fp_env(SnxIr* ir) {
     LLVMValueRef function = ir_extern(ir, "snx_fp_env", ir->t_void, NULL, 0);
-    ir_no_memory(ir, function);
+    attribute(ir, function, LLVMAttributeFunctionIndex, "memory", 3u << 2);
+    ir_nocpu(ir, function);
     LLVMBuildCall2(B, LLVMGlobalGetValueType(function), function, NULL, 0, "");
 }
 

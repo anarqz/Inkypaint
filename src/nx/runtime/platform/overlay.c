@@ -560,6 +560,40 @@ void overlay_toast(const char* text, u64 now_ns) {
     toast_until = now_ns + (u64)SNX_OVERLAY_TOAST_MS * 1000000u;
 }
 int overlay_toasting(u64 now_ns) { return toast[0] && now_ns < toast_until; }
+/* the toasts of the top right: their rows, oldest first, under the lock of their own, as any thread posts one */
+#define TOASTS_MAX 6
+static struct {
+    u32 id;
+    char text[OVERLAY_COLS_MAX + 1];
+    u64 until; /* 0: until it is removed */
+} toasts[TOASTS_MAX];
+static int ntoasts;
+static PMutex toasts_lock = PMUTEX_INIT;
+void overlay_toast_post(u32 id, const char* text, u64 now_ns, u32 ms) {
+    int i, slot = -1;
+    pm_lock(&toasts_lock);
+    for (i = 0; i < ntoasts; ++i)
+        if (toasts[i].id == id) slot = i;
+    if (!text || !text[0]) { /* gone, and the ones after it move up */
+        if (slot >= 0) {
+            memmove(&toasts[slot], &toasts[slot + 1], sizeof toasts[0] * (size_t)(ntoasts - slot - 1));
+            --ntoasts;
+        }
+        pm_unlock(&toasts_lock);
+        return;
+    }
+    if (slot < 0) {
+        if (ntoasts == TOASTS_MAX) { /* the oldest gives way */
+            memmove(&toasts[0], &toasts[1], sizeof toasts[0] * (size_t)(TOASTS_MAX - 1));
+            --ntoasts;
+        }
+        slot = ntoasts++;
+        toasts[slot].id = id;
+    }
+    snprintf(toasts[slot].text, sizeof toasts[slot].text, "%s", text);
+    toasts[slot].until = ms ? now_ns + (u64)ms * 1000000u : 0;
+    pm_unlock(&toasts_lock);
+}
 /* overlay_notice's line until the next draw takes it ("" none), under a lock of its own: its callers may hold ui_lock
    or not */
 static PMutex notice_lock = PMUTEX_INIT;
@@ -1227,6 +1261,34 @@ static void toast_draw(SnxUiList* l, int sw, int sh) {
     ui_fill(l, cw, ch, w, ch, INK);
     ui_text(l, 2 * cw, ch, s, toast, LIGHT);
 }
+/* overlay_toast_post's: a band of one row each in the picture's top right corner, the oldest on top and the ones
+   after it below. Their time is up at now_ns: the row goes, and the ones after it move up */
+static void toasts_draw(SnxUiList* l, int sw, int sh, u64 now_ns) {
+    char texts[TOASTS_MAX][OVERLAY_COLS_MAX + 1];
+    int px, py, s, i, n = 0;
+    float cw, ch;
+    pm_lock(&toasts_lock);
+    for (i = 0; i < ntoasts;) {
+        if (!toasts[i].until || now_ns < toasts[i].until) {
+            memcpy(texts[n++], toasts[i].text, sizeof texts[0]);
+            ++i;
+            continue;
+        }
+        memmove(&toasts[i], &toasts[i + 1], sizeof toasts[0] * (size_t)(ntoasts - i - 1));
+        --ntoasts;
+    }
+    pm_unlock(&toasts_lock);
+    if (!n) return;
+    overlay_place(sw, sh, &px, &py, &s);
+    cw = 8.0f * (float)s;
+    ch = 16.0f * (float)s;
+    for (i = 0; i < n; ++i) {
+        float w = cw * (float)(strlen(texts[i]) + 2), x = (float)sw - w - cw;
+        float y = ch + (float)i * (ch + ch / 2.0f);
+        ui_fill(l, x, y, w, ch, INK);
+        ui_text(l, x + cw, y, s, texts[i], LIGHT);
+    }
+}
 /* the slot whose thumbnail shows beside the save states' pages: the one in focus on the list, or the page's */
 static void aside_draw(SnxUiList* l, const SnxOverlayRect* r) {
     static u32 gen;
@@ -1261,6 +1323,7 @@ void overlay_draw(SnxUiList* l, int sw, int sh, u64 now_ns) {
             dialog_draw(l, sw, sh, &d, rows_of, &at);
         }
         if (overlay_toasting(now_ns)) toast_draw(l, sw, sh);
+        toasts_draw(l, sw, sh, now_ns);
         return;
     }
     if (page == PAGE_MAP) {
@@ -1271,6 +1334,7 @@ void overlay_draw(SnxUiList* l, int sw, int sh, u64 now_ns) {
     dialog_draw(l, sw, sh, &d, rows_of, &at);
     if (at.aside.w > 0) aside_draw(l, &at.aside);
     if (overlay_toasting(now_ns)) toast_draw(l, sw, sh);
+    toasts_draw(l, sw, sh, now_ns);
 }
 int overlay_error_hit(const SnxOverlayRect* r, float x, float y) {
     return r && r->w > 0 && r->h > 0 && x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;

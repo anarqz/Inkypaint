@@ -18,6 +18,7 @@
 #include "nx/loader/module_abi.h"
 #include "nx/loader/module_llvm.h"
 #include "nx/loader/unit_cache.h"
+#include "common/cpu/recompiler/llvm/ir.h"
 #include "common/cpu/recompiler/llvm/objects_pack.h"
 #include <errno.h>
 #include <llvm-c/TargetMachine.h>
@@ -58,6 +59,7 @@ static struct {
     char disk_touch[512];
     size_t disk_cut;
     const char* triple; /* the next builds' SnxLlvmBuild.triple: a pack */
+    const char* tier_ir;
 } g_unit_cache;
 
 #define CHECK(x)                                                                                                       \
@@ -167,6 +169,7 @@ static int build(const char* folder, const char* output, SnxU64 limit) {
     SnxProgram loaded = {0};
     SnxCodegenOptions options = {0};
     SnxLlvmBuild llvm = {0};
+    const SnxU64 hot = SNX_CODE_BASE + TEXT_OFF + F1;
     image.name = "test";
     image.base = SNX_CODE_BASE;
     image.size = sizeof g_unit_cache.memory;
@@ -195,6 +198,13 @@ static int build(const char* folder, const char* output, SnxU64 limit) {
     llvm.unit_cache_limit = limit;
     llvm.wrappers = &g_unit_cache.wrappers;
     llvm.unit_cache_disk = g_unit_cache.disk ? g_unit_cache.disk : roomy_disk;
+    if (g_unit_cache.tier_ir) {
+        options.chunk_instrs = 32; /* without tiering both functions would be in one unit */
+        llvm.keep_ir = g_unit_cache.tier_ir;
+        llvm.layout = &hot;
+        llvm.layout_count = 1;
+        llvm.profile_tiers = 1;
+    }
     return snx_build_module_llvm(&loaded, &options, &llvm);
 }
 
@@ -404,9 +414,9 @@ static void keys(void) {
     if (!a) return;
     CHECK(!snx_unit_cache_key(a, triple, cpu, features, "IR", 2, key) && strlen(key) == 64);
     /* the key's bytes pinned (each field's length, 8 bytes little-endian, then the field): "snx-unit-cache",
-       SNX_IR_OBJECT_VERSION 6 as 8 bytes, the LLVM, the -O letter, 1 for a tuning and its text, the triple, the CPU,
+       SNX_IR_OBJECT_VERSION 7 as 8 bytes, the LLVM, the -O letter, 1 for a tuning and its text, the triple, the CPU,
        the features and the bitcode. Bumping SNX_IR_OBJECT_VERSION changes it */
-    CHECK(!strcmp(key, "c4a80555ed7bb6d053fee40a76b9b9157e8e82e02006ae79c9827c07a1b971c8"));
+    CHECK(!strcmp(key, "24f3b192c4f8093feb21d41ef481ec0026323b128f6641889c400604b37784c2"));
     /* each field of the unit's own */
     CHECK(!snx_unit_cache_key(a, "aarch64-unknown-linux-gnu", cpu, features, "IR", 2, k2) && strcmp(key, k2));
     CHECK(!snx_unit_cache_key(a, triple, "znver3", features, "IR", 2, k2) && strcmp(key, k2));
@@ -618,6 +628,29 @@ static void pack_units(void) {
     g_unit_cache.disk_total = 1000000000000ull;
     program(1);
     CHECK(!build(NULL, reference, 0));
+    {
+        char* profile = snx_path_join(folder, "profile.txt");
+        char* profile_cache = snx_path_join(folder, "profile-units");
+        static const char sample[] = "1000 d65f03c0 20 5\n";
+        static const char changed[] = "1000 d65f03c0 30 5\n";
+        CHECK(!snx_write_file(profile, sample, sizeof sample - 1));
+        snx_ir_branch_profile(profile);
+        SnxU64 digest = snx_ir_profile_digest();
+        CHECK(digest && !build(profile_cache, out, 0) && objects(profile_cache, NULL) == 2);
+        size_t bytes = 0;
+        unsigned char* packed = snx_read_file(out, &bytes);
+        CHECK(packed && contains(packed, bytes, "snx_branch_profile_digest") && !same_file(reference, out));
+        free(packed);
+        /* This site isn't in the fixture. The profile contents still change the units' cache identity. */
+        CHECK(!snx_write_file(profile, changed, sizeof changed - 1));
+        snx_ir_branch_profile(profile);
+        CHECK(snx_ir_profile_digest() != digest);
+        CHECK(!build(profile_cache, out, 0) && objects(profile_cache, NULL) == 4);
+        CHECK(!build(profile_cache, out, 0) && objects(profile_cache, NULL) == 4);
+        snx_ir_branch_profile(NULL);
+        free(profile_cache);
+        free(profile);
+    }
     forget();
     CHECK(!build(cache, out, 0) && same_file(reference, out) && objects(cache, NULL) == 2 && !g_unit_cache.said_count);
     CHECK(!build(cache, out, 0) && same_file(reference, out));
@@ -793,6 +826,26 @@ int main(void) {
     pack_records();
     pack_units();
     free_room();
+#if !defined(_WIN32) && !defined(__APPLE__)
+    {
+        const char* tier = "snx-test-unit-cache.tier";
+        snx_remove_tree(tier);
+        CHECK(!snx_mkdirs(tier));
+        g_unit_cache.tier_ir = tier;
+        program(1);
+        CHECK(!build(NULL, "snx-test-unit-cache.tier/module.so", 0));
+        CHECK(run("snx-test-unit-cache.tier/module.so") == 42);
+        size_t bytes;
+        char* hot = (char*)snx_read_file("snx-test-unit-cache.tier/code_000.ll", &bytes);
+        char* cold = (char*)snx_read_file("snx-test-unit-cache.tier/code_001.ll", &bytes);
+        CHECK(hot && !strstr(hot, "snx.unit_opt"));
+        CHECK(cold && strstr(cold, "!\"snx.unit_opt\", i32 49"));
+        free(hot);
+        free(cold);
+        g_unit_cache.tier_ir = NULL;
+        snx_remove_tree(tier);
+    }
+#endif
     snx_remove_tree(folder);
     for (i = 0; i < sizeof dirs / sizeof *dirs; ++i) {
         snx_remove_tree(dirs[i]);

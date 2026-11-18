@@ -3,9 +3,9 @@
    The operand order of the texture instructions is that of Mesa's NAK (src/nouveau/compiler/nak_nir_lower_tex.c):
    Copyright © 2023 Collabora, Ltd.
    SPDX-License-Identifier: MIT */
-/* SM86 programs to SPIR-V (sm86.h). The program's registers, uniform registers and predicates are Function
-   variables; constant buffers, global buffers, textures and attributes are the resources of the Maxwell translator's
-   layout (shader.h), declared when an instruction first uses them, so that the renderer binds both alike.
+/* SM86 programs to SPIR-V (sm86.h). The program's registers, uniform registers and predicates use values within a
+   block and Function variables between blocks; constant buffers, global buffers, textures and attributes use the
+   Maxwell translator's layout (shader.h), declared when first used, so that the renderer binds both alike.
 
    Control flow is the program's own branches. BSSY, BSYNC, BREAK and WARPSYNC only manage the convergence of the
    warp, so the translation reads past them, and structure.c (shader_structure_graph) places the blocks that BRA and
@@ -26,6 +26,10 @@ typedef struct {
     u32 slot, ldc, var, first, stride;
 } TexHandle;
 typedef struct {
+    u32 var, value, block;
+    int dirty;
+} RegValue;
+typedef struct {
     SpvEmitter e;
     ShaderInfo* si;
     int stage;
@@ -37,7 +41,7 @@ typedef struct {
     u32 t_u64_; /* made with the Int64 capability when an instruction needs it (u64_type) */
     u32 zero, true_v, false_v, glsl;
     /* the program's state: Function variables, made at the start */
-    u32 reg[256], ureg[64], pred[8], upred[8];
+    RegValue reg[256], ureg[64], pred[8], upred[8];
     /* resources, made when first used */
     u32 cbuf[18], cbuf_ptr, root;
     u32 gbuf[16], gbuf_ptr, smap;
@@ -96,6 +100,10 @@ typedef struct {
     u32 vertex_words, primitive_words; /* the output words of a vertex and of a primitive (omap_words) */
     u32 prim_attr[32];                 /* a mesh program's per-primitive generic outputs */
     int soft_ftz;                      /* FTZ instructions flush their operands and results here (sm86_to_spirv_ftz) */
+    u8* flushed; /* like Maxwell's shader_ftz_mark: SSA values whose bits cannot be a subnormal */
+    size_t flushed_bytes;
+    struct { u32 value, result, block; } flush_of[256];
+    u32 alu_guard; /* pure predicated ALU writes select their old value, like Maxwell's c->guard */
     int failed;
 } Ctx;
 
@@ -116,26 +124,88 @@ static void add_interface(Ctx* c, u32 id) {
 }
 static u32 cu(Ctx* c, u32 v) { return spv_emit_constant_u32(&c->e, c->t_u32, v); }
 static u32 cf(Ctx* c, float v) { return spv_emit_constant_f32(&c->e, c->t_f32, v); }
-static u32 to_f(Ctx* c, u32 v) { return spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_f32, v); }
-static u32 to_u(Ctx* c, u32 v) { return spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_u32, v); }
+static int flushed_has(const Ctx* c, u32 v) {
+    return v / 8 < c->flushed_bytes && (c->flushed[v / 8] >> (v & 7) & 1);
+}
+static void flushed_mark(Ctx* c, u32 v) {
+    if (v / 8 >= c->flushed_bytes) {
+        size_t bytes = ((size_t)v / 8 + 1) * 2;
+        u8* grown = realloc(c->flushed, bytes);
+        if (!grown) return; /* an unrecorded fact costs another flush, never a missed one */
+        memset(grown + c->flushed_bytes, 0, bytes - c->flushed_bytes);
+        c->flushed = grown;
+        c->flushed_bytes = bytes;
+    }
+    c->flushed[v / 8] |= (u8)(1u << (v & 7));
+}
+/* Registers carry bits. Preserve known-flushed facts through their float views, as Maxwell's typed register
+   reads do; no fact passes through arithmetic or a load from another control-flow block. */
+static u32 scalar_cast(Ctx* c, u32 type, u32 v) {
+    u32 from, bits, result;
+    int known = flushed_has(c, v);
+    if (spv_emit_constant_bits(&c->e, v, &from, &bits) && (from == c->t_u32 || from == c->t_f32)) {
+        result = spv_emit_constant_u32(&c->e, type, bits);
+        known = (bits & 0x7f800000u) || !(bits & 0x7fffffffu);
+    } else
+        result = spv_emit_unary(&c->e, SPV_OP_BITCAST, type, v);
+    if (known) flushed_mark(c, result);
+    return result;
+}
+static u32 to_f(Ctx* c, u32 v) { return scalar_cast(c, c->t_f32, v); }
+static u32 to_u(Ctx* c, u32 v) { return scalar_cast(c, c->t_u32, v); }
 static u32 op2(Ctx* c, u32 opcode, u32 type, u32 a, u32 b) { return SPV(&c->e, opcode, type, a, b); }
 
 /* ---- registers ---- */
 
-static u32 rd(Ctx* c, u32 r) { return r >= SM86_RZ ? c->zero : spv_emit_load(&c->e, c->t_u32, c->reg[r]); }
-static void wr(Ctx* c, u32 r, u32 v) {
-    if (r < SM86_RZ) spv_emit_store(&c->e, c->reg[r], v);
+/* Like Maxwell's shader_var_flush: keep straight-line values in SSA form, and store only the final writes before
+   a merge or branch. A value from another block cannot be reused, even when its block dominates this one: a loop
+   or a predicated instruction may have changed its Function variable on another path. */
+static u32 reg_read(Ctx* c, RegValue* r, u32 type) {
+    if (!r->value || r->block != c->e.block) {
+        r->value = spv_emit_load(&c->e, type, r->var);
+        r->block = c->e.block;
+        r->dirty = 0;
+    }
+    return r->value;
 }
-static u32 urd(Ctx* c, u32 r) { return r >= SM86_URZ ? c->zero : spv_emit_load(&c->e, c->t_u32, c->ureg[r]); }
+static void reg_write(Ctx* c, RegValue* r, u32 value) {
+    r->value = value;
+    r->block = c->e.block;
+    r->dirty = 1;
+}
+static void reg_flush(Ctx* c, RegValue* r, u32 n) {
+    for (u32 i = 0; i < n; i++) {
+        if (r[i].dirty && r[i].block == c->e.block) spv_emit_store(&c->e, r[i].var, r[i].value);
+        r[i].dirty = 0;
+    }
+}
+static void regs_flush(void* user) {
+    Ctx* c = user;
+    reg_flush(c, c->reg, SM86_RZ);
+    reg_flush(c, c->ureg, SM86_URZ);
+    reg_flush(c, c->pred, SM86_PT);
+    reg_flush(c, c->upred, SM86_PT);
+}
+static u32 rd(Ctx* c, u32 r) { return r >= SM86_RZ ? c->zero : reg_read(c, &c->reg[r], c->t_u32); }
+static void wr(Ctx* c, u32 r, u32 v) {
+    if (r < SM86_RZ) {
+        if (c->alu_guard) v = spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, c->alu_guard, v, rd(c, r));
+        reg_write(c, &c->reg[r], v);
+    }
+}
+static u32 urd(Ctx* c, u32 r) { return r >= SM86_URZ ? c->zero : reg_read(c, &c->ureg[r], c->t_u32); }
 static void uwr(Ctx* c, u32 r, u32 v) {
-    if (r < SM86_URZ) { spv_emit_store(&c->e, c->ureg[r], v); }
+    if (r < SM86_URZ) {
+        if (c->alu_guard) v = spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, c->alu_guard, v, urd(c, r));
+        reg_write(c, &c->ureg[r], v);
+    }
 }
 static u32 prd(Ctx* c, u32 p, u32 negate, int uniform) {
-    u32 v = p >= SM86_PT ? c->true_v : spv_emit_load(&c->e, c->t_bool, uniform ? c->upred[p] : c->pred[p]);
+    u32 v = p >= SM86_PT ? c->true_v : reg_read(c, uniform ? &c->upred[p] : &c->pred[p], c->t_bool);
     return negate ? spv_emit_unary(&c->e, SPV_OP_LOGICAL_NOT, c->t_bool, v) : v;
 }
 static void pwr(Ctx* c, u32 p, u32 v, int uniform) {
-    if (p < SM86_PT) spv_emit_store(&c->e, uniform ? c->upred[p] : c->pred[p], v);
+    if (p < SM86_PT) reg_write(c, uniform ? &c->upred[p] : &c->pred[p], v);
 }
 /* the destination of an ALU instruction, a register or a uniform register */
 static void dwr(Ctx* c, const Sm86Insn* in, u32 v) {
@@ -232,9 +302,11 @@ static u32 src_int(Ctx* c, const Sm86Src* s) {
 /* a float source with its absolute value and negation */
 static u32 src_f(Ctx* c, const Sm86Src* s) {
     u32 v = to_f(c, src_bits(c, s));
+    int known = flushed_has(c, v);
     if (s->kind == SM86_SRC_IMM) return v;
     if (s->abs) v = spv_emit_glsl_unary(&c->e, c->t_f32, c->glsl, SPV_GLSL_F_ABS, v);
     if (s->neg) v = spv_emit_unary(&c->e, SPV_OP_F_NEGATE, c->t_f32, v);
+    if (known) flushed_mark(c, v); /* absolute value and sign inversion cannot introduce a subnormal */
     return v;
 }
 /* the second source of a two-source ALU instruction: b, or c for the forms that put a register in b's place and the
@@ -352,7 +424,17 @@ static u32 term64(Ctx* c, const Sm86Src* s) {
    it (soft_ftz). Each such flush is four instructions: one vertex program of a game was 3.8 MB of SPIR-V with them and
    1.8 MB without, and the driver took 10 s to make its pipeline */
 static u32 ftz(Ctx* c, u32 v, int on) {
-    return on && c->soft_ftz ? spv_emit_flush_subnormal(&c->e, c->t_f32, c->t_u32, c->t_bool, c->glsl, v, 1) : v;
+    if (!on || !c->soft_ftz || flushed_has(c, v)) return v;
+    u32 type, bits;
+    if (spv_emit_constant_bits(&c->e, v, &type, &bits) && type == c->t_f32)
+        return spv_emit_constant_u32(&c->e, c->t_f32, bits & 0x7f800000u ? bits : bits & 0x80000000u);
+    u32 slot = v & 255u;
+    if (c->flush_of[slot].value == v && c->flush_of[slot].block == c->e.block)
+        return c->flush_of[slot].result;
+    u32 result = spv_emit_flush_subnormal(&c->e, c->t_f32, c->t_u32, c->t_bool, c->glsl, v, 1);
+    flushed_mark(c, result);
+    c->flush_of[slot] = (__typeof__(c->flush_of[slot])){v, result, c->e.block};
+    return result;
 }
 static void note_ftz(Ctx* c, int on) {
     if (on)
@@ -2458,12 +2540,13 @@ static u32 hmma_zero(Ctx* c) {
     u32 never = spv_emit_binary(&c->e, SPV_OP_I_EQUAL, c->t_bool, builtin_vec3(c, &c->num_groups, 24, 0), c->zero);
     return spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, never, cu(c, group + 1), c->zero);
 }
-/* HMMA on the device's matrix unit (g_shader_hmma_coop): one OpCooperativeMatrixMulAddKHR of 16x16 f16 A and B into
-   a 16x16 f32 accumulator, in place of hmma's 16 B gathers and 32 dot products. SPV_KHR_cooperative_matrix leaves
+/* HMMA on the device's matrix unit (g_shader_hmma_coop): one OpCooperativeMatrixMulAddKHR of f16 A and B into
+   a 16xN f32 accumulator, in place of hmma's 16 B gathers and 32 dot products. SPV_KHR_cooperative_matrix leaves
    which lane holds which element to the driver, with no query, so the fragments go through shared memory: each
    subgroup has a slot of its own (SubgroupId) in an array after the program's, where A is row-major (8 words a row
    of 16 halves), B column-major (8 words a column) and D row-major in f32 (16 words a row). The product has 16
-   columns for HMMA's 8: B's columns 8-15 are whatever the 64 words after its 8 hold (the start of D's), which only
+   columns only on devices without a 16x8 product; the native 8-column product avoids the unused half. With 16,
+   B's columns 8-15 are whatever the 64 words after its 8 hold (the start of D's), which only
    reach D's columns 8-15, never read back. The .1688 forms' k of 8 pads to 16 with zeros in A's columns and B's rows
    8-15, as stale words there could be infinities or NaNs, and 0 times those poisons the sums. The accumulator starts
    at zero and C is added to the lane's four elements of D after the product: staging C as well (4 stores, 8 loads)
@@ -2514,8 +2597,9 @@ static void hmma_coop(Ctx* c, const Sm86Insn* in, int k16, int f32, u32 ra, u32 
     spv_emit_extension(&c->e, "SPV_KHR_cooperative_matrix");
     u32 t_h = spv_emit_type_float(&c->e, 16);
     u32 t_a = spv_emit_type_cooperative_matrix(&c->e, t_h, 3 /* Subgroup */, 16, 16, 0 /* MatrixAKHR */);
-    u32 t_b = spv_emit_type_cooperative_matrix(&c->e, t_h, 3, 16, 16, 1 /* MatrixBKHR */);
-    u32 t_acc = spv_emit_type_cooperative_matrix(&c->e, c->t_f32, 3, 16, 16, 2 /* MatrixAccumulatorKHR */);
+    u32 cols = g_shader_hmma_coop_cols == 8 ? 8 : 16;
+    u32 t_b = spv_emit_type_cooperative_matrix(&c->e, t_h, 3, 16, cols, 1 /* MatrixBKHR */);
+    u32 t_acc = spv_emit_type_cooperative_matrix(&c->e, c->t_f32, 3, 16, cols, 2 /* MatrixAccumulatorKHR */);
     if (!c->coop_slots) {
         u32 lanes = (u32)(c->si->cs_local[0] * c->si->cs_local[1] * c->si->cs_local[2]);
         u32 array = spv_emit_type_array_u32(&c->e, c->t_u32, lanes / 32 * COOP_WORDS);
@@ -3050,6 +3134,12 @@ static void emit_insn_iadd3(Ctx* c, const Sm86Insn* in, int uniform, u32 p, u32 
     pwr(c, q, spv_emit_binary(&c->e, SPV_OP_U_LESS_THAN, c->t_bool, cu(c, 1), high), uniform);
 }
 
+/* Speculate register/immediate ALU only. Memory, textures, barriers and instructions with predicate outputs keep
+   their control flow. A false guard selects the destination's original bits, including when it is also a source. */
+static int select_alu(const Sm86Insn* in) {
+    if (in->op != SM86_MOV && in->op != SM86_FADD && in->op != SM86_FMUL && in->op != SM86_FFMA) return 0;
+    return in->a.kind != SM86_SRC_CBUF && in->b.kind != SM86_SRC_CBUF && in->c.kind != SM86_SRC_CBUF;
+}
 static void emit_insn(Ctx* c, const Sm86Insn* in) {
     int op = in->op, uniform = sm86_ops[op].kind == SM86_K_UALU;
     switch (op) {
@@ -5519,7 +5609,7 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
             pred_ptr = spv_emit_type_function_pointer(e, c->t_bool);
         /* the registers up to the highest named and the next three (vector operands), and the predicates */
         for (u32 r = 0; r <= top + 3 && r < SM86_RZ; r++)
-            c->reg[r] = spv_emit_function_variable_init(e, reg_ptr, c->zero);
+            c->reg[r].var = spv_emit_function_variable_init(e, reg_ptr, c->zero);
         /* the local memory of LDL and STL: the SPH's bytes (words 1 and 2, bits 0-23, as Maxwell's), a power of two
            of words, or 4 KiB when the header gives none (compute), as spirv_translate.c makes Maxwell's */
         for (u32 i = 0; i < n && !c->local; i++)
@@ -5531,16 +5621,18 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
                 c->local = spv_emit_function_variable(
                     e, spv_emit_type_function_pointer(e, spv_emit_type_array_u32(e, c->t_u32, c->local_words)));
             }
-        for (u32 r = 0; r < SM86_URZ; r++) c->ureg[r] = spv_emit_function_variable_init(e, reg_ptr, c->zero);
+        for (u32 r = 0; r < SM86_URZ; r++) c->ureg[r].var = spv_emit_function_variable_init(e, reg_ptr, c->zero);
         /* atomic_fadd's loop's word, where the device has no float atomics */
         for (u32 i = 0; i < n && !c->cas_var && !g_shader_float_atomic_add; i++)
             if ((insn[i].op == SM86_RED || insn[i].op == SM86_ATOMG || insn[i].op == SM86_ATOMG_NOU) &&
                 sm86_field(&insn[i], 73, 3) == 3)
                 c->cas_var = spv_emit_function_variable_init(e, reg_ptr, c->zero);
         for (u32 p = 0; p < SM86_PT; p++) {
-            c->pred[p] = spv_emit_function_variable_init(e, pred_ptr, c->false_v);
-            c->upred[p] = spv_emit_function_variable_init(e, pred_ptr, c->false_v);
+            c->pred[p].var = spv_emit_function_variable_init(e, pred_ptr, c->false_v);
+            c->upred[p].var = spv_emit_function_variable_init(e, pred_ptr, c->false_v);
         }
+        e->block_end = regs_flush;
+        e->block_end_user = c;
         prepare_handles(c);
         /* a vertex program's outputs, made before its code: every exit's depth fix sees the position, and each
            starts as (0, 0, 0, 1), which the console gives the components a program doesn't write (spirv_translate.c
@@ -5595,12 +5687,18 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
                     break;
                 }
                 u32 merge = 0;
+                c->alu_guard = 0;
                 if (!always) {
-                    u32 cond = guard(c, in), then = spv_emit_id(e);
-                    merge = spv_emit_id(e);
-                    spv_emit_selection_merge(e, merge);
-                    spv_emit_branch_conditional(e, cond, then, merge);
-                    spv_emit_label(e, then);
+                    u32 cond = guard(c, in);
+                    if (select_alu(in))
+                        c->alu_guard = cond;
+                    else {
+                        u32 then = spv_emit_id(e);
+                        merge = spv_emit_id(e);
+                        spv_emit_selection_merge(e, merge);
+                        spv_emit_branch_conditional(e, cond, then, merge);
+                        spv_emit_label(e, then);
+                    }
                 }
                 if (in->op == SM86_EXIT) {
                     epilogue(c);
@@ -5608,6 +5706,7 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
                 } else {
                     c->cur = i;
                     emit_insn(c, in);
+                    c->alu_guard = 0;
                     if (merge) spv_emit_branch(e, merge);
                 }
                 if (merge) spv_emit_label(e, merge);
@@ -5618,6 +5717,7 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
             spv_emit_return(e);
         }
         spv_emit_function_end(e);
+        e->block_end = NULL; /* mesh_entry is a separate function with no access to the body's registers */
         free(se.label);
         int mesh = stage == ST_TS || stage == ST_MS;
         if (!c->failed && mesh) {
@@ -5631,6 +5731,8 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
                 spv_emit_execution_mode(e, fn, 5298 /* OutputTrianglesEXT */, 0, 0);
             }
         }
+        if (!c->failed && stage == ST_VS && si->writes_point_size)
+            spv_emit_execution_mode(e, fn, 20 /* OutputPoints */, 0, 0); /* without it a point list's size is undefined */
         if (!c->failed) {
             SpvShaderStage model = stage == ST_TS   ? SPV_STAGE_TASK
                                    : stage == ST_MS ? SPV_STAGE_MESH
@@ -5658,6 +5760,7 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
     free(c->mh_dep);
     free(c->mh_new);
     free(c->jump_first);
+    free(c->flushed);
     free(insn);
     free(words);
     free(c);

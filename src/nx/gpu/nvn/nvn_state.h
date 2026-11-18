@@ -41,6 +41,9 @@ int nvn_state_save(struct StateIo* io, char* why, size_t whysize);
 NvnStaged* nvn_state_parse(struct StateIo* io);
 void nvn_state_install(NvnStaged* s);
 void nvn_state_staged_free(NvnStaged* s);
+struct GpuStaged;
+int nvn_state_gpu_ok(const NvnStaged* s, const struct GpuStaged* gpu);
+int gpu_state_nvn_ok(const struct GpuStaged* s, const NvnReplayState* replay);
 void nvn_state_schema(int (*dump)(u64* h, const char* fmt, ...), u64* h);
 
 /* A guest pointer, size_t or ptrdiff_t that the game keeps in memory at at: 4 bytes in a 32-bit game, 8 in a 64-bit

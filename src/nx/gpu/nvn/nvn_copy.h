@@ -17,6 +17,8 @@ typedef struct {
     u64 read_calls, read_bytes, read_ns, read_wait_ns;
     u64 read_map_ns, read_queue_ns, read_free_ns;
     u64 write_calls;
+    u64 write_whole; /* those whose texture's storage has no one-run CPU mapping: they hold its GPU range alone */
+    u64 read_gate; /* the reads a texel write in flight held back from the cache */
     int in_stream; /* the GPU thread runs the texel calls inside a submission's replay (nvn_copy_early) */
     u32 blit[2 * NVN_BLIT_MAX];
 } NvnCopyState;

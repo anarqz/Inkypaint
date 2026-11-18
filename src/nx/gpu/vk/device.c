@@ -375,8 +375,8 @@ static void start_failure_devices(void) {
                  n ? ", and " : "No Vulkan device: ", g_opt_headless ? "graphics" : "graphics and presentation", hint);
 }
 
-/* whether the device multiplies 16x16x16 f16 A and B into an f32 accumulator in subgroup scope in compute, as
-   g_shader_hmma_coop asks (VK_KHR_cooperative_matrix: RADV from GFX11) */
+/* Supported columns of a 16xNx16 f16 product into f32 in compute subgroup scope. Prefer HMMA's 8 columns;
+   devices with only the wider product keep 16. Zero disables the cooperative path. */
 static int coop_f16_f32(VkPhysicalDevice phys) {
     VkPhysicalDeviceCooperativeMatrixPropertiesKHR cp = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
@@ -386,19 +386,21 @@ static int coop_f16_f32(VkPhysicalDevice phys) {
         !vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
         return 0;
     u32 n = 0;
-    vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &n, NULL);
+    if (vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &n, NULL) != VK_SUCCESS) return 0;
     VkCooperativeMatrixPropertiesKHR props[64];
     if (n > 64) n = 64;
     for (u32 i = 0; i < n; i++)
         props[i] = (VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
-    vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &n, props);
+    VkResult result = vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &n, props);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) return 0;
+    int cols = 0;
     for (u32 i = 0; i < n; i++)
-        if (props[i].MSize == 16 && props[i].NSize == 16 && props[i].KSize == 16 &&
+        if (props[i].MSize == 16 && (props[i].NSize == 8 || props[i].NSize == 16) && props[i].KSize == 16 &&
             props[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR && props[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
             props[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && props[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
             !props[i].saturatingAccumulation && props[i].scope == VK_SCOPE_SUBGROUP_KHR)
-            return 1;
-    return 0;
+            if (!cols || props[i].NSize < (u32)cols) cols = (int)props[i].NSize;
+    return cols;
 }
 
 /* An Ounce's mesh draws (render.c): VK_EXT_mesh_shader's mesh stage, and its task stage when the device has one. The
@@ -1365,10 +1367,12 @@ static int create_device(void) {
     g_shader_mixed_dot = has_mixed_dot && qmixdot.shaderMixedFloatDotProductFloat16AccFloat32 && g_shader_float16;
     g_shader_float_atomic_add = has_atomic_float && qatomic_float.shaderBufferFloat32AtomicAdd;
     /* its f16 matrices are Float16's, its modules the Vulkan memory model's, and its matrices span a subgroup of 32 */
-    g_shader_hmma_coop = has_coop && qcoop.cooperativeMatrix && g_shader_float16 && q12.vulkanMemoryModel &&
-                                 q12.vulkanMemoryModelDeviceScope && g_vk.has_cs_warp32 && coop_f16_f32(g_vk.phys)
-                             ? (int)g_vk.props.limits.maxComputeSharedMemorySize
-                             : 0;
+    int coop_cols = has_coop && qcoop.cooperativeMatrix && g_shader_float16 && q12.vulkanMemoryModel &&
+                            q12.vulkanMemoryModelDeviceScope && g_vk.has_cs_warp32
+                        ? coop_f16_f32(g_vk.phys) : 0;
+    g_shader_hmma_coop = coop_cols ? (int)g_vk.props.limits.maxComputeSharedMemorySize : 0;
+    g_shader_hmma_coop_cols = coop_cols == 8 ? 8 : 16;
+    if (g_shader_hmma_coop) LOG("vulkan: cooperative HMMA uses 16x%dx16 f16/f32 products\n", g_shader_hmma_coop_cols);
     f12.vulkanMemoryModel = f12.vulkanMemoryModelDeviceScope = g_shader_hmma_coop != 0;
     g_shader_half_rounding = 0;
     if (q12.shaderFloat16 && p12.shaderRoundingModeRTEFloat16 && p12.shaderDenormPreserveFloat16 &&

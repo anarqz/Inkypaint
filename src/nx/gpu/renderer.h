@@ -29,6 +29,20 @@ typedef struct RendererPrepare {
     int notes;
 } RendererPrepare;
 
+/* The watched ranges that mem_stamp names (the texel readback cache's slots): the renderer counts the writes of the
+   surfaces over each */
+#define RENDERER_WATCHES 24
+/* The GPU's side of guest memory [gva, gva + size) for the texel readback cache (nvn_copy.c): the GPU's writes of
+   its pages, the render targets over it and their last writes, the CPU's writes of it, and the programs' writes that
+   the mirror holds. mem_stamp takes it on the GPU thread, in the copy's place in the stream. mem_stamp_same compares
+   it on any thread. */
+typedef struct {
+    u64 gpu;    /* gpu_mem_generation: a later GPU write to the range makes the value differ */
+    u64 surf;   /* vk_watch_stamp: each write, parking, taking or freeing of a surface over the range raises it */
+    u32 ww;     /* the CPU's write clock at the stamp (vk_ww_now) */
+    u64 mirror; /* vk_mirror_write_gen: the programs' writes, which the mirror holds until they land. A read of such a
+                   page takes the mirror's bytes (buffer.c buf_get), so a later program write makes the value differ */
+} RendererMemStamp;
 typedef struct Renderer {
     const char* name;
     int (*start)(void); /* 0 when it can't run here */
@@ -47,6 +61,9 @@ typedef struct Renderer {
        before the submissions and wait ends so far (mem_may_have_changed), and from before those its own waits end,
        but not those a later submission makes meanwhile */
     void (*stream_run)(int on);
+    /* Optional bounded NVN draw spans: -1 queries availability, 1 precedes a
+       pure state/draw record, 0 closes the span before any observable effect. */
+    int (*draw_batch)(int action);
     /* the GPU thread is about to run a call or a job, with no lock held: what its next command waits for anyway (the
        GPU's work on the frame slot it records in next) is waited for here, not with the renderer's lock held.
        Optional */
@@ -109,6 +126,14 @@ typedef struct Renderer {
     void (*rt_cpu_read)(u64 cpu_addr, u64 size);
     void (*rt_flush)(u64 gva);  /* a render target at gva is about to be read from guest memory: write it back */
     void (*rt_reload)(u64 gva); /* guest memory under a render target changed: load it again */
+    /* The stamp of guest memory [gva, gva + size) for the texel readback cache (RendererMemStamp): its GPU address, the
+       CPU address of the same bytes, and their size. 1 when it is taken, 0 when the renderer cannot watch the range
+       then. On the GPU thread, before the copy that reads the range */
+    int (*mem_stamp)(int watch, u64 gva, u64 cpu, u64 size, RendererMemStamp* s);
+    /* 0 when no GPU command after the stamp wrote [gva, gva + size), the CPU did not write [cpu, cpu + size), and no
+       program wrote the range through the mirror. 1, 2, 3 or 4 name what did: the GPU's pages, the surfaces over
+       them, the CPU, the programs' writes. Any thread */
+    int (*mem_stamp_same)(int watch, u64 gva, u64 cpu, u64 size, const RendererMemStamp* s);
     /* A compute dispatch of the state d (gpu/draw_state.h), which the front end fills for the call (the compute
        engine's launch description, the NVN replay's own fill) and the renderer only reads: the program, the grid,
        block and shared memory, the constant buffers (guest memory or d's inline blocks: NVN's driver banks, the

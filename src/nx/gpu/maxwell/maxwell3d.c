@@ -122,6 +122,14 @@ static int dirty_run(u64 cpu, u64 n, void* ctx) {
    holding the lock could already see new bytes under an old stamp, and reading the tables lock-free (write_pages.c)
    tells no less. Every draw asks this of each buffer, texture and target, and the lock was 2% of the GPU thread in
    one game */
+int gpu_mem_gpu_written_since(u64 since, u64 a, u64 sz) {
+    if (!sz || since >= __atomic_load_n(&g_wgen, __ATOMIC_ACQUIRE)) return 0;
+    return write_pages_since(&g_wgpu, since, a, sz);
+}
+int gpu_mem_cpu_written_since(u64 since, u64 cpu, u64 sz) {
+    if (!sz || since >= __atomic_load_n(&g_wgen, __ATOMIC_ACQUIRE)) return 0;
+    return write_pages_since(&g_wcpu, since, cpu, sz);
+}
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) {
     DirtyAsk q;
     if (!sz || since >= __atomic_load_n(&g_wgen, __ATOMIC_ACQUIRE)) return 0;

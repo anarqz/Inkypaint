@@ -14,6 +14,7 @@ struct FilesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 hero
+                if model.preparer.phase == .idle { OptimizationCard() }
                 if model.preparer.isRunning || model.preparer.phase != .idle {
                     PrepareProgress()
                 } else if model.isPrepared {
@@ -108,6 +109,56 @@ struct FilesView: View {
             }
         }
         .padding(.bottom, 4)
+    }
+}
+
+/// The recompile's level for the game's code (AppModel.recompileOptimization): a stepped slider from the fastest
+/// recompile to the fastest game.
+private struct OptimizationCard: View {
+    @Environment(AppModel.self) private var model
+    private static let words = ["the fastest recompile, the slowest game", "a quick recompile with some optimization",
+                                "a balanced recompile and game", "the fastest game, the slowest recompile"]
+
+    var body: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Recompile optimization").font(.headline)
+                Text("How hard the recompiler works on the game's code. A higher level takes longer to recompile and makes the game faster. The level applies when the game is recompiled next.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 12) {
+                    Text("Faster recompile").font(.caption).foregroundStyle(.secondary)
+                    Slider(value: Binding(get: { Double(model.recompileOptimization) },
+                                          set: { model.setRecompileOptimization(Int($0.rounded())) }),
+                           in: 0...3, step: 1)
+                        .disabled(model.recompileProfileTiers)
+                        .opacity(model.recompileProfileTiers ? 0.4 : 1)
+                        .accessibilityLabel("Recompile optimization")
+                    Text("Faster game").font(.caption).foregroundStyle(.secondary)
+                }
+                HStack(spacing: 0) { // the track's labels, each under its step
+                    ForEach(0..<4, id: \.self) { level in
+                        Text("O\(level)").font(.caption2).foregroundStyle(.secondary)
+                        if level < 3 { Spacer() }
+                    }
+                }
+                Text("O\(model.recompileOptimization): \(Self.words[model.recompileOptimization])").font(.callout)
+                Toggle(isOn: Binding(get: { model.recompileProfileTiers },
+                                     set: { model.setRecompileProfileTiers($0) })) {
+                    Text("Profile-guided AOT tiers")
+                    Text("At O2 with a layout profile, compiles the functions the profile ranks first at O2 and the rest at O1, so the recompile ends sooner.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .toggleStyle(.switch)
+                Toggle(isOn: Binding(get: { model.recompileBranchProfiles },
+                                     set: { model.setRecompileBranchProfiles($0) })) {
+                    Text("Measured branch profiles")
+                    Text("Uses the branch counts that match this build, so LLVM favors the paths the game takes. Off compiles without the weights.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .toggleStyle(.switch)
+            }
+        }
     }
 }
 
@@ -456,6 +507,22 @@ private struct ReadyCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            GlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Recompile").font(.headline)
+                    Text("After an update of inkypaint that changes how games are translated, recompile the game from its extraction. Compilation time depends on the game and your computer.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("Recompile…") { confirmRecompile = true }.buttonStyle(.glass)
+                            .disabled(!model.paths.isExtracted || model.setupStep != .idle)
+                        if model.setupStep == .downloadingPatches {
+                            ProgressView().controlSize(.small)
+                            Text("Downloading GRID0+'s patches…").font(.callout).foregroundStyle(.secondary)
+                        }
+                        Button("Use Another Data Folder…") { choosingData = true }.buttonStyle(.glass)
+                    }
+                }
+            }
             GlassCard(tint: Ink.lime) {
                 VStack(alignment: .leading, spacing: 12) {
                     LabeledContent("Game", value: "\(model.paths.name) \(model.paths.version)")
@@ -504,22 +571,6 @@ private struct ReadyCard: View {
                         }
                     if !model.online.isSignedIn { Text("Sign in to GRID0+ to send logs.").font(.caption) }
                     if !supportLogResult.isEmpty { Text(supportLogResult).font(.caption) }
-                }
-            }
-            GlassCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Recompile").font(.headline)
-                    Text("After an update of inkypaint that changes how games are translated, recompile the game from its extraction. Compilation time depends on the game and your computer.")
-                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    HStack {
-                        Button("Recompile…") { confirmRecompile = true }.buttonStyle(.glass)
-                            .disabled(!model.paths.isExtracted || model.setupStep != .idle)
-                        if model.setupStep == .downloadingPatches {
-                            ProgressView().controlSize(.small)
-                            Text("Downloading GRID0+'s patches…").font(.callout).foregroundStyle(.secondary)
-                        }
-                        Button("Use Another Data Folder…") { choosingData = true }.buttonStyle(.glass)
-                    }
                 }
             }
         }

@@ -132,6 +132,7 @@ typedef struct {
    new file), and each pipeline whose shaders were made to load->pipe. A file of version 2, whose records are those of
    this one unpacked, is rebuilt so too. The counts of shader and pipeline records handed on go in loaded[0] and [1] */
 void pf_open(PFile* pf, const char* path, const char* key, size_t guest, PfLoad* load, u32 loaded[2]);
+int pf_matches(const char* path, const char* key);
 /* a shader record for module (made from spv; 0 for none), whose number pf_pipe then refers to; skipped once the file
    is full. With src (its reads src_cbr, its program code, xfb with PF_SRC_XFB), a PF_SOURCE record right before it.
    Where the shader record starts in the file (pf_open_mapped's: pf_open's records move as they are packed), 0 when it

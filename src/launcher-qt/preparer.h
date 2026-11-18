@@ -57,6 +57,13 @@ public:
     QString started() const;
     /// Parallel compiles: two with 8 GB or less, which otherwise swaps; more with more memory
     static int jobs();
+    /// LLVM's level for the game's code, which the recompile passes as -O: 0 is the fastest recompile and the slowest
+    /// game, 3 the opposite (AppModel's recompileOptimization)
+    void setOptimization(int level);
+    /// The profile-guided tiers: with -O2 and a layout profile, the ranked functions at O2 and the rest at O1
+    void setProfileTiers(bool on);
+    /// The branch weights of the measured profile that matches the game's build, unless it is off
+    void setBranchProfiles(bool on);
 
     void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false);
     void installDlc(const QString& file, const GameSources* sources, const GamePaths& paths);
@@ -88,6 +95,9 @@ private:
     QString partial_;
     bool cancelled_ = false;
     bool dlc_ = false;
+    int optimization_ = 3; // the recompile's -O
+    bool profileTiers_ = false;  // the recompile's --aot_profile_tiers
+    bool branchProfiles_ = true; // the recompile's branch weights
     QStringList dlcQueue_; // the packages still to install after the one running
     GamePaths paths_;
     QStringList extractArgs_;

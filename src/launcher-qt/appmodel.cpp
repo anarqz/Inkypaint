@@ -20,6 +20,14 @@ AppModel::AppModel(QObject* parent) : QObject(parent) {
     paths_.sourcePackage = s.value("sourcePackage/" + paths_.titleID).toString();
     hide_ = s.value("hideWhilePlaying", true).toBool();
     discord_ = s.value("discordPresence", true).toBool();
+    optimization_ = qBound(0, s.value("recompileOptimization", 3).toInt(), 3);
+    profileTiers_ = s.value("recompileProfileTiers", false).toBool();
+    branchProfiles_ = s.value("recompileBranchProfiles", true).toBool();
+    /* the tiers take the O2 level: a level kept from before they were turned on would apply them to nothing */
+    if (profileTiers_ && optimization_ != 2) optimization_ = 2;
+    preparer_.setOptimization(optimization_);
+    preparer_.setProfileTiers(profileTiers_);
+    preparer_.setBranchProfiles(branchProfiles_);
     settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
     settings_.setPath(paths_.settings());
     online_.setSettings(&settings_);
@@ -67,6 +75,33 @@ QString AppModel::spaceLine() const {
     qint64 free = freeSpace(paths_.data);
     if (free < 0) return "Needs about 13 GB.";
     return "Needs about 13 GB, " + QLocale().formattedDataSize(free, 1, QLocale::DataSizeTraditionalFormat) + " free.";
+}
+
+void AppModel::setRecompileOptimization(int level) {
+    level = qBound(0, level, 3);
+    if (level == optimization_) return;
+    optimization_ = level;
+    QSettings().setValue("recompileOptimization", level);
+    preparer_.setOptimization(level);
+    emit changed();
+}
+
+void AppModel::setRecompileProfileTiers(bool on) {
+    if (on == profileTiers_) return;
+    profileTiers_ = on;
+    QSettings().setValue("recompileProfileTiers", on);
+    preparer_.setProfileTiers(on);
+    // the tiers take the O2 level, so the slider shows it without a choice while they are on
+    if (on) setRecompileOptimization(2);
+    emit changed();
+}
+
+void AppModel::setRecompileBranchProfiles(bool on) {
+    if (on == branchProfiles_) return;
+    branchProfiles_ = on;
+    QSettings().setValue("recompileBranchProfiles", on);
+    preparer_.setBranchProfiles(on);
+    emit changed();
 }
 
 void AppModel::setDiscordPresence(bool on) {

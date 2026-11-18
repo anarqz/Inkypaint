@@ -25,6 +25,13 @@ PageScroll {
     readonly property var prep: app.preparer
     readonly property bool downloading: app.setupStep === "downloadingPatches"
     readonly property bool showProgress: prep.running || prep.phase !== "idle" || downloading
+    // the slider's four levels, in its order: 0 is the recompile's fastest and the game's slowest, 3 the opposite
+    readonly property var optimizationWords: [
+        "the fastest recompile, the slowest game",
+        "a quick recompile with some optimization",
+        "a balanced recompile and game",
+        "the fastest game, the slowest recompile"
+    ]
 
     Hero {
         title: app.prepared ? app.gameName + " is ready" : "Set up " + app.gameName
@@ -32,6 +39,101 @@ PageScroll {
                                : app.raiders ? "Choose a decrypted folder or NUP package. No encryption keys are needed."
                                : "inkypaint turns your copy of the game into an app for this PC. You need the game, its 11.3.0 update and your console's keys."
         glyph: "▤"
+    }
+
+    // ---- the recompiler's level for the game's code, which the next prepare or recompile takes
+    GlassCard {
+        visible: !page.showProgress
+        Layout.fillWidth: true
+        ColumnLayout {
+            width: parent.width
+            spacing: 10
+            InkText { text: "Recompile optimization"; kind: "headline" }
+            InkText {
+                text: "How hard the recompiler works on the game's code. A higher level takes longer to recompile and makes the game faster. The level applies when the game is recompiled next."
+                kind: "secondary"
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 14
+                InkText { text: "Faster recompile"; kind: "caption" }
+                InkSlider {
+                    objectName: "recompileOptimization"
+                    Layout.fillWidth: true
+                    from: 0
+                    to: 3
+                    stepSize: 1
+                    value: app.recompileOptimization
+                    enabled: app.setupStep === "idle" && !app.playing && !app.recompileProfileTiers
+                    opacity: app.recompileProfileTiers ? 0.4 : 1
+                    Accessible.name: "Recompile optimization"
+                    onMoved: app.recompileOptimization = value
+                }
+                InkText { text: "Faster game"; kind: "caption" }
+            }
+            Item { // the track's labels, each under its step
+                Layout.fillWidth: true
+                implicitHeight: 16
+                Repeater {
+                    model: ["O0", "O1", "O2", "O3"]
+                    Text {
+                        required property string modelData
+                        required property int index
+                        text: modelData
+                        color: Theme.secondary
+                        font.family: Theme.family
+                        font.pixelSize: 12
+                        x: Math.max(0, Math.min(parent.width - width, 11 + index * (parent.width - 22) / 3 - width / 2))
+                    }
+                }
+            }
+            InkText { text: "O" + app.recompileOptimization + ": " + page.optimizationWords[app.recompileOptimization] }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 14
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    spacing: 2
+                    InkText { text: "Profile-guided AOT tiers"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                    InkText {
+                        text: "At O2 with a layout profile, compiles the functions the profile ranks first at O2 and the rest at O1, so the recompile ends sooner."
+                        kind: "caption"
+                        Layout.fillWidth: true
+                    }
+                }
+                InkSwitch {
+                    objectName: "recompileProfileTiers"
+                    checked: app.recompileProfileTiers
+                    enabled: app.setupStep === "idle" && !app.playing
+                    Accessible.name: "Profile-guided AOT tiers"
+                    onToggled: app.recompileProfileTiers = checked
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 14
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    spacing: 2
+                    InkText { text: "Measured branch profiles"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                    InkText {
+                        text: "Uses the branch counts that match this build, so LLVM favors the paths the game takes. Off compiles without the weights."
+                        kind: "caption"
+                        Layout.fillWidth: true
+                    }
+                }
+                InkSwitch {
+                    objectName: "recompileBranchProfiles"
+                    checked: app.recompileBranchProfiles
+                    enabled: app.setupStep === "idle" && !app.playing
+                    Accessible.name: "Measured branch profiles"
+                    onToggled: app.recompileBranchProfiles = checked
+                }
+            }
+        }
     }
 
     // ---- setup
@@ -239,6 +341,24 @@ PageScroll {
         spacing: 14
         GlassCard {
             Layout.fillWidth: true
+            ColumnLayout {
+                width: parent.width
+                spacing: 10
+                InkText { text: "Recompile"; kind: "headline" }
+                InkText {
+                    text: "After an update of inkypaint that changes how games are translated, the game is recompiled from its extraction."
+                    kind: "secondary"
+                    Layout.fillWidth: true
+                }
+                Row {
+                    spacing: 10
+                    InkButton { text: "Recompile…"; enabled: app.extracted && app.setupStep === "idle"; onClicked: app.askRecompile(true) }
+                    InkButton { text: "Use Another Data Folder…"; onClicked: dataDialog.open() }
+                }
+            }
+        }
+        GlassCard {
+            Layout.fillWidth: true
             tint: Theme.lime
             ColumnLayout {
                 width: parent.width
@@ -278,24 +398,6 @@ PageScroll {
                     wrapMode: Text.WordWrap
                     visible: text.length > 0
                     text: app.online.supportLogResult
-                }
-            }
-        }
-        GlassCard {
-            Layout.fillWidth: true
-            ColumnLayout {
-                width: parent.width
-                spacing: 10
-                InkText { text: "Recompile"; kind: "headline" }
-                InkText {
-                    text: "After an update of inkypaint that changes how games are translated, the game is recompiled from its extraction."
-                    kind: "secondary"
-                    Layout.fillWidth: true
-                }
-                Row {
-                    spacing: 10
-                    InkButton { text: "Recompile…"; enabled: app.extracted && app.setupStep === "idle"; onClicked: app.askRecompile(true) }
-                    InkButton { text: "Use Another Data Folder…"; onClicked: dataDialog.open() }
                 }
             }
         }

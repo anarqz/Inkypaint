@@ -719,6 +719,9 @@ void rec_CmdSetBlendConstants(VkCommandBuffer cb, const float c[4]);
 /* data is host-order 32-bit words (every block the runtime pushes is), stored little-endian for the device */
 void rec_CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderStageFlags stages, u32 offset, u32 size,
                           const void* data);
+/* All recorded or immediate push-constant/push-data writes, including internal compute and partial writes.
+   A draw may reuse its cached values only while no other writer has changed this serial. */
+u64 vk_rec_push_writes(void);
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first, u32 n,
                                const VkDescriptorSet* sets, u32 ndyn, const u32* dyn);
 /* descriptor sets bound so far (rec_CmdBindDescriptorSets): one bound for any pipeline unbinds the descriptor buffers
@@ -879,6 +882,7 @@ typedef struct Surf {
     VkImageLayout layout;   /* the whole image is kept in one layout */
     VkPipelineStageFlags2 stage;
     VkAccessFlags2 access;
+    u64 rp_use; /* the open pass's serial (render.c) when it used it as an image: a barrier for it can't go in front */
     u64 last_used;
     u64 touched; /* when it last went to the recent end of its recency list: ties of last_used in the lists' order */
     u32 wgen;    /* render targets: bumped when drawn to */
@@ -976,6 +980,9 @@ typedef struct Surf {
 enum { VK_LRU_NONE, VK_LRU_TEX, VK_LRU_RT };
 /* resolution= in the .ini: render targets are made this much bigger (read once, at startup) */
 extern float g_vk_scale;
+/* SNX_VK_OUTPUT_1080P=1: experimental half-size 3840x2160 composition, including window buffers.
+   Requires resolution=1; every other target keeps its guest size. Read once at renderer startup. */
+extern int g_vk_output_1080p;
 u32 vk_sc(u32 v);      /* a size or coordinate scaled, at least 1 */
 float vk_scf(float v); /* the same for viewport values */
 /* v scaled as surface s is: the resolution scale applies to scene-sized targets alone (surface.c surf_create) */
@@ -1098,6 +1105,12 @@ void vk_rt_reload(u64 gva);
    target parked or taken back), so what was found there can be kept until it changes */
 extern u32 g_vk_surf_epoch;
 u32 vk_surf_epoch_at(u64 gva); /* the same, for the surfaces of gva's bucket of the table only */
+/* The watched ranges (RENDERER_WATCHES of them, the texel readback cache's slots, nvn_copy.c): vk_watch_set gives one
+   a range, and every write, parking, taking or freeing of a surface over it raises its count, which vk_watch_stamp
+   answers without a lock. The copy of a readback overlays the targets over its source (owned.c vk_rt_overlay), so its
+   result follows their pixels: a cache of the bytes it read asks the watch before it answers */
+void vk_watch_set(int id, u64 gva, u64 size);
+u64 vk_watch_stamp(int id);
 Surf* vk_surf_first(u64 gva);
 void vk_surf_add(Surf* s); /* a texture, into the table and the textures' recency list */
 /* s used now: last_used is this present, and it moves to the recent end of its list */
@@ -1691,11 +1704,13 @@ static inline int vk_draw_storage_any(const VkDrawStorage* draw) {
         if (draw->n[s]) return 1;
     return 0;
 }
-int vk_buf_draw_has_alias(const VkDrawStorage* draw);
 int vk_buf_draw_prepare(VkDrawStorage* draw);
 void vk_buf_writable_abort(void);
 void vk_buf_writable_commit(void);
 void vk_buf_mem_need(u64 gva, u64 len);
+/* The GPU mirror consumes intact owners through device copies, ordered before
+   its dispatch. CPU consumers must continue to use vk_buf_mem_need. */
+void vk_buf_mirror_need(u64 gva, u64 len);
 /* own buffers last used before the present `before`, the least recently used first, dropped until `want` bytes went
    (their ranges are copied again when next read). Returns the bytes */
 u64 vk_buf_reclaim(u32 before, u64 want);
@@ -1763,6 +1778,22 @@ typedef struct {
 int vk_release_read_counts(u64 gva, void* dst, u64 len, SamplesCount* counts, u32 max, u32* n);
 extern u64 g_vk_release_forwards;           /* statistics: reads vk_release_read answered */
 extern u64 g_vk_dset_new, g_vk_dset_reused; /* statistics: descriptor sets written, reused for the same contents */
+/* Statistics of the draws' texture bindings, which item 7 of docs/dev/draw-cost.md removes: the stage_set calls, the
+   texture slots they bind, the sets with indexed texture arrays, tex_resolve calls and the ones its memo answered, the
+   views and samplers they found, the constant buffer ranges they staged (with their bytes), and the descriptor writes
+   and key words desc_set_cached handled. The GPU thread alone counts them */
+extern u64 g_vk_set_calls, g_vk_tex_slots, g_vk_tex_indexed_sets, g_vk_tex_resolved, g_vk_tex_resolve_hits,
+    g_vk_tex_views,     g_vk_tex_samplers, g_vk_cb_ranges, g_vk_cb_bytes, g_vk_desc_writes, g_vk_desc_key_words;
+/* What cb_get copied into staging for the draws' constant buffers, the calls it sent to the buffer path, and why a
+   kept entry was not there: 0 none, 1 another address, 2 a CPU write, 3 the end of a submission, 4 a larger range, 5 a
+   compute or buffer result added, 6 a GPU write of the range's memory (item 2 of docs/dev/draw-cost.md) */
+extern u64 g_vk_cb_copies, g_vk_cb_copy_bytes, g_vk_cb_buffer_path, g_vk_cb_miss[7];
+/* The CPU's time in marking guest bytes for the GPU, by path (printed under vk_buffer_stats): STAGE_COST_GUEST_READ is
+   vk_guest_read (owned.c), STAGE_COST_TEXTURE a block-linear level's upload (texture.c), STAGE_COST_CB a draw's
+   constant buffers (render.c), STAGE_COST_BUF a buffer's bytes (buffer.c). A copy slow per byte is page faults or
+   mapped memory; one fast is only large */
+enum { STAGE_COST_GUEST_READ, STAGE_COST_TEXTURE, STAGE_COST_CB, STAGE_COST_BUF, STAGE_COST_N };
+extern u64 g_stage_cost_bytes[STAGE_COST_N], g_stage_cost_ns[STAGE_COST_N];
 extern u64 g_vk_itable_uploads, g_vk_itable_reused, g_vk_itable_bytes; /* indexed uniform staging statistics */
 void vk_render_upload_cache_reset(void); /* renderer start: invalidate staging addresses from an earlier device */
 u32 vk_release_value(u32 id);
@@ -1779,7 +1810,7 @@ void vk_release_drain(void);
 /* query.c: the samples-passed counter with occlusion queries (renderer.h samples_*), under vk_lock. vk_query_draw before
    a game's draw in a rendering pass, vk_query_pass_end before the pass ends or a draw of the renderer's own in it
    (render.c), vk_query_flush outside a pass before a submit (cmd.c), where the reports' copies are recorded */
-void vk_query_draw(VkCommandBuffer cb, u32 owner); /* counted as the targets' samples, the guest's */
+void vk_query_draw(VkCommandBuffer cb, u32 owner, float pass_scale); /* counted as the guest's samples */
 void vk_query_pass_end(VkCommandBuffer cb);
 void vk_query_flush(VkCommandBuffer cb);
 void vk_query_reset(u32 owner);
@@ -1830,6 +1861,9 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
 /* 1 if [host, host+len) was written since the write-tracking clock read `since`, 0 if not, -1 when write tracking
    can't tell (no host pointer, or not available): then check the contents */
 int vk_written_since(const u8* host, u64 len, u32 since);
+/* the same, for guest memory [gva, gva + len): its host bytes in the runs the GPU's page table maps there. -1 as
+   vk_written_since */
+int vk_written_since_gva(u64 gva, u64 len, u32 since);
 /* fn(user, at, n) for each run of [host, host + len) on pages written after since, at the range's byte offset at: for
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user);
@@ -2022,6 +2056,10 @@ typedef struct {
     u32 conservative;   /* DsRasterKey's (has_conservative): 0 off, else 1 plus the dilation in quarter pixels */
     u32 alpha_test;     /* the alpha test is on: the fragment program's SNX_SPEC_ALPHA_TEST */
 } PipeKey;
+/* A cheap fingerprint of the key's fields that most often differ. A draw that changes pipeline compares the whole
+   key, over a kilobyte, only when the fingerprint matches: a match that is another key falls through to the table,
+   so the fingerprint costs time, never correctness */
+u64 vk_pipe_key_fp(const PipeKey* k);
 /* the overestimation of conservative rasterization of a PipeKey.conservative, within the device's most (pipeline.c) */
 float vk_conservative_extra(u32 conservative);
 #define PIPE_MESH_WHOLE(stage) (2u << ((stage) == ST_TS)) /* PipeKey.mesh's bit of a whole stage's workgroup */
@@ -2034,6 +2072,8 @@ void vk_pipeline_file_key(char* out, size_t n, size_t* guest);
 /* a draw's pipeline: the pipeline, or a stand-in the recording thread waits for at its bind (vk_pipeline_resolve, the
    pipeline a stand-in names, or h itself) */
 VkPipeline vk_pipeline_get_deferred(const PipeKey* k);
+/* with the key's fingerprint, for a caller that has it (render_draw compares it with the last draw's) */
+VkPipeline vk_pipeline_get_deferred_fp(const PipeKey* k, u64 fp);
 VkPipeline vk_pipeline_resolve(VkPipeline h);
 /* the pipeline h names when it is ready, else h itself, without waiting: a stand-in and its pipeline are one */
 VkPipeline vk_pipeline_ready(VkPipeline h);
@@ -2134,6 +2174,21 @@ void vk_render_end_at(const char* file, int line);
 #define vk_render_end() vk_render_end_at(__FILE__, __LINE__)
 int vk_render_hoist(void);           /* or vk_render_end: what follows goes in front of the open pass */
 void vk_render_unhoist(int hoisted); /* vk_render_hoist's result: commands go into the pass again */
+int vk_render_hoisted(void);         /* the pass is held open for commands that go in front of it */
+int vk_render_pass_begun(void);      /* a pass has recorded commands that a copy now would run in front of */
+void vk_render_prep_end(void);       /* the draw's own commands follow: the pass takes them again */
+void vk_render_prep_begin(void);     /* a draw's prep starts: the images it uses are marked on the pass it joins */
+void vk_render_forget_surf(const Surf* s); /* s is freed: a prep's queue forgets it */
+/* whether the open pass neither draws to s nor has read it: a command that touches s can go in front of the pass */
+int vk_render_surf_free(const Surf* s);
+void vk_render_surf_used(Surf* s);
+/* the open pass uses none of these surfaces: the commands that follow (their barriers and copies) go in front of it, so
+   it stays open. 1: they do, and the caller ends them with vk_render_unhoist; 0: the pass ended as for any command
+   outside one */
+int vk_render_hoist_surfs(const Surf* const* s, u32 n);
+/* a command for s goes in front of the open pass when the pass neither draws to s nor has read it, and the pass stays
+   open (vk_render_prep_end releases it); else the pass ends */
+void vk_render_surf_outside(const Surf* s);
 void vk_pass_ends_log(void);
 /* the on-screen controls and the game's menu over a swapchain image in TRANSFER_DST_OPTIMAL, which it stays in;
    safe is the picture's part clear of the system's bars (gpu/vk/ui.c) */
@@ -2150,6 +2205,9 @@ VkFrontFace vk_render_front_face(const DsDynamic* d);
 void vk_render_draw_texture(const DsState* ds, const DrawTexture* t);
 void vk_render_discard(const DsState* ds, u32 targets);
 void vk_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o);
+int vk_render_uniform_batch(int action);
+extern u64 g_vk_uniform_batch_draws, g_vk_uniform_batches, g_vk_uniform_reads, g_vk_uniform_hits;
+extern u64 g_vk_uniform_requests, g_vk_uniform_snapshot_bytes;
 int vk_render_xfb_control(u32 owner, u64 control, u32 what, u32 stride, DrawOwner* o);
 int vk_xfb_control_buffer(VkBuffer counters, u64 counter_offset, u64 control, u32 what, u32 stride);
 int vk_xfb_indirect(u64 control, VkBuffer* arguments, u64* offset);
@@ -2224,7 +2282,7 @@ extern u64 g_vk_targets_kept;
 extern u64 g_vk_fb_draws, g_vk_fb_barriers, g_vk_fb_restarts, g_vk_rt_copies;
 /* rendering passes begun; clears recorded as vkCmdClearAttachments; attachments a pass began by clearing (its load
    op) and by loading as DONT_CARE */
-extern u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads;
+extern u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads, g_vk_hoisted;
 /* a draw or dispatch stored to memory or images (or captured vertices) since the last full barrier, which the renderer's
    own tracking doesn't order: an NVN fragment or texture barrier ends the pass for them alone (renderer.c) */
 extern int g_vk_shader_stores;

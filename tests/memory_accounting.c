@@ -40,7 +40,11 @@ static void test_fail(const char* expr, int line) {
     } while (0)
 
 void pm_init(PMutex* m) { pthread_mutex_init(&m->l, NULL); }
-void pm_lock(PMutex* m) { pthread_mutex_lock(&m->l); }
+static u64 memory_lock_calls;
+void pm_lock(PMutex* m) {
+    __atomic_add_fetch(&memory_lock_calls, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&m->l);
+}
 void pm_unlock(PMutex* m) { pthread_mutex_unlock(&m->l); }
 void pm_lock_announce(PMutex* m, const char* name) { (void)m, (void)name; }
 /* the host page mem.c works in: the suite runs with this host's, then as with 16 and 64 KiB ones (main) */
@@ -716,6 +720,17 @@ static void test_mapped_runs(void) {
     CHECK(mem_mapped_run(AS_END, 0x1000) == 0 && mem_mapped_run(AS_END - 0x1000, ~0ull) <= 0x1000);
     CHECK(mem_unmap(a, 0x1000) == 0 && mem_unmap(a + 0x2000, 0x1000) == 0);
     CHECK(mem_mapped_run(a, 0x3000) == 0);
+    /* Separate mapped regions inside one MiB must not evict each other's proof. */
+    u64 b = a + 0x20000;
+    CHECK(mem_map(a, 0x1000, MS_SHARED, PERM_RW) == 0 && mem_map(b, 0x1000, MS_SHARED, PERM_RW) == 0);
+    CHECK(mem_mapped_run(a, 16) == 16 && mem_mapped_run(b, 16) == 16);
+    u64 locks = __atomic_load_n(&memory_lock_calls, __ATOMIC_RELAXED);
+    for (u32 i = 0; i < 64; i++)
+        CHECK(mem_mapped_run(a, 16) == 16 && mem_mapped_run(b, 16) == 16);
+    CHECK(__atomic_load_n(&memory_lock_calls, __ATOMIC_RELAXED) == locks);
+    CHECK(mem_unmap(a, 0x1000) == 0);
+    CHECK(!mem_mapped_run(a, 16) && mem_mapped_run(b, 16) == 16);
+    CHECK(mem_unmap(b, 0x1000) == 0 && !mem_mapped_run(b, 16));
 }
 /* rtld's walk of the modules (the game's own rtld: from address 0, QueryMemory on each region; a region of code that
    is readable and executable is a module, the word at +4 the offset of its MOD0 header) over NCE's layout: rtld and a

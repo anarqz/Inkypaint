@@ -20,6 +20,7 @@
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/resource_stats.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/renderer.h"
 #include "nx/gpu/texture/astc_bc.h"
 #include "nx/gpu/texture/blocklinear.h"
 #include "nx/memory/own.h"
@@ -162,8 +163,22 @@ static void surf_barrier(VkCommandBuffer cb, const Surf* s, VkPipelineStageFlags
                                     .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &image};
     rec_CmdPipelineBarrier2(cb, &dependency);
 }
+/* Leaves the open rendering pass for a barrier. image: a draw of the pass samples or writes it, so the barrier must
+   stay after a use the pass made; a surface the pass has not used goes in front of it, and the pass stays open */
+static void surf_leave_pass(Surf* s, int image) {
+    if (image) {
+        vk_render_surf_outside(s); /* it ends the pass itself when the pass has used s */
+        return;
+    }
+    /* a copy or an upload follows this barrier: it is the caller's, and goes outside the pass, as before. While a
+       hoist holds the pass open (a draw's prep, texture.c and surface.c), the same rule applies to it: the command
+       goes in front of the pass only when the pass neither draws to s nor has read it */
+    if (!vk_render_hoisted() || !vk_render_surf_free(s)) vk_render_end();
+}
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {
+    int image = (access & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0;
     int writes = (access & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
                             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0;
@@ -175,23 +190,27 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
            the last write visible didn't name (a copy after a blit read it): a barrier from the earlier readers
            extends that visibility to it */
         if (stage & ~s->stage) {
-            vk_render_end();
+            surf_leave_pass(s, image);
             surf_barrier(cb, s, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
                        layout, stage, access, layout);
         }
         s->stage |= stage;
         s->access |= access;
+        if (image) vk_render_surf_used(s); /* after the leave: the pass's own use of it from now on */
         return;
     }
-    vk_render_end(); /* no barriers on images inside a rendering pass */
+    surf_leave_pass(s, image); /* no barriers on images inside a rendering pass */
     surf_barrier(cb, s, s->stage ? s->stage : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, s->access,
                s->layout, stage, access, layout);
     s->layout = layout;
     s->stage = stage;
     s->access = access;
+    if (image) vk_render_surf_used(s); /* after the leave: the pass's own use of it from now on */
 }
 
 float g_vk_scale = 1.0f;
+/* Diagnostic composition scaling: scene and neural-upscale targets keep their guest size. */
+int g_vk_output_1080p;
 u32 vk_sc(u32 v) {
     u32 r = (u32)((float)v * g_vk_scale + 0.5f);
     return r ? r : 1;
@@ -224,7 +243,8 @@ static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 
        UI into (they stay sharp, and the game's own pass to them upscales the scene), nor small data targets
        (exposure, lookup tables, a mip chain's tail), whose texels a program addresses one by one */
     int scaled = is_rt && g_vk_scale != 1.0f && w >= 320 && h >= 180;
-    for (int i = 0; i < 8 && scaled; i++)
+    if (g_vk_output_1080p) scaled = is_rt && w == 3840 && h == 2160;
+    for (int i = 0; i < 8 && scaled && !g_vk_output_1080p; i++)
         if (g_gpu.window_tex[i] && g_gpu.window_tex[i] == gva) scaled = 0;
     s->sw = scaled ? vk_sc(w) : w;
     s->sh = scaled ? vk_sc(h) : h;
@@ -364,6 +384,32 @@ VkImageView vk_rt_attachment(Surf* s, int srgb_write) {
 }
 
 Surf* vk_surf_first(u64 gva) { return g_surfh[hkey(gva)]; }
+/* ---- the watched ranges */
+/* The texel readback cache (nvn_copy.c) names a few ranges, one a slot. Every write of a surface over one, and every
+   surface that parks, comes back or goes there, raises its count: the copy of a readback overlays the targets over its
+   source (owned.c vk_rt_overlay), so what it reads follows their pixels. The check is a load (vk_watch_stamp), with no
+   vk_lock, which the GPU thread holds while it records a frame */
+static struct {
+    u64 gva, size, seq;
+} g_watch[RENDERER_WATCHES];
+static int watch_over(u64 a, u64 n, u64 b, u64 m) { return n && m && a < b + m && b < a + n; }
+/* the watched ranges over [gva, gva + size) changed. With vk_lock held, as every surface's write and table change is */
+static void watch_bump(u64 gva, u64 size) {
+    for (int i = 0; i < RENDERER_WATCHES; i++)
+        if (g_watch[i].size && watch_over(g_watch[i].gva, g_watch[i].size, gva, size))
+            __atomic_add_fetch(&g_watch[i].seq, 1, __ATOMIC_RELEASE);
+}
+void vk_watch_set(int id, u64 gva, u64 size) {
+    if (id < 0 || id >= RENDERER_WATCHES) return;
+    vk_lock();
+    g_watch[id].gva = gva;
+    g_watch[id].size = size;
+    __atomic_add_fetch(&g_watch[id].seq, 1, __ATOMIC_RELEASE);
+    vk_unlock();
+}
+u64 vk_watch_stamp(int id) {
+    return id >= 0 && id < RENDERER_WATCHES ? __atomic_load_n(&g_watch[id].seq, __ATOMIC_ACQUIRE) : 0;
+}
 void vk_surf_add(Surf* s) {
     u32 k = hkey(s->gva);
     s->next = g_surfh[k];
@@ -570,6 +616,7 @@ static void take_changed(Surf* s) {
 }
 void vk_surf_wrote(Surf* s) {
     take_changed(s);
+    watch_bump(s->gva, vk_surf_guest_size(s));
     s->wgen = vk_surf_gen();
     s->wseq = ++g_wseq;
 }
@@ -1755,9 +1802,11 @@ static Surf* rt_create_(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth, u32
             s->gva = gva | 1ull << 63;
             g_take_gen++;
             g_parked++;
+            watch_bump(gva, vk_surf_guest_size(s));
             surf_changed(gva);
         }
     if (parked) {
+        watch_bump(gva, vk_surf_guest_size(parked));
         parked->gva = gva;
         g_take_gen++;
         rtx_add(parked);
@@ -2065,6 +2114,8 @@ int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
 /* a surface's image and views go when the frame being recorded is done (descriptors in it may name them), the BC7
    image being made for it too */
 static void surf_free(Surf* s) {
+    vk_render_forget_surf(s); /* a draw's prep may have queued it as its pass's image */
+    watch_bump(s->gva, vk_surf_guest_size(s));
     vk_tex_later_forget(s);
     surf_changed(s->gva);
     vk_astc_forget(s, ~0u); /* the background encodes of its levels stop writing into it */
@@ -2732,8 +2783,8 @@ void vk_surf_forget_all(void) {
 /* a save state's save: every render target whose pixels memory doesn't hold yet writes them back, so the state's guest
    memory has them (one a format the CPU can't take, a depth target or a scaled one, can't: it has none to write) */
 static int flush_wanted(const Surf* s) {
-    return s->is_rt && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED && s->mem_wgen != s->wgen &&
-           flush_bytes(s);
+    return s->is_rt && !s->f.depth && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+           s->mem_wgen != s->wgen && flush_bytes(s);
 }
 u32 vk_rt_flush_all(void) {
     u32 n = 0, i;
@@ -2758,9 +2809,12 @@ u32 vk_rt_flush_all(void) {
 typedef struct {
     u64 gva;
     u32 w, h, sw, sh, fkey, vk, layers;
+    u32 tile, pitch;
+    u64 layer_size;
     u64 dsize, ssize; /* the depth aspect's bytes and the stencil's (0 for none), all layers */
     u8* bytes;        /* the depth's, then the stencil's */
 } ZtSaved;
+#define ZT_STATE_VERSION 2
 static ZtSaved* g_zt;
 static u32 g_nzt;
 /* the bytes a texel of each aspect takes in a buffer copy, and whether it has stencil */
@@ -2773,6 +2827,7 @@ static int zt_saved(const Surf* s) {
     return s->is_rt && s->f.depth && !(s->gva >> 63) && s->layout != VK_IMAGE_LAYOUT_UNDEFINED && !s->volume &&
            s->type != VK_IMAGE_VIEW_TYPE_3D && !s->msaa;
 }
+static u32 zt_tile(const Surf* s) { return s->bl ? (s->bd << 8) | (s->bh << 4) : 0x1000; }
 static void zt_drop(void) {
     u32 i;
     for (i = 0; i < g_nzt; i++) free(g_zt[i].bytes);
@@ -2799,12 +2854,10 @@ static void zt_copy(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, int out) 
         }
 }
 int vk_zt_save(StateIo* io) {
-    u64 total = 0, at = 0;
-    u32 n = 0, i;
+    u64 total = 0;
+    u32 n = 0, i, saved = 0;
     int list, r = 0;
     Surf** all;
-    VkBuffer buf;
-    u8* p;
     for (list = VK_LRU_RT; list <= VK_LRU_RT + LRU_AGED; list += LRU_AGED)
         for (Surf* s = g_lru[list].head; s; s = s->lru_next)
             if (zt_saved(s)) {
@@ -2817,13 +2870,14 @@ int vk_zt_save(StateIo* io) {
     for (list = VK_LRU_RT; list <= VK_LRU_RT + LRU_AGED; list += LRU_AGED)
         for (Surf* s = g_lru[list].head; s; s = s->lru_next)
             if (zt_saved(s)) all[n++] = s;
-    if (!(p = vk_readback_buffer(total, &buf))) {
-        free(all);
-        return -1;
-    }
-    vk_render_end(); /* the copies can't be recorded inside a rendering pass */
-    {
-        VkCommandBuffer cb = vk_cmd();
+    r |= io_put32(io, ZT_STATE_VERSION) | io_put32(io, n);
+    for (i = 0; i < n && !r; i++) {
+        Surf* s = all[i];
+        u64 dsize = (u64)s->sw * s->sh * s->layers * zt_depth_bytes(s->f.vk),
+            ssize = zt_stencil(s->f.vk) ? (u64)s->sw * s->sh * s->layers : 0;
+        VkBuffer buf;
+        u8* p = vk_readback_buffer(dsize + ssize, &buf);
+        VkCommandBuffer cb;
         VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                                .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
                                .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -2831,46 +2885,76 @@ int vk_zt_save(StateIo* io) {
                                .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
         VkDependencyInfo di = {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-        for (i = 0; i < n; i++) {
-            Surf* s = all[i];
-            vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                        VK_ACCESS_2_TRANSFER_READ_BIT);
-            zt_copy(cb, s, buf, at, 1);
-            at += (u64)s->sw * s->sh * s->layers * (zt_depth_bytes(s->f.vk) + (zt_stencil(s->f.vk) ? 1u : 0u));
+        if (!p) {
+            WARN("vulkan: depth target %u needs %llu KB for its save-state readback, over the %llu KB allocation cap\n",
+                 i, (unsigned long long)((dsize + ssize) >> 10), (unsigned long long)(g_vk.alloc_cap >> 10));
+            r = -1;
+            break;
         }
+        vk_render_end();
+        cb = vk_cmd();
+        vk_surf_use(cb, s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT);
+        zt_copy(cb, s, buf, 0, 1);
         rec_CmdPipelineBarrier2(cb, &di);
-    }
-    vk_finish();
-    vk_readback_ready();
-    r |= io_put32(io, n);
-    for (i = 0, at = 0; i < n && !r; i++) {
-        Surf* s = all[i];
-        u64 dsize = (u64)s->sw * s->sh * s->layers * zt_depth_bytes(s->f.vk),
-            ssize = zt_stencil(s->f.vk) ? (u64)s->sw * s->sh * s->layers : 0;
+        vk_finish();
+        vk_readback_ready();
         r |= io_put64(io, s->gva) | io_put32(io, s->w) | io_put32(io, s->h) | io_put32(io, s->sw) | io_put32(io, s->sh);
-        r |= io_put32(io, s->fkey) | io_put32(io, (u32)s->f.vk) | io_put32(io, s->layers) | io_put64(io, dsize) |
-             io_put64(io, ssize) | io_put(io, p + at, dsize + ssize);
-        at += dsize + ssize;
+        r |= io_put32(io, s->fkey) | io_put32(io, (u32)s->f.vk) | io_put32(io, s->layers) |
+             io_put32(io, zt_tile(s)) | io_put32(io, s->pitch) | io_put64(io, s->layer_size) | io_put64(io, dsize) |
+             io_put64(io, ssize) | io_put(io, p, dsize + ssize);
+        saved++;
     }
     free(all);
-    LOG("vulkan: %u depth targets saved (%llu KB)\n", n, (unsigned long long)(total >> 10));
+    LOG("vulkan: %u depth targets saved (%llu KB)\n", saved, (unsigned long long)(total >> 10));
     return r ? -1 : 0;
 }
 int vk_zt_load(StateIo* io) {
-    u32 n, i;
+    u32 n, i, version;
     zt_drop();
-    if (io_get32(io, &n) || n > 4096) return -1;
+    if (io_get32(io, &version)) return -1;
+    if (version == ZT_STATE_VERSION) {
+        if (io_get32(io, &n)) return -1;
+    } else {
+        n = version;
+        version = 1;
+    }
+    if (n > 4096) return -1;
     if (!n) return 0;
     if (!(g_zt = (ZtSaved*)calloc(n, sizeof *g_zt))) return -1;
-    for (i = 0; i < n; i++, g_nzt++) {
+    g_nzt = n;
+    for (i = 0; i < n; i++) {
         ZtSaved* z = &g_zt[i];
         if (io_get64(io, &z->gva) || io_get32(io, &z->w) || io_get32(io, &z->h) || io_get32(io, &z->sw) ||
             io_get32(io, &z->sh) || io_get32(io, &z->fkey) || io_get32(io, &z->vk) || io_get32(io, &z->layers) ||
+            (version == ZT_STATE_VERSION &&
+             (io_get32(io, &z->tile) || io_get32(io, &z->pitch) || io_get64(io, &z->layer_size))) ||
             io_get64(io, &z->dsize) || io_get64(io, &z->ssize) || z->dsize + z->ssize > (1ull << 32) ||
             !(z->bytes = (u8*)malloc((size_t)(z->dsize + z->ssize + 1))) || io_get(io, z->bytes, z->dsize + z->ssize)) {
             zt_drop();
             return -1;
         }
+    }
+    if (version == ZT_STATE_VERSION) {
+        while (g_nzt) {
+            ZtSaved* z = &g_zt[0];
+            u32 before = g_nzt;
+            Surf* s = rt_create(z->gva, z->w, z->h, z->fkey & 0xffff, z->tile, 1, z->pitch, z->layers,
+                                z->layer_size, 0, DS_MSAA_1X1);
+            if (!s || g_nzt == before) {
+                WARN("vulkan: the saved depth target at %llx couldn't be restored before the game resumes\n",
+                     (unsigned long long)z->gva);
+                if (s)
+                    WARN("vulkan: saved %ux%u samples %ux%u format %x/%x layers %u bytes %llu; made %ux%u samples "
+                         "%ux%u format %x/%x layers %u msaa %u bytes %llu\n",
+                         z->w, z->h, z->sw, z->sh, z->fkey, z->vk, z->layers, (unsigned long long)z->dsize, s->w,
+                         s->h, s->sw, s->sh, s->fkey, s->f.vk, s->layers, s->msaa,
+                         (unsigned long long)((u64)s->sw * s->sh * s->layers * zt_depth_bytes(s->f.vk)));
+                zt_drop();
+                return -1;
+            }
+        }
+        zt_drop();
     }
     return 0;
 }

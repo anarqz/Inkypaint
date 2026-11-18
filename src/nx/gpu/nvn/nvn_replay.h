@@ -60,6 +60,11 @@ u32 nvn_replay_present(u32 queue, const NvnReplayPresent* p, u32* shown);
 #define NVN_EFFECTS     1024
 #define NVN_JOBS        512
 #define NVN_JOB_HANDLES 512
+enum { JOB_SUBMIT, JOB_FENCE, JOB_PRESENT, JOB_DESTROY, JOB_WAIT, JOB_SETTLE };
+/* The GPU queue's cooperative callback and the stable global job argument a state restores by slot. */
+int nvn_replay_run(void* arg);
+u32 nvn_replay_job_slot(const void* arg);
+void* nvn_replay_job_arg(u32 slot);
 /* a queue's replay state: its rendering and copy state (gpu/nvn/nvn_draw.c, nvn_copy.c), and the syncpoint its
    fences count */
 typedef struct {
@@ -76,7 +81,7 @@ typedef struct {
 typedef struct {
     u32 syncpt, value;
 } NvnReplayWait;
-/* work for the GPU thread (nvn_replay.c's JOB_*): its queue (1 up, so a slot in use is never all zero; NVN_QUEUES + 1
+/* work for the GPU thread: its queue (1 up, so a slot in use is never all zero; NVN_QUEUES + 1
    for nvn_replay_finish_all's, which is no queue's), and a submission's n recordings or a present */
 typedef struct {
     u32 queue, kind, n;

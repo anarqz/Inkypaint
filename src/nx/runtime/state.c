@@ -761,6 +761,12 @@ static int save_hle(Buf* hle, Buf* heap, Names* names) {
     for (i = 0; i < SVCOBJ_MAX; i++) {
         SvcObj* o = &c->ipc.svcobjs[i];
         SWZ_STR(o->name);
+        if (o->dispatch && !state_fn_name((StateFnPtr)o->dispatch))
+            WARN("state: service object %u (%s) has an unregistered dispatch callback\n", i,
+                 o->name ? o->name : "unnamed");
+        if (o->destroy && !state_fn_name((StateFnPtr)o->destroy))
+            WARN("state: service object %u (%s) has an unregistered destroy callback\n", i,
+                 o->name ? o->name : "unnamed");
         SWZ_FN(o->dispatch);
         SWZ_FN(o->destroy);
         SWZ(o->data);
@@ -1218,8 +1224,14 @@ int state_save(const char* path, char* why, size_t whysize) {
     header_make(&h);
     h.thumb_w = SNX_UI_IMAGE_W;
     h.thumb_h = SNX_UI_IMAGE_H;
-    if (save_hle(&hle, &heap, &names) || gpu_state_save(&gio) || video_save(&vio) || fs_state_temp_save(&tio) ||
-        (g_renderer->save_targets && g_renderer->save_targets(&sio))) {
+    int gather = save_hle(&hle, &heap, &names);
+    if (gather) WARN("state: gathering HLE and service state failed\n");
+    if (!gather && (gather = gpu_state_save(&gio))) WARN("state: gathering GPU state failed\n");
+    if (!gather && (gather = video_save(&vio))) WARN("state: gathering video state failed\n");
+    if (!gather && (gather = fs_state_temp_save(&tio))) WARN("state: gathering temporary filesystem state failed\n");
+    if (!gather && g_renderer->save_targets && (gather = g_renderer->save_targets(&sio)))
+        WARN("state: gathering renderer targets failed\n");
+    if (gather) {
         snprintf(why, whysize, "the game's state couldn't be gathered (the log says what)");
         goto end;
     }
@@ -1332,6 +1344,10 @@ int state_load(const char* path, char* why, size_t whysize) {
     }
     if (has_nvn && (section_read(r, "NVN", NULL, &nvn) || !(ns = nvn_state_parse(&nio)))) {
         snprintf(why, whysize, "its NVN state is damaged");
+        goto refuse;
+    }
+    if (!nvn_state_gpu_ok(ns, gs)) {
+        snprintf(why, whysize, "its GPU and NVN job queues don't match");
         goto refuse;
     }
     fio = buf_io(&fs_paths);

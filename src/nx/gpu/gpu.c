@@ -39,6 +39,7 @@
 #include "nx/gpu/maxwell/fermi2d_regs.h"
 #include "nx/gpu/texture/blocklinear.h"
 #include "nx/gpu/renderer.h"
+#include "nx/gpu/nvn/nvn_state.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/memory/mem.h"
 #include "nx/runtime/clock.h"
@@ -732,6 +733,7 @@ struct GpuItem {
     GpuItem* next;
     void (*fn)(void*);  /* set for a call */
     int early;          /* a call made by gpu_call_early: queued ahead of the jobs and calls that are not */
+    int wslot;          /* of those, one that writes guest memory: its range in g_wr, -1 for none */
     int (*poll)(void*); /* a cooperative call; zero yields without blocking another lane */
     u32 lane;
     void* arg;
@@ -755,6 +757,83 @@ static u64 g_qgen;                /* bumped by each new item and kick: a pass th
 static u32 g_qjobs[GPU_CHANNELS]; /* each channel's queued jobs */
 static u32 g_qtotal;
 static u32 g_qearly; /* the early calls queued, at its head: read without the lock (gpu_run_early) */
+/* The ranges that early calls that write hold, queued or running: a readback's cache asks whether one covers the bytes
+   it keeps (gpu_early_write_blocks). The GPU thread has each until its call returns. The table grows with the writes in
+   flight, as the game queues a batch of texture writes and then the reads of them: a table of 16 ranges made every
+   read of such a batch miss, as a range that didn't fit held all of them, and the reads waited for the GPU instead.
+   The slots don't move, so an index stays the item's until it runs */
+#define GPU_WRITE_RANGES 64 /* the ranges held at first */
+static PMutex g_wr_lk = PMUTEX_INIT;
+static struct {
+    u64 gva, size; /* size 0: the slot is free */
+}* g_wr;
+static u32 g_wr_cap, g_wr_next; /* the slots, and where the search for a free one goes on */
+static u64 g_wr_seq;            /* bumped by each wr_take: a reader's cache can tell whether a write was queued while it
+                                   answered, which gpu_mem_gpu_written_since alone cannot, as the write hasn't run yet */
+static int wr_take(u64 gva, u64 size) {
+    u32 k, at;
+    int slot = -1;
+    pm_lock(&g_wr_lk);
+    for (k = 0, at = g_wr_next; k < g_wr_cap; k++, at = (at + 1) % g_wr_cap)
+        if (!g_wr[at].size) {
+            slot = (int)at;
+            break;
+        }
+    if (slot < 0) { /* all of them held: twice as many */
+        u32 cap = g_wr_cap ? g_wr_cap * 2 : GPU_WRITE_RANGES;
+        void* p = realloc(g_wr, (size_t)cap * sizeof *g_wr);
+        if (!p) fatal("gpu: out of memory for the %u ranges of the texel writes in flight", cap);
+        g_wr = (void*)p;
+        memset(g_wr + g_wr_cap, 0, (size_t)(cap - g_wr_cap) * sizeof *g_wr);
+        slot = (int)g_wr_cap;
+        g_wr_cap = cap;
+        if (slot >= (int)GPU_WRITE_RANGES) LOG("gpu: the ranges of the texel writes in flight grew to %u\n", cap);
+    }
+    g_wr[slot].gva = gva;
+    g_wr[slot].size = size;
+    g_wr_next = (u32)slot + 1 < g_wr_cap ? (u32)slot + 1 : 0;
+    __atomic_add_fetch(&g_wr_seq, 1, __ATOMIC_RELEASE); /* after the range is in: a later read sees a new number */
+    pm_unlock(&g_wr_lk);
+    return slot;
+}
+static void wr_drop(int slot) {
+    if (slot < 0) return;
+    pm_lock(&g_wr_lk);
+    g_wr[slot].gva = g_wr[slot].size = 0;
+    pm_unlock(&g_wr_lk);
+}
+/* every range goes: the queue's items (gpu_state_drop), whose slots would otherwise stay held for good. The caller
+   holds the GPU thread, so no call is running and every range is one of the dropped items */
+static void wr_drop_all(void) {
+    pm_lock(&g_wr_lk);
+    if (g_wr_cap) memset(g_wr, 0, (size_t)g_wr_cap * sizeof *g_wr);
+    pm_unlock(&g_wr_lk);
+}
+int gpu_early_write_blocks(u64 gva, u64 size) {
+    int r = 0;
+    u32 i;
+    pm_lock(&g_wr_lk);
+    for (i = 0; i < g_wr_cap; i++)
+        if (g_wr[i].size && gva < g_wr[i].gva + g_wr[i].size && g_wr[i].gva < gva + size) {
+            r = 1;
+            break;
+        }
+    pm_unlock(&g_wr_lk);
+    return r;
+}
+/* the queue's count of the texel writes taken (wr_take): a read that captured it before its checks and reads the same
+   value after knows no write was queued in between, and its cache hit is not stale (nvn_copy.c) */
+u64 gpu_early_writes_seq(void) { return __atomic_load_n(&g_wr_seq, __ATOMIC_ACQUIRE); }
+/* the ranges the early writes hold now, and the table's slots: a game that writes a batch of texels before it reads
+   them sizes the table, and the reads it holds back (nvn_copy.c's report) */
+u32 gpu_early_writes_held(u32* cap) {
+    u32 i, n = 0;
+    pm_lock(&g_wr_lk);
+    for (i = 0; i < g_wr_cap; i++) n += g_wr[i].size != 0;
+    *cap = g_wr_cap;
+    pm_unlock(&g_wr_lk);
+    return n;
+}
 static u8 g_qparked[GPU_CHANNELS];    /* the channel's oldest job waits (gpu_park) */
 static u8 g_scan_stale[GPU_CHANNELS]; /* the channel closed: its submission scan starts again from reset */
 static u64 g_job_ids;
@@ -1006,6 +1085,7 @@ static int run_pass(i64* wake) {
             if (g_renderer->ready) g_renderer->ready();
             SNX_ZONE(z_call, "gpu call");
             it->fn(it->arg);
+            if (it->wslot >= 0) wr_drop(it->wslot);
             SNX_ZONE_END(z_call);
             item_free(it);
             pm_lock(&g_qlk);
@@ -1172,6 +1252,7 @@ void gpu_kick(void) {
 void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) {
     GpuItem* it = (GpuItem*)calloc(1, sizeof *it);
     if (!it) fatal("gpu: out of memory queueing a call\n");
+    it->wslot = -1; /* a call that is not an early write holds no range: calloc's 0 was slot 0, another's write */
     it->fn = fn;
     it->arg = arg;
     if (nchans > 4) nchans = 4;
@@ -1186,6 +1267,7 @@ void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane) {
     if (lane >= 64 || !fn) fatal("gpu: invalid cooperative call lane %u\n", lane);
     GpuItem* it = calloc(1, sizeof *it);
     if (!it) fatal("gpu: out of memory queueing a cooperative call\n");
+    it->wslot = -1; /* as gpu_call: calloc's 0 is slot 0, which a texel write may hold */
     it->poll = fn;
     it->arg = arg;
     it->lane = lane;
@@ -1200,13 +1282,15 @@ void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane) {
    it gets to it, and sees a texel written before that. Behind a frame's submissions, each read waited for all of
    them to replay (3.7 ms for a 4x4 block that Raiders reads 30000 times on a map load). The game that needs a
    submission's result waits on its fence, and the call it makes after that is queued after the submission ran */
-void gpu_call_early(void (*fn)(void*), void* arg) {
+void gpu_call_early(void (*fn)(void*), void* arg) { return gpu_call_early_write(fn, arg, 0, 0); }
+void gpu_call_early_write(void (*fn)(void*), void* arg, u64 gva, u64 size) {
     GpuItem* it = (GpuItem*)calloc(1, sizeof *it);
     GpuItem *at, *prev = NULL;
     if (!it) fatal("gpu: out of memory queueing a call\n");
     it->fn = fn;
     it->arg = arg;
     it->early = 1;
+    it->wslot = size ? wr_take(gva, size) : -1;
     pm_lock(&g_qlk);
     queue_init();
     __atomic_add_fetch(&g_qearly, 1, __ATOMIC_RELEASE);
@@ -1237,6 +1321,7 @@ void gpu_run_early(void) {
         __atomic_sub_fetch(&g_qearly, 1, __ATOMIC_RELAXED);
         pm_unlock(&g_qlk);
         it->fn(it->arg);
+        if (it->wslot >= 0) wr_drop(it->wslot);
         item_free(it);
         pm_lock(&g_qlk);
     }
@@ -1461,7 +1546,7 @@ void gpu_release_retire(u32 channel) {
    their offsets, the words fetched at submission and late, and where it stopped; a call (vi's present of a queued
    buffer, a closed channel's retire) by its function and argument. The submission scans and the copy snapshots go
    with them, so the jobs run as they would have */
-#define GPU_STATE_VERSION 2
+#define GPU_STATE_VERSION 3
 static u64 job_words_total(const GpuItem* j) {
     u64 w = 0;
     u32 e;
@@ -1493,9 +1578,14 @@ int gpu_state_save(StateIo* io) {
     r |= io_put32(io, n);
     for (it = g_qhead; it && !r; it = it->next) {
         if (it->poll) {
-            WARN("gpu: a cooperative call is still pending and cannot be saved\n");
-            r = -1;
-            break;
+            u32 slot;
+            if (it->poll != nvn_replay_run || (slot = nvn_replay_job_slot(it->arg)) == NVN_JOBS) {
+                WARN("gpu: an unknown cooperative call is still pending and cannot be saved\n");
+                r = -1;
+                break;
+            }
+            r |= io_put32(io, 2) | io_put32(io, it->lane) | io_put32(io, slot);
+            continue;
         }
         r |= io_put32(io, it->fn ? 1 : 0);
         if (it->fn) {
@@ -1544,6 +1634,7 @@ static void gpu_state_drop(void) {
     memset(g_qjobs, 0, sizeof g_qjobs);
     memset(g_qparked, 0, sizeof g_qparked);
     pm_unlock(&g_qlk);
+    wr_drop_all(); /* the dropped items' ranges: a state load holds the GPU thread, so none is being written */
     for (c = 0; c < 128; c++) gpu_channel_close(c);
 }
 /* a GPU section read, not yet in place */
@@ -1611,6 +1702,7 @@ GpuStaged* gpu_state_parse(StateIo* io) {
         /* the draw state's generations came from the saving process's sequence (gpu/draw_state.c), where this one may
            hand the same numbers out for other states: new ones, which nothing kept matches */
         for (u32 g = 0; g < DS_GENS; g++) ch->ds.gen[g] = ds_generation_next();
+        memset(&ch->ds.inline_gen, 0, sizeof ch->ds.inline_gen);
         ch->owner.pred = 0;        /* the predicate was the renderer's: draws run until the next render enable */
         ch->owner.xfb_started = 0; /* the byte counters were the renderer's */
     }
@@ -1618,7 +1710,20 @@ GpuStaged* gpu_state_parse(StateIo* io) {
     for (i = 0; i < n; i++) {
         GpuItem* it;
         if (io_get32(io, &kind)) goto bad;
-        if (kind) {
+        if (kind == 2) {
+            u32 lane, slot;
+            if (io_get32(io, &lane) || io_get32(io, &slot) || lane > NVN_QUEUES ||
+                !(it = (GpuItem*)calloc(1, sizeof *it)))
+                goto bad;
+            it->poll = nvn_replay_run;
+            it->lane = lane;
+            it->wslot = -1;
+            if (!(it->arg = nvn_replay_job_arg(slot))) {
+                free(it);
+                goto bad;
+            }
+            staged_append(s, it);
+        } else if (kind == 1) {
             char name[256];
             u32 len;
             u64 arg;
@@ -1636,7 +1741,8 @@ GpuStaged* gpu_state_parse(StateIo* io) {
                 goto bad;
             it->fn = (void (*)(void*))f;
             it->arg = (void*)(uintptr_t)arg;
-        } else {
+            it->wslot = -1;
+        } else if (!kind) {
             u32 h[10]; /* chan, incs, wait_id, wait_val, expect, n, pf, entry, word, started */
             u64 id, words, size;
             GpuItem* big;
@@ -1678,7 +1784,8 @@ GpuStaged* gpu_state_parse(StateIo* io) {
                 it->late_cap = (u32)w;
                 if (io_get(io, it->late, w * 4)) goto bad;
             }
-        }
+        } else
+            goto bad;
     }
     if (io_get(io, s->scan, sizeof s->scan) || io_get(io, s->scan_stale, sizeof s->scan_stale) ||
         !(s->dma = dma_snap_parse(io)))
@@ -1687,6 +1794,26 @@ GpuStaged* gpu_state_parse(StateIo* io) {
 bad:
     gpu_state_staged_free(s);
     return NULL;
+}
+int gpu_state_nvn_ok(const GpuStaged* s, const NvnReplayState* replay) {
+    u8 seen[NVN_JOBS] = {0};
+    const GpuItem* it;
+    u32 i;
+    for (it = s->head; it; it = it->next) {
+        const NvnJob* j;
+        u32 slot, lane;
+        if (!it->poll) continue;
+        if (!replay || it->poll != nvn_replay_run || (slot = nvn_replay_job_slot(it->arg)) == NVN_JOBS || seen[slot])
+            return 0;
+        j = &replay->jobs[slot];
+        lane = j->kind == JOB_SETTLE ? NVN_QUEUES : j->queue - 1;
+        if (!j->queue || it->lane != lane) return 0;
+        seen[slot] = 1;
+    }
+    if (replay)
+        for (i = 0; i < NVN_JOBS; i++)
+            if (!!replay->jobs[i].queue != !!seen[i]) return 0;
+    return 1;
 }
 void gpu_state_install(GpuStaged* s) {
     u64 now = plat_ns();
@@ -1704,7 +1831,7 @@ void gpu_state_install(GpuStaged* s) {
             s->chan[c] = NULL;
         }
     for (it = s->head; it; it = it->next)
-        if (!it->fn) {
+        if (!it->fn && !it->poll) {
             g_qjobs[it->chan]++;
             g_qtotal++;
             /* the channel's oldest job, stopped at a wait: it waits again */

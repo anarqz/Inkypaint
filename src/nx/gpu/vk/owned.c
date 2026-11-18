@@ -607,6 +607,7 @@ static u64 inplace_part(u64 cpu, u64 n) {
     return part ? part : n;
 }
 void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
+    u64 t0 = plat_ns();
     u64 o = 0;
     int any = 0;
     if (!size) return;
@@ -626,6 +627,8 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) {
         o += n;
     }
     if (any) read_barrier(vk_cmd(), 0);
+    g_stage_cost_ns[STAGE_COST_TEXTURE] += plat_ns() - t0;
+    g_stage_cost_bytes[STAGE_COST_TEXTURE] += size;
 }
 
 /* Device memory's side of vk_guest_read: the guest bytes [gva, gva + size) into buf at at, which the CPU doesn't map.
@@ -768,8 +771,20 @@ static int guest_read(u64 gva, u64 size, VkBuffer buf, u64 at, int ahead) {
     rec_CmdPipelineBarrier2(vk_cmd(), &dep);
     return 1;
 }
-int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) { return guest_read(gva, size, buf, at, 0); }
-int vk_guest_read_ahead(u64 gva, u64 size, VkBuffer buf, u64 at) { return guest_read(gva, size, buf, at, 1); }
+int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) {
+    u64 t = plat_ns();
+    int r = guest_read(gva, size, buf, at, 0);
+    g_stage_cost_ns[STAGE_COST_GUEST_READ] += plat_ns() - t;
+    g_stage_cost_bytes[STAGE_COST_GUEST_READ] += size;
+    return r;
+}
+int vk_guest_read_ahead(u64 gva, u64 size, VkBuffer buf, u64 at) {
+    u64 t = plat_ns();
+    int r = guest_read(gva, size, buf, at, 1);
+    g_stage_cost_ns[STAGE_COST_GUEST_READ] += plat_ns() - t;
+    g_stage_cost_bytes[STAGE_COST_GUEST_READ] += size;
+    return r;
+}
 int vk_guest_read_seen(u64 gva, u64 size, VkBuffer buf, u64 at) {
     if (!vk_guest_read_device(gva, size, buf, at)) return 0;
     vk_rt_overlay(gva, size, buf, at);

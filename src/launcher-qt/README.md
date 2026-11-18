@@ -17,7 +17,9 @@ it handles setup, settings, mods, and GRID0+ sign-in:
 - **Settings** edits the game's settings file, `recompiled\0100C2500FC20000\0100C2500FC20000.ini` in the data folder.
   It includes the LAN adapter for LAN play (ZeroTier and the like).
 - **Game Files** sets the game up from the player's own files: the base game's NSP, the 11.3.0 update's NSP and
-  `prod.keys`. It extracts and recompiles the game with the bundled runtime and shows the progress.
+  `prod.keys`. It extracts and recompiles the game with the bundled runtime and shows the progress. A stepped slider
+  picks the recompiler's optimization from `O0` (the fastest recompile, the slowest game) to `O3` (the opposite), and
+  the next prepare or recompile uses it.
   Raiders accepts a decrypted ExeFS/RomFS folder or a `.nup` v1 package with its base and optional updates, without keys.
   See [NUP import](../../docs/dev/nup-import.md) for supported packages and limits.
 - **Mods** adds mods from a folder or an archive, turns each on or off and removes it. Files (`romfs/`) apply the next

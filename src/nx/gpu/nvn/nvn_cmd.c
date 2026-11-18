@@ -41,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "nx/runtime/platform/tracy.h"
 
 #define CB(a)                   NVN_OBJ(NvnCmdBuf, a)
 /* room a piece of the runtime's memory keeps after every record: one JUMP to the next piece */
@@ -1078,6 +1079,8 @@ void nvn_CommandBufferCallCommands(CPU* c, u64 cb, i32 n, u64 handles) {
 
 /* ============================================================ effects the CPU sees */
 void nvn_CommandBufferFenceSync(CPU* c, u64 cb, u64 sync, i32 condition, i32 flags) {
+    SNX_ZONE_V(z_fence, "nvn recorded fence", sync);
+    SNX_ZONE_TEXT(z_fence, "condition=%d flags=%d caller=%llx", condition, flags, (unsigned long long)c->x[30]);
     (void)condition;
     (void)flags;
     *(u64*)(void*)GP(rec(c, cb, OP_FENCE_SYNC, 8, COST_RECORD)) = sync;

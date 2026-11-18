@@ -1198,7 +1198,7 @@ static int mirror_plan(const CsPipe* p, int ng, const u64* sa, const u32* ss, u6
    mirror's own are where it reads them */
 static void mirror_need_others(u64 gva, u64 len) {
     if (g_cs_any) vk_compute_mem_need(gva, len);
-    vk_buf_mem_need(gva, len);
+    vk_buf_mirror_need(gva, len);
     vk_gfx_image_mem_need(gva, len);
     vk_release_need(gva, len);
 }

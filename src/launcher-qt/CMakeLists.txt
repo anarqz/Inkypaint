@@ -54,7 +54,7 @@ qt_add_qml_module(inkypaint
     QML_FILES
         qml/Main.qml qml/GameChooser.qml qml/Theme.qml qml/PageScroll.qml qml/Hero.qml qml/PlayPage.qml qml/FilesPage.qml
         qml/SettingsPage.qml qml/OnlinePage.qml qml/SplatMark.qml qml/GlassCard.qml qml/InkButton.qml
-        qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/StepBadge.qml qml/Banner.qml
+        qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/InkSlider.qml qml/StepBadge.qml qml/Banner.qml
         qml/Avatar.qml qml/InkBackdrop.qml qml/FileRow.qml qml/PlayerRow.qml qml/SignInCard.qml qml/ModsPage.qml qml/KeyCapture.qml qml/ControllerMap.qml)
 # the splats (white masks, tinted where they are drawn) and the icon, from dist/launcher
 set(dist "${CMAKE_CURRENT_SOURCE_DIR}/../../dist/launcher")

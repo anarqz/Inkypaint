@@ -292,7 +292,9 @@ void vk_renderdoc_present(u64 present) {
     }
     if (want) {
         rd->StartFrameCapture(dev, NULL);
-        g_renderdoc.open = 1;
+        g_renderdoc.open = rd->IsFrameCapturing() != 0;
+        if (!g_renderdoc.open)
+            LOG("renderdoc: capture did not start; check Vulkan capture layer discovery and RenderDoc's diagnostic log\n");
     }
 }
 #endif

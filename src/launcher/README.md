@@ -17,8 +17,10 @@ these are the main pages:
   game's code and recompiles the game with them.
 - **Settings**: edits the game's settings file, `<data>/recompiled/0100C2500FC20000/0100C2500FC20000.ini`.
 - **Game Files**: sets the game up. You pick the base NSP, the 11.3.0 update and `prod.keys` (drag them in, or point
-  at a folder), and it extracts and recompiles the game with a progress view. It can also play a game that
-  `inkypaint.sh prepare` already made: choose that data folder (`local/data` in the checkout).
+  at a folder), and it extracts and recompiles the game with a progress view. A stepped slider picks the recompiler's
+  optimization from `O0` (the fastest recompile, the slowest game) to `O3` (the opposite), and the next prepare or
+  recompile uses it. It can also play a game that `inkypaint.sh prepare` already made: choose that data folder
+  (`local/data` in the checkout).
 
 ## Building
 

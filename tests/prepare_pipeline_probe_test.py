@@ -8,6 +8,9 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
+import sys
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location('probe', Path(__file__).resolve().parents[1] / 'tools/prepare_pipeline_probe.py')
@@ -94,6 +97,37 @@ class ProbeInputs(unittest.TestCase):
         self.assertTrue(probe.extract(data, header() + shipped_shader)[1][0]['complete'])
         with self.assertRaises(ValueError):
             probe.extract(data, header(KEY + 'different') + shipped_shader)
+
+    def test_warmup_seed_keeps_common_pipelines_and_resolves_shipped_references(self):
+        s = shader()
+        reference = record(4, struct.pack('<QQ', len(header()), struct.unpack_from('<Q', s, 8)[0]))
+        compute = record(8, struct.pack('<Q8I', 1, 1, 1, 1, 0, 0, 0, 0, 8) + b'codeword')
+        other = bytearray(pipeline(s)[16:])
+        other[-1] = 1
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            a, b, out = (root / f'{name}.vkshaders' for name in ('a', 'b', 'out'))
+            a.write_bytes(header() + reference + pipeline(reference) + compute)
+            a.with_suffix('.vkshipped').write_bytes(header() + s)
+            b.write_bytes(header() + s + pipeline(s) + record(2, other) + compute)
+            tool = Path(__file__).resolve().parents[1] / 'tools/prepare_pipeline_warmup.py'
+            subprocess.run([sys.executable, str(tool), '--out', str(out), str(a), str(b)],
+                           check=True, capture_output=True)
+            data = out.read_bytes()
+            key, found = probe.extract(data)
+            self.assertEqual(key, KEY)
+            self.assertEqual(len(found), 1)
+            self.assertTrue(found[0]['complete'])
+            self.assertEqual(found[0]['stages'], [CODE, b'', b'', b'', CODE])
+            self.assertIn(8, [kind for kind, *_ in probe.records(data, len(header()))])
+            shipped = a.with_suffix('.vkshipped')
+            bad = bytearray(shipped.read_bytes())
+            bad[len(header()) + 16] ^= 1
+            shipped.write_bytes(bad)
+            subprocess.run([sys.executable, str(tool), '--out', str(out), str(a), str(b)],
+                           check=True, capture_output=True)
+            data = out.read_bytes()
+            self.assertEqual([kind for kind, *_ in probe.records(data, len(header()))], [8])
 
     def test_packed_units_validate_completeness_before_exposing_records(self):
         s = shader()

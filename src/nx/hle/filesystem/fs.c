@@ -181,7 +181,13 @@ static void dump_open(const char* keys, const char* title_keys) {
         if (extracted) LOG("fs: the update's files from its extraction in %s\n", g_addondir);
     }
     /* the game's own ExeFS, or the update's extraction laid over it: no dump to read the program from */
-    if (!fs_tree_lookup(&g_hle.fs.tree, NULL, "exefs", &node) && (kind != SNX_ADDON_UPDATE || extracted)) goto done;
+    if (!fs_tree_lookup(&g_hle.fs.tree, NULL, "exefs", &node) && (kind != SNX_ADDON_UPDATE || extracted)) {
+        /* A local ExeFS can accompany a RomFS read from an extraction (recompile --tmpfs). Fill the missing
+           source trees before returning; folder_open keeps the local ExeFS and any local RomFS. */
+        if (kind != SNX_ADDON_UPDATE && snx_extracted_game(g_settings.game_dump))
+            folder_open(g_settings.game_dump);
+        goto done;
+    }
     data = snx_strdup(g_datadir);
     while (n && (data[n - 1] == '/' || data[n - 1] == '\\')) data[--n] = 0;
     if (n < 5 || strcmp(data + n - 5, "_data")) {
@@ -2667,7 +2673,14 @@ static int node_path(const FsNode* node, char* out, size_t cap) {
 static int put_node(StateIo* io, u32 kind, u32 slot, const FsNode* node) {
     char path[FS_TREE_PATH_MAX];
     u32 n;
-    if (!node || node_path(node, path, sizeof path)) return -1;
+    if (!node) {
+        WARN("fs: save-state object kind %u slot %u has no tree node\n", kind, slot);
+        return -1;
+    }
+    if (node_path(node, path, sizeof path)) {
+        WARN("fs: save-state object kind %u slot %u has no representable tree path\n", kind, slot);
+        return -1;
+    }
     n = (u32)strlen(path);
     return io_put32(io, kind) | io_put32(io, slot) | io_put32(io, n) | io_put(io, path, n);
 }

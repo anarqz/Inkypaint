@@ -33,6 +33,7 @@
 #include "nx/memory/own.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/present_quad.h"
+#include "nx/gpu/vk/memstamp.h"
 #include "nx/gpu/renderer.h"
 
 static VkSemaphore g_acquired[VK_FRAMES];
@@ -167,12 +168,22 @@ static void vkr_mapping_end(void) {
 
 /* 0 when Vulkan can't run here */
 static int vkr_start(void) {
+    const char* output = getenv("SNX_VK_OUTPUT_1080P");
+    g_vk_output_1080p = output && !strcmp(output, "1");
+    if (g_vk_output_1080p && g_settings.resolution_scale != 1.f) {
+        LOG("vulkan: SNX_VK_OUTPUT_1080P requires resolution=1 to preserve the scene\n");
+        return 0;
+    }
     if (!vk_init()) return 0;
     g_vk_scale = inkypaint_graphics_engine_scale() ? 1.f : g_settings.resolution_scale;       /* the .ini keeps resolution within 0.25 to 16 (options.c) */
+    if (g_vk_output_1080p) {
+        g_vk_scale = .5f;
+        LOG("vulkan: 3840x2160 composition targets at 1920x1080; other targets unchanged\n");
+    }
     g_vk_anisotropy = g_settings.anisotropic_filtering; /* the sampler table keeps what it makes: anisotropy applies at start */
     if (g_vk_anisotropy > 1 && !g_vk.feat.samplerAnisotropy)
         LOG("vulkan: this GPU has no anisotropic filtering, so anisotropy=%d does nothing\n", g_vk_anisotropy);
-    if (g_vk_scale != 1.0f) LOG("vulkan: render targets at %.2fx\n", g_vk_scale);
+    if (g_vk_scale != 1.0f && !g_vk_output_1080p) LOG("vulkan: render targets at %.2fx\n", g_vk_scale);
     vk_cmd_init();
     vk_render_upload_cache_reset();
     vk_pipeline_init();
@@ -347,6 +358,47 @@ static void vkr_before_syncwait(void) {
     vk_compute_land();
 }
 static void vkr_stream_incr(u32 id) { vk_release_incr(id); }
+
+static int frame_time_compare(const void* a, const void* b) {
+    u64 x = *(const u64*)a, y = *(const u64*)b;
+    return x > y ? 1 : x < y ? -1 : 0;
+}
+/* Debug logs keep bounded windows of actual present intervals, without GPU timestamps or per-frame file writes. */
+static void frame_time_sample(u64 ns) {
+    static u64 samples[600], sum;
+    static u64 previous_cpu, previous_draws, previous_dispatches, previous_copies;
+    static u32 count;
+    samples[count++] = ns;
+    sum += ns;
+    if (count != 600) return;
+    /* Read once per window: CPU time and work share the same two present boundaries, without sampling skew. */
+    SnxU64 cpu = 0, clock = snx_thread_clock();
+    if (clock) {
+        if (!snx_thread_cpu_ns(clock, &cpu) && previous_cpu && cpu >= previous_cpu) {
+            u64 used = cpu - previous_cpu, draws = g_vk_drawn - previous_draws;
+            LOG("vulkan: render CPU: 600 presents, %llu draws, %llu dispatches, %llu constant copies, "
+                "%.3f ms CPU, %.3f ms/present, %.3f us/draw\n",
+                (unsigned long long)draws, (unsigned long long)(g_vk_dispatches - previous_dispatches),
+                (unsigned long long)(g_vk_cb_copies - previous_copies), used / 1e6, used / 6e8,
+                draws ? (double)used / (1000.0 * draws) : 0.0);
+        }
+        snx_thread_clock_close(clock);
+    }
+    previous_cpu = cpu;
+    previous_draws = g_vk_drawn;
+    previous_dispatches = g_vk_dispatches;
+    previous_copies = g_vk_cb_copies;
+    if (g_vk_uniform_batch_draws)
+        LOG("vulkan: uniform batches: %llu captured draws, %llu groups, %llu requested ranges, "
+            "%llu source reads, %llu prepared bindings, %llu snapshot bytes\n",
+            (unsigned long long)g_vk_uniform_batch_draws, (unsigned long long)g_vk_uniform_batches,
+            (unsigned long long)g_vk_uniform_requests, (unsigned long long)g_vk_uniform_reads,
+            (unsigned long long)g_vk_uniform_hits, (unsigned long long)g_vk_uniform_snapshot_bytes);
+    qsort(samples, count, sizeof *samples, frame_time_compare);
+    LOG("vulkan: frame times: 600 frames in %.3f s: p50 %.3f ms, p95 %.3f ms, p99 %.3f ms, max %.3f ms\n",
+        sum / 1e9, samples[299] / 1e6, samples[569] / 1e6, samples[593] / 1e6, samples[599] / 1e6);
+    sum = count = 0;
+}
 
 /* ------------------------------------------------------------ presenting */
 /* the frame from memory when no render target holds it (the game drew it on the CPU, or a video frame): staged as it
@@ -617,6 +669,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
         for (u32 k = 0; k < VK_WAIT_N; k++) is[12 + k] = g_vk_wait_ns[k];
         if (last_present_ns) {
             u64 d = now_ns - last_present_ns;
+            if (g_settings.log_level >= 2) frame_time_sample(d);
             SNX_PLOT("frame ms", (double)d / 1e6);
 #if defined(SNX_TRACY)
             gpu_memory_plots();
@@ -724,6 +777,23 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                 (unsigned long long)g_vk_dset_new, (unsigned long long)g_vk_dset_reused, vk_desc_pools(),
                 (unsigned long long)vk_desc_array_sets(), (unsigned long long)g_vk_draw_kept,
                 (unsigned long long)g_vk_draw_checked, (unsigned long long)g_vk_targets_kept);
+            LOG("vulkan: textures: %llu stage sets (%llu with indexed arrays) bound %llu slots; %llu resolves answered "
+                "from a memo %llu times, %llu views and %llu samplers; %llu constant buffer ranges of %llu bytes; "
+                "%llu descriptor writes over %llu key words\n",
+                (unsigned long long)g_vk_set_calls, (unsigned long long)g_vk_tex_indexed_sets,
+                (unsigned long long)g_vk_tex_slots, (unsigned long long)g_vk_tex_resolved,
+                (unsigned long long)g_vk_tex_resolve_hits, (unsigned long long)g_vk_tex_views,
+                (unsigned long long)g_vk_tex_samplers, (unsigned long long)g_vk_cb_ranges,
+                (unsigned long long)g_vk_cb_bytes, (unsigned long long)g_vk_desc_writes,
+                (unsigned long long)g_vk_desc_key_words);
+            LOG("vulkan: constant buffers: %llu copies of %llu MB into staging, %llu calls on the buffer path; kept "
+                "entry misses: none %llu, address %llu, CPU write %llu, submission %llu, size %llu, result added %llu, "
+                "GPU write %llu\n",
+                (unsigned long long)g_vk_cb_copies, (unsigned long long)(g_vk_cb_copy_bytes >> 20),
+                (unsigned long long)g_vk_cb_buffer_path, (unsigned long long)g_vk_cb_miss[0],
+                (unsigned long long)g_vk_cb_miss[1], (unsigned long long)g_vk_cb_miss[2],
+                (unsigned long long)g_vk_cb_miss[3], (unsigned long long)g_vk_cb_miss[4],
+                (unsigned long long)g_vk_cb_miss[5], (unsigned long long)g_vk_cb_miss[6]);
             {
                 static u64 synced_was;
                 if (g_rec_barriers_synced != synced_was)
@@ -866,10 +936,10 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
                     (unsigned long long)g_vk_capture_draws, (unsigned long long)g_vk_capture_primitives,
                     (unsigned long long)g_vk_capture_capped, VK_CAPTURE_PRIMITIVES_MAX);
             LOG("vulkan: %llu rendering passes, %llu clear commands, %llu attachments cleared and %llu left undefined "
-                "by their load op; %llu buffers filled ahead of the passes\n",
+                "by their load op; %llu buffers filled ahead of the passes, %llu barriers hoisted in front of one\n",
                 (unsigned long long)g_vk_passes, (unsigned long long)g_vk_clear_cmds,
                 (unsigned long long)g_vk_clear_loads, (unsigned long long)g_vk_dontcare_loads,
-                (unsigned long long)vk_buf_ahead());
+                (unsigned long long)vk_buf_ahead(), (unsigned long long)g_vk_hoisted);
             if (g_vk_area_passes)
                 LOG("vulkan: %llu passes drew in part of their targets alone and took that for their render area, "
                     "%.0f%% of its pixels\n",
@@ -1189,6 +1259,7 @@ const Renderer vk_renderer = {
     .start_failure = vk_start_failure,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .stream_run = vk_ww_stream,
+    .draw_batch = vk_render_uniform_batch,
     .mem_seen = vk_ww_seen,
     .ready = vk_frame_ready,
     .clear = vkr_clear,
@@ -1208,6 +1279,8 @@ const Renderer vk_renderer = {
     .blit_mem = vkr_blit_mem,
     .rt_flush = vkr_rt_flush,
     .rt_reload = vkr_rt_reload,
+    .mem_stamp = vk_mem_stamp,
+    .mem_stamp_same = vk_mem_stamp_same,
     .dispatch = vkr_dispatch,
     .cs_mem_need = vk_compute_mem_need,
     .mem_pending = vkr_mem_pending,

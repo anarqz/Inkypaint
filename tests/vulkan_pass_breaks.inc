@@ -434,6 +434,20 @@ static GpuChannel* pb_channel(void) {
     return ch;
 }
 
+static int check_samples_only(void) {
+    CHECK(mem_map(PB_CPU, PB_SPAN, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(PB_GVA, PB_CPU, PB_SPAN);
+    GpuChannel* ch = pb_channel();
+    CHECK(ch);
+    CHECK(!pb_colors(PB_GVA + 0x13000, PB_RED, 0, PB_VERTS));
+    CHECK(!pb_colors(PB_GVA + 0x14000, PB_GREEN, 0, PB_VERTS));
+    CHECK(!pb_samples_case(ch, PB_GVA + 0x18000, PB_GVA + 0x13000, PB_GVA + 0x14000));
+    vk_finish();
+    free(ch);
+    CHECK(mem_unmap(PB_CPU, PB_SPAN) == 0);
+    return 0;
+}
+
 static int check_pass_breaks(void) {
     const u64 target = PB_GVA + 0x18000;
     CHECK(mem_map(PB_CPU, PB_SPAN, MS_NORMAL, PERM_RW) == 0);

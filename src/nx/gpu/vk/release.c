@@ -157,8 +157,11 @@ static void perform(Release* r) {
     vk_result_begin();
     if (r->gva)
         gmem_write(r->gva, r->data, r->len);
-    else
+    else {
         syncpt_add_quiet(r->id, 1); /* under vk_lock: the events it reaches are signaled as it is let go */
+        SNX_ZONE_V(z_signalled, "syncpoint completed", (u64)r->id << 32 | syncpt_read(r->id));
+        SNX_ZONE_TEXT(z_signalled, "id=%u value=%u", r->id, syncpt_read(r->id));
+    }
     vk_result_end();
 }
 void vk_release_events(void) { syncpt_events(); }
@@ -358,6 +361,8 @@ void vk_release_incr(u32 id) {
     memset(&r, 0, sizeof r);
     r.id = id;
     release(&r);
+    SNX_ZONE_V(z_queued, "syncpoint queued", (u64)id << 32 | vk_release_value(id));
+    SNX_ZONE_TEXT(z_queued, "id=%u value=%u", id, vk_release_value(id));
 }
 /* Mapping changes hold vk_lock and drain the queue before changing translations.
    Thus these translations name the backing that was present at enqueue time. */

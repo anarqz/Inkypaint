@@ -488,6 +488,9 @@ VkFormat vk_srgb_as(VkFormat f, int srgb) {
 }
 void vk_surf_add(Surf* s) { (void)s; }
 void vk_surf_touch(Surf* s) { (void)s; }
+int vk_render_hoist_surfs(const Surf* const* s, u32 n) { (void)s; (void)n; return 0; }
+void vk_render_unhoist(int hoisted) { (void)hoisted; }
+void vk_render_surf_outside(const Surf* s) { (void)s; }
 void vk_surf_relist(Surf* s) { (void)s; }
 u32 vk_surf_gen(void) {
     static u32 gen;
@@ -959,6 +962,36 @@ static void loaded(Surf* t) {
     t->wseen = g_tracking.clock;
     t->ww_epoch = g_tracking.epoch;
 }
+/* Repeated bindings in one frame keep their pixels, but an epoch change, GPU write or a newly drawn target must
+   still run the ordinary check. Exercise the public recheck path rather than only tex_check's inner path. */
+static void check_recheck_baselines(void) {
+    Surf t = tex(64, 64, 1, 1, 4, 2, 0, 1);
+    t.size = t.layer_size = bl_layer_size(t.w, t.h, 1, &t.f, t.bh, t.bd, 0, 1);
+    loaded(&t);
+    CHECK(vk_tex_recheck(&t) == &t);
+    stage_used = copied_used = nregs = 0;
+    CHECK(vk_tex_recheck(&t) == &t && !nregs);
+    cpu_write(32, 4);
+    g_tracking.epoch++;
+    CHECK(vk_tex_recheck(&t) == &t && nregs);
+    regions_match(&t);
+    stage_used = copied_used = nregs = 0;
+    CHECK(vk_tex_recheck(&t) == &t && !nregs);
+    g_gpu_writes.gen++;
+    g_gpu_writes.at = GVA + 4096;
+    g_gpu_writes.len = 4;
+    for (u32 i = 0; i < 4; i++) guest[4096 + i] ^= 0x33;
+    CHECK(vk_tex_recheck(&t) == &t && nregs);
+    regions_match(&t);
+    u32 searches = g_drawn_searches;
+    g_take_gen_now++;
+    CHECK(vk_tex_recheck(&t) == &t && g_drawn_searches == searches + 1);
+    t.wgen++;
+    searches = g_drawn_searches;
+    CHECK(vk_tex_recheck(&t) == &t && g_drawn_searches == searches + 1);
+    memset(&g_tracking, 0, sizeof g_tracking);
+    memset(&g_gpu_writes, 0, sizeof g_gpu_writes);
+}
 /* A block linear texture loaded whole takes the CPU's and the GPU's writes a block at a time (tex_check_pieces,
    tex_patch): RGBA8 256x256 of 9 levels in 2 layers, its big levels in blocks 16 GOBs high (8 KiB, two pages). Each
    write loads the blocks of its pages, which hold memory's bytes, and nothing else: 16 bytes in a block's second page
@@ -1381,6 +1414,7 @@ int main(void) {
     fill();
     check_take_skip();
     g_vk.alloc_cap = 256ull << 20;
+    check_recheck_baselines();
     /* the video's picture: 1920 wide in 4 byte pixels, rows of whole pieces, 16 GOBs a block */
     Surf a = tex(1920, 136, 1, 1, 4, 4, 0, 1);
     upload_and_check(&a, GUEST, 1);

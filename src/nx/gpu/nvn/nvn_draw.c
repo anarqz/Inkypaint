@@ -179,6 +179,10 @@ void nvn_draw_init(NvnDraw* d, u32 owner) {
     }
     d->root_lo = 0;
     d->root_hi = DS_ROOT_BYTES;
+    u64 initial = ds_generation_next();
+    d->ds.inline_gen.root = initial;
+    for (s = 0; s < DS_GFX_STAGES; s++)
+        d->ds.inline_gen.bank[s][0] = d->ds.inline_gen.bank[s][1] = initial;
 }
 
 /* ---- conversions of NVN's enumerants */
@@ -676,7 +680,7 @@ static void sync(NvnDraw* d, i32 base_vertex, u32 base_instance) {
     if (d->dirty & D_VBUF) make_vertex_buffers(d);
     if (d->dirty & D_BIND) keep(&d->ds.bind, &d->bind, sizeof d->bind, &d->ds.gen[DS_BIND]);
     if (d->dirty & D_INLINE) {
-        int changed = 0;
+        u32 changed = 0;
         for (u32 bank = 0; bank < 2; bank++) {
             u32 bytes = bank ? DS_INLINE_BANK2 : DS_INLINE_BANK0;
             for (s = 0; s < DS_GFX_STAGES; s++) {
@@ -686,7 +690,7 @@ static void sync(NvnDraw* d, i32 base_vertex, u32 base_instance) {
                     const u8* made = (bank ? d->inl.bank2[s] : d->inl.bank0[s]) + lo;
                     if (memcmp(kept, made, hi - lo)) {
                         memcpy(kept, made, hi - lo);
-                        changed = 1;
+                        changed |= 1u << (2 * s + bank);
                     }
                 }
                 d->inl_lo[bank][s] = (u16)bytes;
@@ -698,12 +702,19 @@ static void sync(NvnDraw* d, i32 base_vertex, u32 base_instance) {
             const u8* made = d->inl.root + d->root_lo;
             if (memcmp(kept, made, (u32)(d->root_hi - d->root_lo))) {
                 memcpy(kept, made, (u32)(d->root_hi - d->root_lo));
-                changed = 1;
+                changed |= 1u << (2 * DS_GFX_STAGES);
             }
         }
         d->root_lo = DS_ROOT_BYTES;
         d->root_hi = 0;
-        if (changed) new_gen(&d->ds.gen[DS_INLINE]);
+        if (changed) {
+            new_gen(&d->ds.gen[DS_INLINE]);
+            for (s = 0; s < DS_GFX_STAGES; s++)
+                for (u32 bank = 0; bank < 2; bank++)
+                    if (changed & (1u << (2 * s + bank)))
+                        d->ds.inline_gen.bank[s][bank] = d->ds.gen[DS_INLINE];
+            if (changed & (1u << (2 * DS_GFX_STAGES))) d->ds.inline_gen.root = d->ds.gen[DS_INLINE];
+        }
     }
     d->dirty = 0;
 }

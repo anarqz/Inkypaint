@@ -66,9 +66,11 @@ typedef struct {
 /* The pieces by the 256 bytes that hold their anchor, hashed. Short recordings put many pieces on a page of command
    memory, and the pools lie gigabytes apart: by the page and modulo the table, one game walked 519 of them each time a
    command buffer looked at what it had written, 13 percent of them in its range */
-#define NVN_SPILL_BUCKETS_LOG2 14
-#define NVN_SPILL_BUCKETS      (1u << NVN_SPILL_BUCKETS_LOG2)
-#define NVN_SPILL_GRANULE      8
+#define NVN_SPILL_BUCKETS_LOG2       15
+#define NVN_SPILL_STATE_BUCKETS_LOG2 15
+#define NVN_SPILL_BUCKETS            (1u << NVN_SPILL_BUCKETS_LOG2)
+#define NVN_SPILL_STATE_BUCKETS      (1u << NVN_SPILL_STATE_BUCKETS_LOG2)
+#define NVN_SPILL_GRANULE            8
 #define NVN_SPILL_PART_BUCKET(part) ((u32)(((u64)(part) * 0x9E3779B97F4A7C15ull) >> (64 - NVN_SPILL_BUCKETS_LOG2)))
 #define NVN_SPILL_BUCKET(a)    NVN_SPILL_PART_BUCKET((u64)(a) >> NVN_SPILL_GRANULE)
 /* the file's state, g_nvn.cmd (gpu/nvn/nvn_state.h), under the lock (the game's threads record into several command
@@ -80,7 +82,7 @@ typedef struct {
     PMutex lock;
     NvnSpillSeg s[NVN_SPILL_SEGS];
     NvnSpillPiece p[NVN_SPILL_PIECES + 1];
-    u32 bucket[NVN_SPILL_BUCKETS], cbucket[NVN_SPILL_BUCKETS];
+    u32 bucket[NVN_SPILL_STATE_BUCKETS], cbucket[NVN_SPILL_STATE_BUCKETS];
     NvnCtl ctl[NVN_CTL_SLOTS];
     u32 ns, np, slots, free, serial, hint, census, sweep;
     NvnSmallClass small[NVN_SMALL_CLASSES];

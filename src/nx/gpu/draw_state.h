@@ -384,6 +384,11 @@ typedef struct {
     /* each group's generation (DS_), a new one whenever its bytes change: from one counter for every owner, so two
        generations are equal only when they are the same state of the same owner */
     u64 gen[DS_GENS];
+    /* Optional finer generations for CPU-supplied uniform blocks. Zero falls back to gen[DS_INLINE] for front
+       ends that do not supply them. Changing one stage's bank must not invalidate every other bank's upload. */
+    struct {
+        u64 bank[DS_GFX_STAGES][2], root;
+    } inline_gen;
 } DsState;
 
 /* a generation for DsState.gen, from one sequence for every front end (gpu/draw_state.c) */

@@ -79,6 +79,16 @@ class Measurements(unittest.TestCase):
         del rows[0]['game_interval_ns']
         self.assertEqual(bench.summarize(rows)['game_interval']['status'], 'unavailable')
 
+    def test_preparation_and_first_play_intervals_are_reported_separately(self):
+        log = ('[   0.75] prepare: 123 ms before the game started '
+               '(2 shaders translated from its files, 4 of 4 pipelines of earlier runs made)\n'
+               'vulkan: frame times: 600 frames in 10.500 s: p50 16.000 ms, p95 24.000 ms, '
+               'p99 29.000 ms, max 123.000 ms\n')
+        row = bench.validate_result(0, VALID + log, self.image, 12)
+        self.assertEqual(row['shader_preparation'], {'wait_ms': 123, 'pipelines_made': 4, 'pipelines_total': 4})
+        rows = [dict(row, variant=name, round=1, elapsed_ns=120) for name in ('baseline', 'candidate')]
+        self.assertEqual(bench.summarize(rows)['first_600_present_intervals_ms_median']['candidate']['p95'], 24)
+
     def test_frame_based_script_validation(self):
         script = self.root / 'input.snxtas'
         script.write_text('# comment\n1:1:0,0,0,0\n3:0:0,0,0,0\n')
@@ -163,7 +173,7 @@ assert global_save.read_text() == 'initial global save'
 local.write_text('changed local save')
 global_save.write_text('changed global save')
 assert (module.parent / ('tas/' + module.name[:-8] + '.9.snxtas')).exists()
-assert args['input_replay'] == '9' and args['script'] == ''
+assert args['input_replay'] == '9' and 'script' not in args
 assert pathlib.Path(args['keys']).parent == app
 assert pathlib.Path(args['keys']).read_text() == 'private test key sentinel'
 {'time.sleep(5)' if failure == 'timeout' else ''}
@@ -171,7 +181,13 @@ assert pathlib.Path(args['keys']).read_text() == 'private test key sentinel'
 if {failure != 'noimage'!r}:
     pathlib.Path(args['shot'] + '.ppm').write_bytes({IMAGE!r})
 print('game: 0100000000000000, version 1.2.0', file=sys.stderr)
+if args.get('ir_branch_profile') == '':
+    print('guest branch profile: 0123456789abcdef', file=sys.stderr)
 frames = int(args['frames'])
+if frames > 0:
+    assert 'seconds' not in args
+    if {failure == 'overrun'!r} and not app.parent.name.endswith('-retry'):
+        frames += 1
 if frames < 0:
     frames = 48 if pathlib.Path(__file__).name == 'candidate-runtime' else 24
     assert (module.parent / ('tas/' + module.name[:-8] + '.9.snxtas')).read_text() == '2147483646:0:0,0,0,0\\n'
@@ -217,6 +233,31 @@ print('frames=' + str(frames) + ' hash=0123456789abcdef', file=sys.stderr)
         before = (output / 'results.json').read_bytes()
         self.assertEqual(self.invoke(selected, runtime, output), 2)
         self.assertEqual((output / 'results.json').read_bytes(), before)
+
+    def test_candidate_module_is_copied_only_to_candidate_runs(self):
+        selected, runtime, _, _ = self.fixture()
+        candidate = self.root / 'tiered' / selected.name
+        candidate.parent.mkdir()
+        candidate.write_bytes(b'tiered code')
+        output = self.root / 'results'
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = bench.main(['--game', str(selected), '--baseline', str(runtime), '--candidate', str(runtime),
+                               '--candidate-module', str(candidate), '--frames', '12', '--out', str(output),
+                               '--baseline-branch-profile-off'])
+        result = json.loads((output / 'results.json').read_text())
+        self.assertEqual(code, 0, result.get('rejected'))
+        for row in result['runs']:
+            is_baseline = row['variant'] == 'baseline'
+            self.assertEqual(row['module_sha256'], bench.sha256(selected if is_baseline else candidate))
+            self.assertEqual('--ir_branch_profile=off' in row['command'], is_baseline)
+
+    def test_one_frame_overrun_is_retried_from_a_fresh_snapshot(self):
+        selected, runtime, _, _ = self.fixture('overrun')
+        output = self.root / 'results'
+        self.assertEqual(self.invoke(selected, runtime, output), 0)
+        report = json.loads((output / 'results.json').read_text())
+        self.assertEqual(len(report['discarded_frame_overruns']), 6)
+        self.assertTrue(all(row['frames'] == 12 and row['directory'].endswith('-retry') for row in report['runs']))
 
     def test_failed_runs_retain_evidence_and_cannot_win(self):
         reasons = {'crash': 'process exited with status 1', 'noimage': 'final screenshot is missing',

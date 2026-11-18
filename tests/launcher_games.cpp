@@ -142,6 +142,14 @@ int main(int argc, char** argv) {
     const QString compilerLog = temp.filePath("compiler-args.json");
     qputenv("INKYPAINT_RUNTIME", QCoreApplication::applicationFilePath().toUtf8());
     qputenv("INKY_TEST_COMPILER_LOG", compilerLog.toUtf8());
+    // the Files page's optimization slider: 3 unless a level was picked, and the level reaches the recompile as -O
+    CHECK(model.recompileOptimization() == 3 && relaunched.recompileOptimization() == 3);
+    model.setRecompileOptimization(1);
+    CHECK(model.recompileOptimization() == 1 && QSettings().value("recompileOptimization").toInt() == 1);
+    CHECK(AppModel().recompileOptimization() == 1);
+    model.setRecompileOptimization(9); // out of the slider's range: the last step
+    CHECK(model.recompileOptimization() == 3);
+    model.setRecompileOptimization(1);
     QEventLoop loop;
     QTimer deadline; deadline.setSingleShot(true);
     QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
@@ -156,6 +164,8 @@ int main(int argc, char** argv) {
     CHECK(args.contains("--runtime") && args.contains(QCoreApplication::applicationFilePath()));
     CHECK(args.contains("--outdir") && args.contains(raiders.recompiled()));
     CHECK(!args.contains("--keys") && !args.contains("--update") && !args.contains("-x"));
+    const int level = args.indexOf("-O");
+    CHECK(level >= 0 && level + 1 < args.size() && args.at(level + 1) == "1");
     CHECK(model.prepared());
     logged.close();
     const QString installed = QDir(raiders.gameDir()).filePath(raiders.titleID + "_data");

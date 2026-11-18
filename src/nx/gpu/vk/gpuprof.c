@@ -80,6 +80,8 @@ typedef struct {
     u64 gva;
     u32 w, h, fmt;
     u64 ns, passes, draws;
+    u32 aw, ah; /* maximum known scissor bounds, measured from the image origin */
+    u64 area_unknown;
 } GpKey;
 
 static int g_on = -1;
@@ -271,13 +273,13 @@ int vk_gpuprof_op_begin(VkCommandBuffer cb, u32 kind, u64 key, u64 bytes) {
     g->disp[g->ndisp].key = key;
     g->disp[g->ndisp].bytes = bytes;
     rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g->pool, g->used);
+    g->used += 2;
+    g->ndisp++;
     return 1;
 }
 void vk_gpuprof_op_end(VkCommandBuffer cb) {
     GpSlot* g = g_slot[vk_frame_slot()];
-    rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->used + 1);
-    g->used += 2;
-    g->ndisp++;
+    rec_CmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->disp[g->ndisp - 1].qi + 1);
 }
 int vk_gpuprof_dispatch_begin(VkCommandBuffer cb) {
     u64 key = g_tag;
@@ -315,6 +317,8 @@ void vk_gpuprof_pass_begin(VkCommandBuffer cb, const Surf* rt, const Surf* zt) {
     const Surf* s = rt ? rt : zt;
     GpPass* p = &g->pass[g->npass];
     p->qi = g->used;
+    /* Reserve both ends now: copies and dispatches can be hoisted in front of this held pass before it closes. */
+    g->used += 2;
     p->gva = s ? s->gva : 0;
     p->w = s ? s->w : 0;
     p->h = s ? s->h : 0;
@@ -324,7 +328,7 @@ void vk_gpuprof_pass_begin(VkCommandBuffer cb, const Surf* rt, const Surf* zt) {
     p->dispatches = (u32)(g_vk_dispatches - g_d_at_end);
     for (int i = 0; i < 3; i++) p->kind[i] = (u32)(g_rec_xfer_kind[i] - g_k_at_end[i]);
     p->bytes = g_rec_buf_bytes - g_bytes_at_end;
-    gp_stamp(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g->pool, g->used);
+    gp_stamp(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g->pool, p->qi);
     g_draws_at_begin = g_vk_drawn;
     g_in_pass = 1;
 #if defined(SNX_TRACY)
@@ -369,8 +373,7 @@ void vk_gpuprof_pass_end(VkCommandBuffer cb) {
     p->count = g_draw_count;
     p->instances = g_draw_inst;
     g_draw_vs = g_draw_fs = 0;
-    gp_stamp(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, g->used + 1);
-    g->used += 2;
+    gp_stamp(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, g->pool, p->qi + 1);
     g->npass++;
     g_x_at_end = g_rec_xfers;
     g_b_at_end = g_rec_barriers;
@@ -403,6 +406,12 @@ static void gp_idle(const GpSlot* g, const u64* ts, double period) {
         u64 b = pair[1] - (u64)((double)(pair[0] - ts[s->q0]) * period);
         u64 e = pair[1] - (u64)((double)(pair[0] - ts[s->q1]) * period);
         if (e < b) e = b;
+        {
+            SNX_ZONE_V(z_span, "graphics GPU span", s->value);
+            SNX_ZONE_TEXT(z_span, "producer=%llu begin=%llu end=%llu deviation=%llu why=%d",
+                          (unsigned long long)s->cpu, (unsigned long long)b, (unsigned long long)e,
+                          (unsigned long long)deviation, s->why);
+        }
         g_busy_ns += e - b;
         int hold = s->passes ? HOLD_PASSES : s->dispatches ? HOLD_DISPATCHES : s->xfers ? HOLD_COPIES : HOLD_NOTHING;
         g_hold_ns[hold] += e - b;
@@ -489,13 +498,44 @@ void vk_gpuprof_frame_done(u32 slot) {
     g->reset = 0;
     profile = gp_on();
     static u64 ts[GP_QUERIES];
-    /* no wait: the slot's submissions are done (frame_recycle waited for them), and a failed one's results aren't
-       there, which leaves its frame out */
-    if (!g->used || !gp_timed() ||
-        vkGetQueryPoolResults(g_vk.dev, g->pool, 0, g->used, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+    static u64 results[GP_QUERIES][2];
+    if (!g->used || !gp_timed()) return;
+    /* Some recorded timestamp slots can remain unavailable. NOT_READY for one such slot does not
+       invalidate the completed submissions and passes. Read availability without waiting, require every referenced
+       submission/pass timestamp, and omit only incomplete operation samples. Never use an unavailable value. */
+    VkResult result = vkGetQueryPoolResults(g_vk.dev, g->pool, 0, g->used, sizeof results, results, sizeof results[0],
+                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    if (result != VK_SUCCESS && result != VK_NOT_READY) {
         g_stats_busy.ended = 0;
         return;
     }
+    for (u32 i = 0; i < g->nsub; i++) {
+        const GpSub* s = &g->sub[i];
+        if (!s->q1 || !results[s->q0][1] || !results[s->q1][1]) {
+            g_stats_busy.ended = 0;
+            return;
+        }
+    }
+    for (u32 i = 0; i < g->npass; i++) {
+        u32 qi = g->pass[i].qi;
+        if (!results[qi][1] || !results[qi + 1][1]) {
+            g_stats_busy.ended = 0;
+            return;
+        }
+    }
+    u32 ndisp = 0;
+    for (u32 i = 0; i < g->ndisp; i++) {
+        u32 qi = g->disp[i].qi;
+        if (results[qi][1] && results[qi + 1][1])
+            g->disp[ndisp++] = g->disp[i];
+        else
+            g_lost++;
+    }
+    if (ndisp != g->ndisp)
+        LOG_LIMIT(1, "vulkan: GPU timestamp readback omitted %u incomplete operation samples; submission and pass timestamps are complete\n",
+                  g->ndisp - ndisp);
+    g->ndisp = ndisp;
+    for (u32 i = 0; i < g->used; i++) ts[i] = results[i][1] ? results[i][0] : 0;
     inkypaint_graphics_gpu_time(gp_busy(g, ts));
     if (!profile) return;
 #if defined(SNX_TRACY)
@@ -550,6 +590,11 @@ void vk_gpuprof_frame_done(u32 slot) {
         k->ns += ns;
         k->passes++;
         k->draws += p->draws;
+        if (p->aw && p->ah) {
+            if (p->aw > k->aw) k->aw = p->aw;
+            if (p->ah > k->ah) k->ah = p->ah;
+        } else
+            k->area_unknown++;
         if (p->draws == 1 && (p->vs || p->fs)) {
             u64 h = (p->vs * 0x9E3779B97F4A7C15ull) ^ p->fs;
             for (u32 j = 0; j < GP_PROGS; j++) {
@@ -740,10 +785,11 @@ static void gp_report(void) {
     memset(g_gap_ns, 0, sizeof g_gap_ns);
     memset(g_gaps, 0, sizeof g_gaps);
     for (int i = 0; i < 12 && sorted[i].passes; i++)
-        LOG("vulkan: GPU   %.2f ms a frame: %llu passes, %llu draws, target %llx %ux%u format %u\n",
+        LOG("vulkan: GPU   %.2f ms a frame: %llu passes, %llu draws, target %llx %ux%u format %u "
+            "(scissor bounds up to %ux%u, %llu passes with unknown bounds)\n",
             (double)sorted[i].ns / 1e6 / (double)g_frames, (unsigned long long)sorted[i].passes,
             (unsigned long long)sorted[i].draws, (unsigned long long)sorted[i].gva, sorted[i].w, sorted[i].h,
-            sorted[i].fmt);
+            sorted[i].fmt, sorted[i].aw, sorted[i].ah, (unsigned long long)sorted[i].area_unknown);
     memset(g_key, 0, sizeof g_key);
     /* the dispatches by tag: compute programs by key (vulkan: compute KEY ready), and the renderer's own pipelines by
        their VK_PROF_* */

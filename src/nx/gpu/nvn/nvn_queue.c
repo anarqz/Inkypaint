@@ -24,6 +24,7 @@
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/tracy.h"
 #include <string.h>
 
 u64 nvn_now(void) { return plat_ns() + (u64)__atomic_load_n(&g_nvn.queue.clock, __ATOMIC_RELAXED); }
@@ -229,6 +230,7 @@ int nvn_QueueWaitSync(CPU* c, u64 q, u64 sync) {
 
 /* the recordings go to the GPU thread, their fences promised now */
 void nvn_QueueSubmitCommands(CPU* c, u64 q, i32 n, u64 handles) {
+    SNX_ZONE(z_submit, "nvn queue submit");
     NvnQueue* o = NVN_OBJ(NvnQueue, q);
     (void)c;
     __atomic_add_fetch(&g_nvn.queue.submits, 1, __ATOMIC_RELAXED);
@@ -241,6 +243,8 @@ void nvn_QueueSubmitCommands(CPU* c, u64 q, i32 n, u64 handles) {
 }
 /* signals when the work submitted before it is replayed and done */
 void nvn_QueueFenceSync(CPU* c, u64 q, u64 sync, i32 condition, i32 flags) {
+    SNX_ZONE_V(z_fence, "nvn queue fence", sync);
+    SNX_ZONE_TEXT(z_fence, "condition=%d flags=%d caller=%llx", condition, flags, (unsigned long long)c->x[30]);
     NvnQueue* o = NVN_OBJ(NvnQueue, q);
     (void)c;
     (void)condition;
@@ -252,6 +256,7 @@ void nvn_QueueFenceSync(CPU* c, u64 q, u64 sync, i32 condition, i32 flags) {
    as stuck (a covered window) and isn't waited for until it is found to have shown a present again, as present.c's
    pace does for vi. 0 when the game's deadline came first, else 1 (*waited set when it waited) */
 static int shown_wait(const NvnSync* s, u64 start, i64 left, int* waited) {
+    SNX_ZONE_V(z_display, "nvn display wait", s->shown);
     u32 id = nvn_replay_shown_syncpt();
     u64 now, bound, until;
     i64 wait;
@@ -278,7 +283,11 @@ static int shown_wait(const NvnSync* s, u64 start, i64 left, int* waited) {
    timeout (nanoseconds, ~0 for good). One never fenced has nothing to wait for: the wait fails at once, whatever
    the timeout, as the game's driver answers it */
 static i32 sync_wait(CPU* c, u64 sync, u64 timeout) {
+    SNX_ZONE(z_wait, "nvn sync wait");
     const NvnSync* s = NVN_OBJ(const NvnSync, sync);
+    SNX_ZONE_VALUE(z_wait, (u64)s->syncpt << 32 | s->value);
+    SNX_ZONE_TEXT(z_wait, "sync=%llx caller=%llx shown=%u id=%u value=%u", (unsigned long long)sync,
+                  (unsigned long long)c->x[30], s->shown, s->syncpt, s->value);
     u64 start = nvn_now(), now, ready;
     i64 left = timeout > (u64)INT64_MAX ? -1 : (i64)timeout;
     int waited = 0;
@@ -290,6 +299,7 @@ static i32 sync_wait(CPU* c, u64 sync, u64 timeout) {
         return NVN_SYNC_WAIT_RESULT_FAILED;
     }
     if (s->syncpt && !syncpt_wait(s->syncpt, s->value, 0)) {
+        SNX_ZONE_V(z_fence_wait, "nvn queue fence wait", (u64)s->syncpt << 32 | s->value);
         if (!left || !syncpt_wait(s->syncpt, s->value, left)) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
         waited = 1;
     }
@@ -302,6 +312,7 @@ static i32 sync_wait(CPU* c, u64 sync, u64 timeout) {
     now = nvn_now();
     ready = s->ready;
     if (ready > now) {
+        SNX_ZONE(z_pacing, "nvn pacing wait");
         u64 used = now - start;
         if (left >= 0 && (u64)left - (used < (u64)left ? used : (u64)left) < ready - now) {
             if ((u64)left > used) plat_sleep_ns(left - (i64)used);
@@ -314,6 +325,7 @@ static i32 sync_wait(CPU* c, u64 sync, u64 timeout) {
 }
 /* off the guest core while it waits (nvn_wait_begin); a poll (timeout 0) never waits */
 i32 nvn_SyncWait(CPU* c, u64 sync, u64 timeout) {
+    SNX_ZONE(z_call, "nvn sync wait call");
     i32 r;
     if (!timeout) return sync_wait(c, sync, timeout);
     nvn_wait_begin();
@@ -567,6 +579,7 @@ static void acquire(NvnWindow* o, NvnSync* s, u64 index) {
         fence_at(s, 0, 0, 0, 0);
 }
 i32 nvn_WindowAcquireTexture(CPU* c, u64 w, u64 sync, u64 index) {
+    SNX_ZONE(z_acquire, "nvn window acquire");
     NvnSync none = {0};
     (void)c;
     acquire(NVN_OBJ(NvnWindow, w), sync ? NVN_OBJ(NvnSync, sync) : &none, index);
@@ -575,6 +588,7 @@ i32 nvn_WindowAcquireTexture(CPU* c, u64 w, u64 sync, u64 index) {
 /* as the game's driver does it: the window's acquire fences a sync of the driver's own, which the queue then waits for
    (QueueWaitSync), its later work held back until the texture comes free */
 i32 nvn_QueueAcquireTexture(CPU* c, u64 q, u64 w, u64 index) {
+    SNX_ZONE(z_acquire, "nvn queue acquire");
     NvnSync s = {0};
     (void)c;
     acquire(NVN_OBJ(NvnWindow, w), &s, index);
@@ -610,6 +624,7 @@ static u32 vi_format(u32 format) {
    frame's staging grew by a fresh ring each time one filled, until about a minute into a movie the pictures stopped
    and the game, waiting on them, stopped presenting */
 void nvn_QueuePresentTexture(CPU* c, u64 q, u64 w, i32 index) {
+    SNX_ZONE(z_present, "nvn queue present");
     NvnWindow* o = NVN_OBJ(NvnWindow, w);
     NvnQueue* queue = NVN_OBJ(NvnQueue, q);
     u64 tex = index >= 0 && index < 4 && index < o->count ? o->texture[index] : 0;
@@ -646,6 +661,19 @@ void nvn_QueuePresentTexture(CPU* c, u64 q, u64 w, i32 index) {
     /* the game's pace for the renderer's holds, with interval 0 or fps_limit none, as vi's present_pace gives it */
     p.period_ns = __atomic_load_n(&g_opt_fps, __ATOMIC_RELAXED) == SNX_FPS_GAME ? period : 0;
     p.released_ns = index >= 0 && index < 4 ? host_ns(o->released[index]) : 0;
+    if (g_settings.frames >= 0) {
+        /* The backend polls for exit off-thread. Reserve the last present before enqueueing it so that a guest
+           which submits faster than that poll cannot replace the frame the benchmark requested. */
+        static int reserved;
+        int seen = __atomic_load_n(&reserved, __ATOMIC_RELAXED);
+        for (;;) {
+            int shown_frames = __atomic_load_n(&g_frames, __ATOMIC_RELAXED);
+            int used = seen > shown_frames ? seen : shown_frames;
+            if (used >= g_settings.frames) return;
+            if (__atomic_compare_exchange_n(&reserved, &seen, used + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                break;
+        }
+    }
     value = nvn_replay_present(queue->replay, &p, &shown);
     o->on_display[1] = o->on_display[0];
     o->on_display[0] = paced ? shown : 0;
@@ -671,6 +699,7 @@ void nvn_QueuePresentTexture(CPU* c, u64 q, u64 w, i32 index) {
         o->shown_at[index] = period ? slot : 0;
     }
     __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
+    SNX_FRAME_MARK();
 }
 
 /* ============================================================ window getters: what was set */

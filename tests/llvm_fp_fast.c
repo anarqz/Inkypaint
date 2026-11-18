@@ -200,7 +200,7 @@ int main(void) {
                     fprintf(stderr, "FAIL: %s, %s: no helper call is left\n", g_insns[i].name, g_cases[k].name);
             }
         }
-    /* snx_ir_begin's snx_fp_env is memory(none) but not willreturn: O2 must keep it, or a host thread whose control
+    /* snx_ir_begin's snx_fp_env has an effect on the host environment: O2 must keep it, or a thread whose control
        word drifted (another rounding mode, flush to zero) silently changes the fast paths' results */
     env = probes[0][0] ? named_calls(probes[0][0], "snx_fp_env") : 0;
     llvm_steps_end(&s);

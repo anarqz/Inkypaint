@@ -1157,6 +1157,7 @@ static int hid_traced_dispatch(SvcObj* self, IpcCtx* c) {
     return rc;
 }
 static SvcObj* new_hid(void) { return svcobj_new("nn::hid::IHidServer", hid_traced_dispatch); }
+STATE_FN_TABLE(g_hid_state_fns, STATE_FN("hid", hid_traced_dispatch));
 static SvcObj* new_hid_sys(void) { return nn_hid_IHidSystemServer_new(); }
 static u32 hid_shm(u64 size, const char* name) {
     KShmem* s = kshmem_new(size, name);

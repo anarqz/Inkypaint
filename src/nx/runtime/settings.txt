@@ -141,6 +141,15 @@ setting TV mode
     words Off|On|Auto
     help 1 = TV mode (the console in its dock), 0 = handheld mode (1280x720), 2 = Auto: TV mode while the
     help host is on its charger, handheld mode on its battery. Auto switches while the game runs
+setting TV resolution
+    key tv_resolution
+    int 0 2
+    default 1
+    startup
+    words 1920x1080|Display's|3840x2160
+    help The picture that the game is told the TV shows in TV mode: 0 = 1920x1080; 1 = 3840x2160 where the window's
+    help display's mode is that large, else 1920x1080; 2 = 3840x2160 on any display. One game renders the parts it made
+    help for a 4K TV only when this answer is 3840x2160. A Switch game is told 1920x1080
 setting Fullscreen
     key fullscreen
     int 0 1
@@ -549,6 +558,30 @@ setting Pipeline libraries
     help 1 = where the GPU has graphics pipeline libraries, a new pipeline links parts of its shaders that compile
     help once, and an optimized one is made in the background: a new state of a known shader no longer stalls the
     help game for a compile. 0 = each pipeline compiles its shaders whole
+setting Pipeline background optimization
+    key pipeline_optimize
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = a pipeline linked from shader libraries is optimized in the background. 0 keeps the fast link and avoids
+    help compiling its shaders again; GPU execution can be slower. Draws still wait for every required pipeline
+setting Quick pipelines
+    key quick_pipelines
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help With threaded recording and monolithic pipelines, compile an unoptimized pipeline first for a new draw.
+    help The draw waits for a usable pipeline. An optimized pipeline replaces it after a background compile
+setting Pipeline speculative warming
+    key pipeline_warm
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = large shaders found during preparation are compiled into the driver's cache in the background, before a
+    help draw asks for them. 0 compiles only the pipelines draws or an earlier session's pipeline cache need
 setting Prepare shaders
     key prepare_shaders
     int 0 2
@@ -560,6 +593,14 @@ setting Prepare shaders
     help background, used once all are ready. Before starting = a loading screen waits for them and for the shader cache
     help of earlier sessions. Any key, button or tap starts the game at once and the rest is prepared while you play.
     help Esc twice quits (on Android, back opens the menu)
+setting Startup pipeline seed
+    key startup_pipeline_seed
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = when preparing shaders before starting, use a compatible seed in the game's data folder if its local
+    help shader cache does not yet exist. Use prepare_pipeline_warmup.py to make the seed from local runs
 setting Compress shader cache
     key compress_shader_cache
     int 0 1
@@ -1473,6 +1514,27 @@ setting Shader captures
     words Off|On
     help 1 = saves each new compute shader's data to captures/compute, and each new shader to captures/shaders
     help (snx-shaderc's corpus)
+setting Draw vertex data
+    key diag_draw
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = logs a draw whose vertex stream would make the GPU repeat a loop billions of times, and a draw of more
+    help than a million vertices. An SM86 vertex program repeats its loop as many times as one attribute says, and the
+    help count saturates at 2^31 - 1, so a stream the renderer reads at the wrong address stops the GPU for the
+    help driver's timeout. The log gives the stream, its stride, its format and the words of its first vertex
+# A vertex program that the host's GPU cannot take, left out. Its position reaches the rasterizer as an infinity or a
+# NaN: the console's discards the primitive that such a position describes, and an NVIDIA GPU stops responding on it.
+setting Skip draw program
+    key skip_draw_program
+    text 32
+    default ""
+    help A vertex program, by its hash in hex, whose draws are not recorded. Empty draws them all. One game's particle
+    help program gets an infinity from the hardware's reciprocal of a zero parameter, and 0 times an infinity makes
+    help the position's x and y NaN. The console's rasterizer drops the primitive that a NaN position describes, and
+    help an NVIDIA GPU stops responding on it: no work for 15 s, then the loss of the device. The draw writes depth
+    help only, in the shadows of the particles, so the rest of the pass keeps its picture. This setting stands in
+    help until the translation gives that program the coordinates that the console's rasterizer would drop
 setting Vulkan validation layer
     key vk_validation
     int 0 2
@@ -1619,7 +1681,25 @@ setting IR branch profile
     recompile
     help A file of branch counts, a line each: the branch's address and instruction word in hex, then how many times
     help it was taken and not taken. The recompiler gives LLVM those odds for each branch whose address and word
-    help match. Empty: none. It applies to the next recompile, and to the JIT's next run
+    help match. Empty: select a matching manifested profile in the game's data folder. off disables branch weights.
+    help It applies to the next recompile, and to the JIT's next run
+setting Profile-guided AOT tiers
+    key aot_profile_tiers
+    int 0 1
+    default 0
+    words Off|On
+    recompile
+    help 1 with -O2 and --layout keeps ranked functions at O2 and compiles other functions with LLVM's O1 pipeline.
+setting IR branch counters
+    key ir_branch_counts
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    recompile
+    help 1 = instrument conditional branches in hot functions listed by --layout for profile collection.
+    help The instrumented host ELF module has atomic counters. Use profile_game.py --branch-counts to collect them.
+    help Recompile without counters for performance measurements. No runtime ABI change is needed
 setting GDB JIT symbols
     key gdb_jit
     int 0 1

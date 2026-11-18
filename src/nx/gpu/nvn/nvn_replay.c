@@ -11,6 +11,7 @@
    stream increment gpu.c makes after a GPFIFO job's work). A window present shows the presented texture once the
    work before it is replayed, and its point on the presents' own syncpoint is reached once the display shows it (the
    renderer learns when, renderer.h present_buffer's shown_syncpt) */
+#include "common/utilities/copy.h"
 #include "nx/gpu/nvn/nvn_replay.h"
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/nvn/nvn_copy.h"
@@ -24,14 +25,13 @@
 #include "nx/runtime/clock.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/runtime/platform/tracy.h"
 #include <stdlib.h>
 #include <string.h>
 
 /* What the CPU sees of a submission: a fence's syncpoint increment, or bytes the stream writes (counter reports, event
    writes, an event's add of v to what is there) */
 enum { FX_FENCE, FX_WRITE, FX_ADD };
-
-enum { JOB_SUBMIT, JOB_FENCE, JOB_PRESENT, JOB_DESTROY, JOB_WAIT, JOB_SETTLE };
 
 u32 nvn_replay_queue(void) {
     u32 i;
@@ -188,7 +188,7 @@ static void snapshot(void* ctx, u32 op, u64 payload, u32 size) {
         if (size < sizeof(NvnReplayWait) || s->wait >= s->nwaits) fatal("nvn: invalid sync wait snapshot");
         memcpy(s->data + s->size + sizeof h, &s->waits[s->wait++], sizeof(NvnReplayWait));
     } else if (size)
-        memcpy(s->data + s->size + sizeof h, GP(payload), size);
+        snx_copy_small(s->data + s->size + sizeof h, GP(payload), size);
     nvn_record_relocate((u64)(uintptr_t)(s->data + s->size) - (u64)(uintptr_t)g_mem, payload - sizeof h, op, h.size);
     s->size = end;
 }
@@ -252,13 +252,27 @@ static void effects(NvnReplayQueue* q) {
     }
     st->nfx = 0;
 }
+#if defined(SNX_TRACY)
+/* The next fence's value, including effects not yet handed to the renderer. Evaluated only for an attached trace. */
+static u64 fence_trace_value(const NvnReplayQueue* q) {
+    u32 value = g_renderer->release_value ? g_renderer->release_value(q->syncpt) : syncpt_read(q->syncpt);
+    for (u32 i = 0; i < g_nvn.replay.nfx; i++)
+        if (g_nvn.replay.fx[i].kind == FX_FENCE) value++;
+    return (u64)q->syncpt << 32 | (u32)(value + 1);
+}
+#endif
 static void replay(void* ctx, u32 op, u64 payload, u32 size) {
     NvnReplayQueue* q = ((Replay*)ctx)->q;
     /* the CPU's texel reads and writes take effect when the CPU makes them, not after the submission: a read waited
        for the whole replay (3 ms a submission, 1.7 ms a read) */
     nvn_copy_early();
     switch (op) {
-        case OP_FENCE_SYNC: effect(FX_FENCE, 0, NULL, 0); break;
+        case OP_FENCE_SYNC: {
+            SNX_ZONE_V(z_fence, "nvn recorded fence reached", fence_trace_value(q));
+            SNX_ZONE_TEXT(z_fence, "%llu", (unsigned long long)fence_trace_value(q));
+            effect(FX_FENCE, 0, NULL, 0);
+            break;
+        }
         case OP_REPORT_COUNTER: {
             /* {counter, timestamp}, written in order with the stream, as the 3D engine's reports are (a render enable
                later in the same submission reads it, maxwell/engines.c): samples passed as the renderer counts the
@@ -319,8 +333,25 @@ static int wait_over(const NvnJob* j, u32 op, u64 pc, u32 size, NvnReplayWait* s
 
 /* Replay resumes at an unmet event or captured sync wait. Waiting submissions retain flattened command records;
    direct submissions keep CALL cursors so nested recordings do not repeat earlier draws. */
+static int batch_record(u32 op, u64 payload) {
+    switch (op) {
+        case OP_DRAW: case OP_DRAW_IDX: case OP_BIND_PROGRAM: case OP_BIND_VATTR:
+        case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_UBO: case OP_BIND_SSBO:
+        case OP_PUSH_CONSTANTS: case OP_PRIM_RESTART: case OP_VIEWPORTS: case OP_SCISSOR:
+        case OP_DEPTH_RANGE: case OP_SCISSORS: case OP_DEPTH_RANGES: case OP_VP_SWIZZLE:
+        case OP_STENCIL: case OP_BLEND_COLOR: case OP_POLY_OFFSET: case OP_RAST_DISCARD:
+        case OP_DEPTH_CLAMP: case OP_SAMPLE_MASK: case OP_PATCH_SIZE: case OP_SET_STATE:
+        case OP_LINE_WIDTH: case OP_PROVOKING: case OP_CONSERVATIVE: case OP_BIND_TEX1:
+            return 1;
+        case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
+            return !NVN_OBJ(const NvnPBindHandles, payload)->defer;
+        default: return 0; /* memory access, copies, dispatches, waits, fences and unknown records */
+    }
+}
 static int replay_records(NvnJob* j, NvnReplayQueue* q) {
+    SNX_ZONE(z_replay, "nvn replay records");
     Replay replay_context = {.q = q, .submit_ticks = j->submit_ticks};
+    int batching = g_renderer->draw_batch && g_renderer->draw_batch(-1);
     while (j->handle < j->n) {
         if (!j->depth) {
             j->cursor[0].pc = j->cursor[0].piece = j->handles[j->handle];
@@ -341,12 +372,14 @@ static int replay_records(NvnJob* j, NvnReplayQueue* q) {
             if (op >= OP_COUNT_ || h.size < 8 || (h.size & 7))
                 fatal("nvn: invalid resumed record at %llx: op %u size %u after %u", (unsigned long long)pc, op, h.size,
                       j->cursor[level].previous);
+            if (batching) g_renderer->draw_batch(batch_record(op, pc + 8));
             if (op == OP_WAIT_EVENT || op == OP_WAIT_SYNC) {
                 effects(q);
                 if (!j->waiting && g_renderer->stream_end) g_renderer->stream_end();
                 NvnReplayWait sync;
                 if (!wait_over(j, op, pc, h.size, &sync)) {
                     j->waiting = 1;
+                    if (batching) g_renderer->draw_batch(0);
                     return 0;
                 }
                 __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -386,6 +419,7 @@ static int replay_records(NvnJob* j, NvnReplayQueue* q) {
         }
         j->handle++;
     }
+    if (batching) g_renderer->draw_batch(0);
     return 1;
 }
 /* JOB_SETTLE's look. The GPU thread starts its pass again after any work that ran (gpu.c's run_pass), so it comes
@@ -445,7 +479,12 @@ static int run(void* arg) {
                 return 0;
             }
             break;
-        case JOB_FENCE: stream_incr(q->syncpt); break;
+        case JOB_FENCE: {
+            SNX_ZONE_V(z_fence, "nvn queue fence reached", fence_trace_value(q));
+            SNX_ZONE_TEXT(z_fence, "%llu", (unsigned long long)fence_trace_value(q));
+            stream_incr(q->syncpt);
+            break;
+        }
         case JOB_SETTLE:
             if (!settled()) return 0;
             stream_incr(g_nvn.replay.settled);
@@ -490,6 +529,13 @@ static int run(void* arg) {
     pm_unlock(&g_nvn.replay.lock);
     return 1;
 }
+int nvn_replay_run(void* arg) { return run(arg); }
+u32 nvn_replay_job_slot(const void* arg) {
+    uintptr_t at = (uintptr_t)arg, base = (uintptr_t)g_nvn.replay.jobs;
+    if (at < base || at - base >= sizeof g_nvn.replay.jobs || (at - base) % sizeof(NvnJob)) return NVN_JOBS;
+    return (u32)((at - base) / sizeof(NvnJob));
+}
+void* nvn_replay_job_arg(u32 slot) { return slot < NVN_JOBS ? &g_nvn.replay.jobs[slot] : NULL; }
 
 /* work for the GPU thread, from the pool (under g_nvn.replay.lock): non-zero before the lock is let go, as its queue
    is 1 up */
@@ -535,7 +581,7 @@ void nvn_replay_submit(u32 queue, u32 n, u64 handles, u64* ready, u32* shown) {
     }
     free(p.waits);
     j->serial = __atomic_add_fetch(&g_nvn.replay.submitted, 1, __ATOMIC_RELEASE);
-    gpu_call_poll(run, j, queue - 1);
+    gpu_call_poll(nvn_replay_run, j, queue - 1);
     pm_unlock(&g_nvn.replay.lock);
     *ready = p.ready;
     *shown = p.shown;
@@ -547,7 +593,7 @@ void nvn_replay_wait(u32 queue, const NvnSync* s) {
     pm_lock(&g_nvn.replay.lock);
     NvnJob* j = job(queue, JOB_WAIT, 0);
     j->wait = (NvnReplayWait){s->syncpt, s->value};
-    gpu_call_poll(run, j, queue - 1);
+    gpu_call_poll(nvn_replay_run, j, queue - 1);
     pm_unlock(&g_nvn.replay.lock);
 }
 void nvn_replay_fence(u32 queue, u64 sync, u64 ready, u32 shown) {
@@ -558,14 +604,14 @@ void nvn_replay_fence(u32 queue, u64 sync, u64 ready, u32 shown) {
     s->ready = ready;
     s->shown = shown;
     __atomic_store_n(&s->fenced, 1, __ATOMIC_RELEASE);
-    gpu_call_poll(run, job(queue, JOB_FENCE, 0), queue - 1);
+    gpu_call_poll(nvn_replay_run, job(queue, JOB_FENCE, 0), queue - 1);
     pm_unlock(&g_nvn.replay.lock);
 }
 void nvn_replay_queue_free(u32 queue) {
     u32 id = nvn_replay_syncpt(queue), value;
     pm_lock(&g_nvn.replay.lock);
     value = syncpt_promise(id, 1);
-    gpu_call_poll(run, job(queue, JOB_DESTROY, 0), queue - 1);
+    gpu_call_poll(nvn_replay_run, job(queue, JOB_DESTROY, 0), queue - 1);
     pm_unlock(&g_nvn.replay.lock);
     syncpt_wait(id, value, -1);
     pm_lock(&g_nvn.replay.lock);
@@ -577,7 +623,7 @@ void nvn_replay_finish(u32 queue) {
     u32 id = nvn_replay_syncpt(queue), value;
     pm_lock(&g_nvn.replay.lock);
     value = syncpt_promise(id, 1);
-    gpu_call_poll(run, job(queue, JOB_FENCE, 0), queue - 1);
+    gpu_call_poll(nvn_replay_run, job(queue, JOB_FENCE, 0), queue - 1);
     pm_unlock(&g_nvn.replay.lock);
     syncpt_wait(id, value, -1);
 }
@@ -597,7 +643,7 @@ void nvn_replay_finish_all(void) {
     if (!st->settled) st->settled = syncpt_alloc();
     id = st->settled;
     value = syncpt_promise(id, 1);
-    gpu_call_poll(run, job(NVN_QUEUES + 1, JOB_SETTLE, 0), NVN_QUEUES);
+    gpu_call_poll(nvn_replay_run, job(NVN_QUEUES + 1, JOB_SETTLE, 0), NVN_QUEUES);
     pm_unlock(&st->lock);
     syncpt_wait(id, value, -1);
 }
@@ -609,7 +655,7 @@ u32 nvn_replay_present(u32 queue, const NvnReplayPresent* p, u32* shown) {
     j->present_order = ++g_nvn.replay.present_submitted;
     value = syncpt_promise(nvn_replay_syncpt(queue), 1);
     *shown = syncpt_promise(g_nvn.replay.shown, 1); /* the presents reach the display in the order queued here */
-    gpu_call_poll(run, j, queue - 1);
+    gpu_call_poll(nvn_replay_run, j, queue - 1);
     pm_unlock(&g_nvn.replay.lock);
     return value;
 }

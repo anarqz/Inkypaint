@@ -5,6 +5,7 @@
    then the frontend's loop at the display's rate until the run ends, saving what outlives it */
 #include "nx/runtime/driver/driver.h"
 #include "nx/runtime/main.h"
+#include "nx/runtime/profile.h"
 #include "nx/loader/platform.h"
 #include "nx/runtime/maintenance.h"
 #include "nx/runtime/inkypaint_display.h"
@@ -17,6 +18,7 @@
 #include "nx/runtime/inkypaint_ui.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
 #include "common/cpu/recompiler/llvm/ir.h"
+#include "common/utilities/bits.h"
 #include "common/utilities/build_info.h"
 #include "common/utilities/cli.h"
 #include "common/utilities/endian.h"
@@ -866,6 +868,7 @@ static void frontend_loop(void) {
             __atomic_load_n(&g_frames, __ATOMIC_RELAXED));
     LOG("Exit.\n");
     snx_tracy_shutdown();
+    snx_runtime_profile_write();
     plat_exit_now(0);
 }
 
@@ -894,6 +897,8 @@ static void prepare_wait(const char* title) {
     if (g_settings.prepare_shaders != 2 || !g_renderer->prepare) return;
     g_renderer->prepare(&p);
     if (p.done) { /* nothing to make (shaders are recorded, or the renderer makes none) */
+        LOG("prepare: 0 ms before the game started (%u shaders translated from its files, %u of %u pipelines of "
+            "earlier runs made)\n", p.shipped, p.pipes_made, p.pipes);
         unattended_start();
         return;
     }
@@ -1282,7 +1287,16 @@ int snx_main(int argc, char** argv) {
     snx_ir_volatile_memory(g_settings.volatile_load_stores);
     snx_ir_abi_contract(g_settings.abi_contract);
     snx_ir_diagnostics(g_settings.ir_stats, g_settings.ir_dump_pc);
-    snx_ir_branch_profile(g_settings.ir_branch_profile);
+    SnxU64 profile_modules = SNX_FNV_BASIS;
+    for (u32 i = 0; !g_arm_mod && i < g_mod->nmods; ++i) {
+        const SnxModInfo* profile_mod = &g_mod->mods[i];
+        profile_modules = snx_ir_profile_module(profile_modules, profile_mod->name, profile_mod->build_id,
+                                                profile_mod->base);
+    }
+    snx_ir_profile_select(g_settings.ir_branch_profile, g_addondir[0] ? g_addondir : g_datadir,
+                          g_arm_mod ? 0 : profile_modules);
+    SnxU64 profile_digest = snx_ir_profile_digest();
+    if (profile_digest) LOG("guest branch profile: %016llx\n", (unsigned long long)profile_digest);
 
     fs_init(keys, title_keys); /* the npdm is read through it, and mem_init's layout comes before */
     npdm_layout(); /* the address space type's layout and the larger heap, before mem_init sizes its blocks in it */

@@ -1276,6 +1276,7 @@ int main(void) {
 
     /* a first run: no file, records written as shaders and pipelines are made */
     open_file(&pf, "key one", 0xA0, 0, loaded);
+    CHECK(pf_matches(PATH, "key one") && !pf_matches(PATH, "key two"));
     CHECK(loaded[0] == 0 && loaded[1] == 0 && got.nsh == 0 && pf.f);
     header = file_size();
     CHECK(header > 16 && header % 8 == 0);

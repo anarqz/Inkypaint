@@ -2688,8 +2688,10 @@ int main(int argc, char** argv) {
 #endif
     /* source= an extracted game's folder, outside the data folder: its ExeFS and RomFS read where they are, read-only;
        one that is not there is said to be a folder, with the settings that name it */
-    if (argc == 4 && (!strcmp(argv[3], "folder-source") || !strcmp(argv[3], "folder-gone"))) {
+    if (argc == 4 && (!strcmp(argv[3], "folder-source") || !strcmp(argv[3], "folder-gone") ||
+                      !strcmp(argv[3], "folder-local-exefs"))) {
         int gone = !strcmp(argv[3], "folder-gone");
+        int local = !strcmp(argv[3], "folder-local-exefs");
         char *source, *ini = snx_absolute(ini_file()), *said = NULL;
         u64 size = 0;
         u8* bytes;
@@ -2699,6 +2701,10 @@ int main(int argc, char** argv) {
         CHECK(!snx_write_file("Extracted game/exefs/main", "main", 4) &&
               !snx_write_file("Extracted game/romfs/asset.bin", "romfs test", 10) &&
               !snx_write_file("Extracted game/romfs/sub/deep.bin", "deep", 4));
+        if (local) {
+            CHECK(!snx_mkdirs("folder-data/Game_data/exefs"));
+            CHECK(!snx_write_file("folder-data/Game_data/exefs/main", "local", 5));
+        }
         source = snx_absolute(gone ? "Moved game" : "Extracted game");
         CHECK(source && ini && strlen(source) < sizeof g_settings.game_dump);
         strcpy(g_settings.game_dump, source);
@@ -2712,7 +2718,7 @@ int main(int argc, char** argv) {
             CHECK(!strcmp(test_fs_text, said) && fs_read_file("romfs/asset.bin", &size) == NULL);
         } else {
             bytes = fs_read_file("exefs/main", &size);
-            CHECK(bytes && size == 4 && !memcmp(bytes, "main", 4));
+            CHECK(bytes && size == (local ? 5u : 4u) && !memcmp(bytes, local ? "local" : "main", size));
             free(bytes);
             bytes = fs_read_file("romfs/sub/deep.bin", &size);
             CHECK(bytes && size == 4 && !memcmp(bytes, "deep", 4));

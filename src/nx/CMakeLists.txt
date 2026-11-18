@@ -34,6 +34,7 @@ function(snx_component name)
 endfunction()
 
 snx_component(core runtime/main.c runtime/maintenance.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/hints.c runtime/clock.c runtime/pause.c runtime/state.c runtime/state_fns.c runtime/state_file.c runtime/crash.c runtime/options.c runtime/deprecated_env.c
+              runtime/profile.c
               runtime/startup.c runtime/gdbstub.c runtime/present.c runtime/guest_jit.c runtime/guest_stats.c
               runtime/cheats.c runtime/nce/nce.c runtime/nce/nce_host.c runtime/nce/nce_net.c runtime/inkypaint_display.c runtime/inkypaint_mouselook.c runtime/inkypaint_presence.c runtime/inkypaint_teamlight.c runtime/inkypaint_launcher.c runtime/inkypaint_graphics.c runtime/inkypaint_heapscale.c runtime/inkypaint_framerate.c runtime/inkypaint_calltrace.c runtime/inkypaint_ui.c)
 target_link_libraries(snx_core PRIVATE snx_driver snx_lz4 snx_zstd snx_build_info)
@@ -154,7 +155,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/vk_extension_bans.cmake")
 snx_component(vk gpu/vk/renderer.c gpu/vk/device.c gpu/vk/descriptors.c gpu/vk/descriptor_heaps.c gpu/vk/descriptor_objects.c gpu/vk/cmd.c gpu/vk/record.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/texture.c
                  gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/writelog.c gpu/vk/mirror.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/xfb.c gpu/vk/display.c gpu/vk/compute.c
                  gpu/vk/pending_pages.c gpu/vk/checkpoints.c gpu/vk/image_out.c gpu/vk/depth_pack.c gpu/vk/upscale.c gpu/vk/memory.c gpu/vk/resource_stats.c gpu/vk/renderdoc.c gpu/vk/rtdump.c gpu/vk/astc.c gpu/vk/bc7_cache.c gpu/texture/astc_cpu.c gpu/texture/bc7_encode_cpu.cpp gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/msaa.c gpu/vk/ui.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp gpu/vk/gpuprof.c gpu/vk/uma.c
-                 gpu/vk/ftz_probe.c gpu/vk/vertex_input.c gpu/vk/pipeline_parts.c gpu/vk/extension_bans.c
+                 gpu/vk/ftz_probe.c gpu/vk/vertex_input.c gpu/vk/pipeline_parts.c gpu/vk/extension_bans.c gpu/vk/memstamp.c
                  "${PROJECT_BINARY_DIR}/generated/vk_extension_bans_text.c"
                  gpu/vk/draw_texture.c gpu/vk/draw_texture_shader.c gpu/vk/tess_passthrough.c gpu/vk/varying_geometry.c gpu/vk/present_quad.c gpu/vk/capture.c gpu/vk/depth_shadow.c
                  "${volk_SOURCE_DIR}/volk.c")
@@ -235,6 +236,7 @@ if(SNX_IOS_AOT_ONLY)
             "$<TARGET_BUNDLE_DIR:scarletnx>/Frameworks/InkypaintGame.framework" VERBATIM)
 endif()
 list(TRANSFORM components PREPEND snx_)
+include("${PROJECT_SOURCE_DIR}/cmake/runtime_pgo.cmake")
 add_library(scarletnx-nx STATIC)
 set_target_properties(scarletnx-nx PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(scarletnx-nx PUBLIC snx_nx_flags ${components} snx_driver)
@@ -429,6 +431,43 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
         target_link_libraries(snx-test-vulkan PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,snx_jemalloc>")
     endif()
     add_test(NAME vulkan_headless COMMAND snx-test-vulkan -H)
+    add_test(NAME vulkan_uniform_batch COMMAND snx-test-vulkan -H --vk_descriptors_mode=0 --vk_record=1)
+    set_tests_properties(vulkan_uniform_batch PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_UNIFORM_BATCH_ONLY=1;SNX_UNIFORM_BATCH=1;SNX_SUBMIT_NS=1000000000"
+        PASS_REGULAR_EXPRESSION "PASS uniform draw batching"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_uniform_batch_splits COMMAND snx-test-vulkan -H --vk_descriptors_mode=0 --vk_record=1)
+    set_tests_properties(vulkan_uniform_batch_splits PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_UNIFORM_BATCH_ONLY=1;SNX_UNIFORM_BATCH=1;SNX_SUBMIT_NS=1;SNX_TEST_UNIFORM_FALLBACK=1"
+        PASS_REGULAR_EXPRESSION "PASS uniform draw batching"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_descriptor_pass_batch COMMAND snx-test-vulkan -H
+        --vk_record=1 --pass_hoist=1 --vk_descriptors_mode=0)
+    add_test(NAME vulkan_descriptor_pass_batch_control COMMAND snx-test-vulkan -H
+        --vk_record=1 --pass_hoist=1 --vk_descriptors_mode=0)
+    set_tests_properties(vulkan_descriptor_pass_batch PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_DESCRIPTOR_PASS_BATCH_ONLY=1;SNX_PASS_SET_BATCH=1"
+        PASS_REGULAR_EXPRESSION "PASS descriptor pass batching"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    set_tests_properties(vulkan_descriptor_pass_batch_control PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_DESCRIPTOR_PASS_BATCH_ONLY=1;SNX_PASS_SET_BATCH=0"
+        PASS_REGULAR_EXPRESSION "PASS descriptor pass batching"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_headless_no_pipeline_background COMMAND snx-test-vulkan -H
+        --pipeline_libraries=1 --pipeline_warm=0 --pipeline_optimize=0 --vk_descriptors_mode=0)
+    add_test(NAME vulkan_pipeline_background_direct COMMAND snx-test-vulkan -H
+        --pipeline_libraries=1 --pipeline_warm=0 --pipeline_optimize=0 --vk_descriptors_mode=0 --vk_record=0)
+    add_test(NAME vulkan_pipeline_background_buffers COMMAND snx-test-vulkan -H
+        --pipeline_libraries=1 --pipeline_warm=0 --pipeline_optimize=0 --vk_descriptors_mode=1)
+    set_tests_properties(vulkan_headless_no_pipeline_background vulkan_pipeline_background_direct
+        vulkan_pipeline_background_buffers PROPERTIES TIMEOUT 120
+        ENVIRONMENT "SNX_TEST_PIPELINE_BACKGROUND_ONLY=1" SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "PASS headless Vulkan pipeline background controls"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_rt_watch COMMAND snx-test-vulkan -H)
+    set_tests_properties(vulkan_rt_watch PROPERTIES TIMEOUT 30 ENVIRONMENT "SNX_TEST_RT_WATCH_ONLY=1"
+        PASS_REGULAR_EXPRESSION "PASS headless Vulkan render-target watches"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_index_restart COMMAND snx-test-vulkan -H)
     set_tests_properties(vulkan_index_restart PROPERTIES TIMEOUT 120 ENVIRONMENT "SNX_TEST_INDEX_RESTART=1"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
@@ -447,6 +486,14 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     # 120 as its variants: the aarch64 runner's lavapipe takes 55 to 58 s for it
     set_tests_properties(vulkan_headless PROPERTIES TIMEOUT 120
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_samples COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_samples PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_SAMPLES_ONLY=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    add_test(NAME vulkan_output_scale COMMAND snx-test-vulkan -H --vk_validation=1)
+    set_tests_properties(vulkan_output_scale PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_OUTPUT_SCALE_ONLY=1;SNX_VK_OUTPUT_1080P=1"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     add_test(NAME vulkan_linear_readback COMMAND snx-test-vulkan -H --memory_traps=2)
     set_tests_properties(vulkan_linear_readback PROPERTIES TIMEOUT 60
         ENVIRONMENT "SNX_TEST_LINEAR_READBACK_ONLY=1"
@@ -463,6 +510,14 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     add_test(NAME vulkan_storage_buffer_keep COMMAND snx-test-vulkan -H --vk_memory=1)
     set_tests_properties(vulkan_storage_buffer_keep PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_BUFFER_KEEP_ONLY=1"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    foreach(record IN ITEMS 0 1)
+        add_test(NAME vulkan_storage_partial_keep_${record} COMMAND snx-test-vulkan -H --vk_memory=1 --vk_record=${record})
+        set_tests_properties(vulkan_storage_partial_keep_${record} PROPERTIES TIMEOUT 60
+            ENVIRONMENT "SNX_TEST_BUFFER_KEEP_ONLY=1;SNX_GFX_PARTIAL_KEEP=1"
+            PASS_REGULAR_EXPRESSION "PASS partial storage handoff"
+            SKIP_REGULAR_EXPRESSION "SKIP partial storage handoff"
+            FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    endforeach()
     # the budget's trim alone (tests/vulkan_trim.inc): a trim that wants more than everything held would take what the
     # other checks hold
     add_test(NAME vulkan_trim COMMAND snx-test-vulkan -H)

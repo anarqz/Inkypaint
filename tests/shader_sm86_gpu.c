@@ -313,6 +313,45 @@ static void float_program(Prog* p) {
     for (u32 k = 20; k < 26; k++) store(p, k, 28 + (k - 20) + (k == 25)); /* R28-R32, then R34 */
     epilogue(p);
 }
+
+/* Chained FTZ values and false/true predicates, including a destination that is also a source. The two halves
+   of the workgroup select opposite writes. No subnormal cases are exempted from the reference comparison. */
+static void ftz_predicated_program(Prog* p) {
+    p->outputs = p->approx_from = 4;
+    prologue(p);
+    emit(p, rr(0x002, 8, 255, 4));
+    for (u32 i = 0; i < 8; i++) {
+        Sm86Word w = ri(0x020, 8, 8, 0x3f000000, 255); /* FMUL.FTZ R8, R8, 0.5 */
+        f(&w, 80, 1, 1);
+        f(&w, 84, 3, 4);
+        emit(p, w);
+    }
+    Sm86Word w = ri(0x00c, 0, 2, 16, 255); /* ISETP.LT.U32.AND P0, PT, R2, 16, PT */
+    f(&w, 76, 3, 1);
+    f(&w, 81, 3, 0);
+    f(&w, 84, 3, 7);
+    f(&w, 87, 4, 7);
+    f(&w, 68, 4, 7);
+    emit(p, w);
+    emit(p, rr(0x002, 9, 255, 4));
+    w = ri(0x020, 9, 9, 0x40000000, 255); /* @P0 FMUL.FTZ R9, R9, 2 */
+    f(&w, 12, 3, 0);
+    f(&w, 80, 1, 1);
+    f(&w, 84, 3, 4);
+    emit(p, w);
+    emit(p, rr(0x002, 10, 255, 5));
+    w = rr(0x002, 10, 255, 4); /* @!P0 MOV R10, R4 */
+    f(&w, 12, 3, 0);
+    f(&w, 15, 1, 1);
+    emit(p, w);
+    emit(p, ri(0x002, 11, 255, 0x00400000, 255));
+    w = ri(0x020, 11, 11, 0x40000000, 255); /* FTZ must flush the newly written subnormal input */
+    f(&w, 80, 1, 1);
+    f(&w, 84, 3, 4);
+    emit(p, w);
+    for (u32 k = 0; k < p->outputs; k++) store(p, k, 8 + k);
+    epilogue(p);
+}
 /* control flow: a loop that BRA closes, a BSSY and BSYNC around an if, CS2R, shared memory through STS and LDS with
    a scaled offset, and an EXIT that some invocations take */
 static void flow_program(Prog* p) {
@@ -510,8 +549,9 @@ typedef struct {
     int float16;   /* shaderFloat16, enabled */
     int mixed_dot; /* VK_VALVE_shader_mixed_float_dot_product's Float16AccFloat32, enabled */
     int warp32;    /* compute pipelines can require subgroups of 32, whole, as vk/compute.c's do (enabled) */
-    int coop; /* VK_KHR_cooperative_matrix's 16x16x16 f16 product into f32 in subgroup scope, with the Vulkan memory
+    int coop; /* VK_KHR_cooperative_matrix's f16 product into f32 in subgroup scope, with the Vulkan memory
                  model, enabled: the device's maxComputeSharedMemorySize, for g_shader_hmma_coop, else 0 */
+    u32 coop_shapes; /* bit 0: 16x8x16; bit 1: 16x16x16, f16 inputs and f32 accumulators */
     int float_add; /* VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd, enabled (g_shader_float_atomic_add) */
 } Gpu;
 /* the subgroups of a device's compute stage: their size where they have shuffles, else 0, and *quad whether they
@@ -539,13 +579,14 @@ static int coop_shape(VkPhysicalDevice phys) {
     for (u32 i = 0; i < n; i++)
         props[i] = (VkCooperativeMatrixPropertiesKHR){.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
     if (vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &n, props) < 0) return 0;
+    u32 shapes = 0;
     for (u32 i = 0; i < n; i++)
-        if (props[i].MSize == 16 && props[i].NSize == 16 && props[i].KSize == 16 &&
+        if (props[i].MSize == 16 && (props[i].NSize == 8 || props[i].NSize == 16) && props[i].KSize == 16 &&
             props[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR && props[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
             props[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && props[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
             !props[i].saturatingAccumulation && props[i].scope == VK_SCOPE_SUBGROUP_KHR)
-            return 1;
-    return 0;
+            shapes |= props[i].NSize == 8 ? 1u : 2u;
+    return (int)shapes;
 }
 static int has_device_extension(VkPhysicalDevice phys, const char* name) {
     u32 n = 0;
@@ -635,8 +676,9 @@ static int gpu_open(Gpu* g, int warp) {
     g->float16 = v12q.shaderFloat16 != 0;
     g->mixed_dot = has_mixed && mixq.shaderMixedFloatDotProductFloat16AccFloat32 && g->float16;
     g->float_add = has_float_add && addq.shaderBufferFloat32AtomicAdd;
+    g->coop_shapes = has_coop ? (u32)coop_shape(g->phys) : 0;
     g->coop = has_coop && coopq.cooperativeMatrix && g->float16 && v12q.vulkanMemoryModel &&
-                      v12q.vulkanMemoryModelDeviceScope && g->warp32 && coop_shape(g->phys)
+                      v12q.vulkanMemoryModelDeviceScope && g->warp32 && g->coop_shapes
                   ? (int)pp2.properties.limits.maxComputeSharedMemorySize
                   : 0;
     VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE mix = {
@@ -1307,12 +1349,14 @@ static int run_tensor_with(Gpu* g, u32 local, int warp32, int quad, int mixed, i
     si.shared_size = 2048;
     size_t words = 0;
     int quad_was = g_shader_quad_compute, mixed_was = g_shader_mixed_dot, f16_was = g_shader_float16,
-        coop_was = g_shader_hmma_coop;
+        coop_was = g_shader_hmma_coop, cols_was = g_shader_hmma_coop_cols;
     g_shader_quad_compute = quad, g_shader_mixed_dot = mixed, g_shader_float16 = g->float16;
     g_shader_hmma_coop = coop ? g->coop : 0;
+    g_shader_hmma_coop_cols = coop == 8 ? 8 : 16;
     u32* spv = sm86_to_spirv(p.code, p.n * 16, ST_CS, NULL, &si, &words);
     g_shader_quad_compute = quad_was, g_shader_mixed_dot = mixed_was, g_shader_float16 = f16_was;
     g_shader_hmma_coop = coop_was;
+    g_shader_hmma_coop_cols = cols_was;
     const char* how = exact ? "exact" : "rounded";
     if (!spv) {
         fprintf(stderr, "tensor: not translated: %s\n", si.first_unsupported);
@@ -1372,9 +1416,13 @@ static int run_tensor(void) {
                 ok &= run_tensor_with(&g, run ? 64 : 32, run == 2, !fallback && g.quad, !fallback && g.mixed_dot, 0,
                                       exact);
         }
-    for (u32 run = 0; run < 2 && g.coop; run++)
-        for (int exact = 1; exact >= 0; exact--)
-            ok &= run_tensor_with(&g, run ? 64 : 32, 1, g.quad, g.mixed_dot, 1, exact);
+    for (u32 shape = 0; shape < 2 && g.coop; shape++)
+        if (g.coop_shapes & (1u << shape))
+            for (u32 run = 0; run < 2; run++)
+                for (int exact = 1; exact >= 0; exact--) {
+                    printf("tensor cooperative columns: %u\n", shape ? 16u : 8u);
+                    ok &= run_tensor_with(&g, run ? 64 : 32, 1, g.quad, g.mixed_dot, shape ? 16 : 8, exact);
+                }
     vkDestroyDevice(g.device, NULL);
     vkDestroyInstance(g.instance, NULL);
     return ok;
@@ -1539,6 +1587,7 @@ int main(void) {
     printf("device: %s\n", g.name);
     int ok = run_program(&g, "integer", integer_program);
     ok &= run_program(&g, "float", float_program);
+    ok &= run_program(&g, "ftz-predicated", ftz_predicated_program);
     ok &= run_program(&g, "flow", flow_program);
     ok &= run_program(&g, "wide", wide_program);
     ok &= run_program(&g, "stores", stores_program);

@@ -406,8 +406,11 @@ static void test_inline_updates(void) {
     check(nvn_draw_record(&d, OP_DRAW_IDX, DRAW, sizeof r), "first indexed draw accepted");
     check(!memcmp(&d.ds.inl, &expected, sizeof expected), "first draw copies all initial inline blocks and parameters");
     u64 gen = d.ds.gen[DS_INLINE];
+    __typeof__(d.ds.inline_gen) inline_gen = d.ds.inline_gen;
+    check(inline_gen.root != 0, "initial zero-filled root tables have an owner-specific generation");
     check(nvn_draw_record(&d, OP_DRAW_IDX, DRAW, sizeof r), "repeated indexed draw accepted");
     check(d.ds.gen[DS_INLINE] == gen, "equal draw parameters keep the inline generation");
+    check(!memcmp(&d.ds.inline_gen, &inline_gen, sizeof inline_gen), "equal draws keep every uniform generation");
 
     static const i32 stages[] = {NVN_SHADER_STAGE_VERTEX, NVN_SHADER_STAGE_FRAGMENT};
     static const u32 gfx[] = {0, 4};
@@ -426,6 +429,12 @@ static void test_inline_updates(void) {
     check(nvn_draw_record(&d, OP_DRAW_IDX, DRAW, sizeof r), "draw after sparse bindings accepted");
     check(!memcmp(&d.ds.inl, &expected, sizeof expected), "sparse bindings preserve every unchanged inline byte");
     check(d.ds.gen[DS_INLINE] != gen, "sparse bindings change the inline generation");
+    for (u32 s = 0; s < DS_GFX_STAGES; s++)
+        for (u32 bank = 0; bank < 2; bank++)
+            check((d.ds.inline_gen.bank[s][bank] != inline_gen.bank[s][bank]) == (s == 0 || s == 4),
+                  "sparse bindings invalidate only their stages' banks");
+    check(d.ds.inline_gen.root == inline_gen.root, "sparse bank writes preserve the root table generation");
+    inline_gen = d.ds.inline_gen;
     gen = d.ds.gen[DS_INLINE];
 
     NvnPBindTex1 t = {.stage = NVN_SHADER_STAGE_FRAGMENT, .slot = 31, .h = 0xdeadbeef};
@@ -436,6 +445,7 @@ static void test_inline_updates(void) {
     nvn_draw_record(&d, OP_BIND_TEX1, SSBO, sizeof t);
     check(nvn_draw_record(&d, OP_DRAW_IDX, DRAW, sizeof r), "draw after reverted handle accepted");
     check(d.ds.gen[DS_INLINE] == gen, "a reverted handle keeps the inline generation");
+    check(!memcmp(&d.ds.inline_gen, &inline_gen, sizeof inline_gen), "reverted writes keep every uniform generation");
     check(!memcmp(&d.ds.inl, &expected, sizeof expected), "a reverted handle preserves every inline byte");
 
     t.stage = NVN_SHADER_STAGE_COMPUTE;
@@ -444,6 +454,7 @@ static void test_inline_updates(void) {
     nvn_draw_record(&d, OP_BIND_TEX1, SSBO, sizeof t);
     check(nvn_draw_record(&d, OP_DRAW_IDX, DRAW, sizeof r), "draw after compute handle accepted");
     check(d.ds.gen[DS_INLINE] == gen, "a compute handle keeps the graphics inline generation");
+    check(!memcmp(&d.ds.inline_gen, &inline_gen, sizeof inline_gen), "compute writes preserve graphics bank uploads");
     check(snx_ld_le64(d.dx.bank2 + 0x20 + 8 * 31) == t.h, "the compute handle reaches its own bank");
 
     r.base_vertex = 19;
@@ -456,6 +467,28 @@ static void test_inline_updates(void) {
     check(nvn_draw_record(&d, OP_DRAW_IDX, DRAW, sizeof r), "changed draw parameters accepted");
     check(!memcmp(&d.ds.inl, &expected, sizeof expected), "changed parameters preserve all bound handles and storage");
     check(d.ds.gen[DS_INLINE] != gen, "changed draw parameters change the inline generation");
+    for (u32 s = 0; s < DS_GFX_STAGES; s++) {
+        check(d.ds.inline_gen.bank[s][0] != inline_gen.bank[s][0], "draw parameters invalidate their bank 0");
+        check(d.ds.inline_gen.bank[s][1] == inline_gen.bank[s][1], "draw parameters preserve bank 2 uploads");
+    }
+    check(d.ds.inline_gen.root == inline_gen.root, "draw parameters preserve root table uploads");
+    inline_gen = d.ds.inline_gen;
+    struct { NvnPPush header; u32 value; } push = {{0, 2, 12, 0}, 0x3f800000};
+    memcpy(GP(SSBO), &push, sizeof push);
+    check(nvn_draw_record(&d, OP_PUSH_CONSTANTS, SSBO, sizeof push), "root table update accepted");
+    check(nvn_draw_record(&d, OP_DRAW_IDX, DRAW, sizeof r), "draw after root table update accepted");
+    snx_st_le32(expected.root + 2 * NVN_ROOT_WORDS * 4 + 12, push.value);
+    check(!memcmp(&d.ds.inl, &expected, sizeof expected), "root updates preserve all other uniform bytes");
+    check(d.ds.inline_gen.root != inline_gen.root, "root updates invalidate the root upload");
+    check(!memcmp(d.ds.inline_gen.bank, inline_gen.bank, sizeof inline_gen.bank),
+          "root updates preserve every stage's bank upload");
+    inline_gen = d.ds.inline_gen;
+    check(nvn_draw_record(&d, OP_PUSH_CONSTANTS, SSBO, sizeof push), "equal root table update accepted");
+    check(nvn_draw_record(&d, OP_DRAW_IDX, DRAW, sizeof r), "draw after equal root table update accepted");
+    check(!memcmp(&d.ds.inline_gen, &inline_gen, sizeof inline_gen), "equal root writes preserve cached uploads");
+    memset(&d, 0, sizeof d);
+    nvn_draw_init(&d, 0);
+    check(d.ds.inline_gen.root != inline_gen.root, "reused owner storage cannot reuse an old root upload");
 }
 
 /* CPU front-end cost only. These records use no Vulkan driver or game data. Each workload varies one draw parameter
