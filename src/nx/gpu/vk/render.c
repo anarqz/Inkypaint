@@ -93,9 +93,35 @@ static float rp_scf(float v) { return v * g_rp_scale; }
 
 u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads, g_vk_hoisted;
 
+/* [Debug] diag_draw=1: a pass far larger than the screen, where a small draw can still fill millions of pixels. Each
+   distinct shape is named once, with the pass of the run it first appeared at: a shape that appears early is a target
+   the game asks for, and one that appears only at a stall is not */
+static void diag_big_pass(void) {
+    static struct {
+        u32 w, h, n, fmt;
+    } seen[8];
+    static u32 nseen;
+    u32 fmt, i;
+    if (!g_settings.draw_vertex_data || nseen >= 8) return;
+    if ((u64)g_rp.ext.width * g_rp.ext.height < 2000000u) return;
+    fmt = g_rp.n && g_rp.rt[0] ? (u32)g_rp.rt[0]->f.vk : 0;
+    for (i = 0; i < nseen; i++)
+        if (seen[i].w == g_rp.ext.width && seen[i].h == g_rp.ext.height && seen[i].n == g_rp.n && seen[i].fmt == fmt)
+            return;
+    seen[nseen].w = g_rp.ext.width;
+    seen[nseen].h = g_rp.ext.height;
+    seen[nseen].n = g_rp.n;
+    seen[nseen].fmt = fmt;
+    ++nseen;
+    WARN("vulkan: diag_draw: a pass of %ux%u, %u color targets (format %d, %s), %u layers, %llu passes into the run\n",
+         g_rp.ext.width, g_rp.ext.height, g_rp.n, (int)fmt,
+         g_rp.n && g_rp.rt[0] && g_rp.rt[0]->msaa ? "multisampled" : "single sample", g_rp.layers,
+         (unsigned long long)g_vk_passes);
+}
 /* the open pass begun, for a command recorded in it */
 static void rp_record(void) {
     if (!g_rp.open || g_rp.begun) return;
+    diag_big_pass();
     VkCommandBuffer cb = vk_cmd();
     vk_rec_pass_open(); /* its commands are held back, so vk_render_hoist can put a command in front of it */
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -4336,6 +4362,77 @@ static int uniform_queue(const DsState* ds, const DrawCall* dc, const DrawOwner*
     return 1;
 }
 
+/* the name of a vertex format that diag_vert knows, "another" for the rest */
+static const char* attr_format_name(u32 f) {
+    switch (f) {
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return "R32G32B32A32_SFLOAT";
+    case VK_FORMAT_R32G32B32_SFLOAT: return "R32G32B32_SFLOAT";
+    case VK_FORMAT_R32G32_SFLOAT: return "R32G32_SFLOAT";
+    case VK_FORMAT_R32_SFLOAT: return "R32_SFLOAT";
+    case VK_FORMAT_R32G32B32A32_UINT: return "R32G32B32A32_UINT";
+    case VK_FORMAT_R32G32B32A32_SINT: return "R32G32B32A32_SINT";
+    default: return "another";
+    }
+}
+static void diag_vert(const VertexPlan* pl, const u64* gva, const DrawCall* dc, const DsState* ds) {
+    static u32 shown;
+    u32 i;
+    if (shown >= 32 ||
+        (dc->count <= 1000000u && dc->instances <= 100000u && !(dc->count == 72 && dc->instances == 160)))
+        return;
+    ++shown;
+    WARN("vulkan: diag_draw: a draw of %u %s in %u instances from %u, topology %u, point size %g\n", dc->count,
+         dc->indexed ? "indices" : "vertices", dc->instances, dc->base_vertex, dc->topology, (double)dc->point_size);
+    {
+        VkViewport vp = vk_viewport_from(&ds->dyn, &ds->vp, 0);
+        WARN("vulkan: diag_draw:   pass %ux%u, %u color targets (format %d, %s), %u layers, viewport %g, %g, %g, %g\n",
+             g_rp.ext.width, g_rp.ext.height, g_rp.n, g_rp.n && g_rp.rt[0] ? (int)g_rp.rt[0]->f.vk : -1,
+             g_rp.n && g_rp.rt[0] && g_rp.rt[0]->msaa ? "multisampled" : "single sample", g_rp.layers, (double)vp.x,
+             (double)vp.y, (double)vp.width, (double)vp.height);
+    }
+    for (i = 0; i < pl->vi.nattr; i++) {
+        u32 b = pl->vi.attr[i].binding, key = pl->key[b];
+        int constant = key == ~0u || key == ~1u;
+        WARN("vulkan: diag_draw:   attribute %u: %s %u, %s, format %u, offset %u, stride %u, divisor %u, at %#llx\n",
+             pl->vi.attr[i].loc, constant ? "constant" : "stream", constant ? 0 : key & 31u,
+             attr_format_name(pl->vi.attr[i].format), pl->vi.attr[i].format, pl->vi.attr[i].offset,
+             (u32)pl->stride[b], constant ? 0 : pl->vi.bind[b].divisor, (unsigned long long)gva[b]);
+    }
+    /* the fixed state the draw takes with it: the raster tests and the blending of the first target */
+    {
+        const DsDynamic* d = &ds->dyn;
+        const DsBlend* bl = &ds->blend;
+        WARN("vulkan: diag_draw:   raster: cull %u, clockwise front %u, polygon %u, depth test %u write %u compare %u, "
+             "stencil %u, alpha test %u, bias %#x, samples %u mask %#x\n",
+             d->cull, d->front_cw, ds->rkey.polygon, d->depth_test, d->depth_write, d->depth_cmp, d->stencil_test,
+             d->alpha_test, d->bias_on, ds->tgt.msaa, ds->rkey.sample_mask);
+        WARN("vulkan: diag_draw:   blend: on %u, color %u %u %u, alpha %u %u %u, masks %#x %#x, logic %u\n", bl->en[0],
+             bl->sc[0], bl->dc[0], bl->cop[0], bl->sa[0], bl->da[0], bl->aop[0], bl->mask[0], bl->mask[1], bl->logic_op);
+    }
+}
+/* [Debug] diag_draw=1: a draw of one quad or triangle per instance, of which a pass has many, with the images its
+   fragment program samples. This shape is a lighting or an effect pass, and the texture path is where a GPU that never
+   answers can stop */
+static void diag_quad(const DrawCall* dc, const DrawImages* images, const VkSh* fs) {
+    static u32 shown;
+    u32 i;
+    if (shown >= 8 || dc->count != 4 || dc->instances != 25 || !g_rp.rt[0]) return;
+    ++shown;
+    WARN("vulkan: diag_draw: %u vertices in %u instances, fragment %016llx, target %ux%u %s format %d, %u images\n",
+         dc->count, dc->instances, (unsigned long long)(fs ? fs->hash : 0), g_rp.rt[0]->w, g_rp.rt[0]->h,
+         g_rp.rt[0]->msaa ? "multisampled" : "single sample", (int)g_rp.rt[0]->f.vk, images->n);
+    for (i = 0; i < (u32)images->n && i < 8; i++) {
+        const Surf* t = images->surf[i];
+        WARN("vulkan: diag_draw:   image %u: %s %ux%ux%u, %u layers, format %d%s%s\n", i,
+             t->type == VK_IMAGE_VIEW_TYPE_3D        ? "3D"
+             : t->type == VK_IMAGE_VIEW_TYPE_CUBE    ? "cube"
+             : t->type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? "cube array"
+             : t->type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? "2D array"
+                                                     : "2D",
+             t->w, t->h, t->depth3d ? t->depth3d : 1, t->layers, (int)t->f.vk, t->is_rt ? " render target" : "",
+             t->tile_w ? " sparse tiled" : "");
+    }
+}
 /* a draw as a profiler zone (SNX_TRACY builds), around its many ways out */
 void vk_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     SNX_ZONE(z, "draw");
@@ -4833,6 +4930,7 @@ retry:
     /* each binding's buffer: all of them prefetched first (vk_buf_prefetch), then looked up */
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
+    u64 gva_b[33] = {0}; /* the guest address of each binding's first vertex, for diag_vert */
     struct {
         u64 gva, len;
         u32 b, base;
@@ -4884,6 +4982,7 @@ retry:
         vq[nvq].len = len;
         vq[nvq].b = v;
         vq[nvq].base = base;
+        gva_b[v] = vq[nvq].gva + base;
         nvq++;
     }
     for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 0);
@@ -4906,6 +5005,7 @@ retry:
         voff[vq[q].b] += vq[q].base;
         vsize[vq[q].b] = vq[q].len - vq[q].base;
     }
+    if (g_settings.draw_vertex_data) diag_vert(pl, gva_b, dc, ds);
     /* an indirect draw's arguments and count, as the GPU holds them (a compute program's results that haven't landed
        read where they are) */
     VkBuffer abuf = VK_NULL_HANDLE, cntbuf = VK_NULL_HANDLE;
@@ -4996,6 +5096,7 @@ retry:
                             &images, NULL, NULL);
         if (!bset[b]) bset_ok = 0;
     }
+    if (g_settings.draw_vertex_data) diag_quad(dc, &images, fs);
     if (!vset || (fs && !fset) || !bset_ok) {
         draw_images_discard(&images);
         if (late_depth) vk_depth_shadow_cancel();

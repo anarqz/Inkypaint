@@ -796,9 +796,22 @@ static void vk_checkpoint(VkCommandBuffer cb, const char* what, u64 key, u64 add
     g_cp_desc[seq] = (CpDesc){what, key, addr, gx, gy, gz};
     vkCmdSetCheckpointNV(cb, (const void*)(CP_MARK | (uintptr_t)(seq + 1)));
 }
+/* a marker's size: a draw's count and instances, or a dispatch's and a mesh draw's groups, which vk_checkpoint keeps in
+   the description's three numbers */
+static const char* cp_size(const CpDesc* d, char* out, size_t size) {
+    if (d->what && (!strcmp(d->what, "draw") || !strcmp(d->what, "draw_indexed")))
+        snprintf(out, size, "count %u, instances %u", d->gx, d->gy);
+    else if (d->what && !strcmp(d->what, "barrier"))
+        snprintf(out, size, "stages %#llx waits for %#llx, %u/%u/%u", (unsigned long long)d->key,
+                 (unsigned long long)d->addr, d->gx, d->gy, d->gz);
+    else
+        snprintf(out, size, "grid %ux%ux%u", d->gx, d->gy, d->gz);
+    return out;
+}
 /* the AMD markers after a loss: the work started and not done, oldest first, which names the hung draw or dispatch.
    The words are the low 32 bits of a sequence number: the descriptions keep the last CP_LOG of them */
 static void amd_marker_dump(const char* why) {
+    char ext[64];
     u32 top = g_amd_words[0], bottom = g_amd_words[1];
     u64 newest = __atomic_load_n(&g_amd_seq, __ATOMIC_RELAXED);
     LOG("vulkan: %s: AMD markers: newest work started %u, newest done %u, newest recorded %llu\n", why, top, bottom,
@@ -809,16 +822,16 @@ static void amd_marker_dump(const char* why) {
         count = bottom && top ? 1 : 0;
         if (top != bottom && top) {
             CpDesc d = g_cp_desc[(top - 1) & (CP_LOG - 1)];
-            LOG("vulkan: %s: started %u: %s %016llx code %llx grid %ux%ux%u\n", why, top, d.what,
-                (unsigned long long)d.key, (unsigned long long)d.addr, d.gx, d.gy, d.gz);
+            LOG("vulkan: %s: started %u: %s %016llx code %llx %s\n", why, top, d.what,
+                (unsigned long long)d.key, (unsigned long long)d.addr, cp_size(&d, ext, sizeof ext));
         }
     }
     for (u32 i = 0; i < count; i++) {
         u32 n = first + i;
         if (!n) continue;
         CpDesc d = g_cp_desc[(n - 1) & (CP_LOG - 1)];
-        LOG("vulkan: %s: %s %u: %s %016llx code %llx grid %ux%ux%u\n", why, top == bottom ? "done" : "in flight", n,
-            d.what ? d.what : "?", (unsigned long long)d.key, (unsigned long long)d.addr, d.gx, d.gy, d.gz);
+        LOG("vulkan: %s: %s %u: %s %016llx code %llx %s\n", why, top == bottom ? "done" : "in flight", n,
+            d.what ? d.what : "?", (unsigned long long)d.key, (unsigned long long)d.addr, cp_size(&d, ext, sizeof ext));
     }
 }
 /* A hang or device-lost is usually a GPU fault: read the queues' NV checkpoints (each a draw or dispatch's marker set
@@ -873,14 +886,16 @@ void vk_checkpoint_dump(const char* why) {
         if (!n) continue;
         VkCheckpointDataNV* c = (VkCheckpointDataNV*)calloc(n, sizeof *c);
         if (!c) continue;
+        for (i = 0; i < n; i++) c[i].sType = VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV;
         vkGetQueueCheckpointDataNV(qs[qi], &n, c);
         for (i = 0; i < n; i++) {
             uintptr_t mark = (uintptr_t)c[i].pCheckpointMarker;
             u64 idx = (mark & CP_MARK) ? (u64)(mark & ~CP_MARK) : 0; /* 0: checkpoints.c's, which vk_ck_report names */
             if (idx >= 1 && idx <= CP_LOG) {
                 CpDesc d = g_cp_desc[idx - 1];
-                LOG("vulkan: %s (%s) checkpoint[%u] stage %#x: %s %016llx code %llx grid %ux%ux%u\n", why, names[qi], i,
-                    c[i].stage, d.what, (unsigned long long)d.key, (unsigned long long)d.addr, d.gx, d.gy, d.gz);
+                char ext[64];
+                LOG("vulkan: %s (%s) checkpoint[%u] stage %#x: %s %016llx code %llx %s\n", why, names[qi], i,
+                    c[i].stage, d.what, (unsigned long long)d.key, (unsigned long long)d.addr, cp_size(&d, ext, sizeof ext));
             } else {
                 LOG("vulkan: %s (%s) checkpoint[%u] stage %#x: marker %p\n", why, names[qi], i, c[i].stage,
                     c[i].pCheckpointMarker);
@@ -891,12 +906,13 @@ void vk_checkpoint_dump(const char* why) {
 }
 static void draw_run(const void* p) {
     const DrawArgs* x = p;
-    vk_checkpoint(x->cb, "draw", x->tag[0], x->tag[1], 0, 0, 0);
-    if (!rec_drop_draw(x->cb)) vkCmdDraw(x->cb, x->a1, x->a2, x->a3, x->a4);
+    if (rec_drop_draw(x->cb)) return; /* no marker either: the GPU never ran this draw */
+    vk_checkpoint(x->cb, "draw", x->tag[0], x->tag[1], x->a1, x->a2, 0); /* its count and instances name it */
+    vkCmdDraw(x->cb, x->a1, x->a2, x->a3, x->a4);
 }
 void rec_CmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vertex, u32 first_instance) {
     if (!rec_on(cb)) {
-        vk_checkpoint(cb, "draw", g_rec_tag[0], g_rec_tag[1], 0, 0, 0);
+        vk_checkpoint(cb, "draw", g_rec_tag[0], g_rec_tag[1], vertices, instances, 0);
         vkCmdDraw(cb, vertices, instances, first_vertex, first_instance);
         return;
     }
@@ -914,13 +930,14 @@ typedef struct {
 } DrawIndexedArgs;
 static void draw_indexed_run(const void* p) {
     const DrawIndexedArgs* x = p;
-    vk_checkpoint(x->cb, "draw_indexed", x->tag[0], x->tag[1], 0, 0, 0);
-    if (!rec_drop_draw(x->cb)) vkCmdDrawIndexed(x->cb, x->a1, x->a2, x->a3, x->a4, x->a5);
+    if (rec_drop_draw(x->cb)) return; /* no marker either: the GPU never ran this draw */
+    vk_checkpoint(x->cb, "draw_indexed", x->tag[0], x->tag[1], x->a1, x->a2, 0);
+    vkCmdDrawIndexed(x->cb, x->a1, x->a2, x->a3, x->a4, x->a5);
 }
 void rec_CmdDrawIndexed(VkCommandBuffer cb, u32 indices, u32 instances, u32 first_index, i32 vertex_offset,
                         u32 first_instance) {
     if (!rec_on(cb)) {
-        vk_checkpoint(cb, "draw_indexed", g_rec_tag[0], g_rec_tag[1], 0, 0, 0);
+        vk_checkpoint(cb, "draw_indexed", g_rec_tag[0], g_rec_tag[1], indices, instances, 0);
         vkCmdDrawIndexed(cb, indices, instances, first_index, vertex_offset, first_instance);
         return;
     }
@@ -1759,6 +1776,10 @@ static void barrier_run(const void* p) {
     const BarrierArgs* x = p;
     const u8* q = (const u8*)p + REC_AL(sizeof *x);
     u64 mn = REC_AL(x->nm * sizeof(VkMemoryBarrier2)), bn = REC_AL(x->nb * sizeof(VkBufferMemoryBarrier2));
+    /* a stop between two draws names this instead, with the stages it waits for and that wait for it */
+    const VkMemoryBarrier2* m = (const void*)q;
+    vk_checkpoint(x->cb, "barrier", x->nm ? (u64)m[0].srcStageMask : 0, x->nm ? (u64)m[0].dstStageMask : 0, x->nm,
+                  x->nb, x->ni);
     VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                           .dependencyFlags = x->flags,
                           .memoryBarrierCount = x->nm,
