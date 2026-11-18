@@ -18,6 +18,7 @@
 #include <android/api-level.h>
 #endif
 #include "common/cpu/recompiler/llvm/ir.h"
+#include "common/utilities/bits.h"
 
 /* the triple of the iOS app's code: Darwin's calling convention and the generic AArch64 CPU, in the object format the
    JIT loader reads (recompiler/llvm/ir.c's host_triple). The version only names the ABI */
@@ -748,7 +749,17 @@ static int make_program(const MakeArgs* a, int index) {
         snx_ir_abi_contract(g_settings.abi_contract);
         snx_ir_diagnostics(g_settings.ir_stats, g_settings.ir_dump_pc);
         old_branch_profile();
-        snx_ir_branch_profile(g_settings.ir_branch_profile);
+        SnxU64 profile_modules = SNX_FNV_BASIS;
+        for (size_t m = 0; m < program.module_count; ++m) {
+            const SnxModuleImage* profile_mod = &program.modules[m];
+            profile_modules = snx_ir_profile_module(profile_modules, profile_mod->name, profile_mod->build_id,
+                                                    profile_mod->base);
+        }
+        snx_ir_profile_select(g_settings.ir_branch_profile, data, program.npdm.is64 ? profile_modules : 0);
+        char profile_identity[96];
+        snx_ir_profile_identity(profile_identity, profile_modules);
+        if (program.npdm.is64 && profile_modules && !compile.quiet)
+            printf("Guest branch profile identity: %s\n", profile_identity);
         llvm.tuning = snx_llvm_tuning(llvm.opt, error, sizeof error);
         if (!llvm.tuning) {
             snx_error("%s", error);
@@ -767,6 +778,7 @@ static int make_program(const MakeArgs* a, int index) {
         }
         if (layout) llvm.layout = read_addresses(layout, 1, &llvm.layout_count);
         llvm.branch_counts = index == a->primary && g_settings.ir_branch_counters;
+        llvm.profile_identity = llvm.branch_counts && profile_modules ? profile_identity : NULL;
         if (llvm.branch_counts && (!llvm.layout_count || !program.npdm.is64)) {
             snx_error("ir_branch_counts=1 needs an AArch64 program and a nonempty --layout profile");
             free(kept);

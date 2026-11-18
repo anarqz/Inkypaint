@@ -1635,7 +1635,8 @@ setting IR branch profile
     recompile
     help A file of branch counts, a line each: the branch's address and instruction word in hex, then how many times
     help it was taken and not taken. The recompiler gives LLVM those odds for each branch whose address and word
-    help match. Empty: none. It applies to the next recompile, and to the JIT's next run
+    help match. Empty: select a matching manifested profile in the game's data folder. off disables branch weights.
+    help It applies to the next recompile, and to the JIT's next run
 setting IR branch counters
     key ir_branch_counts
     int 0 1

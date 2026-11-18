@@ -4,6 +4,7 @@
    address and instruction word a line names gets LLVM's branch weights from it, a branch with another word or address
    none; a file that cannot be read and lines that are not branch counts are said, with the value given */
 #include "common/cpu/recompiler/llvm/ir.h"
+#include "common/cpu/recompiler/llvm/jit_cache.h"
 #include "common/utilities/common.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,6 +98,36 @@ int main(int argc, char** argv) {
     CHECK(weighted(text, sizeof text) == 0);
     snprintf(want, sizeof want, "ir: ir_branch_profile=%s cannot be read (", path);
     CHECK(!strncmp(g_test.said, want, strlen(want)) && strstr(g_test.said, "): no branch weights\n"));
+
+    char identity[96];
+    snx_ir_profile_identity(identity, 123);
+    snprintf(path, sizeof path, "%s/branch-profiles", dir);
+    CHECK(!snx_mkdirs(path));
+    snprintf(path, sizeof path, "%s/branch-profiles/%s.txt", dir, identity);
+    f = fopen(path, "wb");
+    if (!f) return 1;
+    fputs("# snx-branch-profile-v1 stale\n1000 d65f03c0 100 20\n", f);
+    fclose(f);
+    snx_ir_profile_select("", dir, 123);
+    CHECK(!snx_ir_profile_digest() && weighted(text, sizeof text) == 0);
+    CHECK(strstr(g_test.said, "stale or missing branch profile manifest"));
+
+    char* keys[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        f = fopen(path, "wb");
+        if (!f) return 1;
+        fprintf(f, "# snx-branch-profile-v1 %s\n1000 d65f03c0 %u 20\n", identity, 100 + i);
+        fclose(f);
+        snx_ir_profile_select("", dir, 123);
+        CHECK(snx_ir_profile_digest() && weighted(text, sizeof text) == 1);
+        keys[i] = snx_jit_cache_key('2', 0, 0, 0);
+    }
+    CHECK(keys[0] && keys[1] && strcmp(keys[0], keys[1]));
+    free(keys[0]);
+    free(keys[1]);
+    snx_ir_profile_select("off", dir, 123);
+    CHECK(!snx_ir_profile_digest() && weighted(text, sizeof text) == 0);
+    remove(path);
 
     printf("llvm_branch_profile: %s\n", g_test.failures ? "FAILED" : "weights from the profile, its bad lines said");
     return g_test.failures != 0;

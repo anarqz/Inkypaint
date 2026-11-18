@@ -136,10 +136,12 @@ the game's image read from that image.
   of the profile's hot functions. Each pair is a local ELF object named by guest PC and instruction word. The native
   module ABI stays the same. `tools/profile_game.py GAME --branch-counts --branch-counts-start=30` reads only those
   host objects from its child process, subtracts the first snapshot, and writes `branch-profile.txt` and its capture
-  metadata. Set the start after the measured scene has loaded. Recompile the same guest program with
-  `--ir_branch_counts=0 --ir_branch_profile=/path/to/branch-profile.txt` to apply the measured branch weights through
-  `ir_profile.c`. Keep the same layout for the control and weighted modules. Counters add overhead: qualify FPS only
-  after recompiling without them. Collection needs Linux, a native ELF module, and a directly launched child.
+  metadata. Set the start after the measured scene has loaded. Merge runs with
+  `python3 tools/merge_branch_profiles.py --data-dir GAME_data CAPTURE/branch-profile.txt ...`. When no explicit profile is
+  set, the recompiler and runtime select the file matching the modules' build IDs and addresses, codegen revision,
+  decoder, LLVM version, and ABI. Recompile with `--ir_branch_counts=0`; use `--ir_branch_profile=off` for the
+  unweighted control. Keep the same layout for both comparisons and reserve a separate route for validation.
+  Collection needs Linux, a native ELF module, and a directly launched child.
 - The generated code polls `CPU.poll` on backward branches inside a function and at the `D_` dispatch, as `codegen.c`'s C
   does, so a loop without SVCs gives its core to a waiting thread of higher priority. A backward branch's poll then
   leaves the function: it calls the function itself at the branch's target, which its entry and `D_` send to the

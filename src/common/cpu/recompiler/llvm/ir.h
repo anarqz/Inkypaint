@@ -412,6 +412,10 @@ void ir_profile_branch(SnxIr* ir, LLVMValueRef branch, SnxU64 pc, SnxU32 word);
 /* the setting ir_branch_profile: the file ir_profile_branch reads, once, at the first branch of a module made after
    (NULL or "": none). Before any module is made */
 void snx_ir_branch_profile(const char* path);
+SnxU64 snx_ir_profile_module(SnxU64 key, const char* name, const unsigned char id[32], SnxU64 base);
+void snx_ir_profile_identity(char identity[96], SnxU64 modules);
+void snx_ir_profile_select(const char* override, const char* directory, SnxU64 modules);
+SnxU64 snx_ir_profile_digest(void);
 void ir_unlikely(SnxIr* ir, LLVMValueRef branch);
 void ir_likely(SnxIr* ir, LLVMValueRef branch);
 /* a call to an LLVM intrinsic, overloaded on type (NULL: not overloaded) */

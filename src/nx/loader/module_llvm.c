@@ -228,6 +228,10 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
         LLVMValueRef level = LLVMConstInt(ir->t_i32, (unsigned char)u->opt, 0);
         LLVMAddModuleFlag(ir->mod, LLVMModuleFlagBehaviorOverride, "snx.unit_opt", 12, LLVMValueAsMetadata(level));
     }
+    SnxU64 profile_digest = snx_ir_profile_digest();
+    if (profile_digest)
+        LLVMAddModuleFlag(ir->mod, LLVMModuleFlagBehaviorOverride, "snx.branch_profile", 18,
+                          LLVMValueAsMetadata(ir_i64(ir, profile_digest)));
     if (big) {
         /* the same for the other pipeline: the same IR, were a function emitted the same under both, is another object */
         LLVMValueRef one = LLVMConstInt(ir->t_i32, 1, 0);
@@ -822,7 +826,7 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     unsigned char *module_object = NULL, *rtlib_object = NULL;
     size_t module_size = 0, rtlib_size = 0, limit, i, entry_count = 0, wrapped = 0, n = 0;
     size_t cache_count = 0, variant_count = 0, export_count = 1;
-    const char* exports[3];
+    const char* exports[5];
     char error[1024], *tmp = NULL;
     double start;
     int rc = -1;
@@ -946,6 +950,21 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     if (options->jit_cache && !options->quiet)
         printf("AOT pack: %lu cached function%s%s\n", (unsigned long)variant_count, variant_count == 1 ? "" : "s",
                variant_count ? "" : " (the cache did not match the game)");
+    SnxU64 profile_digest = snx_ir_profile_digest();
+    if (build->profile_identity) {
+        LLVMValueRef identity = LLVMConstStringInContext(ir->ctx, build->profile_identity,
+                                                         (unsigned)strlen(build->profile_identity), 0);
+        LLVMValueRef metadata = global(ir, LLVMTypeOf(identity), "snx_branch_profile_identity", identity, 1);
+        LLVMSetLinkage(metadata, LLVMExternalLinkage);
+    }
+    if (profile_digest) {
+        LLVMTypeRef type = LLVMFunctionType(ir->t_i64, NULL, 0, 0);
+        LLVMValueRef metadata = LLVMAddFunction(ir->mod, "snx_branch_profile_digest", type);
+        LLVMPositionBuilderAtEnd(ir->b, LLVMAppendBasicBlockInContext(ir->ctx, metadata, "entry"));
+        LLVMBuildRet(ir->b, ir_i64(ir, profile_digest));
+        if (!options->quiet)
+            printf("Guest branch profile applied: %016llx\n", (unsigned long long)profile_digest);
+    }
     if ((build->keep_ir && save_ir(ir, build->keep_ir, "module")) ||
         snx_ir_object(ir, build->opt, &module_object, &module_size, error, sizeof(error))) {
         snx_error("LLVM backend: %s", error);
@@ -989,6 +1008,8 @@ int snx_build_module_llvm(SnxProgram* loaded, const SnxCodegenOptions* options, 
     exports[0] = "snx_module";
     exports[export_count++] = "snx_routes";
     if (variant_count) exports[export_count++] = "snx_variants";
+    if (profile_digest) exports[export_count++] = "snx_branch_profile_digest";
+    if (build->profile_identity) exports[export_count++] = "snx_branch_profile_identity";
     tmp = snx_format("%s.tmp", build->output);
     if (build->triple && !build->native_library) {
         /* the pack to its file a record at a time, the code generator's tables gone first: a game of hundreds of

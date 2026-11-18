@@ -38,6 +38,7 @@ typedef struct {
     const SnxU64* layout;
     size_t layout_count;
     int branch_counts; /* instrument guest conditional branches of the layout's hot functions */
+    const char* profile_identity; /* identity saved with the ELF counter objects */
 } SnxLlvmBuild;
 /* g_settings' LLVM Internals (settings.txt's llvm table) for -O<opt>: the pipeline with the passes turned off cut
    out, the options set. Static, made again at each call. NULL with the reason in error when nothing at all is left

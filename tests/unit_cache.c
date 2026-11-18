@@ -18,6 +18,7 @@
 #include "nx/loader/module_abi.h"
 #include "nx/loader/module_llvm.h"
 #include "nx/loader/unit_cache.h"
+#include "common/cpu/recompiler/llvm/ir.h"
 #include "common/cpu/recompiler/llvm/objects_pack.h"
 #include <errno.h>
 #include <llvm-c/TargetMachine.h>
@@ -618,6 +619,29 @@ static void pack_units(void) {
     g_unit_cache.disk_total = 1000000000000ull;
     program(1);
     CHECK(!build(NULL, reference, 0));
+    {
+        char* profile = snx_path_join(folder, "profile.txt");
+        char* profile_cache = snx_path_join(folder, "profile-units");
+        static const char sample[] = "1000 d65f03c0 20 5\n";
+        static const char changed[] = "1000 d65f03c0 30 5\n";
+        CHECK(!snx_write_file(profile, sample, sizeof sample - 1));
+        snx_ir_branch_profile(profile);
+        SnxU64 digest = snx_ir_profile_digest();
+        CHECK(digest && !build(profile_cache, out, 0) && objects(profile_cache, NULL) == 2);
+        size_t bytes = 0;
+        unsigned char* packed = snx_read_file(out, &bytes);
+        CHECK(packed && contains(packed, bytes, "snx_branch_profile_digest") && !same_file(reference, out));
+        free(packed);
+        /* This site isn't in the fixture. The profile contents still change the units' cache identity. */
+        CHECK(!snx_write_file(profile, changed, sizeof changed - 1));
+        snx_ir_branch_profile(profile);
+        CHECK(snx_ir_profile_digest() != digest);
+        CHECK(!build(profile_cache, out, 0) && objects(profile_cache, NULL) == 4);
+        CHECK(!build(profile_cache, out, 0) && objects(profile_cache, NULL) == 4);
+        snx_ir_branch_profile(NULL);
+        free(profile_cache);
+        free(profile);
+    }
     forget();
     CHECK(!build(cache, out, 0) && same_file(reference, out) && objects(cache, NULL) == 2 && !g_unit_cache.said_count);
     CHECK(!build(cache, out, 0) && same_file(reference, out));

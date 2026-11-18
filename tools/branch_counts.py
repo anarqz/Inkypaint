@@ -20,9 +20,10 @@ COUNTERS = struct.Struct('<QQ')
 NAME = re.compile(rb'snx_bp_v1_([0-9a-f]+)_([0-9a-f]{8})\Z')
 
 
-def symbols(path):
-    """Return (module-relative address, guest PC, instruction word) for counter objects."""
+def read_symbols(path):
+    """Return the counter objects and the optional build identity from the same ELF."""
     result = []
+    identity = None
     with Path(path).open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
         if data[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', data, 16)[0] != 3:
             raise ValueError('branch collection needs a little-endian ELF64 shared module')
@@ -45,7 +46,18 @@ def symbols(path):
                 if info & 15 != 1 or name >= len(strings):  # STT_OBJECT
                     continue
                 end = strings.find(b'\0', name)
-                match = NAME.fullmatch(strings[name:end]) if end >= 0 else None
+                symbol = strings[name:end] if end >= 0 else b''
+                if symbol == b'snx_branch_profile_identity':
+                    if identity is not None or not 0 < index < count or not 1 < size <= 96:
+                        raise ValueError('invalid ELF branch profile identity')
+                    sec = sections[index]
+                    relative = address - sec[3]
+                    start = sec[4] + relative
+                    raw = data[start:start + size]
+                    if not 0 <= relative <= sec[5] - size or len(raw) != size or raw[-1:] != b'\0':
+                        raise ValueError('branch profile identity extends past its ELF section')
+                    identity = raw[:-1].decode('ascii')
+                match = NAME.fullmatch(symbol)
                 if not match:
                     continue
                 if size != COUNTERS.size or address % 8 or not 0 < index < count or not sections[index][2] & 1:
@@ -55,7 +67,11 @@ def symbols(path):
                 result.append((address, int(match[1], 16), int(match[2], 16)))
     if not result:
         raise ValueError('module has no branch counters: recompile with --ir_branch_counts=1 and --layout')
-    return sorted(result)
+    return sorted(result), identity
+
+
+def symbols(path):
+    return read_symbols(path)[0]
 
 
 def load_bias(pid, module):
@@ -97,7 +113,7 @@ class Capture:
     def __init__(self, module, output, start_seconds=30, module_sha256=None):
         self.module = Path(module).resolve()
         self.output = Path(output)
-        self.sites = symbols(self.module)
+        self.sites, self.identity = read_symbols(self.module)
         self.start_seconds = start_seconds
         self.module_sha256 = module_sha256
         self.first = None
@@ -135,6 +151,8 @@ class Capture:
         self.last_error = None
         self.reached = sum(bool(taken or fall) for taken, fall in counts.values())
         text = '# guest_pc instruction_word branch_taken fallthrough\n'
+        if self.identity:
+            text += f'# snx-branch-profile-v1 {self.identity}\n'
         text += f'# capture_seconds {self.first_seconds:.6f} {self.last_seconds:.6f}\n'
         if self.module_sha256:
             text += f'# module_sha256 {self.module_sha256}\n'
@@ -143,7 +161,7 @@ class Capture:
         temporary = self.output.with_suffix('.tmp')
         temporary.write_text(text)
         temporary.replace(self.output)
-        metadata = dict(module=str(self.module), module_sha256=self.module_sha256,
+        metadata = dict(module=str(self.module), module_sha256=self.module_sha256, identity=self.identity,
                         first_seconds=self.first_seconds, last_seconds=self.last_seconds,
                         counter_objects=len(self.sites), reached_sites=self.reached, snapshots=self.samples,
                         branch_executions=sum(taken + fall for taken, fall in counts.values()))

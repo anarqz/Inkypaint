@@ -20,6 +20,7 @@ with tempfile.TemporaryDirectory() as temporary:
 #include <stdint.h>
 __attribute__((used,visibility("hidden"))) uint64_t snx_bp_v1_1000_b4000000[2];
 __attribute__((used,visibility("hidden"))) uint64_t snx_bp_v1_2000_54000000[2];
+const char snx_branch_profile_identity[] = "123456789abcdef0-17-7-1-0123456789abcdef-21.1.8";
 void probe(int taken) {
     __atomic_fetch_add(&snx_bp_v1_1000_b4000000[taken ? 0 : 1], 1, __ATOMIC_RELAXED);
 }
@@ -96,6 +97,13 @@ print('frames=12 hash=abcd', flush=True)
                    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     metadata = json.loads((capture_out / 'branch-profile.json').read_text())
     assert metadata['reached_sites'] == 1 and metadata['branch_executions'] > 0
+    identity = '123456789abcdef0-17-7-1-0123456789abcdef-21.1.8'
+    assert metadata['identity'] == identity
+    merged = work / 'branch-profiles' / f'{identity}.txt'
+    subprocess.run([sys.executable, str(root / 'tools/merge_branch_profiles.py'),
+                    '--data-dir', str(work), str(output), str(capture_out / 'branch-profile.txt')],
+                   check=True, stdout=subprocess.PIPE)
+    assert merged.read_text().startswith(f'# snx-branch-profile-v1 {identity}\n1000 b4000000 ')
     assert json.loads((capture_out / 'manifest.json').read_text())['branch_counts']['enabled']
     assert any('branch counters' in message for message in
                json.loads((capture_out / 'report.json').read_text())['quality'])
