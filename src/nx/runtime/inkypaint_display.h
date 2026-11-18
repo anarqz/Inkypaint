@@ -10,4 +10,6 @@ int inkypaint_display_fill(void);
 float inkypaint_display_aspect(void);
 /* Scale final UI draws' viewport and scissor together; intermediate UI textures keep logical coordinates. */
 int inkypaint_display_ui_scale(uint64_t vertex_shader, float* x, float* y);
+/* The ui_aspect_trace setting: log a vertex program that draws into the final 16:9 image with no UI correction. */
+void inkypaint_display_trace(uint64_t vertex_shader);
 #endif

@@ -5492,9 +5492,10 @@ retry:
                   ? g_vk.props.limits.viewportSubPixelBits
                   : g_vk.props.limits.subPixelPrecisionBits; /* the points' nudge below */
     float ui_x = 1, ui_y = 1;
-    int ui = g_rp.rt[0] && g_rp.rt[0]->f.vk == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
-             g_rp.rt[0]->w >= 1280 && g_rp.rt[0]->w * 9 == g_rp.rt[0]->h * 16 &&
-             inkypaint_display_ui_scale(vs ? vs->hash : 0, &ui_x, &ui_y);
+    int final = g_rp.rt[0] && g_rp.rt[0]->f.vk == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && g_rp.rt[0]->w >= 1280 &&
+                g_rp.rt[0]->w * 9 == g_rp.rt[0]->h * 16;
+    int ui = final && inkypaint_display_ui_scale(vs ? vs->hash : 0, &ui_x, &ui_y);
+    if (final && !ui) inkypaint_display_trace(vs ? vs->hash : 0);
     for (u32 i = 0; i < viewports; i++) {
         viewport[i] = vk_viewport_from(&ds->dyn, &ds->vp, i);
         if (ui) {

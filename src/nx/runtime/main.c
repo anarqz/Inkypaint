@@ -13,6 +13,7 @@
 #include "nx/runtime/inkypaint_framerate.h"
 #include "nx/runtime/inkypaint_mouselook.h"
 #include "nx/runtime/inkypaint_presence.h"
+#include "nx/runtime/inkypaint_teamlight.h"
 #include "nx/runtime/inkypaint_calltrace.h"
 #include "nx/runtime/inkypaint_ui.h"
 #include "common/cpu/recompiler/llvm/gdb_jit.h"
@@ -759,7 +760,7 @@ static u64 frontend_phase(const char* name, u64 began) {
 static void frontend_loop(void) {
     const u64 period = 1000000000u / VI_REFRESH_HZ;
     u64 tick = 0, next = plat_ns(), now, changed = next, rate_at = next, resources_at = next;
-    int frames = 0, stalls = 0, rate_frames = 0;
+    int frames = 0, stalls = 0, rate_frames = 0, shown_notice = 0;
     double recent_fps = -1;
     while (!g_quit) {
         int shown, paused;
@@ -776,6 +777,12 @@ static void frontend_loop(void) {
         if (++tick % 60 == 0) {
             ini_poll(0);
             inkypaint_presence_tick();
+            inkypaint_teamlight_tick();
+            /* once the game has shown 5 seconds of frames, for 10 seconds: in the boot screens it goes unseen */
+            if (fs_mods_stale() && shown_notice < 10 && __atomic_load_n(&g_frames, __ATOMIC_RELAXED) > 300) {
+                overlay_notice("Mods changed since the game was compiled: recompile it for full speed");
+                shown_notice++;
+            }
         }
         frontend_frame();
         phase = frontend_phase("settings/overlay/capture", phase);

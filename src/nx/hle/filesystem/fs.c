@@ -323,9 +323,11 @@ static void dlcs_open(const char* keys, const char* title_keys) {
 /* The mods played (common/utilities/mods.h), from the game's mods folder, which the data folder's index leaves out:
    the files of their exefs/ that the game's program was recompiled with, read in place of its own, and their romfs/
    folders grafted as mods.0, mods.1... in the order they are laid, which romfs_init lays over the game's RomFS. A
-   program recompiled with other mods' files (what its stamp, <program>.abi, records after " mods ") keeps its own
-   ExeFS, which its code was made from, a line saying so. A mod whose files can't be indexed is left out, said. At
-   startup, under tree.lock */
+   program recompiled with other mods' files (what its stamp, <program>.abi, records after " mods ") plays the mods'
+   files all the same, with a line that says to recompile and a notice (fs_mods_stale). A mod whose files can't be indexed is left
+   out, said. At startup, under tree.lock */
+static int g_mods_stale; /* mods_open's: the mods' ExeFS files are not the ones the program was made with */
+int fs_mods_stale(void) { return g_mods_stale; }
 static void mods_open(void) {
     char *folder = snx_mods_folder(g_datadir), **romfs;
     char* own = snx_program_own_mods(g_exedir[0] ? g_exedir : ".", g_gamename, g_program); /* Eden's load/<its ID>/ */
@@ -338,19 +340,22 @@ static void mods_open(void) {
     if (built) built[snx_game_stamp_size(built, size)] = 0; /* the made line after it says how, not with what */
     recorded = built ? strstr(built, " mods ") : NULL;
     recorded = recorded ? recorded + 6 : "";
-    if (!strcmp(recorded, stamp)) {
-        g_hle.fs.nmexefs =
-            snx_mods_exefs_of(folder, own, g_settings.game_mods_off, &g_hle.fs.mexefs_names, &g_hle.fs.mexefs_paths);
-        for (i = 0; i < g_hle.fs.nmexefs; i++)
-            LOG("fs: exefs/%s from the mod's %s\n", g_hle.fs.mexefs_names[i], g_hle.fs.mexefs_paths[i]);
-        g_hle.fs.npatches = snx_mods_patches_of(folder, own, g_settings.game_mods_off, &g_hle.fs.patches);
-    } else if (stamp[0])
-        WARN("fs: the mods played replace ExeFS files, and the program was recompiled with %s: it runs the ExeFS it "
-             "was made from until it is recompiled, which playing it from the launcher does\n",
-             recorded[0] ? "other ones" : "none of them");
-    else
-        WARN("fs: the program was recompiled with ExeFS files of mods not played now: recompile it, which playing it "
-             "from the launcher does\n");
+    /* other files than the program was made from are played too: what they change in the code is compiled again
+       as the game first runs it, slower than a recompile, which playing it from the launcher does */
+    if (strcmp(recorded, stamp)) {
+        if (stamp[0])
+            WARN("fs: the mods' ExeFS files are not the ones the program was recompiled with: they are played, and "
+                 "the code they change is compiled as it runs. Recompile the game for the full speed\n");
+        else
+            WARN("fs: the program was recompiled with ExeFS files of mods not played now: recompile it, which "
+                 "playing it from the launcher does\n");
+        g_mods_stale = 1;
+    }
+    g_hle.fs.nmexefs =
+        snx_mods_exefs_of(folder, own, g_settings.game_mods_off, &g_hle.fs.mexefs_names, &g_hle.fs.mexefs_paths);
+    for (i = 0; i < g_hle.fs.nmexefs; i++)
+        LOG("fs: exefs/%s from the mod's %s\n", g_hle.fs.mexefs_names[i], g_hle.fs.mexefs_paths[i]);
+    g_hle.fs.npatches = snx_mods_patches_of(folder, own, g_settings.game_mods_off, &g_hle.fs.patches);
     count = snx_mods_played_of(folder, own, g_settings.game_mods_off, "romfs", &romfs);
     for (i = 0; i < count; i++) {
         char name[32];

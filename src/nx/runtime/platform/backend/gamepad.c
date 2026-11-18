@@ -710,3 +710,8 @@ void gamepad_rumble_slot(int slot, u64 left, u64 right) {
     if (slot < 0 || slot >= SNX_GAMEPADS || !g_pads[slot]) return;
     rumble_play(slot, left, right);
 }
+/* the light of every open gamepad that has one (the DualSense's and DualShock 4's light bar); the others ignore it */
+void gamepad_led(u8 r, u8 g, u8 b) {
+    for (int i = 0; i < SNX_GAMEPADS; i++)
+        if (g_pads[i]) SDL_SetGamepadLED(g_pads[i], r, g, b);
+}

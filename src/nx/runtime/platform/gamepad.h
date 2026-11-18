@@ -41,6 +41,8 @@ void gamepad_sensor_event(u32 id, int type, const float data[3]);
 u64 gamepad_button(u32 id, int button);
 /* legacy combined rumble, played on every open gamepad that can vibrate (each device as hid.h's PadState.rumble) */
 void gamepad_rumble(u64 left, u64 right);
+/* the color of the light bar of every open gamepad that has one */
+void gamepad_led(u8 r, u8 g, u8 b);
 /* one guest player's vibration (hid.h's PadState.rumble), played on that slot's gamepad each frame */
 void gamepad_rumble_slot(int slot, u64 left, u64 right);
 /* the settings are g_settings' (settings.txt: swap_a_b, stick_dead_zone, vibration, background_input, pair_joy_cons,

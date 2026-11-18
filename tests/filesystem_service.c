@@ -1518,16 +1518,14 @@ static void test_mods(SvcObj* proxy, int image, int stale) {
     u8* data = fs_read_file("exefs/main", &size);
     const u8* bytes;
     FsNode* node;
-    if (stale) { /* the program's own ExeFS, said, and no patch: its code was made without them */
-        CHECK(data && size == 15 && !memcmp(data, "the game's main", 15));
-        CHECK(strstr(test_fs_text, "the program was recompiled with none of them") != NULL && g_hle.fs.nmexefs == 0);
-        CHECK(g_hle.fs.npatches == 0);
-    } else { /* and the patches it was made with, for the loader: the played mods' in their order */
-        CHECK(data && size == 13 && !memcmp(data, "second's main", 13) && g_hle.fs.nmexefs == 1);
-        CHECK(g_hle.fs.npatches == 2 && strstr(g_hle.fs.patches[0], "1 first") &&
-              strstr(g_hle.fs.patches[0], "0123.ips") && strstr(g_hle.fs.patches[1], "2 second") &&
-              strstr(g_hle.fs.patches[1], "frames.pchtxt"));
-    }
+    /* the played mods' ExeFS and patches, for the loader, in their order. A program made without them plays them
+       all the same, and says to recompile it */
+    CHECK(data && size == 13 && !memcmp(data, "second's main", 13) && g_hle.fs.nmexefs == 1);
+    CHECK(g_hle.fs.npatches == 2 && strstr(g_hle.fs.patches[0], "1 first") &&
+          strstr(g_hle.fs.patches[0], "0123.ips") && strstr(g_hle.fs.patches[1], "2 second") &&
+          strstr(g_hle.fs.patches[1], "frames.pchtxt"));
+    CHECK(!stale == !strstr(test_fs_text, "not the ones the program was recompiled with"));
+    CHECK(fs_mods_stale() == stale);
     free(data);
     data = fs_read_file("exefs/main.npdm", &size);
     CHECK(data && size == 15 && !memcmp(data, "the game's npdm", 15));
@@ -1535,7 +1533,7 @@ static void test_mods(SvcObj* proxy, int image, int stale) {
     CHECK(fs_read_file("exefs/subsdk0", &size) == NULL && fs_read_file("exefs/notes.txt", &size) == NULL);
     { /* mapped, as the loader takes a module */
         PFileMap map;
-        CHECK(!fs_map_file("exefs/main", &map) && map.size == (stale ? 15u : 13u));
+        CHECK(!fs_map_file("exefs/main", &map) && map.size == 13u);
         plat_file_unmap(&map);
     }
     pm_lock(&g_hle.fs.tree.lock);
@@ -1583,7 +1581,7 @@ static void test_mods(SvcObj* proxy, int image, int stale) {
               !memcmp(GP(0x5000) + length - z_size, "the game's z", 12));
     }
     svcobj_unref(storage);
-    puts(stale ? "PASS mods' RomFS laid over the game's, their ExeFS left out of a program made without it"
+    puts(stale ? "PASS mods' ExeFS and RomFS played over a program made without them, said"
                : image ? "PASS mods' ExeFS and RomFS laid over the game's RomFS image"
                        : "PASS mods' ExeFS and RomFS laid over the game's extracted files");
 }
