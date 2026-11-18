@@ -557,6 +557,14 @@ setting Pipeline background optimization
     words Off|On
     help 1 = a pipeline linked from shader libraries is optimized in the background. 0 keeps the fast link and avoids
     help compiling its shaders again; GPU execution can be slower. Draws still wait for every required pipeline
+setting Quick pipelines
+    key quick_pipelines
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help With threaded recording and monolithic pipelines, compile an unoptimized pipeline first for a new draw.
+    help The draw waits for a usable pipeline. An optimized pipeline replaces it after a background compile
 setting Pipeline speculative warming
     key pipeline_warm
     int 0 1

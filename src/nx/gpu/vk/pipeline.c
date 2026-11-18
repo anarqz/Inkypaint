@@ -1066,6 +1066,7 @@ typedef struct Pipe {
        does for the run: the draws keep the handles they had (render.c's g_draw), and a link freed once gave its handle
        to a new pipeline, which the headless test's watch then took for the link */
     int opt;
+    int quick; /* p starts as an unoptimized monolithic pipeline, published with ready */
     VkPipelineLayout layout;
     VkShaderModule fs; /* k.fs, or the empty fragment shader */
     int prewarm;       /* one of the file's, made before a draw asked for it */
@@ -1418,7 +1419,7 @@ static void* pipe_tail(PipeInfo* o, int robust) {
     }
     return &o->fi;
 }
-static VkPipeline pipe_create(const Pipe* e, int* hit) {
+static VkPipeline pipe_create(const Pipe* e, int* hit, int quick) {
     PipeInfo o;
     pipe_info(&e->k, e->fs, &o);
     VkDynamicState dyn[VK_PIPE_DYN_MAX];
@@ -1451,12 +1452,14 @@ static VkPipeline pipe_create(const Pipe* e, int* hit) {
         .flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT |
                  (e->k.feedback ? VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0)};
     if (e->k.heaps) {
+        if (quick) flags2.flags |= VK_PIPELINE_CREATE_2_DISABLE_OPTIMIZATION_BIT;
         gi.pNext = &flags2;
         gi.flags = 0;
         gi.layout = VK_NULL_HANDLE;
-    }
+    } else if (quick)
+        gi.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     VkPipeline p = VK_NULL_HANDLE;
-    VK_OK(vkCreateGraphicsPipelines(g_vk.dev, g_pcache, 1, &gi, NULL, &p));
+    VK_OK(vkCreateGraphicsPipelines(g_vk.dev, quick ? VK_NULL_HANDLE : g_pcache, 1, &gi, NULL, &p));
     *hit = (o.made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
     if (*hit) __atomic_add_fetch(e->prewarm ? &g_pf.hits : &g_pipe_hits, 1, __ATOMIC_RELAXED);
     return p;
@@ -1761,7 +1764,7 @@ static void pipe_optimize(Pipe* e) {
     SNX_ZONE_T(z, "pipeline optimize", "hash %016llx", (unsigned long long)e->h);
     int hit = 0;
     pcache_note(); /* before the driver, as pipe_make */
-    VkPipeline o = gpl_link(e, 1, &hit);
+    VkPipeline o = e->quick ? pipe_create(e, &hit, 0) : gpl_link(e, 1, &hit);
     SNX_ZONE_END(z);
     u64 ns = plat_ns() - t0;
     const VkShaderModule modules[5] = {e->k.vs, e->k.tcs, e->k.tes, e->k.gs, e->fs};
@@ -1770,15 +1773,16 @@ static void pipe_optimize(Pipe* e) {
     __atomic_add_fetch(&g_plib.opts, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_plib.opt_ns, ns, __ATOMIC_RELAXED);
     if (hit) __atomic_add_fetch(&g_plib.opt_hits, 1, __ATOMIC_RELAXED);
-    if (!o) { /* the fast link stays */
+    if (!o) { /* the temporary pipeline stays */
         char stages[320];
         stages_text(modules, stages, sizeof stages);
-        LOG_LIMIT(16, "vulkan: an optimized pipeline could not be made: its link without optimization stays%s\n",
+        LOG_LIMIT(16, "vulkan: an optimized pipeline could not be made: its temporary pipeline stays%s\n",
                   stages);
         return;
     }
     __atomic_store_n(&e->p, o, __ATOMIC_RELEASE);
     __atomic_store_n(&e->opt, 1, __ATOMIC_RELEASE);
+    if (e->quick) LOG_LIMIT(1, "vulkan: replaced a quick pipeline with an optimized one\n");
 }
 void vk_pipeline_lib_waits(u64* waits, u64* wait_ms, u64* behind_opt_ms, u64* max_ms, int* opt_workers) {
     pm_lock(&g_pj_lock);
@@ -1816,7 +1820,7 @@ static VkPipeline pipe_make(const Pipe* e, int record) {
        cache snapshot doesn't mistake an in-flight compile for idleness and contend for the driver's cache lock. */
     pcache_note();
     int hit = 0;
-    VkPipeline p = e->lib[0] ? gpl_fast(e, &hit) : pipe_create(e, &hit);
+    VkPipeline p = e->lib[0] ? gpl_fast(e, &hit) : pipe_create(e, &hit, 0);
     SNX_ZONE_END(z);
     pipe_slow_say(e, plat_ns() - t0, hit);
     pcache_note();
@@ -1912,6 +1916,7 @@ static void pipe_worker(void* low) {
         *head = e->job;
         if (!*head) *tail = NULL;
         int optimize = e->queued == 3;
+        int quick = e->queued == 1 && !e->prewarm && !e->lib[0] && g_settings.quick_pipelines;
         if (e->queued == 1) {
             u64 waited = plat_ns() - e->queued_ns;
             g_plib.job_waits++;
@@ -1934,12 +1939,20 @@ static void pipe_worker(void* low) {
             pm_unlock(&g_pj_lock);
             continue;
         }
-        p = pipe_make(e, 0);
+        p = VK_NULL_HANDLE;
+        if (quick) {
+            int hit = 0;
+            p = pipe_create(e, &hit, 1);
+            if (p) LOG_LIMIT(1, "vulkan: made a quick pipeline for a waiting draw\n");
+        }
+        e->quick = quick && p;
+        if (!p) p = pipe_make(e, 0);
         pm_lock(&g_pj_lock);
         g_pj_busy--;
         __atomic_store_n(&e->p, p, __ATOMIC_RELEASE);
         __atomic_store_n(&e->ready, 1, __ATOMIC_RELEASE);
-        if (p && e->lib[0] && !g_vk.gpl_hold && g_settings.pipeline_background_optimization) pipe_queue(e, 3);
+        if (e->quick || (p && e->lib[0] && !g_vk.gpl_hold && g_settings.pipeline_background_optimization))
+            pipe_queue(e, 3);
         pc_broadcast(&g_pj_done);
         pm_unlock(&g_pj_lock);
     }
@@ -2196,7 +2209,7 @@ VkPipeline vk_pipeline_get_deferred_fp(const PipeKey* k, u64 fp) {
     if (found) {
         if (__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE)) {
             VkPipeline made = __atomic_load_n(&p->p, __ATOMIC_ACQUIRE);
-            if (!p->lib[0] || !made || !g_settings.pipeline_background_optimization ||
+            if (!made || (!p->quick && (!p->lib[0] || !g_settings.pipeline_background_optimization)) ||
                 __atomic_load_n(&p->opt, __ATOMIC_ACQUIRE)) return made;
         } else if (p->prewarm)
             pipe_promote(p);
