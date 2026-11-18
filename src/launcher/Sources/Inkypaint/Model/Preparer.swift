@@ -88,7 +88,8 @@ final class Preparer {
         return max(2, min(cores, (gb - 2) * 1024 / 768))
     }
 
-    func start(sources: GameSources, paths: GamePaths, recompileOnly: Bool = false, optimization: Int = 3) {
+    func start(sources: GameSources, paths: GamePaths, recompileOnly: Bool = false, optimization: Int = 3,
+               profileTiers: Bool = false, branchProfiles: Bool = true) {
         guard !isRunning else { return }
         guard let runtime = Bundled.runtime else {
             phase = .failed("This copy of inkypaint doesn't contain the runtime. Build the app with ./inkypaint.sh launcher.")
@@ -200,9 +201,13 @@ final class Preparer {
             // runtime's own JIT keeps its level from the game's ini (optimization_level, 2 by default), which only an
             // AOT pack built from the game's JIT cache needs to match. A game that is made already keeps its code
             // until it is prepared again: the level is part of what the module records
-            try await execute(runtime, ["--data", data, "-r", paths.work.path, "--outdir", outdir.path,
-                                        "--runtime", runtime.path, "--jobs", String(Self.jobs), "-O", String(optimization)],
-                              expectedTitle: paths.titleID)
+            var args = ["--data", data, "-r", paths.work.path, "--outdir", outdir.path,
+                        "--runtime", runtime.path, "--jobs", String(Self.jobs), "-O", String(optimization)]
+            // the functions a measured layout profile ranks first at O2 and the rest at O1, which ends the recompile sooner
+            if profileTiers { args.append("--aot_profile_tiers=1") }
+            // the branch counts that match this build, unless the player turns the weights off
+            if !branchProfiles { args.append("--ir_branch_profile=off") }
+            try await execute(runtime, args, expectedTitle: paths.titleID)
             compileFraction = 1
             phase = paths.isPrepared ? .done : .failed("The recompile ended without making the game. See the details.")
             if phase == .done { detail = "Done" }

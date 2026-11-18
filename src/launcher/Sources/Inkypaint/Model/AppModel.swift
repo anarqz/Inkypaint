@@ -56,6 +56,24 @@ final class AppModel {
         recompileOptimization = level
         UserDefaults.standard.set(level, forKey: "recompileOptimization")
     }
+    /// With -O2 and a layout profile, the functions the profile ranks first compile at O2 and the rest at O1. It
+    /// applies at the next recompile.
+    private(set) var recompileProfileTiers: Bool
+    func setRecompileProfileTiers(_ on: Bool) {
+        guard on != recompileProfileTiers else { return }
+        recompileProfileTiers = on
+        UserDefaults.standard.set(on, forKey: "recompileProfileTiers")
+        // the tiers take the O2 level, so the slider shows it without a choice while they are on
+        if on { setRecompileOptimization(2) }
+    }
+    /// Uses the measured branch profile that matches the game's build when it recompiles. Off compiles without the
+    /// weights.
+    private(set) var recompileBranchProfiles: Bool
+    func setRecompileBranchProfiles(_ on: Bool) {
+        guard on != recompileBranchProfiles else { return }
+        recompileBranchProfiles = on
+        UserDefaults.standard.set(on, forKey: "recompileBranchProfiles")
+    }
     let directLaunch: Bool
     var onDirectExit: ((Int32) -> Void)?
 
@@ -87,6 +105,10 @@ final class AppModel {
         settings = GameSettings(url: p.settings, isRaiders: p.isRaiders)
         hideWhilePlaying = UserDefaults.standard.object(forKey: "hideWhilePlaying") as? Bool ?? true
         recompileOptimization = min(3, max(0, UserDefaults.standard.object(forKey: "recompileOptimization") as? Int ?? 3))
+        recompileProfileTiers = UserDefaults.standard.object(forKey: "recompileProfileTiers") as? Bool ?? false
+        recompileBranchProfiles = UserDefaults.standard.object(forKey: "recompileBranchProfiles") as? Bool ?? true
+        // the tiers take the O2 level: a level kept from before they were turned on would apply them to nothing
+        if recompileProfileTiers && recompileOptimization != 2 { recompileOptimization = 2 }
         online.settings = settings
         if !p.isPrepared { pane = .files }
     }
@@ -202,10 +224,14 @@ final class AppModel {
     func recompile() {
         pane = .files
         preparer.reset()
-        preparer.start(sources: sources, paths: paths, recompileOnly: true, optimization: recompileOptimization)
+        preparer.start(sources: sources, paths: paths, recompileOnly: true, optimization: recompileOptimization,
+                       profileTiers: recompileProfileTiers, branchProfiles: recompileBranchProfiles)
     }
 
-    func prepare() { preparer.start(sources: sources, paths: paths, optimization: recompileOptimization) }
+    func prepare() {
+        preparer.start(sources: sources, paths: paths, optimization: recompileOptimization,
+                       profileTiers: recompileProfileTiers, branchProfiles: recompileBranchProfiles)
+    }
 
     // MARK: online play before the preparation
 

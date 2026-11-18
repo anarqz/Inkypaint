@@ -65,7 +65,8 @@ PageScroll {
                     to: 3
                     stepSize: 1
                     value: app.recompileOptimization
-                    enabled: app.setupStep === "idle" && !app.playing
+                    enabled: app.setupStep === "idle" && !app.playing && !app.recompileProfileTiers
+                    opacity: app.recompileProfileTiers ? 0.4 : 1
                     Accessible.name: "Recompile optimization"
                     onMoved: app.recompileOptimization = value
                 }
@@ -88,6 +89,50 @@ PageScroll {
                 }
             }
             InkText { text: "O" + app.recompileOptimization + ": " + page.optimizationWords[app.recompileOptimization] }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 14
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    spacing: 2
+                    InkText { text: "Profile-guided AOT tiers"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                    InkText {
+                        text: "At O2 with a layout profile, compiles the functions the profile ranks first at O2 and the rest at O1, so the recompile ends sooner."
+                        kind: "caption"
+                        Layout.fillWidth: true
+                    }
+                }
+                InkSwitch {
+                    objectName: "recompileProfileTiers"
+                    checked: app.recompileProfileTiers
+                    enabled: app.setupStep === "idle" && !app.playing
+                    Accessible.name: "Profile-guided AOT tiers"
+                    onToggled: app.recompileProfileTiers = checked
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 14
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    spacing: 2
+                    InkText { text: "Measured branch profiles"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                    InkText {
+                        text: "Uses the branch counts that match this build, so LLVM favors the paths the game takes. Off compiles without the weights."
+                        kind: "caption"
+                        Layout.fillWidth: true
+                    }
+                }
+                InkSwitch {
+                    objectName: "recompileBranchProfiles"
+                    checked: app.recompileBranchProfiles
+                    enabled: app.setupStep === "idle" && !app.playing
+                    Accessible.name: "Measured branch profiles"
+                    onToggled: app.recompileBranchProfiles = checked
+                }
+            }
         }
     }
 
@@ -296,6 +341,24 @@ PageScroll {
         spacing: 14
         GlassCard {
             Layout.fillWidth: true
+            ColumnLayout {
+                width: parent.width
+                spacing: 10
+                InkText { text: "Recompile"; kind: "headline" }
+                InkText {
+                    text: "After an update of inkypaint that changes how games are translated, the game is recompiled from its extraction."
+                    kind: "secondary"
+                    Layout.fillWidth: true
+                }
+                Row {
+                    spacing: 10
+                    InkButton { text: "Recompile…"; enabled: app.extracted && app.setupStep === "idle"; onClicked: app.askRecompile(true) }
+                    InkButton { text: "Use Another Data Folder…"; onClicked: dataDialog.open() }
+                }
+            }
+        }
+        GlassCard {
+            Layout.fillWidth: true
             tint: Theme.lime
             ColumnLayout {
                 width: parent.width
@@ -335,24 +398,6 @@ PageScroll {
                     wrapMode: Text.WordWrap
                     visible: text.length > 0
                     text: app.online.supportLogResult
-                }
-            }
-        }
-        GlassCard {
-            Layout.fillWidth: true
-            ColumnLayout {
-                width: parent.width
-                spacing: 10
-                InkText { text: "Recompile"; kind: "headline" }
-                InkText {
-                    text: "After an update of inkypaint that changes how games are translated, the game is recompiled from its extraction."
-                    kind: "secondary"
-                    Layout.fillWidth: true
-                }
-                Row {
-                    spacing: 10
-                    InkButton { text: "Recompile…"; enabled: app.extracted && app.setupStep === "idle"; onClicked: app.askRecompile(true) }
-                    InkButton { text: "Use Another Data Folder…"; onClicked: dataDialog.open() }
                 }
             }
         }

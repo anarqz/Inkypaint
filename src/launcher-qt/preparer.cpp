@@ -78,6 +78,8 @@ int Preparer::jobs() {
 }
 
 void Preparer::setOptimization(int level) { optimization_ = qBound(0, level, 3); }
+void Preparer::setProfileTiers(bool on) { profileTiers_ = on; }
+void Preparer::setBranchProfiles(bool on) { branchProfiles_ = on; }
 
 void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly) {
     if (running()) return;
@@ -151,8 +153,12 @@ void Preparer::step() {
            own JIT keeps its level from the game's ini (optimization_level, 2 by default), which only an AOT pack needs
            to match. A game that is made already keeps its code until it is prepared again: the level is part of what
            the module records */
-        run({"--data", paths_.data, "-r", paths_.work(), "--outdir", outdir, "--runtime", Bundled::runtime(), "--jobs",
-             QString::number(jobs()), "-O", QString::number(optimization_)});
+        QStringList args = {"--data", paths_.data, "-r", paths_.work(), "--outdir", outdir, "--runtime", Bundled::runtime(),
+                            "--jobs", QString::number(jobs()), "-O", QString::number(optimization_)};
+        /* the profile-guided tiers and the branch weights: a measured profile's, when one matches this build */
+        if (profileTiers_) args << "--aot_profile_tiers=1";
+        if (!branchProfiles_) args << "--ir_branch_profile=off";
+        run(args);
     }
     emit changed();
 }

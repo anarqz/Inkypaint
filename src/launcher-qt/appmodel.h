@@ -49,6 +49,10 @@ class AppModel : public QObject {
     Q_PROPERTY(QString recompileAsk READ recompileAsk NOTIFY changed) // "", or the recompile waiting for a yes: code, full
     // the recompile's -O: 0 is its fastest level and the game's slowest, 3 the opposite (the Files page's slider)
     Q_PROPERTY(int recompileOptimization READ recompileOptimization WRITE setRecompileOptimization NOTIFY changed)
+    // the ranked functions at O2 and the rest at O1, from a measured layout profile (the Files page's switch)
+    Q_PROPERTY(bool recompileProfileTiers READ recompileProfileTiers WRITE setRecompileProfileTiers NOTIFY changed)
+    // uses the measured branch profile that matches the game's build, unless it is off (the Files page's switch)
+    Q_PROPERTY(bool recompileBranchProfiles READ recompileBranchProfiles WRITE setRecompileBranchProfiles NOTIFY changed)
 public:
     explicit AppModel(QObject* parent = nullptr);
     QString pane() const { return pane_; }
@@ -97,6 +101,10 @@ public:
     QString recompileAsk() const { return recompileAsk_; }
     int recompileOptimization() const { return optimization_; }
     void setRecompileOptimization(int level);
+    bool recompileProfileTiers() const { return profileTiers_; }
+    void setRecompileProfileTiers(bool on);
+    bool recompileBranchProfiles() const { return branchProfiles_; }
+    void setRecompileBranchProfiles(bool on);
 
     Q_INVOKABLE void play();
     // Selects a shortcut's game without changing launcher preferences.
@@ -164,6 +172,8 @@ private:
     bool discord_ = true;
     bool gameOnline_ = false; // the running game got the GRID0+ password: it plays online
     int optimization_ = 3;    // the recompile's level for the game's code, kept for the next recompile
+    bool profileTiers_ = false;   // the recompile's --aot_profile_tiers
+    bool branchProfiles_ = true;  // the recompile's branch weights, from the profile that matches the build
     bool stopping_ = false; // Quit was asked for: its end is no surprise
     bool askingQuit_ = false; // quitRequested is waiting for answerQuit: a second request does not ask again
     QTimer* quitPoll_ = nullptr;
