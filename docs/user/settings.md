@@ -54,6 +54,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | Key | Default | Effect |
 | --- | --- | --- |
 | `docked` | `1` | `1` is TV mode, `0` handheld mode (1280x720), `2` Auto: TV mode while the host is on its charger, handheld mode on its battery. Auto switches while the game runs |
+| `tv_resolution` | `1` | The picture the game is told the TV shows in TV mode: `0` is 1920x1080; `1` is 3840x2160 where the window's display's mode is that large, else 1920x1080; `2` is 3840x2160 on any display. One game renders the parts it made for a 4K TV only when this answer is 3840x2160. A Switch game is told 1920x1080 |
 | `fullscreen` | `0` | `1` starts fullscreen, except in timed test runs (`--seconds`, `--frames`). `-f` or `--fullscreen=0` sets it for one run. F11 or Alt+Enter switches without changing it |
 | `window_width` | `1280` | Initial window width in desktop coordinates; the window can be resized while playing |
 | `window_height` | `720` | Initial window height in desktop coordinates; fullscreen uses the display's size |
