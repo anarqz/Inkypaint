@@ -145,8 +145,11 @@ void Preparer::step() {
             if (target.isDir() && target.fileName() == paths_.titleID)
                 outdir = target.absolutePath();
         }
+        /* -O 3: LLVM's most aggressive optimization of the game's code. The runtime's own JIT keeps its level from
+           the game's ini (optimization_level, 2 by default), which only an AOT pack needs to match. A game that is
+           made already keeps its code until it is prepared again: the level is part of what the module records */
         run({"--data", paths_.data, "-r", paths_.work(), "--outdir", outdir, "--runtime", Bundled::runtime(), "--jobs",
-             QString::number(jobs()), "-O", "2"});
+             QString::number(jobs()), "-O", "3"});
     }
     emit changed();
 }
