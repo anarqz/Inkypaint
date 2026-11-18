@@ -1,2 +1,0 @@
-base_runtime,host,kind,observed_queues,default_priority,priority_set_calls,null_builder_queues,scene_status,conclusion
-6cd88d01,srs,normal_boot_to_hub_diagnostic_not_fps,5,100,0,0,accepted_720p_scene_1080p_output_zero_skips_exit0,All observed queues use default priority; ignored custom priorities do not explain this captured scene; no scheduling change justified

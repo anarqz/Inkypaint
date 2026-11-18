@@ -1,7 +1,0 @@
-base_runtime,host,order,index,mean_fps,minimum_window_fps,worst_p99_ms,capture_status,comparison_status,notes
-6cd88d01,srs,1,0,66.057143,66.0,21.073,accepted,complete_no_gain,Old PGO screen; same binary OFF/ON/ON/OFF
-6cd88d01,srs,2,1,65.914286,65.6,21.011,accepted,complete_no_gain,Old PGO screen; same binary OFF/ON/ON/OFF
-6cd88d01,srs,3,1,65.771429,65.4,22.765,accepted,complete_no_gain,Old PGO screen; same binary OFF/ON/ON/OFF
-6cd88d01,srs,4,0,65.971429,65.6,21.353,accepted,complete_no_gain,Old PGO screen; same binary OFF/ON/ON/OFF
-6cd88d01,local,1,0,,,,rejected,incomplete,Control stalled at 35 presents before reaching hub; candidate ON never ran
-6cd88d01,doloroo-main,all,,,,,not_run,unavailable,Other GPU applications running; user requested no rig use in that condition

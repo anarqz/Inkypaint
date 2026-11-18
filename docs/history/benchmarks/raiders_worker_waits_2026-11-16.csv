@@ -1,7 +1,0 @@
-base_runtime,host,probe,payload_wake,cpu_ms_per_present,active_wall_ms_per_present,empty_queue_ms_per_present,pending_queue_ms_per_present,event_wait_ms_per_present,other_dependency_wait_ms_per_present,notes
-6cd88d01,doloroo-main,worker wall and CPU,0,9.777088,11.681805,0.029735,5.468528,,,Diagnostic only; not FPS qualification; full hub scene and zero skipped work
-6cd88d01,doloroo-main,worker wall and CPU,1,9.632882,11.531547,0.027737,5.705437,,,Diagnostic only; not FPS qualification; full hub scene and zero skipped work
-6cd88d01,srs,worker wall and CPU,0,6.601938,7.707567,0.053569,7.421503,,,Diagnostic only; not FPS qualification; full hub scene and zero skipped work
-6cd88d01,srs,worker wall and CPU,1,6.48507,7.589072,0.042875,7.544076,,,Diagnostic only; not FPS qualification; full hub scene and zero skipped work
-6cd88d01,doloroo-main,blocked head classification,0,9.730276,11.616441,0.074933,5.547554,5.547554,0,"Diagnostic only; first blocked queue entry exclusively attributed; all queued sleep was memory-event waits; no display/queue fence, present-order or settle sleep"
-6cd88d01,srs,blocked head classification,0,6.472906,7.589745,0.041849,7.531148,7.531148,0,"Diagnostic only; first blocked queue entry exclusively attributed; all queued sleep was memory-event waits; no display/queue fence, present-order or settle sleep"

@@ -1,4 +1,0 @@
-base_runtime,host,window_seconds,matched_dependency_chains,head_sleep_ms,cpu_event_span_mean_ms,head_begin_to_cpu_signal_mean_ms,cpu_signal_to_gpu_record_mean_ms,cpu_condition_to_gpu_record_mean_ms,signal_cpu_thread,signal_cpu_seconds,notes
-6cd88d01,doloroo-main,40,1812,10418.117751,5.759832,5.811166,3.469423,3.462650,main,6.757152,Diagnostic with CPU sampling; nearest preceding CPU event in producer queue; not FPS qualification
-6cd88d01,srs,40,1169,8875.806165,7.503810,7.622605,1.983251,1.979173,main,5.514177,Diagnostic with CPU sampling; nearest preceding CPU event in producer queue; not FPS qualification
-6cd88d01,local,50,2202,15248.918024,6.908699,6.983647,2.359491,2.350215,main,7.899384,Diagnostic with CPU sampling; normal boot; nearest preceding CPU event in producer queue; not FPS qualification

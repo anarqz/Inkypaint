@@ -1,7 +1,0 @@
-base_runtime,host,order,retire_batch,mean_fps,minimum_window_fps,worst_p99_ms,capture_status,comparison_status,notes
-6cd88d01,srs,1,0,65.771429,65.4,21.108,accepted,screen_small_unproven_gain,Original PGO screen; same binary ABBA; 720p scene/1080p output; ON +0.282 percent; tails not improved; unmerged
-6cd88d01,srs,2,1,66.028571,65.8,21.418,accepted,screen_small_unproven_gain,Original PGO screen; same binary ABBA; 720p scene/1080p output; ON +0.282 percent; tails not improved; unmerged
-6cd88d01,srs,3,1,65.857143,65.4,21.352,accepted,screen_small_unproven_gain,Original PGO screen; same binary ABBA; 720p scene/1080p output; ON +0.282 percent; tails not improved; unmerged
-6cd88d01,srs,4,0,65.742857,65.4,20.862,accepted,screen_small_unproven_gain,Original PGO screen; same binary ABBA; 720p scene/1080p output; ON +0.282 percent; tails not improved; unmerged
-6cd88d01,local,,,,,,not_run,incomplete,Not scheduled after small srs screen
-6cd88d01,doloroo-main,,,,,,not_run,incomplete,Not run while other GPU applications remain open
