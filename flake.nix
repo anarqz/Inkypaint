@@ -221,6 +221,9 @@
               "-DSNX_BUILD_GUI=OFF"
               "-DSNX_DEPLOY=OFF"
               "-DSNX_JEMALLOC=OFF"
+              # Nix strips -march=native from CMAKE_C_FLAGS below, so the runtime takes an explicit
+              # CPU: this host's Ryzen 5800X is Zen 3. Remove this line for a portable build.
+              "-DSNX_RUNTIME_X86_CPU=znver3"
               (if tracy then "-DSNX_TRACY=ON" else "-DSNX_TRACY=OFF")
             ] ++ (if tracy then [ "-DCMAKE_C_FLAGS=-fno-omit-frame-pointer" "-DCMAKE_CXX_FLAGS=-fno-omit-frame-pointer" ]
                   else [ "-DCMAKE_C_FLAGS=-march=native" "-DCMAKE_CXX_FLAGS=-march=native" ]);
