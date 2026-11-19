@@ -1,0 +1,107 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright 2026 the inkypaint contributors */
+/* The raiders build's engine hooks. Its engine picks a pass's shader variant at draw time: the FilterAA
+   pass reads a mode byte that selects the FXAA variant or the pass-through variant of the same program,
+   and the game's own settings applier writes that byte too, so the wrapper writes it before every draw.
+   Its scene parameters sit in 135 static records of .data.rel.ro (0xca43820 on, stride 0x80): the getter
+   at the record's +0x40, the setter at +0x60, and every call goes through those slots indirectly. A setter
+   takes the wrapper instance in x0, the scene in x1 and the value's address in x2, so a wrapper rewrites the
+   value before the original runs and every apply and lerp of the scene lands on it, defaults included. */
+#include "nx/runtime/inkypaint_graphics_raiders.h"
+#include "nx/runtime/inkypaint_hooks.h"
+#include "nx/runtime/driver/inkypaint.h"
+#include "nx/runtime/options.h"
+#include "nx/runtime/platform/log.h"
+#include "nx/hle/hle.h"
+#include "nx/memory/mem.h"
+#include <string.h>
+
+static EngineHook g_aa;
+static EngineHook g_rbloom, g_rdof, g_rshadow, g_rshadow_pp, g_rzfog, g_ryfog;
+static EngineHook g_rflare_small, g_rflare_large, g_rshadow_map, g_rcascades, g_renvfx;
+static void put_byte(u64 a, u8 v) {
+    u64 w = a & ~3ull;
+    u32 shift = (u32)((a & 3) * 8);
+    gw32(w, (gr32(w) & ~(0xffu << shift)) | ((u32)v << shift));
+}
+/* FilterAA's draw is one shared virtual method, a slot of seven pass-class vtables, so the wrapper names
+   the class by the object's own vtable: the pass ctor at 0xb437c60 installs 0xcc03f28. The mode byte at
+   +0xa3b, read at 0xb446fb4, is the shader-slot index: 1 the FXAA variant, 0 the pass-through one. */
+static void aa_draw(CPU* c, u64 entry) {
+    u64 obj = c->x[0];
+    if (!g_settings.anti_aliasing && obj && gr64(obj) == 0xcc03f28) put_byte(obj + 0xa3b, 0);
+    g_aa.original(c, entry);
+}
+/* The Config group's three records hold the depth shadow, its post-processing and the occlusion culling
+   enable, in that order by their +0x180 chains (+0x4e0, +0x600, +0x680): the one run that checks them is
+   the first with those effects turned off. */
+static void bloom_or_dof(CPU* c, u64 entry) {
+    int off = entry == g_rbloom.address ? !g_settings.bloom : !g_settings.depth_of_field;
+    if (off && c->x[2]) gw32(c->x[2], 0);
+    (entry == g_rbloom.address ? g_rbloom : g_rdof).original(c, entry);
+}
+static void shadows_off(CPU* c, u64 entry) {
+    if (!g_settings.shadows && c->x[2]) gw32(c->x[2], 0);
+    (entry == g_rshadow.address ? g_rshadow : g_rshadow_pp).original(c, entry);
+}
+static void fog_off(CPU* c, u64 entry) {
+    if (!g_settings.fog && c->x[2]) gw32(c->x[2], 0);
+    (entry == g_rzfog.address ? g_rzfog : g_ryfog).original(c, entry);
+}
+static void flares_off(CPU* c, u64 entry) {
+    if (!g_settings.lens_flares && c->x[2]) gw32(c->x[2], 0);
+    (entry == g_rflare_small.address ? g_rflare_small : g_rflare_large).original(c, entry);
+}
+static void envfx_off(CPU* c, u64 entry) {
+    if (!g_settings.environment_effects && c->x[2]) gw32(c->x[2], 0);
+    g_renvfx.original(c, entry);
+}
+/* DynamicShadowMapSize: two u32s at the value's address, each rounded up to a multiple of 8 by the
+   original and checked against 2048. */
+static void shadow_map_set(CPU* c, u64 entry) {
+    float scale = g_settings.shadow_map_scale;
+    if (scale != 1 && c->x[2])
+        for (unsigned i = 0; i < 2; i++) {
+            u32 v = gr32(c->x[2] + i * 4);
+            if (v) gw32(c->x[2] + i * 4, (u32)((float)v * scale));
+        }
+    g_rshadow_map.original(c, entry);
+}
+/* DynamicShadowCascadeNum: one u32, which the original clamps to the engine's own range. */
+static void cascades_set(CPU* c, u64 entry) {
+    u32 most = (u32)g_settings.shadow_cascades;
+    if (most && c->x[2] && gr32(c->x[2]) > most) gw32(c->x[2], most);
+    g_rcascades.original(c, entry);
+}
+void inkypaint_graphics_raiders_init(void) {
+    if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_RAIDERS_TITLE_ID) return;
+    /* The addresses and words below are the product.100 build's. */
+    g_aa.address = 0xb443fa0;
+    memcpy(g_aa.words, ((const u32[4]){0xd50323ff, 0x140002ff, 0xf9401108, 0xd10143a4}), 16);
+    g_aa.wrapper = aa_draw;
+    g_aa.name = "anti-aliasing pass";
+    inkypaint_hook_install(&g_aa);
+    static const struct { u64 address; u32 words[4]; GuestFn wrapper; const char* name; } sites[] = {
+        {0x91eeba0, {0xf94d2428, 0xb4000068, 0x39400049, 0x39202109}, bloom_or_dof, "bloom"},
+        {0x91ef930, {0xf94d2c28, 0xb4000088, 0x39400049, 0x52821c0a}, bloom_or_dof, "depth of field"},
+        {0x91ed730, {0xf940c028, 0xb4000068, 0x39400049, 0x39138109}, shadows_off, "depth shadows"},
+        {0x91ed770, {0xf940c028, 0xb4000068, 0x39400049, 0x39180109}, shadows_off, "shadow post-processing"},
+        {0x91ed8c0, {0xd503237f, 0xa9be7bfd, 0xf9000bf3, 0x910003fd}, fog_off, "depth fog"},
+        {0x91ee060, {0xd503237f, 0xa9be7bfd, 0xf9000bf3, 0x910003fd}, fog_off, "height fog"},
+        {0x91f1ae0, {0xd503237f, 0xa9be7bfd, 0xf9000bf3, 0x910003fd}, flares_off, "lens flares small"},
+        {0x91f18e0, {0xd503237f, 0xa9be7bfd, 0xf9000bf3, 0x910003fd}, flares_off, "lens flares large"},
+        {0x91f2190, {0xd503237f, 0xa9bd7bfd, 0xf9000bf5, 0xa9024ff4}, envfx_off, "environment effects"},
+        {0x91ef3e0, {0xf946b028, 0xb4000268, 0xb9400049, 0x11001d29}, shadow_map_set, "shadow map size"},
+        {0x91ef460, {0xf946b028, 0xb4000188, 0xb9400049, 0xb943890a}, cascades_set, "shadow cascades"}
+    };
+    EngineHook* hook[] = {&g_rbloom,        &g_rdof,         &g_rshadow,     &g_rshadow_pp,
+                          &g_rzfog,         &g_ryfog,        &g_rflare_small, &g_rflare_large,
+                          &g_renvfx,        &g_rshadow_map,  &g_rcascades};
+    for (unsigned i = 0; i < 11; i++) {
+        hook[i]->address = sites[i].address;
+        memcpy(hook[i]->words, sites[i].words, sizeof sites[i].words);
+        hook[i]->wrapper = sites[i].wrapper;
+        hook[i]->name = sites[i].name;
+        inkypaint_hook_install(hook[i]);
+    }
+}
