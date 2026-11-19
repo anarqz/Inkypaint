@@ -12,8 +12,15 @@
    by exactly yaw. After the call the wrapper takes its addition back out, so every other reader of the
    velocity sees the game's own value. The pitch the update takes from the controller's attitude matrix
    at [[camera+0x1828]+0x68]+0x3f50 (stored at camera+0x15c8, 0xa481410), which the wrapper sets to the
-   pitch the mouse has turned to, so the game's limits still apply. The signs and the sample's unit keep
-   the 0100 calibration: one run confirms them. */
+   pitch the mouse has turned to, so the game's limits still apply.
+
+   The pitch the game RENDERS does not come from that field: it is an eye/interest height pair that a spline
+   chases, and the chase's parameter is the sensor-side tilt at camera+0x178, copied each pass from the
+   six-axis pipeline. With no motion data that pipeline holds its stale value, so at an engage the chase
+   runs its angle (camera+0x15c0) to its up target of -75 and the camera looks at the sky, whatever the
+   pitch field says. The wrapper holds the tilt at rest through the sentinel and once at engage, so the
+   chase starts from its near-level default instead. The signs and the sample's unit keep the 0100
+   calibration: one run confirms them. */
 #include "nx/runtime/inkypaint_mouselook_raiders.h"
 #include "nx/runtime/inkypaint_mouselook_common.h"
 #include "nx/runtime/driver/inkypaint.h"
@@ -48,6 +55,8 @@ static MouselookCam g_cam = {
     .sensor_off = 0x1828,
     .sensor_link = 0x68,
     .view_off = 0x198,
+    .hold_off = 0x178,
+    .angle_off = 0x15c0,
     .yaw_add = raiders_yaw_add,
     .yaw_take_back = raiders_yaw_take_back,
     .limit_up = 60.0f,

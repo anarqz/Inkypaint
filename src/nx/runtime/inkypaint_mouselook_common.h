@@ -23,16 +23,18 @@
 typedef struct MouselookCam {
     /* The camera object's field offsets: the pitch it holds in degrees while it reads the attitude, the
        link to the controller's sensor block (sensor_off on the camera, sensor_link on the link), and the
-       view vector, for the trace. */
-    uint32_t pitch_off, sensor_off, sensor_link, view_off;
+       view vector, for the trace. hold_off names a sensor-side tilt parameter the wrapper holds at zero
+       through the sentinel and once at engage, and angle_off the angle the game chases with it, for the
+       trace: both 0 when the game has no such path. */
+    uint32_t pitch_off, sensor_off, sensor_link, view_off, hold_off, angle_off;
     /* The game's yaw input path: yaw_add puts one turn in (never a rate), yaw_take_back undoes what the
        update consumed while it ran. yaw_take_back can be null. */
     void (*yaw_add)(struct MouselookCam* m, uint64_t camera, uint64_t sensor, float yaw, float rad);
     void (*yaw_take_back)(struct MouselookCam* m, uint64_t camera, uint64_t sensor);
     /* The wrapper's state: the pitch the mouse has turned to, the limits, what the last yaw_add left for
-       yaw_take_back, and the trace. */
+       yaw_take_back, the sentinel state of the last pass, and the trace. */
     float pitch_deg, limit_up, limit_down, inj_a, inj_b;
-    int trace;
+    int trace, was_hold;
     unsigned trace_n;
 } MouselookCam;
 
