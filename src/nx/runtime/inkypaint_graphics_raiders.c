@@ -19,6 +19,55 @@
 static EngineHook g_aa;
 static EngineHook g_rbloom, g_rdof, g_rshadow, g_rshadow_pp, g_rzfog, g_ryfog;
 static EngineHook g_rflare_small, g_rflare_large, g_rshadow_map, g_rcascades, g_renvfx;
+static EngineHook g_rapply;
+/* The graphics settings apply (0xb50ac60). With a save's bytes matching its stored state it takes a fast path
+   that never recomputes: it writes the present crop from the pair stored at +0x10, whatever that pair is. The
+   constructor stores the docked 4K pair there at boot, so the apply alone would keep the 4K picture whatever the
+   resolution table says. The wrapper below replaces a full-size pair at +0x10 with the picked one and sets the
+   apply's own 'the picture changed' bit (+0x8, 0x200000): the apply then writes the crop, its params and its
+   stored pair from the wrapper's value, the same way it writes its own. A pair the game itself computed smaller
+   (its quality tiers) is left alone. */
+static void present_size_apply(CPU* c, u64 entry) {
+    static const u32 picked[4][2] = {{3840, 2160}, {1920, 1080}, {1280, 720}, {854, 480}};
+    unsigned pick = (unsigned)g_settings.emulated_tv_resolution;
+    u64 s = c->x[0];
+    if (pick <= 3 && s) {
+        u32 w = picked[pick][0], h = picked[pick][1], cw = gr32(s + 0x10), ch = gr32(s + 0x14);
+        int full = (cw == 3840 && ch == 2160) || (cw == 1920 && ch == 1080);
+        if (full && (cw != w || ch != h)) {
+            gw32(s + 0x10, w);
+            gw32(s + 0x14, h);
+            gw32(s + 0x8, gr32(s + 0x8) | 0x200000u);
+            LOG_LIMIT(2, "hooks: the game's picture is %ux%u\n", w, h);
+        }
+    }
+    g_rapply.original(c, entry);
+}
+/* The build's resolution table in .rodata at 0xc181c04: seven (w, h) pairs, stride 8, the single source of the
+   window sizes its graphics settings apply (0xb50ac60, the only reader) gives the present window: the apply caps
+   its crop with the entry the active quality picks, and reads the same entries for its settings and its menu, so
+   a rewritten entry sizes the whole picture and nothing sees a value the apply did not write. The loader maps
+   .rodata read-only (loader.c), so the page lifts for the writes and drops back. */
+static void present_size_patch(void) {
+    static const u32 built[7][2] = {{640, 480},   {720, 480},  {1280, 720}, {1600, 900},
+                                    {1920, 1080}, {2560, 1440}, {3840, 2160}};
+    static const u32 picked[4][2] = {{3840, 2160}, {1920, 1080}, {1280, 720}, {854, 480}};
+    unsigned pick = (unsigned)g_settings.emulated_tv_resolution;
+    u64 table = 0xc181c04, page = table & ~0xfffull;
+    if (pick > 3) return;
+    for (unsigned i = 0; i < 7; i++)
+        if (gr32(table + i * 8) != built[i][0] || gr32(table + i * 8 + 4) != built[i][1]) {
+            WARN("hooks: the resolution table does not match this executable\n");
+            return;
+        }
+    if (mem_set_state(page, 0x1000, MS_CODE, PERM_RW)) return;
+    for (unsigned i = 0; i < 7; i++) {
+        gw32(table + i * 8, picked[pick][0]);
+        gw32(table + i * 8 + 4, picked[pick][1]);
+    }
+    mem_set_state(page, 0x1000, MS_CODE, PERM_R);
+    LOG("hooks: the game's picture is %ux%u\n", picked[pick][0], picked[pick][1]);
+}
 static void put_byte(u64 a, u8 v) {
     u64 w = a & ~3ull;
     u32 shift = (u32)((a & 3) * 8);
@@ -76,6 +125,12 @@ static void cascades_set(CPU* c, u64 entry) {
 void inkypaint_graphics_raiders_init(void) {
     if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_RAIDERS_TITLE_ID) return;
     /* The addresses and words below are the product.100 build's. */
+    present_size_patch();
+    g_rapply.address = 0xb50ac60;
+    memcpy(g_rapply.words, ((const u32[4]){0xd503237f, 0xd10143ff, 0xa9017bfd, 0xa9025ff8}), 16);
+    g_rapply.wrapper = present_size_apply;
+    g_rapply.name = "present size apply";
+    inkypaint_hook_install(&g_rapply);
     g_aa.address = 0xb443fa0;
     memcpy(g_aa.words, ((const u32[4]){0xd50323ff, 0x140002ff, 0xf9401108, 0xd10143a4}), 16);
     g_aa.wrapper = aa_draw;

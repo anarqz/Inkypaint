@@ -150,6 +150,14 @@ setting TV resolution
     help The picture that the game is told the TV shows in TV mode: 0 = 1920x1080; 1 = 3840x2160 where the window's
     help display's mode is that large, else 1920x1080; 2 = 3840x2160 on any display. One game renders the parts it made
     help for a 4K TV only when this answer is 3840x2160. A Switch game is told 1920x1080
+setting Emulated TV resolution
+    key emulated_tv_resolution
+    int 0 3
+    default 1
+    startup
+    words 4K|1080p|720p|480p
+    help The picture one game's engine renders its window and its UI at, in place of the 4K one it builds for a
+    help TV: 0 = 3840x2160, 1 = 1920x1080, 2 = 1280x720, 3 = 854x480. The engine reads it at its start
 setting Fullscreen
     key fullscreen
     int 0 1
