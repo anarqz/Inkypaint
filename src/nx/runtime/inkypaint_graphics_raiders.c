@@ -17,6 +17,7 @@
 #include <string.h>
 
 static EngineHook g_aa;
+static u32 g_aa_logged;
 static EngineHook g_rbloom, g_rdof, g_rshadow, g_rshadow_pp, g_rzfog, g_ryfog;
 static EngineHook g_rflare_small, g_rflare_large, g_rshadow_map, g_rcascades, g_renvfx;
 static EngineHook g_rapply;
@@ -73,12 +74,18 @@ static void put_byte(u64 a, u8 v) {
     u32 shift = (u32)((a & 3) * 8);
     gw32(w, (gr32(w) & ~(0xffu << shift)) | ((u32)v << shift));
 }
-/* FilterAA's draw is one shared virtual method, a slot of seven pass-class vtables, so the wrapper names
-   the class by the object's own vtable: the pass ctor at 0xb437c60 installs 0xcc03f28. The mode byte at
-   +0xa3b, read at 0xb446fb4, is the shader-slot index: 1 the FXAA variant, 0 the pass-through one. */
+/* FilterAA's holder draw at 0xb43d2a0 is reached through a dispatch slot, so it is hookable. It takes the
+   holder in x0 and calls the pass draw 0xb443ec0 directly with the pass at holder+0x2e0. A direct call is
+   compiled into its caller, so a hook at 0xb443ec0 never fires. The pass ctor 0xb43f340 installs the pass
+   vtable 0xcc03fc0; 0xcc03f28 is the holder's vtable, which 0xb437c60 installs. Patch the mode byte at pass+0xa3b before
+   the original calls the draw: it is the shader-slot index, 1 the FXAA variant, 0 the pass-through one. */
 static void aa_draw(CPU* c, u64 entry) {
-    u64 obj = c->x[0];
-    if (!g_settings.anti_aliasing && obj && gr64(obj) == 0xcc03f28) put_byte(obj + 0xa3b, 0);
+    u64 holder = c->x[0], pass = holder + 0x2e0;
+    if (!g_settings.anti_aliasing && holder && gr64(pass) == 0xcc03fc0) {
+        put_byte(pass + 0xa3b, 0);
+        if (!(__atomic_fetch_or(&g_aa_logged, 1, __ATOMIC_RELAXED) & 1))
+            LOG("graphics: anti-aliasing pass takes the plain variant\n");
+    }
     g_aa.original(c, entry);
 }
 /* The Config group's three records hold the depth shadow, its post-processing and the occlusion culling
@@ -131,8 +138,8 @@ void inkypaint_graphics_raiders_init(void) {
     g_rapply.wrapper = present_size_apply;
     g_rapply.name = "present size apply";
     inkypaint_hook_install(&g_rapply);
-    g_aa.address = 0xb443fa0;
-    memcpy(g_aa.words, ((const u32[4]){0xd50323ff, 0x140002ff, 0xf9401108, 0xd10143a4}), 16);
+    g_aa.address = 0xb43d2a0;
+    memcpy(g_aa.words, ((const u32[4]){0xd503237f, 0xd10503ff, 0xa90e7bfd, 0xa90f6ffc}), 16);
     g_aa.wrapper = aa_draw;
     g_aa.name = "anti-aliasing pass";
     inkypaint_hook_install(&g_aa);

@@ -18,6 +18,7 @@
 #include "gpu/nvn/nvn.hook.h"
 #include "nx/gpu/nvn/nvn_driver.h"
 #include "nx/gpu/nvn/nvn_tex.h"
+#include "snx_settings.h"
 #include "nx/gpu/nvn/nvn_tic.h"
 #include "nx/gpu/nvn/nvn_section.h"
 #include "nx/gpu/texture/blocklinear.h"
@@ -963,7 +964,17 @@ void nvn_TextureBuilderSetSize1D(CPU* c, u64 b, i32 w) {
 }
 void nvn_TextureBuilderSetSize2D(CPU* c, u64 b, i32 w, i32 h) {
     NvnTexBuilder* o = TB(b);
-    (void)c;
+    if (g_settings.stats) {
+        static struct { i32 w, h; } seen[64];
+        static u32 nseen;
+        u32 i;
+        for (i = 0; i < nseen; i++)
+            if (seen[i].w == w && seen[i].h == h) break;
+        if (i == nseen && nseen < 64) {
+            seen[nseen].w = w, seen[nseen].h = h, ++nseen;
+            WARN("diag size: %dx%d lr=%llx\n", w, h, (unsigned long long)c->x[30]);
+        }
+    }
     o->d.width = (u32)w;
     o->d.height = (u32)h;
     o->d.depth = 1;
