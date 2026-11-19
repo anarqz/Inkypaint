@@ -18,6 +18,8 @@ typedef struct RendererPrepare {
     u32 shipped;                 /* the programs it translated, this run */
     u32 shaders;                 /* shaders of earlier runs, theirs included */
     u32 pipes, pipes_made;       /* pipelines of earlier runs, and those made */
+    u32 warm, warm_made;          /* shipped program parts queued to warm into the driver's cache, and those made */
+    u32 warm_hit;                 /* the made ones the driver's cache already had */
     int scanning;                /* the pass runs */
     int loaded;                  /* the shader files of earlier runs are read */
     int done;
