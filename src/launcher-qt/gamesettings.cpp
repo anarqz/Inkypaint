@@ -50,7 +50,17 @@ const QVariantList& catalog() {
                            "toggle", "1", true),
                    setting("adapt_aspect", "Graphics", "Fill wide windows",
                            "Widens the world to the window, the interface stays 16:9.", "toggle", "1", true),
-                   setting("language", "Display", "Game language", "", "choice", "1", true, languages)}),
+                   setting("language", "Display", "Game language", "", "choice", "1", true, languages),
+                   setting("stats", "Display", "Show stats",
+                           "Frames a second, frame times, and the processor, memory and GPU load, in a corner of "
+                           "the game. F12 switches it while you play.", "toggle", "0", false),
+                   setting("stats_corner", "Display", "Stats corner", "", "choice", "tl", false,
+                           {option("tl", "Top left"), option("tr", "Top right"), option("bl", "Bottom left"),
+                            option("br", "Bottom right")}),
+                   setting("tv_resolution", "Display", "TV mode picture",
+                           "The picture the game is told the TV shows in TV mode. A Switch game is told 1920×1080.",
+                           "choice", "1", false,
+                           {option("0", "1920×1080"), option("1", "Follow the display"), option("2", "3840×2160")})}),
             group("Graphics", "graphics",
                   {setting("resolution", "Graphics", "Resolution", "Scale the 3D scene, keeping the interface at its normal resolution. 1× follows the game. Above 1× the game gets more graphics memory and uses at least 6 GB of memory.",
                            "choice", "1", true,
@@ -77,6 +87,20 @@ const QVariantList& catalog() {
                    setting("depth_of_field", "Graphics", "Depth of field", "The game's focus blur.", "toggle", "1", true),
                    setting("vignette", "Graphics", "Vignette", "The game's vignette pass.", "toggle", "1", true),
                    setting("fog", "Graphics", "Fog", "Depth and height fog.", "toggle", "1", true),
+                   setting("lod_scale", "Graphics", "Model detail", "Lower values make the game switch models to their simpler detail earlier, which lowers the vertex cost of a frame.", "choice", "1", true,
+                           {option("1", "Game"), option("0.6", "Reduced"), option("0.35", "Low"), option("0.2", "Lowest")}),
+                   setting("anti_aliasing", "Graphics", "Anti-aliasing", "The game's own shader anti-aliasing pass. Off takes the plain variant.", "toggle", "1", true),
+                   setting("lens_flares", "Graphics", "Lens flares", "The game's lens flare passes. Off turns both off in the engine.", "toggle", "1", true),
+                   setting("shadow_map_scale", "Graphics", "Shadow map scale",
+                           "The engine's shadow map size. Lower values scale it down, which lowers the cost of the shadow passes.",
+                           "choice", "1", true,
+                           {option("1", "Game"), option("0.5", "Half"), option("0.25", "Quarter")}),
+                   setting("shadow_cascades", "Graphics", "Shadow cascades",
+                           "The most shadow cascades the engine draws. Fewer lower the cost of shadows.",
+                           "choice", "0", true,
+                           {option("0", "Game"), option("1", "1"), option("2", "2"), option("3", "3"), option("4", "4")}),
+                   setting("field_env_effects", "Graphics", "Environment effects",
+                           "The field's environment effects. Off turns their passes off in the engine.", "toggle", "1", true),
                    setting("dynamic_resolution", "Graphics", "Dynamic resolution", "Adjust scene quality to completed GPU work. Resolution is the maximum scale.", "toggle", "0", true),
                    setting("dynamic_resolution_min", "Graphics", "Minimum render scale", "The lower limit for dynamic resolution.", "choice", "0.5", true,
                            {option("0.25", "0.25×"), option("0.5", "0.5×"), option("0.625", "0.625×"), option("0.75", "0.75×"), option("1", "1×")}),
@@ -90,9 +114,21 @@ const QVariantList& catalog() {
                 setting("keyboard_mouse_enabled", "Keyboard and mouse", "Keyboard and mouse input",
                         "Controller activity takes priority. Keyboard and mouse resume after the controller is idle.", "toggle", "1", false),
                 setting("native_mouse_camera", "Keyboard and mouse", "Experimental mouse camera",
-                        "The mouse turns the camera directly, like a PC game, and the game's motion controls are not "
-                        "needed. Turn it off to use the regular mouse aim below, which works like motion controls.",
+                        "The mouse turns the camera directly, like a PC game, and the game's motion "
+                        "controls are not needed. Turn it off to use the regular mouse aim below, which works "
+                        "like motion controls.",
                         "toggle", "0", false),
+                setting("mouselook_sensitivity", "Keyboard and mouse", "Camera sensitivity",
+                        "How far the experimental mouse camera turns horizontally.", "choice", "100", false,
+                        {option("25", "25%"), option("50", "50%"), option("75", "75%"), option("100", "100%"),
+                         option("125", "125%"), option("150", "150%"), option("200", "200%"),
+                         option("300", "300%"), option("400", "400%"), option("600", "600%"),
+                         option("800", "800%"), option("1000", "1000%")}),
+                setting("mouselook_vertical_sensitivity", "Keyboard and mouse", "Camera vertical sensitivity",
+                        "The up and down turn of the experimental mouse camera, compared to the horizontal one.",
+                        "choice", "100", false,
+                        {option("50", "50%"), option("75", "75%"), option("100", "Same"), option("125", "125%"),
+                         option("150", "150%"), option("200", "200%")}),
                 setting("gamepad_menu_layout", "Controllers", "Xbox/PlayStation layout in menus",
                         "Bottom button confirms in menus and activates visible A-button interaction prompts. Gameplay restores its own layout when the prompt disappears. Prompts keep Nintendo labels.", "toggle", "0", false)}),
             group("Controller input", "controls",
@@ -102,6 +138,13 @@ const QVariantList& catalog() {
                            "How strongly your controller vibrates when the game asks. Off turns it off.", "choice", "100",
                            false,
                            {option("0", "Off"), option("40", "Light"), option("70", "Medium"), option("100", "Full")}),
+                   setting("gamepad_swap_ab", "Controllers", "Swap A and B",
+                           "A and B trade places in play, for Xbox and PlayStation layouts.", "toggle", "0", false),
+                   setting("gamepad_background", "Controllers", "Background input",
+                           "The controllers still play the game while its window is not focused.", "toggle", "0", false),
+                   setting("gamepad_joycon_pair", "Controllers", "Pair Joy-Cons",
+                           "A left and right Joy-Con play together. Restart the game after changing this.",
+                           "choice", "1", false, {option("0", "Separate"), option("1", "Together")}),
                    setting("gamepad_map", "Controllers", "Controller buttons", "Gameplay mappings. The optional menu layout swaps A/B and X/Y in menus.", "controller_map", "", false)}),
             group("Keyboard and mouse", "keyboard",
                   {setting("mouse_aim", "Keyboard and mouse", "Mouse aim",
@@ -120,6 +163,12 @@ const QVariantList& catalog() {
                            {option("50", "50%"), option("75", "75%"), option("100", "Same"), option("125", "125%"),
                             option("150", "150%")}),
                    setting("mouse_invert_y", "Keyboard and mouse", "Invert vertical aim", "", "toggle", "0", false),
+                   setting("input_rate", "Keyboard and mouse", "Input rate",
+                           "How often the mouse and keyboard are collected between the display's passes. A higher "
+                           "rate lowers the mouse's latency, at a small CPU cost.",
+                           "choice", "100", false,
+                           {option("60", "60 Hz"), option("100", "100 Hz"), option("125", "125 Hz"),
+                            option("144", "144 Hz"), option("240", "240 Hz")}),
                    key("ls_up", "Move forward", "W"), key("ls_down", "Move back", "S"), key("ls_left", "Move left", "A"),
                    key("ls_right", "Move right", "D"), key("zr", "Shoot (ZR)", "Mouse Left"),
                    key("r", "Sub weapon (R)", "Mouse Right"), key("zl", "Swim (ZL)", "Left Shift"),
@@ -156,6 +205,20 @@ const QVariantList& catalog() {
                    setting("pipeline_libraries", "Performance", "Pipeline libraries",
                            "Links the parts of a pipeline that compile once. Off makes each pipeline compile its shaders whole.",
                            "toggle", "1", true),
+                   setting("pipeline_optimize", "Performance", "Pipeline optimization",
+                           "A pipeline linked from libraries is optimized in the background, for faster GPU drawing. "
+                           "Off keeps the fast link and skips the second compile, at some drawing speed.",
+                           "toggle", "1", true),
+                   setting("pipeline_warm", "Performance", "Pipeline warming",
+                           "Shaders found during preparation are compiled into the driver's cache before a draw "
+                           "asks for them. All parts is a long first compile that later runs take from the cache.",
+                           "choice", "1", true,
+                           {option("0", "Off"), option("1", "Large parts only"), option("2", "All parts")}),
+                   setting("pipeline_threads", "Performance", "Pipeline threads",
+                           "The threads that make new pipelines while the game goes on. Auto uses all but two, at "
+                           "low priority past the first two.", "choice", "0", false,
+                           {option("0", "Auto"), option("2", "2"), option("4", "4"), option("8", "8"),
+                            option("16", "16"), option("32", "32")}),
                    setting("quick_pipelines", "Performance", "Quick first draws",
                            "Compiles a quick pipeline for a new draw and replaces it with an optimized one in the background. "
                            "Needs Pipeline libraries off.", "toggle", "0", true),
@@ -168,7 +231,21 @@ const QVariantList& catalog() {
                    setting("precise_float", "Performance", "Shader math",
                            "Fast lets the driver optimize the game's shaders. Exact rounds as the Switch does.", "choice",
                            "2", false,
-                           {option("2", "Fast (recommended)"), option("1", "Exact"), option("0", "Fast everywhere")})}),
+                           {option("2", "Fast (recommended)"), option("1", "Exact"), option("0", "Fast everywhere")}),
+                   setting("frame_pacing", "Performance", "Frame pacing",
+                           "With VSync on: the game's next frame can also wait until the frame before is on the "
+                           "display, so frames don't queue for it. A display whose refresh is no whole fraction of "
+                           "the game's frame is never waited for.",
+                           "choice", "1", false,
+                           {option("0", "Timer"), option("1", "Display (recommended)"), option("2", "Display and hold")}),
+                   setting("memory_gb", "Performance", "Memory",
+                           "The memory the game sees. A game that runs out on the console's amount needs more.",
+                           "choice", "0", false,
+                           {option("0", "Console's (3.2 GB)"), option("6", "6 GB (4.8 GB)"), option("8", "8 GB (6.8 GB)"),
+                            option("10", "10 GB (8 GB)"), option("12", "12 GB (experimental)")}),
+                   setting("vulkan_video", "Graphics", "Vulkan Video decode",
+                           "H.264 movies decode on the GPU where the driver has Vulkan Video. Experimental.",
+                           "toggle", "0", false)}),
         };
     }();
     return groups;
@@ -202,12 +279,14 @@ void GameSettings::setGame(const QString& game) {
     emit changed();
 }
 
-/// The graphics options that act through Splatoon 3's own hooks (inkypaint_graphics.c, inkypaint_framerate.c) do
-/// nothing in Raiders, so its page doesn't list them. Every other setting is the runtime's, for any game
+/// The graphics options that act through the 0100 executable's own hooks alone (its LOD bind and vignette
+/// binder have no twin in Raiders, and the framerate hooks drive smooth motion and dynamic resolution
+/// there) do nothing in Raiders, so its page doesn't list them. Every other setting is the runtime's or
+/// works through both executables' hooks, for any game
 bool GameSettings::appliesTo(const QString& key) const {
     static const QSet<QString> splatoonOnly = {
-        "adapt_aspect", "bloom", "depth_of_field", "vignette", "fog", "smooth_motion",
-        "dynamic_resolution", "dynamic_resolution_min", "dynamic_resolution_fps"};
+        "adapt_aspect", "vignette", "smooth_motion",
+        "dynamic_resolution", "dynamic_resolution_min", "dynamic_resolution_fps", "lod_scale"};
     return game_ != QLatin1String("raiders") || !splatoonOnly.contains(key);
 }
 bool GameSettings::exists() const { return QFileInfo::exists(path_); }
@@ -314,6 +393,10 @@ void GameSettings::applyGraphicsPreset(const QString& name) {
         {"resolution", fast ? "0.75" : high ? "1.5" : "1"},
         {"dynamic_resolution", high ? "0" : "1"}, {"dynamic_resolution_min", fast ? "0.5" : "0.625"},
         {"dynamic_resolution_fps", "60"}, {"shadows", fast ? "0" : "1"}, {"bloom", fast ? "0" : "1"},
+        {"lod_scale", fast ? "0.35" : high ? "1" : "0.6"},
+        {"anti_aliasing", fast ? "0" : "1"},
+        {"lens_flares", fast ? "0" : "1"}, {"shadow_map_scale", fast ? "0.5" : "1"},
+        {"shadow_cascades", fast ? "2" : "0"}, {"field_env_effects", fast ? "0" : "1"},
         {"depth_of_field", high ? "1" : "0"}, {"vignette", fast ? "0" : "1"}, {"fog", "1"},
         {"anisotropy", fast ? "1" : high ? "16" : "4"}, {"texture_lod_bias", fast ? "1" : "0"},
         {"presentation_filter", "1"}, {"smooth_motion", "0"}, {"fps_limit", "game"}, {"vsync", "1"}
