@@ -31,6 +31,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
@@ -47,6 +48,9 @@
 #define GRID0_PRESENCE_MIN_NS  (3ull * 1000000000ull)  /* however often the game sets it */
 #define GRID0_PRESENCE_KEEP_NS (60ull * 1000000000ull) /* the server drops a presence after minutes without one */
 #define GRID0_ONLINE_FILE      "online.ini"
+#define GRID0_DEV_FILE         "grid0-dev.ini" /* a dev server's machine account, in the users folder */
+#define GRID0_DEV_SERVER       "127.0.0.1"     /* scripts/dev-server.sh's edge */
+#define GRID0_DEV_NAT          "127.0.0.2"     /* and its NAT check's second address */
 
 /* The public certificate of the SwitchNet Local CA, the one switchnet-nro installs on a console, which signs a
    SwitchNet server's certificates for the console's server names. A certificate, not a key: it grants nothing on its
@@ -175,34 +179,145 @@ static void password_from_launcher(void) {
     OPENSSL_cleanse(line, sizeof line);
 }
 
+/* The machine's account on a dev server, into g_hle.grid0's user and password: users/grid0-dev.ini, made with a
+   random name and password the first time. The dev server makes the account at the first sign-in with them
+   (baas.dev_machine_accounts), so every machine is a player of its own, with no bot or website step. The file holds
+   the password, so it is made 0600 and one other users can read is refused: 0, or -1 */
+static int dev_account(void) {
+    HleGrid0* g = &g_hle.grid0;
+    char *dir = snx_users_dir(g_exedir[0] ? g_exedir : "."), *path = dir ? snx_path_join(dir, GRID0_DEV_FILE) : NULL;
+    char *text = NULL, *key, *value;
+    size_t length;
+    SnxIni ini;
+    int rc = -1;
+    if (!path) goto done;
+    if (!snx_is_file(path)) {
+        unsigned char raw[22];
+        char id[13], secret[33], *made;
+        int i;
+        if (RAND_bytes(raw, sizeof raw) != 1) goto done;
+        for (i = 0; i < 6; i++) snprintf(id + 2 * i, 3, "%02x", raw[i]);
+        for (i = 0; i < 16; i++) snprintf(secret + 2 * i, 3, "%02x", raw[6 + i]);
+        OPENSSL_cleanse(raw, sizeof raw);
+        made = snx_format("; This machine's account on a GRID0+ dev server (grid0_dev=1), made by the runtime.\n"
+                          "; Delete the file for a new account.\nuser=dev.%s\npassword=%s\n",
+                          id, secret);
+        OPENSSL_cleanse(secret, sizeof secret);
+#ifndef _WIN32
+        {
+            mode_t mask = umask(077); /* never readable by others, not even until the chmod */
+            int failed = !made || snx_mkdirs(dir) || snx_write_file(path, made, strlen(made));
+            umask(mask);
+            if (failed && made) {
+                OPENSSL_cleanse(made, strlen(made));
+                free(made);
+                made = NULL;
+            }
+        }
+        if (!made) {
+            WARN("GRID0+: %s could not be written: no dev server account\n", path);
+            goto done;
+        }
+#else
+        if (!made || snx_mkdirs(dir) || snx_write_file(path, made, strlen(made))) {
+            if (made) OPENSSL_cleanse(made, strlen(made));
+            free(made);
+            WARN("GRID0+: %s could not be written: no dev server account\n", path);
+            goto done;
+        }
+#endif
+        OPENSSL_cleanse(made, strlen(made));
+        free(made);
+#ifndef _WIN32
+        chmod(path, 0600);
+#endif
+    }
+#ifndef _WIN32
+    {
+        struct stat st;
+        if (stat(path, &st) || (st.st_mode & 077)) {
+            WARN("GRID0+: %s can be read by other users of this machine, so it isn't used: chmod 600 it\n", path);
+            goto done;
+        }
+    }
+#endif
+    text = (char*)snx_read_file(path, &length);
+    if (!text) goto done;
+    snx_ini_start(&ini, text);
+    while (snx_ini_next(&ini, &key, &value)) {
+        if (ini.section[0]) continue;
+        if (!strcmp(key, "user") && strlen(value) < sizeof g->user) strcpy(g->user, value);
+        if (!strcmp(key, "password") && strlen(value) < sizeof g->password) strcpy(g->password, value);
+    }
+    rc = g->user[0] && g->password[0] ? 0 : -1;
+    if (rc) WARN("GRID0+: %s has no user and password: delete it for a new account\n", path);
+done:
+    if (text) OPENSSL_cleanse(text, strlen(text));
+    free(text);
+    free(path);
+    free(dir);
+    return rc;
+}
+/* grid0_ca_file's first certificate, or the SwitchNet Local CA's without one: NULL when it can't be read */
+static X509* read_ca(void) {
+    BIO* bio;
+    X509* ca;
+    if (g_settings.grid0_dev_server) {
+        if (!g_settings.grid0_dev_server_ca[0]) {
+            WARN("GRID0+: grid0_dev=1 needs grid0_ca_file, the dev server's CA (scripts/dev-server.sh env): no "
+                 "online play\n");
+            return NULL;
+        }
+        bio = BIO_new_file(g_settings.grid0_dev_server_ca, "r");
+        ca = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+        if (!ca) WARN("GRID0+: grid0_ca_file=%s is no PEM certificate: no online play\n", g_settings.grid0_dev_server_ca);
+    } else {
+        bio = BIO_new_mem_buf(grid0_ca_pem, (int)sizeof grid0_ca_pem - 1);
+        ca = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+    }
+    BIO_free(bio);
+    ERR_clear_error();
+    return ca;
+}
+
 void grid0_init(void) {
     HleGrid0* g = &g_hle.grid0;
     const char* nat = g_settings.grid0_nat_address;
-    BIO* bio;
+    const char* server = g_settings.grid0_server;
     X509* ca;
     if (!g_settings.grid0) return;
     pc_init(&g->cv); /* used only while GRID0+ is on */
-    password_from_launcher();
-    if (!g->password[0]) password_from_file();
+    password_from_launcher(); /* read even for a dev server, so the launcher's stdin is never left waiting */
     if (!g_settings.network || g_settings.airplane_mode) {
         WARN("GRID0+ is on, but the game is offline (network=0 or airplane mode): no online play\n");
         return;
     }
-    if (!g_settings.grid0_user[0] || !g->password[0]) {
+    if (g_settings.grid0_dev_server) {
+        /* the machine's own account, never the GRID0+ one the launcher holds */
+        OPENSSL_cleanse(g->password, sizeof g->password);
+        if (dev_account()) return;
+        if (!server[0] || !strcasecmp(server, GRID0_DEFAULT_SERVER) || !strcmp(server, GRID0_LEGACY_SERVER))
+            server = GRID0_DEV_SERVER;
+        if (!nat[0] && !strcmp(server, GRID0_DEV_SERVER)) nat = GRID0_DEV_NAT;
+    } else {
+        if (!g->password[0]) password_from_file();
+        snprintf(g->user, sizeof g->user, "%s", g_settings.grid0_user);
+    }
+    if (!g->user[0] || !g->password[0]) {
         WARN("GRID0+ is on, but it has no %s: sign in from the launcher's Online page (or set grid0_user, and "
              "grid0_password in users/online.ini)\n",
-             g_settings.grid0_user[0] ? "password" : "user name");
+             g->user[0] ? "password" : "user name");
         return;
     }
-    if (split_server(g_settings.grid0_server, g->server, sizeof g->server, &g->port, 443)) {
-        WARN("GRID0+: invalid grid0_server=%s: no online play\n", g_settings.grid0_server);
+    if (split_server(server, g->server, sizeof g->server, &g->port, 443)) {
+        WARN("GRID0+: invalid grid0_server=%s: no online play\n", server);
         return;
     }
     if (g->port == 443 && !strcmp(g->server, GRID0_LEGACY_SERVER))
         snprintf(g->server, sizeof g->server, "%s", GRID0_DEFAULT_SERVER);
     if (address_of(g->server, g->ip)) {
         WARN("GRID0+: grid0_server=%s is no host or host:port this computer can resolve: no online play\n",
-             g_settings.grid0_server);
+             server);
         return;
     }
     if (!nat[0] && g->port == 443 && !strcasecmp(g->server, GRID0_DEFAULT_SERVER)) nat = GRID0_DEFAULT_NAT;
@@ -210,21 +325,26 @@ void grid0_init(void) {
     if (nat[0] && address_of(nat, g->ip2))
         WARN("GRID0+: grid0_nat_address=%s can't be resolved: Pia's NAT check goes to the server, and won't finish\n",
              nat);
-    /* the CA, as DER for the ssl service's certificate list */
-    bio = BIO_new_mem_buf(grid0_ca_pem, (int)sizeof grid0_ca_pem - 1);
-    ca = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
+    /* the CA, as DER for the ssl service's certificate list: the game's own TLS trusts it too, so a dev server's
+       has to replace it here, not only in this file's requests */
+    ca = read_ca();
+    if (!ca && g_settings.grid0_dev_server) return;
     if (ca) {
         int n = i2d_X509(ca, NULL);
         unsigned char* p = g->ca;
         if (n > 0 && (size_t)n <= sizeof g->ca && i2d_X509(ca, &p) == n) g->ca_size = (size_t)n;
     }
     X509_free(ca);
-    BIO_free(bio);
     ERR_clear_error();
+    if (!g->ca_size && g_settings.grid0_dev_server) {
+        WARN("GRID0+: grid0_ca_file=%s is larger than %u bytes: no online play\n", g_settings.grid0_dev_server_ca,
+             (unsigned)sizeof g->ca);
+        return;
+    }
     if (!g->ca_size) fatal("GRID0+: the SwitchNet Local CA can't be read\n");
     g->on = 1;
     LOG("GRID0+: on, server %u.%u.%u.%u:%u, NAT check at %u.%u.%u.%u, user %s\n", g->ip[0], g->ip[1], g->ip[2],
-        g->ip[3], g->port, g->ip2[0], g->ip2[1], g->ip2[2], g->ip2[3], g_settings.grid0_user);
+        g->ip[3], g->port, g->ip2[0], g->ip2[1], g->ip2[2], g->ip2[3], g->user);
     worker_start(); /* its first job is the sign-in */
 }
 
@@ -557,13 +677,13 @@ static const char* json_text(const cJSON* o, const char* key) {
    g_hle.grid0.failure saying why */
 static int sign_in_now(void) {
     HleGrid0* g = &g_hle.grid0;
-    char user[3 * sizeof g_settings.grid0_user], password[3 * sizeof g->password], *form;
+    char user[3 * sizeof g->user], password[3 * sizeof g->password], *form;
     const char *id, *access, *error;
     cJSON *json, *claims;
     Response r;
     i64 expiry = (i64)time(NULL) + 1800;
     u64 account = 0;
-    form_escape(user, sizeof user, g_settings.grid0_user);
+    form_escape(user, sizeof user, g->user);
     form_escape(password, sizeof password, g->password);
     form = snx_format("username=%s&password=%s", user, password);
     OPENSSL_cleanse(password, sizeof password);
@@ -604,7 +724,7 @@ static int sign_in_now(void) {
         pm_unlock(&g->lk);
         cJSON_Delete(json);
         free(r.body);
-        WARN("GRID0+: signed in as %s\n", g_settings.grid0_user);
+        WARN("GRID0+: signed in as %s%s\n", g->user, g_settings.grid0_dev_server ? " on the dev server" : "");
         return 0;
     }
     pm_lock(&g->lk);

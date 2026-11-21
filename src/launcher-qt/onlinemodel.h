@@ -29,6 +29,8 @@ class OnlineModel : public QObject {
     Q_PROPERTY(QString username READ username NOTIFY changed)
     Q_PROPERTY(QString server READ server NOTIFY changed)
     Q_PROPERTY(bool playsOnline READ playsOnline NOTIFY changed)
+    Q_PROPERTY(bool devServer READ devServer NOTIFY changed)
+    Q_PROPERTY(QString devCaFile READ devCaFile NOTIFY changed)
     Q_PROPERTY(QStringList busy READ busy NOTIFY changed)
     Q_PROPERTY(Grid0Patches* patches READ patches CONSTANT)
     Q_PROPERTY(QString defaultServer READ defaultServer CONSTANT)
@@ -55,6 +57,12 @@ public:
     bool playsOnline() const;
     Q_INVOKABLE void setPlaysOnline(bool on);
     QString passwordForGame() const; // when the game plays online
+
+    /// A GRID0+ dev server (switchnet's scripts/dev-server.sh) instead of GRID0+: grid0_dev. The game signs in with
+    /// this machine's own account there, so it needs no sign-in here, only the dev server's CA file
+    bool devServer() const;
+    QString devCaFile() const;
+    Q_INVOKABLE void setDevServer(bool on, const QString& caFile);
 
     void uploadSupportLogs(const QString& game, const QJsonObject& logs);
     Q_INVOKABLE void signIn(const QString& username, const QString& password, const QString& server);

@@ -310,6 +310,8 @@ the key (with its modifiers held); Esc cancels, Backspace puts the default back,
 | `grid0_server` | `"89.168.58.206"` | The GRID0+ server: host or host:port (443 without one) |
 | `grid0_nat` | empty | The second address Pia's NAT check reaches (nncs2). Empty: GRID0+'s second address (145.241.167.178) with the default server, the server's own with another |
 | `grid0_user` | empty | The GRID0+ account's user name, the one the GRID0+ Discord bot's /register gave |
+| `grid0_dev` | `0` | 1 = GRID0+ is a dev server (switchnet's scripts/dev-server.sh), not GRID0+ itself: the game signs in with an account of this machine's own, which the dev server makes the first time (users/grid0-dev.ini holds it), and trusts grid0_ca_file instead of the SwitchNet Local CA. grid0_server is 127.0.0.1 unless set |
+| `grid0_ca_file` | empty | With grid0_dev=1: the dev server's CA certificate, a PEM file (scripts/dev-server.sh env names it) |
 
 ## User
 

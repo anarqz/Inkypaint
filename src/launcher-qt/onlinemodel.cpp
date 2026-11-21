@@ -39,6 +39,7 @@ bool OnlineModel::playsOnline() const { return signedIn() && settings_ && settin
 void OnlineModel::setPlaysOnline(bool on) {
     if (!settings_) return;
     settings_->setRaw("grid0", on ? "1" : "0", network);
+    settings_->setRaw("grid0_dev", "0", network); // GRID0+ itself, never the dev server
     if (on) {
         settings_->setRaw("network", "1", network); // GRID0+ needs the game online
         settings_->setRaw("grid0_user", username_, network);
@@ -47,7 +48,34 @@ void OnlineModel::setPlaysOnline(bool on) {
     emit changed();
 }
 
-QString OnlineModel::passwordForGame() const { return playsOnline() ? Grid0Credentials::load(username_) : QString(); }
+QString OnlineModel::passwordForGame() const {
+    return playsOnline() && !devServer() ? Grid0Credentials::load(username_) : QString();
+}
+
+bool OnlineModel::devServer() const {
+    return settings_ && settings_->raw("grid0") == "1" && settings_->raw("grid0_dev") == "1";
+}
+QString OnlineModel::devCaFile() const { return settings_ ? settings_->raw("grid0_ca_file") : QString(); }
+
+void OnlineModel::setDevServer(bool on, const QString& caFile) {
+    if (!settings_) return;
+    settings_->setRaw("grid0_dev", on ? "1" : "0", network);
+    settings_->setRaw("grid0_ca_file", caFile.trimmed(), network);
+    if (on) {
+        settings_->setRaw("grid0", "1", network);
+        settings_->setRaw("network", "1", network);
+        settings_->setRaw("grid0_server", "", network); // the runtime's dev default, 127.0.0.1
+        settings_->setRaw("grid0_nat", "", network);
+    } else {
+        // back to GRID0+ itself while signed in to it, else offline
+        settings_->setRaw("grid0", signedIn() ? "1" : "0", network);
+        if (signedIn()) {
+            settings_->setRaw("grid0_user", username_, network);
+            settings_->setRaw("grid0_server", server_, network);
+        }
+    }
+    emit changed();
+}
 
 void OnlineModel::signIn(const QString& user, const QString& password, const QString& serverText) {
     QString username = user.trimmed(), server = serverText.trimmed().isEmpty() ? Grid0::defaultServer : serverText.trimmed();
