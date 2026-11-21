@@ -183,6 +183,14 @@ if STUB_RULES and BUILD_ID not in PATCHES['STUBS']:
 # every other module keeps its layout
 if (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and NAME == 'main' and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x4000 + 0x1000:
     PATCH_OFF += 0x10000
+# Grid0+ patches use the decompressed NSO layout and participate in the normal cut checks.
+grid0_paths = os.environ.get('INKYPAINT_GRID0_IPS') if NAME == 'main' else None
+if grid0_paths:
+    import json, grid0_ips
+    try:
+        cuts += grid0_ips.cuts(MOD, json.loads(grid0_paths))
+    except (OSError, ValueError) as error:
+        sys.exit(f'[RED] Grid0+ patches: {error}')
 for off, ob, nb, why in cuts:
     ob, nb = bytes.fromhex(ob), bytes.fromhex(nb)
     assert len(ob) == len(nb) and IMG[off:off + len(ob)] == ob, f'cut original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
@@ -1903,7 +1911,9 @@ with open(P('fixups.tsv'), 'w') as f:
         assert isinstance(STEP_MAX, int) and 1 <= STEP_MAX <= 3, f'frame step stub: ctx.step_max is a whole step, 1 to 3: {STEP_MAX!r}'
         f.write(f'# STEP_MAX\t{STEP_MAX}\n')
     if NAME == 'main':
-        for capability in sorted(set(PATCHES['CAPABILITIES'].get(BUILD_ID, ())) | FS_CAPABILITIES):
+        capabilities = set(PATCHES['CAPABILITIES'].get(BUILD_ID, ())) | FS_CAPABILITIES
+        if grid0_paths: capabilities.add('GRID0_ACCOUNT')
+        for capability in sorted(capabilities):
             assert re.fullmatch(r'[A-Z][A-Z0-9_]*', capability), f'invalid capability {capability}'
             f.write(f'# {capability}\t1\n')
     f.write(f'# BUILD_ID\t{BUILD_ID}\n')   # the host identifies the build by it: features with hard-coded addresses only run on the build they belong to

@@ -1,8 +1,10 @@
 // nn::account: durable local profiles, process-local open sessions, and the native user selector.
-// Online accounts remain unavailable. DM_NICK names user 1 (default Player).
+// DM_NICK names user 1 (default Player).
 #include "hle.h"
 #include "front.h"
 #include "account_users.h"
+#include <sys/stat.h>
+#include <time.h>
 
 typedef struct { uint64_t v[2]; } Uid;
 typedef struct { uint64_t v[3]; } UserHandle;
@@ -115,29 +117,79 @@ HLE_FORCE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", "DM_NICK for
     user_nickname(nick, i); return RES_OK;
 }
 
-// ---------- Online accounts: cut ----------
-// The host has only local accounts. Return the result of cancelling the SDK account applet,
-// ResultCancelledByUser (2124-0001). See "The network account check is cancelled offline" in docs/reference/services.md.
-HLE_FORCE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", "offline network account check returns applet cancellation", Result, h_acc_EnsureNsa, const UserHandle *h) { (void)h; return RES_ACC_CANCELED; }
-HLE_FORCE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", "network service account, out of scope; cut", Result, h_acc_GetNsaId, void *id, const UserHandle *h) { (void)id; (void)h; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_LoadTok, uint64_t *n, char *buf, uint64_t sz, const UserHandle *h) {
-    (void)buf; (void)sz; (void)h; if (n) *n = 0; return RES_FAIL;
+// Grid0+ login runs in the Mac launcher. The host reads one short-lived credential
+// at startup, before starting any guest thread. It is associated with local slot 1.
+static uint64_t grid0_id;
+static int64_t grid0_expiry;
+static char grid0_token[8192];
+
+static int grid0_read_line(char *buffer, int capacity) {
+    if (!fgets(buffer, capacity, stdin)) return 0;
+    size_t n = strlen(buffer);
+    if (n < 2 || buffer[n - 1] != '\n') return 0;
+    buffer[n - 1] = 0;
+    return 1;
+}
+
+int dm_grid0_read_account(int compatible_build) {
+    const char *flag = getenv("INKYPAINT_GRID0_STDIN");
+    int enabled = flag && !strcmp(flag, "1");
+    if (!enabled) return 0;
+    unsetenv("INKYPAINT_GRID0_STDIN");
+    struct stat input;
+    if (!compatible_build || fstat(fileno(stdin), &input) || !S_ISFIFO(input.st_mode)) return 0;
+    char id_text[18], expiry_text[21], token[sizeof grid0_token + 1];
+    if (!grid0_read_line(id_text, sizeof id_text) || !grid0_read_line(expiry_text, sizeof expiry_text) ||
+        !grid0_read_line(token, sizeof token)) return 0;
+    if (strspn(id_text, "0123456789abcdefABCDEF") != strlen(id_text) ||
+        strspn(expiry_text, "0123456789") != strlen(expiry_text) ||
+        strspn(token, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_.") != strlen(token)) return 0;
+    uint64_t id = strtoull(id_text, NULL, 16), expiry = strtoull(expiry_text, NULL, 10);
+    if (!id || expiry > INT64_MAX || (int64_t)expiry <= time(NULL)) return 0;
+    grid0_id = id;
+    grid0_expiry = (int64_t)expiry;
+    memcpy(grid0_token, token, strlen(token) + 1);
+    return 1;
+}
+
+static int grid0_ready(void) { return grid0_id && time(NULL) < grid0_expiry; }
+static int grid0_user(const UserHandle *h) {
+    return h && dm_uid_user(h) == 0 && grid0_ready();
+}
+
+HLE_FORCE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", "Grid0+ account availability", Result, h_acc_EnsureNsa, const UserHandle *h) {
+    return grid0_user(h) ? RES_OK : RES_ACC_CANCELED;
+}
+HLE_FORCE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", "Grid0+ account ID", Result, h_acc_GetNsaId, uint64_t *id, const UserHandle *h) {
+    if (!id || !grid0_user(h)) return RES_FAIL;
+    *id = grid0_id;
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", "Grid0+ cached ID token", Result, h_acc_LoadTok, uint64_t *n, char *buf, uint64_t sz, const UserHandle *h) {
+    if (n) *n = 0;
+    if (!grid0_user(h) || !n || !buf) return RES_FAIL;
+    size_t len = strlen(grid0_token);
+    if (sz < len) return RES_FAIL;
+    memcpy(buf, grid0_token, len);
+    if (sz > len) buf[len] = 0;
+    *n = len;
+    return RES_OK;
 }
 HLE_FORCE("_ZN2nn7account40ShowLicenseRequirementsForNetworkServiceERKNS0_10UserHandleE", "online membership notice applet, out of scope; cut", Result, h_acc_ShowLic, const UserHandle *h) { (void)h; return RES_FAIL; }
 // The Nintendo Account's cached profile (birthday, country): no Nintendo Account is linked on the host, so loading fails and the game skips its getters (Big Brain Academy: Brain vs. Brain, main+0xab8bc)
 HLE_FORCE("_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm", "cached Nintendo Account info: none linked, fails", Result, h_acc_LoadNaInfo,
           void *info, const UserHandle *h, void *buf, uint64_t sz) { (void)info; (void)h; (void)buf; (void)sz; return RES_FAIL; }
 
-// AsyncContext / NintendoAccountAuthorizationRequestContext: no request is sent, the completion event fires immediately, and the result is always failure.
+// The Grid0+ token is already cached at launch. No request is sent from AsyncContext.
 // AsyncContext is built by the SDK's own constructor, which is not taken over: it writes the class's vtable and nulls the IPC object pointer at +0x18, and sends
 // nothing (SDK 19.3.11: sdk+0x1ad6c8). No interface below sets that pointer, so the SDK's destructor, reached through the vtable, finds no session to close.
 // The object is polymorphic: Pokémon Friends' C# binding deletes it from nn.account.AsyncContext's finalizer through the virtual deleting destructor, inlined
 // in main (main+0x5b64f0), which the D1Ev takeover below never sees. A host constructor that wrote no memory left the allocator's bytes in the vtable word,
 // and that call jumped through them (docs/reference/services.md, "An account AsyncContext needs its SDK constructor").
 // NintendoAccountAuthorizationRequestContext has no vtable: its constructor writes no memory, and its contents are read and written only by the interfaces below.
-HLE_FORCE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_EnsureTokAsync, void *ctx, const UserHandle *h) { (void)ctx; (void)h; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", "Grid0+ token cache is ready immediately", Result, h_acc_EnsureTokAsync, void *ctx, const UserHandle *h) { return ctx && grid0_user(h) ? RES_OK : RES_FAIL; }
 HLE_FORCE("_ZN2nn7account12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", "async completion event; fires immediately", Result, h_acc_AcGetEv, void *self, void *ev) { (void)self; hle_signal_system_event(ev); return RES_OK; }
-HLE_FORCE("_ZN2nn7account12AsyncContext9GetResultEv", "async result; networking is cut, always fails", Result, h_acc_AcGetRes, void *self) { (void)self; return RES_FAIL; }
+HLE_FORCE("_ZN2nn7account12AsyncContext9GetResultEv", "Grid0+ token cache result", Result, h_acc_AcGetRes, void *self) { return self && grid0_ready() ? RES_OK : RES_FAIL; }
 HLE_FORCE("_ZN2nn7account42NintendoAccountAuthorizationRequestContextC1Ev", "Nintendo Account authorization, out of scope; the constructor writes no memory", void, h_acc_NaCtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn7account42NintendoAccountAuthorizationRequestContextD1Ev", "Nintendo Account authorization, out of scope", void, h_acc_NaDtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn7account41CreateNintendoAccountAuthorizationRequestEPNS0_42NintendoAccountAuthorizationRequestContextERKNS0_10UserHandleERKNS0_45NintendoAccountAuthorizationRequestParametersEPvm",
@@ -193,7 +245,7 @@ HLE_FORCE("_ZN2nn7account27StoreSaveDataThumbnailImageERKNS0_3UidEPKvm", "save-d
     (void)uid; (void)img; (void)n; return RES_OK;
 }
 HLE_FORCE("_ZN2nn7account28DeleteSaveDataThumbnailImageERKNS0_3UidE", "save-data thumbnail; the host keeps none", Result, h_acc_DeleteThumb, const Uid *uid) { (void)uid; return RES_OK; }
-HLE_FORCE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", "network service account, out of scope; always unavailable", Result, h_acc_NsaAvail, uint8_t *out, const UserHandle *h) { (void)h; *out = 0; return RES_OK; }
+HLE_FORCE("_ZN2nn7account32IsNetworkServiceAccountAvailableEPbRKNS0_10UserHandleE", "Grid0+ account availability", Result, h_acc_NsaAvail, uint8_t *out, const UserHandle *h) { *out = grid0_user(h); return RES_OK; }
 HLE_FORCE("_ZN2nn7account9CloseUserERKNS0_10UserHandleE", "close exactly this session; other opens remain live", void, h_acc_CloseUser, const UserHandle *h) {
     if (!h) return;
     int user = dm_uid_user(h);

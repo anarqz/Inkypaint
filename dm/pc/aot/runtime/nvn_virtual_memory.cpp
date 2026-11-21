@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "nvn_virtual_memory.h"
+
+#include "guest_arena.h"
+
+#include <algorithm>
+#include <cstring>
+#include <iterator>
+#include <vector>
+
+namespace pc_aot {
+namespace {
+constexpr uint64_t PageSize = 0x1000;
+// Use addresses above the guest CPU arena, within the GPU's address range.
+constexpr uint64_t VirtualBase = uint64_t(1) << 39;
+constexpr uint64_t VirtualEnd = uint64_t(1) << 40;
+} // namespace
+
+uint64_t NvnVirtualMemory::reserve(uint64_t owner, uint64_t size) {
+    if (!owner || !size || size % PageSize || size > VirtualEnd - VirtualBase) return 0;
+    std::lock_guard lock(mutex_);
+    uint64_t address = VirtualBase;
+    for (const auto &[base, pool] : pools_) {
+        if (pool.owner == owner) continue;
+        if (size <= base - address) break;
+        address = base + pool.size;
+    }
+    if (size > VirtualEnd - address) return 0;
+    release_locked(owner);
+    pools_.emplace(address, Pool{owner, size, {}});
+    return address;
+}
+
+void NvnVirtualMemory::release(uint64_t owner) {
+    std::lock_guard lock(mutex_);
+    release_locked(owner);
+}
+
+void NvnVirtualMemory::release_locked(uint64_t owner) {
+    std::erase_if(pools_, [owner](const auto &entry) { return entry.second.owner == owner; });
+    for (auto &[base, pool] : pools_)
+        std::erase_if(pool.mapped, [owner](const auto &entry) { return entry.second.owner == owner; });
+}
+
+void NvnVirtualMemory::replace(Pool &pool, const Mapping &mapping) {
+    auto &runs = pool.mapped;
+    const auto start = mapping.offset;
+    const auto end = start + mapping.size;
+    auto next = runs.lower_bound(start);
+    if (next != runs.begin() && std::prev(next)->second.end > start) --next;
+
+    while (next != runs.end() && next->first < end) {
+        const auto [old_start, old] = *next;
+        next = runs.erase(next);
+        if (old_start < start) runs.emplace(old_start, Run{start, old.owner, old.address});
+        if (old.end > end)
+            runs.emplace(end, Run{old.end, old.owner, old.address + (end - old_start)});
+    }
+    if (!mapping.owner) return;
+
+    auto current = runs.emplace(start, Run{end, mapping.owner, mapping.address}).first;
+    const auto adjacent = [](const auto &left, const auto &right) {
+        const auto &[left_start, a] = left;
+        const auto &[right_start, b] = right;
+        return a.end == right_start && a.owner == b.owner &&
+            a.address + a.end - left_start == b.address;
+    };
+    if (current != runs.begin()) {
+        auto previous = std::prev(current);
+        if (adjacent(*previous, *current)) {
+            previous->second.end = end;
+            runs.erase(current);
+            current = previous;
+        }
+    }
+    const auto following = std::next(current);
+    if (following != runs.end() && adjacent(*current, *following)) {
+        current->second.end = following->second.end;
+        runs.erase(following);
+    }
+}
+
+bool NvnVirtualMemory::map(uint64_t base, std::span<const Mapping> requests) {
+    std::lock_guard lock(mutex_);
+    const auto found = pools_.find(base);
+    if (found == pools_.end()) return false;
+    auto &pool = found->second;
+    for (const auto &request : requests)
+        if (!request.size || (request.offset | request.size) % PageSize ||
+            request.offset > pool.size || request.size > pool.size - request.offset)
+            return false;
+    for (const auto &request : requests) replace(pool, request);
+    return true;
+}
+
+uint64_t NvnVirtualMemory::contiguous_backing(uint64_t address, uint64_t size) {
+    if (address < VirtualBase) return address;
+    std::lock_guard lock(mutex_);
+    const auto after = pools_.upper_bound(address);
+    if (after == pools_.begin()) return 0;
+    const auto &[base, pool] = *std::prev(after);
+    const auto offset = address - base;
+    const auto next = pool.mapped.upper_bound(offset);
+    if (offset >= pool.size || next == pool.mapped.begin()) return 0;
+    const auto &[start, run] = *std::prev(next);
+    if (offset >= run.end || size > run.end - offset) return 0;
+    return run.address + (offset - start);
+}
+
+bool NvnVirtualMemory::download(GuestArena &arena, uint64_t address, std::span<uint8_t> destination) {
+    if (address < VirtualBase) {
+        const auto source = arena.readable_prefix(address, destination.size());
+        if (source.size() != destination.size()) return false;
+        std::memmove(destination.data(), source.data(), destination.size());
+        return true;
+    }
+
+    std::lock_guard lock(mutex_);
+    const auto after = pools_.upper_bound(address);
+    if (after == pools_.begin()) return false;
+    const auto &[base, pool] = *std::prev(after);
+    const auto start = address - base;
+    if (start >= pool.size || destination.size() > pool.size - start) return false;
+    const auto end = start + destination.size();
+    auto next = pool.mapped.upper_bound(start);
+    if (next != pool.mapped.begin() && std::prev(next)->second.end > start) --next;
+    for (auto offset = start; offset < end;) {
+        if (next == pool.mapped.end() || next->first > offset) {
+            const auto stop = next == pool.mapped.end() ? end : std::min(end, next->first);
+            std::ranges::fill(destination.subspan(offset - start, stop - offset), uint8_t{0});
+            offset = stop;
+        } else {
+            const auto &[run_start, run] = *next++;
+            const auto count = std::min(end, run.end) - offset;
+            const auto source = arena.readable_prefix(run.address + offset - run_start, count);
+            if (source.size() != count) return false;
+            std::memmove(destination.data() + offset - start, source.data(), count);
+            offset += count;
+        }
+    }
+    return true;
+}
+
+bool NvnVirtualMemory::upload(GuestArena &arena, uint64_t address, std::span<const uint8_t> source) {
+    if (address < VirtualBase) {
+        const auto destination = arena.writable(address, source.size());
+        if (destination.size() != source.size()) return false;
+        std::memmove(destination.data(), source.data(), source.size());
+        return true;
+    }
+
+    std::lock_guard lock(mutex_);
+    const auto after = pools_.upper_bound(address);
+    if (after == pools_.begin()) return false;
+    const auto &[base, pool] = *std::prev(after);
+    const auto start = address - base;
+    if (start >= pool.size || source.size() > pool.size - start) return false;
+    const auto end = start + source.size();
+    const auto before = pool.mapped.upper_bound(start);
+    if (before == pool.mapped.begin()) return false;
+
+    // Packaged uploads require backing for the entire texture. Validate the
+    // range before copying so a missing page cannot leave a partial upload.
+    struct Copy { std::span<uint8_t> destination; size_t source_offset; };
+    std::vector<Copy> copies;
+    auto run = std::prev(before);
+    for (auto offset = start; offset < end; ++run) {
+        if (run == pool.mapped.end() || run->first > offset || run->second.end <= offset)
+            return false;
+        const auto &mapping = run->second;
+        const auto size = std::min(end, mapping.end) - offset;
+        const auto destination = arena.writable(mapping.address + (offset - run->first), size);
+        if (destination.size() != size) return false;
+        copies.push_back({destination, size_t(offset - start)});
+        offset += size;
+    }
+    // Overlapping logical and physical allocations must retain the source
+    // bytes until the last run is copied.
+    std::vector<uint8_t> snapshot;
+    const auto source_address = reinterpret_cast<uintptr_t>(source.data());
+    if (copies.size() > 1 && std::ranges::any_of(copies, [&](const auto &copy) {
+        const auto destination = reinterpret_cast<uintptr_t>(copy.destination.data());
+        return destination < source_address + source.size() &&
+               source_address < destination + copy.destination.size();
+    })) {
+        snapshot.assign(source.begin(), source.end());
+        source = snapshot;
+    }
+    for (const auto &copy : copies)
+        std::memmove(copy.destination.data(), source.data() + copy.source_offset, copy.destination.size());
+    return true;
+}
+} // namespace pc_aot

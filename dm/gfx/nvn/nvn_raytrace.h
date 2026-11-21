@@ -1,6 +1,7 @@
 // NVN2 ray-tracing CPU ABI and backend entry points. nvn_rt.h is the unrelated
 // real-time thread policy. No opaque NVIDIA shader handles or BVH bytes live here.
 #pragma once
+#include <assert.h>
 #include <stdint.h>
 #include <stddef.h>
 #include "nvn.h"
@@ -8,8 +9,8 @@
 typedef struct prog_t prog_t;
 typedef struct { uint64_t address, size, stride; } nvn_rt_table;
 typedef struct { int32_t indices[3]; } nvn_rt_group;
-_Static_assert(sizeof(nvn_rt_table) == 24 && offsetof(nvn_rt_table, stride) == 16, "NVN2 SBT description ABI");
-_Static_assert(sizeof(nvn_rt_group) == 12, "NVN2 shader group is three signed module indices by value");
+static_assert(sizeof(nvn_rt_table) == 24 && offsetof(nvn_rt_table, stride) == 16, "NVN2 SBT description ABI");
+static_assert(sizeof(nvn_rt_group) == 12, "NVN2 shader group is three signed module indices by value");
 
 // Successful initialization owns a real catalog/library and assigns a serial.
 // The builder's arrays/control bytes need only survive this synchronous call.

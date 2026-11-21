@@ -27,7 +27,113 @@ static void *delayed_sender(void *p) {
     assert(dm_sk_sendto(s, "ping", 4, 0, addr, 16) == 4); assert(h_sk_Close(s) == 0); return NULL;
 }
 
+#if TARGET_OS_OSX
+static _Thread_local int guest_errno;
+static int *test_errno_location(void) { return &guest_errno; }
+static void grid0_resolver(void) {
+    unsetenv("DM_GRID0_GUEST_NETWORK");
+    uint32_t offline_ip = UINT32_MAX;
+    assert(h_nifm_IpCfg(&offline_ip, NULL, NULL, NULL, NULL) == RES_FAIL && offline_ip == 0);
+    void *list = NULL;
+    assert(dm_sk_getaddrinfo("example.nintendo.net", "443", NULL, &list) == EAI_FAIL && !list);
+    dm_net_set_grid0_online(1, NULL);
+    assert(dm_net_grid0_hostname("regional.nintendo.co.jp."));
+    assert(!dm_net_grid0_hostname("regional.nintendo.co.jp.example.org"));
+    assert(setenv("DM_GRID0_SERVER", "127.0.0.1:8443", 1) == 0);
+    struct addrinfo hint = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
+    assert(dm_sk_getaddrinfo("example.nintendo.net", "443", &hint, &list) == 0 && list);
+    const struct sockaddr_in *address = (const struct sockaddr_in *)((struct addrinfo *)list)->ai_addr;
+    assert(address->sin_addr.s_addr == htonl(INADDR_LOOPBACK) && address->sin_port == htons(8443));
+    dm_sk_freeaddrinfo(list);
+    // Pia reads the sockaddr pointer at offset 0x18 even when there is no canonical name.
+    sk_addrinfo pia_hint = {.family = AF_INET};
+    sk_addrinfo *pia = NULL;
+    assert(h_sk_GetAddrInfo("nncs1-%.n.n.srv.nintendo.net", NULL, &pia_hint, &pia) == 0 && pia);
+    for (const sk_addrinfo *entry = pia; entry; entry = entry->next) {
+        assert(entry->family == AF_INET && entry->address && entry->length == sizeof(struct sockaddr_in));
+        assert(!entry->canonical_name);
+        address = (const struct sockaddr_in *)entry->address;
+        assert(address->sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    }
+    h_sk_FreeAddrInfo(pia);
+    assert(dm_sk_getaddrinfo("nintendo.net.invalid", "443", &hint, &list) == EAI_NONAME && !list);
+    unsetenv("DM_GRID0_SERVER");
+    assert(dm_sk_getaddrinfo("nncs2-lp1.n.n.srv.nintendo.net", "10025", &hint, &list) == 0 && list);
+    address = (const struct sockaddr_in *)((struct addrinfo *)list)->ai_addr;
+    assert(address->sin_addr.s_addr == inet_addr("145.241.167.178") && address->sin_port == htons(10025));
+    dm_sk_freeaddrinfo(list);
+    dm_net_set_grid0_online(0, NULL);
+}
+
+static void host_transport(void) {
+    unsetenv("DM_GRID0_GUEST_NETWORK");
+    assert(dm_sk_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP) == -1);
+    assert(setenv("DM_GRID0_GUEST_NETWORK", "1", 1) == 0);
+
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener >= 0);
+    struct sockaddr_in local = {.sin_len = sizeof local, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(bind(listener, (struct sockaddr *)&local, sizeof local) == 0);
+    socklen_t native_len = sizeof local;
+    assert(getsockname(listener, (struct sockaddr *)&local, &native_len) == 0);
+    assert(listen(listener, 1) == 0);
+    assert(sk_guest_error(EINPROGRESS) == 115 && sk_guest_error(ECONNREFUSED) == 111);
+    dm_net_set_grid0_online(1, test_errno_location);
+    h_nsk_SetErrno(111);
+    assert(guest_errno == 111 && h_nsk_GetErrno() == 111);
+    int stream = dm_sk_socket(AF_INET, SOCK_STREAM, 0);
+    assert(stream >= 0);
+    assert(dm_sk_fcntl(stream, 4, SK_NONBLOCK_BSD) == 0);
+    int result = h_nsk_Connect(stream, &local, sizeof local);
+    assert(result == 0 || (result == -1 && guest_errno == 115));
+    sk_pollfd connecting = {stream, SK_POLLOUT, 0};
+    assert(dm_sk_poll(&connecting, 1, 1000) == 1 && (connecting.revents & SK_POLLOUT));
+    int socket_error = -1;
+    unsigned error_size = sizeof socket_error;
+    assert(dm_sk_getopt(stream, SOL_SOCKET, SO_ERROR, &socket_error, &error_size) == 0 && socket_error == 0);
+    int peer = accept(listener, NULL, NULL);
+    assert(peer >= 0);
+    assert(dm_sk_fcntl(stream, 4, SK_NONBLOCK) == 0 && dm_sk_fcntl(stream, 3, 0) == SK_NONBLOCK);
+    char buffer[8];
+    assert(dm_sk_read(stream, buffer, sizeof buffer) == -1 && dm_sk_errno() == 11 && guest_errno == 11);
+    assert(send(peer, "tcp", 3, 0) == 3);
+    sk_pollfd readable = {stream, SK_POLLIN, 0};
+    assert(dm_sk_poll(&readable, 1, 1000) == 1 && (readable.revents & SK_POLLIN));
+    int event = efd_create(1, 0);
+    sk_pollfd fds[] = {{stream, SK_POLLIN, 0}, {event, SK_POLLIN, 0}};
+    assert(dm_sk_poll(fds, 2, 0) == 2 && fds[0].revents == SK_POLLIN && fds[1].revents == SK_POLLIN);
+    assert(dm_sk_read(stream, buffer, sizeof buffer) == 3 && !memcmp(buffer, "tcp", 3));
+    assert(dm_sk_write(stream, "ok", 2) == 2 && recv(peer, buffer, sizeof buffer, 0) == 2 && !memcmp(buffer, "ok", 2));
+    struct iovec pieces[] = {{buffer, 2}, {buffer + 2, 1}};
+    struct msghdr message = {.msg_iov = pieces, .msg_iovlen = 2};
+    assert(h_nsk_RecvMsg(stream, &message, 0) == -1 && guest_errno == 11);
+    assert(send(peer, "vec", 3, 0) == 3);
+    assert(dm_sk_poll(&readable, 1, 1000) == 1);
+    assert(h_nsk_RecvMsg(stream, &message, 0) == 3 && !memcmp(buffer, "vec", 3));
+    assert(h_nsk_SendMsg(stream, &message, 0x20000) == 3);
+    assert(recv(peer, buffer, 3, MSG_WAITALL) == 3 && !memcmp(buffer, "vec", 3));
+    assert(dm_sk_close(stream) == 0 && dm_sk_close(event) == 0);
+    close(peer);
+    close(listener);
+
+    int udp = dm_sk_socket(AF_INET, SOCK_DGRAM, 0);
+    int sender = dm_sk_socket(AF_INET, SOCK_DGRAM, 0);
+    local.sin_port = 0;
+    assert(udp >= 0 && sender >= 0 && dm_sk_bind(udp, &local, sizeof local) == 0);
+    unsigned length = sizeof local;
+    assert(dm_sk_name(udp, &local, &length, 0) == 0 && local.sin_port);
+    assert(dm_sk_sendto(sender, "udp", 3, 0, &local, length) == 3);
+    sk_pollfd packet = {udp, SK_POLLIN, 0};
+    assert(dm_sk_poll(&packet, 1, 1000) == 1 && packet.revents == SK_POLLIN);
+    assert(dm_sk_recvfrom(udp, buffer, sizeof buffer, SK_MSG_DONTWAIT, &local, &length) == 3 && !memcmp(buffer, "udp", 3));
+    assert(dm_sk_close(udp) == 0 && dm_sk_close(sender) == 0);
+    dm_net_set_grid0_online(0, NULL);
+    unsetenv("DM_GRID0_GUEST_NETWORK");
+}
+#endif
+
 int main(void) {
+    unsetenv("DM_GRID0_GUEST_NETWORK");
     uint8_t a[16], b[16], from[16]; char data[64] = {0}; unsigned n;
     int event = h_sk_EventFd(0, 6); assert(event == 0);
     int self = bound(0, a); assert(self == 1); unsigned port = port_of(a); address(a, 0x7f000001, port);
@@ -103,5 +209,9 @@ int main(void) {
     assert(h_sk_Recv(wildcard, data, sizeof data, SK_MSG_DONTWAIT) == -1 && h_sk_GetLastError() == SK_EAGAIN);
     int clash = h_nsk_Socket(2, 2, 0); assert(clash >= 0 && h_nsk_Bind(clash, b, 16) == -1 && h_sk_GetLastError() == SK_EADDRINUSE);
     assert(h_sk_Close(clash) == 0 && h_sk_Close(specific) == 0 && h_sk_Close(wildcard) == 0);
+#if TARGET_OS_OSX
+    host_transport();
+    grid0_resolver();
+#endif
     puts("ok t_net_loopback"); return 0;
 }

@@ -11,3 +11,8 @@ dm/games/*/cb_extent.tsv
 .coverage
 .coverage.*
 /coverage.json
+
+# Local Inkypaint launcher build tools
+/.venv/
+/src/launcher/.build/
+/Inkypaint-nxnative-launcher.app/

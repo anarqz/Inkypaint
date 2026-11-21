@@ -1,6 +1,7 @@
 // NVN2 acceleration structures. Layouts recovered from the SDK's public entry points,
 // not per-game objects. CPU descriptors are read when their command is submitted.
 #pragma once
+#include <assert.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -27,11 +28,11 @@ typedef struct { uint32_t type, _pad; uint64_t address; } nvn_as_post;
 typedef struct { uint64_t count; const nvn_as_build *builds; uint64_t post_count; const nvn_as_post *post; } p_as_build;
 typedef struct { uint64_t source, destination; uint32_t mode, _pad; } p_as_copy; // 0 copy, 1 compact
 typedef struct { uint32_t stage, index; uint64_t address; } p_bind_as;
-_Static_assert(sizeof(nvn_as_geometry) == 64 && sizeof(nvn_as_build) == 64 && sizeof(nvn_as_post) == 16, "NVN2 AS descriptor ABI");
-_Static_assert(offsetof(nvn_as_build,geometries)==8 && offsetof(nvn_as_build,count)==0x10 &&
+static_assert(sizeof(nvn_as_geometry) == 64 && sizeof(nvn_as_build) == 64 && sizeof(nvn_as_post) == 16, "NVN2 AS descriptor ABI");
+static_assert(offsetof(nvn_as_build,geometries)==8 && offsetof(nvn_as_build,count)==0x10 &&
                offsetof(nvn_as_build,source)==0x18 && offsetof(nvn_as_build,destination)==0x20 &&
                offsetof(nvn_as_build,scratch)==0x30,"NVN2 AS build offsets");
-_Static_assert(offsetof(nvn_as_geometry,triangles.vertices)==8 && offsetof(nvn_as_geometry,triangles.indices)==0x20 &&
+static_assert(offsetof(nvn_as_geometry,triangles.vertices)==8 && offsetof(nvn_as_geometry,triangles.indices)==0x20 &&
                offsetof(nvn_as_geometry,triangles.flags)==0x34 && offsetof(nvn_as_geometry,triangles.transform)==0x38,
                "NVN2 triangle offsets");
 
@@ -48,7 +49,7 @@ typedef struct {
     uint64_t resource_id, instance_sbt_offsets; // Metal resource ID and GPU address
     uint32_t instance_count, type;
 } nvn_as_binding;
-_Static_assert(sizeof(nvn_as_binding)==24,"AS dispatch binding ABI");
+static_assert(sizeof(nvn_as_binding)==24,"AS dispatch binding ABI");
 // Address0 returns0/empty binding; unknown nonzero addresses are explicit errors.
 // Encode the dispatch at this acquisition point: a compatible later rebuild may
 // mutate the same AS object, while earlier dispatches retain their own SBT data.

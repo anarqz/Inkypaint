@@ -203,14 +203,22 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *home = getenv("HOME"); if (!home || !*home) return 1;
+    char bundle[256];
+    int experiment = info_string("CFBundleIdentifier", bundle, sizeof bundle) &&
+                     !strcmp(bundle, "net.grid0.inkypaint.nxnative");
+    const char *data_family = experiment ? "Inkypaint-nxnative" : "nxnative";
     char sup[PATH_MAX], save[PATH_MAX], temp[PATH_MAX], logs[PATH_MAX], log[PATH_MAX], prev[PATH_MAX];
-    snprintf(sup, sizeof sup, "%s/Library/Application Support/nxnative/%s", home, id);
+    snprintf(sup, sizeof sup, "%s/Library/Application Support/%s/%s", home, data_family, id);
     snprintf(save, sizeof save, "%s/save", sup); snprintf(temp, sizeof temp, "%s/temp", sup);
-    snprintf(logs, sizeof logs, "%s/Library/Logs/nxnative", home);
+    snprintf(logs, sizeof logs, "%s/Library/Logs/%s", home, data_family);
     snprintf(log, sizeof log, "%s/%s.log", logs, id); snprintf(prev, sizeof prev, "%s/%s.prev.log", logs, id);
     mkdirs(save); mkdirs(temp); mkdirs(logs);
-    rename(log, prev);
-    int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const char *external_log = getenv("DM_LOG_PATH");
+    int fd = -1;
+    if (!external_log || !*external_log) {
+        rename(log, prev);
+        fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    }
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); setvbuf(stdout, NULL, _IOLBF, 0); }
     fprintf(stderr, "launcher: %s (%s), host %s\n", name, id, host);
     CFArrayRef rules = setting_rules();   // the settings the launch environment already set: the window shows them, fixed

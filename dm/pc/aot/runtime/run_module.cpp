@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "startup.h"
+#include "nvn_boot.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+using pc_aot::GuestArena;
+
+struct CompiledModule {
+    std::string_view name;
+    uint64_t &base;
+    const FnEntry *table;
+    const size_t &table_size;
+    const char *id;
+};
+#include "run_modules.inc"
+
+namespace {
+uint64_t hex(std::string_view text) {
+    if (text.starts_with("0x")) text.remove_prefix(2);
+    uint64_t value{};
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value, 16);
+    if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("Expected a hexadecimal integer");
+    return value;
+}
+
+const CompiledModule *find_module(std::string_view name) {
+    for (const auto &module : compiled_modules) {
+        if (module.name == name) return &module;
+    }
+    return nullptr;
+}
+
+uint64_t module_address(const GuestArena &arena, const CompiledModule &module, uint64_t offset) {
+    if (offset >= arena.bytes().size() - module.base ||
+        arena.query(module.base + offset).address != module.base)
+        throw std::runtime_error("AOT entry outside its module");
+    return module.base + offset;
+}
+
+// The same initializers are taken over in nxnative's hle_sdkinit.c.
+// Their individual service interfaces are dispatched separately.
+void initialize_service(Ctx *) {}
+
+// The macOS graphics host records the application's pool, then routes NVN
+// through its own driver entry points. The PC host owns its Vulkan resources.
+void initialize_graphics(Ctx *context) {
+    auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    std::lock_guard lock(horizon.mutex);
+    horizon.graphics_pool = pc_aot::HorizonBoot::GraphicsPool{context->x[0], context->x[1]};
+    std::cerr << "PC graphics pool registered (" << std::dec << context->x[1] << " bytes)\n";
+}
+
+void finalize_graphics(Ctx *context) {
+    auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    std::lock_guard lock(horizon.mutex);
+    horizon.graphics_pool.reset();
+}
+
+void check_graphics(Ctx *context) {
+    auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    std::lock_guard lock(horizon.mutex);
+    if (!horizon.graphics_pool)
+        throw std::runtime_error("nv::InitCheck called before graphics initialization");
+}
+
+// VI passes opaque objects between SDK and NVN calls. These are guest
+// tokens, so the x86-64 process never exposes native pointers to the guest.
+constexpr uint64_t Display = 0x100;
+constexpr uint64_t Layer = 0x108;
+constexpr uint64_t Window = 0x110;
+
+void vi_object(Ctx *context, uint64_t object) {
+    const auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    auto output = horizon.arena.writable(context->x[0], sizeof object);
+    if (output.empty()) throw std::runtime_error("Invalid VI output address");
+    std::memcpy(output.data(), &object, sizeof object);
+    context->x[0] = 0;
+}
+
+void open_default_display(Ctx *context) { vi_object(context, Display); }
+
+void create_layer(Ctx *context) {
+    if (context->x[1] != Display) throw std::runtime_error("Invalid VI display");
+    vi_object(context, Layer);
+}
+
+void get_native_window(Ctx *context) {
+    if (context->x[1] != Layer) throw std::runtime_error("Invalid VI layer");
+    vi_object(context, Window);
+}
+
+void get_display_vsync_event(Ctx *context) {
+    auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    if (context->x[1] != Display) throw std::runtime_error("Invalid VI display");
+    if (!horizon.attach_readable_event)
+        throw std::runtime_error("The guest SDK's event attachment function is unavailable");
+    const auto handle = horizon.create_vsync_event();
+    if (!handle) {
+        context->x[0] = 0xce01; // OutOfResource
+        return;
+    }
+    context->x[1] = handle;
+    context->x[2] = 1; // SDK takes ownership of the native handle.
+    context->x[3] = 1; // AutoClear, as in nn::vi::GetDisplayVsyncEvent.
+    call_indirect(context, horizon.attach_readable_event);
+    context->x[0] = 0;
+}
+
+void time_initialize(Ctx *context) { context->x[0] = 0; }
+void time_initialized(Ctx *context) { context->x[0] = 1; }
+
+// Match the native oe notification switch behavior. The PC event loop can
+// consult these once it starts dispatching window and performance changes.
+void enable_operation_notifications(Ctx *context) {
+    auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    std::lock_guard lock(horizon.mutex);
+    horizon.operation_notifications = (context->x[0] & 0xff) != 0;
+}
+void enable_performance_notifications(Ctx *context) {
+    auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    std::lock_guard lock(horizon.mutex);
+    horizon.performance_notifications = (context->x[0] & 0xff) != 0;
+}
+
+// Match the native host's file-backed launch parameters. A regular single
+// program launch has no parameter, and each explicit parameter is read once.
+void pop_launch_parameter(Ctx *context) {
+    auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    const uint64_t count_address = context->x[0];
+    context->x[0] = 0;
+    auto count = horizon.arena.writable(count_address, sizeof(uint64_t));
+    if (count_address && count.empty()) return;
+    if (!count.empty()) std::memset(count.data(), 0, count.size());
+    const auto *path = std::getenv("DM_LAUNCH_PARAM");
+    if (!path || !*path || horizon.launch_parameter_popped.exchange(true)) return;
+    const auto size = context->x[2];
+    auto data = horizon.arena.writable(context->x[1], size);
+    if (data.empty() || size > uint64_t(std::numeric_limits<std::streamsize>::max())) return;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return;
+    file.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(size));
+    const uint64_t read = file.gcount();
+    if (!count.empty()) std::memcpy(count.data(), &read, sizeof read);
+    context->x[0] = read != 0;
+}
+
+void get_desired_language(Ctx *context) {
+    const auto *configured = std::getenv("DM_LANG");
+    const std::string_view language = configured && *configured ? configured : "en-US";
+    uint64_t code = 0;
+    std::memcpy(&code, language.data(), std::min(language.size(), sizeof code - 1));
+    context->x[0] = code;
+}
+
+void get_display_version(Ctx *context) {
+    const auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    auto output = horizon.arena.writable(context->x[0], 16);
+    if (output.empty()) throw std::runtime_error("GetDisplayVersion received an invalid guest destination");
+    std::fill(output.begin(), output.end(), 0);
+    std::memcpy(output.data(), horizon.display_version.data(),
+                std::min(horizon.display_version.size(), output.size() - 1));
+}
+
+void get_operation_mode(Ctx *context) {
+    context->x[0] = static_cast<pc_aot::HorizonBoot *>(context->rt)->operation_mode;
+}
+
+void get_performance_mode(Ctx *context) {
+    const auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    context->x[0] = horizon.performance_boost ? 1 : horizon.operation_mode;
+}
+
+void get_focus_state(Ctx *context) {
+    // The bring-up runner starts active, as the native host does.
+    context->x[0] = 1;
+}
+
+void set_focus_mode(Ctx *context) {
+    auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    std::lock_guard lock(horizon.mutex);
+    horizon.focus_mode = static_cast<int32_t>(context->x[0]);
+}
+
+void load_linked(const std::filesystem::path &directory, GuestArena &arena, pc_aot::GuestRuntime &runtime) {
+    std::ifstream manifest(directory / "modules.tsv");
+    if (!manifest) throw std::runtime_error("Could not open the linked module manifest");
+    std::string line;
+    size_t registered = 0;
+    while (std::getline(manifest, line)) {
+        std::istringstream row(line);
+        std::string name, base, size, id, extra;
+        if (!(row >> name >> base >> size >> id) || row >> extra)
+            throw std::invalid_argument("Invalid linked module manifest row");
+        if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos)
+            throw std::invalid_argument("Invalid linked module name");
+        const auto address = hex(base);
+        const auto bytes = hex(size);
+        arena.map_image(address, bytes, directory / (name + ".img"));
+        if (const auto *module = find_module(name)) {
+            if (id != module->id)
+                throw std::invalid_argument("Linked module differs from the recompiled build: " + name);
+            runtime.register_image(address, bytes, {module->table, module->table_size}, module->base);
+            ++registered;
+        }
+    }
+    if (!manifest.eof() || registered != std::size(compiled_modules)) throw std::runtime_error("Incomplete linked module manifest");
+}
+}
+
+
+int main(int argc, char **argv) {
+    try {
+        if (argc < 3 || argc > 11)
+            throw std::invalid_argument("Usage: inkypaint-aot-run <linked directory> <--boot|module+hex offset> [x0..x7, hex]");
+        const bool boot = std::string_view(argv[2]) == "--boot";
+        if (boot && argc > 4) throw std::invalid_argument("Use --boot with an optional nxnative game.tsv");
+        constexpr uint64_t stack_start = 0x10000, stack_size = 0x10000;
+        GuestArena arena(1ull << 39);
+        pc_aot::GuestRuntime runtime(arena.bytes(), pc_aot::HorizonBoot::service,
+                                    pc_aot::HorizonBoot::yield);
+        load_linked(argv[1], arena, runtime);
+        Ctx context{};
+        pc_aot::HorizonBoot horizon{arena};
+        horizon.threads.attach_main(context);
+        context.rt = &horizon;
+        if (boot) {
+            if (const auto *romfs = std::getenv("DM_ROMFS")) horizon.romfs.set_image(romfs);
+            if (argc == 4) {
+                const auto *main_module = find_module("main");
+                horizon.read_profile(argv[3], main_module ? main_module->id : "");
+            }
+            if (const auto *mode = std::getenv("DM_OPMODE")) horizon.operation_mode = std::atoi(mode) != 0;
+            if (const auto *api = std::getenv("DM_NVN_API")) horizon.set_nvn_api(api);
+            pc_aot::install_nvn_entry_points(runtime);
+            const std::filesystem::path dir = argv[1];
+            auto plan = pc_aot::read_startup(dir / "startup.tsv");
+            if (const auto imports = dir / "startup-imports.tsv"; std::filesystem::exists(imports)) {
+                for (const auto &step : pc_aot::read_startup(imports, true)) {
+                    const auto *module = find_module(step.module);
+                    if (!module) throw std::runtime_error("Import module was not recompiled: " + step.module);
+                    if (step.name == "_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE")
+                        horizon.attach_readable_event = module_address(arena, *module, step.offset);
+                }
+            }
+            for (const auto &step : pc_aot::read_startup(dir / "startup-overrides.tsv", true)) {
+                const auto *module = find_module(step.module);
+                if (!module) throw std::runtime_error("Override module was not recompiled: " + step.module);
+                GuestFn service = initialize_service;
+                if (step.name == "_ZN2nn4time10InitializeEv") service = time_initialize;
+                if (step.name == "_ZN2nn4time13IsInitializedEv") service = time_initialized;
+                if (step.name == "_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb")
+                    service = enable_operation_notifications;
+                if (step.name == "_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb")
+                    service = enable_performance_notifications;
+                if (step.name == "_ZN2nn2oe21TryPopLaunchParameterEPmPvm") service = pop_launch_parameter;
+                if (step.name == "_ZN2nn2oe18GetDesiredLanguageEv") service = get_desired_language;
+                if (step.name == "_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE") service = get_display_version;
+                if (step.name == "_ZN2nn2oe16GetOperationModeEv") service = get_operation_mode;
+                if (step.name == "_ZN2nn2oe18GetPerformanceModeEv") service = get_performance_mode;
+                if (step.name == "_ZN2nn2oe20GetCurrentFocusStateEv") service = get_focus_state;
+                if (step.name == "_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE") service = set_focus_mode;
+                if (step.name == "_ZN2nv18InitializeGraphicsEPvm") service = initialize_graphics;
+                if (step.name == "_ZN2nv16FinalizeGraphicsEv") service = finalize_graphics;
+                if (step.name == "_ZN2nv9InitCheckEv") service = check_graphics;
+                if (step.name == "nvnBootstrapLoader") service = pc_aot::nvn_bootstrap;
+                if (step.name == "_ZN2nn2vi18OpenDefaultDisplayEPPNS0_7DisplayE")
+                    service = open_default_display;
+                if (step.name == "_ZN2nn2vi11CreateLayerEPPNS0_5LayerEPNS0_7DisplayE")
+                    service = create_layer;
+                if (step.name == "_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE")
+                    service = get_native_window;
+                if (step.name == "_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE")
+                    service = get_display_vsync_event;
+                if (const auto hid = pc_aot::hid_override(step.name)) service = hid;
+                if (const auto account = pc_aot::account_override(step.name)) service = account;
+                if (const auto fs = pc_aot::RomFsService::override_for(step.name)) service = fs;
+                runtime.register_override(module_address(arena, *module, step.offset), service);
+            }
+            pc_aot::initialize_main_thread(arena, context);
+            for (const auto &step : plan) {
+                const auto *module = find_module(step.module);
+                if (!module) throw std::runtime_error("Startup module was not recompiled: " + step.module);
+                pc_aot::startup_arguments(context, step.name);
+                std::cerr << ">>> " << step.name << " (" << step.module << "+0x" << std::hex << step.offset << ")\n";
+                runtime.call(context, module_address(arena, *module, step.offset));
+                std::cerr << "<<< " << step.name << '\n';
+            }
+            return 0;
+        }
+        arena.commit(stack_start, stack_size, GuestArena::State::Stack);
+        context.sp = stack_start + stack_size;
+        const bool query = argc == 5 && std::string_view(argv[3]) == "--query-memory";
+        uint64_t query_address = 0;
+        if (query) {
+            query_address = hex(argv[4]);
+            context.x[0] = stack_start;
+            context.x[1] = stack_start + 0x40;
+            context.x[2] = query_address;
+            st<uint32_t>(context.x[1], UINT32_MAX);
+        } else {
+            for (int i = 3; i < argc; ++i) context.x[i - 3] = hex(argv[i]);
+        }
+        std::string_view target = argv[2];
+        const auto plus = target.find('+');
+        const auto *module = &compiled_modules[0];
+        if (plus != std::string_view::npos) {
+            module = find_module(target.substr(0, plus));
+            if (!module) throw std::invalid_argument("Entry module was not recompiled");
+            target.remove_prefix(plus + 1);
+        }
+        const auto entry = hex(target);
+        const auto base = module->base;
+        if (entry >= arena.bytes().size() - base) throw std::invalid_argument("AOT entry offset outside guest arena");
+        runtime.call(context, base + entry);
+
+        if (query) {
+            const auto region = arena.query(query_address);
+            if (context.x[0] || ld<uint64_t>(stack_start) != region.address ||
+                ld<uint64_t>(stack_start + 8) != region.size ||
+                ld<uint32_t>(stack_start + 0x10) != static_cast<uint32_t>(region.state) ||
+                ld<uint32_t>(stack_start + 0x40) != 0)
+                throw std::runtime_error("Guest QueryMemory wrapper returned incorrect data");
+            std::cout << "Verified guest QueryMemory at 0x" << std::hex << query_address
+                      << " (base 0x" << region.address << ", size 0x" << region.size << ")\n";
+        }
+        std::cout << module->name << "+0x" << std::hex << entry << " returned";
+        for (unsigned i = 0; i < 4; ++i) std::cout << " x" << i << "=0x" << context.x[i];
+        std::cout << '\n';
+        return 0;
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

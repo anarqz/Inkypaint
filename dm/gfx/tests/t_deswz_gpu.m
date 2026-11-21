@@ -7,6 +7,7 @@
 #include "../nvn/nvn_tex.h"
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/nvn_deswizzle_gpu.h"
+#include "../tex/nvn_hdr_upload.h"
 
 typedef struct { const char *name; nvn_texdesc d; } test_case;
 typedef struct { size_t off, pitch, bytes; unsigned level, layer, slices, rows; } record;
@@ -14,9 +15,9 @@ typedef struct { size_t off, pitch, bytes; unsigned level, layer, slices, rows; 
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 static void fill_bytes(unsigned char *p, size_t n, uint32_t seed) { for (size_t i = 0; i < n; i++) p[i] = (unsigned char)(seed + i * 37u + (i >> 7)); }
 
-static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> queue, const test_case *tc, int special) {
+static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> queue, const test_case *tc, int unaligned, unsigned sanitize) {
     nvn_texlayout layout; nvn_tex_layout(&tc->d, &layout);
-    size_t source_off = special ? 4 : 0;
+    size_t source_off = unaligned ? 4 : 0;
     unsigned levels = tc->d.levels ? tc->d.levels : 1;
     unsigned count = 0; size_t dst_size = 32;
     for (unsigned l = 0; l < levels; l++) {
@@ -24,7 +25,7 @@ static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> queue, const test_cas
         if (nvn_deswizzle_geom(&tc->d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb)) return 1;
         unsigned layers = layout.layers;
         for (unsigned layer = 0; layer < layers; layer++) {
-            size_t pitch = rb + ((special && !count) ? 3 : 0);
+            size_t pitch = rb + ((unaligned && !count) ? 3 : 0);
             size_t bytes = (size_t)slices * rows * pitch;
             count++; dst_size += bytes + 7;
         }
@@ -32,16 +33,26 @@ static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> queue, const test_cas
     record *records = calloc(count, sizeof(*records));
     unsigned char *expected = calloc(1, dst_size + 32), *source = calloc(1, source_off + layout.size + 32);
     if (!records || !expected || !source) return 1;
-    size_t cursor = 4;
+    size_t cursor = unaligned ? 4 : 16;
     unsigned ri = 0;
     for (unsigned l = 0; l < levels; l++) {
         uint32_t rb, rows, slices, bpb; uint64_t base; unsigned th, td;
         nvn_deswizzle_geom(&tc->d, l, 0, &rb, &rows, &slices, &base, &th, &td, &bpb);
         for (unsigned layer = 0; layer < layout.layers; layer++) {
-            size_t pitch = rb + ((special && ri == 0) ? 3 : 0), bytes = (size_t)slices * rows * pitch;
+            size_t pitch = rb + ((unaligned && ri == 0) ? 3 : 0), bytes = (size_t)slices * rows * pitch;
             cursor = (cursor + 3) & ~3ull;
             records[ri] = (record){cursor, pitch, (size_t)slices * rows * rb, l, layer, slices, rows};
             fill_bytes(expected + cursor, bytes, 17u + ri * 29u);
+            if (sanitize == NVN_HDR_HALF) {
+                uint16_t test[] = {0x7c00, 0x7e10, 0xfc00, 0xfc10, 0x7bff, 0x8000, 0x0001, 0x3c00};
+                memcpy(expected + cursor, test, MIN(sizeof test, rb));
+            } else if (sanitize) {
+                uint32_t test[] = {0x7fc00000, 0xff800000, 0x7f7fffff, 0x80000000};
+                if (sanitize == NVN_HDR_RG11B10) {
+                    test[0] = 0xf80007ff; test[1] = 0x003e0001; test[2] = 0x004007bf; test[3] = 0xffffffff;
+                }
+                memcpy(expected + cursor, test, MIN(sizeof test, rb));
+            }
             if (nvn_swizzle(&tc->d, l, layer, expected + cursor, pitch, source + source_off)) return 1;
             cursor += bytes + 7; ri++;
         }
@@ -52,11 +63,13 @@ static int run_case(id<MTLDevice> dev, id<MTLCommandQueue> queue, const test_cas
     id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     int fail = 0;
     for (unsigned i = 0; i < count; i++)
-        fail |= nvn_deswz_gpu_encode(enc, src, source_off, &tc->d, records[i].level, records[i].layer, dst, records[i].off, records[i].pitch) != 0;
+        fail |= nvn_deswz_gpu_encode(enc, src, source_off, &tc->d, records[i].level, records[i].layer, dst, records[i].off, records[i].pitch, sanitize) != 0;
     [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
     for (unsigned i = 0; i < count; i++) {
         size_t row_bytes = records[i].bytes / (records[i].slices * records[i].rows);
         int ok = 1;
+        if (sanitize) for (unsigned y = 0; y < records[i].slices * records[i].rows; y++)
+            nvn_hdr_sanitize_row(expected + records[i].off + y * records[i].pitch, row_bytes, sanitize);
         for (unsigned z = 0; z < records[i].slices; z++)
             for (unsigned y = 0; y < records[i].rows; y++)
                 ok &= !memcmp((unsigned char *)dst.contents + records[i].off + ((size_t)z * records[i].rows + y) * records[i].pitch,
@@ -83,6 +96,7 @@ int main(void) {
             {"R8 3", {1, NVN_FORMAT_R8, 0, 0, 3, 1, 1, 1, 0}},
             {"R8 17", {1, NVN_FORMAT_R8, 0, 0, 17, 1, 1, 1, 0}},
             {"RGBA16F", {1, NVN_FORMAT_RGBA16F, 0, 0, 17, 9, 1, 2, 0}},
+            {"R11G11B10F", {1, NVN_FORMAT_R11G11B10F, 0, 0, 17, 9, 1, 2, 0}},
             {"RGBA32F", {1, NVN_FORMAT_RGBA32F, 0, 0, 17, 9, 1, 2, 0}},
             {"BC1 30x18 mip", {1, NVN_FORMAT_RGBA_DXT1, 0, 0, 30, 18, 1, 4, 0}},
             {"BC3 30x18 mip", {1, NVN_FORMAT_RGBA_DXT3, 0, 0, 30, 18, 1, 4, 0}},
@@ -100,7 +114,11 @@ int main(void) {
             printf("captured GOB order %d\n", order);
             for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
                 test_case c = cases[i]; c.d.gob_order = (uint16_t)order;
-                fail |= run_case(dev, queue, &c, !order && i == 1); n++;
+                unsigned hdr = c.d.format == NVN_FORMAT_RGBA16F ? NVN_HDR_HALF :
+                               c.d.format == NVN_FORMAT_RGBA32F ? NVN_HDR_FLOAT :
+                               c.d.format == NVN_FORMAT_R11G11B10F ? NVN_HDR_RG11B10 : NVN_HDR_NONE;
+                fail |= run_case(dev, queue, &c, !order && i == 1, hdr);
+                if (hdr) fail |= run_case(dev, queue, &c, 1, hdr); n++;
             }
         }
 
@@ -112,7 +130,7 @@ int main(void) {
         id<MTLBuffer> sb = [dev newBufferWithBytes:srcmem length:nl.size + 32 options:MTLResourceStorageModeShared];
         id<MTLBuffer> db = [dev newBufferWithLength:expected_bytes options:MTLResourceStorageModeShared]; memset(db.contents, 0xCD, db.length);
         id<MTLCommandBuffer> ncb = [queue commandBuffer]; id<MTLComputeCommandEncoder> ne = [ncb computeCommandEncoder];
-        int enc_bad = nvn_deswz_gpu_encode(ne, sb, 0, &neg.d, 1, 0, db, 0, rb); [ne endEncoding]; [ncb commit]; [ncb waitUntilCompleted];
+        int enc_bad = nvn_deswz_gpu_encode(ne, sb, 0, &neg.d, 1, 0, db, 0, rb, 0); [ne endEncoding]; [ncb commit]; [ncb waitUntilCompleted];
         int mismatch = enc_bad || memcmp(db.contents, lin, expected_bytes) != 0; printf("negative control (wrong level): %s %zu bytes\n", mismatch ? "OK (flagged)" : "BAD (not flagged)", expected_bytes); fail |= !mismatch;
         free(lin); free(srcmem);
 
@@ -124,7 +142,7 @@ int main(void) {
         uint64_t c0 = now_ns(); perf_cursor = 0; for (unsigned l = 0; l < perf.d.levels; l++) { uint32_t pr, py, pz, pb; uint64_t pbase; unsigned pth, ptd; nvn_deswizzle_geom(&perf.d, l, 0, &pr, &py, &pz, &pbase, &pth, &ptd, &pb); nvn_deswizzle(&perf.d, l, 0, ps, pd + perf_cursor, pr); perf_cursor += (size_t)pr * py; } uint64_t cpu_ns = now_ns() - c0;
         id<MTLBuffer> psrc = [dev newBufferWithBytes:ps length:pl.size options:MTLResourceStorageModeShared];
         id<MTLBuffer> pdst = [dev newBufferWithLength:perf_size options:MTLResourceStorageModeShared];
-        c0 = now_ns(); id<MTLCommandBuffer> pcb = [queue commandBuffer]; id<MTLComputeCommandEncoder> pe = [pcb computeCommandEncoder]; perf_cursor = 0; for (unsigned l = 0; l < perf.d.levels; l++) { uint32_t pr, py, pz, pb; uint64_t pbase; unsigned pth, ptd; nvn_deswizzle_geom(&perf.d, l, 0, &pr, &py, &pz, &pbase, &pth, &ptd, &pb); nvn_deswz_gpu_encode(pe, psrc, 0, &perf.d, l, 0, pdst, perf_cursor, pr); perf_cursor += (size_t)pr * py; } [pe endEncoding]; uint64_t encode_ns = now_ns() - c0; [pcb commit]; [pcb waitUntilCompleted]; uint64_t gpu_ns = now_ns() - c0;
+        c0 = now_ns(); id<MTLCommandBuffer> pcb = [queue commandBuffer]; id<MTLComputeCommandEncoder> pe = [pcb computeCommandEncoder]; perf_cursor = 0; for (unsigned l = 0; l < perf.d.levels; l++) { uint32_t pr, py, pz, pb; uint64_t pbase; unsigned pth, ptd; nvn_deswizzle_geom(&perf.d, l, 0, &pr, &py, &pz, &pbase, &pth, &ptd, &pb); nvn_deswz_gpu_encode(pe, psrc, 0, &perf.d, l, 0, pdst, perf_cursor, pr, 0); perf_cursor += (size_t)pr * py; } [pe endEncoding]; uint64_t encode_ns = now_ns() - c0; [pcb commit]; [pcb waitUntilCompleted]; uint64_t gpu_ns = now_ns() - c0;
         printf("performance reference: 2048x2048 RGBA8 with mips (about 22 MB), CPU nvn_deswizzle %.3f ms; GPU encode %.3f ms + waitUntilCompleted, total %.3f ms\n", cpu_ns / 1e6, encode_ns / 1e6, gpu_ns / 1e6); free(ps); free(pd);
         printf("== all %u cases pass / negative control flagged ==\n", n);
         return fail != 0;

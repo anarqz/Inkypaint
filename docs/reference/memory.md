@@ -383,7 +383,8 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 
 - **Symptom:** C++ exception aborts in `nn::ro::detail::GetExceptionInfo`.
 - **Cause:** the SDK's unwinder finds a module from `svcQueryMemory`: it walks back over Code+RX regions to the module start, forward over Code then CodeData, and reads `MOD0` for `.eh_frame_hdr`.
-- **Fix:** the host reports each loaded module's real layout and reports other host memory as free (`hle_svc.c`).
+- **Fix:** the host reports each loaded module's real layout and reports other host memory as free (`hle_svc.c`). Free ranges outside the guest arena extend to the adjacent guest module, arena or thread stack. The final range ends at the top of the address space.
+- **Module enumeration:** Splatoon 3 11.3.0 called `nn::diag::GetRequiredBufferSizeForGetAllModuleInfo` during match loading. Its SDK advances by the size returned by `QueryMemory`. Reporting one free 4 KiB page per call left the main thread scanning address space while the render queue sat idle. `query_module_walk` covers the complete scan, including a gap after a front patch and the final wrap to zero.
 - **Found on:** [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md) (its note lists it among the host changes first needed there). IL2CPP throws a C++ exception for every managed exception, so Unity games need this; Mario ([Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md)) never threw.
 
 ### `MapPhysicalMemory` in 16 KB host pages

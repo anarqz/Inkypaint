@@ -1398,6 +1398,17 @@ class SeenShaders(unittest.TestCase):   # --seen-shaders: the keys, the partial 
         with mock.patch.dict(os.environ, {'HOME': '/h'}):
             self.assertEqual(nsp.seen_logs(Path('/w'), 0x0400A3A01EE4C000), (Path('/w/run/host.log'), Path('/h/Library/Logs/nxnative/0400A3A01EE4C000.log'), Path('/h/Library/Logs/nxnative/0400A3A01EE4C000.prev.log')))
 
+    def test_inkypaint_launch_logs(self):
+        launcher = self.tmp / 'Library/Logs/Inkypaint-nxnative-launcher'
+        launcher.mkdir(parents=True)
+        title = 0x0100C2500FC20000
+        logs = [launcher / f'game-{title:016X}-20261119-18000{i}-12345678.log' for i in range(3)]
+        for log in [*logs, logs[-1].with_suffix('.log.exit.log'), launcher / 'game-other-20261119-180005.log']:
+            log.touch()
+        with mock.patch.object(Path, 'home', return_value=self.tmp):
+            paths = nsp.seen_logs(self.tmp / 'work', title, 'Inkypaint-nxnative')
+            self.assertEqual(paths[3:], (logs[-1], logs[-2]))
+
     def test_partial_library(self):
         a, b = self.keys('a', 'b')
         old = self.sh / 'partial/b-000000000000'; old.mkdir(parents=True); (old / 'old_b.metallib').write_bytes(b'x')   # emptied first: an older chain's, and a key left out now

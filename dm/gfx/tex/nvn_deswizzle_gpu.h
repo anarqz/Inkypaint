@@ -10,11 +10,11 @@ int nvn_deswz_gpu_init(id<MTLDevice> dev);
 int nvn_deswz_gpu_direct_supported(const nvn_texdesc *d);
 int nvn_deswz_gpu_direct_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
                             id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
-                            const nvn_texdesc *d, unsigned level, id<MTLTexture> uint_view);
+                            const nvn_texdesc *d, unsigned level, unsigned sanitize, id<MTLTexture> uint_view);
 int nvn_deswz_gpu_encode(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, uint64_t src_off,
                          const nvn_texdesc *d, unsigned level, unsigned layer,
-                         id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch);
+                         id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch, unsigned sanitize);
 int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
                             id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                             const nvn_texdesc *d, unsigned level, unsigned layer,
-                            id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch);
+                            id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch, unsigned sanitize);

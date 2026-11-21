@@ -1,0 +1,184 @@
+# Inkypaint PC bring-up
+
+The Vulkan probe presents frames in a desktop window or renders to an offscreen
+image for pixel tests. Both paths consume canonical nxnative NVN records and
+use registered shader programs, Vulkan vertex buffers and direct draw calls.
+Indexed replay supports 16-bit and 32-bit indices. The window path handles
+resize and keeps one frame's work in flight. The offscreen tests compare
+direct, indexed, indirect and indexed indirect output and can exercise a translated Splatoon 3 fragment
+shader.
+
+The replay entry point (in `vulkan/replay.h`) takes an in-process stream in
+the format produced by `nvn_rec_linear`. The caller owns the render pass and
+provides callbacks to resolve registered GPU buffers and bind the program's
+pipeline and descriptors. The probe supplies its own records, shaders and
+geometry. Live title submissions still need an NVN queue adapter, guest
+memory-pool and render-target plumbing, broader shader resource binding, and
+replay for the other opcodes.
+
+## Vulkan build and test
+
+Use a Clang C/C++ toolchain, CMake 3.24 or newer, Vulkan headers and loader,
+`glslangValidator`, and a Vulkan 1.1 graphics driver. On Windows, the
+recommended compiler configuration is ClangCL with the Windows SDK. On macOS,
+the Vulkan path also works with MoltenVK. The window mode requires a GLFW
+3.4 development package discoverable by CMake.
+
+```sh
+cmake -S dm/pc -B pc-build -DINKYPAINT_PC_WINDOW=ON
+cmake --build pc-build --config Release --parallel 1
+ctest --test-dir pc-build -C Release --output-on-failure
+```
+
+Run the built `inkypaint-vulkan-probe` with these arguments:
+
+```sh
+pc-build/inkypaint-vulkan-probe --window pc-build/probe.vert.spv pc-build/probe.frag.spv
+```
+
+Multi-config generators place the executable in `pc-build/Release`. Use
+`-DINKYPAINT_PC_WINDOW_TEST=ON` to enable the automated presentation and resize
+test on a machine with a desktop session. The default offscreen tests write
+`frame.ppm` and `indexed.ppm` to the build directory.
+
+### Test with a Splatoon shader
+
+Use the `shader/pkg/ps_lib.bin` from your prepared 11.3.0 build directory.
+The exporter calls the existing `dmsh_xlate` tool for one shader. The bundled
+translator is a macOS executable. The optional `--translator` argument
+accepts a locally built equivalent.
+
+```sh
+python3 scripts/export_pc_probe_shader.py /path/to/shader/pkg/ps_lib.bin /path/to/splatoon-probe.spv
+cmake -S dm/pc -B pc-build -DINKYPAINT_PROBE_FRAGMENT=/path/to/splatoon-probe.spv
+cmake --build pc-build --config Release --parallel 1
+ctest --test-dir pc-build -C Release --output-on-failure
+```
+
+The optional tests compare `splatoon.ppm` byte for byte with `frame.ppm`.
+Keep the extracted inputs and translated shader in local build directories.
+
+## AArch64 to x86-64
+
+The ahead-of-time recompiler reads AArch64 module images, discovers functions
+and generates C++ and an address-to-function table. The runtime can install
+prelinked module images in a sparse guest address space and dispatch guest
+calls and SVCs. Repeated indirect calls use a per-thread target cache. The
+fixture covers guest memory and SVC dispatch, and the prelinker test covers
+cross-module imports, weak symbols, and relative relocations. Use a C++20 x86-64 toolchain and
+Python 3:
+
+```sh
+cmake -S dm/pc/aot -B pc-aot-build
+cmake --build pc-aot-build --config Release --parallel 1
+ctest --test-dir pc-aot-build -C Release --output-on-failure
+```
+
+On an Apple silicon Mac with Rosetta, configure the standalone fixture with
+`-DCMAKE_OSX_ARCHITECTURES=x86_64`. An x86-64 PC build can enable the same
+test alongside Vulkan with `-DINKYPAINT_PC_AOT=ON`.
+
+To prepare a local title, use original unpacked ExeFS modules. Run the
+following from the repository root, using scratch directories outside the
+checkout:
+
+```sh
+python3 dm/pc/aot/tools/nso.py /path/to/ExeFS /path/to/module-images --no-elf
+python3 dm/pc/aot/tools/link_images.py /path/to/module-images /path/to/linked-images
+python3 dm/pc/aot/tools/funcs.py /path/to/module-images rtld
+python3 dm/pc/aot/tools/lift.py /path/to/module-images rtld /path/to/generated
+```
+
+Preparation resolves static imports and applies supported ELF relocations once
+before runtime. The optional `scan.py` command adds a Capstone instruction
+census. Function discovery itself reads the image directly and does not
+require Capstone.
+
+Build the runner with `-DINKYPAINT_AOT_RUN_MODULE=rtld` and
+`-DINKYPAINT_AOT_RUN_SOURCES=/path/to/generated`. Then use
+`inkypaint-aot-run /path/to/linked-images MODULE+OFFSET` with up to eight
+hexadecimal guest register arguments. The runner checks that the linked
+image's build ID matches the translated module. For Splatoon 3 11.3.0's
+`rtld` build tested here, the command below verifies the guest's actual
+QueryMemory wrapper against the mapping for `main`:
+
+```sh
+pc-aot-build/inkypaint-aot-run /path/to/linked-images rtld+1fc8 --query-memory 8200000
+```
+
+List several compiled modules with, for example,
+`"-DINKYPAINT_AOT_RUN_MODULE=rtld;main;sdk"`. Place their generated sources
+in the same directory. The runner dispatches between the compiled modules
+and maps any other dependencies as data. Generate diagnostic subsets into a fresh output directory with
+`lift.py --only` or pass a larger list through `--only-file`. Add `--include-leaf-returns`
+to include discovered single-instruction `RET x30` functions through one
+shared host return function. Other indirect calls require translated targets.
+
+The prelinker writes `startup.tsv` for titles with the SDK startup exports.
+Use `--boot` to run the sequence from nxnative's macOS host. The runner
+sets up the main guest stack and TLS, runs the SDK setup and arguments,
+then calls each loaded module's `DT_INIT` before entering `nnMain`. It
+installs the same startup overrides for the SDK service initializers,
+time initialization, CPU boost mode, and the applet notification switches.
+Pass the game's existing
+nxnative `game.tsv` for its memory and program settings.
+
+```sh
+DM_ROMFS=/path/to/prepared/RomFS.img \
+  pc-aot-build/inkypaint-aot-run /path/to/linked-images --boot /path/to/game.tsv
+```
+
+The x86-64 diagnostic build of Splatoon 3 11.3.0 completes the SDK
+and application startup calls, runs both modules' `DT_INIT` routines,
+and starts executing `nnMain`. It mounts Inkypaint's existing `DMROMFS1`
+image and reads the title's heap configuration, language mask, address table
+and ROM configuration from it. The PC RomFS
+service supports read-only mounts, file lookup and aligned guest file
+handles. `DM_FS=1` logs opens and reads during bring-up.
+
+The PC runtime handles the service manager's TIPC and CMIF requests and
+serves the master vibration setting through `set:sys`. Set
+`DM_PC_IPC_TRACE=1` to log service names and command IDs. The graphics
+handoff follows nxnative on macOS: the host records the graphics pool,
+provides display and layer objects, and supplies the SDK with a readable
+vsync event. The diagnostic event uses a 60 Hz monotonic timer, serviced on
+demand without a worker thread. The prelinker writes
+`startup-imports.tsv` for the SDK helper that attaches the event.
+
+Splatoon 3 11.3.0 on x86-64 under Rosetta initializes the NVN device,
+backing memory, descriptor pools, samplers, textures and queue. It acquires
+its first window texture and initializes command and buffer objects. The PC
+runtime compiles nxnative's NVN texture layout code directly and uses its
+command record definitions. It also maps guest worker stacks, runs the
+game's worker threads with separate TLS, and supplies the default local
+account and idle HID state during SDK setup.
+
+The game continues into engine initialization, starts its resource workers,
+and reads the resource size table, boot pack and graphics libraries from
+RomFS. Splatoon creates virtual NVN memory pools during effect setup. The
+PC runtime maps their GPU address ranges onto the game's physical backing
+at 4 KiB granularity. It registers texture and sampler descriptors by pool
+and uses nxnative's block-linear routines for CPU texel transfers. Vertex
+attributes, streams and raster state use the shared NVN command layouts.
+Vulkan replay retains those records for pipeline selection. The vertex input
+builder maps NVN formats, stream strides and instance divisors to Vulkan.
+The x86-64 run gets past effect initialization into the game’s logic and
+physics configuration files.
+
+Vulkan shader and descriptor binding, queue submission, presentation and
+physical input remain open before gameplay. Windows and Linux builds and gameplay
+performance remain unverified.
+
+The runner translates a subset of the title for bring-up. It reports the
+target and caller when it encounters an untranslated indirect call.
+`QueryMemory` reports initial module mappings at module granularity.
+
+## Attribution
+
+The Vulkan texture and vertex formats and primitive mapping, the AArch64 lifter,
+NSO tooling, and CPU and NEON helpers are adapted from kart-recomp v0.2.1
+commit `4cb02196f4f40463699911f2bc2d095b7974fbd6`. They retain the upstream
+GPL-3.0-or-later license. Linked targets containing that code are distributed
+under its terms. [Vulkan sources](https://github.com/MIXIDtheSilly/kart-recomp/tree/4cb02196f4f40463699911f2bc2d095b7974fbd6/host/nvn/vk) ·
+[Recompiler sources](https://github.com/MIXIDtheSilly/kart-recomp/tree/4cb02196f4f40463699911f2bc2d095b7974fbd6/tools) ·
+[GPL license](../../LICENSE-INKYPAINT).

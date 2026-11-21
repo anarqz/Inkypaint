@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "startup.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <fstream>
+#include <random>
+#include <sstream>
+
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace pc_aot {
+namespace {
+constexpr uint32_t InvalidHandle = 0xe401;
+constexpr uint32_t TimedOut = 0xea01;
+constexpr auto VsyncPeriod = std::chrono::nanoseconds(1'000'000'000 / 60);
+constexpr uint64_t AliasBase = 0x1105400000;
+constexpr uint64_t AliasSize = 0x1000000000;
+constexpr uint64_t HeapBase = 0x2105400000;
+constexpr uint64_t HeapSize = 0x400000000;
+constexpr uint64_t AslrBase = 0x8000000;
+constexpr uint64_t StackAreaSize = 0x80000000;
+
+uint64_t get_info(const HorizonBoot &horizon, uint64_t type, uint64_t sub, uint64_t tls) {
+    switch (type) {
+    case 0: return GuestCoreMask;
+    case 1: return 0; // priority mask
+    case 2: return AliasBase;
+    case 3: return AliasSize;
+    case 4: return HeapBase;
+    case 5: return HeapSize;
+    case 6: case 21: return horizon.app_pool;
+    case 7: case 22: return horizon.initial_memory + horizon.heap_size;
+    case 8: return 0; // debugger attached
+    case 16: return horizon.system_resource;
+    case 17: return std::min<uint64_t>(horizon.system_resource, 0x400000);
+    case 18: return horizon.program_id;
+    case 11: { // entropy values stay fixed for the process and differ by sub-ID
+        static const auto entropy = [] {
+            std::array<uint64_t, 4> values{};
+            std::random_device random;
+            for (auto &value : values)
+                value = (static_cast<uint64_t>(random()) << 32) | random();
+            return values;
+        }();
+        if (sub >= entropy.size()) throw std::runtime_error("Invalid Horizon entropy sub-ID");
+        return entropy[sub];
+    }
+    case 12: return AslrBase;
+    case 13: return (uint64_t(1) << 39) - AslrBase;
+    case 14: return BootStackBase;
+    case 15: return StackAreaSize;
+    case 20: return tls + 0x200;
+    case 23: return 1; // application process
+    case 28: return 0; // no extra alias region
+    case 29: case 30: case 31: case 32: return 0; // no remote GPU region
+    case 33: return 0x1000;
+    default: throw std::runtime_error("Unimplemented Horizon GetInfo type " + std::to_string(type));
+    }
+}
+
+void create_transfer_memory(Ctx *context, HorizonBoot &horizon) {
+    const auto address = context->x[1], size = context->x[2];
+    const auto owner = static_cast<uint32_t>(context->x[3]);
+    if (address % 0x1000) context->x[0] = 0xcc01; // InvalidAddress
+    else if (!size || size % 0x1000) context->x[0] = 0xca01; // InvalidSize
+    else if (owner != 0 && owner != 1 && owner != 3) context->x[0] = 0xd801;
+    else if (!address || horizon.arena.writable(address, size).empty()) context->x[0] = 0xd401;
+    else if (horizon.transfer_memory.size() >= 4096 || horizon.next_transfer_handle == FirstWorkerHandle)
+        context->x[0] = 0xce01; // OutOfResource
+    else {
+        const uint32_t handle = horizon.next_transfer_handle++;
+        horizon.transfer_memory.emplace(handle, HorizonBoot::TransferMemory{address, size, owner});
+        context->x[0] = 0;
+        context->x[1] = handle;
+    }
+}
+
+void wait_vsync(Ctx *ctx, HorizonBoot &horizon, std::unique_lock<std::mutex> &lock) {
+    const auto handles = ctx->x[1];
+    const auto count = static_cast<int32_t>(ctx->x[2]);
+    const auto timeout = static_cast<int64_t>(ctx->x[3]);
+    ctx->x[1] = UINT32_MAX;
+    if (count < 0 || count > 64) {
+        ctx->x[0] = 0xee01; // OutOfRange
+        return;
+    }
+    if (count == 0) {
+        if (timeout < 0) throw std::runtime_error("Indefinite Horizon wait without objects");
+        lock.unlock();
+        if (timeout) std::this_thread::sleep_for(std::chrono::nanoseconds(timeout));
+        ctx->x[0] = TimedOut;
+        return;
+    }
+    const size_t size = sizeof(uint32_t) * count;
+    const auto bytes = horizon.arena.readable_prefix(handles, size);
+    if (bytes.size() != size) {
+        ctx->x[0] = 0xe601; // InvalidPointer
+        return;
+    }
+
+    auto ready = HorizonBoot::VsyncClock::time_point::max();
+    uint32_t selected = 0;
+    const auto now = HorizonBoot::VsyncClock::now();
+    for (int32_t index = 0; index < count; ++index) {
+        uint32_t handle;
+        std::memcpy(&handle, bytes.data() + index * sizeof handle, sizeof handle);
+        const auto event = horizon.vsync_events.find(handle);
+        if (event == horizon.vsync_events.end()) {
+            ctx->x[0] = InvalidHandle;
+            return;
+        }
+        const auto signal = std::max(now, event->second);
+        if (signal < ready) {
+            selected = index;
+            ready = signal;
+        }
+    }
+    lock.unlock();
+    const auto delay = ready - now;
+    if (timeout >= 0 && std::chrono::nanoseconds(timeout) < delay) {
+        if (timeout) std::this_thread::sleep_for(std::chrono::nanoseconds(timeout));
+        ctx->x[0] = TimedOut;
+        return;
+    }
+    if (delay > HorizonBoot::VsyncClock::duration::zero()) std::this_thread::sleep_until(ready);
+    ctx->x[0] = 0;
+    ctx->x[1] = selected;
+}
+
+void query_memory(Ctx *ctx, GuestArena &arena) {
+    // QueryMemory. The second output (page info) is returned in x1.
+    struct MemoryInfo {
+        uint64_t address, size;
+        uint32_t state, attribute, permission, ipc_count, device_count, padding;
+    };
+    static_assert(sizeof(MemoryInfo) == 0x28);
+    const auto region = arena.query(ctx->x[2]);
+    auto output = arena.writable(ctx->x[0], sizeof(MemoryInfo));
+    if (output.empty()) {
+        ctx->x[0] = (102u << 9) | 1u; // kernel InvalidAddress
+        return;
+    }
+    const uint32_t permission = region.state == GuestArena::State::Free ? 0 : region.permission;
+    const MemoryInfo info{region.address, region.size, static_cast<uint32_t>(region.state), region.attribute, permission, 0, 0, 0};
+    std::memcpy(output.data(), &info, sizeof info);
+    ctx->x[0] = 0;
+    ctx->x[1] = 0;
+}
+} // namespace
+
+uint32_t HorizonBoot::create_vsync_event() {
+    std::lock_guard lock(mutex);
+    if (vsync_events.size() >= 4096 || next_vsync_handle == 0x100000) return 0;
+    const uint32_t handle = next_vsync_handle++;
+    vsync_events.emplace(handle, VsyncClock::now() + VsyncPeriod);
+    return handle;
+}
+
+void HorizonBoot::set_nvn_api(std::string_view value) {
+    auto component = [](std::string_view text) {
+        uint32_t output = 0;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, output);
+        if (result.ec != std::errc{} || result.ptr != end || output > INT32_MAX)
+            throw std::runtime_error("Invalid NVN API version");
+        return output;
+    };
+    const auto dot = value.find('.');
+    if (dot == std::string_view::npos) throw std::runtime_error("Expected NVN API version major.minor");
+    const auto major = component(value.substr(0, dot));
+    const auto minor = component(value.substr(dot + 1));
+    nvn_api_major = major;
+    nvn_api_minor = minor;
+}
+
+void HorizonBoot::read_profile(const std::filesystem::path &path, std::string_view main_build_id) {
+    std::ifstream profile(path);
+    if (!profile) throw std::runtime_error("Could not open the nxnative game profile");
+    std::string line;
+    while (std::getline(profile, line)) {
+        std::istringstream fields(line);
+        std::string key, value;
+        if (!(fields >> key >> value)) continue;
+        if (key == "build") {
+            std::string version, module;
+            if (!(fields >> version)) continue;
+            while (fields >> module) {
+                if (!std::string_view(module).starts_with("main=")) continue;
+                const auto id = std::string_view(module).substr(5);
+                if ((id.size() == 32 || id.size() == 64) && main_build_id.starts_with(id))
+                    display_version = version;
+            }
+            continue;
+        }
+        if (key == "device_api") {
+            set_nvn_api(value);
+            continue;
+        }
+        if (key == "op_mode") {
+            operation_mode = value == "handheld" ? 0 : 1;
+            continue;
+        }
+        if (key == "perf_mode") {
+            performance_boost = value == "boost";
+            continue;
+        }
+        uint64_t *destination = nullptr;
+        if (key == "app_pool") destination = &app_pool;
+        if (key == "mem_used") destination = &initial_memory;
+        if (key == "sys_resource") destination = &system_resource;
+        if (key == "program_id") destination = &program_id;
+        if (!destination) continue;
+        std::string_view number = value;
+        int base = key == "program_id" ? 16 : 10;
+        if (number.starts_with("0x")) {
+            number.remove_prefix(2);
+            base = 16;
+        }
+        const auto end = number.data() + number.size();
+        const auto result = std::from_chars(number.data(), end, *destination, base);
+        if (result.ec != std::errc{} || result.ptr != end)
+            throw std::runtime_error("Invalid nxnative profile value for " + key);
+    }
+    if (!profile.eof() || initial_memory > app_pool || !app_pool)
+        throw std::runtime_error("Invalid nxnative boot memory profile");
+}
+
+void HorizonBoot::yield(Ctx *ctx) {
+    static_cast<HorizonBoot *>(ctx->rt)->threads.check_interrupt(*ctx);
+}
+
+void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
+    if (!ctx->rt) throw std::logic_error("Missing AOT Horizon state");
+    auto &horizon = *static_cast<HorizonBoot *>(ctx->rt);
+    horizon.threads.check_interrupt(*ctx);
+    if (horizon.threads.service(ctx, immediate)) return;
+    std::unique_lock lock(horizon.mutex);
+    switch (immediate) {
+    case 0x01: { // SetHeapSize
+        constexpr uint64_t granularity = 0x200000;
+        const uint64_t size = ctx->x[1];
+        const uint64_t available = horizon.app_pool - horizon.initial_memory;
+        ctx->x[1] = 0;
+        if (size % granularity) ctx->x[0] = 0xca01; // InvalidSize
+        else if (size > HeapSize) ctx->x[0] = 0xd001; // OutOfMemory
+        else if (size > available) ctx->x[0] = 0x10801; // LimitReached
+        else {
+            horizon.arena.resize_heap(HeapBase, horizon.heap_size, size);
+            horizon.heap_size = size;
+            ctx->x[0] = 0;
+            ctx->x[1] = HeapBase;
+        }
+        return;
+    }
+    case 0x02: { // SetMemoryPermission, including the module's GNU RELRO range
+        const auto address = ctx->x[0];
+        const auto size = ctx->x[1];
+        const auto permission = static_cast<uint32_t>(ctx->x[2]);
+        if (address % 0x1000) ctx->x[0] = 0xcc01; // InvalidAddress
+        else if (!size || size % 0x1000) ctx->x[0] = 0xca01; // InvalidSize
+        else if (permission != 0 && permission != 1 && permission != 3 && permission != 5)
+            ctx->x[0] = 0xd801; // InvalidNewMemoryPermission
+        else ctx->x[0] = horizon.arena.protect(address, size, permission) ? 0 : 0xdc01;
+        return;
+    }
+    case 0x03: { // SetMemoryAttribute
+        const auto address = ctx->x[0];
+        const auto size = ctx->x[1];
+        const auto mask = static_cast<uint32_t>(ctx->x[2]);
+        const auto value = static_cast<uint32_t>(ctx->x[3]);
+        if (address % 0x1000) ctx->x[0] = 0xcc01; // InvalidAddress
+        else if (!size || size % 0x1000) ctx->x[0] = 0xca01; // InvalidSize
+        else if ((mask & ~0x18u) || (value & ~mask)) ctx->x[0] = 0xe801; // InvalidCombination
+        else ctx->x[0] = horizon.arena.set_attribute(address, size, mask, value) ? 0 : 0xdc01;
+        return;
+    }
+    case 0x04: // MapMemory
+    case 0x05: { // UnmapMemory
+        const auto destination = ctx->x[0], source = ctx->x[1], size = ctx->x[2];
+        if ((destination | source) & 0xfff) ctx->x[0] = 0xcc01;
+        else if (!size || size & 0xfff) ctx->x[0] = 0xca01;
+        else if (destination < BootStackBase || destination >= BootStackBase + StackAreaSize ||
+                 size > BootStackBase + StackAreaSize - destination) ctx->x[0] = 0xdc01;
+        else {
+            const bool ok = immediate == 0x04 ? horizon.arena.map_stack(destination, source, size)
+                                              : horizon.arena.unmap_stack(destination, source, size);
+            ctx->x[0] = ok ? 0 : 0xd401;
+        }
+        return;
+    }
+    case 0x06:
+        query_memory(ctx, horizon.arena);
+        return;
+    case 0x12: // ClearEvent
+    case 0x17: { // ResetSignal
+        const auto event = horizon.vsync_events.find(static_cast<uint32_t>(ctx->x[0]));
+        if (event == horizon.vsync_events.end()) ctx->x[0] = InvalidHandle;
+        else {
+            const auto now = VsyncClock::now();
+            if (event->second <= now) {
+                event->second += ((now - event->second) / VsyncPeriod + 1) * VsyncPeriod;
+                ctx->x[0] = 0;
+            } else {
+                ctx->x[0] = immediate == 0x17 ? 0xfa01 : 0; // InvalidState
+            }
+        }
+        return;
+    }
+    case 0x15:
+        create_transfer_memory(ctx, horizon);
+        return;
+    case 0x16: // CloseHandle
+        ctx->x[0] = horizon.threads.close(static_cast<uint32_t>(ctx->x[0]))
+            || horizon.transfer_memory.erase(static_cast<uint32_t>(ctx->x[0]))
+            || horizon.vsync_events.erase(static_cast<uint32_t>(ctx->x[0]))
+            || horizon.ipc.close(static_cast<uint32_t>(ctx->x[0])) ? 0 : InvalidHandle;
+        return;
+    case 0x18: // WaitSynchronization
+        wait_vsync(ctx, horizon, lock);
+        return;
+    case 0x1f: { // ConnectToNamedPort
+        const auto bytes = horizon.arena.readable_prefix(ctx->x[1], 12);
+        const auto end = std::ranges::find(bytes, uint8_t{0});
+        ctx->x[1] = 0;
+        if (end == bytes.end()) {
+            ctx->x[0] = bytes.size() == 12 ? 0xee01 : 0xcc01;
+            return;
+        }
+        const std::string_view port(reinterpret_cast<const char *>(bytes.data()), end - bytes.begin());
+        ctx->x[1] = horizon.ipc.connect(port);
+        ctx->x[0] = ctx->x[1] ? 0 : port == "sm:" ? 0xce01 : 0xf201;
+        return;
+    }
+    case 0x21: // SendSyncRequest
+        ctx->x[0] = horizon.ipc.send(static_cast<uint32_t>(ctx->x[0]),
+            horizon.arena.writable(ctx->tpidrro_el0, 0x100));
+        return;
+    case 0x22: { // SendSyncRequestWithUserBuffer
+        const auto address = ctx->x[0], size = ctx->x[1];
+        if (address % 0x1000) ctx->x[0] = 0xcc01;
+        else if (!size || size % 0x1000) ctx->x[0] = 0xca01;
+        else {
+            const auto buffer = horizon.arena.writable(address, size);
+            ctx->x[0] = buffer.empty() ? 0xcc01
+                : horizon.ipc.send(static_cast<uint32_t>(ctx->x[2]), buffer);
+        }
+        return;
+    }
+    case 0x26: { // Break
+        std::ostringstream message;
+        message << "[RED] Guest requested a break (reason 0x" << std::hex << ctx->x[0]
+                << ", LR 0x" << ctx->x[30];
+        if (ctx->x[2] == sizeof(uint32_t)) {
+            const auto data = horizon.arena.readable_prefix(ctx->x[1], sizeof(uint32_t));
+            if (data.size() == sizeof(uint32_t)) {
+                uint32_t result;
+                std::memcpy(&result, data.data(), sizeof result);
+                message << ", result 0x" << result;
+            }
+        }
+        message << ')';
+        throw std::runtime_error(message.str());
+    }
+    case 0x29:
+        ctx->x[1] = get_info(horizon, ctx->x[1], ctx->x[3], ctx->tpidrro_el0);
+        ctx->x[0] = 0;
+        return;
+    default: {
+        std::ostringstream message;
+        message << "Unimplemented Horizon SVC 0x" << std::hex << immediate << " from guest LR 0x" << ctx->x[30];
+        for (unsigned i = 0; i < 4; ++i) message << " x" << i << "=0x" << ctx->x[i];
+        uint64_t frame = ctx->x[29];
+        for (unsigned depth = 0; frame && depth < 8; ++depth) {
+            if (horizon.arena.writable(frame, 16).empty()) break;
+            message << " lr=0x" << ld<uint64_t>(frame + 8);
+            const auto next = ld<uint64_t>(frame);
+            if (next <= frame) break;
+            frame = next;
+        }
+        throw std::runtime_error(message.str());
+    }
+    }
+}
+} // namespace pc_aot

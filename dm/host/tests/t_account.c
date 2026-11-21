@@ -30,7 +30,37 @@ static void child(const char *exe, const char *mode, const char *save) {
     if (!pid) { execl(exe, exe, mode, save, NULL); _exit(127); }
     int status; assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
+static void test_grid0_account(void) {
+    UserHandle handle = {{DM_UID0, DM_UID1, 0}}, other = {{DM_UID0 + 1, DM_UID1, 0}};
+    uint8_t available;
+    uint64_t size = 9, id;
+    char buf[16];
+    assert(h_acc_NsaAvail(&available, &handle) == RES_OK && !available);
+    assert(h_acc_LoadTok(&size, buf, sizeof buf, &handle) == RES_FAIL && !size);
+
+    int fd[2], old_stdin = dup(STDIN_FILENO);
+    assert(old_stdin >= 0 && !pipe(fd));
+    assert(dup2(fd[0], STDIN_FILENO) == STDIN_FILENO);
+    close(fd[0]);
+    assert(dprintf(fd[1], "1a2b\n%lld\nabc.def.ghi\n", (long long)time(NULL) + 60) > 0);
+    close(fd[1]);
+    setenv("INKYPAINT_GRID0_STDIN", "1", 1);
+    dm_grid0_read_account(1);
+    assert(dup2(old_stdin, STDIN_FILENO) == STDIN_FILENO);
+    close(old_stdin);
+    assert(!getenv("INKYPAINT_GRID0_STDIN"));
+    assert(h_acc_NsaAvail(&available, &handle) == RES_OK && available);
+    assert(h_acc_NsaAvail(&available, &other) == RES_OK && !available);
+    assert(h_acc_GetNsaId(&id, &handle) == RES_OK && id == 0x1a2b);
+    assert(h_acc_EnsureTokAsync(buf, &handle) == RES_OK && h_acc_AcGetRes(buf) == RES_OK);
+    assert(h_acc_LoadTok(&size, buf, 4, &handle) == RES_FAIL && !size);
+    assert(h_acc_LoadTok(&size, buf, sizeof buf, &handle) == RES_OK && size == 11 && !strcmp(buf, "abc.def.ghi"));
+    grid0_expiry = 0;
+    assert(h_acc_NsaAvail(&available, &handle) == RES_OK && !available);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 1) test_grid0_account();
     if (argc == 3) {
         setenv("DM_SAVE", argv[2], 1);
         int n; Uid list[8], u2 = user_uid(1), out;

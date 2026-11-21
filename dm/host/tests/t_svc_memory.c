@@ -60,7 +60,10 @@ module_t *module_of(const void *p) {
     for (int i = 0; i < g_nmod; ++i) {
         uintptr_t b = (uintptr_t)g_mod[i].base;
         if (a >= b && a - b < g_mod[i].size) return &g_mod[i];
-        if (g_mod[i].patch_off < 0 && a >= b + g_mod[i].patch_off && a < b) return &g_mod[i];
+        if (g_mod[i].patch_off < 0) {
+            uintptr_t patch = b + g_mod[i].patch_off;
+            if (a >= patch && a - patch < g_mod[i].patch_len) return &g_mod[i];
+        }
     }
     return NULL;
 }
@@ -291,7 +294,8 @@ static void ownership(void) {
     assert(!pages(1, alias + 15 * P, 2 * P));
     expect(alias + P, alias + P, 2 * P, 5, 1, 0);
     assert(*(uint8_t *)(alias + P) == 0x34);
-    expect(UINTPTR_MAX, UINTPTR_MAX - P + 1, P, 0, 0, 0);
+    const memory_info tail = query(UINTPTR_MAX);
+    assert(tail.state == 0 && tail.attr == 0 && tail.perm == 0 && tail.size && tail.base + tail.size == 0);
     assert(call(2, alias + P, P, 3) == BAD && call(3, alias + P, P, 0) == BAD);
     assert(unmap(stack + P, alias + P, P) == BAD);
     assert(unmap(stack + P, alias + 4 * P, 2 * P) == BAD);
@@ -364,6 +368,37 @@ static void module_back_patch(void) {
     assert(!map(stack, (uintptr_t)b + 0x14000, P));
     assert(!unmap(stack, (uintptr_t)b + 0x14000, P));
     g_nmod = 0; memset(g_mod, 0, sizeof test_modules); assert(!munmap(a, 0x30000));
+}
+
+// Follow the SDK's unbounded module walk from zero through separated modules,
+// including a front patch that is separated from its main image by a gap.
+static void query_module_walk(void) {
+    const uintptr_t patch = 0x400000, main = 0x800000, sdk = 0x1000000;
+    g_mod[0] = (module_t){.base=(void *)main, .size=3 * P, .ro_off=P, .data_off=2 * P,
+                          .patch_off=-(int64_t)(main - patch), .patch_len=P, .loaded=1};
+    g_mod[1] = (module_t){.base=(void *)sdk, .size=3 * P, .ro_off=P, .data_off=2 * P, .loaded=1};
+    g_nmod = 2;
+
+    expect(0, 0, patch, 0, 0, 0);
+    expect(patch, patch, P, 4, 0, 5);
+    expect(patch + P, patch + P, main - patch - P, 0, 0, 0);
+    expect(main, main, P, 3, 0, 5);
+    expect(main + 3 * P, main + 3 * P, sdk - main - 3 * P, 0, 0, 0);
+    expect(sdk, sdk, P, 3, 0, 5);
+
+    const memory_info tail = query(UINTPTR_MAX);
+    assert(tail.state == 0 && tail.perm == 0 && tail.size && tail.base + tail.size == 0);
+    uintptr_t cursor = 0;
+    unsigned regions = 0, modules = 0;
+    do {
+        const memory_info region = query(cursor);
+        assert(region.base == cursor && region.size && ++regions < 32);
+        if (region.state == 3 && region.perm == 5) ++modules;
+        cursor = region.base + region.size;
+    } while (cursor);
+    assert(modules == 2);
+    g_nmod = 0;
+    memset(g_mod, 0, sizeof test_modules);
 }
 
 // Apple has no pthread_barrier. The gate makes races deterministic at entry,
@@ -671,6 +706,7 @@ int main(int argc, char **argv) {
 #endif
     layout_order(); readonly_shared_memory(); transfer_memory_setup();
     lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); module_sources(); module_back_patch(); failures(); release_fallback(); file_rule(); file_sweep(); heap_regrow(); concurrency(); fragmented_queries();
+    query_module_walk();
     guest_helper();
     if (!DM_GAME_MEM_MAP_LIMIT) metadata_limit();
 #ifdef TEST_REAL_DIRTY

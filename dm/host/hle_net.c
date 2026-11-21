@@ -1,8 +1,68 @@
-// Network services stay offline. The BSD service additionally supplies process-local UDP and EventFd transports, which offline engines use for their own threads.
+// BSD descriptors serve process-local UDP/EventFd and, in the Grid0+ network test mode, host IPv4 sockets.
 #include "hle.h"
 #include "hle_net.h"
 #include <pthread.h>
 #include <stdatomic.h>
+#include <sys/socket.h>
+#if TARGET_OS_OSX
+#include <SystemConfiguration/SystemConfiguration.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <unistd.h>
+#endif
+
+static int grid0_online;
+
+static int *(*guest_errno_location)(void);
+
+void dm_net_set_grid0_online(int enabled, int *(*errno_location)(void)) {
+    grid0_online = enabled;
+    guest_errno_location = enabled ? errno_location : NULL;
+}
+int dm_net_grid0_online(void) { return grid0_online; }
+
+#if TARGET_OS_OSX
+static int sk_host_enabled(void) {
+    const char *mode = getenv("DM_GRID0_GUEST_NETWORK");
+    return grid0_online || (mode && !strcmp(mode, "1"));
+}
+
+static uint32_t nifm_interface_ip(const char *preferred, uint32_t *netmask) {
+    struct ifaddrs *interfaces;
+    if (!sk_host_enabled() || getifaddrs(&interfaces)) return 0;
+    uint32_t ip = 0;
+    for (const struct ifaddrs *it = interfaces; it; it = it->ifa_next) {
+        if (it->ifa_addr && it->ifa_addr->sa_family == AF_INET &&
+            (it->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) == (IFF_UP | IFF_RUNNING)) {
+            if (preferred && strcmp(preferred, it->ifa_name)) continue;
+            ip = ((const struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr;
+            if (ip) {
+                if (netmask && it->ifa_netmask)
+                    *netmask = ((const struct sockaddr_in *)it->ifa_netmask)->sin_addr.s_addr;
+                break;
+            }
+        }
+    }
+    freeifaddrs(interfaces);
+    return ip;
+}
+static uint32_t nifm_host_ip(void) { return nifm_interface_ip(NULL, NULL); }
+
+static uint32_t nifm_ipv4_value(CFTypeRef value) {
+    char text[INET_ADDRSTRLEN];
+    struct in_addr address;
+    return value && CFGetTypeID(value) == CFStringGetTypeID() &&
+           CFStringGetCString(value, text, sizeof text, kCFStringEncodingASCII) &&
+           inet_pton(AF_INET, text, &address) == 1 ? address.s_addr : 0;
+}
+#else
+static uint32_t nifm_host_ip(void) { return 0; }
+#endif
 
 HLE_FORCE("_ZN2nn6socket10InitializeERKNS0_6ConfigE", "connects to the bsd socket service; offline, creates no session (cut)", Result, h_socket_Initialize, const void *cfg) { (void)cfg; return RES_OK; }
 // SDK 21 (Star Fox) inlines nn::socket::Initialize(const Config &) into the game, and the service connection is this call
@@ -25,11 +85,62 @@ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the fir
     while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
     return h > 0;
 }
-HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable", int, h_nifm_Available, void) { return 0; }
+HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "network interface available in the opt-in host transport mode", int, h_nifm_Available, void) { return nifm_host_ip() != 0; }
 // Returns bool (`and w0, w0, #1`, Metroid Dread's sdk+0x336210): whether the system's network screen resolved the error
 HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: not resolved, shows no system network screen", unsigned, h_nifm_HandleErr, void) { return 0; }
-HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { if (a) *a = 0; return RES_FAIL; }
-HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting", Result, h_nifm_GetProxy, void *p) { (void)p; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "primary IPv4 address in the opt-in host transport mode", Result, h_nifm_GetIp, uint32_t *a) {
+    if (!a) return RES_FAIL;
+    *a = nifm_host_ip();
+    return *a ? RES_OK : RES_FAIL;
+}
+HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEP7in_addr", "primary IPv4 address in the opt-in host transport mode", Result, h_nifm_GetIpPosix, uint32_t *a) {
+    return h_nifm_GetIp(a);
+}
+
+static Result nifm_ip_config(uint32_t *ip, uint32_t *mask, uint32_t *gateway, uint32_t *dns1, uint32_t *dns2) {
+    uint32_t values[5] = {0};
+#if TARGET_OS_OSX
+    if (grid0_online) {
+        CFDictionaryRef ipv4 = SCDynamicStoreCopyValue(NULL, CFSTR("State:/Network/Global/IPv4"));
+        char preferred[IFNAMSIZ];
+        const char *interface = NULL;
+        if (ipv4) {
+            CFStringRef primary = CFDictionaryGetValue(ipv4, kSCDynamicStorePropNetPrimaryInterface);
+            if (primary && CFStringGetCString(primary, preferred, sizeof preferred, kCFStringEncodingASCII)) interface = preferred;
+            values[2] = nifm_ipv4_value(CFDictionaryGetValue(ipv4, kSCPropNetIPv4Router));
+            CFRelease(ipv4);
+        }
+        values[0] = nifm_interface_ip(interface, &values[1]);
+        CFDictionaryRef dns = SCDynamicStoreCopyValue(NULL, CFSTR("State:/Network/Global/DNS"));
+        if (dns) {
+            CFArrayRef servers = CFDictionaryGetValue(dns, kSCPropNetDNSServerAddresses);
+            int found = 0;
+            for (CFIndex i = 0; servers && i < CFArrayGetCount(servers) && found < 2; ++i) {
+                uint32_t server = nifm_ipv4_value(CFArrayGetValueAtIndex(servers, i));
+                if (server) values[3 + found++] = server;
+            }
+            CFRelease(dns);
+        }
+    }
+#endif
+    uint32_t *outputs[5] = {ip, mask, gateway, dns1, dns2};
+    for (int i = 0; i < 5; ++i) if (outputs[i]) *outputs[i] = values[0] ? values[i] : 0;
+    return values[0] ? RES_OK : RES_FAIL;
+}
+
+HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEP7in_addrS2_S2_S2_S2_", "reports the host IPv4 configuration in Grid0+ mode", Result, h_nifm_IpCfg,
+          uint32_t *ip, uint32_t *mask, uint32_t *gateway, uint32_t *dns1, uint32_t *dns2) {
+    return nifm_ip_config(ip, mask, gateway, dns1, dns2);
+}
+HLE_FORCE("_ZN2nn4nifm22GetCurrentIpConfigInfoEPNS_6socket6InAddrES3_S3_S3_S3_", "reports the host IPv4 configuration in Grid0+ mode", Result, h_nifm_IpCfgCpp,
+          uint32_t *ip, uint32_t *mask, uint32_t *gateway, uint32_t *dns1, uint32_t *dns2) {
+    return nifm_ip_config(ip, mask, gateway, dns1, dns2);
+}
+HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "no proxy in Grid0+ mode", Result, h_nifm_GetProxy, void *p) {
+    if (!grid0_online || !p) return RES_FAIL;
+    memset(p, 0, 0xaa); // SDK 20 copies exactly 0xaa bytes out of the network profile.
+    return RES_OK;
+}
 HLE_FORCE("nnsslInitialize", "connects to the ssl service; the network library's global init needs it to succeed, offline creates no session (cut)", Result, h_ssl_Initialize, void) { return RES_OK; }
 HLE_FORCE("nnsslFinalize", "pairs with nnsslInitialize (cut)", Result, h_ssl_Finalize, void) { return RES_OK; }
 
@@ -39,21 +150,43 @@ HLE_FORCE("nnsslFinalize", "pairs with nnsslInitialize (cut)", Result, h_ssl_Fin
 // these structures/flags unchanged; FreeBSD11 sys/socket.h and netinet/in.h). IPv4 payloads retain packet boundaries; the per-endpoint queue holds at most256 packets/1MiB.
 #define SK_ENETDOWN 50
 static __thread int t_skerr = SK_ENETDOWN;
-static int sk_error(int error) { t_skerr = error; return -1; }
+// Horizon uses Linux's errno values even though its socket ABI is BSD.
+static int sk_guest_error(int native) {
+#if TARGET_OS_OSX
+    switch (native) {
+    case 0: return 0;
+#if ENOTSUP != EOPNOTSUPP
+    case ENOTSUP: return 95;
+#endif
+#define DM_NET_ERRNO(name, code) case E##name: return code;
+#include "socket_errno.inc"
+    default: return 5; // EIO
+    }
+#else
+    return native;
+#endif
+}
+
+// The C socket callers can read errno directly from the SDK's libc.
+static void sk_set_errno(int native) {
+    t_skerr = native;
+    if (guest_errno_location) *guest_errno_location() = sk_guest_error(native);
+}
+static int sk_error(int error) { sk_set_errno(error); return -1; }
 static int sk_fail(void) { return sk_error(SK_ENETDOWN); }
-int dm_sk_errno(void) { return t_skerr; }
-#define SKF(m, cname, ...) HLE_FORCE(m, "local BSD descriptor service; remote networking unavailable", int, cname, __VA_ARGS__)
+int dm_sk_errno(void) { return guest_errno_location ? *guest_errno_location() : t_skerr; }
+#define SKF(m, cname, ...) HLE_FORCE(m, "guest BSD descriptor service", int, cname, __VA_ARGS__)
 void dm_guest_sleep_ns(int64_t ns);
 void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns);
 static int sk_idle(int64_t ms) { dm_guest_sleep_ns((ms < 0 ? 100 : ms) * 1000000); return 0; }
 typedef struct { int32_t fd; int16_t events, revents; } sk_pollfd;
 enum { EFD_MAX = 64, SK_POLLIN = 1, SK_POLLOUT = 4, SK_POLLRDNORM = 0x40, SK_POLLWRNORM = 4, SK_POLLNVAL = 0x20,
        SK_EBADF = 9, SK_EAGAIN = 35, SK_EINVAL = 22, SK_EMSGSIZE = 40, SK_EOPNOTSUPP = 45, SK_EADDRINUSE = 48, SK_ENOTCONN = 57,
-       SK_NONBLOCK = 0x800, SK_MSG_PEEK = 2, SK_MSG_DONTWAIT = 0x80, SK_UDP = 2, SK_EFD = 1,
+       SK_NONBLOCK = 0x800, SK_NONBLOCK_BSD = 4, SK_MSG_PEEK = 2, SK_MSG_DONTWAIT = 0x80, SK_UDP = 2, SK_EFD = 1, SK_HOST = 3,
        SK_UDP_MAX = 65507, SK_QUEUE_MAX = 1024 * 1024, SK_PACKET_MAX = 256, SK_DEFAULT_BUF = 256 * 1024 };
 typedef struct sk_packet { struct sk_packet *next; uint32_t addr; uint16_t port; size_t size; uint8_t data[]; } sk_packet;
 static struct {
-    uint64_t count, generation; int used, flags, fdflags;
+    uint64_t count, generation; int used, flags, fdflags, host_fd;
     uint32_t addr, peer_addr; uint16_t port, peer_port;
     int connected, shut_read, shut_write, reuse, broadcast, rcvbuf, sndbuf;
     int64_t recv_timeout, send_timeout; sk_packet *head, *tail; size_t queued; unsigned packets;
@@ -77,13 +210,120 @@ static int efd_create(uint64_t v, int flags) {
     if (fd >= 0) { g_efd[fd].count = v; g_efd[fd].flags = flags; }
     pthread_mutex_unlock(&g_efd_m); return fd;
 }
+#if TARGET_OS_OSX
+// Dup under the descriptor lock so a concurrent close/reuse cannot direct an operation at a different socket.
+enum { SK_NOT_HOST = -2 };
+static int sk_host_dup_with_generation(int fd, uint64_t *generation) {
+    int socket_fd = SK_NOT_HOST;
+    dm_host_mutex_lock(&g_efd_m);
+    if (sk_used(fd) && g_efd[fd].used == SK_HOST) {
+        socket_fd = fcntl(g_efd[fd].host_fd, F_DUPFD_CLOEXEC, 0);
+        if (socket_fd < 0) sk_set_errno(errno);
+        else if (generation) *generation = g_efd[fd].generation;
+    }
+    pthread_mutex_unlock(&g_efd_m);
+    return socket_fd;
+}
+
+static int sk_host_dup(int fd) { return sk_host_dup_with_generation(fd, NULL); }
+
+int dm_sk_dup_tls(int fd, uint64_t *generation) {
+    int native = sk_host_dup_with_generation(fd, generation);
+    if (native < 0) return -1;
+    int type;
+    socklen_t size = sizeof type;
+    if (getsockopt(native, SOL_SOCKET, SO_TYPE, &type, &size) || type != SOCK_STREAM) {
+        close(native);
+        return -1;
+    }
+    return native;
+}
+
+// A TLS connection owns the original descriptor unless the caller opted out.
+// A close from another thread may have already recycled its guest number.
+void dm_sk_close_tls(int fd, uint64_t generation) {
+    int native = -1;
+    dm_host_mutex_lock(&g_efd_m);
+    if (sk_used(fd) && g_efd[fd].used == SK_HOST && g_efd[fd].generation == generation) {
+        native = g_efd[fd].host_fd;
+        g_efd[fd].used = 0;
+        pthread_cond_broadcast(&g_efd_c);
+    }
+    pthread_mutex_unlock(&g_efd_m);
+    if (native >= 0) { shutdown(native, SHUT_RDWR); close(native); }
+}
+
+static long sk_host_done(int socket_fd, long result) {
+    int saved = errno;
+    close(socket_fd);
+    if (result < 0) sk_set_errno(saved);
+    return result;
+}
+
+static void sk_log_nat(const char *action, const struct sockaddr_in *address, ssize_t result) {
+    if (!grid0_online || address->sin_family != AF_INET) return;
+    unsigned port = ntohs(address->sin_port);
+    if (port != 10025 && port != 10125) return;
+    int error = errno;
+    static _Atomic unsigned messages;
+    if (atomic_load(&messages) < 32 && atomic_fetch_add(&messages, 1) < 32)
+        LOG("Grid0+ NAT %s port %u: %zd bytes, errno %d", action, port, result, result < 0 ? sk_guest_error(error) : 0);
+    errno = error;
+}
+
+static int sk_host_socket(int type, int protocol, int guest_flags) {
+    int fd = socket(AF_INET, type, protocol);
+    if (fd < 0) return sk_error(errno);
+    int one = 1;
+    if ((guest_flags & 0x20000000) && fcntl(fd, F_SETFL, O_NONBLOCK) < 0) return (int)sk_host_done(fd, -1);
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0)
+        return (int)sk_host_done(fd, -1);
+    dm_host_mutex_lock(&g_efd_m);
+    int guest = sk_new_locked(SK_HOST);
+    if (guest >= 0) g_efd[guest].host_fd = fd;
+    pthread_mutex_unlock(&g_efd_m);
+    if (guest < 0) close(fd);
+    return guest;
+}
+
+static int sk_host_address(const void *a, unsigned size, struct sockaddr_in *address, int allow_unspec) {
+    if (!a || size < sizeof *address) return sk_error(SK_EINVAL);
+    memcpy(address, a, sizeof *address);
+    if ((address->sin_len && address->sin_len != sizeof *address) ||
+        (address->sin_family != AF_INET && !(allow_unspec && address->sin_family == AF_UNSPEC)))
+        return sk_error(SK_EINVAL);
+    address->sin_len = sizeof *address;
+    return 0;
+}
+
+static int sk_host_flags(int guest) {
+    // The service accepts the guest flags explicitly and suppresses SIGPIPE through SO_NOSIGPIPE.
+    return (guest & SK_MSG_DONTWAIT ? MSG_DONTWAIT : 0) | (guest & SK_MSG_PEEK ? MSG_PEEK : 0) |
+           (guest & 4 ? MSG_DONTROUTE : 0);
+}
+#endif
+
 int dm_sk_socket(int family, int type, int protocol) {
+#if TARGET_OS_OSX
+    int base_type = type & ~0x30000000;
+    if (family == 2 && (base_type == 1 || base_type == 2) && sk_host_enabled()) return sk_host_socket(base_type, protocol, type);
+#endif
     if (family != 2 || type != 2 || (protocol && protocol != 17)) return sk_fail();
     dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_UDP); pthread_mutex_unlock(&g_efd_m); return fd;
 }
 int dm_sk_close(int fd) {
     dm_host_mutex_lock(&g_efd_m);
     if (!sk_used(fd)) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
+#if TARGET_OS_OSX
+    if (g_efd[fd].used == SK_HOST) {
+        int socket_fd = g_efd[fd].host_fd;
+        g_efd[fd].used = 0;
+        pthread_cond_broadcast(&g_efd_c);
+        pthread_mutex_unlock(&g_efd_m);
+        shutdown(socket_fd, SHUT_RDWR);
+        return close(socket_fd) < 0 ? sk_error(errno) : 0;
+    }
+#endif
     sk_packet *p = g_efd[fd].head;
     while (p) { sk_packet *next = p->next; free(p); p = next; }
     g_efd[fd].head = g_efd[fd].tail = NULL; g_efd[fd].used = 0; pthread_cond_broadcast(&g_efd_c);
@@ -93,10 +333,10 @@ static int efd_read(int fd, uint64_t *out) {
     dm_host_mutex_lock(&g_efd_m); int r = -1;
     uint64_t gen = efd_used(fd) ? g_efd[fd].generation : 0;
     for (;;) {
-        if (!efd_used(fd) || g_efd[fd].generation != gen) { t_skerr = SK_EBADF; break; }
+        if (!efd_used(fd) || g_efd[fd].generation != gen) { sk_set_errno(SK_EBADF); break; }
         uint64_t *c = &g_efd[fd].count; int f = g_efd[fd].flags;
         if (*c) { if (f & 1) { *out = 1; *c -= 1; } else { *out = *c; *c = 0; } r = 0; break; }
-        if (f & 6) { t_skerr = SK_EAGAIN; break; }
+        if (f & 6) { sk_set_errno(SK_EAGAIN); break; }
         dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() ? 1000000 : 100000000);
     }
     pthread_mutex_unlock(&g_efd_m); return r;
@@ -141,10 +381,31 @@ static int sk_bind_locked(int fd, uint32_t addr, uint16_t port) {
     g_efd[fd].addr = addr; g_efd[fd].port = port; return 0;
 }
 int dm_sk_bind(int fd, const void *a, unsigned n) {
+#if TARGET_OS_OSX
+    int socket_fd = sk_host_dup(fd);
+    if (socket_fd != SK_NOT_HOST) {
+        if (socket_fd < 0) return -1;
+        struct sockaddr_in address;
+        if (sk_host_address(a, n, &address, 0)) { close(socket_fd); return -1; }
+        return (int)sk_host_done(socket_fd, bind(socket_fd, (struct sockaddr *)&address, sizeof address));
+    }
+#endif
     uint32_t addr; uint16_t port; if (sk_addr_read(a, n, &addr, &port)) return -1;
     dm_host_mutex_lock(&g_efd_m); int r = sk_udp_locked(fd) ? sk_bind_locked(fd, addr, port) : sk_error(SK_EBADF); pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_connect(int fd, const void *a, unsigned n) {
+#if TARGET_OS_OSX
+    int socket_fd = sk_host_dup(fd);
+    if (socket_fd != SK_NOT_HOST) {
+        if (socket_fd < 0) return -1;
+        struct sockaddr_in address;
+        if (sk_host_address(a, n, &address, 1)) { close(socket_fd); return -1; }
+        dm_host_work++;
+        int result = connect(socket_fd, (struct sockaddr *)&address, sizeof address);
+        dm_host_work--;
+        return (int)sk_host_done(socket_fd, result);
+    }
+#endif
     uint32_t addr = 0; uint16_t port = 0; int disconnect = a && n >= 2 && ((const uint8_t *)a)[1] == 0;
     if (!disconnect && sk_addr_read(a, n, &addr, &port)) return -1;
     if (!disconnect && !port) return sk_error(SK_EINVAL);
@@ -155,6 +416,17 @@ int dm_sk_connect(int fd, const void *a, unsigned n) {
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
+#if TARGET_OS_OSX
+    int socket_fd = sk_host_dup(fd);
+    if (socket_fd != SK_NOT_HOST) {
+        if (socket_fd < 0) return -1;
+        if (!a || !n) { close(socket_fd); return sk_error(SK_EINVAL); }
+        socklen_t length = *n;
+        int result = peer ? getpeername(socket_fd, a, &length) : getsockname(socket_fd, a, &length);
+        if (!result) *n = length;
+        return (int)sk_host_done(socket_fd, result);
+    }
+#endif
     if (!a || !n) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m); int r;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
@@ -163,6 +435,13 @@ int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_shutdown(int fd, int how) {
+#if TARGET_OS_OSX
+    int socket_fd = sk_host_dup(fd);
+    if (socket_fd != SK_NOT_HOST) {
+        if (socket_fd < 0) return -1;
+        return (int)sk_host_done(socket_fd, shutdown(socket_fd, how));
+    }
+#endif
     dm_host_mutex_lock(&g_efd_m); int r = 0;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
     else if (how < 0 || how > 2) r = sk_error(SK_EINVAL);
@@ -175,12 +454,40 @@ int dm_sk_fcntl(int fd, int cmd, int value) {
     if (!sk_used(fd)) r = sk_error(SK_EBADF);
     else if (cmd == 1) r = g_efd[fd].fdflags;
     else if (cmd == 2) g_efd[fd].fdflags = value & 1;
+#if TARGET_OS_OSX
+    else if (g_efd[fd].used == SK_HOST) {
+        int host = g_efd[fd].host_fd;
+        if (cmd == 3) { int flags = fcntl(host, F_GETFL); r = flags < 0 ? sk_error(errno) : (flags & O_NONBLOCK ? SK_NONBLOCK : 0); }
+        else if (cmd == 4) { int flags = fcntl(host, F_GETFL); r = flags < 0 || fcntl(host, F_SETFL, (flags & ~O_NONBLOCK) | (value & (SK_NONBLOCK | SK_NONBLOCK_BSD) ? O_NONBLOCK : 0)) < 0 ? sk_error(errno) : 0; }
+        else r = sk_error(SK_EINVAL);
+    }
+#endif
     else if (cmd == 3) r = g_efd[fd].used == SK_EFD ? (g_efd[fd].flags & 6 ? SK_NONBLOCK : 0) : g_efd[fd].flags;
     else if (cmd == 4) { if (g_efd[fd].used == SK_EFD) g_efd[fd].flags = (g_efd[fd].flags & ~6) | (value & SK_NONBLOCK ? 2 : 0); else g_efd[fd].flags = value & SK_NONBLOCK; }
     else r = sk_error(SK_EINVAL);
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size) {
+#if TARGET_OS_OSX
+    int socket_fd = sk_host_dup(fd);
+    if (socket_fd != SK_NOT_HOST) {
+        if (socket_fd < 0) return -1;
+        if (!value) { close(socket_fd); return sk_error(SK_EINVAL); }
+        if (level == 0xffff && option == 0x1016 && size >= sizeof(int)) {
+            close(socket_fd); return sk_error(ENOPROTOOPT);
+        }
+        if (level == 0xffff && (option == 0x1005 || option == 0x1006)) {
+            struct timeval native;
+            int64_t guest[2];
+            if (size < sizeof guest) { close(socket_fd); return sk_error(SK_EINVAL); }
+            memcpy(guest, value, sizeof guest);
+            if (guest[0] < 0 || guest[1] < 0 || guest[1] >= 1000000) { close(socket_fd); return sk_error(SK_EINVAL); }
+            native = (struct timeval){.tv_sec = guest[0], .tv_usec = (int)guest[1]};
+            return (int)sk_host_done(socket_fd, setsockopt(socket_fd, SOL_SOCKET, option, &native, sizeof native));
+        }
+        return (int)sk_host_done(socket_fd, setsockopt(socket_fd, level, option, value, size));
+    }
+#endif
     if (!value) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m); int r = 0;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
@@ -201,6 +508,40 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
+#if TARGET_OS_OSX
+    int socket_fd = sk_host_dup(fd);
+    if (socket_fd != SK_NOT_HOST) {
+        if (socket_fd < 0) return -1;
+        if (!value || !size) { close(socket_fd); return sk_error(SK_EINVAL); }
+        if (level == 0xffff && option == 0x1016 && *size >= sizeof(int)) {
+            int type; socklen_t length = sizeof type;
+            int result = getsockopt(socket_fd, SOL_SOCKET, SO_TYPE, &type, &length);
+            if (!result) { int protocol = type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP; memcpy(value, &protocol, sizeof protocol); *size = sizeof protocol; }
+            return (int)sk_host_done(socket_fd, result);
+        }
+        if (level == 0xffff && (option == 0x1005 || option == 0x1006)) {
+            struct timeval native;
+            int64_t guest[2];
+            if (*size < sizeof guest) { close(socket_fd); return sk_error(SK_EINVAL); }
+            socklen_t length = sizeof native;
+            int result = getsockopt(socket_fd, SOL_SOCKET, option, &native, &length);
+            if (!result) { guest[0] = native.tv_sec; guest[1] = native.tv_usec; memcpy(value, guest, sizeof guest); *size = sizeof guest; }
+            return (int)sk_host_done(socket_fd, result);
+        }
+        socklen_t length = *size;
+        int result = getsockopt(socket_fd, level, option, value, &length);
+        if (!result) {
+            if (grid0_online && level == SOL_SOCKET && option == SO_ERROR && length == sizeof(int)) {
+                int pending;
+                memcpy(&pending, value, sizeof pending);
+                pending = sk_guest_error(pending);
+                memcpy(value, &pending, sizeof pending);
+            }
+            *size = length;
+        }
+        return (int)sk_host_done(socket_fd, result);
+    }
+#endif
     if (!value || !size) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m); int r = 0, v = 0;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
@@ -220,14 +561,28 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const void *a, unsigned al) {
+#if TARGET_OS_OSX
+    int socket_fd = sk_host_dup(fd);
+    if (socket_fd != SK_NOT_HOST) {
+        if (socket_fd < 0) return -1;
+        struct sockaddr_in address;
+        if ((!data && n) || (a && sk_host_address(a, al, &address, 0))) { close(socket_fd); return sk_error(SK_EINVAL); }
+        if (flags & ~(SK_MSG_DONTWAIT | 4 | 0x20000)) { close(socket_fd); return sk_error(SK_EOPNOTSUPP); }
+        dm_host_work++;
+        ssize_t result = a ? sendto(socket_fd, data, n, sk_host_flags(flags), (struct sockaddr *)&address, sizeof address) : send(socket_fd, data, n, sk_host_flags(flags));
+        dm_host_work--;
+        if (a) sk_log_nat("send", &address, result);
+        return sk_host_done(socket_fd, result);
+    }
+#endif
     if ((!data && n) || n > SK_UDP_MAX) return sk_error(n > SK_UDP_MAX ? SK_EMSGSIZE : SK_EINVAL);
     if (flags & ~(SK_MSG_DONTWAIT | 4 | 0x20000)) return sk_error(SK_EOPNOTSUPP);
     uint32_t addr = 0; uint16_t port = 0; if (a && sk_addr_read(a, al, &addr, &port)) return -1;
     dm_host_mutex_lock(&g_efd_m); long r = -1;
-    if (!sk_udp_locked(fd)) { t_skerr = SK_EBADF; goto done; }
-    if (g_efd[fd].shut_write) { t_skerr = 32; goto done; }
-    if (!a) { if (!g_efd[fd].connected) { t_skerr = 39; goto done; } addr = g_efd[fd].peer_addr; port = g_efd[fd].peer_port; }
-    if (!port) { t_skerr = SK_EINVAL; goto done; }
+    if (!sk_udp_locked(fd)) { sk_set_errno(SK_EBADF); goto done; }
+    if (g_efd[fd].shut_write) { sk_set_errno(32); goto done; }
+    if (!a) { if (!g_efd[fd].connected) { sk_set_errno(39); goto done; } addr = g_efd[fd].peer_addr; port = g_efd[fd].peer_port; }
+    if (!port) { sk_set_errno(SK_EINVAL); goto done; }
     if (!addr) addr = 0x7f000001;
     if (!g_efd[fd].port && sk_bind_locked(fd, 0, 0)) goto done;
     uint32_t src = g_efd[fd].addr ? g_efd[fd].addr : 0x7f000001;
@@ -241,7 +596,7 @@ long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const vo
         // UDP drops a datagram when the receive queue is full; the sender still succeeds, as it has no delivery acknowledgement.
         if (g_efd[i].packets < SK_PACKET_MAX && n <= (size_t)g_efd[i].rcvbuf && g_efd[i].queued <= (size_t)g_efd[i].rcvbuf - n) {
             sk_packet *p = malloc(sizeof *p + n);
-            if (!p) { t_skerr = 55; goto done; }   // ENOBUFS
+            if (!p) { sk_set_errno(55); goto done; }   // ENOBUFS
             p->next = NULL; p->addr = src; p->port = g_efd[fd].port; p->size = n; if (n) memcpy(p->data, data, n);
             if (g_efd[i].tail) g_efd[i].tail->next = p; else g_efd[i].head = p;
             g_efd[i].tail = p; g_efd[i].queued += n; g_efd[i].packets++; pthread_cond_broadcast(&g_efd_c);
@@ -264,13 +619,34 @@ long dm_sk_write(int fd, const void *data, unsigned long size) {
     uint64_t v; memcpy(&v, data, sizeof v); return efd_write(fd, v) ? -1 : (long)sizeof v;
 }
 long dm_sk_recvfrom(int fd, void *data, unsigned long n, int flags, void *a, unsigned *al) {
+#if TARGET_OS_OSX
+    int socket_fd = sk_host_dup(fd);
+    if (socket_fd != SK_NOT_HOST) {
+        if (socket_fd < 0) return -1;
+        if ((!data && n) || (a && !al)) { close(socket_fd); return sk_error(SK_EINVAL); }
+        if (flags & ~(SK_MSG_DONTWAIT | SK_MSG_PEEK)) { close(socket_fd); return sk_error(SK_EOPNOTSUPP); }
+        socklen_t length = a ? *al : 0;
+        dm_host_work++;
+        ssize_t result = a ? recvfrom(socket_fd, data, n, sk_host_flags(flags), a, &length) : recv(socket_fd, data, n, sk_host_flags(flags));
+        dm_host_work--;
+        if (result >= 0 && a) {
+            if (grid0_online && *al >= sizeof(struct sockaddr_in) && length >= sizeof(struct sockaddr_in)) {
+                struct sockaddr_in source;
+                memcpy(&source, a, sizeof source);
+                sk_log_nat("receive", &source, result);
+            }
+            *al = length;
+        }
+        return sk_host_done(socket_fd, result);
+    }
+#endif
     if ((!data && n) || (a && !al)) return sk_error(SK_EINVAL);
     if (flags & ~(SK_MSG_DONTWAIT | SK_MSG_PEEK)) return sk_error(SK_EOPNOTSUPP);
     dm_host_mutex_lock(&g_efd_m); long r = -1;
-    if (!sk_udp_locked(fd)) { t_skerr = SK_EBADF; goto done; }
+    if (!sk_udp_locked(fd)) { sk_set_errno(SK_EBADF); goto done; }
     uint64_t gen = g_efd[fd].generation, start = guest_ns();
     for (;;) {
-        if (!sk_udp_locked(fd) || g_efd[fd].generation != gen) { t_skerr = SK_EBADF; break; }
+        if (!sk_udp_locked(fd) || g_efd[fd].generation != gen) { sk_set_errno(SK_EBADF); break; }
         sk_packet *p = g_efd[fd].head;
         if (p) {
             size_t copied = n < p->size ? n : p->size; if (copied) memcpy(data, p->data, copied); sk_addr_write(a, al, p->addr, p->port); r = (long)copied;
@@ -278,14 +654,51 @@ long dm_sk_recvfrom(int fd, void *data, unsigned long n, int flags, void *a, uns
             break;
         }
         if (g_efd[fd].shut_read) { r = 0; break; }
-        if (flags & SK_MSG_DONTWAIT || g_efd[fd].flags & SK_NONBLOCK) { t_skerr = SK_EAGAIN; break; }
+        if (flags & SK_MSG_DONTWAIT || g_efd[fd].flags & SK_NONBLOCK) { sk_set_errno(SK_EAGAIN); break; }
         int64_t left = g_efd[fd].recv_timeout ? g_efd[fd].recv_timeout - (int64_t)(guest_ns() - start) : 100000000;
-        if (left <= 0) { t_skerr = SK_EAGAIN; break; }
+        if (left <= 0) { sk_set_errno(SK_EAGAIN); break; }
         if (dm_detclock_enabled() && left > 1000000) left = 1000000;
         dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left);
     }
 done:
     pthread_mutex_unlock(&g_efd_m); return r;
+}
+
+// Horizon and Darwin use the same 64-bit msghdr/iovec layout. Ancillary
+// messages need separate translation and aren't used by Grid0+'s TCP clients.
+static long sk_message(int fd, const struct msghdr *input, struct msghdr *output, int flags) {
+#if TARGET_OS_OSX
+    int sending = output == NULL;
+    int allowed = sending ? SK_MSG_DONTWAIT | 4 | 0x20000 : SK_MSG_DONTWAIT | SK_MSG_PEEK | 0x40;
+    if (!input || (input->msg_iovlen && !input->msg_iov)) return sk_error(SK_EINVAL);
+    if (input->msg_controllen || (flags & ~allowed)) return sk_error(EOPNOTSUPP);
+    int native = sk_host_dup(fd);
+    if (native == SK_NOT_HOST) return sk_fail();
+    if (native < 0) return -1;
+    struct msghdr message = *input;
+    struct sockaddr_in address;
+    if (sending && message.msg_name) {
+        if (sk_host_address(message.msg_name, message.msg_namelen, &address, 0)) {
+            close(native);
+            return -1;
+        }
+        message.msg_name = &address;
+        message.msg_namelen = sizeof address;
+    }
+    int native_flags = sk_host_flags(flags) | (!sending && (flags & 0x40) ? MSG_WAITALL : 0);
+    dm_host_work++;
+    ssize_t result = sending ? sendmsg(native, &message, native_flags) : recvmsg(native, &message, native_flags);
+    dm_host_work--;
+    if (result >= 0 && output) {
+        output->msg_namelen = message.msg_namelen;
+        output->msg_controllen = message.msg_controllen;
+        output->msg_flags = message.msg_flags & (MSG_EOR | MSG_TRUNC | MSG_CTRUNC);
+    }
+    return sk_host_done(native, result);
+#else
+    (void)fd; (void)input; (void)output; (void)flags;
+    return sk_fail();
+#endif
 }
 // Closed/reused descriptors from this wait report POLLNVAL. Descriptors the host never made retain the prior offline behavior: nothing ready at the timeout.
 static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open, const uint64_t generation[EFD_MAX]) {
@@ -294,6 +707,13 @@ static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open, const uint64_t gen
         p[i].revents = 0; int fd = p[i].fd;
         if (fd < 0 || fd >= EFD_MAX || !(open >> fd & 1)) continue;
         if (!sk_used(fd) || g_efd[fd].generation != generation[fd]) { p[i].revents = SK_POLLNVAL; ready++; continue; }
+#if TARGET_OS_OSX
+        if (g_efd[fd].used == SK_HOST) {
+            struct pollfd native = {.fd = g_efd[fd].host_fd, .events = p[i].events};
+            if (poll(&native, 1, 0) > 0) { p[i].revents = native.revents; ready++; }
+            continue;
+        }
+#endif
         if (g_efd[fd].used == SK_EFD ? g_efd[fd].count != 0 : (g_efd[fd].head != NULL || g_efd[fd].shut_read)) p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
         if (g_efd[fd].used == SK_EFD || !g_efd[fd].shut_write) p[i].revents |= p[i].events & (SK_POLLOUT | SK_POLLWRNORM);
         if (p[i].revents) ready++;
@@ -304,14 +724,19 @@ int dm_sk_poll(void *fds, uint64_t n, int ms) {
     sk_pollfd *p = fds; uint64_t open = 0, generation[EFD_MAX] = {0};
     if (!p && n) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m);
-    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && sk_used(p[i].fd)) { open |= 1ull << p[i].fd; generation[p[i].fd] = g_efd[p[i].fd].generation; }
+    int64_t max_wait = dm_detclock_enabled() ? 1000000 : INT64_MAX;
+    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && sk_used(p[i].fd)) {
+        open |= 1ull << p[i].fd;
+        generation[p[i].fd] = g_efd[p[i].fd].generation;
+        if (g_efd[p[i].fd].used == SK_HOST && max_wait > 5000000) max_wait = 5000000;
+    }
     for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
     if (!open) { pthread_mutex_unlock(&g_efd_m); return sk_idle(ms); }
     // Periodically return from an endless wait, as before, so guest garbage collection/shutdown can observe a thread outside the host hook.
     int64_t limit = (ms < 0 ? 100 : (int64_t)ms) * 1000000; uint64_t start = guest_ns(); int ready;
     while (!(ready = efd_ready(p, n, open, generation))) {
         int64_t left = limit - (int64_t)(guest_ns() - start); if (left <= 0) break;
-        dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, dm_detclock_enabled() && left > 1000000 ? 1000000 : left);
+        dm_guest_cond_wait_ns(&g_efd_c, &g_efd_m, left > max_wait ? max_wait : left);
     }
     pthread_mutex_unlock(&g_efd_m); return ready;
 }
@@ -352,7 +777,129 @@ SKF("_ZN2nn6socket11GetPeerNameEiP8sockaddrPj", h_sk_GetPeerName21, int s, void 
 SKF("_ZN2nn6socket8ShutdownEiNS0_14ShutdownMethodE", h_sk_Shutdown21, int s, int how) { return dm_sk_shutdown(s, how); }
 HLE_FORCE("_ZN2nn6socket4ReadEiPvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
 HLE_FORCE("_ZN2nn6socket5WriteEiPKvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
-HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "name resolution (cut): NULL", void *, h_sk_GetHostEnt21, const char *n) { (void)n; t_skerr = SK_ENETDOWN; return NULL; }
+// The original launcher supports a host with no port or with an explicit IPv4 TLS port.
+#define GRID0_DEFAULT "login.doughston.dev"
+#if TARGET_OS_OSX
+static int dns_suffix(const char *name, size_t size, const char *suffix) {
+    size_t n = strlen(suffix);
+    return size >= n && !strncasecmp(name + size - n, suffix, n) && (size == n || name[size - n - 1] == '.');
+}
+#endif
+
+int dm_net_grid0_hostname(const char *host) {
+#if TARGET_OS_OSX
+    static const char *const domains[] = {
+        "nintendo.com",        "nintendo.net",          "nintendo.jp",       "nintendo.co.jp", "nintendo.co.uk",
+        "nintendo-europe.com", "nintendowifi.net",      "nintendo.es",       "nintendo.co.kr", "nintendo.tw",
+        "nintendo.com.hk",     "nintendo.com.au",       "nintendo.co.nz",    "nintendo.at",    "nintendo.be",
+        "nintendods.cz",       "nintendo.dk",           "nintendo.de",       "nintendo.fi",    "nintendo.fr",
+        "nintendo.gr",         "nintendo.hu",           "nintendo.it",       "nintendo.nl",    "nintendo.no",
+        "nintendo.pt",         "nintendo.ru",           "nintendo.co.za",    "nintendo.se",    "nintendo.ch",
+        "nintendoswitch.com",  "nintendoswitch.com.cn", "nintendoswitch.cn",
+    };
+    if (!host || !*host) return 0;
+    size_t n = strlen(host);
+    if (host[n - 1] == '.') n--;
+    for (size_t i = 0; i < sizeof domains / sizeof *domains; i++) if (dns_suffix(host, n, domains[i])) return 1;
+#else
+    (void)host;
+#endif
+    return 0;
+}
+
+#if TARGET_OS_OSX
+static const char *dns_grid0_target(const char *host, const char **service, char address[256]) {
+    const char *configured = getenv("DM_GRID0_SERVER");
+    if (!configured || !*configured) configured = GRID0_DEFAULT;
+    const char *colon = strchr(configured, ':');
+    size_t n = colon ? (size_t)(colon - configured) : strlen(configured);
+    if (!n || n >= 256) return NULL;
+    memcpy(address, configured, n);
+    address[n] = 0;
+    if (strspn(address, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != n) return NULL;
+    if (!strcmp(address, "89.168.58.206") && !colon) strcpy(address, GRID0_DEFAULT);
+    if (!strncasecmp(host, "nncs2", 5) && !strcasecmp(address, GRID0_DEFAULT) && !colon)
+        return "145.241.167.178";
+    if (colon && *service && (!strcmp(*service, "443") || !strcmp(*service, "https"))) {
+        const char *port = colon + 1;
+        if (!*port || strspn(port, "0123456789") != strlen(port) || strtol(port, NULL, 10) > 65535 || strtol(port, NULL, 10) <= 0)
+            return NULL;
+        *service = port;
+    }
+    return address;
+}
+#endif
+
+int dm_sk_getaddrinfo(const char *host, const char *service, const void *hint, void **result) {
+    if (!result) return 4; // EAI_FAIL
+    *result = NULL;
+#if TARGET_OS_OSX
+    if (!sk_host_enabled()) return 4;
+    struct addrinfo native = {.ai_family = AF_INET}, *list = NULL;
+    if (hint) {
+        int32_t flags[4];
+        memcpy(flags, hint, sizeof flags);
+        if (flags[1] != AF_UNSPEC && flags[1] != AF_INET) return EAI_FAMILY;
+        native.ai_flags = flags[0] & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST | AI_NUMERICSERV);
+        native.ai_socktype = flags[2];
+        native.ai_protocol = flags[3];
+    }
+    char address[256];
+    const char *target = host;
+    if (grid0_online && dm_net_grid0_hostname(host)) {
+        target = dns_grid0_target(host, &service, address);
+        if (!target) return EAI_NONAME;
+        native.ai_flags &= ~(AI_CANONNAME | AI_NUMERICHOST);
+        static _Atomic unsigned route_log;
+        if (atomic_load(&route_log) < 20 && atomic_fetch_add(&route_log, 1) < 20)
+            LOG("Grid0+ DNS: %s routed to %s", host, target);
+    } else if (grid0_online && host) {
+        struct in_addr numeric;
+        // Peer IPv4 addresses are allowed. Console service names must use Grid0+ routing.
+        if (inet_pton(AF_INET, host, &numeric) != 1) return EAI_NONAME;
+    }
+    dm_host_work++;
+    int status = getaddrinfo(target, service, &native, &list);
+    dm_host_work--;
+    if (status) return status;
+    *result = list;
+    return 0;
+#else
+    (void)host; (void)service; (void)hint;
+    return 4;
+#endif
+}
+
+void dm_sk_freeaddrinfo(void *list) {
+#if TARGET_OS_OSX
+    if (list) freeaddrinfo(list);
+#else
+    (void)list;
+#endif
+}
+
+static void *sk_hostent(const char *host) {
+#if TARGET_OS_OSX
+    static _Thread_local struct hostent entry;
+    static _Thread_local char name[256], *aliases[1], *addresses[2];
+    static _Thread_local struct in_addr ip;
+    void *list = NULL;
+    if (host && strlen(host) < sizeof name && !dm_sk_getaddrinfo(host, NULL, NULL, &list) && list) {
+        const struct addrinfo *result = list;
+        ip = ((const struct sockaddr_in *)result->ai_addr)->sin_addr;
+        dm_sk_freeaddrinfo(list);
+        strcpy(name, host);
+        addresses[0] = (char *)&ip;
+        entry = (struct hostent){name, aliases, AF_INET, sizeof ip, addresses};
+        return &entry;
+    }
+#endif
+    (void)host;
+    sk_set_errno(SK_ENETDOWN);
+    return NULL;
+}
+
+HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "guest IPv4 host lookup", void *, h_sk_GetHostEnt21, const char *n) { return sk_hostent(n); }
 HLE_FORCE("_ZN2nn6socket12SetAllocatorEPNS_14MemoryResourceE", "socket library allocator; no session is created, ignored", void, h_sk_SetAlloc, void *r) { (void)r; }
 SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
 // The C library's poll (SDK 21's nnmusl, Star Fox): it needs the socket state of the initialization cut above and fails with EFAULT without it, which the game's loop takes as fatal, so it goes
@@ -367,12 +914,77 @@ SKF("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", h_sk_ResSet, con
 HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_recvfrom(s, b, n, f, NULL, NULL); }
 HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "local UDP (offline BSD service)", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
 HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_sendto(s, b, n, f, NULL, 0); }
-HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
-    (void)h; (void)s; (void)hint; if (res) *res = NULL; return 4;   // EAI_FAIL
+// The SDK's C++ AddrInfo has a byte-sized family and stores the address
+// before the canonical name. Its POSIX overload uses the opposite order.
+typedef struct sk_addrinfo {
+    int32_t flags;
+    uint8_t family;
+    int32_t type, protocol;
+    uint32_t length;
+    struct sockaddr *address;
+    char *canonical_name;
+    struct sk_addrinfo *next;
+} sk_addrinfo;
+_Static_assert(offsetof(sk_addrinfo, address) == 0x18 &&
+               offsetof(sk_addrinfo, next) == 0x28 && sizeof(sk_addrinfo) == 0x30,
+               "SDK C++ AddrInfo layout");
+
+HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "releases C++ resolver results", void, h_sk_FreeAddrInfo, sk_addrinfo *info) {
+    while (info) {
+        sk_addrinfo *next = info->next;
+        free(info);
+        info = next;
+    }
 }
-HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo (cut)", void, h_sk_FreeAddrInfo, void *ai) { (void)ai; }
-HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
-HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host", int, h_sk_GetLastError, void) { return t_skerr; }
+
+HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "returns IPv4 addresses in the SDK C++ layout", int, h_sk_GetAddrInfo,
+          const char *host, const char *service, const sk_addrinfo *hint, sk_addrinfo **result) {
+    if (!result) return 4; // EAI_FAIL
+    *result = NULL;
+#if TARGET_OS_OSX
+    struct addrinfo native_hint = {0};
+    if (hint) {
+        native_hint.ai_flags = hint->flags;
+        native_hint.ai_family = hint->family;
+        native_hint.ai_socktype = hint->type;
+        native_hint.ai_protocol = hint->protocol;
+    }
+    void *list;
+    int status = dm_sk_getaddrinfo(host, service, hint ? &native_hint : NULL, &list);
+    if (status) return status;
+    sk_addrinfo **link = result;
+    for (const struct addrinfo *entry = list; entry; entry = entry->ai_next) {
+        if (!entry->ai_addr || entry->ai_family != AF_INET || entry->ai_addrlen != sizeof(struct sockaddr_in)) continue;
+        size_t name_size = entry->ai_canonname ? strlen(entry->ai_canonname) + 1 : 0;
+        sk_addrinfo *node = malloc(sizeof *node + entry->ai_addrlen + name_size);
+        if (!node) {
+            h_sk_FreeAddrInfo(*result);
+            *result = NULL;
+            status = EAI_MEMORY;
+            break;
+        }
+        *node = (sk_addrinfo){
+            .flags = entry->ai_flags, .family = AF_INET, .type = entry->ai_socktype,
+            .protocol = entry->ai_protocol, .length = entry->ai_addrlen,
+            .address = (struct sockaddr *)(node + 1),
+        };
+        memcpy(node->address, entry->ai_addr, node->length);
+        if (name_size) {
+            node->canonical_name = (char *)node->address + node->length;
+            memcpy(node->canonical_name, entry->ai_canonname, name_size);
+        }
+        *link = node;
+        link = &node->next;
+    }
+    dm_sk_freeaddrinfo(list);
+    return status ? status : *result ? 0 : EAI_NONAME;
+#else
+    (void)host; (void)service; (void)hint;
+    return 4;
+#endif
+}
+HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "guest IPv4 host lookup", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return sk_hostent(n); }
+HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host", int, h_sk_GetLastError, void) { return dm_sk_errno(); }
 // C interface
 SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
 SKF("nnsocketBind", h_nsk_Bind, int s, const void *a, unsigned n) { return dm_sk_bind(s, a, n); }
@@ -388,13 +1000,23 @@ SKF("nnsocketResolverGetOption", h_nsk_ResGet, void *o, int k) { (void)o; (void)
 SKF("nnsocketResolverSetOption", h_nsk_ResSet, const void *o) { (void)o; return sk_fail(); }
 HLE_FORCE("nnsocketRecv", "local UDP (offline BSD service)", long, h_nsk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_recvfrom(s, b, n, f, NULL, NULL); }
 HLE_FORCE("nnsocketSend", "local UDP (offline BSD service)", long, h_nsk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_sendto(s, b, n, f, NULL, 0); }
+HLE_FORCE("nnsocketSendMsg", "writes a gathered message to a host socket", long, h_nsk_SendMsg, int s, const struct msghdr *message, int flags) {
+    return sk_message(s, message, NULL, flags);
+}
+HLE_FORCE("nnsocketRecvMsg", "reads a message into gathered buffers from a host socket", long, h_nsk_RecvMsg, int s, struct msghdr *message, int flags) {
+    if (!message) return sk_error(SK_EINVAL);
+    return sk_message(s, message, message, flags);
+}
 HLE_FORCE("nnsocketSendTo", "local UDP (offline BSD service)", long, h_nsk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { return dm_sk_sendto(s, b, n, f, a, al); }
 HLE_FORCE("nnsocketRecvFrom", "local UDP (offline BSD service)", long, h_nsk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
 HLE_FORCE("nnsocketRead", "local UDP/EventFd (offline BSD service)", long, h_nsk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
 HLE_FORCE("nnsocketWrite", "local UDP/EventFd (offline BSD service)", long, h_nsk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
-HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
-HLE_FORCE("nnsocketGetLastErrno", "socket error code kept by the host", int, h_nsk_GetErrno, void) { return t_skerr; }
-HLE_FORCE("nnsocketSetLastErrno", "socket error code kept by the host", void, h_nsk_SetErrno, int e) { t_skerr = e; }
+HLE_FORCE("nnsocketGetHostByNameWithOptions", "guest IPv4 host lookup", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)o; (void)c; return sk_hostent(n); }
+HLE_FORCE("nnsocketGetLastErrno", "socket error code kept by the host", int, h_nsk_GetErrno, void) { return dm_sk_errno(); }
+HLE_FORCE("nnsocketSetLastErrno", "updates the calling thread's socket error", void, h_nsk_SetErrno, int error) {
+    if (guest_errno_location) *guest_errno_location() = error;
+    else t_skerr = error;
+}
 
 // ---------- ssl: offline, Initialize and a context's Create / Destroy succeed, everything else that contacts the service fails ----------
 // A context is a session of the local ssl service, so on Horizon Create works with no network and only a connection needs one; DRAGON QUEST BUILDERS 2 ends its startup when Create fails (main+0x861260).
@@ -406,21 +1028,42 @@ HLE_FORCE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", "a session of the local
 HLE_FORCE("_ZN2nn3ssl7Context7DestroyEv", "pairs with Create (cut)", Result, h_ssl_CtxDestroy, void *self) { (void)self; return RES_OK; }
 SSF("_ZN2nn3ssl7Context19RegisterInternalPkiEPmNS1_11InternalPkiE", h_ssl_CtxRegPki, void *self, uint64_t *id, int p) { (void)self; (void)id; (void)p; return RES_FAIL; }
 SSF("_ZN2nn3ssl7Context9RemovePkiEm", h_ssl_CtxRemovePki, void *self, uint64_t id) { (void)self; (void)id; return RES_FAIL; }
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl14BuiltInManager28GetBuiltInCertificateBufSizeEPjPNS0_15CaCertificateIdEj", h_ssl_BiBufSize, uint32_t *o, void *ids, unsigned n) { (void)ids; (void)n; if (o) *o = 0; return RES_FAIL; }
 SSF("_ZN2nn3ssl14BuiltInManager22GetBuiltInCertificatesEPPNS1_22BuiltInCertificateInfoEPhjPNS0_15CaCertificateIdEj", h_ssl_BiCerts, void **o, uint8_t *b, unsigned bs, void *ids, unsigned n) { (void)o; (void)b; (void)bs; (void)ids; (void)n; return RES_FAIL; }
+#endif
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection6CreateEPNS0_7ContextE", h_ssl_CnCreate, void *self, void *ctx) { (void)self; (void)ctx; return RES_FAIL; }
+#endif
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection7DestroyEv", h_ssl_CnDestroy, void *self) { (void)self; return RES_FAIL; }
+#endif
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection11DoHandshakeEv", h_ssl_CnHandshake, void *self) { (void)self; return RES_FAIL; }
+#endif
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection11SetHostNameEPKcj", h_ssl_CnHost, void *self, const char *h, unsigned n) { (void)self; (void)h; (void)n; return RES_FAIL; }
+#endif
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection9SetIoModeENS1_6IoModeE", h_ssl_CnIoMode, void *self, int m) { (void)self; (void)m; return RES_FAIL; }
+#endif
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection19SetSessionCacheModeENS1_16SessionCacheModeE", h_ssl_CnCache, void *self, int m) { (void)self; (void)m; return RES_FAIL; }
+#endif
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection19SetSocketDescriptorEi", h_ssl_CnSock, void *self, int s) { (void)self; (void)s; return RES_FAIL; }
+#endif
 SSF("_ZN2nn3ssl10Connection12GetLastErrorEPNS_6ResultE", h_ssl_CnLastErr, void *self, uint32_t *r) { (void)self; if (r) *r = RES_FAIL; return RES_FAIL; }
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection18GetVerifyCertErrorEPNS_6ResultE", h_ssl_CnVerifyErr, void *self, uint32_t *r) { (void)self; if (r) *r = RES_FAIL; return RES_FAIL; }
+#endif
+#ifndef DM_GRID0_TLS
 SSF("_ZN2nn3ssl10Connection4PeekEPcPij", h_ssl_CnPeek, void *self, char *b, int *o, unsigned n) { (void)self; (void)b; (void)n; if (o) *o = 0; return RES_FAIL; }
+#endif
 SSF("_ZN2nn3ssl10Connection4PollEPNS1_9PollEventES3_j", h_ssl_CnPoll, void *self, void *o, void *i, unsigned t) { (void)self; (void)o; (void)i; (void)t; return RES_FAIL; }
 HLE_FORCE("_ZN2nn3ssl10Connection4ReadEPcj", "ssl service (cut): read returns -1", int, h_ssl_CnRead, void *self, char *b, unsigned n) { (void)self; (void)b; (void)n; return -1; }
 HLE_FORCE("_ZN2nn3ssl10Connection5WriteEPKcj", "ssl service (cut): write returns -1", int, h_ssl_CnWrite, void *self, const char *b, unsigned n) { (void)self; (void)b; (void)n; return -1; }
+#ifndef DM_GRID0_TLS
 // C interface: all return nnResult
 #define SSC(m, cname) HLE_FORCE(m, "ssl service (cut): fails", Result, cname, void) { return RES_FAIL; }
 SSC("nnsslConnectionCreate", h_nssl_Create) SSC("nnsslConnectionDestroy", h_nssl_Destroy)
@@ -432,3 +1075,4 @@ SSC("nnsslConnectionSetNextAlpnProto", h_nssl_SetAlpn) SSC("nnsslConnectionSetOp
 SSC("nnsslConnectionSetSessionCacheMode", h_nssl_SetCache) SSC("nnsslConnectionSetSocketDescriptor", h_nssl_SetSock)
 SSC("nnsslConnectionSetVerifyOption", h_nssl_SetVerify) SSC("nnsslConnectionWrite", h_nssl_Write)
 SSC("nnsslContextDestroy", h_nssl_CtxDestroy) SSC("nnsslContextGetContextId", h_nssl_CtxGetId)
+#endif

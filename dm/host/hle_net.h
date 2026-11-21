@@ -17,3 +17,11 @@ long dm_sk_write(int fd, const void *data, unsigned long size);
 int dm_sk_poll(void *fds, uint64_t count, int milliseconds);
 int dm_sk_select(int nfds, uint64_t *read, uint64_t *write, uint64_t *except, const int64_t *timeout);
 int dm_sk_errno(void);
+
+void dm_net_set_grid0_online(int enabled, int *(*errno_location)(void));
+int dm_net_grid0_online(void);
+int dm_net_grid0_hostname(const char *host);
+int dm_sk_dup_tls(int fd, uint64_t *generation);
+void dm_sk_close_tls(int fd, uint64_t generation);
+int dm_sk_getaddrinfo(const char *host, const char *service, const void *hint, void **result);
+void dm_sk_freeaddrinfo(void *list);

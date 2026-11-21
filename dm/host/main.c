@@ -1,6 +1,8 @@
 // Bootstrap: after loading the modules, initialize the SDK runtime in the real order of nn::init::Start (sdk+0x2b0470) in the SDK, then enter nnMain.
 #include "dm.h"
 #include "front.h"
+#include "hle_net.h"
+
 #include "../gfx/nvn/dmsh_chain.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
@@ -178,6 +180,18 @@ int main(int argc, char **argv) {
         LOG("host loading already finished early in the background (dm_host_preload_start)");
     } else host_preload(argc, argv);
     { void dm_fps_state_apply(void); dm_fps_state_apply(); }   // frame rate and render scale into the frame step state page (loader.c): the iOS launcher sets them after the loading began
+    int dm_grid0_read_account(int compatible_build);
+    int grid0_account = 0;
+    for (int i = 0; i < g_nmod; i++) {
+        if (!strcmp(g_mod[i].name, "main")) grid0_account = g_mod[i].grid0_account;
+    }
+    int grid0_signed_in = dm_grid0_read_account(grid0_account);
+#ifdef DM_GRID0_TLS
+    dm_net_set_grid0_online(grid0_signed_in, grid0_signed_in ? guest_sym("__errno_location") : NULL);
+    if (grid0_signed_in) LOG("Grid0+ guest network enabled");
+#else
+    if (grid0_signed_in) LOG("[RED] Grid0+ guest network unavailable: host built without OpenSSL");
+#endif
     front_run(guest_main);
     return 0;
 }

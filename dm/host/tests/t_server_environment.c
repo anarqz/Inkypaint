@@ -8,6 +8,8 @@ void hle_bind_system_event(void *ev, int autoclear) { (void)ev; (void)autoclear;
 void dm_applet_enter(const char *name) { (void)name; unexpected++; }
 void dm_applet_leave(void) { unexpected++; }
 // hle_offline.c's socket overloads go to the host's sockets (hle_net.c): none may run here
+int dm_sk_getaddrinfo(const char *host, const char *service, const void *hint, void **result) { (void)host; (void)service; (void)hint; (void)result; abort(); }
+void dm_sk_freeaddrinfo(void *result) { (void)result; abort(); }
 int dm_sk_socket(int f, int t, int p) { (void)f; (void)t; (void)p; unexpected++; return -1; }
 int dm_sk_bind(int fd, const void *a, unsigned n) { (void)fd; (void)a; (void)n; unexpected++; return -1; }
 int dm_sk_connect(int fd, const void *a, unsigned n) { (void)fd; (void)a; (void)n; unexpected++; return -1; }
@@ -47,6 +49,18 @@ int main(void) {
         for (size_t i = 0; i < sizeof env.guard; i++) CHECK(env.guard[i] == 0xa5, "identifier writes only its eight-byte output");
         // oe::ServerEnvironmentType 1 is lp1 (the game's enum-to-name table): the type agrees with the identifier. oe::GetServerEnvironmentType reaches it through the sdk's PLT
         CHECK(type() == 1, "the server environment type is retail lp1 (1)");
+    }
+    Result (*resolve)(char *, const char *) = hook("_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_");
+    if (resolve) {
+        struct { char name[256]; unsigned char guard; } fqdn = {"nncs1-%.n.n.srv.nintendo.net", 0xa5};
+        CHECK(resolve(fqdn.name, fqdn.name) == RES_OK, "resolves a name in place");
+        CHECK(!strcmp(fqdn.name, "nncs1-lp1.n.n.srv.nintendo.net"), "resolves the NAT server name");
+        CHECK(fqdn.guard == 0xa5, "resolver writes only its Fqdn output");
+        CHECK(resolve(fqdn.name, "g2122d301.%.p.srv.nintendo.net") == RES_OK, "resolves the Pia monitoring host");
+        CHECK(!strcmp(fqdn.name, "g2122d301.lp1.p.srv.nintendo.net"), "preserves the hostname separators");
+        memset(fqdn.name, '%', sizeof fqdn.name);
+        CHECK(resolve(fqdn.name, fqdn.name) == RES_OK && strlen(fqdn.name) == 255 && fqdn.guard == 0xa5,
+              "expansion is bounded and terminated");
     }
     CHECK(unexpected == 0, "environment queries need no event, applet or network operation");
     printf("server environment: %d checks, %d failed\n", checks, failed);

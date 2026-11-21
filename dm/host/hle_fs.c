@@ -129,30 +129,6 @@ static romfs_img *img_open(const char *path) {
     if (m && m->damaged) LOG("[RED] fs RomFS image %s: damaged files %llu: they failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); a crash or a wrong picture may come from their bytes", path, (unsigned long long)m->damaged);
     return m;
 }
-// The entry a path names in an image: each component is a binary search of its directory's children, which the packer sorted by name (bytes, a shorter prefix first)
-static int64_t img_find(const romfs_img *m, const char *rest) {
-    uint64_t k = 0;
-    while (*rest) {
-        while (*rest == '/') rest++;
-        if (!*rest) break;
-        const char *end = strchr(rest, '/'); if (!end) end = rest + strlen(rest);
-        size_t len = end - rest;
-        if (!(len == 1 && rest[0] == '.')) {
-            if (m->e[k].type) { errno = ENOTDIR; return -1; }
-            uint64_t lo = m->e[k].a, hi = lo + m->e[k].b; int found = 0;
-            while (lo < hi) {
-                uint64_t mid = lo + (hi - lo) / 2; const img_ent *x = &m->e[mid];
-                int c = memcmp(m->names + x->name, rest, x->nlen < len ? x->nlen : len);
-                if (!c) c = (x->nlen > len) - (x->nlen < len);
-                if (!c) { k = mid; found = 1; break; }
-                if (c < 0) lo = mid + 1; else hi = mid;
-            }
-            if (!found) { errno = ENOENT; return -1; }
-        }
-        rest = end;
-    }
-    return (int64_t)k;
-}
 // Horizon's file system accessor turns each backslash in a path into a slash before it normalizes the path (FileSystemAccessor::SetUpPath, InitializeWithReplaceBackslash),
 // on every mount but the PC host's: Metroid Prime 4 (SDK 19) names its RomFS files rom:\StartupUI.pak. Each guest path resolver takes p through here first: p itself, or
 // its copy in buf with slashes (a path too long for buf is left as it is, and is not found)

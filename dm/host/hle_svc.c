@@ -863,6 +863,39 @@ static void *regions_thread(void *arg) {
     return NULL;
 }
 
+// Tighten the free interval around addr without crossing memory the guest can
+// query. An upper bound of zero denotes the end of the 64-bit address space.
+static void query_free_boundary(uint64_t addr, uint64_t start, uint64_t length,
+                                uint64_t *lo, uint64_t *hi) {
+    if (!length) return;
+    if (start > addr) {
+        if (!*hi || start < *hi) *hi = start;
+    } else {
+        uint64_t end = start + length;
+        if (end && end <= addr && end > *lo) *lo = end;
+    }
+}
+
+static void query_free_outside_arena(uint64_t addr, uint64_t stack_base, uint64_t stack_size,
+                                     uint64_t *base, uint64_t *size) {
+    // The SDK can enumerate every region from address zero by adding the
+    // reported size to the region base. Return the whole gap and let the
+    // final interval wrap to zero, as the SDK expects at the end of the scan.
+    uint64_t lo = 0, hi = 0;
+    query_free_boundary(addr, (uintptr_t)g_as, g_reserve, &lo, &hi);
+    query_free_boundary(addr, stack_base, stack_size, &lo, &hi);
+    for (int i = 0; i < g_nmod; ++i) {
+        const module_t *m = &g_mod[i];
+        if (!m->base) continue;
+        uint64_t start = (uintptr_t)m->base;
+        query_free_boundary(addr, start, m->size, &lo, &hi);
+        if (m->patch_off < 0)
+            query_free_boundary(addr, start + m->patch_off, m->patch_len, &lo, &hi);
+    }
+    *base = lo;
+    *size = hi - lo;
+}
+
 int svc_thread(int num, uint64_t *regs);   // hle_thread.c: thread and synchronization kind
 
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
@@ -999,10 +1032,14 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             // The address lies in "the current host thread's stack": report the whole stack (state 0xB = stack). When the SDK initializes the main thread record it queries here with the sp at that moment and takes the reported range as the main thread stack;
             // later nn::os::GetCurrentStackInfo asserts that sp is still inside that range and aborts if not. Previously every address outside the guest address space was reported as "the 4 KiB page containing it",
             // so the main thread stack was recorded as one page. Whether the sp at init and a later sp share a page depends on the absolute position of the host stack top, which moves with the total length of environment variables / launch arguments (a different environment occasionally aborts at startup).
-            uint64_t top = (uint64_t)pthread_get_stackaddr_np(pthread_self()), ssz = pthread_get_stacksize_np(pthread_self());
+            pthread_t thread = pthread_self();
+            uint64_t top = (uint64_t)pthread_get_stackaddr_np(thread), ssz = pthread_get_stacksize_np(thread);
             if (addr < top && addr >= top - ssz) { base = top - ssz; size = ssz; state = 0xB/*Stack*/; perm = 3; }
-            // Other host memory: report "free, no permissions" (the 4 KiB page around it) as Horizon does for unmapped addresses. It used to report Code+RX, and GetExceptionInfo walking back from main merged on through host memory down to 0
-            else { base=addr & ~0xFFFull; size=0x1000; state=0/*Free*/; perm=0; } }
+            else {
+                query_free_outside_arena(addr, top - ssz, ssz, &base, &size);
+                state = 0; perm = 0;
+            }
+        }
         map_source_query(addr, &base, &size, &attr, &perm);
         pthread_mutex_unlock(&g_map_lock);
         if (mi) {
