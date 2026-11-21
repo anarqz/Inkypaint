@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "audio_sink.h"
 #include "startup.h"
 #include "nvn_boot.h"
+#ifdef INKYPAINT_AOT_VULKAN
+#include "../../vulkan/engine.h"
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -241,6 +245,22 @@ int main(int argc, char **argv) {
             }
             if (const auto *mode = std::getenv("DM_OPMODE")) horizon.operation_mode = std::atoi(mode) != 0;
             if (const auto *api = std::getenv("DM_NVN_API")) horizon.set_nvn_api(api);
+            pc_aot::AudioSink audio_sink(horizon.audio);
+            if (!std::getenv("DM_PC_NO_AUDIO")) audio_sink.start();
+#ifdef INKYPAINT_AOT_VULKAN
+            std::unique_ptr<nvk::VulkanNvnEngine> vk_engine;
+            if (!std::getenv("DM_PC_NO_VULKAN")) {
+                nvk::EngineConfig vk_cfg{};
+                if (const auto *sd = std::getenv("DM_PC_SHADER_DIR")) vk_cfg.shader_dir = sd;
+                if (const auto *pc = std::getenv("DM_PC_PIPELINE_CACHE")) vk_cfg.pipeline_cache_path = pc;
+                if (const auto *win = std::getenv("DM_PC_WINDOW")) vk_cfg.windowed = std::atoi(win) != 0;
+                if (const auto *fps = std::getenv("DM_PC_FPS")) vk_cfg.target_fps = static_cast<uint32_t>(std::max(0, std::atoi(fps)));
+                vk_engine = std::make_unique<nvk::VulkanNvnEngine>(horizon, vk_cfg);
+                horizon.gpu_backend = vk_engine.get();
+                std::cerr << "PC Vulkan engine active on " << vk_engine->device_name()
+                          << " (target " << vk_cfg.target_fps << " fps)\n";
+            }
+#endif
             pc_aot::install_nvn_entry_points(runtime);
             const std::filesystem::path dir = argv[1];
             auto plan = pc_aot::read_startup(dir / "startup.tsv");
@@ -284,6 +304,7 @@ int main(int argc, char **argv) {
                 if (const auto hid = pc_aot::hid_override(step.name)) service = hid;
                 if (const auto account = pc_aot::account_override(step.name)) service = account;
                 if (const auto fs = pc_aot::RomFsService::override_for(step.name)) service = fs;
+                if (const auto audio = pc_aot::AudioService::override_for(step.name)) service = audio;
                 runtime.register_override(module_address(arena, *module, step.offset), service);
             }
             pc_aot::initialize_main_thread(arena, context);

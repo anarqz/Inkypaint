@@ -1,27 +1,44 @@
 cmake_minimum_required(VERSION 3.24)
-project(inkypaint_pc LANGUAGES C CXX)
+if(APPLE)
+    project(inkypaint_pc LANGUAGES C CXX OBJCXX)
+else()
+    project(inkypaint_pc LANGUAGES C CXX)
+endif()
 
 find_package(Vulkan REQUIRED COMPONENTS glslangValidator)
 
 add_library(inkypaint-pc-vulkan STATIC
+    vulkan/astc.cpp
     vulkan/format.cpp
+    vulkan/pipeline_state.cpp
     vulkan/topology.cpp
     vulkan/replay.c
+    vulkan/sampler.cpp
+    vulkan/shader_lib.cpp
     vulkan/vertex_input.cpp)
-target_compile_features(inkypaint-pc-vulkan PUBLIC c_std_11 cxx_std_17)
-target_include_directories(inkypaint-pc-vulkan PUBLIC ../gfx/nvn/include ../gfx/nvn)
+target_compile_features(inkypaint-pc-vulkan PUBLIC c_std_11 cxx_std_20)
+target_include_directories(inkypaint-pc-vulkan PUBLIC ../gfx/nvn/include ../gfx/nvn aot/runtime)
 target_link_libraries(inkypaint-pc-vulkan PUBLIC Vulkan::Vulkan)
 
 add_executable(inkypaint-vulkan-probe vulkan_probe.cpp)
 target_compile_features(inkypaint-vulkan-probe PRIVATE cxx_std_17)
 target_link_libraries(inkypaint-vulkan-probe PRIVATE inkypaint-pc-vulkan)
 
-option(INKYPAINT_PC_WINDOW "Enable desktop Vulkan presentation with GLFW" OFF)
+option(INKYPAINT_PC_WINDOW "Enable desktop Vulkan presentation (GLFW or native Cocoa on macOS)" OFF)
 option(INKYPAINT_PC_WINDOW_TEST "Exercise presentation and resize on the current display" OFF)
+set(inkypaint_has_glfw OFF)
+set(inkypaint_has_mac_window OFF)
 if(INKYPAINT_PC_WINDOW)
-    find_package(glfw3 3.4 CONFIG REQUIRED)
-    target_compile_definitions(inkypaint-vulkan-probe PRIVATE INKYPAINT_PC_WINDOW)
-    target_link_libraries(inkypaint-vulkan-probe PRIVATE glfw)
+    find_package(glfw3 3.4 CONFIG QUIET)
+    if(glfw3_FOUND)
+        set(inkypaint_has_glfw ON)
+        target_compile_definitions(inkypaint-vulkan-probe PRIVATE INKYPAINT_PC_WINDOW)
+        target_link_libraries(inkypaint-vulkan-probe PRIVATE glfw)
+    elseif(APPLE)
+        set(inkypaint_has_mac_window ON)
+    else()
+        find_package(glfw3 3.4 CONFIG REQUIRED)
+    endif()
 elseif(INKYPAINT_PC_WINDOW_TEST)
     message(FATAL_ERROR "INKYPAINT_PC_WINDOW_TEST requires INKYPAINT_PC_WINDOW")
 endif()
@@ -41,9 +58,32 @@ add_custom_target(pc-probe-shaders DEPENDS ${shader_outputs})
 add_dependencies(inkypaint-vulkan-probe pc-probe-shaders)
 
 enable_testing()
-option(INKYPAINT_PC_AOT "Build the x86-64 AArch64 recompiler smoke test" OFF)
+option(INKYPAINT_PC_AOT "Build the x86-64 AArch64 recompiler and Vulkan NVN engine" OFF)
 if(INKYPAINT_PC_AOT)
     add_subdirectory(aot)
+    add_library(inkypaint-pc-vulkan-engine STATIC vulkan/engine.cpp)
+    target_compile_features(inkypaint-pc-vulkan-engine PUBLIC cxx_std_20)
+    target_include_directories(inkypaint-pc-vulkan-engine PRIVATE ../gfx/tex)
+    target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC inkypaint-pc-vulkan inkypaint-aot-runtime)
+    if(inkypaint_has_glfw)
+        target_compile_definitions(inkypaint-pc-vulkan-engine PUBLIC INKYPAINT_PC_WINDOW)
+        target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC glfw)
+    elseif(inkypaint_has_mac_window)
+        target_sources(inkypaint-pc-vulkan-engine PRIVATE vulkan/mac_window.mm)
+        target_compile_definitions(inkypaint-pc-vulkan-engine PUBLIC INKYPAINT_PC_WINDOW INKYPAINT_PC_MAC_WINDOW)
+        target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC "-framework Cocoa" "-framework QuartzCore")
+    endif()
+    if(TARGET inkypaint-aot-run)
+        target_compile_definitions(inkypaint-aot-run PRIVATE INKYPAINT_AOT_VULKAN)
+        target_link_libraries(inkypaint-aot-run PRIVATE inkypaint-pc-vulkan-engine)
+    endif()
+    add_executable(inkypaint-vulkan-engine-test tests/vulkan_engine_test.cpp)
+    target_link_libraries(inkypaint-vulkan-engine-test PRIVATE inkypaint-pc-vulkan-engine)
+    add_dependencies(inkypaint-vulkan-engine-test pc-probe-shaders)
+    add_test(NAME vulkan-nvn-engine COMMAND inkypaint-vulkan-engine-test
+        "${CMAKE_CURRENT_BINARY_DIR}/probe.vert.spv"
+        "${CMAKE_CURRENT_BINARY_DIR}/probe.frag.spv"
+        "${CMAKE_CURRENT_BINARY_DIR}/engine-pipeline-cache.bin")
 endif()
 add_test(NAME vulkan-frame COMMAND inkypaint-vulkan-probe
     "${CMAKE_CURRENT_BINARY_DIR}/probe.vert.spv"

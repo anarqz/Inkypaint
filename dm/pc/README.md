@@ -165,9 +165,61 @@ builder maps NVN formats, stream strides and instance divisors to Vulkan.
 The x86-64 run gets past effect initialization into the game’s logic and
 physics configuration files.
 
-Vulkan shader and descriptor binding, queue submission, presentation and
-physical input remain open before gameplay. Windows and Linux builds and gameplay
-performance remain unverified.
+## Vulkan NVN execution engine and 60 fps pipeline
+
+`dm/pc/vulkan/engine.cpp` implements `pc_aot::NvnGpuBackend` to connect the
+AOT NVN guest runtime directly to Vulkan 1.1+ on Windows, Linux, and macOS
+(MoltenVK):
+
+- **Full NVN guest surface**: `nvnProgram*` (exact nxnative SHA-256 shader keys
+  and Maxwell/NVN2 stage detection), `nvnEvent*`, full `nvnCommandBuffer*`
+  recording (render targets, clears, viewports/scissors, dynamic state,
+  UBO/SSBO/texture/sampler/image bindings, instanced/indirect/multi-draws,
+  compute dispatch, buffer/texture copies, barriers, counters), and
+  `nvnQueueSubmitCommands` / `FenceSync` / `SyncWait` / `PresentTexture`.
+- **3-frames-in-flight ring**: Per-frame command pools, fences, resettable
+  descriptor pools, and 16 MiB staging upload rings allow AOT CPU execution to
+  overlap with GPU rendering without per-frame `vkQueueWaitIdle` stalls.
+- **Persistent caching**: Cached `VkImage`/`VkImageView`, cross-submission
+  `VkSampler` cache, hashed `VkRenderPass`/`VkFramebuffer`/`VkPipeline` caches,
+  per-frame hashed descriptor-set reuse, and on-disk `VkPipelineCache`
+  persistence (guarded against device-lost writes).
+- **Automatic SPIR-V + `.res.json` reflection & batch export**: `shader_lib.cpp`
+  reflects descriptor bindings directly from SPIR-V bytecode and annotates them
+  with `dmsh_xlate`'s `<key>.res.json` + `<key>.c1` metadata to bind `c[0]`
+  (SSBO tables), `c[1]` (shader constants), `c[2]` (handle tables), game UBOs,
+  and bindless UBO handles/SSBOs. Batch-export a title's `shader/pkg/*_lib.bin`
+  into a PC SPIR-V directory with:
+
+```sh
+python3 scripts/export_pc_shader_pack.py /path/to/shader/pkg /path/to/pc-spv
+```
+
+- **ASTC hardware & desktop software decode**: `astc.cpp` uses native hardware
+  ASTC on GPUs with `textureCompressionASTC_LDR` (Apple Silicon, Intel, ARM)
+  and transparently decodes 2D LDR ASTC textures to RGBA8 once on upload for
+  desktop GPUs without hardware ASTC (NVIDIA GTX 1080/RTX, AMD RDNA).
+- **Audio & x86-64 AOT performance**: `audio_service.cpp` + `audio_sink.cpp`
+  implement `nn::audio` (`AudioOut`, 48 kHz PCM16 stereo + 5.1 downmix ring
+  buffer, real-time buffer pacing, and native low-latency speaker output via
+  CoreAudio `AudioToolbox` on macOS and WinMM `waveOut` on Windows; set
+  `DM_PC_NO_AUDIO=1` for silent/headless runs). `neon.h` accelerates hot NEON
+  operations (`vdup`, `vuzp1/2`, `vzip1/2`, `vtbl`, `clz`) with x86-64
+  SSE2/SSSE3/SSE4.1 intrinsics, paired with an 8192-entry indirect call cache
+  and `-DINKYPAINT_AOT_FORCE_INLINE=ON`. Automate a full PC build with:
+
+```sh
+python3 dm/pc/aot/tools/build_pc_title.py /path/to/ExeFS /path/to/pc-work \
+  --modules rtld,main,sdk --window
+```
+
+Configure `inkypaint-aot-run` at runtime with `DM_PC_SHADER_DIR` (exported
+`.spv`/`.res.json`/`.c1` directory), `DM_PC_PIPELINE_CACHE` (persistent cache
+file), `DM_PC_WINDOW=1` (GLFW window + keyboard/gamepad Pro Controller HID
+input), `DM_PC_FPS=60` (lock-step frame pacer), and `DM_PC_NO_AUDIO=1` (mute).
+
+Linux PipeWire/PulseAudio speaker output and live Windows/Linux 60 fps gameplay
+benchmarks against a full Splatoon 3 lift remain to be verified.
 
 The runner translates a subset of the title for bring-up. It reports the
 target and caller when it encounters an untranslated indirect call.

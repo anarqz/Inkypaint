@@ -193,4 +193,21 @@ GuestFn nvn_window_override(std::string_view name) {
         if (name == entry.name) return entry.function;
     return nullptr;
 }
+
+void nvn_window_present(Ctx *context, uint64_t queue_addr, uint64_t window_addr, int32_t texture_index) {
+    auto window = read_guest<Window>(context, window_addr);
+    if (window.magic != WindowMagic) throw std::runtime_error("Invalid NVN window for present");
+    if (texture_index < 0 || texture_index >= window.settings.count ||
+        texture_index >= static_cast<int32_t>(window.settings.textures.size()))
+        throw std::runtime_error("NVN present texture index is out of range");
+
+    const auto texture = read_guest<NvnTexture>(context, window.settings.textures[texture_index]);
+    if (texture.magic != TextureMagic) throw std::runtime_error("Invalid NVN present texture");
+
+    window.acquired &= ~(1u << static_cast<unsigned>(texture_index));
+    write_guest(context, window_addr, window);
+
+    if (auto *backend = horizon(context).gpu_backend)
+        backend->present_texture(queue_addr, window_addr, texture, window.settings.interval, window.crop);
+}
 } // namespace pc_aot

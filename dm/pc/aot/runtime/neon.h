@@ -12,6 +12,18 @@ template <class T> RT_INLINE T lane(const V128& v, unsigned i) { T t; std::memcp
 template <class T> RT_INLINE void setl(V128& v, unsigned i, T x) { std::memcpy(v.b + i * sizeof(T), &x, sizeof(T)); }
 
 template <class T> RT_INLINE V128 vdup(T x, unsigned n) {
+#if defined(RT_HOST_X86_64) && defined(__SSE2__)
+    if (n * sizeof(T) == 16) {
+        __m128i v;
+        if constexpr (sizeof(T) == 1) v = _mm_set1_epi8(static_cast<char>(x));
+        else if constexpr (sizeof(T) == 2) v = _mm_set1_epi16(static_cast<short>(x));
+        else if constexpr (sizeof(T) == 4) { int32_t u; std::memcpy(&u, &x, 4); v = _mm_set1_epi32(u); }
+        else { int64_t u; std::memcpy(&u, &x, 8); v = _mm_set1_epi64x(u); }
+        V128 r;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(r.b), v);
+        return r;
+    }
+#endif
     V128 r{};
     for (unsigned i = 0; i < n; i++) setl<T>(r, i, x);
     return r;
@@ -29,14 +41,88 @@ template <class T, class F> RT_INLINE T vreduce(const V128& a, unsigned n, F f) 
 // ------------------------------------------------------------------ permutes
 
 template <class T> RT_INLINE T cat(const V128& a, const V128& b, unsigned n, unsigned i) { return i < n ? lane<T>(a, i) : lane<T>(b, i - n); }
-template <class T> RT_INLINE V128 vuzp1(V128 a, V128 b, unsigned n) { V128 r{}; for (unsigned i = 0; i < n; i++) setl<T>(r, i, cat<T>(a, b, n, 2 * i)); return r; }
-template <class T> RT_INLINE V128 vuzp2(V128 a, V128 b, unsigned n) { V128 r{}; for (unsigned i = 0; i < n; i++) setl<T>(r, i, cat<T>(a, b, n, 2 * i + 1)); return r; }
+template <class T> RT_INLINE V128 vuzp1(V128 a, V128 b, unsigned n) {
+#if defined(RT_HOST_X86_64) && defined(__SSSE3__)
+    if (n * sizeof(T) == 16) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.b));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.b));
+        __m128i out;
+        if constexpr (sizeof(T) == 8) {
+            out = _mm_unpacklo_epi64(va, vb);
+        } else if constexpr (sizeof(T) == 4) {
+            out = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(va), _mm_castsi128_ps(vb), 0x88));
+        } else if constexpr (sizeof(T) == 2) {
+            const __m128i m = _mm_setr_epi8(0,1,4,5,8,9,12,13,-1,-1,-1,-1,-1,-1,-1,-1);
+            out = _mm_unpacklo_epi64(_mm_shuffle_epi8(va, m), _mm_shuffle_epi8(vb, m));
+        } else {
+            const __m128i m = _mm_setr_epi8(0,2,4,6,8,10,12,14,-1,-1,-1,-1,-1,-1,-1,-1);
+            out = _mm_unpacklo_epi64(_mm_shuffle_epi8(va, m), _mm_shuffle_epi8(vb, m));
+        }
+        V128 r;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(r.b), out);
+        return r;
+    }
+#endif
+    V128 r{}; for (unsigned i = 0; i < n; i++) setl<T>(r, i, cat<T>(a, b, n, 2 * i)); return r;
+}
+template <class T> RT_INLINE V128 vuzp2(V128 a, V128 b, unsigned n) {
+#if defined(RT_HOST_X86_64) && defined(__SSSE3__)
+    if (n * sizeof(T) == 16) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.b));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.b));
+        __m128i out;
+        if constexpr (sizeof(T) == 8) {
+            out = _mm_unpackhi_epi64(va, vb);
+        } else if constexpr (sizeof(T) == 4) {
+            out = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(va), _mm_castsi128_ps(vb), 0xdd));
+        } else if constexpr (sizeof(T) == 2) {
+            const __m128i m = _mm_setr_epi8(2,3,6,7,10,11,14,15,-1,-1,-1,-1,-1,-1,-1,-1);
+            out = _mm_unpacklo_epi64(_mm_shuffle_epi8(va, m), _mm_shuffle_epi8(vb, m));
+        } else {
+            const __m128i m = _mm_setr_epi8(1,3,5,7,9,11,13,15,-1,-1,-1,-1,-1,-1,-1,-1);
+            out = _mm_unpacklo_epi64(_mm_shuffle_epi8(va, m), _mm_shuffle_epi8(vb, m));
+        }
+        V128 r;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(r.b), out);
+        return r;
+    }
+#endif
+    V128 r{}; for (unsigned i = 0; i < n; i++) setl<T>(r, i, cat<T>(a, b, n, 2 * i + 1)); return r;
+}
 template <class T> RT_INLINE V128 vzip1(V128 a, V128 b, unsigned n) {
+#if defined(RT_HOST_X86_64) && defined(__SSE2__)
+    if (n * sizeof(T) == 16) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.b));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.b));
+        __m128i out;
+        if constexpr (sizeof(T) == 1) out = _mm_unpacklo_epi8(va, vb);
+        else if constexpr (sizeof(T) == 2) out = _mm_unpacklo_epi16(va, vb);
+        else if constexpr (sizeof(T) == 4) out = _mm_unpacklo_epi32(va, vb);
+        else out = _mm_unpacklo_epi64(va, vb);
+        V128 r;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(r.b), out);
+        return r;
+    }
+#endif
     V128 r{};
     for (unsigned i = 0; i < n / 2; i++) { setl<T>(r, 2 * i, lane<T>(a, i)); setl<T>(r, 2 * i + 1, lane<T>(b, i)); }
     return r;
 }
 template <class T> RT_INLINE V128 vzip2(V128 a, V128 b, unsigned n) {
+#if defined(RT_HOST_X86_64) && defined(__SSE2__)
+    if (n * sizeof(T) == 16) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.b));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.b));
+        __m128i out;
+        if constexpr (sizeof(T) == 1) out = _mm_unpackhi_epi8(va, vb);
+        else if constexpr (sizeof(T) == 2) out = _mm_unpackhi_epi16(va, vb);
+        else if constexpr (sizeof(T) == 4) out = _mm_unpackhi_epi32(va, vb);
+        else out = _mm_unpackhi_epi64(va, vb);
+        V128 r;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(r.b), out);
+        return r;
+    }
+#endif
     V128 r{};
     for (unsigned i = 0; i < n / 2; i++) { setl<T>(r, 2 * i, lane<T>(a, n / 2 + i)); setl<T>(r, 2 * i + 1, lane<T>(b, n / 2 + i)); }
     return r;
@@ -57,6 +143,18 @@ RT_INLINE V128 vext(V128 a, V128 b, unsigned pos, unsigned nbytes) {
     return r;
 }
 RT_INLINE V128 vtbl(const V128* tab, unsigned regs, V128 idx, V128 old, unsigned nbytes, bool tbx) {
+#if defined(RT_HOST_X86_64) && defined(__SSSE3__)
+    if (regs == 1 && nbytes == 16 && !tbx) {
+        const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tab[0].b));
+        const __m128i i = _mm_loadu_si128(reinterpret_cast<const __m128i*>(idx.b));
+        // AArch64 TBL zeroes indices >= 16; pshufb zeroes when bit 7 is set.
+        const __m128i oob = _mm_cmpgt_epi8(_mm_xor_si128(i, _mm_set1_epi8(-128)), _mm_set1_epi8(15 - 128));
+        const __m128i out = _mm_shuffle_epi8(t, _mm_or_si128(i, oob));
+        V128 r;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(r.b), out);
+        return r;
+    }
+#endif
     V128 r{};
     for (unsigned i = 0; i < nbytes; i++) {
         unsigned k = idx.b[i];
@@ -74,9 +172,15 @@ template <class T> constexpr unsigned ebits = sizeof(T) * 8;
 RT_INLINE uint8_t rbit8(uint8_t v) { return static_cast<uint8_t>(rbit32(v) >> 24); }
 
 template <class T> RT_INLINE T clz_l(T v) {
+    if (!v) return static_cast<T>(ebits<T>);
+#if defined(__GNUC__) || defined(__clang__)
+    if constexpr (sizeof(T) <= 4) return static_cast<T>(__builtin_clz(static_cast<uint32_t>(v)) - (32 - ebits<T>));
+    else return static_cast<T>(__builtin_clzll(static_cast<uint64_t>(v)));
+#else
     unsigned n = 0;
     for (int b = ebits<T> - 1; b >= 0 && !((v >> b) & 1); b--) n++;
     return static_cast<T>(n);
+#endif
 }
 template <class T> RT_INLINE T cls_l(T v) {
     T x = static_cast<T>(v ^ static_cast<T>(v << 1));

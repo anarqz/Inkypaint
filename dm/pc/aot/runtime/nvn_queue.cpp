@@ -4,6 +4,7 @@
 #include "include/nvn.h"
 
 #include <array>
+#include <vector>
 
 namespace pc_aot {
 namespace {
@@ -17,6 +18,12 @@ struct QueueBuilder {
     std::array<uint32_t, 3> sizes;
     uint8_t set_sizes;
 };
+
+Queue load_queue(const Ctx *context, uint64_t address) {
+    const auto queue = read_guest<Queue>(context, address);
+    if (queue.magic != QueueMagic) throw std::runtime_error("Invalid NVN queue");
+    return queue;
+}
 
 void defaults(Ctx *context) {
     QueueBuilder builder{};
@@ -75,15 +82,101 @@ void initialize(Ctx *context) {
     }
     const auto origin = builder.device ?
         read_guest<Device>(context, builder.device).origin : uint32_t(NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);
-    write_guest(context, context->x[0], Queue{QueueMagic, origin, builder.device});
+    write_guest(context, context->x[0], Queue{QueueMagic, origin, builder.device, 0, 0, 0, 0, 0});
     context->x[0] = 1;
 }
 
-void finalize(Ctx *context) { write_guest(context, context->x[0], Queue{}); }
+void finalize(Ctx *context) {
+    const auto queue = read_guest<Queue>(context, context->x[0]);
+    if (queue.magic == QueueMagic) {
+        if (auto *backend = horizon(context).gpu_backend) backend->finish_queue(context->x[0]);
+    }
+    write_guest(context, context->x[0], Queue{});
+}
 
 void get_error(Ctx *context) {
     if (context->x[1]) write_guest(context, context->x[1], NVNqueueErrorInfo{});
     context->x[0] = NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
+}
+
+void submit_commands(Ctx *context) {
+    const auto queue_addr = context->x[0];
+    auto queue = load_queue(context, queue_addr);
+    const auto count = static_cast<int32_t>(context->x[1]);
+    const auto handles_addr = context->x[2];
+    if (count <= 0) return;
+
+    // Thread-local scratch buffer avoids per-submission heap churn at 60 fps.
+    thread_local std::vector<uint8_t> stream;
+    stream.clear();
+    size_t ctl_bytes = 0;
+    const size_t cmd_bytes = nvn_linearize_command_handles(context, handles_addr, count, stream, ctl_bytes);
+    queue.total_cmd_bytes += cmd_bytes;
+    queue.total_ctl_bytes += ctl_bytes;
+    ++queue.submits;
+
+    auto &host = horizon(context);
+    if (auto *backend = host.gpu_backend) {
+        queue.last_fence = backend->submit_commands(queue_addr, queue.origin, stream);
+    } else {
+        queue.last_fence = host.next_fence_ticket.fetch_add(1, std::memory_order_relaxed);
+    }
+    write_guest(context, queue_addr, queue);
+}
+
+void flush(Ctx *context) {
+    const auto queue_addr = context->x[0];
+    (void)load_queue(context, queue_addr);
+    if (auto *backend = horizon(context).gpu_backend) backend->flush_queue(queue_addr);
+}
+
+void finish(Ctx *context) {
+    const auto queue_addr = context->x[0];
+    (void)load_queue(context, queue_addr);
+    if (auto *backend = horizon(context).gpu_backend) backend->finish_queue(queue_addr);
+}
+
+void fence_sync(Ctx *context) {
+    const auto queue = load_queue(context, context->x[0]);
+    const auto sync_addr = context->x[1];
+    auto sync = read_guest<Sync>(context, sync_addr);
+    if (sync.magic != SyncMagic) throw std::runtime_error("Invalid NVN sync for FenceSync");
+    sync.fenced = 1;
+    sync.fence = queue.last_fence;
+    write_guest(context, sync_addr, sync);
+}
+
+void queue_wait_sync(Ctx *context) {
+    const auto queue_addr = context->x[0];
+    (void)load_queue(context, queue_addr);
+    const auto sync = read_guest<Sync>(context, context->x[1]);
+    if (sync.magic != SyncMagic) {
+        context->x[0] = 0;
+        return;
+    }
+    if (sync.fenced && sync.fence) {
+        if (auto *backend = horizon(context).gpu_backend)
+            (void)backend->wait_fence(sync.fence, UINT64_MAX);
+    }
+    context->x[0] = 1;
+}
+
+void present_texture(Ctx *context) {
+    const auto queue_addr = context->x[0];
+    (void)load_queue(context, queue_addr);
+    nvn_window_present(context, queue_addr, context->x[1], static_cast<int32_t>(context->x[2]));
+}
+
+template<auto Member> void get_queue_usage(Ctx *context) {
+    context->x[0] = load_queue(context, context->x[0]).*Member;
+}
+
+void reset_memory_usage(Ctx *context) {
+    auto queue = load_queue(context, context->x[0]);
+    queue.total_cmd_bytes = 0;
+    queue.total_ctl_bytes = 0;
+    queue.total_compute_bytes = 0;
+    write_guest(context, context->x[0], queue);
 }
 
 void debug_label(Ctx *) {
@@ -99,9 +192,20 @@ void finalize_sync(Ctx *context) { write_guest(context, context->x[0], Sync{}); 
 
 void wait_sync(Ctx *context) {
     const auto sync = read_guest<Sync>(context, context->x[0]);
-    if (sync.magic != SyncMagic) context->x[0] = NVN_SYNC_WAIT_RESULT_FAILED;
-    else if (!sync.fenced) context->x[0] = NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    else throw std::runtime_error("[RED] PC NVN submitted sync requires a Vulkan queue");
+    const auto timeout_ns = context->x[1];
+    if (sync.magic != SyncMagic) {
+        context->x[0] = NVN_SYNC_WAIT_RESULT_FAILED;
+        return;
+    }
+    if (!sync.fenced || !sync.fence) {
+        context->x[0] = NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        return;
+    }
+    if (auto *backend = horizon(context).gpu_backend) {
+        context->x[0] = backend->wait_fence(sync.fence, timeout_ns);
+    } else {
+        context->x[0] = NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    }
 }
 
 struct Entry { std::string_view name; GuestFn function; };
@@ -128,6 +232,16 @@ constexpr Entry Entries[] = {
     {"nvnQueueInitialize", initialize},
     {"nvnQueueFinalize", finalize},
     {"nvnQueueGetError", get_error},
+    {"nvnQueueSubmitCommands", submit_commands},
+    {"nvnQueueFlush", flush},
+    {"nvnQueueFinish", finish},
+    {"nvnQueueFenceSync", fence_sync},
+    {"nvnQueueWaitSync", queue_wait_sync},
+    {"nvnQueuePresentTexture", present_texture},
+    {"nvnQueueGetTotalCommandMemoryUsed", get_queue_usage<&Queue::total_cmd_bytes>},
+    {"nvnQueueGetTotalControlMemoryUsed", get_queue_usage<&Queue::total_ctl_bytes>},
+    {"nvnQueueGetTotalComputeMemoryUsed", get_queue_usage<&Queue::total_compute_bytes>},
+    {"nvnQueueResetMemoryUsageCounts", reset_memory_usage},
     {"nvnQueueSetDebugLabel", debug_label},
     {"nvnSyncInitialize", initialize_sync},
     {"nvnSyncFinalize", finalize_sync},

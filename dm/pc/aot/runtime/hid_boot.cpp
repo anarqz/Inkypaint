@@ -32,6 +32,20 @@ NpadState sample(Ctx *ctx, uint32_t id, uint32_t requested) {
     if (style(state, id) & requested) {
         result.attributes = ATTR_CONNECTED | ATTR_LEFT_CONN | ATTR_RIGHT_CONN;
         if (id == HandheldId) result.attributes |= ATTR_WIRED | ATTR_LEFT_WIRED | ATTR_RIGHT_WIRED;
+        NpadLiveState live{};
+        if (state.gpu_backend && state.gpu_backend->poll_input(live)) {
+            result.buttons = live.buttons;
+            result.lx = live.lx;
+            result.ly = live.ly;
+            result.rx = live.rx;
+            result.ry = live.ry;
+        } else {
+            result.buttons = state.hid_buttons.load(std::memory_order_relaxed);
+            result.lx = state.hid_lx.load(std::memory_order_relaxed);
+            result.ly = state.hid_ly.load(std::memory_order_relaxed);
+            result.rx = state.hid_rx.load(std::memory_order_relaxed);
+            result.ry = state.hid_ry.load(std::memory_order_relaxed);
+        }
     }
     return result;
 }

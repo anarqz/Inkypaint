@@ -87,18 +87,18 @@ GuestFn GuestRuntime::find(uint64_t address, uint64_t caller_lr) const {
 // A translated guest repeatedly visits the same indirect call targets.
 void GuestRuntime::call(Ctx &context, uint64_t address) const {
     struct Entry { uint64_t address; GuestFn fn; };
-    static constexpr size_t count = 4096;
+    static constexpr size_t count = 8192;
     struct Cache {
         uint64_t generation{};
         std::array<Entry, count> entries{};
     };
     thread_local Cache cache;
-    if (cache.generation != generation_) {
+    if (cache.generation != generation_) [[unlikely]] {
         cache.entries.fill({});
         cache.generation = generation_;
     }
     auto &entry = cache.entries[(address >> 2) & (count - 1)];
-    if (!entry.fn || entry.address != address) entry = {address, find(address, context.x[30])};
+    if (!entry.fn || entry.address != address) [[unlikely]] entry = {address, find(address, context.x[30])};
     entry.fn(&context);
 }
 

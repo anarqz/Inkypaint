@@ -2,6 +2,7 @@
 #include "nvn_guest.h"
 #include "nvn_obj.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <unordered_set>
@@ -12,15 +13,34 @@ namespace {
 using namespace nvn_guest;
 
 constexpr uint32_t CommandMagic = 0x42444d43;
+constexpr uint32_t ProgramMagic = 0x474f5250; // 'PROG'
+constexpr uint32_t EventMagic = 0x544e5645;   // 'EVNT'
+constexpr size_t TexSnapSlot = 0x80;          // >= sizeof(NvnTexture) and sizeof(tex_t)
+static_assert(sizeof(NvnTexture) <= TexSnapSlot);
+
 struct CommandBuffer {
     uint32_t magic, recording;
     uint64_t command_cursor, guest_flags, command_end, chunk;
     uint64_t callback, callback_data, device, command_begin;
     uint64_t control_cursor, control_end, control_begin, handle, last_entry, pending;
+    int64_t copy_row_stride, copy_image_stride;
     uint32_t command_callback_enabled;
+    uint32_t reserved;
 };
 static_assert(offsetof(CommandBuffer, guest_flags) == 0x10);
 static_assert(sizeof(CommandBuffer) <= sizeof(NVNcommandBuffer));
+
+struct GuestProgramHeader {
+    uint32_t magic, nstage;
+    uint64_t sd[12];
+    uint64_t serial;
+};
+
+struct GuestEventHeader {
+    uint32_t magic, reserved;
+    uint64_t value_addr, pool;
+    int64_t offset;
+};
 
 CommandBuffer load(const Ctx *context, uint64_t address) {
     auto buffer = read_guest<CommandBuffer>(context, address);
@@ -41,12 +61,13 @@ void finalize(Ctx *context) { write_guest(context, context->x[0], uint32_t{0}); 
 
 template<auto Member> void set_member(Ctx *context) {
     auto buffer = load(context, context->x[0]);
-    buffer.*Member = context->x[1];
+    using Value = std::remove_reference_t<decltype(buffer.*Member)>;
+    buffer.*Member = static_cast<Value>(context->x[1]);
     write_guest(context, context->x[0], buffer);
 }
 
 template<auto Member> void get_member(Ctx *context) {
-    context->x[0] = load(context, context->x[0]).*Member;
+    context->x[0] = static_cast<uint64_t>(load(context, context->x[0]).*Member);
 }
 
 template<auto End, auto Start> void get_memory(Ctx *context) {
@@ -164,31 +185,40 @@ void record_bytes(Ctx *context, uint32_t opcode, const void *payload, size_t pay
     auto buffer = load(context, address);
     if (!buffer.recording) throw std::runtime_error("NVN command buffer is not recording");
     const auto length = (sizeof(op_hdr) + payload_size + 7) & ~size_t(7);
-    if (length > CTL_CHUNK_MAX) throw std::runtime_error("NVN command record exceeds chunk capacity");
     if (buffer.command_end - buffer.command_cursor < length) {
         request_memory(context, address, buffer, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, length);
         if (buffer.command_end - buffer.command_cursor < length)
             throw std::runtime_error("[RED] NVN command memory callback gave insufficient space");
     }
-    if (buffer.chunk && buffer.command_cursor - buffer.chunk + length > CTL_CHUNK_MAX)
+    const bool oversize = length > CTL_CHUNK_MAX;
+    if (oversize || (buffer.chunk && buffer.command_cursor - buffer.chunk + length > CTL_CHUNK_MAX))
         close_chunk(buffer);
     flush_chunk(context, address, buffer);
-    if (!buffer.chunk) buffer.chunk = buffer.command_cursor;
     const op_hdr header{opcode, static_cast<uint32_t>(length)};
     const auto output = horizon(context).arena.writable(buffer.command_cursor, length);
     if (output.size() != length) throw std::runtime_error("Invalid NVN command memory for record");
     std::memcpy(output.data(), &header, sizeof header);
-    std::memcpy(output.data() + sizeof header, payload, payload_size);
+    if (payload_size) std::memcpy(output.data() + sizeof header, payload, payload_size);
     std::ranges::fill(output.subspan(sizeof header + payload_size), uint8_t{0});
+    if (oversize) {
+        buffer.pending = ctl_e(CTL_CHUNK, reinterpret_cast<const void *>(buffer.command_cursor), CTL_ONE);
+    } else if (!buffer.chunk) {
+        buffer.chunk = buffer.command_cursor;
+    }
     buffer.command_cursor += length;
     write_guest(context, address, buffer);
 }
 
-template<typename Visit> void visit_pieces(Ctx *context, uint64_t cursor, Visit visit) {
+template<typename Payload> void record(Ctx *context, uint32_t opcode, const Payload &payload) {
+    record_bytes(context, opcode, &payload, sizeof payload);
+}
+
+template<typename Visit> void visit_pieces(Ctx *context, uint64_t cursor, Visit visit, size_t *ctl_bytes = nullptr) {
     std::unordered_set<uint64_t> links;
     for (;;) {
         if (!cursor || (cursor & 7)) throw std::runtime_error("Invalid NVN command handle");
         const auto entry = read_guest<uint64_t>(context, cursor);
+        if (ctl_bytes) *ctl_bytes += sizeof(uint64_t);
         const auto address = reinterpret_cast<uintptr_t>(ctl_addr(entry));
         if (ctl_kind(entry) == CTL_LINK) {
             if (entry & CTL_LAST || ctl_len(entry) || !links.insert(address).second)
@@ -213,17 +243,17 @@ template<typename Visit> void visit_pieces(Ctx *context, uint64_t cursor, Visit 
     }
 }
 
-template<typename Visit> void visit_handles(Ctx *context, Visit visit) {
-    const auto count = static_cast<int32_t>(context->x[1]);
+template<typename Visit> void visit_handles(Ctx *context, uint64_t handles_addr, int32_t count,
+                                            Visit visit, size_t *ctl_bytes = nullptr) {
     if (count < 0) throw std::runtime_error("Invalid NVN command handle count");
     if (!count) return;
     const auto length = sizeof(uint64_t) * size_t(count);
-    const auto handles = horizon(context).arena.readable_prefix(context->x[2], length);
+    const auto handles = horizon(context).arena.readable_prefix(handles_addr, length);
     if (handles.size() != length) throw std::runtime_error("Invalid NVN command handle array");
     for (int32_t i = 0; i < count; ++i) {
         uint64_t handle;
         std::memcpy(&handle, handles.data() + sizeof(handle) * size_t(i), sizeof(handle));
-        visit_pieces(context, handle, visit);
+        visit_pieces(context, handle, visit, ctl_bytes);
     }
 }
 
@@ -231,11 +261,9 @@ void call_commands(Ctx *context) {
     const auto address = context->x[0];
     auto buffer = load(context, address);
     if (!buffer.recording) throw std::runtime_error("NVN command buffer is not recording");
-
-    // The called control list can be reused immediately. Its command
-    // memory stays referenced until the caller's recording is submitted.
     std::vector<uint64_t> pieces;
-    visit_handles(context, [&](uint64_t entry, auto) { pieces.push_back(entry); });
+    visit_handles(context, context->x[2], static_cast<int32_t>(context->x[1]),
+                  [&](uint64_t entry, auto) { pieces.push_back(entry); });
     if (pieces.empty()) return;
     close_chunk(buffer);
     for (const auto entry : pieces) {
@@ -248,11 +276,8 @@ void call_commands(Ctx *context) {
 void copy_commands(Ctx *context) {
     const auto address = context->x[0];
     if (!load(context, address).recording) throw std::runtime_error("NVN command buffer is not recording");
-
-    // Snapshot before calling the game for more memory. It can recycle the
-    // source blocks when it allocates new recording space.
     std::vector<uint8_t> commands;
-    visit_handles(context, [&](uint64_t, auto bytes) {
+    visit_handles(context, context->x[2], static_cast<int32_t>(context->x[1]), [&](uint64_t, auto bytes) {
         while (!bytes.empty()) {
             op_hdr header;
             if (bytes.size() < sizeof header) throw std::runtime_error("Incomplete NVN command header");
@@ -272,9 +297,209 @@ void copy_commands(Ctx *context) {
     }
 }
 
-template<typename Payload> void record(Ctx *context, uint32_t opcode, const Payload &payload) {
-    record_bytes(context, opcode, &payload, sizeof payload);
+// ---------- Render targets, clears, viewports, scissors, dynamic state ----------
+
+void set_render_targets(Ctx *context) {
+    const auto count = static_cast<int32_t>(context->x[1]);
+    if (count < 0 || count > 8) throw std::runtime_error("Invalid NVN render target count");
+    const auto colors_ptr = context->x[2];
+    const auto cviews_ptr = context->x[3];
+    const auto depth_ptr = context->x[4];
+    const auto dview_ptr = context->x[5];
+
+    constexpr size_t base_size = (sizeof(p_set_rt) + 7) & ~size_t(7);
+    std::array<uint8_t, base_size + 9 * TexSnapSlot> buf{};
+    p_set_rt rt{};
+    rt.n = count;
+    size_t snap_count = 0;
+
+    auto snap_tex = [&](uint64_t guest_tex_addr) -> const tex_t * {
+        if (!guest_tex_addr) return nullptr;
+        const auto tex = read_guest<NvnTexture>(context, guest_tex_addr);
+        if (tex.magic != TextureMagic) throw std::runtime_error("Invalid NVN render target texture");
+        const size_t off = base_size + snap_count * TexSnapSlot;
+        std::memcpy(buf.data() + off, &tex, sizeof tex);
+        ++snap_count;
+        // Encode 1-based snapshot index in pointer slot for portable replay decoding.
+        return reinterpret_cast<const tex_t *>(uintptr_t(snap_count));
+    };
+
+    for (int32_t i = 0; i < count; ++i) {
+        const uint64_t tex_addr = colors_ptr ? read_guest<uint64_t>(context, colors_ptr + size_t(i) * 8) : 0;
+        rt.color[i] = snap_tex(tex_addr);
+        if (cviews_ptr) {
+            const uint64_t v_addr = read_guest<uint64_t>(context, cviews_ptr + size_t(i) * 8);
+            if (v_addr) {
+                rt.cview[i] = read_guest<view_t>(context, v_addr);
+                rt.has_cview[i] = 1;
+            }
+        }
+    }
+    if (depth_ptr) {
+        rt.depth = snap_tex(depth_ptr);
+        if (dview_ptr) {
+            rt.dview = read_guest<view_t>(context, dview_ptr);
+            rt.has_dview = 1;
+        }
+    }
+    std::memcpy(buf.data(), &rt, sizeof rt);
+    record_bytes(context, OP_SET_RT, buf.data(), base_size + snap_count * TexSnapSlot);
 }
+
+void clear_color(Ctx *context) {
+    p_clear_color payload{};
+    payload.index = static_cast<int32_t>(context->x[1]);
+    payload.mask = static_cast<int32_t>(context->x[3]);
+    const auto color = read_guest<std::array<float, 4>>(context, context->x[2]);
+    std::copy(color.begin(), color.end(), payload.rgba);
+    record(context, OP_CLEAR_COLOR, payload);
+}
+
+void clear_color_int(Ctx *context) {
+    // Integer clear carries raw 32-bit values in rgba slots.
+    p_clear_color payload{};
+    payload.index = static_cast<int32_t>(context->x[1]);
+    payload.mask = static_cast<int32_t>(context->x[3]);
+    const auto color = read_guest<std::array<uint32_t, 4>>(context, context->x[2]);
+    std::memcpy(payload.rgba, color.data(), sizeof payload.rgba);
+    record(context, OP_CLEAR_COLOR, payload);
+}
+
+void clear_depth_stencil(Ctx *context) {
+    p_clear_ds payload{};
+    payload.depth = context->v[0].f[0];
+    payload.depth_mask = static_cast<int32_t>(context->x[1] & 0xff);
+    payload.stencil = static_cast<int32_t>(context->x[2]);
+    payload.stencil_mask = static_cast<int32_t>(context->x[3]);
+    record(context, OP_CLEAR_DS, payload);
+}
+
+void set_viewport(Ctx *context) {
+    const auto buffer = load(context, context->x[0]);
+    const uint32_t origin = buffer.device ? read_guest<Device>(context, buffer.device).origin : 0;
+    p_viewports payload{};
+    payload.first = 0;
+    payload.n = 1;
+    payload.v[0][0] = static_cast<float>(static_cast<int32_t>(context->x[1]));
+    payload.v[0][1] = static_cast<float>(static_cast<int32_t>(context->x[2]));
+    payload.v[0][2] = static_cast<float>(static_cast<int32_t>(context->x[3]));
+    payload.v[0][3] = static_cast<float>(static_cast<int32_t>(context->x[4]));
+    payload.origin = static_cast<int32_t>(1 + origin);
+    record_bytes(context, OP_VIEWPORTS, &payload, offsetof(p_viewports, v) + sizeof(payload.v[0]));
+}
+
+void set_viewports(Ctx *context) {
+    const auto first = static_cast<int32_t>(context->x[1]);
+    const auto count = static_cast<int32_t>(context->x[2]);
+    if (first < 0 || count < 0 || count > 16 || first + count > 16)
+        throw std::runtime_error("Invalid NVN viewports range");
+    if (!count) return;
+    const auto buffer = load(context, context->x[0]);
+    const uint32_t origin = buffer.device ? read_guest<Device>(context, buffer.device).origin : 0;
+    const size_t bytes = size_t(count) * 4 * sizeof(float);
+    const auto input = horizon(context).arena.readable_prefix(context->x[3], bytes);
+    if (input.size() != bytes) throw std::runtime_error("Invalid NVN viewports array");
+    p_viewports payload{};
+    payload.first = first;
+    payload.n = count;
+    for (int32_t i = 0; i < count; ++i)
+        std::memcpy(payload.v[i], input.data() + size_t(i) * 16, 16);
+    payload.origin = static_cast<int32_t>(1 + origin);
+    record_bytes(context, OP_VIEWPORTS, &payload, offsetof(p_viewports, v) + size_t(count) * sizeof(payload.v[0]));
+}
+
+void set_viewport_swizzles(Ctx *context) {
+    const auto first = static_cast<int32_t>(context->x[1]);
+    const auto count = static_cast<int32_t>(context->x[2]);
+    if (first < 0 || count < 0 || count > 16 || first + count > 16)
+        throw std::runtime_error("Invalid NVN viewport swizzles range");
+    if (!count) return;
+    const size_t bytes = size_t(count) * 4 * sizeof(uint32_t);
+    const auto input = horizon(context).arena.readable_prefix(context->x[3], bytes);
+    if (input.size() != bytes) throw std::runtime_error("Invalid NVN viewport swizzles array");
+    p_vp_swizzle payload{};
+    payload.first = first;
+    payload.n = count;
+    constexpr uint8_t id[4] = {0, 2, 4, 6};
+    for (int32_t i = 0; i < count; ++i) {
+        uint32_t sw[4];
+        std::memcpy(sw, input.data() + size_t(i) * 16, 16);
+        for (int c = 0; c < 4; ++c) payload.sw[i][c] = static_cast<uint8_t>((sw[c] & 0xff) ^ id[c]);
+    }
+    record_bytes(context, OP_VP_SWIZZLE, &payload, offsetof(p_vp_swizzle, sw) + size_t(count) * 4);
+}
+
+void set_scissor(Ctx *context) {
+    const p_scissor payload{static_cast<int32_t>(context->x[1]), static_cast<int32_t>(context->x[2]),
+                            static_cast<int32_t>(context->x[3]), static_cast<int32_t>(context->x[4])};
+    record(context, OP_SCISSOR, payload);
+}
+
+void set_scissors(Ctx *context) {
+    const auto first = static_cast<int32_t>(context->x[1]);
+    const auto count = static_cast<int32_t>(context->x[2]);
+    if (first != 0 || count <= 0) return;
+    const auto rect = read_guest<std::array<int32_t, 4>>(context, context->x[3]);
+    const p_scissor payload{rect[0], rect[1], rect[2], rect[3]};
+    record(context, OP_SCISSOR, payload);
+}
+
+void set_depth_range(Ctx *context) {
+    record(context, OP_DEPTH_RANGE, p_depth_range{context->v[0].f[0], context->v[1].f[0]});
+}
+
+void set_depth_ranges(Ctx *context) {
+    const auto first = static_cast<int32_t>(context->x[1]);
+    const auto count = static_cast<int32_t>(context->x[2]);
+    if (first != 0 || count <= 0) return;
+    const auto pair = read_guest<std::array<float, 2>>(context, context->x[3]);
+    record(context, OP_DEPTH_RANGE, p_depth_range{pair[0], pair[1]});
+}
+
+void set_depth_clamp(Ctx *context) {
+    record(context, OP_DEPTH_CLAMP, p_depth_clamp{static_cast<int32_t>(context->x[1] & 0xff)});
+}
+
+template<int32_t Which> void set_stencil(Ctx *context) {
+    p_stencil payload{};
+    payload.face = static_cast<int32_t>(context->x[1]);
+    payload.which = Which;
+    const auto val = static_cast<int32_t>(context->x[2]);
+    if constexpr (Which == 0) payload.value_mask = val;
+    else if constexpr (Which == 1) payload.mask = val;
+    else payload.ref = val;
+    record(context, OP_STENCIL, payload);
+}
+
+void set_polygon_offset_clamp(Ctx *context) {
+    record(context, OP_POLY_OFFSET, p_poly_offset{context->v[0].f[0], context->v[1].f[0], context->v[2].f[0]});
+}
+
+void set_blend_color(Ctx *context) {
+    p_blend_color payload{};
+    const auto rgba = read_guest<std::array<float, 4>>(context, context->x[1]);
+    std::copy(rgba.begin(), rgba.end(), payload.rgba);
+    record(context, OP_BLEND_COLOR, payload);
+}
+
+void set_alpha_ref(Ctx *context) { record(context, OP_ALPHA_REF, p_alpha_ref{context->v[0].f[0]}); }
+void set_line_width(Ctx *context) { record(context, OP_LINE_WIDTH, p_line_width{context->v[0].f[0]}); }
+void set_patch_size(Ctx *context) { record(context, OP_PATCH_SIZE, p_patch_size{static_cast<int32_t>(context->x[1])}); }
+void set_rasterizer_discard(Ctx *context) {
+    record(context, OP_RAST_DISCARD, p_rast_discard{static_cast<int32_t>(context->x[1] & 0xff)});
+}
+void set_primitive_restart(Ctx *context) {
+    record(context, OP_PRIM_RESTART, p_prim_restart{static_cast<uint32_t>(context->x[1] & 0xff),
+                                                    static_cast<uint32_t>(context->x[2])});
+}
+void set_render_enable(Ctx *context) {
+    record(context, OP_RENDER_COND, p_render_cond{(context->x[1] & 0xff) ? 2 : 3, 0, 0});
+}
+void set_render_enable_conditional(Ctx *context) {
+    record(context, OP_RENDER_COND, p_render_cond{static_cast<int32_t>(context->x[1]), 0, context->x[2]});
+}
+
+// ---------- Pipeline & vertex state ----------
 
 template<typename State, int32_t Kind> void bind_pipeline_state(Ctx *context) {
     p_bind_state payload{};
@@ -298,19 +523,19 @@ template<typename Payload, uint32_t Opcode> void bind_vertex_state(Ctx *context)
     record_bytes(context, Opcode, &payload, offsetof(Payload, st) + length);
 }
 
-void clear_color(Ctx *context) {
-    p_clear_color payload{};
-    payload.index = static_cast<int32_t>(context->x[1]);
-    payload.mask = static_cast<int32_t>(context->x[3]);
-    const auto color = read_guest<std::array<float, 4>>(context, context->x[2]);
-    std::copy(color.begin(), color.end(), payload.rgba);
-    record(context, OP_CLEAR_COLOR, payload);
-}
-
 void bind_program(Ctx *context) {
     p_bind_program payload{};
-    // The replay receives a guest program identity in the opaque field.
-    payload.prog = reinterpret_cast<const prog_t *>(context->x[1]);
+    const uint64_t prog_addr = context->x[1];
+    uint64_t prog_id = prog_addr;
+    if (prog_addr) {
+        const auto prefix = horizon(context).arena.readable_prefix(prog_addr, sizeof(GuestProgramHeader));
+        if (prefix.size() == sizeof(GuestProgramHeader)) {
+            GuestProgramHeader hdr{};
+            std::memcpy(&hdr, prefix.data(), sizeof hdr);
+            if (hdr.magic == ProgramMagic && hdr.serial) prog_id = hdr.serial;
+        }
+    }
+    payload.prog = reinterpret_cast<const prog_t *>(prog_id);
     payload.stages = static_cast<int32_t>(context->x[2]);
     record(context, OP_BIND_PROGRAM, payload);
 }
@@ -348,11 +573,127 @@ void bind_vertex_buffers(Ctx *context) {
     record_vertex_buffers(context, static_cast<uint32_t>(context->x[1]), {ranges.data(), count});
 }
 
+// ---------- Pools, UBOs, SSBOs, Textures, Samplers, Images ----------
+
+template<uint32_t Opcode> void set_descriptor_pool(Ctx *context) {
+    p_set_pool payload{};
+    payload.pool = reinterpret_cast<const dpool_t *>(context->x[1]);
+    record(context, Opcode, payload);
+}
+
+void record_ubo(Ctx *context, int32_t stage, int32_t index, uint64_t addr, uint64_t size) {
+    if (size <= UINT32_MAX && stage >= 0 && stage < 16 && index >= 0 && index < 64) {
+        record(context, OP_BIND_UBO_SMALL, p_bind_ubo_small{uint16_t(stage), uint16_t(index), uint32_t(size), addr});
+    } else {
+        record(context, OP_BIND_UBO, p_bind_buf{stage, index, addr, size});
+    }
+}
+
+void bind_uniform_buffer(Ctx *context) {
+    record_ubo(context, static_cast<int32_t>(context->x[1]), static_cast<int32_t>(context->x[2]),
+               context->x[3], context->x[4]);
+}
+
+template<bool Uniform> void bind_buffers_range(Ctx *context) {
+    const auto stage = static_cast<int32_t>(context->x[1]);
+    const auto first = static_cast<int32_t>(context->x[2]);
+    const auto count = static_cast<int32_t>(context->x[3]);
+    if (count <= 0) return;
+    if (count > 32) throw std::runtime_error("Invalid NVN buffer binding count");
+    const size_t bytes = size_t(count) * sizeof(NVNbufferRange);
+    const auto input = horizon(context).arena.readable_prefix(context->x[4], bytes);
+    if (input.size() != bytes) throw std::runtime_error("Invalid NVN buffer binding list");
+    for (int32_t i = 0; i < count; ++i) {
+        NVNbufferRange range{};
+        std::memcpy(&range, input.data() + size_t(i) * sizeof range, sizeof range);
+        if constexpr (Uniform) record_ubo(context, stage, first + i, range.address, range.size);
+        else record(context, OP_BIND_SSBO, p_bind_buf{stage, first + i, range.address, range.size});
+    }
+}
+
+void bind_storage_buffer(Ctx *context) {
+    record(context, OP_BIND_SSBO, p_bind_buf{static_cast<int32_t>(context->x[1]),
+                                             static_cast<int32_t>(context->x[2]),
+                                             context->x[3], context->x[4]});
+}
+
+void bind_texture(Ctx *context) {
+    record(context, OP_BIND_TEX1, p_bind_tex1{static_cast<int32_t>(context->x[1]),
+                                              static_cast<int32_t>(context->x[2]),
+                                              context->x[3]});
+}
+
+template<uint32_t Opcode, int32_t SlotBias, bool Deferred> void bind_handle_array(Ctx *context) {
+    const auto stage = static_cast<int32_t>(context->x[1]);
+    const auto first = static_cast<int32_t>(context->x[2]) + SlotBias;
+    const auto count = static_cast<int32_t>(context->x[3]);
+    const auto src = context->x[4];
+    if (count <= 0) return;
+    if (count > 32) throw std::runtime_error("Invalid NVN handle binding count");
+    p_bind_handles payload{};
+    payload.stage = stage;
+    payload.first = first;
+    payload.n = count;
+    payload.defer = Deferred ? 1 : 0;
+    payload.src = Deferred ? src : 0;
+    const size_t bytes = size_t(count) * sizeof(uint64_t);
+    const auto input = horizon(context).arena.readable_prefix(src, bytes);
+    if (input.size() == bytes) std::memcpy(payload.h, input.data(), bytes);
+    else if (!Deferred) throw std::runtime_error("Invalid NVN handle array");
+    record_bytes(context, Opcode, &payload, offsetof(p_bind_handles, h) + bytes);
+}
+
+template<uint32_t Opcode, int32_t SlotBias> void bind_single_handle(Ctx *context) {
+    p_bind_handles payload{};
+    payload.stage = static_cast<int32_t>(context->x[1]);
+    payload.first = static_cast<int32_t>(context->x[2]) + SlotBias;
+    payload.n = 1;
+    payload.h[0] = context->x[3];
+    record_bytes(context, Opcode, &payload, offsetof(p_bind_handles, h) + sizeof(uint64_t));
+}
+
+void update_uniform_buffer(Ctx *context) {
+    const auto buf = context->x[1];
+    const auto off = static_cast<int64_t>(context->x[3]);
+    const auto n = context->x[4];
+    const auto data_addr = context->x[5];
+    if (!n) return;
+    const auto input = horizon(context).arena.readable_prefix(data_addr, n);
+    if (input.size() != n) throw std::runtime_error("Invalid NVN UpdateUniformBuffer data");
+    std::vector<uint8_t> payload(16 + n);
+    const uint64_t dst = buf + static_cast<uint64_t>(off);
+    std::memcpy(payload.data(), &dst, 8);
+    std::memcpy(payload.data() + 8, &n, 8);
+    std::memcpy(payload.data() + 16, input.data(), n);
+    record_bytes(context, OP_UPDATE_UB, payload.data(), payload.size());
+}
+
+// ---------- Draws & Compute ----------
+
 void draw_arrays(Ctx *context) {
     p_draw payload{};
     payload.prim = static_cast<int32_t>(context->x[1]);
     payload.first = static_cast<int32_t>(context->x[2]);
     payload.count = static_cast<int32_t>(context->x[3]);
+    payload.instances = 1;
+    record_bytes(context, OP_DRAW, &payload, offsetof(p_draw, ind));
+}
+
+void draw_arrays_instanced(Ctx *context) {
+    p_draw payload{};
+    payload.prim = static_cast<int32_t>(context->x[1]);
+    payload.first = static_cast<int32_t>(context->x[2]);
+    payload.count = static_cast<int32_t>(context->x[3]);
+    payload.base_instance = static_cast<int32_t>(context->x[4]);
+    payload.instances = static_cast<int32_t>(context->x[5]);
+    record_bytes(context, OP_DRAW, &payload, offsetof(p_draw, ind));
+}
+
+void draw_arrays_indirect(Ctx *context) {
+    p_draw payload{};
+    payload.prim = static_cast<int32_t>(context->x[1]);
+    payload.instances = 1;
+    payload.ind = context->x[2];
     record(context, OP_DRAW, payload);
 }
 
@@ -361,25 +702,274 @@ void draw_elements(Ctx *context) {
     payload.prim = static_cast<int32_t>(context->x[1]);
     payload.itype = static_cast<int32_t>(context->x[2]);
     payload.count = static_cast<int32_t>(context->x[3]);
+    payload.instances = 1;
     payload.ibuf = context->x[4];
+    record_bytes(context, OP_DRAW_IDX, &payload, offsetof(p_draw_idx, ind));
+}
+
+void draw_elements_base_vertex(Ctx *context) {
+    p_draw_idx payload{};
+    payload.prim = static_cast<int32_t>(context->x[1]);
+    payload.itype = static_cast<int32_t>(context->x[2]);
+    payload.count = static_cast<int32_t>(context->x[3]);
+    payload.ibuf = context->x[4];
+    payload.base_vertex = static_cast<int32_t>(context->x[5]);
+    payload.instances = 1;
+    record_bytes(context, OP_DRAW_IDX, &payload, offsetof(p_draw_idx, ind));
+}
+
+void draw_elements_instanced(Ctx *context) {
+    p_draw_idx payload{};
+    payload.prim = static_cast<int32_t>(context->x[1]);
+    payload.itype = static_cast<int32_t>(context->x[2]);
+    payload.count = static_cast<int32_t>(context->x[3]);
+    payload.ibuf = context->x[4];
+    payload.base_vertex = static_cast<int32_t>(context->x[5]);
+    payload.base_instance = static_cast<int32_t>(context->x[6]);
+    payload.instances = static_cast<int32_t>(context->x[7]);
+    record_bytes(context, OP_DRAW_IDX, &payload, offsetof(p_draw_idx, ind));
+}
+
+void draw_elements_indirect(Ctx *context) {
+    p_draw_idx payload{};
+    payload.prim = static_cast<int32_t>(context->x[1]);
+    payload.itype = static_cast<int32_t>(context->x[2]);
+    payload.ibuf = context->x[3];
+    payload.ind = context->x[4];
+    payload.instances = 1;
     record(context, OP_DRAW_IDX, payload);
 }
 
-void set_scissor(Ctx *context) {
-    const p_scissor payload{static_cast<int32_t>(context->x[1]), static_cast<int32_t>(context->x[2]),
-                            static_cast<int32_t>(context->x[3]), static_cast<int32_t>(context->x[4])};
-    record(context, OP_SCISSOR, payload);
+void multi_draw_arrays_indirect_count(Ctx *context) {
+    p_multi_draw payload{};
+    payload.prim = static_cast<int32_t>(context->x[1]);
+    payload.itype = -1;
+    payload.ind = context->x[2];
+    payload.cnt = context->x[3];
+    payload.max = static_cast<int32_t>(context->x[4]);
+    payload.stride = static_cast<int64_t>(context->x[5]);
+    record(context, OP_MULTI_DRAW, payload);
 }
 
-void debug_label(Ctx *) {
-    // Labels do not change the command list.
+void multi_draw_elements_indirect_count(Ctx *context) {
+    p_multi_draw payload{};
+    payload.prim = static_cast<int32_t>(context->x[1]);
+    payload.itype = static_cast<int32_t>(context->x[2]);
+    payload.ibuf = context->x[3];
+    payload.ind = context->x[4];
+    payload.cnt = context->x[5];
+    payload.max = static_cast<int32_t>(context->x[6]);
+    payload.stride = static_cast<int64_t>(context->x[7]);
+    record(context, OP_MULTI_DRAW, payload);
 }
+
+void dispatch_compute(Ctx *context) {
+    p_dispatch payload{};
+    payload.x = static_cast<int32_t>(context->x[1]);
+    payload.y = static_cast<int32_t>(context->x[2]);
+    payload.z = static_cast<int32_t>(context->x[3]);
+    payload.caller = context->x[30];
+    record(context, OP_DISPATCH, payload);
+}
+
+void dispatch_compute_indirect(Ctx *context) {
+    p_dispatch payload{};
+    payload.caller = context->x[30];
+    payload.ind = context->x[1];
+    record(context, OP_DISPATCH, payload);
+}
+
+void draw_texture(Ctx *context) {
+    p_draw_tex payload{};
+    payload.h = context->x[1];
+    payload.d = read_guest<NVNdrawTextureRegion>(context, context->x[2]);
+    payload.s = read_guest<NVNdrawTextureRegion>(context, context->x[3]);
+    record(context, OP_DRAW_TEX, payload);
+}
+
+// ---------- Copies, Clears, Barriers, Events, Sync, Counters ----------
+
+void copy_buffer_to_buffer(Ctx *context) {
+    struct { uint64_t src, dst, size; } payload{context->x[1], context->x[2], context->x[3]};
+    record(context, OP_COPY_B2B, payload);
+}
+
+template<uint32_t Opcode, bool BufferToTexture> void copy_buffer_texture(Ctx *context) {
+    const auto cb = load(context, context->x[0]);
+    const uint64_t buf_addr = BufferToTexture ? context->x[1] : context->x[4];
+    const uint64_t tex_addr = BufferToTexture ? context->x[2] : context->x[1];
+    const uint64_t view_addr = BufferToTexture ? context->x[3] : context->x[2];
+    const uint64_t region_addr = BufferToTexture ? context->x[4] : context->x[3];
+    const int32_t flags = static_cast<int32_t>(context->x[5]);
+
+    constexpr size_t base = (sizeof(p_copy_b2t) + 7) & ~size_t(7);
+    const bool has_strides = cb.copy_row_stride != 0 || cb.copy_image_stride != 0;
+    std::array<uint8_t, base + TexSnapSlot + sizeof(p_copy_strides)> out{};
+    p_copy_b2t payload{};
+    payload.src = buf_addr;
+    payload.tex = reinterpret_cast<const tex_t *>(uintptr_t(1));
+    if (view_addr) {
+        payload.view = read_guest<view_t>(context, view_addr);
+        payload.has_view = 1;
+    }
+    payload.r = read_guest<NVNcopyRegion>(context, region_addr);
+    payload.flags = flags;
+    const auto tex = read_guest<NvnTexture>(context, tex_addr);
+    if (tex.magic != TextureMagic) throw std::runtime_error("Invalid NVN texture in buffer-texture copy");
+    std::memcpy(out.data(), &payload, sizeof payload);
+    std::memcpy(out.data() + base, &tex, sizeof tex);
+    size_t total = base + TexSnapSlot;
+    if (has_strides) {
+        const p_copy_strides cs{cb.copy_row_stride, cb.copy_image_stride};
+        std::memcpy(out.data() + total, &cs, sizeof cs);
+        total += sizeof cs;
+    }
+    record_bytes(context, Opcode, out.data(), total);
+}
+
+void copy_texture_to_texture(Ctx *context) {
+    constexpr size_t base = (sizeof(p_copy_t2t) + 7) & ~size_t(7);
+    std::array<uint8_t, base + 2 * TexSnapSlot> out{};
+    p_copy_t2t payload{};
+    payload.src = reinterpret_cast<const tex_t *>(uintptr_t(1));
+    payload.dst = reinterpret_cast<const tex_t *>(uintptr_t(2));
+    if (context->x[2]) { payload.sv = read_guest<view_t>(context, context->x[2]); payload.has_sv = 1; }
+    payload.sr = read_guest<NVNcopyRegion>(context, context->x[3]);
+    if (context->x[5]) { payload.dv = read_guest<view_t>(context, context->x[5]); payload.has_dv = 1; }
+    payload.dr = read_guest<NVNcopyRegion>(context, context->x[6]);
+    payload.flags = static_cast<int32_t>(context->x[7]);
+    const auto src_tex = read_guest<NvnTexture>(context, context->x[1]);
+    const auto dst_tex = read_guest<NvnTexture>(context, context->x[4]);
+    if (src_tex.magic != TextureMagic || dst_tex.magic != TextureMagic)
+        throw std::runtime_error("Invalid NVN texture in texture-to-texture copy");
+    std::memcpy(out.data(), &payload, sizeof payload);
+    std::memcpy(out.data() + base, &src_tex, sizeof src_tex);
+    std::memcpy(out.data() + base + TexSnapSlot, &dst_tex, sizeof dst_tex);
+    record_bytes(context, OP_COPY_T2T, out.data(), out.size());
+}
+
+void downsample(Ctx *context) {
+    constexpr size_t base = (sizeof(p_copy_t2t) + 7) & ~size_t(7);
+    std::array<uint8_t, base + 2 * TexSnapSlot> out{};
+    const auto src_tex = read_guest<NvnTexture>(context, context->x[1]);
+    const auto dst_tex = read_guest<NvnTexture>(context, context->x[2]);
+    if (src_tex.magic != TextureMagic || dst_tex.magic != TextureMagic)
+        throw std::runtime_error("Invalid NVN texture in downsample");
+    p_copy_t2t payload{};
+    payload.src = reinterpret_cast<const tex_t *>(uintptr_t(1));
+    payload.dst = reinterpret_cast<const tex_t *>(uintptr_t(2));
+    payload.sr = {0, 0, 0, int(src_tex.state.description.width), int(src_tex.state.description.height), 1};
+    payload.dr = {0, 0, 0, int(dst_tex.state.description.width), int(dst_tex.state.description.height), 1};
+    payload.flags = DM_COPY_RESOLVE;
+    std::memcpy(out.data(), &payload, sizeof payload);
+    std::memcpy(out.data() + base, &src_tex, sizeof src_tex);
+    std::memcpy(out.data() + base + TexSnapSlot, &dst_tex, sizeof dst_tex);
+    record_bytes(context, OP_COPY_T2T, out.data(), out.size());
+}
+
+void clear_buffer(Ctx *context) {
+    record(context, OP_CLEAR_BUF, p_clear_buf{context->x[1], context->x[2], static_cast<uint32_t>(context->x[3]), 0});
+}
+
+template<bool IsUint> void clear_texture(Ctx *context) {
+    constexpr size_t base = (sizeof(p_clear_tex) + 7) & ~size_t(7);
+    std::array<uint8_t, base + TexSnapSlot> out{};
+    p_clear_tex payload{};
+    payload.tex = reinterpret_cast<const tex_t *>(uintptr_t(1));
+    if (context->x[2]) { payload.view = read_guest<view_t>(context, context->x[2]); payload.has_view = 1; }
+    payload.is_uint = IsUint ? 1 : 0;
+    payload.r = read_guest<NVNcopyRegion>(context, context->x[3]);
+    const auto color = read_guest<std::array<uint32_t, 4>>(context, context->x[4]);
+    std::memcpy(payload.c.u, color.data(), sizeof payload.c.u);
+    payload.mask = static_cast<int32_t>(context->x[5]);
+    const auto tex = read_guest<NvnTexture>(context, context->x[1]);
+    if (tex.magic != TextureMagic) throw std::runtime_error("Invalid NVN texture in ClearTexture");
+    std::memcpy(out.data(), &payload, sizeof payload);
+    std::memcpy(out.data() + base, &tex, sizeof tex);
+    record_bytes(context, OP_CLEAR_TEX, out.data(), out.size());
+}
+
+void barrier(Ctx *context) {
+    struct { int32_t bits, pad; } payload{static_cast<int32_t>(context->x[1]), 0};
+    record(context, OP_BARRIER, payload);
+}
+
+void fence_sync(Ctx *context) {
+    const uint64_t sync_addr = context->x[1];
+    record(context, OP_FENCE_SYNC, sync_addr);
+}
+
+void wait_sync(Ctx *context) {
+    const uint64_t sync_addr = context->x[1];
+    record(context, OP_WAIT_SYNC, sync_addr);
+}
+
+void signal_event(Ctx *context) {
+    const auto ev = read_guest<GuestEventHeader>(context, context->x[1]);
+    if (ev.magic != EventMagic) throw std::runtime_error("Invalid NVN event in SignalEvent");
+    struct { uint64_t addr; uint32_t mode, value; } payload{
+        ev.value_addr, static_cast<uint32_t>(context->x[2]), static_cast<uint32_t>(context->x[5])};
+    record(context, OP_SIGNAL_EVENT, payload);
+}
+
+void wait_event(Ctx *context) {
+    const auto ev = read_guest<GuestEventHeader>(context, context->x[1]);
+    if (ev.magic != EventMagic) throw std::runtime_error("Invalid NVN event in WaitEvent");
+    struct { uint64_t addr; uint32_t mode, value; } payload{
+        ev.value_addr, static_cast<uint32_t>(context->x[2]), static_cast<uint32_t>(context->x[3])};
+    record(context, OP_WAIT_EVENT, payload);
+}
+
+void reset_counter(Ctx *context) {
+    const uint64_t type = context->x[1];
+    record(context, OP_RESET_COUNTER, type);
+}
+
+void report_counter(Ctx *context) {
+    struct { uint64_t type, addr; } payload{context->x[1], context->x[2]};
+    record(context, OP_REPORT_COUNTER, payload);
+}
+
+void report_value(Ctx *context) {
+    struct { uint64_t type, addr; } payload{uint64_t(0x80000000u) | uint32_t(context->x[1]), context->x[2]};
+    record(context, OP_REPORT_COUNTER, payload);
+}
+
+void bind_tf_buffer(Ctx *context) {
+    record(context, OP_TF_BIND, p_tf_bind{static_cast<int32_t>(context->x[1]), 0, context->x[2], context->x[3]});
+}
+
+void bind_tf_buffers(Ctx *context) {
+    const auto first = static_cast<int32_t>(context->x[1]);
+    const auto count = static_cast<int32_t>(context->x[2]);
+    if (count <= 0 || count > 4) return;
+    const size_t bytes = size_t(count) * sizeof(NVNbufferRange);
+    const auto input = horizon(context).arena.readable_prefix(context->x[3], bytes);
+    if (input.size() != bytes) return;
+    for (int32_t i = 0; i < count; ++i) {
+        NVNbufferRange r{};
+        std::memcpy(&r, input.data() + size_t(i) * sizeof r, sizeof r);
+        record(context, OP_TF_BIND, p_tf_bind{first + i, 0, r.address, r.size});
+    }
+}
+
+template<int32_t What> void tf_state(Ctx *context) {
+    const uint64_t ctl = (What == 0) ? 0 : context->x[1];
+    record(context, OP_TF_STATE, p_tf_state{What, 0, ctl});
+}
+
+void noop_command(Ctx *) {}
 
 struct Entry { std::string_view name; GuestFn function; };
 constexpr Entry Entries[] = {
     {"nvnCommandBufferInitialize", initialize},
     {"nvnCommandBufferFinalize", finalize},
-    {"nvnCommandBufferSetDebugLabel", debug_label},
+    {"nvnCommandBufferSetDebugLabel", noop_command},
+    {"nvnCommandBufferPushDebugGroup", noop_command},
+    {"nvnCommandBufferPushDebugGroupDynamic", noop_command},
+    {"nvnCommandBufferPushDebugGroupStatic", noop_command},
+    {"nvnCommandBufferPopDebugGroup", noop_command},
+    {"nvnCommandBufferPopDebugGroupId", noop_command},
     {"nvnCommandBufferSetMemoryCallback", set_member<&CommandBuffer::callback>},
     {"nvnCommandBufferSetMemoryCallbackData", set_member<&CommandBuffer::callback_data>},
     {"nvnCommandBufferSetCommandMemoryCallbackEnabled", set_member<&CommandBuffer::command_callback_enabled>},
@@ -393,12 +983,49 @@ constexpr Entry Entries[] = {
     {"nvnCommandBufferGetControlMemorySize", get_memory<&CommandBuffer::control_end, &CommandBuffer::control_begin>},
     {"nvnCommandBufferGetControlMemoryUsed", get_memory<&CommandBuffer::control_cursor, &CommandBuffer::control_begin>},
     {"nvnCommandBufferGetControlMemoryFree", get_memory<&CommandBuffer::control_end, &CommandBuffer::control_cursor>},
+    {"nvnCommandBufferSetCopyRowStride", set_member<&CommandBuffer::copy_row_stride>},
+    {"nvnCommandBufferSetCopyImageStride", set_member<&CommandBuffer::copy_image_stride>},
+    {"nvnCommandBufferGetCopyRowStride", get_member<&CommandBuffer::copy_row_stride>},
+    {"nvnCommandBufferGetCopyImageStride", get_member<&CommandBuffer::copy_image_stride>},
     {"nvnCommandBufferBeginRecording", begin},
     {"nvnCommandBufferEndRecording", end},
     {"nvnCommandBufferIsRecording", get_member<&CommandBuffer::recording>},
     {"nvnCommandBufferCallCommands", call_commands},
     {"nvnCommandBufferCopyCommands", copy_commands},
+    {"nvnCommandBufferSetRenderTargets", set_render_targets},
     {"nvnCommandBufferClearColor", clear_color},
+    {"nvnCommandBufferClearColori", clear_color_int},
+    {"nvnCommandBufferClearColorui", clear_color_int},
+    {"nvnCommandBufferClearDepthStencil", clear_depth_stencil},
+    {"nvnCommandBufferSetViewport", set_viewport},
+    {"nvnCommandBufferSetViewports", set_viewports},
+    {"nvnCommandBufferSetViewportSwizzles", set_viewport_swizzles},
+    {"nvnCommandBufferSetScissor", set_scissor},
+    {"nvnCommandBufferSetScissors", set_scissors},
+    {"nvnCommandBufferSetDepthRange", set_depth_range},
+    {"nvnCommandBufferSetDepthRanges", set_depth_ranges},
+    {"nvnCommandBufferSetDepthBounds", noop_command},
+    {"nvnCommandBufferSetDepthClamp", set_depth_clamp},
+    {"nvnCommandBufferSetStencilValueMask", set_stencil<0>},
+    {"nvnCommandBufferSetStencilMask", set_stencil<1>},
+    {"nvnCommandBufferSetStencilRef", set_stencil<2>},
+    {"nvnCommandBufferSetPolygonOffsetClamp", set_polygon_offset_clamp},
+    {"nvnCommandBufferSetBlendColor", set_blend_color},
+    {"nvnCommandBufferSetAlphaRef", set_alpha_ref},
+    {"nvnCommandBufferSetLineWidth", set_line_width},
+    {"nvnCommandBufferSetPointSize", noop_command},
+    {"nvnCommandBufferSetPatchSize", set_patch_size},
+    {"nvnCommandBufferSetRasterizerDiscard", set_rasterizer_discard},
+    {"nvnCommandBufferSetPrimitiveRestart", set_primitive_restart},
+    {"nvnCommandBufferSetRenderEnable", set_render_enable},
+    {"nvnCommandBufferSetRenderEnableConditional", set_render_enable_conditional},
+    {"nvnCommandBufferSetSampleMask", noop_command},
+    {"nvnCommandBufferSetTiledCacheAction", noop_command},
+    {"nvnCommandBufferSetTiledCacheTileSize", noop_command},
+    {"nvnCommandBufferSetConservativeRasterEnable", noop_command},
+    {"nvnCommandBufferSetConservativeRasterDilate", noop_command},
+    {"nvnCommandBufferSetTexturePool", set_descriptor_pool<OP_SET_TEX_POOL>},
+    {"nvnCommandBufferSetSamplerPool", set_descriptor_pool<OP_SET_SAMP_POOL>},
     {"nvnCommandBufferBindProgram", bind_program},
     {"nvnCommandBufferBindBlendState", bind_pipeline_state<blend_st, 0>},
     {"nvnCommandBufferBindColorState", bind_pipeline_state<color_st, 1>},
@@ -410,11 +1037,80 @@ constexpr Entry Entries[] = {
     {"nvnCommandBufferBindVertexStreamState", bind_vertex_state<p_bind_vstream, OP_BIND_VSTREAM>},
     {"nvnCommandBufferBindVertexBuffer", bind_vertex_buffer},
     {"nvnCommandBufferBindVertexBuffers", bind_vertex_buffers},
+    {"nvnCommandBufferBindUniformBuffer", bind_uniform_buffer},
+    {"nvnCommandBufferBindUniformBuffers", bind_buffers_range<true>},
+    {"nvnCommandBufferBindUniformBuffersDeferred", bind_buffers_range<true>},
+    {"nvnCommandBufferBindStorageBuffer", bind_storage_buffer},
+    {"nvnCommandBufferBindStorageBuffers", bind_buffers_range<false>},
+    {"nvnCommandBufferBindStorageBuffersDeferred", bind_buffers_range<false>},
+    {"nvnCommandBufferBindTexture", bind_texture},
+    {"nvnCommandBufferBindTextures", bind_handle_array<OP_BIND_TEX, 0, false>},
+    {"nvnCommandBufferBindTexturesDeferred", bind_handle_array<OP_BIND_TEX, 0, true>},
+    {"nvnCommandBufferBindSeparateTexture", bind_single_handle<OP_BIND_TEX, NVN_SEPTEX_SLOT0>},
+    {"nvnCommandBufferBindSeparateTextures", bind_handle_array<OP_BIND_TEX, NVN_SEPTEX_SLOT0, false>},
+    {"nvnCommandBufferBindSeparateTexturesDeferred", bind_handle_array<OP_BIND_TEX, NVN_SEPTEX_SLOT0, true>},
+    {"nvnCommandBufferBindSeparateSampler", bind_single_handle<OP_BIND_SAMP, 0>},
+    {"nvnCommandBufferBindSeparateSamplers", bind_handle_array<OP_BIND_SAMP, 0, false>},
+    {"nvnCommandBufferBindSeparateSamplersDeferred", bind_handle_array<OP_BIND_SAMP, 0, true>},
+    {"nvnCommandBufferBindImage", bind_single_handle<OP_BIND_IMG, 0>},
+    {"nvnCommandBufferBindImages", bind_handle_array<OP_BIND_IMG, 0, false>},
+    {"nvnCommandBufferBindImagesDeferred", bind_handle_array<OP_BIND_IMG, 0, true>},
+    {"nvnCommandBufferUpdateUniformBuffer", update_uniform_buffer},
     {"nvnCommandBufferDrawArrays", draw_arrays},
+    {"nvnCommandBufferDrawArraysInstanced", draw_arrays_instanced},
+    {"nvnCommandBufferDrawArraysIndirect", draw_arrays_indirect},
     {"nvnCommandBufferDrawElements", draw_elements},
-    {"nvnCommandBufferSetScissor", set_scissor},
+    {"nvnCommandBufferDrawElementsBaseVertex", draw_elements_base_vertex},
+    {"nvnCommandBufferDrawElementsInstanced", draw_elements_instanced},
+    {"nvnCommandBufferDrawElementsIndirect", draw_elements_indirect},
+    {"nvnCommandBufferMultiDrawArraysIndirectCount", multi_draw_arrays_indirect_count},
+    {"nvnCommandBufferMultiDrawElementsIndirectCount", multi_draw_elements_indirect_count},
+    {"nvnCommandBufferDispatchCompute", dispatch_compute},
+    {"nvnCommandBufferDispatchComputeIndirect", dispatch_compute_indirect},
+    {"nvnCommandBufferDrawTexture", draw_texture},
+    {"nvnCommandBufferCopyBufferToBuffer", copy_buffer_to_buffer},
+    {"nvnCommandBufferCopyBufferToTexture", copy_buffer_texture<OP_COPY_B2T, true>},
+    {"nvnCommandBufferCopyTextureToBuffer", copy_buffer_texture<OP_COPY_T2B, false>},
+    {"nvnCommandBufferCopyTextureToTexture", copy_texture_to_texture},
+    {"nvnCommandBufferDownsample", downsample},
+    {"nvnCommandBufferTiledDownsample", downsample},
+    {"nvnCommandBufferClearBuffer", clear_buffer},
+    {"nvnCommandBufferClearTexture", clear_texture<false>},
+    {"nvnCommandBufferClearTexturei", clear_texture<true>},
+    {"nvnCommandBufferClearTextureui", clear_texture<true>},
+    {"nvnCommandBufferBarrier", barrier},
+    {"nvnCommandBufferFenceSync", fence_sync},
+    {"nvnCommandBufferWaitSync", wait_sync},
+    {"nvnCommandBufferSignalEvent", signal_event},
+    {"nvnCommandBufferWaitEvent", wait_event},
+    {"nvnCommandBufferResetCounter", reset_counter},
+    {"nvnCommandBufferReportCounter", report_counter},
+    {"nvnCommandBufferReportValue", report_value},
+    {"nvnCommandBufferBindTransformFeedbackBuffer", bind_tf_buffer},
+    {"nvnCommandBufferBindTransformFeedbackBuffers", bind_tf_buffers},
+    {"nvnCommandBufferBeginTransformFeedback", tf_state<0>},
+    {"nvnCommandBufferEndTransformFeedback", tf_state<1>},
+    {"nvnCommandBufferPauseTransformFeedback", tf_state<2>},
+    {"nvnCommandBufferResumeTransformFeedback", tf_state<3>},
 };
 } // namespace
+
+size_t nvn_linearize_command_handles(Ctx *context, uint64_t handles_addr, int32_t count,
+                                     std::vector<uint8_t> &out_stream, size_t &out_ctl_bytes) {
+    out_ctl_bytes = 0;
+    size_t cmd_bytes = 0;
+    visit_handles(context, handles_addr, count, [&](uint64_t, std::span<const uint8_t> bytes) {
+        const size_t start = out_stream.size();
+        out_stream.resize(start + bytes.size());
+        std::memcpy(out_stream.data() + start, bytes.data(), bytes.size());
+        cmd_bytes += bytes.size();
+    }, &out_ctl_bytes);
+    const op_hdr end_hdr{OP_END, sizeof(op_hdr)};
+    const size_t end_pos = out_stream.size();
+    out_stream.resize(end_pos + sizeof end_hdr);
+    std::memcpy(out_stream.data() + end_pos, &end_hdr, sizeof end_hdr);
+    return cmd_bytes;
+}
 
 GuestFn nvn_command_override(std::string_view name) {
     if (!name.starts_with("nvnCommandBuffer")) return nullptr;

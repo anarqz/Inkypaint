@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "audio_service.h"
 #include "guest_arena.h"
 #include "guest_runtime.h"
 #include "horizon_ipc.h"
 #include "horizon_threads.h"
+#include "nvn_backend.h"
 #include "nvn_sampler.h"
 #include "nvn_texture.h"
 #include "nvn_virtual_memory.h"
@@ -22,6 +24,7 @@ namespace pc_aot {
 struct HorizonBoot {
     GuestArena &arena;
     RomFsService romfs;
+    AudioService audio;
     HorizonIpc ipc;
     uint64_t app_pool = 0xcd500000;
     uint64_t initial_memory = 0x4000000;
@@ -37,10 +40,16 @@ struct HorizonBoot {
     std::optional<GraphicsPool> graphics_pool;
     SamplerDescriptors sampler_descriptors;
     TextureDescriptors texture_descriptors;
+    std::unordered_map<uint64_t, NvnProgramInfo> programs;
     std::atomic_uint64_t next_texture_serial{1};
+    std::atomic_uint64_t next_program_serial{1};
+    std::atomic_uint64_t next_fence_ticket{1};
+    NvnGpuBackend *gpu_backend = nullptr;
     NvnVirtualMemory virtual_memory;
     std::atomic_uint32_t hid_styles{UINT32_MAX};
     std::atomic_int64_t hid_sampling{1 << 16};
+    std::atomic_uint64_t hid_buttons{0};
+    std::atomic_int32_t hid_lx{0}, hid_ly{0}, hid_rx{0}, hid_ry{0};
     uint64_t next_account_token = 0x5553455200000000;
     std::unordered_set<uint64_t> open_account_sessions;
     uint32_t nvn_api_major = 55;

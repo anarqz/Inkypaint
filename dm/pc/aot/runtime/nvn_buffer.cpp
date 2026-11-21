@@ -77,9 +77,15 @@ template<bool BufferObject, std::memory_order Order> void cache_mapped_range(Ctx
     const auto pool = read_guest<Pool>(context, address);
     if (pool.magic != PoolMagic || offset > pool.size || size > pool.size - offset)
         throw std::runtime_error("NVN cache operation is outside its pool");
-    // CPU-side records share the arena backing. Vulkan submissions will
-    // still need their own mapped-range and texture upload synchronization.
+    // CPU-side records share the arena backing; notify the Vulkan backend so
+    // persistent/staged GPU buffers synchronize dirty mapped ranges.
     std::atomic_thread_fence(Order);
+    if (auto *backend = horizon(context).gpu_backend; backend && size) {
+        if constexpr (Order == std::memory_order_release)
+            backend->on_memory_pool_flush(pool.storage + offset, size);
+        else
+            backend->on_memory_pool_invalidate(pool.storage + offset, size);
+    }
 }
 
 void debug_label(Ctx *) {}

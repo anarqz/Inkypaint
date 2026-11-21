@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+#include <vulkan/vulkan.h>
+
+namespace nvk {
+
+enum class BindingKind : uint8_t {
+    Auto = 0,          // Pure SPIR-V reflection fallback (slot == binding)
+    CbufGame,          // NVN uniform buffer slot (c[3 + slot])
+    CbufDriver0,       // NVN driver c[0] table (SSBOs, dispatch dims, base instance)
+    CbufDriver1,       // Shader's own c[1] constant segment
+    CbufDriver2,       // NVN driver c[2] handle table (textures, samplers, images)
+    CbufSupport,       // Ryujinx translator support buffer
+    SbufSlot,          // NVN storage buffer slot
+    SbufCsUbo,         // Compute shader UBO slot read via c[0] DMSH_C0_CS_UBO as storage buffer
+    SbufBindlessUbo,   // Bindless SSBO address at byte_offset inside UBO ubo_slot
+    TextureCombined,   // Combined texture+sampler handle at NVN texture slot
+    TextureSeparate,   // Separate texture + separate sampler slots
+    TextureBindless,   // Bindless handle(s) in UBO slot at byte_offset (+ optional sampler UBO/c2)
+    ImageSlot,         // NVN storage image slot
+    ImageBindless,     // Bindless storage image handle in UBO slot at byte_offset
+};
+
+struct ReflectedBinding {
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    uint32_t count = 1;
+    VkShaderStageFlags stages = 0;
+
+    // Extended semantics parsed from dmsh_xlate's <key>.res.json
+    BindingKind kind = BindingKind::Auto;
+    int32_t slot = 0;           // Game UBO/SSBO/texture/image slot (or UBO slot for bindless)
+    int32_t sampler_slot = -1;  // Separate sampler slot (or constant sampler ID when handle_type==3)
+    int32_t sampler_cbuf = -1;  // Cbuf slot holding separate sampler word (2 = c2, >=3 = UBO)
+    uint32_t byte_offset = 0;   // Byte offset inside c[slot] for bindless handles/SSBOs
+    uint32_t sampler_offset = 0;// Byte offset inside sampler_cbuf
+    uint8_t handle_type = 0;    // Ryujinx TextureHandleType (0..4)
+};
+
+struct CompiledShader {
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
+    std::vector<ReflectedBinding> bindings;
+    std::vector<uint8_t> c1_bytes;
+    VkBuffer c1_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory c1_memory = VK_NULL_HANDLE;
+};
+
+struct ProgramLayout {
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    std::vector<ReflectedBinding> bindings; // set 0 bindings sorted by binding index
+};
+
+// Reflect descriptor bindings directly from SPIR-V words (no external library needed).
+std::vector<ReflectedBinding> reflect_spirv_bindings(std::span<const uint32_t> words,
+                                                     VkShaderStageFlagBits stage);
+
+// Annotate reflected SPIR-V bindings with dmsh_xlate's <key>.res.json metadata.
+void apply_res_json(std::string_view json, VkShaderStageFlagBits stage,
+                    std::vector<ReflectedBinding> &bindings);
+
+class ShaderLibrary {
+public:
+    ShaderLibrary() = default;
+    ~ShaderLibrary();
+
+    ShaderLibrary(const ShaderLibrary &) = delete;
+    ShaderLibrary &operator=(const ShaderLibrary &) = delete;
+
+    void init(VkPhysicalDevice gpu, VkDevice device, const std::filesystem::path &shader_dir = {},
+              const std::filesystem::path &pipeline_cache_path = {});
+    void destroy(bool device_lost = false);
+
+    // Register a SPIR-V shader directly in memory (with optional .res.json and c1 bytes).
+    const CompiledShader *register_spirv(const std::string &hex_key,
+                                         VkShaderStageFlagBits stage,
+                                         std::span<const uint32_t> words,
+                                         std::string_view res_json = {},
+                                         std::span<const uint8_t> c1_bytes = {});
+
+    // Resolve a shader by its 16-char lowercase hex key (memory registry or shader_dir/<key>.spv).
+    const CompiledShader *find_or_load(const std::string &hex_key, VkShaderStageFlagBits stage);
+
+    // Build or retrieve a cached VkDescriptorSetLayout + VkPipelineLayout for a stage set.
+    const ProgramLayout &layout_for(std::span<const CompiledShader *const> shaders);
+
+    VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
+    void save_pipeline_cache(bool device_lost) const;
+
+private:
+    uint32_t find_host_mem_type(uint32_t bits) const;
+
+    VkPhysicalDevice gpu_ = VK_NULL_HANDLE;
+    VkDevice device_ = VK_NULL_HANDLE;
+    std::filesystem::path shader_dir_;
+    std::filesystem::path cache_path_;
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    std::unordered_map<std::string, CompiledShader> shaders_;
+    std::unordered_map<uint64_t, ProgramLayout> layouts_;
+};
+
+} // namespace nvk

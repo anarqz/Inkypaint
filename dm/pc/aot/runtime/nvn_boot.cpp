@@ -133,11 +133,15 @@ void initialize_pool(Ctx *context) {
         return;
     }
     write_guest(context, address, Pool{PoolMagic, builder.flags, storage, builder.size});
+    if (auto *backend = state.gpu_backend)
+        backend->on_memory_pool_init(address, storage, builder.size, builder.flags);
     context->x[0] = 1;
 }
 
 void finalize_pool(Ctx *context) {
-    horizon(context).virtual_memory.release(context->x[0]);
+    auto &state = horizon(context);
+    if (auto *backend = state.gpu_backend) backend->on_memory_pool_finalize(context->x[0]);
+    state.virtual_memory.release(context->x[0]);
     write_guest(context, context->x[0], Pool{});
 }
 
@@ -295,6 +299,8 @@ template<size_t Index> GuestFn entry_point() {
     if (const auto pipeline = nvn_pipeline_override(name)) return pipeline;
     if (const auto vertex = nvn_vertex_override(name)) return vertex;
     if (const auto buffer = nvn_buffer_override(name)) return buffer;
+    if (const auto program = nvn_program_override(name)) return program;
+    if (const auto event = nvn_event_override(name)) return event;
     return unavailable<Index>;
 }
 
