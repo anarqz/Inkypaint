@@ -18,6 +18,7 @@
 #include "nx/hle/services/network/network.h"
 #include "nx/hle/hle.h"
 #include "common/network/cacert.h"
+#include "common/platform/file.h"
 #include "common/third_party/cjson/cJSON.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/users.h"
@@ -879,7 +880,7 @@ int grid0_bcat_sync(const char* only_directory) {
                          (unsigned long long)g_hle.kernel.title_id, dn, fn);
                 api("GET", path, NULL, &response);
                 if (response.status == 200 && bcat_hash(response.body, response.size, hash) &&
-                    !snx_write_file(temporary, response.body, response.size) && !rename(temporary, local))
+                    !snx_write_file(temporary, response.body, response.size) && !plat_replace_file(temporary, local))
                     downloaded++;
                 else {
                     failed++;
