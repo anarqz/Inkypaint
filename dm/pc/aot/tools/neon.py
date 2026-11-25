@@ -46,6 +46,32 @@ def decode_simd(w):
     """Decode an instruction from the 'data processing - SIMD and FP' group that a64.fp_simd did not handle."""
     if bits(w, 31, 31):
         raise Unsupported("simd-reserved")
+    # ARMv8-A Cryptographic Extension (AES, SHA-1, SHA-256) and 64-bit PMULL/PMULL2.
+    if (w & 0xfffffc00) in (0x4e284800, 0x4e285800, 0x4e286800, 0x4e287800,
+                            0x5e280800, 0x5e281800, 0x5e282800):
+        rd, rn = bits(w, 4, 0), bits(w, 9, 5)
+        op = w & 0xfffffc00
+        if op == 0x4e284800: return Insn(code=[f"{V(rd)} = vaese({V(rd)}, {V(rn)});"])
+        if op == 0x4e285800: return Insn(code=[f"{V(rd)} = vaesd({V(rd)}, {V(rn)});"])
+        if op == 0x4e286800: return Insn(code=[f"{V(rd)} = vaesmc({V(rn)});"])
+        if op == 0x4e287800: return Insn(code=[f"{V(rd)} = vaesimc({V(rn)});"])
+        if op == 0x5e280800: return Insn(code=[f"{V(rd)} = vsha1h({V(rn)});"])
+        if op == 0x5e281800: return Insn(code=[f"{V(rd)} = vsha1su1({V(rd)}, {V(rn)});"])
+        if op == 0x5e282800: return Insn(code=[f"{V(rd)} = vsha256su0({V(rd)}, {V(rn)});"])
+    if (w & 0xffe08c00) == 0x5e000000:
+        op = bits(w, 14, 12)
+        rm, rn, rd = bits(w, 20, 16), bits(w, 9, 5), bits(w, 4, 0)
+        if op == 0: return Insn(code=[f"{V(rd)} = vsha1_op<0>({V(rd)}, {V(rn)}, {V(rm)});"])
+        if op == 1: return Insn(code=[f"{V(rd)} = vsha1_op<1>({V(rd)}, {V(rn)}, {V(rm)});"])
+        if op == 2: return Insn(code=[f"{V(rd)} = vsha1_op<2>({V(rd)}, {V(rn)}, {V(rm)});"])
+        if op == 3: return Insn(code=[f"{V(rd)} = vsha1su0({V(rd)}, {V(rn)}, {V(rm)});"])
+        if op == 4: return Insn(code=[f"{V(rd)} = vsha256h_op<false>({V(rd)}, {V(rn)}, {V(rm)});"])
+        if op == 5: return Insn(code=[f"{V(rd)} = vsha256h_op<true>({V(rd)}, {V(rn)}, {V(rm)});"])
+        if op == 6: return Insn(code=[f"{V(rd)} = vsha256su1({V(rd)}, {V(rn)}, {V(rm)});"])
+    if (w & 0xbfe0fc00) == 0x0ee0e000:
+        q = bits(w, 30, 30)
+        rm, rn, rd = bits(w, 20, 16), bits(w, 9, 5), bits(w, 4, 0)
+        return Insn(code=[f"{V(rd)} = vpmull64({V(rn)}, {V(rm)}, {q}u);"])
     scalar = bits(w, 28, 28)
     if not scalar:
         if bits(w, 28, 24) == 0b01110:

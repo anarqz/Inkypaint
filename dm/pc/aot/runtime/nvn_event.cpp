@@ -44,6 +44,12 @@ void builder_get_offset(Ctx *context) {
     context->x[0] = static_cast<uint64_t>(read_guest<EventBuilder>(context, context->x[0]).offset);
 }
 
+void builder_get_storage(Ctx *context) {
+    const auto b = read_guest<EventBuilder>(context, context->x[0]);
+    if (context->x[1]) write_guest(context, context->x[1], b.offset);
+    context->x[0] = b.pool;
+}
+
 void initialize(Ctx *context) {
     const auto builder = read_guest<EventBuilder>(context, context->x[1]);
     if (!builder.pool || builder.offset < 0) {
@@ -116,6 +122,7 @@ constexpr Entry Entries[] = {
     {"nvnEventBuilderSetStorage", builder_set_storage},
     {"nvnEventBuilderGetMemoryPool", builder_get_pool},
     {"nvnEventBuilderGetMemoryOffset", builder_get_offset},
+    {"nvnEventBuilderGetStorage", builder_get_storage},
     {"nvnEventInitialize", initialize},
     {"nvnEventFinalize", finalize},
     {"nvnEventGetValue", get_value},

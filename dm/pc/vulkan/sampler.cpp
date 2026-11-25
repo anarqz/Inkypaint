@@ -86,8 +86,9 @@ VkSampler SamplerCache::get(const pc_aot::SamplerState &state) {
     info.maxAnisotropy = info.anisotropyEnable ? aniso : 1.0f;
     info.compareEnable = state.compare_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE ? VK_TRUE : VK_FALSE;
     info.compareOp = compare_op(state.compare_func);
-    info.minLod = state.min_lod;
-    info.maxLod = std::max(state.min_lod, state.max_lod);
+    const bool no_mips = (state.min_filter == NVN_MIN_FILTER_NEAREST || state.min_filter == NVN_MIN_FILTER_LINEAR);
+    info.minLod = no_mips ? 0.0f : state.min_lod;
+    info.maxLod = no_mips ? 0.0f : std::max(state.min_lod, state.max_lod);
     info.borderColor = border_color(state.border);
 
     VkSampler sampler = VK_NULL_HANDLE;

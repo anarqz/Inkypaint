@@ -104,10 +104,10 @@ VkCullModeFlags cull_mode(uint32_t face) {
 }
 
 VkFrontFace front_face(uint32_t front, bool y_flip) {
-    const bool cw = (front == NVN_FRONT_FACE_CW);
-    // Negative-height Vulkan 1.1 viewport flips Y, which preserves handedness
-    // relative to NVN lower-left origin, whereas non-flipped upper-left reverses it.
-    return (cw ^ y_flip) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    (void)y_flip;
+    // Both LOWER_LEFT and UPPER_LEFT use a negative-height Vulkan viewport so NVN clip +Y
+    // always maps up and screen-space polygon winding matches NVN directly.
+    return (front == NVN_FRONT_FACE_CW) ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
 }
 
 VkPolygonMode polygon_mode(uint32_t mode) {
@@ -141,6 +141,7 @@ const char *create_graphics_pipeline(
     bool supports_logic_op,
     bool supports_depth_clamp,
     bool supports_fill_non_solid,
+    bool supports_depth_clip_control,
     VkPipeline *out_pipeline) {
     if (!gpu || !device || !render_pass || !layout || !stages || !stage_count || !out_pipeline)
         return "Missing Vulkan graphics pipeline inputs";
@@ -168,6 +169,16 @@ const char *create_graphics_pipeline(
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = 1;
     viewport.scissorCount = 1;
+#ifdef VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME
+    VkPipelineViewportDepthClipControlCreateInfoEXT depth_clip{
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
+    if (supports_depth_clip_control && key.depth_minus_one) {
+        depth_clip.negativeOneToOne = VK_TRUE;
+        viewport.pNext = &depth_clip;
+    }
+#else
+    (void)supports_depth_clip_control;
+#endif
 
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.depthClampEnable = (key.depth_clamp && supports_depth_clamp) ? VK_TRUE : VK_FALSE;
@@ -180,7 +191,8 @@ const char *create_graphics_pipeline(
     raster.lineWidth = 1.0f;
 
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = key.multisample.enable ? sample_count(key.multisample.samples) : VK_SAMPLE_COUNT_1_BIT;
+    const uint32_t rp_s = key.rp_samples ? key.rp_samples : 1u;
+    ms.rasterizationSamples = sample_count(rp_s);
     ms.alphaToCoverageEnable = key.multisample.a2c ? VK_TRUE : VK_FALSE;
 
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -213,7 +225,9 @@ const char *create_graphics_pipeline(
         att.srcAlphaBlendFactor = blend_factor(b.src_a);
         att.dstAlphaBlendFactor = blend_factor(b.dst_a);
         att.alphaBlendOp = blend_op(b.eq_a);
-        const uint32_t m = (key.channels.mask >> (4 * i)) & 0xfu;
+        uint32_t m = (key.channels.mask >> (4 * i)) & 0xfu;
+        if (key.frag_out_map != 0)
+            m &= (key.frag_out_map >> (4 * i)) & 0xfu;
         att.colorWriteMask =
             ((m & 1u) ? VK_COLOR_COMPONENT_R_BIT : 0u) |
             ((m & 2u) ? VK_COLOR_COMPONENT_G_BIT : 0u) |

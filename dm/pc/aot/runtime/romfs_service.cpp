@@ -5,7 +5,9 @@
 #define DM_ROMFS_INDEX_ONLY
 #include "../../../host/romfs_image.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -18,7 +20,18 @@ namespace {
 constexpr uint64_t InvalidAddress = 0xcc01;
 constexpr uint64_t InvalidHandle = 0xe401;
 constexpr uint64_t PathNotFound = 0x202;
+constexpr uint64_t PathAlreadyExists = 0x402;
 constexpr uint64_t FsFailure = 0x2a2;
+constexpr uint64_t TargetNotFound = 0x7d402;
+
+struct GuestDirectoryEntry {
+    char name[0x301];
+    uint8_t pad0[3];
+    int8_t type; // 0 = dir, 1 = file
+    uint8_t pad1[3];
+    int64_t size;
+};
+static_assert(sizeof(GuestDirectoryEntry) == 0x310);
 
 int read_at(void *context, void *buffer, size_t size, uint64_t offset) {
     auto &file = *static_cast<std::ifstream *>(context);
@@ -43,7 +56,7 @@ std::optional<std::string_view> guest_string(Ctx *context, uint64_t address, siz
 }
 
 template<class T>
-uint64_t write_guest(Ctx *context, uint64_t address, T value) {
+uint64_t write_guest_val(Ctx *context, uint64_t address, T value) {
     auto output = arena(context).writable(address, sizeof value);
     if (output.empty()) return InvalidAddress;
     std::memcpy(output.data(), &value, sizeof value);
@@ -68,7 +81,7 @@ std::optional<std::string> normalize_path(std::string_view rest) {
     }
     return path;
 }
-}
+} // namespace
 
 struct RomFsService::Image {
     std::ifstream file;
@@ -97,10 +110,35 @@ struct RomFsService::Image {
 
 RomFsService::RomFsService() = default;
 RomFsService::~RomFsService() = default;
+
 void RomFsService::set_image(std::filesystem::path path) {
     std::lock_guard lock(mutex_);
     if (image_) throw std::logic_error("RomFS is already mounted");
     path_ = std::move(path);
+}
+
+void RomFsService::set_save_dir(std::filesystem::path path) {
+    std::lock_guard lock(mutex_);
+    save_dir_ = std::move(path);
+}
+
+std::filesystem::path RomFsService::default_save_root() const {
+    if (!save_dir_.empty()) return save_dir_;
+    if (const char *env = std::getenv("DM_SAVE"); env && *env) return std::filesystem::path(env);
+    if (const char *env = std::getenv("DM_SAVE_DIR"); env && *env) return std::filesystem::path(env);
+    return std::filesystem::temp_directory_path() / "inkypaint-pc-save";
+}
+
+std::filesystem::path RomFsService::resolve_host(std::string_view path, bool *read_only) const {
+    const auto colon = path.find(':');
+    if (colon == path.npos) return {};
+    const auto it = host_mounts_.find(std::string(path.substr(0, colon)));
+    if (it == host_mounts_.end()) return {};
+    const auto normalized = normalize_path(path.substr(colon + 1));
+    if (!normalized) return {};
+    if (read_only) *read_only = it->second.read_only;
+    if (normalized->empty()) return it->second.root;
+    return it->second.root / normalized->substr(1);
 }
 
 RomFsService &RomFsService::from(Ctx *context) {
@@ -112,22 +150,51 @@ GuestFn RomFsService::override_for(std::string_view name) {
         {"_ZN2nn2fs22QueryMountRomCacheSizeEPm", query_cache},
         {"_ZN2nn2fs8MountRomEPKcPvm", mount},
         {"_ZN2nn2fs8MountRomEPKc", mount},
+        {"_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", mount_save},
+        {"_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE", mount_save_ro},
+        {"_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE", is_save_existing},
+        {"_ZN2nn2fs17MountCacheStorageEPKc", mount_cache},
+        {"_ZN2nn2fs17MountAddOnContentEPKciPvm", mount_aoc},
+        {"_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", query_aoc_cache},
+        {"_ZN2nn2fs7UnmountEPKc", unmount},
+        {"_ZN2nn2fs9IsMountedEPKc", is_mounted},
+        {"_ZN2nn2fs6CommitEPKc", commit},
         {"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", open},
         {"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", read},
         {"_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE", read},
         {"_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", read_exact},
         {"_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE", read_exact},
+        {"_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", write},
+        {"_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvm", write},
+        {"_ZN2nn2fs9FlushFileENS0_10FileHandleE", flush},
         {"_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", size},
+        {"_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", set_size},
+        {"_ZN2nn2fs10CreateFileEPKcl", create_file},
+        {"_ZN2nn2fs10DeleteFileEPKc", delete_file},
+        {"_ZN2nn2fs15CreateDirectoryEPKc", create_dir},
+        {"_ZN2nn2fs26DeleteDirectoryRecursivelyEPKc", delete_dir_rec},
+        {"_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", open_dir},
+        {"_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", read_dir},
+        {"_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", dir_count},
+        {"_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", close_dir},
         {"_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", entry_type},
         {"_ZN2nn2fs9CloseFileENS0_10FileHandleE", close},
+        {"_ZN2nn2fs25EnableGlobalFileDataCacheEPvm", noop},
+        {"_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", noop},
     };
     for (const auto &override : overrides)
         if (override.name == name) return override.function;
     return nullptr;
 }
 
+void RomFsService::noop(Ctx *) {}
+
 void RomFsService::query_cache(Ctx *context) {
-    context->x[0] = write_guest(context, context->x[0], uint64_t(0x1000));
+    context->x[0] = write_guest_val(context, context->x[0], uint64_t(0x1000));
+}
+
+void RomFsService::query_aoc_cache(Ctx *context) {
+    context->x[0] = write_guest_val(context, context->x[0], uint64_t(0x1000));
 }
 
 void RomFsService::mount(Ctx *context) {
@@ -146,14 +213,113 @@ void RomFsService::mount(Ctx *context) {
     context->x[0] = 0;
 }
 
-void RomFsService::open(Ctx *context) {
-    const auto path = guest_string(context, context->x[1], 0x301);
+void RomFsService::mount_save(Ctx *context) {
+    const auto name = guest_string(context, context->x[0], 32);
+    if (!name || name->empty()) { context->x[0] = FsFailure; return; }
     auto &service = from(context);
     std::lock_guard lock(service.mutex_);
-    auto *image = service.image_.get();
+    const auto root = service.default_save_root() / "save";
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    service.host_mounts_.insert_or_assign(std::string(*name), HostMount{root, false});
+    std::cerr << "Mounted PC SaveData '" << *name << "' at " << root << '\n';
+    context->x[0] = 0;
+}
+
+void RomFsService::mount_save_ro(Ctx *context) {
+    const auto name = guest_string(context, context->x[0], 32);
+    const uint64_t app_id = context->x[1];
+    auto &host = *static_cast<HorizonBoot *>(context->rt);
+    if (!name || name->empty()) { context->x[0] = FsFailure; return; }
+    if (host.program_id && app_id != host.program_id) {
+        context->x[0] = TargetNotFound;
+        return;
+    }
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    const auto root = service.default_save_root() / "save";
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    service.host_mounts_.insert_or_assign(std::string(*name), HostMount{root, true});
+    context->x[0] = 0;
+}
+
+void RomFsService::is_save_existing(Ctx *context) {
+    const uint64_t app_id = context->x[0];
+    auto &host = *static_cast<HorizonBoot *>(context->rt);
+    context->x[0] = (!host.program_id || app_id == host.program_id) ? 1u : 0u;
+}
+
+void RomFsService::mount_cache(Ctx *context) {
+    const auto name = guest_string(context, context->x[0], 32);
+    if (!name || name->empty()) { context->x[0] = FsFailure; return; }
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    const auto root = service.default_save_root() / "cache";
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    service.host_mounts_.insert_or_assign(std::string(*name), HostMount{root, false});
+    context->x[0] = 0;
+}
+
+void RomFsService::mount_aoc(Ctx *context) {
+    context->x[0] = TargetNotFound;
+}
+
+void RomFsService::unmount(Ctx *context) {
+    const auto name = guest_string(context, context->x[0], 32);
+    if (!name) { context->x[0] = InvalidAddress; return; }
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    service.host_mounts_.erase(std::string(*name));
+    if (service.image_) service.image_->mounts.erase(std::string(*name));
+    context->x[0] = 0;
+}
+
+void RomFsService::is_mounted(Ctx *context) {
+    const auto name = guest_string(context, context->x[0], 32);
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    bool found = false;
+    if (name) {
+        found = service.host_mounts_.count(std::string(*name)) != 0 ||
+                (service.image_ && service.image_->mounts.count(std::string(*name)) != 0);
+    }
+    context->x[0] = found ? 1u : 0u;
+}
+
+void RomFsService::commit(Ctx *context) {
+    context->x[0] = 0;
+}
+
+void RomFsService::open(Ctx *context) {
+    const auto path = guest_string(context, context->x[1], 0x301);
+    const uint32_t mode = static_cast<uint32_t>(context->x[2]);
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
     if (!path) { context->x[0] = InvalidAddress; return; }
+
+    bool ro = false;
+    const auto host_path = service.resolve_host(*path, &ro);
+    if (!host_path.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(host_path, ec)) {
+            context->x[0] = PathNotFound;
+            return;
+        }
+        const uint64_t handle = service.next_host_handle_;
+        auto out = arena(context).writable(context->x[0], sizeof handle);
+        if (out.empty()) { context->x[0] = InvalidAddress; return; }
+        service.host_files_.emplace(handle, HostFile{host_path, mode, ro});
+        service.next_host_handle_ += 16;
+        std::memcpy(out.data(), &handle, sizeof handle);
+        context->x[0] = 0;
+        return;
+    }
+
+    auto *image = service.image_.get();
     if (!image) { context->x[0] = PathNotFound; return; }
-    if (static_cast<uint32_t>(context->x[2]) != 1) { context->x[0] = FsFailure; return; }
+    if (mode != 1) { context->x[0] = FsFailure; return; }
     const auto entry = image->find(*path);
     if (entry < 0 || !image->index->e[entry].type) { context->x[0] = PathNotFound; return; }
     const auto handle = image->next_handle;
@@ -173,6 +339,33 @@ void RomFsService::read_file(Ctx *context, bool exact) {
     const auto *args = context->x + (exact ? 0 : 1);
     auto &service = from(context);
     std::lock_guard lock(service.mutex_);
+
+    if (const auto hf = service.host_files_.find(args[0]); hf != service.host_files_.end()) {
+        const auto offset = args[1], requested = args[3];
+        if (offset > INT64_MAX) { context->x[0] = FsFailure; return; }
+        std::ifstream f(hf->second.path, std::ios::binary | std::ios::ate);
+        if (!f) { context->x[0] = FsFailure; return; }
+        const uint64_t fsize = static_cast<uint64_t>(std::max<std::streamoff>(0, f.tellg()));
+        const uint64_t available = offset < fsize ? fsize - offset : 0;
+        const uint64_t count = std::min(requested, available);
+        auto output_size = exact ? std::span<uint8_t>{} : arena(context).writable(context->x[0], sizeof count);
+        auto output = arena(context).writable(args[2], count);
+        if ((!exact && output_size.empty()) || (count && output.size() != count)) {
+            context->x[0] = InvalidAddress;
+            return;
+        }
+        if (count) {
+            f.seekg(static_cast<std::streamoff>(offset));
+            if (!f.read(reinterpret_cast<char *>(output.data()), static_cast<std::streamsize>(count))) {
+                context->x[0] = FsFailure;
+                return;
+            }
+        }
+        if (!exact) std::memcpy(output_size.data(), &count, sizeof count);
+        context->x[0] = exact && count != requested ? FsFailure : 0;
+        return;
+    }
+
     auto *image = service.image_.get();
     if (!image) { context->x[0] = InvalidHandle; return; }
     const auto file = image->files.find(args[0]);
@@ -198,31 +391,239 @@ void RomFsService::read_file(Ctx *context, bool exact) {
     context->x[0] = exact && count != requested ? FsFailure : 0;
 }
 
+void RomFsService::write(Ctx *context) {
+    const uint64_t handle = context->x[0];
+    const uint64_t offset = context->x[1];
+    const uint64_t buf_addr = context->x[2];
+    const uint64_t count = context->x[3];
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    const auto hf = service.host_files_.find(handle);
+    if (hf == service.host_files_.end() || hf->second.read_only) {
+        context->x[0] = FsFailure;
+        return;
+    }
+    const auto bytes = arena(context).readable_prefix(buf_addr, count);
+    if (bytes.size() != count) { context->x[0] = InvalidAddress; return; }
+    std::fstream f(hf->second.path, std::ios::binary | std::ios::in | std::ios::out);
+    if (!f) { context->x[0] = FsFailure; return; }
+    f.seekp(static_cast<std::streamoff>(offset));
+    if (count) f.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(count));
+    f.flush();
+    context->x[0] = f.good() ? 0 : FsFailure;
+}
+
+void RomFsService::flush(Ctx *context) {
+    context->x[0] = 0;
+}
+
 void RomFsService::size(Ctx *context) {
     auto &service = from(context);
     std::lock_guard lock(service.mutex_);
+    if (const auto hf = service.host_files_.find(context->x[1]); hf != service.host_files_.end()) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(hf->second.path, ec);
+        context->x[0] = ec ? FsFailure : write_guest_val(context, context->x[0], static_cast<int64_t>(sz));
+        return;
+    }
     auto *image = service.image_.get();
     if (!image) { context->x[0] = InvalidHandle; return; }
     const auto file = image->files.find(context->x[1]);
     context->x[0] = file == image->files.end() ? InvalidHandle :
-                    write_guest(context, context->x[0], image->index->e[file->second].b);
+                    write_guest_val(context, context->x[0], image->index->e[file->second].b);
+}
+
+void RomFsService::set_size(Ctx *context) {
+    const uint64_t handle = context->x[0];
+    const int64_t new_size = static_cast<int64_t>(context->x[1]);
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    const auto hf = service.host_files_.find(handle);
+    if (hf == service.host_files_.end() || hf->second.read_only || new_size < 0) {
+        context->x[0] = FsFailure;
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::resize_file(hf->second.path, static_cast<uintmax_t>(new_size), ec);
+    context->x[0] = ec ? FsFailure : 0;
+}
+
+void RomFsService::create_file(Ctx *context) {
+    const auto path = guest_string(context, context->x[0], 0x301);
+    const int64_t sz = static_cast<int64_t>(context->x[1]);
+    if (!path || sz < 0) { context->x[0] = FsFailure; return; }
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    bool ro = false;
+    const auto host_path = service.resolve_host(*path, &ro);
+    if (host_path.empty() || ro) { context->x[0] = FsFailure; return; }
+    std::error_code ec;
+    if (std::filesystem::exists(host_path, ec)) { context->x[0] = PathAlreadyExists; return; }
+    std::filesystem::create_directories(host_path.parent_path(), ec);
+    {
+        std::ofstream f(host_path, std::ios::binary | std::ios::trunc);
+        if (!f) { context->x[0] = FsFailure; return; }
+    }
+    if (sz > 0) std::filesystem::resize_file(host_path, static_cast<uintmax_t>(sz), ec);
+    context->x[0] = ec ? FsFailure : 0;
+}
+
+void RomFsService::delete_file(Ctx *context) {
+    const auto path = guest_string(context, context->x[0], 0x301);
+    if (!path) { context->x[0] = InvalidAddress; return; }
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    bool ro = false;
+    const auto host_path = service.resolve_host(*path, &ro);
+    if (host_path.empty() || ro) { context->x[0] = FsFailure; return; }
+    std::error_code ec;
+    const bool removed = std::filesystem::remove(host_path, ec);
+    context->x[0] = (!ec && removed) ? 0 : PathNotFound;
+}
+
+void RomFsService::create_dir(Ctx *context) {
+    const auto path = guest_string(context, context->x[0], 0x301);
+    if (!path) { context->x[0] = InvalidAddress; return; }
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    bool ro = false;
+    const auto host_path = service.resolve_host(*path, &ro);
+    if (host_path.empty() || ro) { context->x[0] = FsFailure; return; }
+    std::error_code ec;
+    if (std::filesystem::exists(host_path, ec)) { context->x[0] = PathAlreadyExists; return; }
+    std::filesystem::create_directories(host_path, ec);
+    context->x[0] = ec ? FsFailure : 0;
+}
+
+void RomFsService::delete_dir_rec(Ctx *context) {
+    const auto path = guest_string(context, context->x[0], 0x301);
+    if (!path) { context->x[0] = InvalidAddress; return; }
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    bool ro = false;
+    const auto host_path = service.resolve_host(*path, &ro);
+    if (host_path.empty() || ro) { context->x[0] = FsFailure; return; }
+    std::error_code ec;
+    std::filesystem::remove_all(host_path, ec);
+    context->x[0] = ec ? FsFailure : 0;
+}
+
+void RomFsService::open_dir(Ctx *context) {
+    const auto path = guest_string(context, context->x[1], 0x301);
+    const uint32_t mode = static_cast<uint32_t>(context->x[2]); // bit 0=dirs, bit 1=files
+    if (!path) { context->x[0] = InvalidAddress; return; }
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+
+    OpenDir dir{};
+    bool found = false;
+    const auto host_path = service.resolve_host(*path);
+    if (!host_path.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(host_path, ec)) { context->x[0] = PathNotFound; return; }
+        found = true;
+        for (const auto &it : std::filesystem::directory_iterator(host_path, ec)) {
+            const bool is_dir = it.is_directory(ec);
+            if (is_dir && !(mode & 1)) continue;
+            if (!is_dir && !(mode & 2)) continue;
+            OpenDir::Entry e{};
+            e.name = it.path().filename().string();
+            e.type = is_dir ? 0 : 1;
+            e.size = is_dir ? 0 : static_cast<int64_t>(it.file_size(ec));
+            dir.entries.push_back(std::move(e));
+        }
+    } else if (auto *image = service.image_.get()) {
+        const auto entry = image->find(*path);
+        if (entry >= 0 && image->index->e[entry].type == 0) {
+            found = true;
+            const auto &parent = image->index->e[entry];
+            for (uint64_t k = parent.a; k < parent.a + parent.b && k < image->index->n; ++k) {
+                const auto &child = image->index->e[k];
+                const bool is_dir = child.type == 0;
+                if (is_dir && !(mode & 1)) continue;
+                if (!is_dir && !(mode & 2)) continue;
+                OpenDir::Entry e{};
+                e.name.assign(image->index->names + child.name, child.nlen);
+                e.type = is_dir ? 0 : 1;
+                e.size = is_dir ? 0 : static_cast<int64_t>(child.b);
+                dir.entries.push_back(std::move(e));
+            }
+        }
+    }
+    if (!found) { context->x[0] = PathNotFound; return; }
+    const uint64_t handle = service.next_dir_handle_;
+    service.next_dir_handle_ += 16;
+    service.open_dirs_.emplace(handle, std::move(dir));
+    context->x[0] = write_guest_val(context, context->x[0], handle);
+}
+
+void RomFsService::read_dir(Ctx *context) {
+    const uint64_t out_count_addr = context->x[0];
+    const uint64_t out_buf_addr = context->x[1];
+    const uint64_t handle = context->x[2];
+    const int64_t max_entries = static_cast<int64_t>(context->x[3]);
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    auto it = service.open_dirs_.find(handle);
+    if (it == service.open_dirs_.end()) { context->x[0] = InvalidHandle; return; }
+    auto &dir = it->second;
+    int64_t written = 0;
+    while (written < max_entries && dir.cursor < dir.entries.size()) {
+        const auto &src = dir.entries[dir.cursor++];
+        GuestDirectoryEntry dst{};
+        const size_t n = std::min(src.name.size(), sizeof(dst.name) - 1);
+        std::memcpy(dst.name, src.name.data(), n);
+        dst.type = src.type;
+        dst.size = src.size;
+        if (write_guest_val(context, out_buf_addr + static_cast<uint64_t>(written) * sizeof(dst), dst) != 0) {
+            context->x[0] = InvalidAddress;
+            return;
+        }
+        ++written;
+    }
+    context->x[0] = write_guest_val(context, out_count_addr, written);
+}
+
+void RomFsService::dir_count(Ctx *context) {
+    const uint64_t out_count_addr = context->x[0];
+    const uint64_t handle = context->x[1];
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    const auto it = service.open_dirs_.find(handle);
+    if (it == service.open_dirs_.end()) { context->x[0] = InvalidHandle; return; }
+    context->x[0] = write_guest_val(context, out_count_addr, static_cast<int64_t>(it->second.entries.size()));
+}
+
+void RomFsService::close_dir(Ctx *context) {
+    auto &service = from(context);
+    std::lock_guard lock(service.mutex_);
+    service.open_dirs_.erase(context->x[0]);
 }
 
 void RomFsService::entry_type(Ctx *context) {
     const auto path = guest_string(context, context->x[1], 0x301);
     auto &service = from(context);
     std::lock_guard lock(service.mutex_);
-    auto *image = service.image_.get();
     if (!path) { context->x[0] = InvalidAddress; return; }
+    const auto host_path = service.resolve_host(*path);
+    if (!host_path.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(host_path, ec)) { context->x[0] = PathNotFound; return; }
+        const uint32_t type = std::filesystem::is_directory(host_path, ec) ? 0u : 1u;
+        context->x[0] = write_guest_val(context, context->x[0], type);
+        return;
+    }
+    auto *image = service.image_.get();
     if (!image) { context->x[0] = PathNotFound; return; }
     const auto entry = image->find(*path);
     context->x[0] = entry < 0 ? PathNotFound :
-                    write_guest(context, context->x[0], uint32_t(image->index->e[entry].type));
+                    write_guest_val(context, context->x[0], uint32_t(image->index->e[entry].type));
 }
 
 void RomFsService::close(Ctx *context) {
     auto &service = from(context);
     std::lock_guard lock(service.mutex_);
+    service.host_files_.erase(context->x[0]);
     if (service.image_) service.image_->files.erase(context->x[0]);
 }
 

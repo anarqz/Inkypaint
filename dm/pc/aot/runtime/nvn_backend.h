@@ -58,6 +58,12 @@ public:
         (void)storage_addr; (void)size;
     }
 
+    // Notify the GPU backend when guest CPU writes texels directly into a texture's memory
+    // (e.g. font glyph atlases via nvnTextureWriteTexels / nvnTextureFlushTexels).
+    virtual void on_texture_write_texels(uint64_t texture_address) { (void)texture_address; }
+    // Ensure GPU-rendered texture contents are copied back to guest memory before CPU ReadTexels.
+    virtual void on_texture_read_texels(const NvnTexture &texture) { (void)texture; }
+
     virtual void on_program_set_shaders(const NvnProgramInfo &program) { (void)program; }
     virtual void on_program_finalize(uint64_t serial) { (void)serial; }
 

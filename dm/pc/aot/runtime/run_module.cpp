@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -120,8 +122,19 @@ void get_display_vsync_event(Ctx *context) {
     context->x[0] = 0;
 }
 
-void time_initialize(Ctx *context) { context->x[0] = 0; }
-void time_initialized(Ctx *context) { context->x[0] = 1; }
+void oe_active_time(Ctx *context) {
+    static const auto start = std::chrono::steady_clock::now();
+    context->x[0] = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+void oe_pop_notification(Ctx *context) { context->x[0] = 0; }
+void oe_pseudo_device_id(Ctx *context) {
+    const auto &horizon = *static_cast<pc_aot::HorizonBoot *>(context->rt);
+    const uint64_t uuid[2] = {0x494e4b595041494eull, 0x504356554c4b414eull};
+    auto out = horizon.arena.writable(context->x[0], sizeof uuid);
+    if (!out.empty()) std::memcpy(out.data(), uuid, sizeof uuid);
+}
+void get_applet_resource_user_id(Ctx *context) { context->x[0] = 0x0100000000001000ull; }
 
 // Match the native oe notification switch behavior. The PC event loop can
 // consult these once it starts dispatching window and performance changes.
@@ -261,6 +274,13 @@ int main(int argc, char **argv) {
                           << " (target " << vk_cfg.target_fps << " fps)\n";
             }
 #endif
+            struct ShutdownGuard {
+                pc_aot::HorizonBoot &horizon;
+                ~ShutdownGuard() {
+                    horizon.threads.stop();
+                    horizon.gpu_backend = nullptr;
+                }
+            } shutdown_guard{horizon};
             pc_aot::install_nvn_entry_points(runtime);
             const std::filesystem::path dir = argv[1];
             auto plan = pc_aot::read_startup(dir / "startup.tsv");
@@ -268,16 +288,43 @@ int main(int argc, char **argv) {
                 for (const auto &step : pc_aot::read_startup(imports, true)) {
                     const auto *module = find_module(step.module);
                     if (!module) throw std::runtime_error("Import module was not recompiled: " + step.module);
+                    const uint64_t addr = module_address(arena, *module, step.offset);
                     if (step.name == "_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE")
-                        horizon.attach_readable_event = module_address(arena, *module, step.offset);
+                        horizon.attach_readable_event = addr;
+                    if (step.name == "_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE")
+                        horizon.audio.orig_exec_public = addr;
+                    horizon.services.register_import(step.name, addr);
                 }
             }
+            std::unordered_set<uint64_t> registered_override_addrs;
             for (const auto &step : pc_aot::read_startup(dir / "startup-overrides.tsv", true)) {
                 const auto *module = find_module(step.module);
                 if (!module) throw std::runtime_error("Override module was not recompiled: " + step.module);
+                const uint64_t addr = module_address(arena, *module, step.offset);
+                // Record original SDK addresses for overrides that wrap the SDK implementation.
+                if (step.name == "_ZN2nn6fontll18ScalableFontEngine8LoadFontEPcPKvjj")
+                    horizon.shared_fonts.orig_load_font = addr;
+                if (step.name == "_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE")
+                    horizon.audio.orig_work_size = addr;
+                if (step.name == "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm")
+                    horizon.audio.orig_open_ev = addr;
+                if (step.name == "_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleERKNS0_22AudioRendererParameterEPvm")
+                    horizon.audio.orig_open = addr;
+                if (step.name == "_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE")
+                    horizon.audio.orig_close = addr;
+                if (step.name == "_ZN2nn5audio6server24AudioRendererManagerImpl17AudioRendererImpl29ExecuteAudioRendererRenderingEv")
+                    horizon.audio.orig_exec_impl = addr;
+                if (step.name == "_ZN2nn5audio6server17AudioRenderSystem29ExecuteAudioRendererRenderingEv")
+                    horizon.audio.orig_exec_sys = addr;
+                if (step.name == "_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm")
+                    horizon.audio.orig_sys_update = addr;
+                if (step.name == "_ZN2nn5audio6server16UpsamplerManager8AllocateEv")
+                    horizon.audio.orig_upsampler_alloc = addr;
+
+                if (!registered_override_addrs.insert(addr).second) continue;
+
                 GuestFn service = initialize_service;
-                if (step.name == "_ZN2nn4time10InitializeEv") service = time_initialize;
-                if (step.name == "_ZN2nn4time13IsInitializedEv") service = time_initialized;
+                if (const auto svc = pc_aot::HorizonServices::override_for(step.name)) service = svc;
                 if (step.name == "_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb")
                     service = enable_operation_notifications;
                 if (step.name == "_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb")
@@ -289,6 +336,10 @@ int main(int argc, char **argv) {
                 if (step.name == "_ZN2nn2oe18GetPerformanceModeEv") service = get_performance_mode;
                 if (step.name == "_ZN2nn2oe20GetCurrentFocusStateEv") service = get_focus_state;
                 if (step.name == "_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE") service = set_focus_mode;
+                if (step.name == "_ZN2nn2oe25GetProgramTotalActiveTimeEv") service = oe_active_time;
+                if (step.name == "_ZN2nn2oe25TryPopNotificationMessageEPj") service = oe_pop_notification;
+                if (step.name == "_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE") service = oe_pseudo_device_id;
+                if (step.name == "_ZN2nn6applet23GetAppletResourceUserIdEv") service = get_applet_resource_user_id;
                 if (step.name == "_ZN2nv18InitializeGraphicsEPvm") service = initialize_graphics;
                 if (step.name == "_ZN2nv16FinalizeGraphicsEv") service = finalize_graphics;
                 if (step.name == "_ZN2nv9InitCheckEv") service = check_graphics;
@@ -304,8 +355,9 @@ int main(int argc, char **argv) {
                 if (const auto hid = pc_aot::hid_override(step.name)) service = hid;
                 if (const auto account = pc_aot::account_override(step.name)) service = account;
                 if (const auto fs = pc_aot::RomFsService::override_for(step.name)) service = fs;
+                if (const auto pl = pc_aot::SharedFontService::override_for(step.name)) service = pl;
                 if (const auto audio = pc_aot::AudioService::override_for(step.name)) service = audio;
-                runtime.register_override(module_address(arena, *module, step.offset), service);
+                runtime.register_override(addr, service);
             }
             pc_aot::initialize_main_thread(arena, context);
             for (const auto &step : plan) {

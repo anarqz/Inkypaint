@@ -108,6 +108,21 @@ template<typename Object> void register_sampler(Ctx *context) {
 void set_debug_label(Ctx *) {
     // Matches the native host. Labels do not change sampler state.
 }
+void sampler_noop(Ctx *) {}
+void get_zero_float(Ctx *context) { context->v[0] = V128::f32(0.0f); }
+
+template<typename Object, typename T> void get_border_typed(Ctx *context) {
+    const auto state = get_state<Object>(context, context->x[0]);
+    std::array<T, 4> out{};
+    for (size_t i = 0; i < 4; ++i) out[i] = static_cast<T>(state.border[i]);
+    write_guest(context, context->x[1], out);
+}
+
+void compare_samplers(Ctx *context) {
+    const auto a = get_state<Sampler>(context, context->x[0]);
+    const auto b = get_state<Sampler>(context, context->x[1]);
+    context->x[0] = std::memcmp(&a, &b, sizeof a) == 0 ? 1u : 0u;
+}
 
 struct Entry { std::string_view name; GuestFn function; };
 using S = SamplerState;
@@ -123,25 +138,32 @@ constexpr Entry Entries[] = {
     {"nvnSamplerBuilderSetBorderColor", set_border<float>},
     {"nvnSamplerBuilderSetBorderColori", set_border<int32_t>},
     {"nvnSamplerBuilderSetBorderColorui", set_border<uint32_t>},
+    {"nvnSamplerBuilderSetLodSnap", sampler_noop},
     {"nvnSamplerBuilderSetMaxAnisotropy", set_float_fields<&S::anisotropy>},
     {"nvnSamplerBuilderSetReductionFilter", set_integer_fields<&S::reduction>},
     {"nvnSamplerBuilderGetMinMagFilter", get_integer_fields<Builder, &S::min_filter, &S::mag_filter>},
     {"nvnSamplerBuilderGetWrapMode", get_integer_fields<Builder, &S::wrap_s, &S::wrap_t, &S::wrap_r>},
     {"nvnSamplerBuilderGetLodClamp", get_lod_clamp<Builder>},
     {"nvnSamplerBuilderGetLodBias", get_float<Builder, &S::lod_bias>},
+    {"nvnSamplerBuilderGetLodSnap", get_zero_float},
     {"nvnSamplerBuilderGetCompare", get_integer_fields<Builder, &S::compare_mode, &S::compare_func>},
     {"nvnSamplerBuilderGetBorderColor", get_border<Builder>},
+    {"nvnSamplerBuilderGetBorderColori", get_border_typed<Builder, int32_t>},
+    {"nvnSamplerBuilderGetBorderColorui", get_border_typed<Builder, uint32_t>},
     {"nvnSamplerBuilderGetMaxAnisotropy", get_float<Builder, &S::anisotropy>},
     {"nvnSamplerBuilderGetReductionFilter", get_reduction<Builder>},
     {"nvnSamplerInitialize", initialize},
     {"nvnSamplerFinalize", finalize},
     {"nvnSamplerSetDebugLabel", set_debug_label},
+    {"nvnSamplerCompare", compare_samplers},
     {"nvnSamplerGetMinMagFilter", get_integer_fields<Sampler, &S::min_filter, &S::mag_filter>},
     {"nvnSamplerGetWrapMode", get_integer_fields<Sampler, &S::wrap_s, &S::wrap_t, &S::wrap_r>},
     {"nvnSamplerGetLodClamp", get_lod_clamp<Sampler>},
     {"nvnSamplerGetLodBias", get_float<Sampler, &S::lod_bias>},
     {"nvnSamplerGetCompare", get_integer_fields<Sampler, &S::compare_mode, &S::compare_func>},
     {"nvnSamplerGetBorderColor", get_border<Sampler>},
+    {"nvnSamplerGetBorderColori", get_border_typed<Sampler, int32_t>},
+    {"nvnSamplerGetBorderColorui", get_border_typed<Sampler, uint32_t>},
     {"nvnSamplerGetMaxAnisotropy", get_float<Sampler, &S::anisotropy>},
     {"nvnSamplerGetReductionFilter", get_reduction<Sampler>},
     {"nvnSamplerPoolRegisterSampler", register_sampler<Sampler>},

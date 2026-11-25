@@ -102,22 +102,100 @@ void wait_vsync(Ctx *ctx, HorizonBoot &horizon, std::unique_lock<std::mutex> &lo
         return;
     }
 
+    if (count == 1) {
+        uint32_t single = 0;
+        std::memcpy(&single, bytes.data(), sizeof single);
+        if (const auto ev = horizon.generic_events.find(single); ev != horizon.generic_events.end()) {
+            const auto ready_fn = [&] {
+                const auto it = horizon.generic_events.find(single);
+                return it == horizon.generic_events.end() || it->second.signaled;
+            };
+            if (!ev->second.signaled) {
+                if (timeout == 0) {
+                    ctx->x[0] = TimedOut;
+                    return;
+                }
+                if (timeout > 0) horizon.event_cv.wait_for(lock, std::chrono::nanoseconds(timeout), ready_fn);
+                else horizon.event_cv.wait(lock, ready_fn);
+            }
+            const auto it = horizon.generic_events.find(single);
+            if (it == horizon.generic_events.end()) {
+                ctx->x[0] = InvalidHandle;
+                return;
+            }
+            if (!it->second.signaled) {
+                ctx->x[0] = TimedOut;
+                return;
+            }
+            if (it->second.auto_clear) it->second.signaled = false;
+            ctx->x[0] = 0;
+            ctx->x[1] = 0;
+            return;
+        }
+        if (horizon.vsync_events.find(single) == horizon.vsync_events.end()) {
+            lock.unlock();
+            uint32_t tres = 0;
+            if (horizon.threads.wait_handle(single, timeout, tres)) {
+                ctx->x[0] = tres;
+                ctx->x[1] = tres == 0 ? 0u : UINT32_MAX;
+                return;
+            }
+            ctx->x[0] = InvalidHandle;
+            return;
+        }
+    }
+
     auto ready = HorizonBoot::VsyncClock::time_point::max();
     uint32_t selected = 0;
+    bool has_vsync = false;
     const auto now = HorizonBoot::VsyncClock::now();
     for (int32_t index = 0; index < count; ++index) {
         uint32_t handle;
         std::memcpy(&handle, bytes.data() + index * sizeof handle, sizeof handle);
+        if (const auto ge = horizon.generic_events.find(handle); ge != horizon.generic_events.end()) {
+            if (ge->second.signaled) {
+                if (ge->second.auto_clear) ge->second.signaled = false;
+                ctx->x[0] = 0;
+                ctx->x[1] = static_cast<uint32_t>(index);
+                return;
+            }
+            continue;
+        }
         const auto event = horizon.vsync_events.find(handle);
         if (event == horizon.vsync_events.end()) {
             ctx->x[0] = InvalidHandle;
             return;
         }
+        has_vsync = true;
         const auto signal = std::max(now, event->second);
         if (signal < ready) {
             selected = index;
             ready = signal;
         }
+    }
+    if (!has_vsync) {
+        if (timeout == 0) {
+            ctx->x[0] = TimedOut;
+            return;
+        }
+        if (timeout > 0) {
+            horizon.event_cv.wait_for(lock, std::chrono::nanoseconds(timeout));
+        } else {
+            horizon.event_cv.wait(lock);
+        }
+        for (int32_t index = 0; index < count; ++index) {
+            uint32_t handle;
+            std::memcpy(&handle, bytes.data() + index * sizeof handle, sizeof handle);
+            if (const auto ge = horizon.generic_events.find(handle);
+                ge != horizon.generic_events.end() && ge->second.signaled) {
+                if (ge->second.auto_clear) ge->second.signaled = false;
+                ctx->x[0] = 0;
+                ctx->x[1] = static_cast<uint32_t>(index);
+                return;
+            }
+        }
+        ctx->x[0] = TimedOut;
+        return;
     }
     lock.unlock();
     const auto delay = ready - now;
@@ -158,6 +236,23 @@ uint32_t HorizonBoot::create_vsync_event() {
     const uint32_t handle = next_vsync_handle++;
     vsync_events.emplace(handle, VsyncClock::now() + VsyncPeriod);
     return handle;
+}
+
+uint32_t HorizonBoot::create_event(bool initially_signaled, bool auto_clear) {
+    std::lock_guard lock(mutex);
+    if (generic_events.size() >= 4096 || next_event_handle == 0x140000) return 0;
+    const uint32_t handle = next_event_handle++;
+    generic_events.emplace(handle, GenericEvent{initially_signaled, auto_clear});
+    return handle;
+}
+
+void HorizonBoot::signal_event(uint32_t handle) {
+    {
+        std::lock_guard lock(mutex);
+        if (const auto it = generic_events.find(handle); it != generic_events.end())
+            it->second.signaled = true;
+    }
+    event_cv.notify_all();
 }
 
 void HorizonBoot::set_nvn_api(std::string_view value) {
@@ -297,7 +392,14 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
         return;
     case 0x12: // ClearEvent
     case 0x17: { // ResetSignal
-        const auto event = horizon.vsync_events.find(static_cast<uint32_t>(ctx->x[0]));
+        const uint32_t h = static_cast<uint32_t>(ctx->x[0]);
+        if (const auto ge = horizon.generic_events.find(h); ge != horizon.generic_events.end()) {
+            const bool was = ge->second.signaled;
+            ge->second.signaled = false;
+            ctx->x[0] = (immediate == 0x17 && !was) ? 0xfa01 : 0;
+            return;
+        }
+        const auto event = horizon.vsync_events.find(h);
         if (event == horizon.vsync_events.end()) ctx->x[0] = InvalidHandle;
         else {
             const auto now = VsyncClock::now();
@@ -313,12 +415,17 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
     case 0x15:
         create_transfer_memory(ctx, horizon);
         return;
-    case 0x16: // CloseHandle
-        ctx->x[0] = horizon.threads.close(static_cast<uint32_t>(ctx->x[0]))
-            || horizon.transfer_memory.erase(static_cast<uint32_t>(ctx->x[0]))
-            || horizon.vsync_events.erase(static_cast<uint32_t>(ctx->x[0]))
-            || horizon.ipc.close(static_cast<uint32_t>(ctx->x[0])) ? 0 : InvalidHandle;
+    case 0x16: { // CloseHandle
+        const uint32_t h = static_cast<uint32_t>(ctx->x[0]);
+        const bool closed_ev = horizon.generic_events.erase(h) != 0;
+        if (closed_ev) horizon.event_cv.notify_all();
+        ctx->x[0] = horizon.threads.close(h)
+            || horizon.transfer_memory.erase(h)
+            || horizon.vsync_events.erase(h)
+            || closed_ev
+            || horizon.ipc.close(h) ? 0 : InvalidHandle;
         return;
+    }
     case 0x18: // WaitSynchronization
         wait_vsync(ctx, horizon, lock);
         return;
@@ -361,6 +468,14 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
                 std::memcpy(&result, data.data(), sizeof result);
                 message << ", result 0x" << result;
             }
+        }
+        uint64_t frame = ctx->x[29];
+        for (unsigned depth = 0; frame && depth < 12; ++depth) {
+            if (horizon.arena.writable(frame, 16).empty()) break;
+            message << " <- 0x" << ld<uint64_t>(frame + 8);
+            const auto next = ld<uint64_t>(frame);
+            if (next <= frame) break;
+            frame = next;
         }
         message << ')';
         throw std::runtime_error(message.str());

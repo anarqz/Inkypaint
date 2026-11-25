@@ -34,6 +34,7 @@ public:
     void register_override(uint64_t address, GuestFn function);
 
     void call(Ctx &context, uint64_t address) const;
+    void call_original(Ctx &context, uint64_t address) const;
     void syscall(Ctx &context, uint32_t immediate) const;
     void yield(Ctx &context) const;
 
@@ -44,6 +45,7 @@ private:
     };
 
     GuestFn find(uint64_t address, uint64_t caller_lr) const;
+    GuestFn find_original(uint64_t address, uint64_t caller_lr) const;
 
     std::span<uint8_t> arena_;
     uint64_t generation_;
@@ -54,3 +56,5 @@ private:
 };
 
 } // namespace pc_aot
+
+void call_original(Ctx *ctx, uint64_t target);

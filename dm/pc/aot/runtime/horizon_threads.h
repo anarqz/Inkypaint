@@ -22,8 +22,10 @@ public:
     ~HorizonThreads();
 
     void attach_main(Ctx &context);
+    void stop();
     bool service(Ctx *context, uint32_t immediate);
     bool close(uint32_t handle);
+    bool wait_handle(uint32_t handle, int64_t timeout_ns, uint32_t &result);
     void check_interrupt(Ctx &context);
 
 private:

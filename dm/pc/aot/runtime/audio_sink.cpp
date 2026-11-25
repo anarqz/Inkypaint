@@ -11,6 +11,8 @@
 #include <windows.h>
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")
+#elif defined(__linux__)
+#include <dlfcn.h>
 #endif
 
 namespace pc_aot {
@@ -36,6 +38,20 @@ struct AudioSink::Impl {
     HWAVEOUT wave_out = nullptr;
     std::array<WAVEHDR, BufferCount> headers{};
     std::array<std::array<int16_t, BufferFrames * 2>, BufferCount> pcm_buffers{};
+    std::thread pump_thread;
+#elif defined(__linux__)
+    void *alsa_dl = nullptr;
+    void *pcm = nullptr;
+    using PcmOpenFn = int (*)(void **, const char *, int, int);
+    using PcmCloseFn = int (*)(void *);
+    using PcmSetParamsFn = int (*)(void *, int, int, unsigned int, unsigned int, int, unsigned int);
+    using PcmWriteiFn = long (*)(void *, const void *, unsigned long);
+    using PcmRecoverFn = int (*)(void *, int, int);
+    using PcmDropFn = int (*)(void *);
+    PcmCloseFn pcm_close = nullptr;
+    PcmWriteiFn pcm_writei = nullptr;
+    PcmRecoverFn pcm_recover = nullptr;
+    PcmDropFn pcm_drop = nullptr;
     std::thread pump_thread;
 #else
     std::thread pump_thread;
@@ -115,8 +131,42 @@ bool AudioSink::start() {
         }
     });
     return true;
+#elif defined(__linux__)
+    // Dynamic ALSA backend (works directly on PipeWire-ALSA / PulseAudio-ALSA / ALSA).
+    impl_->alsa_dl = dlopen("libasound.so.2", RTLD_LAZY | RTLD_LOCAL);
+    if (impl_->alsa_dl) {
+        auto pcm_open = reinterpret_cast<Impl::PcmOpenFn>(dlsym(impl_->alsa_dl, "snd_pcm_open"));
+        auto pcm_set_params = reinterpret_cast<Impl::PcmSetParamsFn>(dlsym(impl_->alsa_dl, "snd_pcm_set_params"));
+        impl_->pcm_close = reinterpret_cast<Impl::PcmCloseFn>(dlsym(impl_->alsa_dl, "snd_pcm_close"));
+        impl_->pcm_writei = reinterpret_cast<Impl::PcmWriteiFn>(dlsym(impl_->alsa_dl, "snd_pcm_writei"));
+        impl_->pcm_recover = reinterpret_cast<Impl::PcmRecoverFn>(dlsym(impl_->alsa_dl, "snd_pcm_recover"));
+        impl_->pcm_drop = reinterpret_cast<Impl::PcmDropFn>(dlsym(impl_->alsa_dl, "snd_pcm_drop"));
+        // SND_PCM_STREAM_PLAYBACK=0, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3
+        if (pcm_open && pcm_set_params && impl_->pcm_close && impl_->pcm_writei && impl_->pcm_recover) {
+            if (pcm_open(&impl_->pcm, "default", 0, 0) == 0) {
+                if (pcm_set_params(impl_->pcm, 2, 3, 2, AudioService::SampleRate, 1, 32000) != 0) {
+                    impl_->pcm_close(impl_->pcm);
+                    impl_->pcm = nullptr;
+                }
+            }
+        }
+    }
+    impl_->pump_thread = std::thread([this] {
+        std::array<int16_t, BufferFrames * 2> buf{};
+        while (running_.load(std::memory_order_relaxed)) {
+            const size_t got = service_.drain_pcm16(buf);
+            if (got < BufferFrames)
+                std::memset(buf.data() + got * 2, 0, (BufferFrames - got) * 2 * sizeof(int16_t));
+            if (impl_->pcm) {
+                long written = impl_->pcm_writei(impl_->pcm, buf.data(), BufferFrames);
+                if (written < 0) impl_->pcm_recover(impl_->pcm, static_cast<int>(written), 1);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+    });
+    return true;
 #else
-    // Linux silent drain fallback until PulseAudio/PipeWire/ALSA backend is configured.
     impl_->pump_thread = std::thread([this] {
         std::array<int16_t, BufferFrames * 2> discard{};
         while (running_.load(std::memory_order_relaxed)) {
@@ -143,6 +193,17 @@ void AudioSink::stop() {
         for (auto &hdr : impl_->headers) waveOutUnprepareHeader(impl_->wave_out, &hdr, sizeof hdr);
         waveOutClose(impl_->wave_out);
         impl_->wave_out = nullptr;
+    }
+#elif defined(__linux__)
+    if (impl_->pump_thread.joinable()) impl_->pump_thread.join();
+    if (impl_->pcm) {
+        if (impl_->pcm_drop) impl_->pcm_drop(impl_->pcm);
+        if (impl_->pcm_close) impl_->pcm_close(impl_->pcm);
+        impl_->pcm = nullptr;
+    }
+    if (impl_->alsa_dl) {
+        dlclose(impl_->alsa_dl);
+        impl_->alsa_dl = nullptr;
     }
 #else
     if (impl_->pump_thread.joinable()) impl_->pump_thread.join();

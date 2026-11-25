@@ -18,11 +18,14 @@ struct PipelineKey {
     uint32_t primitive = 0;
     uint32_t color_attachments = 1;
     uint32_t has_depth = 0;
+    uint32_t rp_samples = 1;
     uint32_t y_flip = 0;
+    uint32_t depth_minus_one = 0;
     uint32_t prim_restart = 0;
     uint32_t depth_clamp = 0;
     uint32_t rasterizer_discard = 0;
     uint32_t patch_size = 3;
+    uint32_t frag_out_map = 0;
     pc_nvn_vertex_state vertex{};
     blend_st blend[8]{};
     color_st color{};
@@ -40,7 +43,15 @@ struct PipelineKeyHash {
     size_t operator()(const PipelineKey &key) const noexcept {
         const auto *bytes = reinterpret_cast<const uint8_t *>(&key);
         uint64_t h = 14695981039346656037ull;
-        for (size_t i = 0; i < sizeof key; ++i) {
+        size_t i = 0;
+        for (; i + 8 <= sizeof key; i += 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, bytes + i, 8);
+            h ^= w;
+            h *= 0x9e3779b97f4a7c15ull;
+            h ^= (h >> 30);
+        }
+        for (; i < sizeof key; ++i) {
             h ^= bytes[i];
             h *= 1099511628211ull;
         }
@@ -74,6 +85,7 @@ const char *create_graphics_pipeline(
     bool supports_logic_op,
     bool supports_depth_clamp,
     bool supports_fill_non_solid,
+    bool supports_depth_clip_control,
     VkPipeline *out_pipeline);
 
 } // namespace nvk

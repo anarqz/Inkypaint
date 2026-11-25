@@ -14,6 +14,7 @@ Automates:
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -33,12 +34,14 @@ def main():
     parser.add_argument("work_dir", type=Path, help="scratch work directory outside this repository")
     parser.add_argument("--modules", default="rtld,main,sdk",
                         help="comma-separated module names to lift and compile (default: rtld,main,sdk)")
-    parser.add_argument("--chunk", type=int, default=2000, help="functions per generated C++ file (default: 2000)")
+    parser.add_argument("--chunk", type=int, default=1000, help="functions per generated C++ file (default: 1000)")
     parser.add_argument("--only-file", type=Path, default=None, help="optional address subset file for bring-up")
     parser.add_argument("--window", action="store_true", help="enable GLFW desktop window presentation")
     parser.add_argument("--arch", default="", help="optional macOS CMAKE_OSX_ARCHITECTURES (e.g. x86_64)")
     parser.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 4, help="parallel CMake build jobs")
     parser.add_argument("--no-force-inline", action="store_true", help="disable RT_FORCE_INLINE (faster compile, slower runtime)")
+    parser.add_argument("--o0-files", default="", help="comma-separated lifted .cpp basenames to compile at -O0")
+    parser.add_argument("--skip-lift", action="store_true", help="reuse existing images/ and generated/ sources")
     parser.add_argument("--skip-build", action="store_true", help="only extract, link, and lift without running CMake")
     args = parser.parse_args()
 
@@ -48,25 +51,29 @@ def main():
     linked = work / "linked"
     gen = work / "generated"
     build = work / "build"
-    for d in (images, linked, gen):
+    for d in (images, gen):
         d.mkdir(parents=True, exist_ok=True)
 
     modules = [m.strip() for m in args.modules.split(",") if m.strip()]
     if not modules:
         parser.exit(2, "Specify at least one module in --modules\n")
 
-    run([py, str(TOOLS_DIR / "nso.py"), str(args.exefs.resolve()), str(images), "--no-elf"])
+    if not args.skip_lift:
+        run([py, str(TOOLS_DIR / "nso.py"), str(args.exefs.resolve()), str(images), "--no-elf"])
+    if linked.exists():
+        shutil.rmtree(linked)
     run([py, str(TOOLS_DIR / "link_images.py"), str(images), str(linked)])
 
-    for mod in modules:
-        run([py, str(TOOLS_DIR / "funcs.py"), str(images), mod])
-        lift_cmd = [
-            py, str(TOOLS_DIR / "lift.py"), str(images), mod, str(gen),
-            "--chunk", str(args.chunk), "--include-leaf-returns",
-        ]
-        if args.only_file:
-            lift_cmd += ["--only-file", str(args.only_file.resolve())]
-        run(lift_cmd)
+    if not args.skip_lift:
+        for mod in modules:
+            run([py, str(TOOLS_DIR / "funcs.py"), str(images), mod])
+            lift_cmd = [
+                py, str(TOOLS_DIR / "lift.py"), str(images), mod, str(gen),
+                "--chunk", str(args.chunk), "--include-leaf-returns",
+            ]
+            if args.only_file:
+                lift_cmd += ["--only-file", str(args.only_file.resolve())]
+            run(lift_cmd)
 
     if args.skip_build:
         print(f"Generated PC AOT sources in {gen} and linked images in {linked}")
@@ -81,6 +88,16 @@ def main():
         f"-DINKYPAINT_AOT_RUN_MODULE={';'.join(modules)}",
         f"-DINKYPAINT_AOT_RUN_SOURCES={gen}",
     ]
+    if shutil.which("ninja"):
+        cmake_cmd += ["-G", "Ninja"]
+    if sys.platform.startswith("linux"):
+        if shutil.which("clang") and shutil.which("clang++"):
+            cmake_cmd += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++"]
+        if shutil.which("ld.lld"):
+            cmake_cmd += ["-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"]
+    if args.o0_files:
+        o0 = ";".join(f.strip() for f in args.o0_files.split(",") if f.strip())
+        cmake_cmd.append(f"-DINKYPAINT_AOT_O0_FILES={o0}")
     if args.arch:
         cmake_cmd.append(f"-DCMAKE_OSX_ARCHITECTURES={args.arch}")
     run(cmake_cmd)

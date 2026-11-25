@@ -88,11 +88,17 @@ typedef struct {
     const char *(*barrier)(void *context, VkCommandBuffer commands, int32_t bits);
     const char *(*signal_event)(void *context, VkCommandBuffer commands, uint64_t addr, uint32_t mode, uint32_t value);
     const char *(*wait_event)(void *context, VkCommandBuffer commands, uint64_t addr, uint32_t mode, uint32_t value);
+    const char *(*reset_counter)(void *context, VkCommandBuffer commands, uint64_t type);
     const char *(*report_counter)(void *context, VkCommandBuffer commands, uint64_t type, uint64_t addr);
     const char *(*fence_sync)(void *context, VkCommandBuffer commands, uint64_t sync_addr);
     const char *(*wait_sync)(void *context, VkCommandBuffer commands, uint64_t sync_addr);
     const char *(*draw_texture)(void *context, VkCommandBuffer commands, const p_draw_tex *draw_tex);
     const char *(*ensure_draw_pass)(void *context, VkCommandBuffer commands);
+    const char *(*prepare_indices)(void *context, int32_t prim, int32_t itype, uint64_t ibuf,
+                                   int32_t count, int32_t first,
+                                   uint32_t prim_restart_en, uint32_t prim_restart_idx,
+                                   pc_nvn_buffer *out_buf, VkIndexType *out_type, uint32_t *out_count);
+    uint32_t (*read_u32)(void *context, uint64_t address);
 } pc_nvn_replay_state;
 
 // Sentinel returned by prepare_draw to silently skip a draw (e.g. missing optional shader).

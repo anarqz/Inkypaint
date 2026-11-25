@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <unordered_set>
 #include <vector>
@@ -89,14 +92,46 @@ void request_memory(Ctx *context, uint64_t address, CommandBuffer &buffer,
     buffer = load(context, address);
 }
 
+constexpr uint64_t CmdOverflowBase = 0x3c00000000ull;
+constexpr uint64_t CmdOverflowRingSize = 64ull * 1024 * 1024;
+constexpr uint64_t CmdOverflowSlab = 1024 * 1024;
+
+uint64_t alloc_cmd_overflow(Ctx *context, size_t bytes) {
+    const uint64_t sz = (std::max<uint64_t>(bytes, 4096) + 4095ull) & ~4095ull;
+    if (sz > CmdOverflowRingSize) throw std::runtime_error("NVN command overflow request exceeds ring capacity");
+    auto &host = horizon(context);
+    std::lock_guard lock(host.mutex);
+    if (host.cmd_overflow_cursor + sz > CmdOverflowRingSize) host.cmd_overflow_cursor = 0;
+    const uint64_t off = host.cmd_overflow_cursor;
+    host.cmd_overflow_cursor += sz;
+    if (host.cmd_overflow_cursor > host.cmd_overflow_committed) {
+        const uint64_t want = (host.cmd_overflow_cursor + CmdOverflowSlab - 1) & ~(CmdOverflowSlab - 1);
+        const uint64_t commit_end = std::min(want, CmdOverflowRingSize);
+        const uint64_t commit_start = host.cmd_overflow_committed;
+        if (commit_end > commit_start) {
+            host.arena.commit(CmdOverflowBase + commit_start, commit_end - commit_start, GuestArena::State::Normal);
+            host.cmd_overflow_committed = commit_end;
+        }
+    }
+    return CmdOverflowBase + off;
+}
+
 void push_control(Ctx *context, uint64_t address, CommandBuffer &buffer, uint64_t entry) {
     // Keep a link slot after every non-final entry so AddControlMemory can
     // extend the current list, including when the game calls it directly.
     const auto needed = (entry & CTL_LAST ? 1 : 2) * sizeof(uint64_t);
     if (buffer.control_end - buffer.control_cursor < needed) {
-        request_memory(context, address, buffer, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, needed);
-        if (buffer.control_end - buffer.control_cursor < needed)
-            throw std::runtime_error("[RED] NVN control memory callback gave insufficient space");
+        if (buffer.callback) request_memory(context, address, buffer, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_CONTROL_MEMORY, needed);
+        if (buffer.control_end - buffer.control_cursor < needed) {
+            // Host records are larger than Tegra pushbuffers: lend an overflow control block (matches hle_nvn.c).
+            constexpr size_t grant = 16384;
+            const uint64_t aligned = alloc_cmd_overflow(context, grant);
+            if (buffer.recording && buffer.handle && buffer.control_cursor && buffer.control_cursor + 8 <= buffer.control_end) {
+                write_guest(context, buffer.control_cursor, ctl_e(CTL_LINK, reinterpret_cast<const void *>(aligned), 0));
+            }
+            buffer.control_cursor = buffer.control_begin = aligned;
+            buffer.control_end = aligned + grant;
+        }
     }
     write_guest(context, buffer.control_cursor, entry);
     if (!buffer.handle) buffer.handle = buffer.control_cursor;
@@ -120,18 +155,34 @@ void flush_chunk(Ctx *context, uint64_t address, CommandBuffer &buffer) {
 }
 
 void add_command_memory(Ctx *context) {
-    auto buffer = load(context, context->x[0]);
-    const auto pool = read_guest<Pool>(context, context->x[1]);
+    const auto address = context->x[0];
+    auto buffer = load(context, address);
+    const auto pool_addr = context->x[1];
+    const auto pool = pool_addr ? read_guest<Pool>(context, pool_addr) : Pool{};
     const auto offset = context->x[2], size = context->x[3];
-    if (pool.magic != PoolMagic || offset > pool.size || size > pool.size - offset)
-        throw std::runtime_error("NVN command allocation is outside its pool");
-    const auto start = pool.storage + offset;
-    if (start % 8 || !size || horizon(context).arena.writable(start, size).empty())
-        throw std::runtime_error("Invalid NVN command allocation");
+    if (pool_addr && pool.magic != PoolMagic)
+        throw std::runtime_error("NVN command allocation has invalid pool");
+    uint64_t aligned = 0;
+    uint64_t length = 0;
+    if (pool_addr && offset < pool.size && size <= pool.size - offset && size >= 8) {
+        const auto start = pool.storage + offset;
+        const auto padding = (uint64_t(0) - start) & 7;
+        if (size > padding && !horizon(context).arena.writable(start, size).empty()) {
+            aligned = start + padding;
+            length = (size - padding) & ~uint64_t(7);
+        }
+    }
+    if (!aligned || length < sizeof(op_hdr)) {
+        // Host records are larger than Tegra pushbuffers, so a game's pool may run short:
+        // lend a host-backed overflow segment (matches hle_nvn.c hostseg_take).
+        length = std::max<uint64_t>((size + 4095ull) & ~4095ull, 65536ull);
+        aligned = alloc_cmd_overflow(context, static_cast<size_t>(length));
+    }
+    flush_chunk(context, address, buffer);
     close_chunk(buffer);
-    buffer.command_cursor = buffer.command_begin = start;
-    buffer.command_end = start + size;
-    write_guest(context, context->x[0], buffer);
+    buffer.command_cursor = buffer.command_begin = aligned;
+    buffer.command_end = aligned + length;
+    write_guest(context, address, buffer);
 }
 
 void add_control_memory(Ctx *context) {
@@ -186,9 +237,16 @@ void record_bytes(Ctx *context, uint32_t opcode, const void *payload, size_t pay
     if (!buffer.recording) throw std::runtime_error("NVN command buffer is not recording");
     const auto length = (sizeof(op_hdr) + payload_size + 7) & ~size_t(7);
     if (buffer.command_end - buffer.command_cursor < length) {
-        request_memory(context, address, buffer, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, length);
-        if (buffer.command_end - buffer.command_cursor < length)
-            throw std::runtime_error("[RED] NVN command memory callback gave insufficient space");
+        if (buffer.callback && buffer.command_callback_enabled)
+            request_memory(context, address, buffer, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, length);
+        if (buffer.command_end - buffer.command_cursor < length) {
+            const uint64_t grant = std::max<uint64_t>((length + 4095ull) & ~4095ull, 65536ull);
+            const uint64_t aligned = alloc_cmd_overflow(context, static_cast<size_t>(grant));
+            flush_chunk(context, address, buffer);
+            close_chunk(buffer);
+            buffer.command_cursor = buffer.command_begin = aligned;
+            buffer.command_end = aligned + grant;
+        }
     }
     const bool oversize = length > CTL_CHUNK_MAX;
     if (oversize || (buffer.chunk && buffer.command_cursor - buffer.chunk + length > CTL_CHUNK_MAX))
@@ -496,7 +554,7 @@ void set_render_enable(Ctx *context) {
     record(context, OP_RENDER_COND, p_render_cond{(context->x[1] & 0xff) ? 2 : 3, 0, 0});
 }
 void set_render_enable_conditional(Ctx *context) {
-    record(context, OP_RENDER_COND, p_render_cond{static_cast<int32_t>(context->x[1]), 0, context->x[2]});
+    record(context, OP_RENDER_COND, p_render_cond{static_cast<int32_t>(context->x[1]) & 1, 0, context->x[2]});
 }
 
 // ---------- Pipeline & vertex state ----------
@@ -931,8 +989,10 @@ void report_counter(Ctx *context) {
 }
 
 void report_value(Ctx *context) {
-    struct { uint64_t type, addr; } payload{uint64_t(0x80000000u) | uint32_t(context->x[1]), context->x[2]};
-    record(context, OP_REPORT_COUNTER, payload);
+    // Matches hle_nvn.c: ReportValue writes a 32-bit value to the buffer address in stream order.
+    struct { uint64_t addr; uint32_t mode, value; } payload{
+        context->x[2], uint32_t(NVN_EVENT_SIGNAL_MODE_WRITE), static_cast<uint32_t>(context->x[1])};
+    record(context, OP_SIGNAL_EVENT, payload);
 }
 
 void bind_tf_buffer(Ctx *context) {
@@ -958,6 +1018,35 @@ template<int32_t What> void tf_state(Ctx *context) {
     record(context, OP_TF_STATE, p_tf_state{What, 0, ctl});
 }
 
+void downsample_view(Ctx *context) {
+    constexpr size_t base = (sizeof(p_copy_t2t) + 7) & ~size_t(7);
+    std::array<uint8_t, base + 2 * TexSnapSlot> out{};
+    const auto src_tex = read_guest<NvnTexture>(context, context->x[1]);
+    const auto dst_tex = read_guest<NvnTexture>(context, context->x[3]);
+    if (src_tex.magic != TextureMagic || dst_tex.magic != TextureMagic)
+        throw std::runtime_error("Invalid NVN texture in downsample view");
+    p_copy_t2t payload{};
+    payload.src = reinterpret_cast<const tex_t *>(uintptr_t(1));
+    payload.dst = reinterpret_cast<const tex_t *>(uintptr_t(2));
+    if (context->x[2]) { payload.sv = read_guest<view_t>(context, context->x[2]); payload.has_sv = 1; }
+    if (context->x[4]) { payload.dv = read_guest<view_t>(context, context->x[4]); payload.has_dv = 1; }
+    payload.sr = {0, 0, 0, int(src_tex.state.description.width), int(src_tex.state.description.height), 1};
+    payload.dr = {0, 0, 0, int(dst_tex.state.description.width), int(dst_tex.state.description.height), 1};
+    payload.flags = DM_COPY_RESOLVE;
+    std::memcpy(out.data(), &payload, sizeof payload);
+    std::memcpy(out.data() + base, &src_tex, sizeof src_tex);
+    std::memcpy(out.data() + base + TexSnapSlot, &dst_tex, sizeof dst_tex);
+    record_bytes(context, OP_COPY_T2T, out.data(), out.size());
+}
+
+void draw_transform_feedback(Ctx *context) {
+    p_draw draw{};
+    draw.prim = static_cast<int32_t>(context->x[1]);
+    draw.instances = 1;
+    draw.ind = context->x[2] + 16;
+    record(context, OP_DRAW, draw);
+}
+
 void noop_command(Ctx *) {}
 
 struct Entry { std::string_view name; GuestFn function; };
@@ -965,6 +1054,32 @@ constexpr Entry Entries[] = {
     {"nvnCommandBufferInitialize", initialize},
     {"nvnCommandBufferFinalize", finalize},
     {"nvnCommandBufferSetDebugLabel", noop_command},
+    {"nvnCommandBufferSetShaderScratchMemory", noop_command},   // host GPU allocates its own scratch
+    {"nvnCommandBufferInsertDebugMarker", noop_command},
+    {"nvnCommandBufferInsertDebugMarkerStatic", noop_command},
+    {"nvnCommandBufferInsertDebugMarkerDynamic", noop_command},
+    {"nvnCommandBufferDiscardColor", noop_command},
+    {"nvnCommandBufferDiscardDepthStencil", noop_command},
+    {"nvnCommandBufferSetSubpixelPrecisionBias", noop_command},
+    {"nvnCommandBufferSaveZCullData", noop_command},
+    {"nvnCommandBufferRestoreZCullData", noop_command},
+    {"nvnCommandBufferSetStencilCullCriteria", noop_command},
+    {"nvnCommandBufferSetColorReductionEnable", noop_command},
+    {"nvnCommandBufferSetColorReductionThresholds", noop_command},
+    {"nvnCommandBufferOverrideSubtileSize", noop_command},
+    {"nvnCommandBufferSetZCullZF32CompressionEnable", noop_command},
+    {"nvnCommandBufferSetControlMemoryCallbackEnabled", noop_command},
+    {"nvnCommandBufferBindCoverageModulationTable", noop_command},
+    {"nvnCommandBufferInsertCheckpointDynamic", noop_command},
+    {"nvnCommandBufferInsertCheckpointStatic", noop_command},
+    {"nvnCommandBufferResolveDepthBuffer", noop_command},
+    {"nvnCommandBufferSetInnerTessellationLevels", noop_command},
+    {"nvnCommandBufferSetOuterTessellationLevels", noop_command},
+    {"nvnCommandBufferSetProgramSubroutines", noop_command},
+    {"nvnCommandBufferSetProvokingVertexMode", noop_command},
+    {"nvnCommandBufferDownsampleTextureView", downsample_view},
+    {"nvnCommandBufferTiledDownsampleTextureView", downsample_view},
+    {"nvnCommandBufferDrawTransformFeedback", draw_transform_feedback},
     {"nvnCommandBufferPushDebugGroup", noop_command},
     {"nvnCommandBufferPushDebugGroupDynamic", noop_command},
     {"nvnCommandBufferPushDebugGroupStatic", noop_command},

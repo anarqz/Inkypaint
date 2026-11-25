@@ -85,6 +85,9 @@ template<bool Write, bool Strided> void transfer(Ctx *context) {
         invalid_region();
 
     auto &host = horizon(context);
+    if constexpr (!Write) {
+        if (host.gpu_backend) host.gpu_backend->on_texture_read_texels(texture);
+    }
     auto &memory = host.virtual_memory;
     auto &arena = host.arena;
     const auto cpu_size = last_image + last_row + bytes;
@@ -120,6 +123,9 @@ template<bool Write, bool Strided> void transfer(Ctx *context) {
                 else return nvn_deswizzle(&d, level, layer + image, storage.data(), linear_bytes, row_pitch);
             }();
             if (result) invalid_region();
+        }
+        if constexpr (Write) {
+            if (host.gpu_backend) host.gpu_backend->on_texture_write_texels(texture.address);
         }
         return;
     }
@@ -160,12 +166,23 @@ template<bool Write, bool Strided> void transfer(Ctx *context) {
             }
         }
     }
+    if constexpr (Write) {
+        if (host.gpu_backend) host.gpu_backend->on_texture_write_texels(texture.address);
+    }
 }
 
 template<std::memory_order Order> void cache_texels(Ctx *context) {
-    if (read_guest<NvnTexture>(context, context->x[0]).magic != TextureMagic)
+    const auto tex = read_guest<NvnTexture>(context, context->x[0]);
+    if (tex.magic != TextureMagic)
         throw std::runtime_error("Invalid NVN texture for a cache operation");
     std::atomic_thread_fence(Order);
+    if constexpr (Order == std::memory_order_release) {
+        if (auto *b = horizon(context).gpu_backend; b && tex.address)
+            b->on_texture_write_texels(tex.address);
+    } else if constexpr (Order == std::memory_order_acquire) {
+        if (auto *b = horizon(context).gpu_backend; b && tex.address)
+            b->on_texture_read_texels(tex);
+    }
 }
 } // namespace
 

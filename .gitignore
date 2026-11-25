@@ -16,3 +16,19 @@ dm/games/*/cb_extent.tsv
 /.venv/
 /src/launcher/.build/
 /Inkypaint-nxnative-launcher.app/
+
+# Local Switch game data and console keys
+/the game files/
+/keys/
+*.keys
+*.nsp
+*.nsz
+*.xci
+*.xcz
+*.nca
+*.tik
+
+# Generated game packages and local CMake builds
+*.ipa
+CMakeCache.txt
+CMakeFiles/

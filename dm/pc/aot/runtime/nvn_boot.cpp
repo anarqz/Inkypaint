@@ -5,6 +5,7 @@
 #include "nvn.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -74,6 +75,13 @@ template<typename Object, auto Member> void set_member(Ctx *context) {
     using Value = std::remove_reference_t<decltype(object.*Member)>;
     object.*Member = static_cast<Value>(context->x[1]);
     write_guest(context, context->x[0], object);
+}
+
+void set_depth_mode(Ctx *context) {
+    auto device = read_guest<Device>(context, context->x[0]);
+    device.depth_mode = static_cast<uint32_t>(context->x[1]);
+    write_guest(context, context->x[0], device);
+    horizon(context).nvn_depth_mode.store(device.depth_mode, std::memory_order_relaxed);
 }
 
 template<typename Object, auto Member> void get_member(Ctx *context) {
@@ -236,6 +244,22 @@ template<unsigned Shift> void descriptor_handle(Ctx *context) {
     context->x[0] = uint64_t(uint32_t(context->x[1])) << Shift;
 }
 
+void get_current_timestamp_ns(Ctx *context) {
+    static const auto epoch = std::chrono::steady_clock::now();
+    context->x[0] = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - epoch).count());
+}
+
+void timestamp_to_ns(Ctx *context) {
+    // NVNcounterData: u64 counter, u64 timestamp (already in nanosecond-scaled GPU ticks).
+    const auto bytes = horizon(context).arena.readable_prefix(context->x[1], 16);
+    uint64_t ts = 0;
+    if (bytes.size() == 16) std::memcpy(&ts, bytes.data() + 8, 8);
+    context->x[0] = ts;
+}
+
+void return_zero_entry(Ctx *context) { context->x[0] = 0; }
+
 template<size_t Index> void unavailable(Ctx *) {
     throw std::runtime_error("[RED] Unimplemented PC NVN entry point " + std::string(NvnNames[Index]));
 }
@@ -255,8 +279,24 @@ template<size_t Index> GuestFn entry_point() {
         return debug_label;
     if (name == "nvnDeviceInstallDebugCallback") return install_debug_callback;
     if (name == "nvnDeviceRegisterFastClearColor" || name == "nvnDeviceRegisterFastClearDepth" ||
-        name == "nvnDeviceRegisterFastClearStencil")
+        name == "nvnDeviceRegisterFastClearStencil" || name == "nvnDeviceRegisterFastClearColori" ||
+        name == "nvnDeviceRegisterFastClearColorui")
         return register_fast_clear;
+    if (name == "nvnDeviceGetCurrentTimestampInNanoseconds") return get_current_timestamp_ns;
+    if (name == "nvnDeviceGetTimestampInNanoseconds") return timestamp_to_ns;
+    if (name == "nvnDeviceApplyDeferredFinalizes" || name == "nvnDeviceSetIntermediateShaderCache" ||
+        name == "nvnDeviceSetAutomaticCheckpointsByDebugGroup" ||
+        name == "nvnDeviceSetAutomaticCheckpointsEnable" ||
+        name == "nvnDeviceSetAutomaticCheckpointsMask" ||
+        name == "nvnDeviceSetAutomaticCheckpointsSamplingInterval" ||
+        name == "nvnDeviceSetCheckpointCallStacksEnable" ||
+        name == "nvnDeviceSetCheckpointMaxCallStacksDepth" ||
+        name == "nvnDeviceWalkDebugDatabase")
+        return debug_label;
+    if (name == "nvnBufferGetDebugID" || name == "nvnTextureGetDebugID" || name == "nvnSamplerGetDebugID" ||
+        name == "nvnDeviceIsExternalDebuggerAttached" || name == "nvnDeviceGenerateDebugDomainId" ||
+        name == "nvnSyncCreateGLSync" || name == "nvnSyncInitializeFromFencedGLSync")
+        return return_zero_entry;
     if (name == "nvnDeviceGetTextureHandle") return texture_handle;
     if (name == "nvnDeviceGetImageHandle" || name == "nvnDeviceGetTexelFetchHandle" ||
         name == "nvnDeviceGetSeparateTextureHandle")
@@ -264,7 +304,7 @@ template<size_t Index> GuestFn entry_point() {
     if (name == "nvnDeviceGetSeparateSamplerHandle") return descriptor_handle<20>;
     if (name == "nvnDeviceSetWindowOriginMode") return set_member<Device, &Device::origin>;
     if (name == "nvnDeviceGetWindowOriginMode") return get_member<Device, &Device::origin>;
-    if (name == "nvnDeviceSetDepthMode") return set_member<Device, &Device::depth_mode>;
+    if (name == "nvnDeviceSetDepthMode") return set_depth_mode;
     if (name == "nvnDeviceGetDepthMode") return get_member<Device, &Device::depth_mode>;
     if (name == "nvnMemoryPoolBuilderSetDefaults") return set_pool_defaults;
     if (name == "nvnMemoryPoolBuilderSetDevice") return set_member<PoolBuilder, &PoolBuilder::device>;

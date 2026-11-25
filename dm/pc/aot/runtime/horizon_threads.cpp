@@ -33,6 +33,10 @@ HorizonThreads::HorizonThreads(GuestArena &arena) : arena_(arena) {
 }
 
 HorizonThreads::~HorizonThreads() {
+    stop();
+}
+
+void HorizonThreads::stop() {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
@@ -146,7 +150,13 @@ void HorizonThreads::run(Thread &thread) {
         call_indirect(&thread.context, thread.entry);
         throw std::runtime_error("Guest worker returned without calling ExitThread");
     } catch (const ExitThread &) {
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "[RED] PC guest worker thread %#x exception: %s\n",
+                     current_handle, error.what());
+        failure = std::current_exception();
     } catch (...) {
+        std::fprintf(stderr, "[RED] PC guest worker thread %#x unknown exception\n",
+                     current_handle);
         failure = std::current_exception();
     }
 
@@ -175,6 +185,36 @@ bool HorizonThreads::close(uint32_t handle) {
     if (slot == workers_.end() || slot->second.closed) return false;
     slot->second.closed = true;
     reap();
+    return true;
+}
+
+bool HorizonThreads::wait_handle(uint32_t handle, int64_t timeout_ns, uint32_t &result) {
+    std::unique_lock lock(mutex_);
+    if (stopping_) throw ExitThread{};
+    auto *thread = find(handle);
+    if (!thread) return false;
+    if (thread == &main_) {
+        // Main thread never signals exit while running.
+        if (timeout_ns == 0) { result = TimedOut; return true; }
+        if (timeout_ns > 0)
+            changed_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), [this] { return stopping_ || failure_; });
+        else
+            changed_.wait(lock, [this] { return stopping_ || failure_; });
+        if (stopping_) throw ExitThread{};
+        if (failure_) std::rethrow_exception(failure_);
+        result = TimedOut;
+        return true;
+    }
+    const auto done = [&] { return thread->exited || stopping_ || failure_; };
+    if (timeout_ns == 0) {
+        result = thread->exited ? 0 : TimedOut;
+        return true;
+    }
+    if (timeout_ns < 0) changed_.wait(lock, done);
+    else changed_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), done);
+    if (stopping_) throw ExitThread{};
+    if (failure_) std::rethrow_exception(failure_);
+    result = thread->exited ? 0 : TimedOut;
     return true;
 }
 

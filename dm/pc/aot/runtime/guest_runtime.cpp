@@ -67,8 +67,7 @@ void GuestRuntime::register_override(uint64_t address, GuestFn function) {
     generation_ = ++runtime_generation;
 }
 
-GuestFn GuestRuntime::find(uint64_t address, uint64_t caller_lr) const {
-    if (const auto override = overrides_.find(address); override != overrides_.end()) return override->second;
+GuestFn GuestRuntime::find_original(uint64_t address, uint64_t caller_lr) const {
     const auto next = std::upper_bound(modules_.begin(), modules_.end(), address,
         [](uint64_t target, const Module &module) { return target < module.address; });
     if (next != modules_.begin()) {
@@ -82,6 +81,15 @@ GuestFn GuestRuntime::find(uint64_t address, uint64_t caller_lr) const {
     message << "Unresolved AOT guest address " << address << " (0x" << std::hex << address
             << ") from LR 0x" << caller_lr;
     throw std::runtime_error(message.str());
+}
+
+GuestFn GuestRuntime::find(uint64_t address, uint64_t caller_lr) const {
+    if (const auto override = overrides_.find(address); override != overrides_.end()) return override->second;
+    return find_original(address, caller_lr);
+}
+
+void GuestRuntime::call_original(Ctx &context, uint64_t address) const {
+    find_original(address, context.x[30])(&context);
 }
 
 // A translated guest repeatedly visits the same indirect call targets.
@@ -114,6 +122,7 @@ void GuestRuntime::yield(Ctx &context) const {
 } // namespace pc_aot
 
 void call_indirect(Ctx *ctx, uint64_t target) { active().call(*ctx, target); }
+void call_original(Ctx *ctx, uint64_t target) { active().call_original(*ctx, target); }
 void guest_svc(Ctx *ctx, uint32_t imm) { active().syscall(*ctx, imm); }
 void guest_yield(Ctx *ctx) { active().yield(*ctx); }
 

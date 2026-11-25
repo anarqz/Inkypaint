@@ -18,7 +18,10 @@ enum class BindingKind : uint8_t {
     CbufDriver0,       // NVN driver c[0] table (SSBOs, dispatch dims, base instance)
     CbufDriver1,       // Shader's own c[1] constant segment
     CbufDriver2,       // NVN driver c[2] handle table (textures, samplers, images)
-    CbufSupport,       // Ryujinx translator support buffer
+    CbufSupport,       // Ryujinx translator support buffer (binding 0)
+    CbufSizes,         // DMSH_CBSIZE_BANK (slot 25): bound uniform buffer byte sizes
+    CbufTbias,         // DMSH_TBIAS_BANK (slot 26): buffer texture element offsets
+    CbufSblen,         // DMSH_SBLEN_BANK (slot 27): bounded storage buffer lengths
     SbufSlot,          // NVN storage buffer slot
     SbufCsUbo,         // Compute shader UBO slot read via c[0] DMSH_C0_CS_UBO as storage buffer
     SbufBindlessUbo,   // Bindless SSBO address at byte_offset inside UBO ubo_slot
@@ -44,11 +47,14 @@ struct ReflectedBinding {
     uint32_t byte_offset = 0;   // Byte offset inside c[slot] for bindless handles/SSBOs
     uint32_t sampler_offset = 0;// Byte offset inside sampler_cbuf
     uint8_t handle_type = 0;    // Ryujinx TextureHandleType (0..4)
+    VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM; // Expected SPIR-V OpTypeImage view type
 };
 
 struct CompiledShader {
+    std::string key;
     VkShaderModule module = VK_NULL_HANDLE;
     VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
+    uint32_t frag_out_map = 0; // Non-zero bitmask (4 bits/target) from .res.json
     std::vector<ReflectedBinding> bindings;
     std::vector<uint8_t> c1_bytes;
     VkBuffer c1_buffer = VK_NULL_HANDLE;
@@ -59,6 +65,7 @@ struct ProgramLayout {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
     std::vector<ReflectedBinding> bindings; // set 0 bindings sorted by binding index
+    bool uses_push_descriptor = false;
 };
 
 // Reflect descriptor bindings directly from SPIR-V words (no external library needed).
@@ -78,7 +85,8 @@ public:
     ShaderLibrary &operator=(const ShaderLibrary &) = delete;
 
     void init(VkPhysicalDevice gpu, VkDevice device, const std::filesystem::path &shader_dir = {},
-              const std::filesystem::path &pipeline_cache_path = {});
+              const std::filesystem::path &pipeline_cache_path = {},
+              bool supports_push_descriptor = false, uint32_t max_push_descriptors = 0);
     void destroy(bool device_lost = false);
 
     // Register a SPIR-V shader directly in memory (with optional .res.json and c1 bytes).
@@ -102,6 +110,8 @@ private:
 
     VkPhysicalDevice gpu_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
+    bool supports_push_descriptor_ = false;
+    uint32_t max_push_descriptors_ = 0;
     std::filesystem::path shader_dir_;
     std::filesystem::path cache_path_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;

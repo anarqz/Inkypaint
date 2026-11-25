@@ -6,8 +6,10 @@ const char PC_NVN_SKIP_DRAW[] = "skip-draw";
 
 static const char *bind_vertices(VkCommandBuffer commands, const pc_nvn_replay_state *state,
                                  uint32_t slot, uint64_t address, uint64_t size) {
-    if (slot >= state->vertex_bindings || !state->resolve || !size)
+    if (slot >= state->vertex_bindings || !state->resolve)
         return "Unsupported NVN vertex buffer binding";
+    if (!size && !address) return NULL;
+    if (!size) return "Unsupported NVN vertex buffer binding";
     pc_nvn_buffer resolved = {0};
     state->resolve(state->context, address, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &resolved);
     if (!resolved.buffer || size > resolved.available) return "Unmapped NVN vertex buffer range";
@@ -96,11 +98,11 @@ static const char *record_pipeline_state(pc_nvn_pipeline_state *pipeline, const 
 
 static const char *prepare_draw(VkCommandBuffer commands, const pc_nvn_replay_state *state,
                                 uint32_t primitive) {
+    if (state->prepare_draw) return state->prepare_draw(state->context, commands, primitive, state->pipeline);
     if (state->ensure_draw_pass) {
         const char *err = state->ensure_draw_pass(state->context, commands);
         if (err) return err;
     }
-    if (state->prepare_draw) return state->prepare_draw(state->context, commands, primitive, state->pipeline);
     return primitive == state->primitive ? NULL : "Unsupported NVN draw for the bound pipeline";
 }
 
@@ -135,6 +137,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_clear_color clear;
             if (length != sizeof clear) return "Invalid NVN color clear";
             memcpy(&clear, payload, sizeof clear);
+            if (state->pipeline && !state->pipeline->render_enable) break;
             if (state->clear_color) {
                 const char *err = state->clear_color(state->context, commands, &clear);
                 if (err) return err;
@@ -152,6 +155,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_clear_ds clear;
             if (length != sizeof clear) return "Invalid NVN depth-stencil clear";
             memcpy(&clear, payload, sizeof clear);
+            if (state->pipeline && !state->pipeline->render_enable) break;
             if (state->clear_depth_stencil) {
                 const char *err = state->clear_depth_stencil(state->context, commands, &clear);
                 if (err) return err;
@@ -301,15 +305,32 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             if (state->pipeline) {
                 if (rc.mode == 2) state->pipeline->render_enable = 1;
                 else if (rc.mode == 3) state->pipeline->render_enable = 0;
-                else state->pipeline->render_enable = 1;
+                else if (state->read_u32 && rc.addr) {
+                    uint64_t x = (uint64_t)state->read_u32(state->context, rc.addr) |
+                                 ((uint64_t)state->read_u32(state->context, rc.addr + 4) << 32);
+                    uint64_t y = (uint64_t)state->read_u32(state->context, rc.addr + 16) |
+                                 ((uint64_t)state->read_u32(state->context, rc.addr + 20) << 32);
+                    state->pipeline->render_enable = (rc.mode == 0) ? (x == y) : (x != y);
+                } else {
+                    state->pipeline->render_enable = 1;
+                }
             }
             break;
         }
         case OP_VP_SWIZZLE:
         case OP_TF_BIND:
         case OP_TF_STATE:
-        case OP_RESET_COUNTER:
             break;
+        case OP_RESET_COUNTER: {
+            if (length < 8) return "Invalid NVN ResetCounter record";
+            uint64_t type = 0;
+            memcpy(&type, payload, 8);
+            if (state->reset_counter) {
+                const char *err = state->reset_counter(state->context, commands, type);
+                if (err) return err;
+            }
+            break;
+        }
         case OP_SET_TEX_POOL:
         case OP_SET_SAMP_POOL: {
             p_set_pool sp;
@@ -580,7 +601,10 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 return "Invalid NVN draw record";
             p_draw draw = {0};
             memcpy(&draw, payload, length);
-            if (draw.mdi_cnt) return "Unsupported NVN indirect-count draw";
+            if (draw.mdi_cnt) {
+                if (!state->read_u32) return "Unsupported NVN indirect-count draw";
+                if ((uint32_t)draw.mdi_i >= state->read_u32(state->context, draw.mdi_cnt)) break;
+            }
             if (state->pipeline && !state->pipeline->render_enable) break;
             const char *error = prepare_draw(commands, state, (uint32_t)draw.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
@@ -593,8 +617,23 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             } else {
                 if (draw.first < 0 || draw.count < 0 || draw.instances < 0 || draw.base_instance < 0)
                     return "Invalid NVN direct draw";
-                vkCmdDraw(commands, (uint32_t)draw.count, draw.instances ? (uint32_t)draw.instances : 1,
-                          (uint32_t)draw.first, (uint32_t)draw.base_instance);
+                if ((draw.prim == NVN_DRAW_PRIMITIVE_QUADS || draw.prim == NVN_DRAW_PRIMITIVE_QUAD_STRIP) &&
+                    state->prepare_indices) {
+                    pc_nvn_buffer ib = {0};
+                    VkIndexType vk_it = VK_INDEX_TYPE_UINT32;
+                    uint32_t out_cnt = 0;
+                    const char *ierr = state->prepare_indices(state->context, draw.prim, -1, 0,
+                                                              draw.count, draw.first, 0, 0,
+                                                              &ib, &vk_it, &out_cnt);
+                    if (ierr) return ierr;
+                    if (!out_cnt) break;
+                    vkCmdBindIndexBuffer(commands, ib.buffer, ib.offset, vk_it);
+                    vkCmdDrawIndexed(commands, out_cnt, draw.instances ? (uint32_t)draw.instances : 1,
+                                     0, 0, (uint32_t)draw.base_instance);
+                } else {
+                    vkCmdDraw(commands, (uint32_t)draw.count, draw.instances ? (uint32_t)draw.instances : 1,
+                              (uint32_t)draw.first, (uint32_t)draw.base_instance);
+                }
             }
             break;
         }
@@ -603,13 +642,53 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 return "Invalid NVN indexed draw record";
             p_draw_idx draw = {0};
             memcpy(&draw, payload, length);
-            if (draw.mdi_cnt || !state->resolve) return "Unsupported NVN indexed draw";
+            if (!state->resolve) return "Unsupported NVN indexed draw";
+            if (draw.mdi_cnt) {
+                if (!state->read_u32) return "Unsupported NVN indexed draw";
+                if ((uint32_t)draw.mdi_i >= state->read_u32(state->context, draw.mdi_cnt)) break;
+            }
             if (state->pipeline && !state->pipeline->render_enable) break;
             const char *error = prepare_draw(commands, state, (uint32_t)draw.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
             if (error) return error;
             if (!draw.ind && (draw.count < 0 || draw.instances < 0 || draw.base_instance < 0))
                 return "Invalid NVN indexed direct draw";
+            const int needs_expand =
+                (draw.itype == NVN_INDEX_TYPE_UNSIGNED_BYTE) ||
+                (draw.prim == NVN_DRAW_PRIMITIVE_QUADS || draw.prim == NVN_DRAW_PRIMITIVE_QUAD_STRIP);
+            if (needs_expand && state->prepare_indices) {
+                uint32_t pr_en = state->pipeline ? state->pipeline->prim_restart_enable : 0;
+                uint32_t pr_idx = state->pipeline ? state->pipeline->prim_restart_index : 0;
+                int32_t cnt = draw.count;
+                uint64_t ibuf_addr = draw.ibuf;
+                int32_t base_v = draw.base_vertex;
+                uint32_t insts = draw.instances ? (uint32_t)draw.instances : 1;
+                uint32_t base_inst = (uint32_t)draw.base_instance;
+                if (draw.ind && state->read_u32) {
+                    cnt = (int32_t)state->read_u32(state->context, draw.ind + 0);
+                    insts = state->read_u32(state->context, draw.ind + 4);
+                    uint32_t first_idx = state->read_u32(state->context, draw.ind + 8);
+                    base_v = (int32_t)state->read_u32(state->context, draw.ind + 12);
+                    base_inst = state->read_u32(state->context, draw.ind + 16);
+                    uint32_t s = draw.itype == NVN_INDEX_TYPE_UNSIGNED_BYTE ? 1u
+                               : draw.itype == NVN_INDEX_TYPE_UNSIGNED_SHORT ? 2u : 4u;
+                    ibuf_addr += (uint64_t)first_idx * s;
+                    if (!cnt || !insts) break;
+                } else if (draw.ind) {
+                    return "Unsupported NVN indexed indirect expansion";
+                }
+                pc_nvn_buffer resolved = {0};
+                VkIndexType type = VK_INDEX_TYPE_UINT16;
+                uint32_t out_cnt = 0;
+                const char *ierr = state->prepare_indices(state->context, draw.prim, draw.itype,
+                                                          ibuf_addr, cnt, 0, pr_en, pr_idx,
+                                                          &resolved, &type, &out_cnt);
+                if (ierr) return ierr;
+                if (!out_cnt) break;
+                vkCmdBindIndexBuffer(commands, resolved.buffer, resolved.offset, type);
+                vkCmdDrawIndexed(commands, out_cnt, insts, 0, base_v, base_inst);
+                break;
+            }
             VkIndexType type;
             uint32_t stride;
             switch (draw.itype) {
@@ -640,6 +719,12 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             memcpy(&md, payload, sizeof md);
             if (state->pipeline && !state->pipeline->render_enable) break;
             if (md.max <= 0 || md.stride < 0 || !state->resolve) break;
+            uint32_t draw_cnt = (uint32_t)md.max;
+            if (md.cnt && state->read_u32) {
+                uint32_t actual = state->read_u32(state->context, md.cnt);
+                if (actual < draw_cnt) draw_cnt = actual;
+                if (!draw_cnt) break;
+            }
             const char *error = prepare_draw(commands, state, (uint32_t)md.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
             if (error) return error;
@@ -652,12 +737,12 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 const uint32_t stride = md.stride ? (uint32_t)md.stride : (uint32_t)sizeof(VkDrawIndexedIndirectCommand);
                 const pc_nvn_buffer args = resolve_indirect(state, md.ind, stride);
                 if (!args.buffer) return "Unmapped NVN multi-draw indirect buffer";
-                vkCmdDrawIndexedIndirect(commands, args.buffer, args.offset, (uint32_t)md.max, stride);
+                vkCmdDrawIndexedIndirect(commands, args.buffer, args.offset, draw_cnt, stride);
             } else {
                 const uint32_t stride = md.stride ? (uint32_t)md.stride : (uint32_t)sizeof(VkDrawIndirectCommand);
                 const pc_nvn_buffer args = resolve_indirect(state, md.ind, stride);
                 if (!args.buffer) return "Unmapped NVN multi-draw indirect buffer";
-                vkCmdDrawIndirect(commands, args.buffer, args.offset, (uint32_t)md.max, stride);
+                vkCmdDrawIndirect(commands, args.buffer, args.offset, draw_cnt, stride);
             }
             break;
         }

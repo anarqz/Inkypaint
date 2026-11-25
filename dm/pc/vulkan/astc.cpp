@@ -409,6 +409,7 @@ void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
     uint32_t part_seed = 0;
     uint32_t cem[4]{};
     uint32_t cem_values = 0;
+    uint32_t extra_cem_bits = 0;
     if (partitions == 1) {
         cem[0] = read_bits(block, config_pos, 4);
         config_pos += 4;
@@ -425,20 +426,28 @@ void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
                 cem_values += ((shared >> 2) + 1) * 2;
             }
         } else {
+            // Khronos ASTC C.2.11: mixed-class multi-partition CEM stores (3*partitions - 4)
+            // extra bits immediately below the weight stream.
             const uint32_t base_class = (base_cem & 3u) - 1;
+            extra_cem_bits = 3u * partitions - 4u;
+            const uint32_t hi_bits = (128u >= weight_bits + extra_cem_bits)
+                ? read_bits(block, 128u - weight_bits - extra_cem_bits, extra_cem_bits) : 0u;
+            const uint32_t cm = (base_cem >> 2) | (hi_bits << 4);
             for (uint32_t p = 0; p < partitions; ++p) {
-                const uint32_t c = base_class + ((base_cem >> (2 + p)) & 1u);
-                cem[p] = (c << 2);
+                const uint32_t c = base_class + ((cm >> p) & 1u);
+                const uint32_t m = (cm >> (partitions + 2u * p)) & 3u;
+                cem[p] = (c << 2) | m;
                 cem_values += (c + 1) * 2;
             }
         }
     }
 
     uint32_t ccs = 0;
-    uint32_t extra_bits = 0;
+    uint32_t extra_bits = extra_cem_bits;
     if (dual_plane) {
-        extra_bits = 2;
-        ccs = read_bits(block, 128 - weight_bits - 2, 2);
+        extra_bits += 2;
+        if (128u >= weight_bits + extra_bits)
+            ccs = read_bits(block, 128u - weight_bits - extra_bits, 2);
     }
     const uint32_t avail_color_bits = (128u > config_pos + weight_bits + extra_bits)
         ? (128u - config_pos - weight_bits - extra_bits) : 0u;

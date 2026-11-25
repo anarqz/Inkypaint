@@ -35,6 +35,7 @@ add_library(inkypaint-aot-runtime STATIC
     runtime/hid_boot.cpp
     runtime/horizon_boot.cpp
     runtime/horizon_ipc.cpp
+    runtime/horizon_services.cpp
     runtime/horizon_threads.cpp
     runtime/nvn_boot.cpp
     runtime/nvn_buffer.cpp
@@ -50,6 +51,7 @@ add_library(inkypaint-aot-runtime STATIC
     runtime/nvn_texels.cpp
     runtime/nvn_window.cpp
     runtime/romfs_service.cpp
+    runtime/shared_font.cpp
     runtime/startup.cpp
     ../../gfx/nvn/nvn_tex.c
     ../../gfx/tex/nvn_deswizzle.c)
@@ -65,6 +67,8 @@ if(APPLE)
     target_link_libraries(inkypaint-aot-runtime PUBLIC "-framework AudioToolbox")
 elseif(WIN32)
     target_link_libraries(inkypaint-aot-runtime PUBLIC winmm)
+elseif(UNIX)
+    target_link_libraries(inkypaint-aot-runtime PUBLIC ${CMAKE_DL_LIBS})
 endif()
 target_compile_features(inkypaint-aot-runtime PUBLIC cxx_std_20 PRIVATE c_std_11)
 add_executable(inkypaint-aot-smoke tests/smoke.cpp ${aot_sources})
@@ -133,6 +137,19 @@ if(INKYPAINT_AOT_RUN_MODULE)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU" AND NOT CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
         target_compile_options(inkypaint-aot-lifted PRIVATE -O2 -Wno-parentheses-equality -Wno-unused-label)
     endif()
+    set(INKYPAINT_AOT_O0_FILES "" CACHE STRING "Semicolon-separated lifted .cpp basenames to compile at -O0")
+    foreach(src_path IN LISTS lifted_sources)
+        get_filename_component(src_name "${src_path}" NAME)
+        if(src_name MATCHES "_o0_[0-9]+\\.cpp$")
+            set_source_files_properties("${src_path}" PROPERTIES COMPILE_OPTIONS "-O0;-URT_FORCE_INLINE")
+        endif()
+    endforeach()
+    foreach(o0_name IN LISTS INKYPAINT_AOT_O0_FILES)
+        set(o0_path "${INKYPAINT_AOT_RUN_SOURCES}/${o0_name}")
+        if(EXISTS "${o0_path}")
+            set_source_files_properties("${o0_path}" PROPERTIES COMPILE_OPTIONS "-O0;-URT_FORCE_INLINE")
+        endif()
+    endforeach()
     add_executable(inkypaint-aot-run runtime/run_module.cpp)
     target_include_directories(inkypaint-aot-run PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(inkypaint-aot-run PRIVATE inkypaint-aot-lifted inkypaint-aot-runtime)

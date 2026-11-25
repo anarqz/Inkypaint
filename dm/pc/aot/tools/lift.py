@@ -708,22 +708,41 @@ def main():
     written = set()
 
     class Chunk:
-        def __init__(self, name, size):
-            self.name, self.size, self.n = name, size, 0
-            self.code, self.callees, self.defs, self.count = [], set(), set(), 0
+        def __init__(self, name, size, max_bytes=4 * 1024 * 1024):
+            self.name, self.size, self.max_bytes, self.n = name, size, max_bytes, 0
+            self.code, self.callees, self.defs, self.count, self.bytes = [], set(), set(), 0, 0
 
         def flush(self):
             if self.code and not a.stats_only:
                 decls = "".join(f"void {fname(t)}(Ctx* c);\n" for t in sorted(self.callees | self.defs))
+                body = "\n".join(self.code)
+                extra_inc = '#include "crypto_simd.h"\n' if any(
+                    tok in body for tok in ("vaese(", "vaesd(", "vaesmc(", "vaesimc(", "vpmull64(", "vsha1", "vsha256")
+                ) else ""
+                crc_head = (
+                    '#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))\n'
+                    '#pragma clang attribute push (__attribute__((target("crc32"))), apply_to = function)\n'
+                    '#endif\n'
+                ) if "crc32c_" in body else ""
+                crc_tail = (
+                    '\n#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))\n'
+                    '#pragma clang attribute pop\n'
+                    '#endif\n'
+                ) if crc_head else ""
                 path = gen / f"{a.module}_{self.name}{self.n:03}.cpp"
-                write_if_changed(path, f'#include "cpu.h"\n\nextern uint64_t g_base_{a.module};\n'
-                                 f'#define MB g_base_{a.module}\n\n{decls}\n' + "\n".join(self.code))
+                write_if_changed(path, f'#include "cpu.h"\n{extra_inc}\n{crc_head}extern uint64_t g_base_{a.module};\n'
+                                 f'#define MB g_base_{a.module}\n\n{decls}\n' + body + crc_tail)
                 written.add(path)
             if self.count:
                 self.n += 1
-            self.code, self.callees, self.defs, self.count = [], set(), set(), 0
+            self.code, self.callees, self.defs, self.count, self.bytes = [], set(), set(), 0, 0
 
-    normal, hotc = Chunk("", a.chunk), Chunk("hot_", a.hot_chunk)
+    normal = Chunk("", a.chunk)
+    hotc = Chunk("hot_", a.hot_chunk)
+    # Huge unrolled functions (>256 KB of lifted C++) can stall Clang's optimizer for 30+ minutes;
+    # route them into *_o0_*.cpp chunks compiled at -O0 without RT_FORCE_INLINE.
+    o0c = Chunk("o0_", max(1, a.chunk // 4), max_bytes=8 * 1024 * 1024)
+    HUGE_FN_BYTES = 256 * 1024
 
     region_members = {}
     for f in funcs:
@@ -746,24 +765,24 @@ def main():
             if ok:
                 clean.append(f["addr"])
             defs = {start}
-        normal.count += 1
-        hotc.count += is_hot
-        target = hotc if is_hot else normal
+        is_huge = len(code) >= HUGE_FN_BYTES and not is_hot
+        target = hotc if is_hot else (o0c if is_huge else normal)
+        target.count += 1
+        target.bytes += len(code)
         target.code.append(code)
         target.defs |= defs
         target.callees |= {t for t in callees if t in mod.direct_starts}
-        if normal.count >= normal.size:
-            normal.flush()
-        if hotc.count >= hotc.size:
-            hotc.flush()
+        if target.count >= target.size or target.bytes >= target.max_bytes:
+            target.flush()
         if idx % 20000 == 0 and idx:
             print(f"  {idx:,}/{len(funcs):,}", flush=True)
     normal.flush()
     hotc.flush()
+    o0c.flush()
     if not a.stats_only:
         for old in gen.glob(f"{a.module}_*.cpp"):
             suffix = old.stem[len(a.module) + 1:]
-            if old not in written and re.fullmatch(r"(?:hot_)?[0-9]{3,}", suffix):
+            if old not in written and re.fullmatch(r"(?:hot_|o0_)?[0-9]{3,}", suffix):
                 old.unlink()
 
     if not a.stats_only:

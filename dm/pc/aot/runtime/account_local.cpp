@@ -118,9 +118,20 @@ void check_network_account(Ctx *ctx) {
     write_guest(ctx, ctx->x[0], uint8_t{0});
     ctx->x[0] = 0;
 }
+
+// Offline local user: no Nintendo/network service account exists.
+void account_unavailable(Ctx *ctx) { ctx->x[0] = AccountFailure; }
+void account_noop(Ctx *) {}
 } // namespace
 
 GuestFn account_override(std::string_view name) {
+    if (name == "_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE" ||
+        name == "_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE" ||
+        name == "_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm" ||
+        name == "_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE" ||
+        name == "_ZN2nn7account16LoadProfileImageEPmPvmRKNS0_3UidE")
+        return account_unavailable;
+    if (name == "_ZN2nn7account13PushOpenUsersEv") return account_noop;
     if (name == "_ZN2nn7account10InitializeEv") return initialize;
     if (name == "_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE") return open_preselected;
     if (name == "_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE") return try_open_preselected;

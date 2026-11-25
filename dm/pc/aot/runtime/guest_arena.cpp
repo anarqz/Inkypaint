@@ -37,6 +37,16 @@ GuestArena::GuestArena(size_t size) : memory_(nullptr), size_(size), page_(0) {
     if (base != MAP_FAILED) memory_ = static_cast<uint8_t *>(base);
 #endif
     if (!memory_) throw std::runtime_error("Could not reserve the AOT guest arena");
+    publish_snapshot_locked();
+}
+
+void GuestArena::publish_snapshot_locked() {
+    auto snap = std::make_unique<Snapshot>();
+    snap->regions = regions_;
+    snap->stack_mappings = stack_mappings_;
+    const Snapshot *raw = snap.get();
+    snapshots_.push_back(std::move(snap));
+    snapshot_.store(raw, std::memory_order_release);
 }
 
 GuestArena::~GuestArena() {
@@ -79,6 +89,7 @@ void GuestArena::commit_locked(uint64_t address, size_t size, State state) {
 #endif
     if (!ok) throw std::runtime_error("Could not commit AOT guest pages");
     regions_.insert(next, Region{address, size, state});
+    publish_snapshot_locked();
 }
 
 void GuestArena::resize_heap(uint64_t address, size_t current, size_t size) {
@@ -119,6 +130,7 @@ void GuestArena::resize_heap(uint64_t address, size_t current, size_t size) {
     }
     if (size) region->size = size;
     else regions_.erase(region);
+    publish_snapshot_locked();
 }
 
 bool GuestArena::map_stack(uint64_t destination, uint64_t source, size_t size) {
@@ -153,6 +165,7 @@ bool GuestArena::map_stack(uint64_t destination, uint64_t source, size_t size) {
         [](const Region &region, uint64_t address) { return region.address < address; });
     regions_.insert(position, Region{destination, size, State::Stack});
     stack_mappings_.push_back({destination, source, size});
+    publish_snapshot_locked();
     return true;
 }
 
@@ -172,6 +185,7 @@ bool GuestArena::unmap_stack(uint64_t destination, uint64_t source, size_t size)
     std::memcpy(memory_ + source, memory_ + destination, size);
     regions_.erase(region);
     stack_mappings_.erase(mapping);
+    publish_snapshot_locked();
 
     const auto first = rounded(destination);
     const auto last = (destination + size) & ~uint64_t(page_ - 1);
@@ -282,6 +296,7 @@ bool GuestArena::update_mapping(Region old, uint64_t address, size_t size, uint3
         }
     }
     regions_.swap(updated);
+    publish_snapshot_locked();
     return true;
 }
 
@@ -313,11 +328,41 @@ void GuestArena::map_image(uint64_t address, size_t size, const std::filesystem:
     if (base == MAP_FAILED) throw std::runtime_error("Could not map the linked AOT image");
 #endif
     regions_.insert(next, Region{address, size, State::CodeData});
+    publish_snapshot_locked();
 }
 
 GuestArena::Region GuestArena::query(uint64_t address) const {
-    std::shared_lock lock(mutex_);
-    return query_locked(address);
+    const Snapshot *snap = snapshot_.load(std::memory_order_acquire);
+    return query_snapshot(*snap, address);
+}
+
+GuestArena::Region GuestArena::query_snapshot(const Snapshot &snap, uint64_t address) const {
+    if (address >= size_) return {static_cast<uint64_t>(size_), uint64_t(0) - size_, State::Free};
+    const auto &regions = snap.regions;
+    const auto next = std::upper_bound(regions.begin(), regions.end(), address,
+        [](uint64_t target, const Region &region) { return target < region.address; });
+    const auto preceding = next == regions.begin() ? nullptr : &*(next - 1);
+    const uint64_t start = preceding ? preceding->address + preceding->size : 0;
+    const uint64_t end = next == regions.end() ? size_ : next->address;
+    if (address >= start) return {start, end - start, State::Free};
+
+    Region result = *preceding;
+    uint64_t lower = result.address, upper = result.address + result.size;
+    for (const auto &mapping : snap.stack_mappings) {
+        const auto source_end = mapping.source + mapping.size;
+        if (source_end <= address) lower = std::max(lower, source_end);
+        else if (mapping.source > address) upper = std::min(upper, mapping.source);
+        else {
+            lower = std::max(lower, mapping.source);
+            upper = std::min(upper, source_end);
+            result.attribute |= 1;
+            result.permission = 0;
+            break;
+        }
+    }
+    result.address = lower;
+    result.size = upper - lower;
+    return result;
 }
 
 GuestArena::Region GuestArena::query_locked(uint64_t address) const {

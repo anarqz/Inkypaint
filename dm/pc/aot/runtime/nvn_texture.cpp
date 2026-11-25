@@ -60,6 +60,51 @@ void set_packaged_data(Ctx *context) {
     write_guest(context, context->x[0], builder);
 }
 
+void get_packaged_data(Ctx *context) {
+    context->x[0] = read_guest<Builder>(context, context->x[0]).packaged_data;
+}
+
+void get_packaged_layout(Ctx *context) {
+    const auto builder = read_guest<Builder>(context, context->x[0]);
+    if (context->x[1]) write_guest(context, context->x[1], builder.packaged_layout);
+}
+
+void get_zero_u32(Ctx *context) { context->x[0] = 0; }
+
+template<typename Object> void get_sparse_tile_layout(Ctx *context) {
+    const auto obj = read_guest<Object>(context, context->x[0]);
+    NVNtextureSparseTileLayout out{};
+    uint32_t tw = 0, th = 0, td = 0;
+    out.numTiledLevels = static_cast<int>(nvn_tex_sparse_tiles(&obj.state.description, &tw, &th, &td));
+    out.tileWidth = static_cast<int>(tw);
+    out.tileHeight = static_cast<int>(th);
+    out.tileDepth = static_cast<int>(td);
+    write_guest(context, context->x[1], out);
+}
+
+void compare_textures(Ctx *context) {
+    const auto a = read_guest<NvnTexture>(context, context->x[0]);
+    const auto b = read_guest<NvnTexture>(context, context->x[1]);
+    const bool eq = std::memcmp(&a.state.description, &b.state.description, sizeof a.state.description) == 0 &&
+                    a.address == b.address && a.state.swizzle == b.state.swizzle;
+    context->x[0] = eq ? 1u : 0u;
+}
+
+void compare_views(Ctx *context) {
+    const auto a = read_guest<view_t>(context, context->x[0]);
+    const auto b = read_guest<view_t>(context, context->x[1]);
+    const bool eq = a.set_levels == b.set_levels && a.set_layers == b.set_layers &&
+                    a.set_format == b.set_format && a.set_target == b.set_target &&
+                    a.set_swizzle == b.set_swizzle && a.set_dsmode == b.set_dsmode &&
+                    (!a.set_levels || (a.base_level == b.base_level && a.nlevels == b.nlevels)) &&
+                    (!a.set_layers || (a.min_layer == b.min_layer && a.nlayers == b.nlayers)) &&
+                    (!a.set_format || a.format == b.format) &&
+                    (!a.set_target || a.target == b.target) &&
+                    (!a.set_swizzle || std::memcmp(a.swz, b.swz, sizeof a.swz) == 0) &&
+                    (!a.set_dsmode || a.dsmode == b.dsmode);
+    context->x[0] = eq ? 1u : 0u;
+}
+
 void set_packaged_layout(Ctx *context) {
     auto builder = read_guest<Builder>(context, context->x[0]);
     builder.packaged_layout = context->x[1] ?
@@ -325,6 +370,11 @@ constexpr Entry Entries[] = {
     {"nvnTextureBuilderSetStorage", set_storage},
     {"nvnTextureBuilderSetPackagedTextureData", set_packaged_data},
     {"nvnTextureBuilderSetPackagedTextureLayout", set_packaged_layout},
+    {"nvnTextureBuilderGetPackagedTextureData", get_packaged_data},
+    {"nvnTextureBuilderGetPackagedTextureLayout", get_packaged_layout},
+    {"nvnTextureBuilderSetGLTextureName", debug_label},
+    {"nvnTextureBuilderGetGLTextureName", get_zero_u32},
+    {"nvnTextureBuilderGetSparseTileLayout", get_sparse_tile_layout<Builder>},
     {"nvnTextureBuilderSetSwizzle", set_swizzle},
     {"nvnTextureBuilderSetDepthStencilMode", set_stencil},
     {"nvnTextureBuilderGetStorageSize", get_builder_layout<&nvn_texlayout::size>},
@@ -369,6 +419,9 @@ constexpr Entry Entries[] = {
     {"nvnTextureGetTextureAddress", get_address},
     {"nvnTextureGetSwizzle", get_swizzle<NvnTexture>},
     {"nvnTextureGetDepthStencilMode", get_stencil<NvnTexture>},
+    {"nvnTextureGetSparseTileLayout", get_sparse_tile_layout<NvnTexture>},
+    {"nvnTextureCompare", compare_textures},
+    {"nvnTextureViewCompare", compare_views},
     {"nvnTexturePoolRegisterTexture", register_texture<false>},
     {"nvnTexturePoolRegisterImage", register_texture<true>},
     {"nvnTextureViewSetDefaults", view_defaults},

@@ -42,6 +42,40 @@ void blend_equation(Ctx *context) {
     write_guest(context, context->x[0], state);
 }
 
+void get_blend_function(Ctx *context) {
+    const auto state = read_guest<blend_st>(context, context->x[0]);
+    if (context->x[1]) write_guest(context, context->x[1], uint32_t(state.src_rgb));
+    if (context->x[2]) write_guest(context, context->x[2], uint32_t(state.dst_rgb));
+    if (context->x[3]) write_guest(context, context->x[3], uint32_t(state.src_a));
+    if (context->x[4]) write_guest(context, context->x[4], uint32_t(state.dst_a));
+}
+
+void get_blend_equation(Ctx *context) {
+    const auto state = read_guest<blend_st>(context, context->x[0]);
+    if (context->x[1]) write_guest(context, context->x[1], uint32_t(state.eq_rgb));
+    if (context->x[2]) write_guest(context, context->x[2], uint32_t(state.eq_a));
+}
+
+void get_stencil_function(Ctx *context) {
+    const auto state = read_guest<ds_st>(context, context->x[0]);
+    context->x[0] = (static_cast<uint32_t>(context->x[1]) == NVN_FACE_BACK) ? state.sf_b : state.sf_f;
+}
+
+void get_stencil_operations(Ctx *context) {
+    const auto state = read_guest<ds_st>(context, context->x[0]);
+    const bool back = static_cast<uint32_t>(context->x[1]) == NVN_FACE_BACK;
+    if (context->x[2]) write_guest(context, context->x[2], uint32_t(back ? state.fail_b : state.fail_f));
+    if (context->x[3]) write_guest(context, context->x[3], uint32_t(back ? state.zfail_b : state.zfail_f));
+    if (context->x[4]) write_guest(context, context->x[4], uint32_t(back ? state.zpass_b : state.zpass_f));
+}
+
+void pipeline_noop(Ctx *) {}
+
+void get_sample_locations_grid(Ctx *context) {
+    if (context->x[1]) write_guest(context, context->x[1], int32_t{1});
+    if (context->x[2]) write_guest(context, context->x[2], int32_t{1});
+}
+
 void blend_advanced(Ctx *context) {
     auto state = read_guest<blend_st>(context, context->x[0]);
     const auto mode = static_cast<uint32_t>(context->x[1]);
@@ -142,7 +176,13 @@ constexpr Entry Entries[] = {
         set_field<blend_st, [](blend_st &state, uint32_t value) { state.adv_dst_free = !enabled(value); }>},
     {"nvnBlendStateSetAdvancedOverlap", SET_STATE(blend_st, adv_ovl)},
     {"nvnBlendStateGetBlendTarget", GET_STATE(blend_st, target)},
+    {"nvnBlendStateGetBlendFunc", get_blend_function},
+    {"nvnBlendStateGetBlendEquation", get_blend_equation},
     {"nvnBlendStateGetAdvancedMode", GET_STATE(blend_st, adv)},
+    {"nvnBlendStateGetAdvancedPremultipliedSrc",
+        get_field<blend_st, [](const blend_st &state) { return uint32_t(!state.adv_npm); }>},
+    {"nvnBlendStateGetAdvancedNormalizedDst",
+        get_field<blend_st, [](const blend_st &state) { return uint32_t(!state.adv_dst_free); }>},
     {"nvnBlendStateGetAdvancedOverlap", GET_STATE(blend_st, adv_ovl)},
     {"nvnColorStateSetDefaults", color_defaults},
     {"nvnColorStateSetBlendEnable", blend_enable},
@@ -168,7 +208,16 @@ constexpr Entry Entries[] = {
     {"nvnMultisampleStateGetMultisampleEnable", GET_STATE(ms_st, enable)},
     {"nvnMultisampleStateGetSamples", GET_STATE(ms_st, samples)},
     {"nvnMultisampleStateGetAlphaToCoverageEnable", GET_STATE(ms_st, a2c)},
+    {"nvnMultisampleStateGetAlphaToCoverageDither", GET_STATE(ms_st, a2c_dither)},
     {"nvnMultisampleStateGetRasterSamples", GET_STATE(ms_st, raster_samples)},
+    {"nvnMultisampleStateGetCoverageModulationMode", GET_STATE(ms_st, cov_mod)},
+    {"nvnMultisampleStateGetCoverageToColorEnable", GET_STATE(ms_st, cov2color_en)},
+    {"nvnMultisampleStateGetCoverageToColorOutput", GET_STATE(ms_st, cov2color_out)},
+    {"nvnMultisampleStateGetSampleLocationsEnable", GET_STATE(ms_st, sl_en)},
+    {"nvnMultisampleStateGetSampleLocationsGridEnable", GET_STATE(ms_st, sl_grid)},
+    {"nvnMultisampleStateSetSampleLocations", pipeline_noop},
+    {"nvnMultisampleStateGetSampleLocations", pipeline_noop},
+    {"nvnMultisampleStateGetSampleLocationsGrid", get_sample_locations_grid},
     {"nvnPolygonStateSetDefaults", polygon_defaults},
     {"nvnPolygonStateSetCullFace", SET_STATE(poly_st, cull)},
     {"nvnPolygonStateSetFrontFace", SET_STATE(poly_st, front)},
@@ -189,6 +238,8 @@ constexpr Entry Entries[] = {
     {"nvnDepthStencilStateGetDepthWriteEnable", GET_STATE(ds_st, dw)},
     {"nvnDepthStencilStateGetDepthFunc", GET_STATE(ds_st, df)},
     {"nvnDepthStencilStateGetStencilTestEnable", GET_STATE(ds_st, st)},
+    {"nvnDepthStencilStateGetStencilFunc", get_stencil_function},
+    {"nvnDepthStencilStateGetStencilOp", get_stencil_operations},
 };
 #undef GET_STATE
 #undef SET_BOOL

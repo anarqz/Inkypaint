@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
-#include <shared_mutex>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -44,13 +46,21 @@ private:
     size_t rounded(size_t size) const;
 
     struct StackMapping { uint64_t destination, source, size; };
+    struct Snapshot {
+        std::vector<Region> regions;
+        std::vector<StackMapping> stack_mappings;
+    };
+    void publish_snapshot_locked();
+    Region query_snapshot(const Snapshot &snap, uint64_t address) const;
 
     uint8_t *memory_;
     size_t size_;
     size_t page_;
-    mutable std::shared_mutex mutex_;
+    mutable std::mutex mutex_;
     std::vector<Region> regions_;
     std::vector<StackMapping> stack_mappings_;
+    std::atomic<const Snapshot *> snapshot_{nullptr};
+    std::vector<std::unique_ptr<Snapshot>> snapshots_;
 };
 
 } // namespace pc_aot
