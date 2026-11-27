@@ -1,3 +1,93 @@
+# Inkypaint nxnative Windows handoff
+
+Updated November 27, 2026.
+
+The Windows x86-64 AOT runner boots Splatoon 3 11.3.0 (title ID
+`0100C2500FC20000`) and reaches character creation and tutorial gameplay. It runs the
+game through the nxnative Horizon and NVN runtime with a Vulkan renderer. The goal
+is to replace ScarletNX in Inkypaint once rendering, frame pacing, and audio hold
+up in gameplay. The current test GPU is an Intel Arc A750.
+
+## Workspace
+
+| Item | Location |
+| --- | --- |
+| Source worktree | `nxnative` |
+| Windows work | `codex/nxnative-windows` based on `c794aee35` for `origin/nxnative` |
+| Local tools and diagnostic logs | `nxnative-scratch` beside the worktree |
+| Prepared game files | `0100C2500FC20000-work` beside the local game dump |
+
+Use separate saves and caches for diagnostic runs. The player's save is under
+`pc-save` in the prepared game directory.
+
+## Build and run
+
+Use MSYS2 CLANG64. For a fresh environment, the
+[Windows build notes](dm/pc/README.md#windows-x86-64-with-msys2-clang64) list the
+Clang, CMake, Ninja, Python, Vulkan, glslang, GLFW, and Python LZ4 packages. They
+also cover the .NET 10 tools used for extraction and shader translation.
+
+From Command Prompt at the checkout root, prepare and launch the existing build:
+
+```bat
+set "GAME_WORK=D:\Games\Splatoon 3\0100C2500FC20000-work"
+call scripts\prepare-splatoon3.cmd "%GAME_WORK%" "D:\Tools\dmsh_xlate.exe"
+call scripts\play-splatoon3.cmd "%GAME_WORK%"
+```
+
+The launcher uses `pc\linked`, `extract\RomFS.img`, and
+`profile\0100C2500FC20000\game.tsv` from the game directory. It loads the
+`pc-spv-light` shader pack and opens a window with a 60 fps target. For a fresh
+ExeFS build, use [build_pc_title.py](dm/pc/aot/tools/build_pc_title.py) with
+`--modules rtld,main,sdk --window`.
+
+The prepare script rebuilds the runner, exports the SPIR-V pack, and prewarms
+Vulkan with a 2,300-frame headless boot on the local GPU. Use
+[export_pc_shader_pack.py](scripts/export_pc_shader_pack.py) directly when shader
+translation changes require `--force` or when adjusting `--prewarm-frames`. The
+scripts share `pc\vk-pipeline-win.cache`. Gameplay adds new pipeline states.
+
+## Current changes
+
+| Area | Implementation and evidence |
+| --- | --- |
+| UI and lighting | Font text and the controller graphic render in the later tutorial screenshots. ASTC decoding handles the compressed UI textures on this GPU. The ambient lighting fix supplies NVN point size and writes the pitch-linear irradiance target back to guest memory before fence completion. Recheck the character shadows on the current runner against the original style-selection reference if they look wrong. |
+| Shader hitches and frame pacing | Async compilation is enabled by default. Replay tries the driver cache before queuing work. The current implementation can skip draws on a cache miss in large scene passes while the pipeline compiles. It waits for startup, small, and pitch-linear passes. Graphics pipeline libraries, vertex input key pruning, Windows frame pacing, and per-swapchain-image present semaphores are in place. Large shaders and new states can still hitch on first use. |
+| Audio | Event-driven WASAPI paces shared-mode playback from endpoint padding. WinMM is the fallback. The diagnostic run drained 48 kHz PCM with roughly 10–15 ms in the software queue and zero underruns. Audible crackle and sync still need a gameplay check with the current build. |
+| Wall and floor rendering | Draws that sample and write the same 2D color or depth attachment now sample a snapshot. Vulkan replay reuses it until an NVN barrier or submission. Texture bindings without translator metadata also use the original guest slot after Vulkan binding remapping. The GPU regression test checks that a barrier refreshes the sampled pixels. The player confirmed that decals now render. The tutorial trace also showed particle vertex shaders sampling active depth while the pass could still write it back. The current runner uses read-only depth without an attachment store where the driver supports that operation, with snapshots on the fallback path. Black particles and object flicker still need a gameplay check. |
+| RivaTuner | The launcher adds the installed `RTSSVkLayer64.json` directly to `VK_ADD_IMPLICIT_LAYER_PATH`. Pointing the loader at the whole RTSS Vulkan directory selected the 32-bit manifest. A windowed Vulkan test loaded the 64-bit layer at instance and device creation. Actual overlay visibility in Splatoon 3 remains unverified. If an RTSS profile is needed, use `inkypaint-aot-run.exe`. Set `DM_PC_RTSS=0` to skip the launcher's manifest lookup. |
+
+## Verification and next gameplay pass
+
+- The current Release runner built successfully. All 15 Windows PC CTests and
+  all six documentation checks passed. Re-run CTest from the scratch directory
+  with `ctest --test-dir pc-build --output-on-failure`.
+- An isolated warm-cache boot completed 2,300 presents with 517 of 517
+  pipeline cache hits. The scratch evidence is in `decal-final-prewarm.log`.
+  `rtss-window-probe.log` records the 64-bit layer load, and
+  `splatoon-audio-wasapi-rate.log` records the audio counters.
+- The player is handling hands-on gameplay checks. The most useful reproduction
+  is the tutorial prompt “Looks like your buddy found something. Jump down and
+  check it out!” Look toward the corrugated walls and the floor by the walkway
+  to confirm the decals stay visible. Check the later swim-form prompt for black particles and objects that flash black.
+- Compare first and second visits to the same scene. The frame log reports
+  `frame_ms`, `gpu_ms`, `rec_ms`, `async_jobs`, `async_wait_ms`, and
+  `feedback_copies`. Enable `DM_PC_AUDIO_TRACE=1` when checking crackle or
+  desync. Keep the warm cache for the everyday playback check.
+
+Start graphics follow-up in [engine.cpp](dm/pc/vulkan/engine.cpp) and
+[replay.c](dm/pc/vulkan/replay.c). The
+[rendering reference](docs/reference/rendering.md) covers the feedback,
+irradiance, and pipeline fixes. The [audio reference](docs/reference/audio.md)
+records the Windows playback diagnosis.
+
+## Earlier bring-up notes
+
+<details>
+<summary>Original architecture, macOS build commands, and baseline test results</summary>
+
+This section records the earlier PC bring-up. The Windows worktree, build, and gameplay status are above.
+
 # Inkypaint (`nxnative` branch) — PC x86-64 & Vulkan Bring-Up Handoff
 
 ## 1. Mission & Performance Target
@@ -162,3 +252,5 @@ git add -A
 git commit -m "pc/vulkan: wire full NVN engine, .res.json bindless reflection, ASTC decode, audio, and SSE NEON"
 git push origin nxnative
 ```
+
+</details>

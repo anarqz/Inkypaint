@@ -254,13 +254,27 @@ Re-export existing shader packs with `--force` after updating the translator
 to pick up the Maxwell indirect branch, unformatted storage image, and NVN
 point-size fixes.
 
-### RivaTuner on Windows
+### Prepare and play Splatoon 3 on Windows
 
-The Splatoon 3 Windows launcher adds the installed 64-bit RTSS Vulkan manifest
-to `VK_ADD_IMPLICIT_LAYER_PATH` for the game process. For a custom install, add
-the full path to `RTSSVkLayer64.json` to that variable. Point RTSS application
-profiles at `inkypaint-aot-run.exe`. Set `DM_PC_RTSS=0` to skip the launcher's
-manifest lookup.
+With the prepared Splatoon 3 11.3.0 work directory and Windows shader translator,
+run these from the checkout root in Command Prompt:
+
+```bat
+call scripts\prepare-splatoon3.cmd "D:\Games\Splatoon 3\0100C2500FC20000-work" "D:\Tools\dmsh_xlate.exe"
+call scripts\play-splatoon3.cmd "D:\Games\Splatoon 3\0100C2500FC20000-work"
+```
+
+The scripts use the default MSYS2 CLANG64 install when present. Add your
+toolchain's bin directory to `PATH` first for a custom install. Preparation
+rebuilds the configured `pc\build` runner, exports `pc-spv-light`, and prewarms
+`pc\vk-pipeline-win.cache`. Play uses the same pack and cache and keeps its save
+under `pc-save` by default.
+
+The [play script](../../scripts/play-splatoon3.cmd) adds the installed 64-bit
+RTSS Vulkan manifest to `VK_ADD_IMPLICIT_LAYER_PATH` for the game process.
+For a custom RTSS install, add the full path to `RTSSVkLayer64.json` to that
+variable. Point RTSS application profiles at `inkypaint-aot-run.exe`.
+Set `DM_PC_RTSS=0` to skip the launcher's manifest lookup.
 
 ### Prepare the Vulkan pipeline cache during a PC build
 
