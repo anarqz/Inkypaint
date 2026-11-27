@@ -4,6 +4,36 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ## Textures and formats
 
+### PC pipelines prewarmed with the title's render state
+
+- **Symptom:** large frame-time spikes when a title reaches a new scene, including on its first boot after exporting its SPIR-V pack.
+- **Cause:** Vulkan pipeline creation also needs the shader stages, attachment formats, blend and depth settings, and vertex input state used by the draw. Shader export alone has none of the title's runtime state combinations.
+- **Fix:** the [PC shader exporter](../../dm/pc/README.md#prepare-the-vulkan-pipeline-cache-during-a-pc-build) can run a bounded headless boot on the build GPU and publish the driver cache. Compatible render-pass layouts and disabled depth or stencil operations share graphics pipeline keys. The runner learns additional pipelines as the player reaches new scenes.
+- **Found on:** Splatoon 3's Windows opening on Intel Arc.
+
+### Cached PC graphics pipelines used on their first draw
+
+- **Symptom:** async pipeline creation drops visible geometry or leaves an incomplete lighting pass even on a warm Vulkan cache.
+- **Cause:** async replay used an empty map of live pipeline handles to decide which draws to skip. Its worker had to create those handles even when the driver could immediately supply a pipeline from the persistent cache. Some skipped draws filled render targets the game reused for the rest of the scene.
+- **Fix:** with Vulkan pipeline creation cache control, replay tries creation without compilation before queueing any graphics pipeline. A miss starts a worker job while replay prepares the draw. Startup, small render targets, and pitch-linear color targets wait for the pipeline. Larger passes can skip draws on a cache miss until the worker finishes. Set `DM_PC_ASYNC_SKIP=0` to wait on every draw while retaining worker compilation.
+- **Found on:** Splatoon 3's Windows opening on Intel Arc. With a warm cache the opening's first present used to skip 204 draws. All 479 draws were recorded after the change.
+
+### Vulkan attachment feedback layouts for sampled render targets
+
+- **Symptom:** flickering pixels or incorrect compositing when a pass samples a texture it is rendering to.
+- **Cause:** a general image layout alone does not enable feedback for overlapping attachment reads and writes. Ordinary depth read-only layout also cannot be used for a draw that writes the sampled depth.
+- **Fix:** on drivers exposing attachment feedback loop layouts, sampled overlapping attachments are transitioned to that layout, with the corresponding graphics pipeline flags and a dependency on the previous pass's writes. Storage image bindings retain their general layout. Vulkan replay also uses the hardware's depth-bias units and enables offset for the requested primitive mode, which matters for layers drawn close to a wall or floor.
+- A draw that samples and writes the same 2D color or depth attachment reads a snapshot of the image. A feedback layout permits binding the attachment for sampling, and the snapshot preserves the previous pixels when a shader samples where another fragment is writing. Replay ends the render pass before the copy, preserves the descriptor's view, and reuses the snapshot until the next NVN barrier or submission. The Windows frame log reports the number of copies as `feedback_copies`.
+- A sampled depth attachment that the draw leaves unchanged uses a read-only layout with `STORE_OP_NONE` when supported. An ordinary attachment store can write the image even when the draw disables depth and stencil writes. Particle vertex shaders in the Splatoon 3 tutorial sample the active depth image before rasterization, so the depth transition covers vertex shader reads as well as fragment shader reads and depth tests. Drivers without the no-store operation use the existing snapshot for sampled 2D depth attachments.
+- **Found on:** Splatoon 3's Vulkan tutorial uses sampled color and depth attachments during its geometry and effects passes.
+
+### Pitch-linear color targets written back before a Vulkan fence
+
+- **Symptom:** characters are too dark in shadow even though direct lighting draws correctly.
+- **Cause:** Vulkan renders into a separate image. The guest reads the target's pitched backing bytes after a queue fence, without calling `ReadTexels`. The irradiance draw also uses `SetPointSize(4)` to cover its 2×2 target.
+- **Fix:** the PC vertex shader uses the NVN point size when the guest shader does not write one. After a pass writes a pitch-linear color target, the Vulkan backend copies the image out at the guest row pitch. Imported host memory receives the copy on the GPU. With staging memory, completed copies are applied before the fence wait returns.
+- **Found on:** Splatoon 3's Windows style-selection scene.
+
 ### Null textures in diagnostic logs
 
 - **Symptom:** clang reports null dereferences in `nvnWindowInitialize` and `clear_tex`; clearing a null texture crashes with `DM_NVN_PASSDUMP=1`.

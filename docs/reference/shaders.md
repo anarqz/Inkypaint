@@ -1575,6 +1575,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md): 18 `Hoian_UBER` vertex shaders, 5 of them used at boot.
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_control_flow.py`.
 
+### Maxwell jump tables with destinations that share a join
+
+- **Symptom:** text is absent even though the glyph atlas contains the right coverage values and the draw rasterizes.
+- **Cause:** the Maxwell translator could put each `BRX` selector comparison inside its destination block. The SPIR-V structurizer lost alternate paths when those destinations joined afterward. In Splatoon 3 the font vertex shader selected the wrong per-corner texture coordinates and sampled outside the glyphs.
+- **Fix:** emit the per-target comparisons at `BRX` and branch directly to the decoded destinations. Keep a single branch per distinct destination. Existing SPIR-V packs need re-exporting.
+- **Found on:** Splatoon 3 11.3.0, during Windows Vulkan character creation on Intel Arc A750. Re-exporting the affected vertex shader restored “Select a style.”
+
 ### An Ampere jump table loaded in a block split later
 
 - **Symptom:** `BRX with no target found in the c1 jump table`, although the shader's `LDC` of the table's base is on the only path to the BRX.

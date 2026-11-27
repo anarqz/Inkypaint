@@ -45,6 +45,8 @@ struct HorizonBoot {
     std::optional<GraphicsPool> graphics_pool;
     SamplerDescriptors sampler_descriptors;
     TextureDescriptors texture_descriptors;
+    std::atomic_uint64_t sampler_pool_gen{1};
+    std::atomic_uint64_t texture_pool_gen{1};
     std::unordered_map<uint64_t, NvnProgramInfo> programs;
     std::atomic_uint64_t next_texture_serial{1};
     std::atomic_uint64_t next_program_serial{1};

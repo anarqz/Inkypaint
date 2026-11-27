@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -17,12 +19,18 @@ namespace {
 constexpr uint32_t SpvMagic = 0x07230203u;
 constexpr uint16_t OpExtInstImport = 11;
 constexpr uint16_t OpExtInst = 12;
+constexpr uint16_t OpCapability = 17;
 constexpr uint16_t OpTypeBool = 20;
 constexpr uint16_t OpTypeInt = 21;
 constexpr uint16_t OpTypeFloat = 22;
+constexpr uint16_t OpTypeVector = 23;
+constexpr uint16_t OpFAdd = 129;
+constexpr uint16_t OpFSub = 131;
 constexpr uint16_t OpFMul = 133;
+constexpr uint16_t OpFDiv = 136;
 constexpr uint16_t OpSelect = 169;
 constexpr uint16_t OpFUnordNotEqual = 183;
+constexpr uint16_t OpFOrdLessThanEqual = 188;
 constexpr uint16_t OpTypeArray = 28;
 constexpr uint16_t OpTypeStruct = 30;
 constexpr uint16_t OpTypeImage = 25;
@@ -30,16 +38,28 @@ constexpr uint16_t OpTypeSampler = 26;
 constexpr uint16_t OpTypeSampledImage = 27;
 constexpr uint16_t OpTypePointer = 32;
 constexpr uint16_t OpConstant = 43;
+constexpr uint16_t OpFunction = 54;
 constexpr uint16_t OpVariable = 59;
+constexpr uint16_t OpLoad = 61;
+constexpr uint16_t OpStore = 62;
+constexpr uint16_t OpAccessChain = 65;
+constexpr uint16_t OpInBoundsAccessChain = 66;
 constexpr uint16_t OpDecorate = 71;
+constexpr uint16_t OpBitcast = 124;
+constexpr uint32_t CapabilityFloat64 = 10;
 
 constexpr uint32_t DecBlock = 2;
 constexpr uint32_t DecBufferBlock = 3;
+constexpr uint32_t DecBuiltIn = 11;
 constexpr uint32_t DecBinding = 33;
 constexpr uint32_t DecDescriptorSet = 34;
+constexpr uint32_t DecLocation = 30;
+constexpr uint32_t DecNoContraction = 42;
 
 constexpr uint32_t StorageUniformConstant = 0;
+constexpr uint32_t StorageInput = 1;
 constexpr uint32_t StorageUniform = 2;
+constexpr uint32_t StorageOutput = 3;
 constexpr uint32_t StorageStorageBuffer = 12;
 
 uint64_t hash_bindings(std::span<const ReflectedBinding> bindings) {
@@ -57,6 +77,11 @@ uint64_t hash_bindings(std::span<const ReflectedBinding> bindings) {
         mix(static_cast<uint32_t>(b.kind));
         mix(static_cast<uint32_t>(b.slot));
         mix(b.byte_offset);
+        mix(static_cast<uint32_t>(b.sampler_slot));
+        mix(static_cast<uint32_t>(b.sampler_cbuf));
+        mix(b.sampler_offset);
+        mix(b.handle_type);
+        mix(b.view_type);
     }
     return h;
 }
@@ -86,19 +111,83 @@ uint32_t stage_binding_offset(VkShaderStageFlagBits stage) {
     }
 }
 
+void patch_spirv_vertex_invariance(std::vector<uint32_t> &words, VkShaderStageFlagBits stage) {
+    // Guarantee bit-exact gl_Position invariance across depth pre-pass and opaque-pass
+    // vertex/geometry/tess-eval shaders on Vulkan drivers (notably Intel Arc IGC) where
+    // OpMemberDecorate %gl_PerVertex 0 Invariant alone does not prevent FMA contraction
+    // or GLSL.std.450 Fma fusion differences when a position is shared with varyings.
+    if (stage != VK_SHADER_STAGE_VERTEX_BIT &&
+        stage != VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT &&
+        stage != VK_SHADER_STAGE_GEOMETRY_BIT)
+        return;
+    if (words.size() < 5 || words[0] != SpvMagic) return;
+
+    uint32_t glsl_set_id = 0;
+    uint32_t f32_type_id = 0;
+    size_t insert_pos = 0;
+    std::unordered_set<uint32_t> already_nc;
+    std::vector<uint32_t> need_nc;
+    size_t i = 5;
+    while (i < words.size()) {
+        const uint32_t wc = words[i] >> 16;
+        const uint16_t op = static_cast<uint16_t>(words[i] & 0xffffu);
+        if (!wc || i + wc > words.size()) break;
+        if (!insert_pos && ((op >= 19 && op <= 53) || op == OpVariable || op == OpFunction))
+            insert_pos = i;
+        if (op == OpExtInstImport && wc >= 6 &&
+            words[i + 2] == 0x4c534c47u &&
+            words[i + 3] == 0x6474732eu &&
+            words[i + 4] == 0x3035342eu) {
+            glsl_set_id = words[i + 1];
+        } else if (op == OpDecorate && wc >= 3 && words[i + 2] == DecNoContraction) {
+            already_nc.insert(words[i + 1]);
+        } else if (op == OpTypeFloat && wc == 3 && words[i + 2] == 32u && !f32_type_id) {
+            f32_type_id = words[i + 1];
+        } else if (f32_type_id && wc == 5 && words[i + 1] == f32_type_id &&
+                   (op == OpFAdd || op == OpFSub || op == OpFMul)) {
+            const uint32_t res_id = words[i + 2];
+            if (!already_nc.contains(res_id)) need_nc.push_back(res_id);
+        } else if (f32_type_id && glsl_set_id && op == OpExtInst && wc == 8 &&
+                   words[i + 1] == f32_type_id && words[i + 3] == glsl_set_id &&
+                   words[i + 4] == 50u) { // GLSL.std.450 Fma
+            const uint32_t res_id = words[i + 2];
+            if (!already_nc.contains(res_id)) need_nc.push_back(res_id);
+        }
+        i += wc;
+    }
+    if (!insert_pos || need_nc.empty()) return;
+
+    std::vector<uint32_t> out;
+    out.reserve(words.size() + need_nc.size() * 3);
+    out.insert(out.end(), words.begin(), words.begin() + static_cast<ptrdiff_t>(insert_pos));
+    for (uint32_t id : need_nc) {
+        out.push_back((3u << 16) | OpDecorate);
+        out.push_back(id);
+        out.push_back(DecNoContraction);
+    }
+    out.insert(out.end(), words.begin() + static_cast<ptrdiff_t>(insert_pos), words.end());
+    words.swap(out);
+}
+
 void patch_spirv_maxwell_nan(std::vector<uint32_t> &words, VkShaderStageFlagBits stage) {
-    // Match Switch (Maxwell) floating-point NaN semantics on Vulkan GPUs:
-    // 1. FMNMX returns the non-NaN operand (IEEE NMin/NMax/NClamp), matching dmsh_rewrite.precise().
-    // 2. FMUL.FMZ flushes 0.0 * +-Inf and 0.0 * NaN to 0.0; on Vulkan/ANV, IEEE OpFMul
-    //    produces NaN (e.g. 0.0 * sentinel or 0.0 * (1.0 / 0.0)), turning terrain passes black.
-    //    Guard scalar float32 OpFMul in fragment shaders with (res != res ? 0.0 : res).
+    // Match Switch (Maxwell) floating-point NaN/Inf semantics on Vulkan GPUs without the massive
+    // ALU overhead of guarding every scalar OpFMul:
+    // 1. FMNMX returns the non-NaN operand (IEEE NMin/NMax/NClamp), zero extra cost.
+    // 2. Guard NaN/Inf generators (OpFDiv, Pow, Exp2, Log2, Sqrt, InverseSqrt) in fragment shaders:
+    //    replace NaN -> 0.0 and clamp +-Inf -> +-1e20f (preserving +Inf > 1.0 for min/clamp instead
+    //    of turning grazing 1/0 or rsqrt(0) highlights black, while ensuring 0 * 1e20f == 0).
+    // 3. Sanitize all fragment Output stores (NaN -> 0.0, clamp to finite FP16 range [-65504, 65504])
+    //    so HDR targets (R11G11B10F / RGBA16F) never poison bloom/TAA with NaN or Inf.
     if (words.size() < 5 || words[0] != SpvMagic) return;
     uint32_t glsl_set_id = 0;
     uint32_t f32_type_id = 0;
     uint32_t bool_type_id = 0;
     size_t f32_insert_pos = 0;
-    uint32_t frag_fmul_count = 0;
-    bool has_log2_or_div = false;
+    bool has_nan_source = false;
+    std::unordered_map<uint32_t, uint32_t> ptr_pointee; // ptr_type_id -> pointee_type_id
+    std::unordered_set<uint32_t> f32_out_ptrs;          // pointer IDs to scalar float32 StorageOutput
+    std::unordered_set<uint32_t> out_vars;              // StorageOutput variable IDs (any type)
+
     size_t i = 5;
     while (i < words.size()) {
         const uint32_t wc = words[i] >> 16;
@@ -114,62 +203,119 @@ void patch_spirv_maxwell_nan(std::vector<uint32_t> &words, VkShaderStageFlagBits
         } else if (op == OpTypeFloat && wc == 3 && words[i + 2] == 32u && !f32_type_id) {
             f32_type_id = words[i + 1];
             f32_insert_pos = i + wc;
+        } else if (op == OpTypePointer && wc == 4 && words[i + 2] == StorageOutput) {
+            ptr_pointee[words[i + 1]] = words[i + 3];
+        } else if (op == OpVariable && wc >= 4 && words[i + 3] == StorageOutput) {
+            out_vars.insert(words[i + 2]);
+            if (f32_type_id) {
+                const auto pit = ptr_pointee.find(words[i + 1]);
+                if (pit != ptr_pointee.end() && pit->second == f32_type_id)
+                    f32_out_ptrs.insert(words[i + 2]);
+            }
+        } else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && wc >= 5 && f32_type_id) {
+            if (out_vars.contains(words[i + 3])) {
+                const auto pit = ptr_pointee.find(words[i + 1]);
+                if (pit != ptr_pointee.end() && pit->second == f32_type_id)
+                    f32_out_ptrs.insert(words[i + 2]);
+            }
         } else if (op == OpExtInst && glsl_set_id && wc >= 5 && words[i + 3] == glsl_set_id) {
             uint32_t &inst = words[i + 4];
             if (inst == 37u) inst = 79u;      // FMin -> NMin
             else if (inst == 40u) inst = 80u; // FMax -> NMax
             else if (inst == 43u) inst = 81u; // FClamp -> NClamp
-            else if (inst == 30u) has_log2_or_div = true;
-        } else if (op == 136u) { // OpFDiv
-            has_log2_or_div = true;
-        } else if (stage == VK_SHADER_STAGE_FRAGMENT_BIT && op == OpFMul && wc == 5 &&
-                   f32_type_id && bool_type_id && words[i + 1] == f32_type_id) {
-            ++frag_fmul_count;
+            else if (inst == 26u || inst == 29u || inst == 30u || inst == 31u || inst == 32u)
+                has_nan_source = true; // Pow, Exp2, Log2, Sqrt, InverseSqrt
+        } else if (op == OpFDiv) {
+            has_nan_source = true;
         }
         i += wc;
     }
-    // Only inject FMUL.FMZ NaN-to-zero guards in complex PBR/lighting fragment shaders
-    // (skipping simple UI/post/shadow/copy shaders to preserve GPU headroom for 60 fps).
-    if (std::getenv("DM_PC_NO_FMUL_GUARD") || !has_log2_or_div || frag_fmul_count < 40 || !f32_type_id || !bool_type_id) return;
+    if (stage != VK_SHADER_STAGE_FRAGMENT_BIT || std::getenv("DM_PC_NO_FMUL_GUARD") ||
+        (!has_nan_source && f32_out_ptrs.empty()) || !f32_type_id || !bool_type_id)
+        return;
 
     uint32_t next_id = words[3];
     const uint32_t zero_id = next_id++;
+    const uint32_t big_pos_id = next_id++;
+    const uint32_t big_neg_id = next_id++;
+    const uint32_t out_pos_id = next_id++;
+    const uint32_t out_neg_id = next_id++;
     std::vector<uint32_t> out;
-    out.reserve(words.size() + words.size() / 2);
+    out.reserve(words.size() + words.size() / 8);
     out.insert(out.end(), words.begin(), words.begin() + 5);
+
+    auto emit_sanitize = [&](uint32_t raw_id, uint32_t dst_id, uint32_t lo_id, uint32_t hi_id) {
+        const uint32_t nan_id = next_id++;
+        const uint32_t nonan_id = glsl_set_id ? next_id++ : dst_id;
+        // nan_id = (raw != raw) (true iff NaN)
+        out.push_back((5u << 16) | OpFUnordNotEqual);
+        out.push_back(bool_type_id);
+        out.push_back(nan_id);
+        out.push_back(raw_id);
+        out.push_back(raw_id);
+        // nonan_id = nan_id ? 0.0f : raw_id
+        out.push_back((6u << 16) | OpSelect);
+        out.push_back(f32_type_id);
+        out.push_back(nonan_id);
+        out.push_back(nan_id);
+        out.push_back(zero_id);
+        out.push_back(raw_id);
+        if (glsl_set_id) {
+            // dst_id = NClamp(nonan_id, lo_id, hi_id) — preserves +-Inf sign as finite bound
+            out.push_back((8u << 16) | OpExtInst);
+            out.push_back(f32_type_id);
+            out.push_back(dst_id);
+            out.push_back(glsl_set_id);
+            out.push_back(81u); // GLSL.std.450 NClamp
+            out.push_back(nonan_id);
+            out.push_back(lo_id);
+            out.push_back(hi_id);
+        }
+    };
+
     i = 5;
     while (i < words.size()) {
         const uint32_t wc = words[i] >> 16;
         const uint16_t op = static_cast<uint16_t>(words[i] & 0xffffu);
         if (!wc || i + wc > words.size()) break;
-        if (op == OpFMul && wc == 5 && words[i + 1] == f32_type_id) {
+
+        const bool is_fdiv = (op == OpFDiv && wc == 5 && words[i + 1] == f32_type_id);
+        const bool is_nan_ext = (op == OpExtInst && glsl_set_id && wc >= 6 &&
+                                 words[i + 1] == f32_type_id && words[i + 3] == glsl_set_id &&
+                                 (words[i + 4] == 26u || words[i + 4] == 29u ||
+                                  words[i + 4] == 30u || words[i + 4] == 31u ||
+                                  words[i + 4] == 32u));
+        if (is_fdiv || is_nan_ext) {
+            const uint32_t orig_res = words[i + 2];
             const uint32_t raw_id = next_id++;
-            const uint32_t nan_id = next_id++;
             out.push_back(words[i]);
             out.push_back(words[i + 1]);
             out.push_back(raw_id);
-            out.push_back(words[i + 3]);
-            out.push_back(words[i + 4]);
-            // nan_id = (raw_id != raw_id) (unordered -> true iff NaN)
-            out.push_back((5u << 16) | OpFUnordNotEqual);
-            out.push_back(bool_type_id);
-            out.push_back(nan_id);
-            out.push_back(raw_id);
-            out.push_back(raw_id);
-            // res = nan_id ? 0.0 : raw_id (Maxwell FMUL.FMZ)
-            out.push_back((6u << 16) | OpSelect);
-            out.push_back(f32_type_id);
-            out.push_back(words[i + 2]);
-            out.push_back(nan_id);
-            out.push_back(zero_id);
-            out.push_back(raw_id);
+            for (uint32_t k = 3; k < wc; ++k) out.push_back(words[i + k]);
+            emit_sanitize(raw_id, orig_res, big_neg_id, big_pos_id);
+        } else if (op == OpStore && wc >= 3 && f32_out_ptrs.contains(words[i + 1])) {
+            const uint32_t clean_id = next_id++;
+            emit_sanitize(words[i + 2], clean_id, out_neg_id, out_pos_id);
+            out.push_back(words[i]);
+            out.push_back(words[i + 1]);
+            out.push_back(clean_id);
+            for (uint32_t k = 3; k < wc; ++k) out.push_back(words[i + k]);
         } else {
             out.insert(out.end(), words.begin() + i, words.begin() + i + wc);
             if (i + wc == f32_insert_pos) {
-                out.push_back((4u << 16) | OpConstant);
-                out.push_back(f32_type_id);
-                out.push_back(zero_id);
-                out.push_back(0x00000000u); // 0.0f
+                auto emit_f32_const = [&](uint32_t cid, float val) {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &val, 4);
+                    out.push_back((4u << 16) | OpConstant);
+                    out.push_back(f32_type_id);
+                    out.push_back(cid);
+                    out.push_back(bits);
+                };
+                emit_f32_const(zero_id, 0.0f);
+                emit_f32_const(big_pos_id, 1.0e20f);
+                emit_f32_const(big_neg_id, -1.0e20f);
+                emit_f32_const(out_pos_id, 65504.0f);
+                emit_f32_const(out_neg_id, -65504.0f);
             }
         }
         i += wc;
@@ -203,6 +349,119 @@ void remap_spirv_set0_bindings(std::vector<uint32_t> &words, uint32_t offset) {
         }
         i += wc;
     }
+}
+
+// Maxwell fragment registers carry raw bits. The translator exports them as float,
+// so a Vulkan integer attachment needs an integer output of the same bit pattern.
+void trim_unused_float64(std::vector<uint32_t> &words) {
+    size_t capability = 0;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t count = words[i] >> 16;
+        const auto op = static_cast<uint16_t>(words[i]);
+        if (!count || i + count > words.size()) return;
+        if (op == OpCapability && count == 2 && words[i + 1] == CapabilityFloat64) capability = i;
+        if (op == OpTypeFloat && count == 3 && words[i + 2] == 64) return;
+        i += count;
+    }
+    // The exporter declares Float64 when its translation target supports it, even on shaders with no doubles.
+    if (capability) words.erase(words.begin() + capability, words.begin() + capability + 2);
+}
+
+std::vector<uint32_t> type_fragment_outputs(std::span<const uint32_t> words, uint32_t targets) {
+    struct Type { uint16_t op; uint32_t first, second; };
+    std::unordered_map<uint32_t, Type> types;
+    std::unordered_map<uint32_t, uint32_t> locations;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t n = words[i] >> 16;
+        const auto op = static_cast<uint16_t>(words[i]);
+        if (!n || i + n > words.size()) return {};
+        if ((op == OpTypePointer || op == OpTypeVector || op == OpTypeInt) && n == 4)
+            types.emplace(words[i + 1], Type{op, words[i + 2], words[i + 3]});
+        else if (op == OpTypeFloat && n == 3)
+            types.emplace(words[i + 1], Type{op, words[i + 2], 0});
+        else if (op == OpDecorate && n == 4 && words[i + 2] == DecLocation && words[i + 3] < 8)
+            locations.emplace(words[i + 1], words[i + 3]);
+        i += n;
+    }
+
+    uint32_t next_id = words[3];
+    std::vector<uint32_t> declarations, variables;
+    auto type_id = [&](uint16_t op, uint32_t first, uint32_t second) {
+        for (const auto &[id, type] : types)
+            if (type.op == op && type.first == first && type.second == second) return id;
+        const uint32_t id = next_id++;
+        types.emplace(id, Type{op, first, second});
+        declarations.insert(declarations.end(), {(4u << 16) | op, id, first, second});
+        return id;
+    };
+    struct OutputPointer { uint32_t signedness, value_type; };
+    std::unordered_map<uint32_t, OutputPointer> outputs;
+    std::vector<uint32_t> result(words.begin(), words.begin() + 5);
+    result.reserve(words.size());
+    bool in_functions = false;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t n = words[i] >> 16;
+        const auto op = static_cast<uint16_t>(words[i]);
+        auto ins = words.subspan(i, n);
+        i += n;
+        if (op == OpVariable && n == 4 && ins[3] == StorageOutput) {
+            const auto location = locations.find(ins[2]);
+            const auto pointer = types.find(ins[1]);
+            if (location != locations.end() && pointer != types.end()) {
+                const uint32_t target = (targets >> (2 * location->second)) & 3u;
+                const auto value_it = types.find(pointer->second.second);
+                if (value_it == types.end()) {
+                    result.insert(result.end(), ins.begin(), ins.end());
+                    continue;
+                }
+                const auto &value = value_it->second;
+                const uint32_t components = value.op == OpTypeVector ? value.second : 1u;
+                const auto scalar = value.op == OpTypeVector ? types.find(value.first) : value_it;
+                if (target && scalar != types.end() && scalar->second.op == OpTypeFloat && scalar->second.first == 32) {
+                    const auto integer = type_id(OpTypeInt, 32, target - 1);
+                    const auto output = components == 1 ? integer : type_id(OpTypeVector, integer, components);
+                    outputs.emplace(ins[2], OutputPointer{target - 1, output});
+                    const auto ptr = type_id(OpTypePointer, StorageOutput, output);
+                    variables.insert(variables.end(), {ins[0], ptr, ins[2], ins[3]});
+                    continue;
+                }
+            }
+        }
+        if (op == OpFunction && !in_functions) {
+            if (outputs.empty()) return {};
+            for (const auto &[id, output] : outputs)
+                type_id(OpTypePointer, StorageOutput, type_id(OpTypeInt, 32, output.signedness));
+            result.insert(result.end(), declarations.begin(), declarations.end());
+            result.insert(result.end(), variables.begin(), variables.end());
+            in_functions = true;
+        }
+        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && n == 5) {
+            if (const auto parent = outputs.find(ins[3]); parent != outputs.end()) {
+                const auto element = type_id(OpTypeInt, 32, parent->second.signedness);
+                outputs.emplace(ins[2], OutputPointer{parent->second.signedness, element});
+                result.insert(result.end(), {ins[0], type_id(OpTypePointer, StorageOutput, element), ins[2], ins[3], ins[4]});
+                continue;
+            }
+        } else if (op == OpStore && n >= 3) {
+            if (const auto output = outputs.find(ins[1]); output != outputs.end()) {
+                const uint32_t integer = next_id++;
+                result.insert(result.end(), {(4u << 16) | OpBitcast, output->second.value_type, integer, ins[2], ins[0], ins[1], integer});
+                result.insert(result.end(), ins.begin() + 3, ins.end());
+                continue;
+            }
+        } else if (op == OpLoad && n >= 4) {
+            if (const auto output = outputs.find(ins[3]); output != outputs.end()) {
+                const uint32_t integer = next_id++;
+                result.insert(result.end(), {ins[0], output->second.value_type, integer, ins[3]});
+                result.insert(result.end(), ins.begin() + 4, ins.end());
+                result.insert(result.end(), {(4u << 16) | OpBitcast, ins[1], ins[2], integer});
+                continue;
+            }
+        }
+        result.insert(result.end(), ins.begin(), ins.end());
+    }
+    result[3] = next_id;
+    return result;
 }
 
 // Minimal, strict JSON scanner for dmsh_xlate's flat array-of-objects sections
@@ -302,7 +561,8 @@ ReflectedBinding *find_binding(std::vector<ReflectedBinding> &list, uint32_t bin
 } // namespace
 
 std::vector<ReflectedBinding> reflect_spirv_bindings(std::span<const uint32_t> words,
-                                                     VkShaderStageFlagBits stage) {
+                                                     VkShaderStageFlagBits stage,
+                                                     uint32_t *vertex_locations) {
     std::vector<ReflectedBinding> out;
     if (words.size() < 5 || words[0] != SpvMagic) return out;
 
@@ -318,6 +578,8 @@ std::vector<ReflectedBinding> reflect_spirv_bindings(std::span<const uint32_t> w
     std::unordered_map<uint32_t, ArrInfo> arrays;
     std::unordered_map<uint32_t, PtrInfo> pointers;
     std::unordered_map<uint32_t, VarInfo> vars;
+    std::unordered_map<uint32_t, uint32_t> locations;
+    std::unordered_set<uint32_t> builtins, single_location_types;
 
     size_t i = 5;
     while (i < words.size()) {
@@ -332,6 +594,8 @@ std::vector<ReflectedBinding> reflect_spirv_bindings(std::span<const uint32_t> w
             else if (dec == DecDescriptorSet && wc >= 4) set_of[target] = words[i + 3];
             else if (dec == DecBufferBlock) is_buffer_block[target] = true;
             else if (dec == DecBlock) (void)target;
+            else if (vertex_locations && dec == DecLocation && wc >= 4) locations[target] = words[i + 3];
+            else if (vertex_locations && dec == DecBuiltIn) builtins.insert(target);
         } else if (op == OpTypeImage && wc >= 9) {
             images[words[i + 1]] = {words[i + 3], words[i + 5], words[i + 7]};
         } else if (op == OpTypeSampler && wc >= 2) {
@@ -346,9 +610,31 @@ std::vector<ReflectedBinding> reflect_spirv_bindings(std::span<const uint32_t> w
             const_u32[words[i + 2]] = words[i + 3];
         } else if (op == OpVariable && wc >= 4) {
             vars[words[i + 2]] = {words[i + 1], words[i + 3]};
-        } else if (op == OpTypeStruct || op == OpTypeInt) {
+        } else if (vertex_locations) {
+            if ((op == OpTypeInt || op == OpTypeFloat) && wc >= 3 && words[i + 2] <= 32)
+                single_location_types.insert(words[i + 1]);
+            else if (op == OpTypeVector && wc >= 4 && words[i + 3] <= 4 &&
+                     single_location_types.contains(words[i + 2]))
+                single_location_types.insert(words[i + 1]);
         }
         i += wc;
+    }
+
+    if (vertex_locations && i == words.size()) {
+        uint32_t mask = 0;
+        for (const auto &[id, var] : vars) {
+            if (var.storage != StorageInput || builtins.contains(id)) continue;
+            const auto loc = locations.find(id);
+            const auto ptr = pointers.find(var.type_id);
+            if (loc == locations.end() || loc->second >= 32 || ptr == pointers.end() ||
+                !single_location_types.contains(ptr->second.pointee)) {
+                // Keep the full description for blocks or wide inputs that can span locations.
+                mask = UINT32_MAX;
+                break;
+            }
+            mask |= 1u << loc->second;
+        }
+        *vertex_locations = mask;
     }
 
     for (const auto &[var_id, var] : vars) {
@@ -559,7 +845,7 @@ void apply_res_json(std::string_view json, VkShaderStageFlagBits stage,
     parse_tex_like("images", true);
 }
 
-ShaderLibrary::~ShaderLibrary() { destroy(false); }
+ShaderLibrary::~ShaderLibrary() { destroy(); }
 
 uint32_t ShaderLibrary::find_host_mem_type(uint32_t bits) const {
     VkPhysicalDeviceMemoryProperties props{};
@@ -573,7 +859,7 @@ uint32_t ShaderLibrary::find_host_mem_type(uint32_t bits) const {
 void ShaderLibrary::init(VkPhysicalDevice gpu, VkDevice device, const std::filesystem::path &shader_dir,
                          const std::filesystem::path &pipeline_cache_path,
                          bool supports_push_descriptor, uint32_t max_push_descriptors) {
-    destroy(false);
+    destroy();
     gpu_ = gpu;
     device_ = device;
     supports_push_descriptor_ = supports_push_descriptor;
@@ -582,56 +868,141 @@ void ShaderLibrary::init(VkPhysicalDevice gpu, VkDevice device, const std::files
     cache_path_ = pipeline_cache_path;
 
     std::vector<uint8_t> initial_cache;
-    if (!cache_path_.empty() && std::filesystem::exists(cache_path_)) {
+    if (!cache_path_.empty()) {
         std::ifstream file(cache_path_, std::ios::binary | std::ios::ate);
         const auto len = file.tellg();
-        if (len > 0) {
-            initial_cache.resize(static_cast<size_t>(len));
+        if (len >= static_cast<std::streamoff>(sizeof(VkPipelineCacheHeaderVersionOne))) {
             file.seekg(0);
-            if (!file.read(reinterpret_cast<char *>(initial_cache.data()), len))
-                initial_cache.clear();
+            VkPipelineCacheHeaderVersionOne header{};
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(gpu_, &props);
+            if (file.read(reinterpret_cast<char *>(&header), sizeof header) &&
+                header.headerSize == sizeof header && header.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                header.vendorID == props.vendorID && header.deviceID == props.deviceID &&
+                std::memcmp(header.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) == 0) {
+                initial_cache.resize(static_cast<size_t>(len));
+                file.seekg(0);
+                if (!file.read(reinterpret_cast<char *>(initial_cache.data()), len)) initial_cache.clear();
+            }
         }
     }
 
     VkPipelineCacheCreateInfo cache_info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     cache_info.initialDataSize = initial_cache.size();
     cache_info.pInitialData = initial_cache.empty() ? nullptr : initial_cache.data();
-    if (vkCreatePipelineCache(device_, &cache_info, nullptr, &pipeline_cache_) != VK_SUCCESS)
+    if (vkCreatePipelineCache(device_, &cache_info, nullptr, &pipeline_cache_) == VK_SUCCESS) {
+        cache_loaded_ = initial_cache.size() > sizeof(VkPipelineCacheHeaderVersionOne);
+    } else {
         pipeline_cache_ = VK_NULL_HANDLE;
+        if (!initial_cache.empty()) {
+            cache_info.initialDataSize = 0;
+            cache_info.pInitialData = nullptr;
+            if (vkCreatePipelineCache(device_, &cache_info, nullptr, &pipeline_cache_) != VK_SUCCESS)
+                pipeline_cache_ = VK_NULL_HANDLE;
+        }
+    }
+    if (!cache_path_.empty())
+        std::cerr << "[PC Vulkan] pipeline cache " << (cache_loaded_ ? "loaded " : "cold ")
+                  << cache_path_.string() << " (" << (cache_loaded_ ? initial_cache.size() : 0) << " bytes)\n";
 }
 
-void ShaderLibrary::save_pipeline_cache(bool device_lost) const {
-    if (device_lost || !device_ || !pipeline_cache_ || cache_path_.empty()) return;
+bool ShaderLibrary::save_pipeline_cache(bool device_lost) const {
+    if (device_lost || !device_ || !pipeline_cache_ || cache_path_.empty()) return false;
     size_t bytes = 0;
-    if (vkGetPipelineCacheData(device_, pipeline_cache_, &bytes, nullptr) != VK_SUCCESS || !bytes) return;
-    std::vector<uint8_t> data(bytes);
-    if (vkGetPipelineCacheData(device_, pipeline_cache_, &bytes, data.data()) != VK_SUCCESS) return;
+    std::vector<uint8_t> data;
+    VkResult result = VK_INCOMPLETE;
+    for (unsigned attempt = 0; attempt < 3 && result == VK_INCOMPLETE; ++attempt) {
+        if (vkGetPipelineCacheData(device_, pipeline_cache_, &bytes, nullptr) != VK_SUCCESS || !bytes) return false;
+        data.resize(bytes);
+        result = vkGetPipelineCacheData(device_, pipeline_cache_, &bytes, data.data());
+    }
+    if (result != VK_SUCCESS) return false;
     std::error_code ec;
     if (cache_path_.has_parent_path()) std::filesystem::create_directories(cache_path_.parent_path(), ec);
-    const auto tmp = cache_path_.string() + ".tmp";
+    auto tmp = cache_path_;
+    tmp += "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp";
     std::ofstream out(tmp, std::ios::binary);
     out.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(bytes));
     out.close();
-    if (out) std::filesystem::rename(tmp, cache_path_, ec);
+    if (out) {
+        std::filesystem::rename(tmp, cache_path_, ec);
+        if (!ec) return true;
+    }
+    std::filesystem::remove(tmp, ec);
+    return false;
 }
 
-void ShaderLibrary::destroy(bool device_lost) {
+bool ShaderLibrary::allocate_c1(VkDeviceSize bytes, VkBuffer &out_buf, VkDeviceSize &out_off, uint8_t *&out_ptr) {
+    if (!device_ || !gpu_) return false;
+    const VkDeviceSize sz = std::max<VkDeviceSize>((bytes + 255ull) & ~255ull, 256ull);
+    if (!c1_slabs_.empty()) {
+        auto &slab = c1_slabs_.back();
+        if (slab.cursor + sz <= slab.size) {
+            out_buf = slab.buffer;
+            out_off = slab.cursor;
+            out_ptr = slab.mapped + slab.cursor;
+            slab.cursor += sz;
+            return true;
+        }
+    }
+    constexpr VkDeviceSize kSlabBytes = 2 * 1024 * 1024;
+    const VkDeviceSize alloc_sz = std::max<VkDeviceSize>(kSlabBytes, sz);
+    C1Slab slab{};
+    slab.size = alloc_sz;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = alloc_sz;
+    bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(device_, &bi, nullptr, &slab.buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, slab.buffer, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = find_host_mem_type(req.memoryTypeBits);
+    void *ptr = nullptr;
+    if (vkAllocateMemory(device_, &ai, nullptr, &slab.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(device_, slab.buffer, slab.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, slab.memory, 0, alloc_sz, 0, &ptr) != VK_SUCCESS) {
+        if (slab.memory) vkFreeMemory(device_, slab.memory, nullptr);
+        if (slab.buffer) vkDestroyBuffer(device_, slab.buffer, nullptr);
+        return false;
+    }
+    slab.mapped = static_cast<uint8_t *>(ptr);
+    slab.cursor = sz;
+    c1_slabs_.push_back(slab);
+    out_buf = slab.buffer;
+    out_off = 0;
+    out_ptr = slab.mapped;
+    return true;
+}
+
+void ShaderLibrary::destroy() {
     if (device_) {
-        save_pipeline_cache(device_lost);
         for (const auto &[h, layout] : layouts_) {
             if (layout.pipeline_layout) vkDestroyPipelineLayout(device_, layout.pipeline_layout, nullptr);
             if (layout.set_layout) vkDestroyDescriptorSetLayout(device_, layout.set_layout, nullptr);
         }
         for (const auto &[k, shader] : shaders_) {
-            if (shader.c1_buffer) vkDestroyBuffer(device_, shader.c1_buffer, nullptr);
-            if (shader.c1_memory) vkFreeMemory(device_, shader.c1_memory, nullptr);
+            if (shader.c1_memory) {
+                if (shader.c1_buffer) vkDestroyBuffer(device_, shader.c1_buffer, nullptr);
+                vkFreeMemory(device_, shader.c1_memory, nullptr);
+            }
             if (shader.module) vkDestroyShaderModule(device_, shader.module, nullptr);
+            for (const auto &[mask, module] : shader.integer_outputs)
+                vkDestroyShaderModule(device_, module, nullptr);
+        }
+        for (auto &slab : c1_slabs_) {
+            if (slab.mapped && slab.memory) vkUnmapMemory(device_, slab.memory);
+            if (slab.buffer) vkDestroyBuffer(device_, slab.buffer, nullptr);
+            if (slab.memory) vkFreeMemory(device_, slab.memory, nullptr);
         }
         if (pipeline_cache_) vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
     }
+    c1_slabs_.clear();
     layouts_.clear();
     shaders_.clear();
     pipeline_cache_ = VK_NULL_HANDLE;
+    cache_loaded_ = false;
     device_ = VK_NULL_HANDLE;
     gpu_ = VK_NULL_HANDLE;
 }
@@ -642,14 +1013,20 @@ const CompiledShader *ShaderLibrary::register_spirv(const std::string &hex_key,
                                                     std::string_view res_json,
                                                     std::span<const uint8_t> c1_bytes) {
     if (!device_ || words.size() < 5 || words[0] != SpvMagic) return nullptr;
-    if (const auto it = shaders_.find(hex_key); it != shaders_.end()) {
-        if (it->second.c1_buffer) vkDestroyBuffer(device_, it->second.c1_buffer, nullptr);
-        if (it->second.c1_memory) vkFreeMemory(device_, it->second.c1_memory, nullptr);
-        vkDestroyShaderModule(device_, it->second.module, nullptr);
-        shaders_.erase(it);
-    }
+    // Keep the content-addressed module alive while programs and pipeline jobs reference it.
+    if (const auto it = shaders_.find(hex_key); it != shaders_.end())
+        return it->second.stage == stage ? &it->second : nullptr;
     const uint32_t bind_offset = stage_binding_offset(stage);
     std::vector<uint32_t> patched(words.begin(), words.end());
+    trim_unused_float64(patched);
+    patch_spirv_vertex_invariance(patched, stage);
+    // Keep pre-NaN-clamp fragment words for integer render target variants (type_fragment_outputs),
+    // where Maxwell fragment registers carry raw integer bits bitcast to float.
+    std::vector<uint32_t> raw_fragment_words;
+    if (stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+        raw_fragment_words = patched;
+        if (bind_offset != 0) remap_spirv_set0_bindings(raw_fragment_words, bind_offset);
+    }
     patch_spirv_maxwell_nan(patched, stage);
     if (bind_offset != 0)
         remap_spirv_set0_bindings(patched, bind_offset);
@@ -664,8 +1041,10 @@ const CompiledShader *ShaderLibrary::register_spirv(const std::string &hex_key,
     CompiledShader compiled{};
     compiled.key = hex_key;
     compiled.module = mod;
+    if (stage == VK_SHADER_STAGE_FRAGMENT_BIT) compiled.fragment_words = std::move(raw_fragment_words);
     compiled.stage = stage;
-    compiled.bindings = reflect_spirv_bindings(words, stage);
+    compiled.bindings = reflect_spirv_bindings(words, stage,
+        stage == VK_SHADER_STAGE_VERTEX_BIT ? &compiled.vertex_locations : nullptr);
     if (!res_json.empty()) {
         apply_res_json(res_json, stage, compiled.bindings);
         int64_t fom = 0;
@@ -681,30 +1060,30 @@ const CompiledShader *ShaderLibrary::register_spirv(const std::string &hex_key,
     if (!c1_bytes.empty() && gpu_) {
         compiled.c1_bytes.assign(c1_bytes.begin(), c1_bytes.end());
         const VkDeviceSize sz = std::max<VkDeviceSize>((c1_bytes.size() + 255) & ~size_t(255), 256);
-        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = sz;
-        bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        if (vkCreateBuffer(device_, &bi, nullptr, &compiled.c1_buffer) == VK_SUCCESS) {
-            VkMemoryRequirements req{};
-            vkGetBufferMemoryRequirements(device_, compiled.c1_buffer, &req);
-            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            ai.allocationSize = req.size;
-            ai.memoryTypeIndex = find_host_mem_type(req.memoryTypeBits);
-            if (vkAllocateMemory(device_, &ai, nullptr, &compiled.c1_memory) == VK_SUCCESS &&
-                vkBindBufferMemory(device_, compiled.c1_buffer, compiled.c1_memory, 0) == VK_SUCCESS) {
-                void *ptr = nullptr;
-                if (vkMapMemory(device_, compiled.c1_memory, 0, sz, 0, &ptr) == VK_SUCCESS) {
-                    std::memset(ptr, 0, sz);
-                    std::memcpy(ptr, c1_bytes.data(), c1_bytes.size());
-                    vkUnmapMemory(device_, compiled.c1_memory);
-                }
-            }
+        uint8_t *dst_ptr = nullptr;
+        if (allocate_c1(sz, compiled.c1_buffer, compiled.c1_offset, dst_ptr)) {
+            std::memset(dst_ptr, 0, sz);
+            std::memcpy(dst_ptr, c1_bytes.data(), c1_bytes.size());
         }
     }
 
     const auto [it, inserted] = shaders_.emplace(hex_key, std::move(compiled));
     return &it->second;
+}
+
+VkShaderModule ShaderLibrary::fragment_module(const CompiledShader &shader, uint32_t targets) const {
+    if (!targets) return shader.module;
+    if (const auto it = shader.integer_outputs.find(targets); it != shader.integer_outputs.end()) return it->second;
+    const auto words = type_fragment_outputs(shader.fragment_words, targets);
+    if (words.empty()) return shader.module;
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    info.codeSize = words.size() * sizeof(uint32_t);
+    info.pCode = words.data();
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS)
+        throw std::runtime_error("vkCreateShaderModule failed for integer fragment outputs: " + shader.key);
+    shader.integer_outputs.emplace(targets, module);
+    return module;
 }
 
 const CompiledShader *ShaderLibrary::find_or_load(const std::string &hex_key, VkShaderStageFlagBits stage) {
@@ -720,8 +1099,13 @@ const CompiledShader *ShaderLibrary::find_or_load(const std::string &hex_key, Vk
     if (!file.read(reinterpret_cast<char *>(words.data()), length)) return nullptr;
 
     std::string res_json;
-    if (std::ifstream rf(shader_dir_ / (hex_key + ".res.json")); rf) {
-        res_json.assign(std::istreambuf_iterator<char>(rf), std::istreambuf_iterator<char>());
+    if (std::ifstream rf(shader_dir_ / (hex_key + ".res.json"), std::ios::binary | std::ios::ate); rf) {
+        const auto rlen = rf.tellg();
+        if (rlen > 0) {
+            res_json.resize(static_cast<size_t>(rlen));
+            rf.seekg(0);
+            rf.read(res_json.data(), rlen);
+        }
     }
     std::vector<uint8_t> c1;
     if (std::ifstream cf(shader_dir_ / (hex_key + ".c1"), std::ios::binary | std::ios::ate); cf) {
@@ -757,7 +1141,9 @@ const ProgramLayout &ShaderLibrary::layout_for(std::span<const CompiledShader *c
     });
 
     const uint64_t key = hash_bindings(list);
-    if (const auto it = layouts_.find(key); it != layouts_.end()) return it->second;
+    const auto [first, last] = layouts_.equal_range(key);
+    for (auto it = first; it != last; ++it)
+        if (it->second.bindings == list) return it->second;
 
     std::vector<VkDescriptorSetLayoutBinding> vk_bindings;
     vk_bindings.reserve(list.size());
@@ -789,7 +1175,7 @@ const ProgramLayout &ShaderLibrary::layout_for(std::span<const CompiledShader *c
         throw std::runtime_error("vkCreatePipelineLayout failed");
     }
 
-    const auto [it, ok] = layouts_.emplace(key, ProgramLayout{set_layout, pipe_layout, std::move(list), use_push});
+    const auto it = layouts_.emplace(key, ProgramLayout{set_layout, pipe_layout, std::move(list), use_push});
     return it->second;
 }
 

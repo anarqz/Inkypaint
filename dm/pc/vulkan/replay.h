@@ -37,6 +37,7 @@ typedef struct {
     float blend_color[4];
     float depth_bias_factor, depth_bias_units, depth_bias_clamp;
     float line_width;
+    float point_size;
     uint32_t stencil_compare_mask[2];
     uint32_t stencil_write_mask[2];
     uint32_t stencil_ref[2];
@@ -99,6 +100,7 @@ typedef struct {
                                    uint32_t prim_restart_en, uint32_t prim_restart_idx,
                                    pc_nvn_buffer *out_buf, VkIndexType *out_type, uint32_t *out_count);
     uint32_t (*read_u32)(void *context, uint64_t address);
+    int (*eval_render_cond)(void *context, int32_t mode, uint64_t addr);
 } pc_nvn_replay_state;
 
 // Sentinel returned by prepare_draw to silently skip a draw (e.g. missing optional shader).

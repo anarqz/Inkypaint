@@ -542,6 +542,7 @@ void set_blend_color(Ctx *context) {
 
 void set_alpha_ref(Ctx *context) { record(context, OP_ALPHA_REF, p_alpha_ref{context->v[0].f[0]}); }
 void set_line_width(Ctx *context) { record(context, OP_LINE_WIDTH, p_line_width{context->v[0].f[0]}); }
+void set_point_size(Ctx *context) { record(context, OP_POINT_SIZE, p_point_size{context->v[0].f[0]}); }
 void set_patch_size(Ctx *context) { record(context, OP_PATCH_SIZE, p_patch_size{static_cast<int32_t>(context->x[1])}); }
 void set_rasterizer_discard(Ctx *context) {
     record(context, OP_RAST_DISCARD, p_rast_discard{static_cast<int32_t>(context->x[1] & 0xff)});
@@ -652,14 +653,22 @@ void bind_uniform_buffer(Ctx *context) {
                context->x[3], context->x[4]);
 }
 
-template<bool Uniform> void bind_buffers_range(Ctx *context) {
+template<bool Uniform, bool Deferred = false> void bind_buffers_range(Ctx *context) {
     const auto stage = static_cast<int32_t>(context->x[1]);
     const auto first = static_cast<int32_t>(context->x[2]);
     const auto count = static_cast<int32_t>(context->x[3]);
+    const auto src = context->x[4];
     if (count <= 0) return;
     if (count > 32) throw std::runtime_error("Invalid NVN buffer binding count");
+    if constexpr (Deferred) {
+        // Encode deferred NVNbufferRange[] pointer in OP_BIND_UBO/OP_BIND_SSBO with stage bit 0x10000
+        // so the replay layer reads guest memory at submit/execution time rather than record time.
+        record(context, Uniform ? OP_BIND_UBO : OP_BIND_SSBO,
+               p_bind_buf{stage | 0x10000, first, src, static_cast<uint64_t>(count)});
+        return;
+    }
     const size_t bytes = size_t(count) * sizeof(NVNbufferRange);
-    const auto input = horizon(context).arena.readable_prefix(context->x[4], bytes);
+    const auto input = horizon(context).arena.readable_prefix(src, bytes);
     if (input.size() != bytes) throw std::runtime_error("Invalid NVN buffer binding list");
     for (int32_t i = 0; i < count; ++i) {
         NVNbufferRange range{};
@@ -1128,7 +1137,7 @@ constexpr Entry Entries[] = {
     {"nvnCommandBufferSetBlendColor", set_blend_color},
     {"nvnCommandBufferSetAlphaRef", set_alpha_ref},
     {"nvnCommandBufferSetLineWidth", set_line_width},
-    {"nvnCommandBufferSetPointSize", noop_command},
+    {"nvnCommandBufferSetPointSize", set_point_size},
     {"nvnCommandBufferSetPatchSize", set_patch_size},
     {"nvnCommandBufferSetRasterizerDiscard", set_rasterizer_discard},
     {"nvnCommandBufferSetPrimitiveRestart", set_primitive_restart},
@@ -1153,11 +1162,11 @@ constexpr Entry Entries[] = {
     {"nvnCommandBufferBindVertexBuffer", bind_vertex_buffer},
     {"nvnCommandBufferBindVertexBuffers", bind_vertex_buffers},
     {"nvnCommandBufferBindUniformBuffer", bind_uniform_buffer},
-    {"nvnCommandBufferBindUniformBuffers", bind_buffers_range<true>},
-    {"nvnCommandBufferBindUniformBuffersDeferred", bind_buffers_range<true>},
+    {"nvnCommandBufferBindUniformBuffers", bind_buffers_range<true, false>},
+    {"nvnCommandBufferBindUniformBuffersDeferred", bind_buffers_range<true, true>},
     {"nvnCommandBufferBindStorageBuffer", bind_storage_buffer},
-    {"nvnCommandBufferBindStorageBuffers", bind_buffers_range<false>},
-    {"nvnCommandBufferBindStorageBuffersDeferred", bind_buffers_range<false>},
+    {"nvnCommandBufferBindStorageBuffers", bind_buffers_range<false, false>},
+    {"nvnCommandBufferBindStorageBuffersDeferred", bind_buffers_range<false, true>},
     {"nvnCommandBufferBindTexture", bind_texture},
     {"nvnCommandBufferBindTextures", bind_handle_array<OP_BIND_TEX, 0, false>},
     {"nvnCommandBufferBindTexturesDeferred", bind_handle_array<OP_BIND_TEX, 0, true>},

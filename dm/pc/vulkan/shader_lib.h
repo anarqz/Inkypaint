@@ -48,16 +48,21 @@ struct ReflectedBinding {
     uint32_t sampler_offset = 0;// Byte offset inside sampler_cbuf
     uint8_t handle_type = 0;    // Ryujinx TextureHandleType (0..4)
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM; // Expected SPIR-V OpTypeImage view type
+    bool operator==(const ReflectedBinding &) const = default;
 };
 
 struct CompiledShader {
     std::string key;
     VkShaderModule module = VK_NULL_HANDLE;
+    std::vector<uint32_t> fragment_words;
+    mutable std::unordered_map<uint32_t, VkShaderModule> integer_outputs;
     VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
+    uint32_t vertex_locations = UINT32_MAX;
     uint32_t frag_out_map = 0; // Non-zero bitmask (4 bits/target) from .res.json
     std::vector<ReflectedBinding> bindings;
     std::vector<uint8_t> c1_bytes;
     VkBuffer c1_buffer = VK_NULL_HANDLE;
+    VkDeviceSize c1_offset = 0;
     VkDeviceMemory c1_memory = VK_NULL_HANDLE;
 };
 
@@ -70,7 +75,8 @@ struct ProgramLayout {
 
 // Reflect descriptor bindings directly from SPIR-V words (no external library needed).
 std::vector<ReflectedBinding> reflect_spirv_bindings(std::span<const uint32_t> words,
-                                                     VkShaderStageFlagBits stage);
+                                                     VkShaderStageFlagBits stage,
+                                                     uint32_t *vertex_locations = nullptr);
 
 // Annotate reflected SPIR-V bindings with dmsh_xlate's <key>.res.json metadata.
 void apply_res_json(std::string_view json, VkShaderStageFlagBits stage,
@@ -87,7 +93,7 @@ public:
     void init(VkPhysicalDevice gpu, VkDevice device, const std::filesystem::path &shader_dir = {},
               const std::filesystem::path &pipeline_cache_path = {},
               bool supports_push_descriptor = false, uint32_t max_push_descriptors = 0);
-    void destroy(bool device_lost = false);
+    void destroy();
 
     // Register a SPIR-V shader directly in memory (with optional .res.json and c1 bytes).
     const CompiledShader *register_spirv(const std::string &hex_key,
@@ -98,15 +104,25 @@ public:
 
     // Resolve a shader by its 16-char lowercase hex key (memory registry or shader_dir/<key>.spv).
     const CompiledShader *find_or_load(const std::string &hex_key, VkShaderStageFlagBits stage);
+    VkShaderModule fragment_module(const CompiledShader &shader, uint32_t integer_targets) const;
 
     // Build or retrieve a cached VkDescriptorSetLayout + VkPipelineLayout for a stage set.
     const ProgramLayout &layout_for(std::span<const CompiledShader *const> shaders);
 
     VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
-    void save_pipeline_cache(bool device_lost) const;
+    bool pipeline_cache_loaded() const { return cache_loaded_; }
+    bool save_pipeline_cache(bool device_lost) const;
 
 private:
     uint32_t find_host_mem_type(uint32_t bits) const;
+    struct C1Slab {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint8_t *mapped = nullptr;
+        VkDeviceSize size = 0;
+        VkDeviceSize cursor = 0;
+    };
+    bool allocate_c1(VkDeviceSize bytes, VkBuffer &out_buf, VkDeviceSize &out_off, uint8_t *&out_ptr);
 
     VkPhysicalDevice gpu_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -115,8 +131,10 @@ private:
     std::filesystem::path shader_dir_;
     std::filesystem::path cache_path_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    bool cache_loaded_ = false;
+    std::vector<C1Slab> c1_slabs_;
     std::unordered_map<std::string, CompiledShader> shaders_;
-    std::unordered_map<uint64_t, ProgramLayout> layouts_;
+    std::unordered_multimap<uint64_t, ProgramLayout> layouts_;
 };
 
 } // namespace nvk

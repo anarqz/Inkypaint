@@ -27,24 +27,9 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         public int OperationsCount => _operations.Count;
 
-        private readonly struct BrxTarget
-        {
-            public readonly Operand Selector;
-            public readonly int ExpectedValue;
-            public readonly ulong NextTargetAddress;
-
-            public BrxTarget(Operand selector, int expectedValue, ulong nextTargetAddress)
-            {
-                Selector = selector;
-                ExpectedValue = expectedValue;
-                NextTargetAddress = nextTargetAddress;
-            }
-        }
-
         private class BlockLabel
         {
             public readonly Operand Label;
-            public BrxTarget BrxTarget;
 
             public BlockLabel(Operand label)
             {
@@ -88,7 +73,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             // OpenGL requires the point size to be always written on the shader if PROGRAM_POINT_SIZE is set.
             if (TranslatorContext.Definitions.Stage == ShaderStage.Vertex)
             {
-                this.Store(StorageKind.Output, IoVariable.PointSize, null, ConstF(TranslatorContext.Definitions.PointSize));
+                // The PC support buffer carries the NVN draw's point size in viewport_size.z.
+                Operand pointSize = TranslatorContext.Options.Flags.HasFlag(TranslationFlags.NvnDrawPointSize)
+                    ? this.Load(StorageKind.ConstantBuffer, SupportBuffer.Binding, Const((int)SupportBufferField.ViewportSize), Const(2))
+                    : ConstF(TranslatorContext.Definitions.PointSize);
+                this.Store(StorageKind.Output, IoVariable.PointSize, null, pointSize);
             }
 
             if (VertexAsCompute)
@@ -233,25 +222,9 @@ namespace Ryujinx.Graphics.Shader.Translation
             return EnsureBlockLabel(address).Label;
         }
 
-        public void SetBrxTarget(ulong address, Operand selector, int targetValue, ulong nextTargetAddress)
-        {
-            BlockLabel blockLabel = EnsureBlockLabel(address);
-            Debug.Assert(blockLabel.BrxTarget.Selector == null);
-            blockLabel.BrxTarget = new BrxTarget(selector, targetValue, nextTargetAddress);
-        }
-
         public void EnterBlock(ulong address)
         {
-            BlockLabel blockLabel = EnsureBlockLabel(address);
-
-            MarkLabel(blockLabel.Label);
-
-            BrxTarget brxTarget = blockLabel.BrxTarget;
-
-            if (brxTarget.Selector != null)
-            {
-                this.BranchIfFalse(GetLabel(brxTarget.NextTargetAddress), this.ICompareEqual(brxTarget.Selector, Const(brxTarget.ExpectedValue)));
-            }
+            MarkLabel(GetLabel(address));
         }
 
         private BlockLabel EnsureBlockLabel(ulong address)

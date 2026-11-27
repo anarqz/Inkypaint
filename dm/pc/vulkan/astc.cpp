@@ -75,45 +75,41 @@ uint32_t ise_bit_count(uint32_t count, uint32_t range_idx) {
 
 void decode_trit_block(uint32_t t, uint8_t out[5]) {
     uint32_t c = 0;
-    if (((t >> 2) & 7u) == 7u) {
-        c = ((t >> 5) << 2) | (t & 3u);
+    if ((t & 0x1cu) == 0x1cu) {
+        c = ((t & 0xe0u) >> 3) | (t & 3u);
         out[4] = out[3] = 2;
     } else {
         c = t & 0x1fu;
-        if (((t >> 5) & 7u) == 5u) { out[4] = 2; out[3] = (c >> 4) & 1u; c = (c & 0xfu) | (((t >> 5) & 3u) << 4); }
-        else { out[4] = (t >> 6) & 3u; if (out[4] > 2) out[4] = 2; out[3] = (t >> 5) & 1u; }
+        const uint32_t middle = (t >> 5) & 3u;
+        out[3] = middle == 3 ? t >> 7 : middle;
+        out[4] = middle == 3 ? 2 : t >> 7;
     }
     if ((c & 3u) == 3u) {
-        out[2] = 2; out[1] = (c >> 4) & 1u; out[0] = (c >> 2) & 3u;
+        out[2] = 2; out[1] = c >> 4; out[0] = std::min((c >> 2) & 3u, 2u);
     } else if (((c >> 2) & 3u) == 3u) {
         out[2] = 2; out[1] = 2; out[0] = c & 3u;
     } else {
-        out[2] = (c >> 4) & 3u; out[1] = (c >> 2) & 3u; out[0] = c & 3u;
+        out[2] = c >> 4; out[1] = (c >> 2) & 3u; out[0] = c & 3u;
     }
-    for (int i = 0; i < 5; ++i) if (out[i] > 2) out[i] = 2;
 }
 
 void decode_quint_block(uint32_t q, uint8_t out[3]) {
-    if (((q >> 1) & 3u) == 3u && ((q >> 5) & 3u) == 0u) {
-        out[2] = 4; out[1] = 4; out[0] = ((q & 1u) | (((q >> 3) & 3u) << 1));
-    } else {
-        uint32_t c = q & 0x1fu;
-        if (((q >> 5) & 3u) == 3u) {
-            out[2] = 4;
-            out[1] = c & 3u;
-            out[0] = (c >> 2) & 7u;
-        } else {
-            out[2] = (q >> 5) & 3u;
-            if (((c >> 2) & 7u) >= 5u) {
-                out[1] = 4;
-                out[0] = (c & 3u) | (((c >> 2) & 1u) << 2);
-            } else {
-                out[1] = (c >> 2) & 7u;
-                out[0] = c & 7u;
-            }
-        }
+    const uint32_t upper = q >> 5;
+    const bool extended = (q & 6u) == 6u;
+    if (extended && upper == 0) {
+        out[0] = out[1] = 4;
+        out[2] = (q & 1u) ? 4 : (q >> 3) & 3u;
+        return;
     }
-    for (int i = 0; i < 3; ++i) if (out[i] > 4) out[i] = 4;
+    const uint32_t c = extended ? (q & 0x19u) | ((3u - upper) << 1) : q & 0x1fu;
+    out[2] = extended ? 4 : upper;
+    if ((c & 7u) == 5) {
+        out[0] = c >> 3;
+        out[1] = 4;
+    } else {
+        out[0] = c & 7u;
+        out[1] = c >> 3;
+    }
 }
 
 template<bool Reversed>
@@ -163,21 +159,60 @@ void decode_ise(const uint8_t *src, uint32_t bit_start, uint32_t count, uint32_t
     }
 }
 
+uint32_t replicate_bits(uint32_t value, uint32_t bits, uint32_t width) {
+    uint32_t expanded = value;
+    uint32_t filled = bits;
+    while (filled < width) {
+        expanded = (expanded << bits) | value;
+        filled += bits;
+    }
+    return expanded >> (filled - width);
+}
+
 uint32_t unquantize_weight(uint32_t v, uint32_t range_idx) {
-    static constexpr uint32_t max_val[12] = {1, 2, 3, 4, 5, 7, 9, 11, 15, 19, 23, 31};
-    const uint32_t mv = range_idx < 12 ? max_val[range_idx] : 31;
-    if (!mv) return 0;
-    const uint32_t u = (v * 64u + mv / 2u) / mv;
-    return std::min(u, 64u);
+    const uint32_t bits = IseTable[range_idx].bits;
+    const uint32_t u = v >> 1;
+    uint32_t bias = 0;
+    uint32_t factor = 0;
+    switch (range_idx) {
+    case 1: return std::array{0u, 32u, 64u}[v];
+    case 3: return std::array{0u, 16u, 32u, 48u, 64u}[v];
+    case 4: factor = 50; break;
+    case 6: factor = 28; break;
+    case 7: factor = 23; bias = (u & 1u) * 0x45u; break;
+    case 9: factor = 13; bias = (u & 1u) * 0x42u; break;
+    case 10: factor = 11; bias = ((u & 3u) << 5) | (u & 3u); break;
+    default: {
+        const uint32_t weight = replicate_bits(v, bits, 6);
+        return weight + (weight > 32);
+    }
+    }
+    const uint32_t mask = (v & 1u) ? 0x7fu : 0u;
+    const uint32_t weight = (mask & 0x20u) | ((((v >> bits) * factor + bias) ^ mask) >> 2);
+    return weight + (weight > 32);
 }
 
 uint8_t unquantize_color(uint32_t v, uint32_t range_idx) {
-    static constexpr uint32_t max_val[21] = {
-        1, 2, 3, 4, 5, 7, 9, 11, 15, 19, 23, 31, 39, 47, 63, 79, 95, 127, 159, 191, 255
-    };
-    const uint32_t mv = range_idx < 21 ? max_val[range_idx] : 255;
-    if (!mv) return 0;
-    return clamp8(static_cast<int>((v * 255u + mv / 2u) / mv));
+    const uint32_t bits = IseTable[range_idx].bits;
+    const uint32_t upper = bits ? (v & ((1u << bits) - 1)) >> 1 : 0;
+    uint32_t bias = 0;
+    uint32_t factor = 0;
+    switch (range_idx) {
+    case 4: factor = 204; break;
+    case 6: factor = 113; break;
+    case 7: factor = 93; bias = upper * 0x116u; break;
+    case 9: factor = 54; bias = upper * 0x10cu; break;
+    case 10: factor = 44; bias = (upper << 7) | (upper << 2) | upper; break;
+    case 12: factor = 26; bias = (upper << 7) | (upper << 1) | (upper >> 1); break;
+    case 13: factor = 22; bias = (upper << 6) | upper; break;
+    case 15: factor = 13; bias = (upper << 6) | (upper >> 1); break;
+    case 16: factor = 11; bias = (upper << 5) | (upper >> 2); break;
+    case 18: factor = 6; bias = (upper << 5) | (upper >> 3); break;
+    case 19: factor = 5; bias = (upper << 4) | (upper >> 4); break;
+    default: return static_cast<uint8_t>(replicate_bits(v, bits, 8));
+    }
+    const uint32_t mask = (v & 1u) ? 0x1ffu : 0u;
+    return static_cast<uint8_t>((mask & 0x80u) | ((((v >> bits) * factor + bias) ^ mask) >> 2));
 }
 
 uint32_t hash52(uint32_t p) {
@@ -192,25 +227,23 @@ uint32_t select_partition(uint32_t seed, uint32_t x, uint32_t y, uint32_t partit
     if (small_block) { x <<= 1; y <<= 1; }
     seed += (partitions - 1) * 1024;
     const uint32_t rnum = hash52(seed);
-    uint8_t s[12];
-    for (int i = 0; i < 4; ++i) s[i] = static_cast<uint8_t>((rnum >> (i * 4)) & 0xfu);
-    for (int i = 4; i < 8; ++i) s[i] = static_cast<uint8_t>((rnum >> (i * 4)) & 0xfu);
-    s[8] = static_cast<uint8_t>((rnum >> 16) & 0xfu);
-    s[9] = static_cast<uint8_t>((rnum >> 20) & 0xfu);
-    s[10] = static_cast<uint8_t>((rnum >> 24) & 0xfu);
-    s[11] = static_cast<uint8_t>((rnum >> 28) & 0xfu);
-    for (int i = 0; i < 12; ++i) s[i] = static_cast<uint8_t>(s[i] * s[i]);
-    const uint32_t sh1 = (seed & 2) ? 4 : 5;
-    const uint32_t sh2 = (partitions == 3) ? 6 : 5;
-    uint32_t a = (s[0] * x + s[1] * y + (rnum >> 14)) >> sh1;
-    uint32_t b = (s[2] * x + s[3] * y + (rnum >> 10)) >> sh1;
-    uint32_t c = (partitions >= 3) ? ((s[4] * x + s[5] * y + (rnum >> 6)) >> sh2) : 0;
-    uint32_t d = (partitions >= 4) ? ((s[6] * x + s[7] * y + (rnum >> 2)) >> sh2) : 0;
-    a &= 0x3fu; b &= 0x3fu; c &= 0x3fu; d &= 0x3fu;
-    if (a >= b && a >= c && a >= d) return 0;
-    if (b >= c && b >= d) return 1;
-    if (c >= d) return 2;
-    return 3;
+    const uint32_t seed_shift = (seed & 2) ? 4 : 5;
+    const uint32_t partition_shift = (partitions == 3) ? 6 : 5;
+    const uint32_t sx = (seed & 1) ? seed_shift : partition_shift;
+    const uint32_t sy = (seed & 1) ? partition_shift : seed_shift;
+    uint32_t best = 0;
+    uint32_t winner = 0;
+    for (uint32_t p = 0; p < partitions; ++p) {
+        const uint32_t cx = (rnum >> (p * 8)) & 0xfu;
+        const uint32_t cy = (rnum >> (p * 8 + 4)) & 0xfu;
+        const uint32_t score = (((cx * cx) >> sx) * x + ((cy * cy) >> sy) * y +
+                                (rnum >> (14 - p * 4))) & 0x3fu;
+        if (score > best) {
+            best = score;
+            winner = p;
+        }
+    }
+    return winner;
 }
 
 void decode_endpoints(uint32_t mode, const uint8_t *v, uint8_t e0[4], uint8_t e1[4]) {
@@ -347,7 +380,7 @@ VkFormat astc_native_vk_format(uint32_t nvn_format, bool &out_srgb) {
 }
 
 void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
-                          bool, uint8_t *out_rgba) {
+                          bool srgb, uint8_t *out_rgba) {
     const uint32_t mode = read_bits(block, 0, 11);
 
     // Void-extent (constant-color) block: bits [8:0] == 0x1fc.
@@ -377,7 +410,7 @@ void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
         if (sel == 0) { gw = 12; gh = a + 2; }
         else if (sel == 1) { gw = a + 2; gh = 12; }
         else if (sel == 2) { gw = a + 6; gh = ((mode >> 9) & 3u) + 6; h = 0; dual_plane = 0; }
-        else { gw = (a & 1u) ? 10 : 6; gh = (a & 1u) ? 6 : 10; }
+        else if (a < 2) { gw = a == 0 ? 6 : 10; gh = a == 0 ? 10 : 6; }
     } else {
         r_lo = ((mode >> 4) & 1u) | (b01 << 1);
         const uint32_t a = (mode >> 5) & 3u;
@@ -394,7 +427,7 @@ void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
 
     const uint32_t weight_range_idx = (h ? 6u : 0u) + (r_lo >= 2 ? r_lo - 2 : 0);
     const uint32_t weight_count = gw * gh * (dual_plane ? 2u : 1u);
-    if (!gw || !gh || gw > 12 || gh > 12 || weight_count > 64 || weight_range_idx >= 12) {
+    if (r_lo < 2 || !gw || !gh || gw > bw || gh > bh || weight_count > 64 || weight_range_idx >= 12) {
         std::memset(out_rgba, 0, bw * bh * 4);
         return;
     }
@@ -405,6 +438,10 @@ void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
     }
 
     const uint32_t partitions = read_bits(block, 11, 2) + 1;
+    if (partitions == 4 && dual_plane) {
+        std::memset(out_rgba, 0, bw * bh * 4);
+        return;
+    }
     uint32_t config_pos = 13;
     uint32_t part_seed = 0;
     uint32_t cem[4]{};
@@ -458,11 +495,15 @@ void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
 
     // Find highest BISE range whose color bits fit in avail_color_bits.
     uint32_t color_range = 0;
-    for (uint32_t r = 20; r > 0; --r) {
+    for (uint32_t r = 20; r >= 4; --r) {
         if (ise_bit_count(cem_values, r) <= avail_color_bits) {
             color_range = r;
             break;
         }
+    }
+    if (!color_range) {
+        std::memset(out_rgba, 0, bw * bh * 4);
+        return;
     }
 
     uint8_t raw_colors[24]{};
@@ -520,9 +561,11 @@ void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
             uint8_t *dst = out_rgba + (y * bw + x) * 4;
             for (uint32_t ch = 0; ch < 4; ++ch) {
                 const uint32_t w = (dual_plane && ch == ccs) ? w1 : w0;
-                const uint32_t c0 = ep0[part][ch];
-                const uint32_t c1 = ep1[part][ch];
-                dst[ch] = static_cast<uint8_t>((c0 * (64u - w) + c1 * w + 32u) >> 6);
+                const uint32_t e0 = ep0[part][ch];
+                const uint32_t e1 = ep1[part][ch];
+                const uint32_t c0 = (e0 << 8) | (srgb ? 0x80u : e0);
+                const uint32_t c1 = (e1 << 8) | (srgb ? 0x80u : e1);
+                dst[ch] = static_cast<uint8_t>((c0 * (64u - w) + c1 * w + 32u) >> 14);
             }
         }
     }

@@ -27,5 +27,7 @@ namespace Ryujinx.Graphics.Shader.Translation
         // such an address reads the GPU's page table as far as the shader indexes, and an unmapped page reads 0; on Metal a read past the bound buffer reached
         // whatever lay after it in the GPU's address space
         MetalStorageBounds = 1 << 7,
+        // PC NVN: initialize PointSize from the draw's support buffer until the shader writes it.
+        NvnDrawPointSize = 1 << 8,
     }
 }

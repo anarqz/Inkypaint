@@ -10,7 +10,7 @@
 namespace pc_aot {
 
 // Native low-latency 48 kHz stereo PCM16 speaker output draining AudioService.
-// Uses AudioToolbox AudioQueue on macOS, WinMM waveOut on Windows, and optional
+// Uses AudioToolbox AudioQueue on macOS, WASAPI on Windows, and optional
 // runtime-loaded ALSA on Linux (silent fallback if no audio device is available).
 class AudioSink {
 public:

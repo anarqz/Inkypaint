@@ -560,6 +560,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Audio
 
+- crackling and late sound on Windows while the SDK renderer still produces 48 kHz PCM. → [Windows output paced by WASAPI endpoint padding](../reference/audio.md#windows-output-paced-by-wasapi-endpoint-padding)
 - the host stops at boot with `[RED] sf: the game connects to service audren:u itself, which the host does not serve`, under `nn::audio::GetAudioRendererWorkBufferSize` or `OpenAudioRenderer`. → [SDK 1: the renderer is the `audren:u` service](../reference/audio.md#sdk-1-the-renderer-is-the-audrenu-service)
 - abort with Result 0x499 in `audio::GetAudioRendererWorkBufferSize`. → [SDK 8's longer `AudioRendererParameter`](../reference/audio.md#sdk-8s-longer-audiorendererparameter)
 - the game is silent; only the game's updates render (catch-up frames that nothing plays). The log has `audren: OpenAudioRenderer (no event)` and no `render thread started`. → [A renderer opened without an event](../reference/audio.md#a-renderer-opened-without-an-event)
@@ -874,6 +875,10 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Rendering
 
+- large frame-time spikes when a title reaches a new scene, including on its first boot after exporting its SPIR-V pack. → [PC pipelines prewarmed with the title's render state](../reference/rendering.md#pc-pipelines-prewarmed-with-the-titles-render-state)
+- async pipeline creation drops visible geometry or leaves an incomplete lighting pass even on a warm Vulkan cache. → [Cached PC graphics pipelines used on their first draw](../reference/rendering.md#cached-pc-graphics-pipelines-used-on-their-first-draw)
+- flickering pixels or incorrect compositing when a pass samples a texture it is rendering to. → [Vulkan attachment feedback layouts for sampled render targets](../reference/rendering.md#vulkan-attachment-feedback-layouts-for-sampled-render-targets)
+- characters are too dark in shadow even though direct lighting draws correctly. → [Pitch-linear color targets written back before a Vulkan fence](../reference/rendering.md#pitch-linear-color-targets-written-back-before-a-vulkan-fence)
 - clang reports null dereferences in `nvnWindowInitialize` and `clear_tex`; clearing a null texture crashes with `DM_NVN_PASSDUMP=1`. → [Null textures in diagnostic logs](../reference/rendering.md#null-textures-in-diagnostic-logs)
 - Metal aborts on a texture descriptor with an absurd size (`height (1869367126) greater than … 16384`). → [Texture objects copied into command records](../reference/rendering.md#texture-objects-copied-into-command-records)
 - a decoded movie stays black even though its YUV textures contain the picture; disabling its depth test makes it visible. → [New textures start as zero](../reference/rendering.md#new-textures-start-as-zero)
@@ -1330,6 +1335,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - none met in a game yet: found by differential testing (single instructions with nvdisasm-checked encodings, run on an Apple GPU and compared with an interpreter on Mesa NAK's hardware-checked folds). A 64-bit three-operand add off by 2^32, `POPC R, 0x800000ff` giving 23, a predicate pair from `PLOP3` that reads its own first result, a negative 32-bit index added to a 64-bit address as if positive. → [Ampere carries, PLOP3's second result, POPC / FLO immediates, LEA.SX32 and LEA's negated B](../reference/shaders.md#ampere-carries-plop3s-second-result-popc--flo-immediates-leasx32-and-leas-negated-b)
 - a predicate pair that disagrees with itself (`FSETP.LT.AND P0, P1, R2, R3, P0`: P1 combined with the new P0, not the old); a multiply-add off by `2 * a * b` (IMAD read as `a * -b + c`). → [FSETP / ISETP pairs on their own accumulator, and IMAD's B](../reference/shaders.md#fsetp--isetp-pairs-on-their-own-accumulator-and-imads-b)
 - `BRX with no target`, or code about 20 % larger than it should be. → [Ampere jump tables read past their end](../reference/shaders.md#ampere-jump-tables-read-past-their-end)
+- text is absent even though the glyph atlas contains the right coverage values and the draw rasterizes. → [Maxwell jump tables with destinations that share a join](../reference/shaders.md#maxwell-jump-tables-with-destinations-that-share-a-join)
 - `BRX with no target found in the c1 jump table`, although the shader's `LDC` of the table's base is on the only path to the BRX. → [An Ampere jump table loaded in a block split later](../reference/shaders.md#an-ampere-jump-table-loaded-in-a-block-split-later)
 - `Ampere instruction 308` refused; a neural upscaler's programs missing, so the frame never reaches the window (a black 3D scene). → [MUFU.F16](../reference/shaders.md#mufuf16)
 - part of the picture without ambient occlusion, bounded by an arc whose centre is off the screen (the top-left corner), the rest correct; on Donkey Kong Bananza a wedge in the lower right of the SSAO's half-size target when dynamic resolution is at its top (1152x648 for a 2304x1296 scene, docked), a fifth of the picture with the effects at full size (1676x943). → [MUFU.SIN and MUFU.COS of a large number of turns](../reference/shaders.md#mufusin-and-mufucos-of-a-large-number-of-turns)

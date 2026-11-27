@@ -8,12 +8,15 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vulkan/vulkan.h>
 
 namespace nvk {
 
 struct PipelineKey {
-    uint64_t program_id = 0;
+    std::array<VkShaderModule, 5> shader_modules{};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
     uint64_t render_pass_hash = 0;
     uint32_t primitive = 0;
     uint32_t color_attachments = 1;
@@ -26,6 +29,8 @@ struct PipelineKey {
     uint32_t rasterizer_discard = 0;
     uint32_t patch_size = 3;
     uint32_t frag_out_map = 0;
+    uint32_t integer_targets = 0; // Two bits per attachment: 1 unsigned, 2 signed.
+    VkPipelineCreateFlags feedback_flags = 0;
     pc_nvn_vertex_state vertex{};
     blend_st blend[8]{};
     color_st color{};
@@ -69,9 +74,30 @@ VkFrontFace front_face(uint32_t nvn_front, bool y_flip);
 VkPolygonMode polygon_mode(uint32_t nvn_mode);
 VkSampleCountFlagBits sample_count(uint32_t nvn_samples);
 
-// Build a complete Vulkan graphics pipeline from NVN state, using dynamic state
-// for viewport, scissor, blend constants, depth bias, stencil masks/ref, and line width
-// to minimize pipeline permutations for 60 fps locked rendering.
+struct DynamicStateCaps {
+    bool eds1 = false;
+    bool eds1_topo_unrestricted = false;
+    bool eds2 = false;
+    bool eds2_logic_op = false;
+    bool eds3_depth_clamp = false;
+    bool eds3_polygon_mode = false;
+    bool eds3_alpha_to_coverage = false;
+    bool eds3_logic_op_enable = false;
+    bool eds3_color_blend_enable = false;
+    bool eds3_color_blend_equation = false;
+    bool eds3_color_write_mask = false;
+    bool eds3_depth_clip_neg_one = false;
+};
+
+struct GraphicsPipelineLibraries {
+    std::mutex mutex;
+    std::array<std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash>, 4> parts;
+    void destroy(VkDevice device);
+};
+
+// Build a complete Vulkan graphics pipeline from NVN state, using extended dynamic state
+// (EDS1/2/3 when supported) to collapse cull/depth/stencil/blend/rasterizer permutations
+// and minimize first-time shader compilation stutter.
 const char *create_graphics_pipeline(
     VkPhysicalDevice gpu,
     VkDevice device,
@@ -86,6 +112,10 @@ const char *create_graphics_pipeline(
     bool supports_depth_clamp,
     bool supports_fill_non_solid,
     bool supports_depth_clip_control,
-    VkPipeline *out_pipeline);
+    const DynamicStateCaps &dyn_caps,
+    VkPipeline *out_pipeline,
+    VkPipelineCreationFeedback *feedback,
+    VkPipelineCreateFlags flags,
+    GraphicsPipelineLibraries *libraries = nullptr);
 
 } // namespace nvk

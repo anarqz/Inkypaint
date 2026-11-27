@@ -62,6 +62,7 @@ void pc_nvn_pipeline_defaults(pc_nvn_pipeline_state *pipeline) {
     pipeline->depth_stencil = pc_nvn_default_depth_stencil();
     pipeline->render_enable = 1;
     pipeline->line_width = 1.0f;
+    pipeline->point_size = 1.0f;
     pipeline->patch_size = 3;
     pipeline->stencil_compare_mask[0] = pipeline->stencil_compare_mask[1] = 0xffu;
     pipeline->stencil_write_mask[0] = pipeline->stencil_write_mask[1] = 0xffu;
@@ -243,12 +244,14 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_poly_offset po;
             if (length < sizeof po) return "Invalid NVN polygon offset record";
             memcpy(&po, payload, sizeof po);
+            /* Maxwell's constant depth bias register uses twice the units passed to NVN. */
+            const float units = po.units * 2.0f;
             if (state->pipeline) {
                 state->pipeline->depth_bias_factor = po.factor;
-                state->pipeline->depth_bias_units = po.units;
+                state->pipeline->depth_bias_units = units;
                 state->pipeline->depth_bias_clamp = po.clamp;
             }
-            if (commands) vkCmdSetDepthBias(commands, po.units, po.clamp, po.factor);
+            if (commands && !state->set_render_targets) vkCmdSetDepthBias(commands, units, po.clamp, po.factor);
             break;
         }
         case OP_BLEND_COLOR: {
@@ -256,7 +259,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             if (length < sizeof bc) return "Invalid NVN blend color record";
             memcpy(&bc, payload, sizeof bc);
             if (state->pipeline) memcpy(state->pipeline->blend_color, bc.rgba, sizeof bc.rgba);
-            if (commands) vkCmdSetBlendConstants(commands, bc.rgba);
+            if (commands && !state->set_render_targets) vkCmdSetBlendConstants(commands, bc.rgba);
             break;
         }
         case OP_ALPHA_REF: {
@@ -279,6 +282,13 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             if (length < sizeof ps) return "Invalid NVN patch size record";
             memcpy(&ps, payload, sizeof ps);
             if (state->pipeline) state->pipeline->patch_size = ps.n;
+            break;
+        }
+        case OP_POINT_SIZE: {
+            p_point_size point;
+            if (length < sizeof point) return "Invalid NVN point size record";
+            memcpy(&point, payload, sizeof point);
+            if (state->pipeline) state->pipeline->point_size = point.size;
             break;
         }
         case OP_PRIM_RESTART: {
@@ -305,7 +315,9 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             if (state->pipeline) {
                 if (rc.mode == 2) state->pipeline->render_enable = 1;
                 else if (rc.mode == 3) state->pipeline->render_enable = 0;
-                else if (state->read_u32 && rc.addr) {
+                else if (state->eval_render_cond) {
+                    state->pipeline->render_enable = state->eval_render_cond(state->context, rc.mode, rc.addr);
+                } else if (state->read_u32 && rc.addr) {
                     uint64_t x = (uint64_t)state->read_u32(state->context, rc.addr) |
                                  ((uint64_t)state->read_u32(state->context, rc.addr + 4) << 32);
                     uint64_t y = (uint64_t)state->read_u32(state->context, rc.addr + 16) |

@@ -21,6 +21,7 @@ public:
     size_t submits = 0;
     size_t presents = 0;
     uint64_t last_fence = 0;
+    float point_size = 0.0f;
     std::vector<uint32_t> seen_ops;
     pc_aot::NvnProgramInfo last_program{};
     pc_aot::NpadLiveState input{0x5, 16000, -8000, 4000, -2000};
@@ -40,6 +41,12 @@ public:
             if (h.size < sizeof h || h.size > stream.size() - pos || (h.size & 7))
                 throw std::runtime_error("Corrupt canonical NVN stream in mock backend");
             seen_ops.push_back(h.op);
+            if (h.op == OP_POINT_SIZE) {
+                p_point_size point{};
+                if (h.size < sizeof h + sizeof point) throw std::runtime_error("Missing point size payload");
+                std::memcpy(&point, stream.data() + pos + sizeof h, sizeof point);
+                point_size = point.size;
+            }
             pos += h.size;
             if (h.op == OP_END) break;
         }
@@ -218,6 +225,8 @@ int main() {
         runtime.call(ctx, lookup("nvnCommandBufferSetViewport"));
         ctx.x[0] = cmd; ctx.x[1] = 0; ctx.x[2] = 0; ctx.x[3] = 64; ctx.x[4] = 64;
         runtime.call(ctx, lookup("nvnCommandBufferSetScissor"));
+        ctx.x[0] = cmd; ctx.v[0].f[0] = 4.0f;
+        runtime.call(ctx, lookup("nvnCommandBufferSetPointSize"));
         ctx.x[0] = cmd; ctx.x[1] = prog; ctx.x[2] = NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT;
         runtime.call(ctx, lookup("nvnCommandBufferBindProgram"));
         ctx.x[0] = cmd; ctx.x[1] = NVN_SHADER_STAGE_VERTEX; ctx.x[2] = 0; ctx.x[3] = pool_mem; ctx.x[4] = 256;
@@ -257,6 +266,7 @@ int main() {
         }
         if (backend.submits != 4 || backend.presents != 4)
             throw std::runtime_error("Unexpected submit/present count");
+        if (backend.point_size != 4.0f) throw std::runtime_error("NVN point size was not recorded");
 
         // Live HID polling through NvnGpuBackend
         const uint64_t npad_id = pool_mem + 0x4100;
@@ -301,6 +311,12 @@ int main() {
         std::array<int16_t, 8> stereo_out{};
         if (horizon.audio.drain_pcm16(stereo_out) != 4 || stereo_out != stereo_in)
             throw std::runtime_error("AudioService PCM16 ring output mismatch");
+        horizon.audio.push_pcm16(stereo_in.data(), 4, 2, 1.0f);
+        std::array<int16_t, 4> recent{};
+        if (horizon.audio.drain_pcm16(recent, 2) != 2 ||
+            !std::equal(recent.begin(), recent.end(), stereo_in.begin() + 4) ||
+            horizon.audio.buffered_frames() != 0)
+            throw std::runtime_error("Audio latency cap did not preserve the newest frames");
         ctx.x[0] = au_handle;
         call_au("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE");
         if (ctx.x[0] != au_buf) throw std::runtime_error("AudioOut buffer was not released");
@@ -308,6 +324,42 @@ int main() {
         call_au("_ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE");
         ctx.x[0] = au_handle;
         call_au("_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE");
+
+        // A second update must give a newly enabled effect one render to initialize.
+        constexpr uint64_t audio_code = 0x90000000;
+        constexpr std::string_view update_renderer = "_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm";
+        constexpr std::string_view render_audio = "_ZN2nn5audio6server17AudioRenderSystem29ExecuteAudioRendererRenderingEv";
+        const FnEntry audio_functions[] = {
+            {0, +[](Ctx *c) {
+                if (c->x[1] != 1) throw std::runtime_error("Renderer update arguments changed");
+                auto &state = *reinterpret_cast<uint32_t *>(hp(c->x[0]));
+                if (state == 1) throw std::runtime_error("Renderer overwrote an unprocessed effect update");
+                state = 1;
+                c->x[0] = 0;
+            }},
+            {4, +[](Ctx *c) {
+                auto &state = *reinterpret_cast<uint32_t *>(hp(c->x[0]));
+                if (state != 1) throw std::runtime_error("Unexpected renderer frame");
+                state = 2;
+                c->x[0] = 0;
+            }},
+        };
+        uint64_t audio_base = 0;
+        runtime.register_image(audio_code, 8, audio_functions, audio_base);
+        horizon.audio.orig_sys_update = audio_code;
+        horizon.audio.orig_exec_sys = audio_code + 4;
+        horizon.audio.renderers.push_back(std::make_unique<pc_aot::AudioService::RendererSlot>());
+        const uint64_t audio_system = pool_mem + 0x6000;
+        for (int update = 0; update < 2; ++update) {
+            ctx.x[0] = audio_system;
+            ctx.x[1] = 1;
+            call_au(update_renderer);
+        }
+        ctx.x[0] = audio_system;
+        call_au(render_audio);
+        ctx.x[0] = audio_system;
+        ctx.x[1] = 1;
+        call_au(update_renderer);
 
         // NEON SIMD fast-path equivalence check (vdup, vuzp1/2, vzip1/2, vtbl, clz_l)
         V128 va{}, vb{};

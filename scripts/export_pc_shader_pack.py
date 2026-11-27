@@ -9,6 +9,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+from secrets import token_hex
 import struct
 import subprocess
 import sys
@@ -20,6 +21,7 @@ CONTROL = bytes.fromhex("34127698")
 CS_HEADER = bytes.fromhex("79563412")
 DEFAULT_TRANSLATOR = Path(__file__).resolve().parents[1] / "dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate"
 STAGE_PREFIXES = ("vs", "ps", "cs", "gs", "hs", "ds")
+VK_PIPELINE_CACHE_HEADER_SIZE = struct.calcsize("<4I16s")
 
 
 def load_facts(path: Path | None) -> dict[str, dict]:
@@ -92,6 +94,7 @@ def translate_batch(translator: str, out_dir: str,
                 "fout": {},
                 "c1": constants.hex(),
                 "debug": False,
+                "nvn_draw_point_size": stage == "vs",
                 "reduced": True,
             }
             if early_z:
@@ -120,6 +123,71 @@ def translate_batch(translator: str, out_dir: str,
     return ok, failed
 
 
+def prewarm_pipelines(args):
+    runner = args.prewarm_runner.resolve()
+    linked = args.prewarm_linked.resolve()
+    romfs = args.prewarm_romfs.resolve()
+    shaders = args.out_dir.resolve()
+    cache = (args.pipeline_cache or shaders / "vk-pipeline.cache").resolve()
+    stamp = cache.with_suffix(cache.suffix + ".prewarm-v2")
+    log = cache.with_suffix(cache.suffix + ".prewarm.log")
+    cache.parent.mkdir(parents=True, exist_ok=True)
+
+    command = [str(runner), str(linked), "--boot"]
+    inputs = [runner, romfs]
+    if args.prewarm_profile:
+        profile = args.prewarm_profile.resolve()
+        command.append(str(profile))
+        inputs.append(profile)
+    inputs.extend(path for path in linked.iterdir() if path.suffix in {".img", ".tsv"})
+    inputs.extend(path for path in shaders.iterdir() if path.suffix in {".spv", ".json", ".c1"})
+
+    # Size and mtime let a shader export or linked executable rebuild invalidate the warmup.
+    digest = hashlib.sha256(f"pc-pipeline-prewarm-1\n{args.prewarm_frames}\n".encode())
+    for path in sorted(inputs):
+        info = path.stat()
+        digest.update(f"{path}\t{info.st_size}\t{info.st_mtime_ns}\n".encode())
+    env = os.environ.copy()
+    for name in ("DM_OPMODE", "DM_NVN_API", "DM_PC_PUSH_DESC", "DM_PC_NO_HOST_MEM",
+                 "DM_PC_NO_PIPELINE_LIBRARIES", "DM_PC_NO_ATTACHMENT_FEEDBACK"):
+        digest.update(f"{name}={env.get(name, '')}\n".encode())
+    signature = digest.hexdigest().encode("ascii")
+    env.pop("DM_PC_PREWARM_REUSE", None)
+    env.pop("DM_PC_NO_VULKAN", None)
+    if not args.force:
+        try:
+            if stamp.read_bytes().strip() == signature:
+                env["DM_PC_PREWARM_REUSE"] = "1"
+        except OSError:
+            pass
+
+    print(f"Preparing the local Vulkan pipeline cache at {cache}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="inkypaint-prewarm-", dir=cache.parent) as tmp:
+        env.update(DM_ROMFS=str(romfs), DM_PC_SHADER_DIR=str(shaders), DM_PC_PIPELINE_CACHE=str(cache),
+                   DM_PC_PREWARM_FRAMES=str(args.prewarm_frames), DM_PC_ASYNC_PIPELINES="0",
+                   DM_PC_NO_AUDIO="1", DM_SAVE=str(Path(tmp) / "save"))
+        with log.open("wb") as stream:
+            result = subprocess.run(command, cwd=linked.parent, env=env, stdout=stream,
+                                    stderr=subprocess.STDOUT, timeout=args.prewarm_timeout)
+        summary = next((line for line in reversed(log.read_text(encoding="utf-8", errors="replace").splitlines())
+                        if line.startswith("[PC Vulkan] pipeline prewarm ")), "")
+        if result.returncode or not summary.startswith(("[PC Vulkan] pipeline prewarm complete",
+                                                          "[PC Vulkan] pipeline prewarm reused")):
+            raise RuntimeError(f"Vulkan pipeline prewarm did not finish. See {log}")
+        if not cache.is_file() or cache.stat().st_size <= VK_PIPELINE_CACHE_HEADER_SIZE:
+            raise RuntimeError(f"The Vulkan driver did not produce a reusable pipeline cache. See {log}")
+    # Create the stamp beside its destination so it inherits the cache directory's
+    # permissions. Moving it out of the private save directory can retain that ACL.
+    pending_stamp = stamp.with_name(f"{stamp.name}.{token_hex(8)}.tmp")
+    try:
+        with pending_stamp.open("xb") as stream:
+            stream.write(signature + b"\n")
+        pending_stamp.replace(stamp)
+    finally:
+        pending_stamp.unlink(missing_ok=True)
+    print(summary)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pkg_dir", type=Path, help="shader/pkg directory from an nxnative build")
@@ -131,7 +199,18 @@ def main():
     parser.add_argument("--facts", type=Path, default=None, help="optional shader_facts.tsv from the game profile")
     parser.add_argument("--limit", type=int, default=0, help="export at most N shaders (0 = all)")
     parser.add_argument("--force", action="store_true", help="re-export shaders that already exist in out_dir")
+    parser.add_argument("--prewarm-runner", type=Path, help="built inkypaint-aot-run to prewarm on the build GPU after export")
+    parser.add_argument("--prewarm-linked", type=Path, help="linked directory for the game's x86-64 runner")
+    parser.add_argument("--prewarm-romfs", type=Path, help="RomFS image for the prewarm boot")
+    parser.add_argument("--prewarm-profile", type=Path, help="optional game.tsv for the prewarm boot")
+    parser.add_argument("--prewarm-frames", type=int, default=2300, help="number of game presents to prewarm")
+    parser.add_argument("--prewarm-timeout", type=int, default=600, help="seconds allowed for the prewarm boot")
+    parser.add_argument("--pipeline-cache", type=Path, help="prewarm cache output (default: out_dir/vk-pipeline.cache)")
     args = parser.parse_args()
+    if args.prewarm_runner and (not args.prewarm_linked or not args.prewarm_romfs):
+        parser.error("--prewarm-runner requires --prewarm-linked and --prewarm-romfs")
+    if args.prewarm_frames <= 0 or args.prewarm_timeout <= 0:
+        parser.error("prewarm frames and timeout must be positive")
 
     translator = args.translator.resolve()
     if not translator.is_file():
@@ -169,21 +248,28 @@ def main():
         if args.limit and len(pending) >= args.limit:
             break
 
-    if not pending:
-        print(f"Nothing to export ({skipped} already present in {args.out_dir})")
-        return
-
-    batches = [pending[i:i + args.batch_size] for i in range(0, len(pending), args.batch_size)]
-    exported = 0
     failed = 0
-    workers = max(1, min(args.jobs, len(batches)))
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(translate_batch, str(translator), str(args.out_dir), b) for b in batches]
-        for fut in as_completed(futs):
-            ok, bad = fut.result()
-            exported += ok
-            failed += bad
-    print(f"Exported {exported} SPIR-V shaders to {args.out_dir} (skipped {skipped}, failed {failed})")
+    if pending:
+        batches = [pending[i:i + args.batch_size] for i in range(0, len(pending), args.batch_size)]
+        exported = 0
+        workers = max(1, min(args.jobs, len(batches)))
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(translate_batch, str(translator), str(args.out_dir), b) for b in batches]
+            for fut in as_completed(futs):
+                ok, bad = fut.result()
+                exported += ok
+                failed += bad
+        print(f"Exported {exported} SPIR-V shaders to {args.out_dir} (skipped {skipped}, failed {failed})")
+    else:
+        print(f"Nothing to export ({skipped} already present in {args.out_dir})")
+
+    if args.prewarm_runner:
+        if failed or not (pending or skipped):
+            parser.exit(1, "A successful shader export is required for pipeline prewarm.\n")
+        try:
+            prewarm_pipelines(args)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as err:
+            parser.exit(1, f"Pipeline prewarm failed: {err}\n")
 
 
 if __name__ == "__main__":

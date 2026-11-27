@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "audio_sink.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <future>
 
 #if defined(__APPLE__)
 #include <AudioToolbox/AudioToolbox.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <audioclient.h>
 #include <mmsystem.h>
+#include <mmdeviceapi.h>
+#include <wrl/client.h>
 #pragma comment(lib, "winmm.lib")
 #elif defined(__linux__)
 #include <dlfcn.h>
@@ -35,10 +42,13 @@ struct AudioSink::Impl {
         AudioQueueEnqueueBuffer(q, buf, 0, nullptr);
     }
 #elif defined(_WIN32)
+    HANDLE stop_event = nullptr;
+    HANDLE buffer_event = nullptr;
     HWAVEOUT wave_out = nullptr;
     std::array<WAVEHDR, BufferCount> headers{};
     std::array<std::array<int16_t, BufferFrames * 2>, BufferCount> pcm_buffers{};
     std::thread pump_thread;
+    void wasapi(AudioService &service, std::promise<HRESULT> started);
 #elif defined(__linux__)
     void *alsa_dl = nullptr;
     void *pcm = nullptr;
@@ -57,6 +67,115 @@ struct AudioSink::Impl {
     std::thread pump_thread;
 #endif
 };
+
+#ifdef _WIN32
+void AudioSink::Impl::wasapi(AudioService &service, std::promise<HRESULT> started) {
+    using Microsoft::WRL::ComPtr;
+    const HRESULT apartment_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(apartment_result)) {
+        started.set_value(apartment_result);
+        return;
+    }
+    struct Apartment {
+        ~Apartment() { CoUninitialize(); }
+    } apartment;
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDevice> endpoint;
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioRenderClient> render;
+    UINT32 capacity = 0;
+    WAVEFORMATEX format{};
+    format.wFormatTag = WAVE_FORMAT_PCM;
+    format.nChannels = 2;
+    format.nSamplesPerSec = AudioService::SampleRate;
+    format.wBitsPerSample = 16;
+    format.nBlockAlign = 2 * sizeof(int16_t);
+    format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+
+    auto initialize = [&]() -> HRESULT {
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                     IID_PPV_ARGS(enumerator.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, endpoint.GetAddressOf());
+        if (FAILED(hr)) return hr;
+        hr = endpoint->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr,
+                                reinterpret_cast<void **>(client.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        constexpr DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        constexpr REFERENCE_TIME buffer_duration = 200'000; // 20 ms in 100 ns units
+        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, buffer_duration, 0, &format, nullptr);
+        if (FAILED(hr)) return hr;
+        hr = client->SetEventHandle(buffer_event);
+        if (FAILED(hr)) return hr;
+        hr = client->GetBufferSize(&capacity);
+        if (FAILED(hr)) return hr;
+        hr = client->GetService(IID_PPV_ARGS(render.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        BYTE *data = nullptr;
+        hr = render->GetBuffer(capacity, &data);
+        if (FAILED(hr)) return hr;
+        hr = render->ReleaseBuffer(capacity, AUDCLNT_BUFFERFLAGS_SILENT);
+        if (FAILED(hr)) return hr;
+        return client->Start();
+    };
+    const HRESULT hr = initialize();
+    started.set_value(hr);
+    if (FAILED(hr)) return;
+
+    constexpr size_t preroll_frames = AudioService::SampleRate * 20 / 1000;
+    const size_t max_buffered = std::max<size_t>(AudioService::SampleRate * 60 / 1000,
+                                                capacity + preroll_frames);
+    const HANDLE events[]{stop_event, buffer_event};
+    bool primed = false;
+    const bool trace = std::getenv("DM_PC_AUDIO_TRACE") != nullptr;
+    auto report_at = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    uint64_t drained = 0, underrun = 0;
+    if (trace) std::fprintf(stderr, "[PC audio] WASAPI endpoint buffer=%u frames\n", capacity);
+    while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+        UINT32 padding = 0;
+        if (FAILED(client->GetCurrentPadding(&padding))) break;
+        if (padding >= capacity) continue;
+        const UINT32 frames = capacity - padding;
+        BYTE *bytes = nullptr;
+        if (FAILED(render->GetBuffer(frames, &bytes))) break;
+        auto *pcm = reinterpret_cast<int16_t *>(bytes);
+        const bool starting = !primed;
+        if (starting && service.buffered_frames() >= preroll_frames) primed = true;
+        const size_t got = primed ? service.drain_pcm16({pcm, size_t(frames) * 2}, max_buffered) : 0;
+        if (primed) {
+            drained += got;
+            underrun += frames - got;
+            if (got < frames) primed = false;
+        }
+        if (got) {
+            // Fade only at a restart or underrun to avoid a discontinuity against silence.
+            const size_t ramp = std::min<size_t>(got, 32);
+            for (size_t i = 0; (starting || !primed) && i < ramp; ++i) {
+                if (starting)
+                    for (size_t ch = 0; ch < 2; ++ch)
+                        pcm[2 * i + ch] = static_cast<int16_t>(int(pcm[2 * i + ch]) * int(i) / int(ramp));
+                if (!primed)
+                    for (size_t ch = 0; ch < 2; ++ch) {
+                        auto &sample = pcm[2 * (got - 1 - i) + ch];
+                        sample = static_cast<int16_t>(int(sample) * int(i) / int(ramp));
+                    }
+            }
+            std::memset(pcm + got * 2, 0, (frames - got) * format.nBlockAlign);
+        }
+        if (FAILED(render->ReleaseBuffer(frames, got ? 0 : AUDCLNT_BUFFERFLAGS_SILENT))) break;
+        if (trace && std::chrono::steady_clock::now() >= report_at) {
+            report_at += std::chrono::seconds(2);
+            std::fprintf(stderr, "[PC audio] mixed=%llu drained=%llu underrun=%llu buffered=%zu\n",
+                         static_cast<unsigned long long>(service.total_frames_mixed()),
+                         static_cast<unsigned long long>(drained),
+                         static_cast<unsigned long long>(underrun), service.buffered_frames());
+        }
+    }
+    client->Stop();
+}
+#endif
 
 AudioSink::AudioSink(AudioService &service) : service_(service), impl_(std::make_unique<Impl>()) {}
 
@@ -94,6 +213,23 @@ bool AudioSink::start() {
     }
     return true;
 #elif defined(_WIN32)
+    impl_->stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    impl_->buffer_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!impl_->stop_event || !impl_->buffer_event) {
+        stop();
+        return false;
+    }
+    std::promise<HRESULT> started;
+    auto result = started.get_future();
+    impl_->pump_thread = std::thread([this, started = std::move(started)]() mutable {
+        impl_->wasapi(service_, std::move(started));
+    });
+    const HRESULT status = result.get();
+    if (SUCCEEDED(status)) return true;
+    impl_->pump_thread.join();
+    std::fprintf(stderr, "[PC audio] WASAPI initialization failed (0x%08lx), using WinMM\n",
+                 static_cast<unsigned long>(status));
+    ResetEvent(impl_->buffer_event);
     WAVEFORMATEX wf{};
     wf.wFormatTag = WAVE_FORMAT_PCM;
     wf.nChannels = 2;
@@ -101,33 +237,50 @@ bool AudioSink::start() {
     wf.wBitsPerSample = 16;
     wf.nBlockAlign = 4;
     wf.nAvgBytesPerSec = AudioService::SampleRate * 4;
-    if (waveOutOpen(&impl_->wave_out, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
-        running_.store(false);
+    if (waveOutOpen(&impl_->wave_out, WAVE_MAPPER, &wf, reinterpret_cast<DWORD_PTR>(impl_->buffer_event),
+                    0, CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+        stop();
         return false;
     }
     for (uint32_t i = 0; i < BufferCount; ++i) {
         auto &hdr = impl_->headers[i];
         hdr.lpData = reinterpret_cast<LPSTR>(impl_->pcm_buffers[i].data());
         hdr.dwBufferLength = BufferFrames * 4;
-        waveOutPrepareHeader(impl_->wave_out, &hdr, sizeof hdr);
+        if (waveOutPrepareHeader(impl_->wave_out, &hdr, sizeof hdr) != MMSYSERR_NOERROR) {
+            stop();
+            return false;
+        }
         std::memset(impl_->pcm_buffers[i].data(), 0, BufferFrames * 4);
-        waveOutWrite(impl_->wave_out, &hdr, sizeof hdr);
+        if (waveOutWrite(impl_->wave_out, &hdr, sizeof hdr) != MMSYSERR_NOERROR) {
+            stop();
+            return false;
+        }
     }
     impl_->pump_thread = std::thread([this] {
-        while (running_.load(std::memory_order_relaxed)) {
-            bool queued = false;
+        const bool trace = std::getenv("DM_PC_AUDIO_TRACE") != nullptr;
+        auto report_at = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        uint64_t got_frames = 0, silent_frames = 0;
+        const HANDLE events[]{impl_->stop_event, impl_->buffer_event};
+        while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
             for (uint32_t i = 0; i < BufferCount; ++i) {
                 auto &hdr = impl_->headers[i];
                 if (hdr.dwFlags & WHDR_DONE) {
                     auto &pcm = impl_->pcm_buffers[i];
-                    const size_t got = service_.drain_pcm16(pcm);
+                    const size_t got = service_.drain_pcm16(pcm, AudioService::SampleRate * 60 / 1000);
+                    got_frames += got;
+                    silent_frames += BufferFrames - got;
                     if (got < BufferFrames)
                         std::memset(pcm.data() + got * 2, 0, (BufferFrames - got) * 4);
-                    waveOutWrite(impl_->wave_out, &hdr, sizeof hdr);
-                    queued = true;
+                    if (waveOutWrite(impl_->wave_out, &hdr, sizeof hdr) != MMSYSERR_NOERROR) return;
                 }
             }
-            if (!queued) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (trace && std::chrono::steady_clock::now() >= report_at) {
+                report_at += std::chrono::seconds(2);
+                std::fprintf(stderr, "[PC audio] mixed=%llu drained=%llu padded=%llu buffered=%zu\n",
+                             static_cast<unsigned long long>(service_.total_frames_mixed()),
+                             static_cast<unsigned long long>(got_frames),
+                             static_cast<unsigned long long>(silent_frames), service_.buffered_frames());
+            }
         }
     });
     return true;
@@ -187,13 +340,18 @@ void AudioSink::stop() {
         impl_->queue = nullptr;
     }
 #elif defined(_WIN32)
+    if (impl_->stop_event) SetEvent(impl_->stop_event);
     if (impl_->pump_thread.joinable()) impl_->pump_thread.join();
     if (impl_->wave_out) {
         waveOutReset(impl_->wave_out);
-        for (auto &hdr : impl_->headers) waveOutUnprepareHeader(impl_->wave_out, &hdr, sizeof hdr);
+        for (auto &hdr : impl_->headers)
+            if (hdr.dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(impl_->wave_out, &hdr, sizeof hdr);
         waveOutClose(impl_->wave_out);
         impl_->wave_out = nullptr;
     }
+    if (impl_->stop_event) CloseHandle(impl_->stop_event);
+    if (impl_->buffer_event) CloseHandle(impl_->buffer_event);
+    impl_->stop_event = impl_->buffer_event = nullptr;
 #elif defined(__linux__)
     if (impl_->pump_thread.joinable()) impl_->pump_thread.join();
     if (impl_->pcm) {

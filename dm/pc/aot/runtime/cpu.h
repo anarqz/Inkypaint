@@ -77,6 +77,9 @@ static inline unsigned char _InterlockedCompareExchange128(volatile int64_t* dst
                          : "memory");
     return ok;
 }
+#elif defined(__MINGW32__)
+// Clang knows this builtin with Microsoft extensions, but MinGW's headers omit it.
+extern "C" unsigned char _InterlockedCompareExchange128(volatile int64_t *, int64_t, int64_t, int64_t *) noexcept;
 #endif
 #if !__has_builtin(__lzcnt) && defined(_WIN32)
 static inline unsigned __lzcnt(unsigned v) { return v ? static_cast<unsigned>(__builtin_clz(v)) : 32u; }

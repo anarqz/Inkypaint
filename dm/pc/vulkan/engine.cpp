@@ -16,12 +16,20 @@ extern "C" {
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace nvk {
 namespace {
@@ -56,11 +64,137 @@ uint32_t vk_stage_to_nvn(VkShaderStageFlags flags) {
 uint64_t fnv1a(const void *data, size_t size, uint64_t seed = 14695981039346656037ull) {
     const auto *b = static_cast<const uint8_t *>(data);
     uint64_t h = seed;
-    for (size_t i = 0; i < size; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, b + i, 8);
+        h ^= w;
+        h *= 1099511628211ull;
+    }
+    for (; i < size; ++i) { h ^= b[i]; h *= 1099511628211ull; }
     return h;
 }
 
+struct ClearPushConstants {
+    float rgba[4];
+    float depth;
+};
+
+std::vector<uint32_t> build_clear_vs_spirv() {
+    auto op = [](uint16_t code, uint16_t wc) -> uint32_t {
+        return (uint32_t(wc) << 16) | uint32_t(code);
+    };
+    const uint32_t f1_bits = 0x3f800000u; // 1.0f
+    // IDs:
+    // 1=void, 2=fn(), 3=f32, 4=vec4, 5=i32, 6=struct{vec4,f32},
+    // 7=ptr_pc_struct, 8=ptr_pc_f32, 9=ptr_in_i32, 10=ptr_out_vec4,
+    // 11=c_i1, 12=c_i2, 13=c_f1,
+    // 14=v_pc, 15=v_vidx, 16=v_pos,
+    // 17=main, 18=label, 19..30=temps
+    return {
+        0x07230203u, 0x00010000u, 0u, 31u, 0u,
+        op(17, 2), 1u,                                 // OpCapability Shader
+        op(14, 3), 0u, 1u,                             // OpMemoryModel Logical GLSL450
+        op(15, 7), 0u, 17u, 0x6e69616du, 0u, 15u, 16u, // OpEntryPoint Vertex %17 "main" %15 %16
+        op(71, 3), 6u, 2u,                             // OpDecorate %6 Block
+        op(72, 5), 6u, 0u, 35u, 0u,                    // OpMemberDecorate %6 0 Offset 0
+        op(72, 5), 6u, 1u, 35u, 16u,                   // OpMemberDecorate %6 1 Offset 16
+        op(71, 4), 15u, 11u, 42u,                      // OpDecorate %15 BuiltIn VertexIndex
+        op(71, 4), 16u, 11u, 0u,                       // OpDecorate %16 BuiltIn Position
+        op(19, 2), 1u,                                 // OpTypeVoid
+        op(33, 3), 2u, 1u,                             // OpTypeFunction %1
+        op(22, 3), 3u, 32u,                            // OpTypeFloat 32
+        op(23, 4), 4u, 3u, 4u,                         // OpTypeVector %3 4
+        op(21, 4), 5u, 32u, 1u,                        // OpTypeInt 32 1
+        op(30, 4), 6u, 4u, 3u,                         // OpTypeStruct %4 %3
+        op(32, 4), 7u, 9u, 6u,                         // OpTypePointer PushConstant %6
+        op(32, 4), 8u, 9u, 3u,                         // OpTypePointer PushConstant %3
+        op(32, 4), 9u, 1u, 5u,                         // OpTypePointer Input %5
+        op(32, 4), 10u, 3u, 4u,                        // OpTypePointer Output %4
+        op(43, 4), 5u, 11u, 1u,                        // OpConstant %5 1
+        op(43, 4), 5u, 12u, 2u,                        // OpConstant %5 2
+        op(43, 4), 3u, 13u, f1_bits,                   // OpConstant %3 1.0f
+        op(59, 4), 7u, 14u, 9u,                        // OpVariable %7 PushConstant
+        op(59, 4), 9u, 15u, 1u,                        // OpVariable %9 Input
+        op(59, 4), 10u, 16u, 3u,                       // OpVariable %10 Output
+        op(54, 5), 1u, 17u, 0u, 2u,                    // OpFunction %1 %17 None %2
+        op(248, 2), 18u,                               // OpLabel %18
+        op(61, 4), 5u, 19u, 15u,                       // %19 = OpLoad %5 %15 (VertexIndex)
+        op(199, 5), 5u, 20u, 19u, 11u,                 // %20 = OpBitwiseAnd %5 %19 1
+        op(196, 5), 5u, 21u, 20u, 12u,                 // %21 = OpShiftLeftLogical %5 %20 2
+        op(111, 4), 3u, 22u, 21u,                      // %22 = OpConvertSToF %3 %21
+        op(131, 5), 3u, 23u, 22u, 13u,                 // %23 = OpFSub %3 %22 1.0 (x)
+        op(199, 5), 5u, 24u, 19u, 12u,                 // %24 = OpBitwiseAnd %5 %19 2
+        op(196, 5), 5u, 25u, 24u, 11u,                 // %25 = OpShiftLeftLogical %5 %24 1
+        op(111, 4), 3u, 26u, 25u,                      // %26 = OpConvertSToF %3 %25
+        op(131, 5), 3u, 27u, 26u, 13u,                 // %27 = OpFSub %3 %26 1.0 (y)
+        op(65, 5), 8u, 28u, 14u, 11u,                  // %28 = OpAccessChain %8 %14 %11 (pc.depth)
+        op(61, 4), 3u, 29u, 28u,                       // %29 = OpLoad %3 %28
+        op(80, 7), 4u, 30u, 23u, 27u, 29u, 13u,        // %30 = OpCompositeConstruct %4 %23 %27 %29 1.0
+        op(62, 3), 16u, 30u,                           // OpStore %16 %30
+        op(253, 1),                                    // OpReturn
+        op(56, 1),                                     // OpFunctionEnd
+    };
+}
+
+std::vector<uint32_t> build_clear_fs_spirv(uint32_t location) {
+    auto op = [](uint16_t code, uint16_t wc) -> uint32_t {
+        return (uint32_t(wc) << 16) | uint32_t(code);
+    };
+    // IDs:
+    // 1=void, 2=fn(), 3=f32, 4=vec4, 5=i32, 6=struct{vec4,f32},
+    // 7=ptr_pc_struct, 8=ptr_pc_vec4, 9=ptr_out_vec4, 10=c_i0,
+    // 11=v_pc, 12=v_out, 13=main, 14=label, 15=ptr_c, 16=c
+    return {
+        0x07230203u, 0x00010000u, 0u, 17u, 0u,
+        op(17, 2), 1u,                                 // OpCapability Shader
+        op(14, 3), 0u, 1u,                             // OpMemoryModel Logical GLSL450
+        op(15, 6), 4u, 13u, 0x6e69616du, 0u, 12u,      // OpEntryPoint Fragment %13 "main" %12
+        op(16, 3), 13u, 7u,                            // OpExecutionMode %13 OriginUpperLeft
+        op(71, 3), 6u, 2u,                             // OpDecorate %6 Block
+        op(72, 5), 6u, 0u, 35u, 0u,                    // OpMemberDecorate %6 0 Offset 0
+        op(72, 5), 6u, 1u, 35u, 16u,                   // OpMemberDecorate %6 1 Offset 16
+        op(71, 4), 12u, 30u, location,                 // OpDecorate %12 Location <location>
+        op(19, 2), 1u,                                 // OpTypeVoid
+        op(33, 3), 2u, 1u,                             // OpTypeFunction %1
+        op(22, 3), 3u, 32u,                            // OpTypeFloat 32
+        op(23, 4), 4u, 3u, 4u,                         // OpTypeVector %3 4
+        op(21, 4), 5u, 32u, 1u,                        // OpTypeInt 32 1
+        op(30, 4), 6u, 4u, 3u,                         // OpTypeStruct %4 %3
+        op(32, 4), 7u, 9u, 6u,                         // OpTypePointer PushConstant %6
+        op(32, 4), 8u, 9u, 4u,                         // OpTypePointer PushConstant %4
+        op(32, 4), 9u, 3u, 4u,                         // OpTypePointer Output %4
+        op(43, 4), 5u, 10u, 0u,                        // OpConstant %5 0
+        op(59, 4), 7u, 11u, 9u,                        // OpVariable %7 PushConstant
+        op(59, 4), 9u, 12u, 3u,                        // OpVariable %9 Output
+        op(54, 5), 1u, 13u, 0u, 2u,                    // OpFunction %1 %13 None %2
+        op(248, 2), 14u,                               // OpLabel %14
+        op(65, 5), 8u, 15u, 11u, 10u,                  // %15 = OpAccessChain %8 %11 %10 (pc.color)
+        op(61, 4), 4u, 16u, 15u,                       // %16 = OpLoad %4 %15
+        op(62, 3), 12u, 16u,                           // OpStore %12 %16
+        op(253, 1),                                    // OpReturn
+        op(56, 1),                                     // OpFunctionEnd
+    };
+}
+
 constexpr uint16_t kIdentitySwizzle = 2u | (3u << 3) | (4u << 6) | (5u << 9);
+
+uint32_t integer_color_output(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+        return 1;
+    case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT: case VK_FORMAT_R32G32B32A32_SINT:
+    case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+        return 2;
+    default:
+        return 0;
+    }
+}
 
 VkComponentSwizzle nvn_swizzle_to_vk(uint8_t s) {
     switch (s & 7u) {
@@ -124,10 +258,98 @@ VulkanNvnEngine::VulkanNvnEngine(pc_aot::HorizonBoot &horizon, EngineConfig conf
         skip_missing_shaders_ = !config_.shader_dir.empty();
     if (const char *dp = std::getenv("DM_PC_DUMP_FRAME"); dp && *dp)
         dump_frame_path_ = dp;
+    if (const char *df = std::getenv("DM_PC_DUMP_FRAMES"); df && *df) {
+        const char *p = df;
+        while (*p) {
+            char *end = nullptr;
+            unsigned long long v = std::strtoull(p, &end, 10);
+            if (end == p) { ++p; continue; }
+            if (v) dump_frames_.push_back(v);
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+    } else {
+        dump_frames_ = {2000, 2300, 2600, 2900};
+    }
+    if (const char *pd = std::getenv("DM_PC_PASSDUMP"); pd && *pd)
+        passdump_frame_ = std::strtoull(pd, nullptr, 10);
+    if (const char *sf = std::getenv("DM_PC_STOP_FRAME"); sf && *sf)
+        stop_frame_ = std::strtoull(sf, nullptr, 10);
+    if (const char *sc = std::getenv("DM_PC_INPUT_SCRIPT"); sc && *sc) {
+        // Format: start-end:hex_buttons[:lx:ly:rx:ry],...
+        std::string_view sv(sc);
+        while (!sv.empty()) {
+            const size_t comma = sv.find(',');
+            std::string_view item = comma == std::string_view::npos ? sv : sv.substr(0, comma);
+            sv = comma == std::string_view::npos ? std::string_view{} : sv.substr(comma + 1);
+            ScriptInput si{};
+            if (std::sscanf(std::string(item).c_str(), "%llu-%llu:%llx:%d:%d:%d:%d",
+                            &si.start, &si.end, &si.buttons, &si.lx, &si.ly, &si.rx, &si.ry) >= 3) {
+                input_script_.push_back(si);
+            }
+        }
+    }
+    if (const char *as = std::getenv("DM_PC_ASYNC_SKIP"); as && *as)
+        async_skip_draws_ = std::strcmp(as, "0") != 0;
     init_vulkan();
+#ifdef _WIN32
+    if (config_.target_fps)
+        present_timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_MODIFY_STATE | SYNCHRONIZE);
+#endif
+    if (!config_.prewarm_frames && (config_.async_pipelines || !config_.pipeline_cache_path.empty())) {
+        const uint32_t hw = std::thread::hardware_concurrency();
+        const uint32_t worker_count = config_.async_pipelines
+            ? std::clamp(hw > 2 ? hw / 2 : 2u, 2u, 6u)
+            : 1u;
+        pipeline_workers_.reserve(worker_count);
+        for (uint32_t wi = 0; wi < worker_count; ++wi) {
+            pipeline_workers_.emplace_back([this](std::stop_token stop) {
+                for (;;) {
+                    std::packaged_task<void()> work;
+                    {
+                        std::unique_lock lock(pipeline_work_mutex_);
+                        pipeline_work_ready_.wait(lock, stop, [this] { return !pipeline_work_.empty(); });
+                        if (stop.stop_requested()) return;
+                        work = std::move(pipeline_work_.front());
+                        pipeline_work_.pop_front();
+                    }
+                    work();
+                }
+            });
+        }
+    }
 }
 
-VulkanNvnEngine::~VulkanNvnEngine() { destroy_vulkan(); }
+VulkanNvnEngine::~VulkanNvnEngine() {
+    destroy_vulkan();
+#ifdef _WIN32
+    if (present_timer_) CloseHandle(present_timer_);
+#endif
+}
+
+bool VulkanNvnEngine::enqueue_pipeline_work(std::packaged_task<void()> work) {
+    std::lock_guard lock(pipeline_work_mutex_);
+    if (pipeline_work_.size() >= 4096) return false;
+    pipeline_work_.push_back(std::move(work));
+    pipeline_work_ready_.notify_one();
+    return true;
+}
+
+void VulkanNvnEngine::record_pipeline_creation(std::chrono::steady_clock::duration elapsed,
+                                                VkPipelineCreationFeedback feedback, bool cache_only) {
+    ++stats_.pipelines_compiled;
+    stats_.pipeline_create_ms += std::chrono::duration<double, std::milli>(elapsed).count();
+    const bool feedback_valid = (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0;
+    const bool app_cache_hit = feedback_valid &&
+        (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+    if (feedback_valid) {
+        ++stats_.pipeline_feedback;
+        if (app_cache_hit) ++stats_.pipeline_cache_hits;
+    }
+    if ((feedback_valid && !app_cache_hit) || (!cache_only && !app_cache_hit))
+        ++pipeline_cache_changes_;
+}
 
 void VulkanNvnEngine::init_vulkan() {
     std::vector<const char *> inst_exts;
@@ -255,10 +477,48 @@ void VulkanNvnEngine::init_vulkan() {
             timestamp_period_ns_ = props.limits.timestampPeriod;
             max_vertex_bindings_ = std::min<uint32_t>(props.limits.maxVertexInputBindings, 16);
             enabled_dev_exts.clear();
+            supports_pipeline_feedback_ = has_ext(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+            if (supports_pipeline_feedback_)
+                enabled_dev_exts.push_back(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+            supports_pipeline_cache_control_ = has_ext(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+            if (supports_pipeline_cache_control_)
+                enabled_dev_exts.push_back(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
+            supports_attachment_feedback_ = !std::getenv("DM_PC_NO_ATTACHMENT_FEEDBACK") &&
+                has_ext(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+            if (supports_attachment_feedback_)
+                enabled_dev_exts.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+            supports_attachment_store_none_ = false;
+#ifdef VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME
+            if (has_ext(VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+                enabled_dev_exts.push_back(VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+                supports_attachment_store_none_ = true;
+            }
+#endif
+#ifdef VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME
+            if (!supports_attachment_store_none_ && has_ext(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME)) {
+                enabled_dev_exts.push_back(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+                supports_attachment_store_none_ = true;
+            }
+#endif
+            supports_graphics_libraries_ = !std::getenv("DM_PC_NO_PIPELINE_LIBRARIES") &&
+                has_ext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+            if (supports_graphics_libraries_) {
+                VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT library_props{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
+                VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &library_props};
+                vkGetPhysicalDeviceProperties2(candidate, &properties);
+                supports_graphics_libraries_ = library_props.graphicsPipelineLibraryFastLinking == VK_TRUE;
+                if (supports_graphics_libraries_) {
+                    enabled_dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+                    enabled_dev_exts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+                }
+            }
 #ifdef INKYPAINT_PC_WINDOW
             if (surface_) enabled_dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 #endif
             if (has_ext("VK_KHR_portability_subset")) enabled_dev_exts.push_back("VK_KHR_portability_subset");
+            if (has_ext(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME))
+                enabled_dev_exts.push_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
             if (has_ext(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME))
                 enabled_dev_exts.push_back(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
 #ifdef VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME
@@ -268,6 +528,34 @@ void VulkanNvnEngine::init_vulkan() {
                 supports_depth_clip_control_ = true;
             }
 #endif
+#ifdef VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME
+            supports_depth_bias_control_ = false;
+            if (has_ext(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+                enabled_dev_exts.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+                supports_depth_bias_control_ = true;
+            }
+#endif
+            dyn_caps_ = {};
+            if (!std::getenv("DM_PC_NO_EDS")) {
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME
+                if (has_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
+                    enabled_dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+                    dyn_caps_.eds1 = true;
+                }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME
+                if (has_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME)) {
+                    enabled_dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+                    dyn_caps_.eds2 = true;
+                }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+                if (has_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+                    enabled_dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+                    dyn_caps_.eds3_depth_clamp = true; // sentinel for querying EDS3 features below
+                }
+#endif
+            }
 #ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
             supports_external_memory_host_ = false;
             if (has_ext(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) &&
@@ -290,8 +578,118 @@ void VulkanNvnEngine::init_vulkan() {
     }
     if (!gpu_) throw std::runtime_error("No compatible Vulkan 1.1+ graphics/compute GPU found");
 
-    VkPhysicalDeviceFeatures avail_feats{};
-    vkGetPhysicalDeviceFeatures(gpu_, &avail_feats);
+    VkPhysicalDeviceShaderDrawParametersFeatures draw_params{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
+    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
+    for (const char *ext : enabled_dev_exts) {
+        if (std::strcmp(ext, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0) {
+            draw_params.pNext = &interlock;
+            break;
+        }
+    }
+    VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &draw_params};
+    VkPhysicalDevicePipelineCreationCacheControlFeatures cache_control{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES};
+    if (supports_pipeline_cache_control_) {
+        cache_control.pNext = available.pNext;
+        available.pNext = &cache_control;
+    }
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT pipeline_library{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    if (supports_graphics_libraries_) {
+        pipeline_library.pNext = available.pNext;
+        available.pNext = &pipeline_library;
+    }
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT attachment_feedback{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
+    if (supports_attachment_feedback_) {
+        attachment_feedback.pNext = available.pNext;
+        available.pNext = &attachment_feedback;
+    }
+#ifdef VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    if (supports_depth_clip_control_) {
+        dcc_feat.pNext = available.pNext;
+        available.pNext = &dcc_feat;
+    }
+#endif
+#ifdef VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    if (supports_depth_bias_control_) {
+        dbc_feat.pNext = available.pNext;
+        available.pNext = &dbc_feat;
+    }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    if (dyn_caps_.eds1) {
+        eds1_feat.pNext = available.pNext;
+        available.pNext = &eds1_feat;
+    }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    if (dyn_caps_.eds2) {
+        eds2_feat.pNext = available.pNext;
+        available.pNext = &eds2_feat;
+    }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    const bool has_eds3_ext = dyn_caps_.eds3_depth_clamp;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    if (has_eds3_ext) {
+        eds3_feat.pNext = available.pNext;
+        available.pNext = &eds3_feat;
+    }
+#endif
+    vkGetPhysicalDeviceFeatures2(gpu_, &available);
+    supports_pipeline_cache_control_ = cache_control.pipelineCreationCacheControl == VK_TRUE;
+    supports_graphics_libraries_ = pipeline_library.graphicsPipelineLibrary == VK_TRUE;
+    supports_attachment_feedback_ = attachment_feedback.attachmentFeedbackLoopLayout == VK_TRUE;
+#ifdef VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME
+    supports_depth_clip_control_ = dcc_feat.depthClipControl == VK_TRUE;
+#endif
+#ifdef VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME
+    supports_depth_bias_control_ = dbc_feat.depthBiasControl == VK_TRUE;
+    supports_depth_bias_unorm_ = dbc_feat.leastRepresentableValueForceUnormRepresentation == VK_TRUE;
+#endif
+    dyn_caps_ = {};
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME
+    dyn_caps_.eds1 = eds1_feat.extendedDynamicState == VK_TRUE;
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME
+    dyn_caps_.eds2 = eds2_feat.extendedDynamicState2 == VK_TRUE;
+    dyn_caps_.eds2_logic_op = eds2_feat.extendedDynamicState2LogicOp == VK_TRUE;
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    if (has_eds3_ext) {
+        dyn_caps_.eds3_depth_clamp = eds3_feat.extendedDynamicState3DepthClampEnable == VK_TRUE;
+        dyn_caps_.eds3_polygon_mode = eds3_feat.extendedDynamicState3PolygonMode == VK_TRUE;
+        dyn_caps_.eds3_alpha_to_coverage = eds3_feat.extendedDynamicState3AlphaToCoverageEnable == VK_TRUE;
+        dyn_caps_.eds3_logic_op_enable = eds3_feat.extendedDynamicState3LogicOpEnable == VK_TRUE;
+        dyn_caps_.eds3_color_blend_enable = eds3_feat.extendedDynamicState3ColorBlendEnable == VK_TRUE;
+        dyn_caps_.eds3_color_blend_equation = eds3_feat.extendedDynamicState3ColorBlendEquation == VK_TRUE;
+        dyn_caps_.eds3_color_write_mask = eds3_feat.extendedDynamicState3ColorWriteMask == VK_TRUE;
+        // Intel Arc Windows drivers (101.9175) advertise extendedDynamicState3DepthClipNegativeOneToOne
+        // but ignore vkCmdSetDepthClipNegativeOneToOneEXT(VK_TRUE), leaving clip Z in [0,1] and clipping
+        // all z < 0 geometry (including UI & final swapchain blit) to a solid black screen.
+        // NVN depth mode is a device-wide constant set once at boot, so static VkPipelineViewportDepthClipControlCreateInfoEXT
+        // costs zero extra pipelines and is 100% reliable across all GPUs.
+        dyn_caps_.eds3_depth_clip_neg_one = false;
+        VkPhysicalDeviceExtendedDynamicState3PropertiesEXT eds3_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &eds3_props};
+        vkGetPhysicalDeviceProperties2(gpu_, &p2);
+        dyn_caps_.eds1_topo_unrestricted = eds3_props.dynamicPrimitiveTopologyUnrestricted == VK_TRUE;
+    }
+#endif
+    const auto &avail_feats = available.features;
     VkPhysicalDeviceFeatures req_feats{};
     if (avail_feats.logicOp) { req_feats.logicOp = VK_TRUE; supports_logic_op_ = true; }
     if (avail_feats.depthClamp) { req_feats.depthClamp = VK_TRUE; supports_depth_clamp_ = true; }
@@ -301,6 +699,12 @@ void VulkanNvnEngine::init_vulkan() {
     if (avail_feats.independentBlend) req_feats.independentBlend = VK_TRUE;
     if (avail_feats.drawIndirectFirstInstance) req_feats.drawIndirectFirstInstance = VK_TRUE;
     if (avail_feats.wideLines) req_feats.wideLines = VK_TRUE;
+    if (avail_feats.largePoints) {
+        req_feats.largePoints = VK_TRUE;
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(gpu_, &properties);
+        point_size_range_ = {properties.limits.pointSizeRange[0], properties.limits.pointSizeRange[1]};
+    }
     if (avail_feats.geometryShader) req_feats.geometryShader = VK_TRUE;
     if (avail_feats.tessellationShader) req_feats.tessellationShader = VK_TRUE;
     if (avail_feats.imageCubeArray) req_feats.imageCubeArray = VK_TRUE;
@@ -315,10 +719,15 @@ void VulkanNvnEngine::init_vulkan() {
     if (avail_feats.dualSrcBlend) req_feats.dualSrcBlend = VK_TRUE;
     if (avail_feats.sampleRateShading) req_feats.sampleRateShading = VK_TRUE;
     if (avail_feats.multiDrawIndirect) req_feats.multiDrawIndirect = VK_TRUE;
-    if (avail_feats.depthBiasClamp) req_feats.depthBiasClamp = VK_TRUE;
+    if (avail_feats.depthBiasClamp) {
+        req_feats.depthBiasClamp = VK_TRUE;
+        supports_depth_bias_clamp_ = true;
+    }
     if (avail_feats.depthBounds) req_feats.depthBounds = VK_TRUE;
     if (avail_feats.shaderInt64) req_feats.shaderInt64 = VK_TRUE;
+    if (avail_feats.shaderFloat64) req_feats.shaderFloat64 = VK_TRUE;
     if (avail_feats.shaderInt16) req_feats.shaderInt16 = VK_TRUE;
+    if (avail_feats.textureCompressionBC) req_feats.textureCompressionBC = VK_TRUE;
     if (avail_feats.occlusionQueryPrecise) req_feats.occlusionQueryPrecise = VK_TRUE;
 
     const float prio = 1.0f;
@@ -333,16 +742,76 @@ void VulkanNvnEngine::init_vulkan() {
     dci.enabledExtensionCount = static_cast<uint32_t>(enabled_dev_exts.size());
     dci.ppEnabledExtensionNames = enabled_dev_exts.data();
     dci.pEnabledFeatures = &req_feats;
-#ifdef VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME
-    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc_feat{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
-    if (supports_depth_clip_control_) {
-        dcc_feat.depthClipControl = VK_TRUE;
-        dci.pNext = &dcc_feat;
-    }
-#endif
+    dci.pNext = available.pNext;
     vk_check(vkCreateDevice(gpu_, &dci, nullptr, &device_), "vkCreateDevice");
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+#ifdef VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME
+    if (supports_depth_bias_control_) {
+        pfn_cmd_set_depth_bias2_ = reinterpret_cast<PFN_vkCmdSetDepthBias2EXT>(
+            vkGetDeviceProcAddr(device_, "vkCmdSetDepthBias2EXT"));
+        if (!pfn_cmd_set_depth_bias2_) {
+            supports_depth_bias_control_ = false;
+            supports_depth_bias_unorm_ = false;
+        }
+    }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME
+    if (dyn_caps_.eds1) {
+        pfn_cmd_set_cull_mode_ = reinterpret_cast<PFN_vkCmdSetCullModeEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetCullModeEXT"));
+        pfn_cmd_set_front_face_ = reinterpret_cast<PFN_vkCmdSetFrontFaceEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetFrontFaceEXT"));
+        pfn_cmd_set_primitive_topology_ = reinterpret_cast<PFN_vkCmdSetPrimitiveTopologyEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetPrimitiveTopologyEXT"));
+        pfn_cmd_set_depth_test_enable_ = reinterpret_cast<PFN_vkCmdSetDepthTestEnableEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetDepthTestEnableEXT"));
+        pfn_cmd_set_depth_write_enable_ = reinterpret_cast<PFN_vkCmdSetDepthWriteEnableEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetDepthWriteEnableEXT"));
+        pfn_cmd_set_depth_compare_op_ = reinterpret_cast<PFN_vkCmdSetDepthCompareOpEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetDepthCompareOpEXT"));
+        pfn_cmd_set_stencil_test_enable_ = reinterpret_cast<PFN_vkCmdSetStencilTestEnableEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetStencilTestEnableEXT"));
+        pfn_cmd_set_stencil_op_ = reinterpret_cast<PFN_vkCmdSetStencilOpEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetStencilOpEXT"));
+        if (!pfn_cmd_set_cull_mode_ || !pfn_cmd_set_front_face_ || !pfn_cmd_set_primitive_topology_ ||
+            !pfn_cmd_set_depth_test_enable_ || !pfn_cmd_set_depth_write_enable_ ||
+            !pfn_cmd_set_depth_compare_op_ || !pfn_cmd_set_stencil_test_enable_ || !pfn_cmd_set_stencil_op_)
+            dyn_caps_.eds1 = false;
+    }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME
+    if (dyn_caps_.eds2) {
+        pfn_cmd_set_rasterizer_discard_enable_ = reinterpret_cast<PFN_vkCmdSetRasterizerDiscardEnableEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetRasterizerDiscardEnableEXT"));
+        pfn_cmd_set_depth_bias_enable_ = reinterpret_cast<PFN_vkCmdSetDepthBiasEnableEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetDepthBiasEnableEXT"));
+        pfn_cmd_set_primitive_restart_enable_ = reinterpret_cast<PFN_vkCmdSetPrimitiveRestartEnableEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetPrimitiveRestartEnableEXT"));
+        if (!pfn_cmd_set_rasterizer_discard_enable_ || !pfn_cmd_set_depth_bias_enable_ || !pfn_cmd_set_primitive_restart_enable_)
+            dyn_caps_.eds2 = false;
+    }
+    if (dyn_caps_.eds2_logic_op) {
+        pfn_cmd_set_logic_op_ = reinterpret_cast<PFN_vkCmdSetLogicOpEXT>(vkGetDeviceProcAddr(device_, "vkCmdSetLogicOpEXT"));
+        if (!pfn_cmd_set_logic_op_) dyn_caps_.eds2_logic_op = false;
+    }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    auto load_eds3 = [&](bool &flag, auto &pfn, const char *name) {
+        if (!flag) return;
+        pfn = reinterpret_cast<std::remove_reference_t<decltype(pfn)>>(vkGetDeviceProcAddr(device_, name));
+        if (!pfn) flag = false;
+    };
+    load_eds3(dyn_caps_.eds3_depth_clamp, pfn_cmd_set_depth_clamp_enable_, "vkCmdSetDepthClampEnableEXT");
+    load_eds3(dyn_caps_.eds3_polygon_mode, pfn_cmd_set_polygon_mode_, "vkCmdSetPolygonModeEXT");
+    load_eds3(dyn_caps_.eds3_alpha_to_coverage, pfn_cmd_set_alpha_to_coverage_enable_, "vkCmdSetAlphaToCoverageEnableEXT");
+    load_eds3(dyn_caps_.eds3_logic_op_enable, pfn_cmd_set_logic_op_enable_, "vkCmdSetLogicOpEnableEXT");
+    load_eds3(dyn_caps_.eds3_color_blend_enable, pfn_cmd_set_color_blend_enable_, "vkCmdSetColorBlendEnableEXT");
+    load_eds3(dyn_caps_.eds3_color_blend_equation, pfn_cmd_set_color_blend_equation_, "vkCmdSetColorBlendEquationEXT");
+    load_eds3(dyn_caps_.eds3_color_write_mask, pfn_cmd_set_color_write_mask_, "vkCmdSetColorWriteMaskEXT");
+    load_eds3(dyn_caps_.eds3_depth_clip_neg_one, pfn_cmd_set_depth_clip_neg_one_, "vkCmdSetDepthClipNegativeOneToOneEXT");
+    if (!supports_depth_clamp_) dyn_caps_.eds3_depth_clamp = false;
+    if (!supports_fill_non_solid_) dyn_caps_.eds3_polygon_mode = false;
+    if (!supports_logic_op_) { dyn_caps_.eds2_logic_op = false; dyn_caps_.eds3_logic_op_enable = false; }
+    if (!supports_depth_clip_control_) dyn_caps_.eds3_depth_clip_neg_one = false;
+#endif
+    std::cerr << "[PC Vulkan] dynamic state: EDS1=" << dyn_caps_.eds1
+              << " EDS2=" << dyn_caps_.eds2
+              << " EDS3(blend=" << (dyn_caps_.eds3_color_blend_enable && dyn_caps_.eds3_color_blend_equation && dyn_caps_.eds3_color_write_mask)
+              << ",poly=" << dyn_caps_.eds3_polygon_mode
+              << ",clamp=" << dyn_caps_.eds3_depth_clamp
+              << ",neg1=" << dyn_caps_.eds3_depth_clip_neg_one
+              << ") GPL=" << supports_graphics_libraries_
+              << " async=" << config_.async_pipelines
+              << " async_skip=" << async_skip_draws_ << "\n";
 #ifdef VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME
     if (supports_external_memory_host_) {
         VkPhysicalDeviceExternalMemoryHostPropertiesEXT hprops{
@@ -417,7 +886,7 @@ void VulkanNvnEngine::init_vulkan() {
     {
         auto *sb = static_cast<uint8_t *>(support_ubo_.mapped);
         const float vp_inv[4] = {1.0f / 1280.0f, 1.0f / 720.0f, 0.0f, 0.0f};
-        const float vp_sz[4] = {1280.0f, 720.0f, 0.0f, 0.0f};
+        const float vp_sz[4] = {1280.0f, 720.0f, 1.0f, 0.0f};
         std::memcpy(sb + 144, vp_inv, sizeof vp_inv);
         std::memcpy(sb + 160, vp_sz, sizeof vp_sz);
         const float one = 1.0f;
@@ -484,12 +953,14 @@ void VulkanNvnEngine::init_vulkan() {
         slot.desc_pool = create_descriptor_pool();
 
         slot.staging = create_buffer(StagingRingBytes,
-                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
     }
 
-    // Transition dummy texture once into GENERAL so both sampled & storage descriptors are valid.
+    // Transition dummy texture once into GENERAL and pre-reset all occlusion query pools so
+    // submissions only reset queries they actually use.
     {
         auto &slot = frames_[0];
         vk_check(vkResetFences(device_, 1, &slot.fence), "reset init fence");
@@ -497,6 +968,10 @@ void VulkanNvnEngine::init_vulkan() {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vk_check(vkBeginCommandBuffer(slot.cmd, &bi), "begin dummy init");
         transition_image(slot.cmd, dummy_texture_, VK_IMAGE_LAYOUT_GENERAL);
+        for (auto &fs : frames_) {
+            if (fs.occ_pool) vkCmdResetQueryPool(slot.cmd, fs.occ_pool, 0, OccQueriesPerSlot);
+            fs.occ_used = 0;
+        }
         vk_check(vkEndCommandBuffer(slot.cmd), "end dummy init");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
@@ -516,26 +991,64 @@ void VulkanNvnEngine::init_vulkan() {
 
 void VulkanNvnEngine::destroy_vulkan() {
     if (device_) {
+        for (auto &w : pipeline_workers_) w.request_stop();
+        pipeline_work_ready_.notify_all();
+        for (auto &w : pipeline_workers_) {
+            if (w.joinable()) w.join();
+        }
+        pipeline_workers_.clear();
+        for (auto &[key, pending] : pending_pipelines_) {
+            if (pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                try {
+                    if (const auto result = pending.get(); result.pipeline) {
+                        record_pipeline_creation(result.elapsed, result.feedback);
+                        vkDestroyPipeline(device_, result.pipeline, nullptr);
+                    }
+                } catch (const std::exception &) {} // A failed compilation has no pipeline to release.
+            }
+        }
+        pending_pipelines_.clear();
+        for (auto &[mod, pending] : pending_compute_pipelines_) {
+            if (pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                try {
+                    if (const auto result = pending.get(); result.pipeline) {
+                        record_pipeline_creation(result.elapsed, result.feedback);
+                        vkDestroyPipeline(device_, result.pipeline, nullptr);
+                    }
+                } catch (const std::exception &) {}
+            }
+        }
+        pending_compute_pipelines_.clear();
+        pipeline_work_.clear();
         vkDeviceWaitIdle(device_);
 #ifdef INKYPAINT_PC_WINDOW
         destroy_swapchain();
-        if (acquire_sem_) vkDestroySemaphore(device_, acquire_sem_, nullptr);
-        if (present_sem_) vkDestroySemaphore(device_, present_sem_, nullptr);
 #endif
         destroy_buffer(readback_);
         for (auto &[k, fb] : framebuffers_) vkDestroyFramebuffer(device_, fb, nullptr);
         for (auto &[k, rp] : render_passes_) vkDestroyRenderPass(device_, rp, nullptr);
         for (auto &[k, p] : graphics_pipelines_) vkDestroyPipeline(device_, p, nullptr);
-        for (auto &[k, prog] : programs_) {
-            if (prog.compute_pipeline) vkDestroyPipeline(device_, prog.compute_pipeline, nullptr);
+        for (auto &[k, p] : clear_pipelines_) vkDestroyPipeline(device_, p, nullptr);
+        clear_pipelines_.clear();
+        for (auto &m : clear_fs_modules_) {
+            if (m) vkDestroyShaderModule(device_, m, nullptr);
+            m = VK_NULL_HANDLE;
         }
-        for (auto &[k, tex] : textures_) {
+        if (clear_vs_module_) { vkDestroyShaderModule(device_, clear_vs_module_, nullptr); clear_vs_module_ = VK_NULL_HANDLE; }
+        if (clear_pipe_layout_) { vkDestroyPipelineLayout(device_, clear_pipe_layout_, nullptr); clear_pipe_layout_ = VK_NULL_HANDLE; }
+        graphics_libraries_.destroy(device_);
+        for (auto &[k, p] : compute_pipelines_) vkDestroyPipeline(device_, p, nullptr);
+        auto destroy_texture = [&](CachedTexture &tex) {
             for (auto &[vk, sv] : tex.sub_views) vkDestroyImageView(device_, sv, nullptr);
             tex.sub_views.clear();
             if (tex.view) vkDestroyImageView(device_, tex.view, nullptr);
             if (tex.image) vkDestroyImage(device_, tex.image, nullptr);
             if (tex.memory) vkFreeMemory(device_, tex.memory, nullptr);
-        }
+        };
+        tex_by_serial_.clear();
+        sampler_id_cache_.clear();
+        for (auto &[k, tex] : textures_) destroy_texture(tex);
+        for (auto &[source, snapshot] : feedback_snapshots_) destroy_texture(snapshot.texture);
         mru_pool_ = nullptr;
         for (auto &[addr, pool] : pools_by_storage_) destroy_buffer(pool.gpu);
         for (auto &slot : frames_) {
@@ -547,6 +1060,7 @@ void VulkanNvnEngine::destroy_vulkan() {
             if (slot.desc_pool) vkDestroyDescriptorPool(device_, slot.desc_pool, nullptr);
             if (slot.occ_pool) vkDestroyQueryPool(device_, slot.occ_pool, nullptr);
             if (slot.ts_pool) vkDestroyQueryPool(device_, slot.ts_pool, nullptr);
+            if (slot.acquire_sem) vkDestroySemaphore(device_, slot.acquire_sem, nullptr);
             if (slot.fence) vkDestroyFence(device_, slot.fence, nullptr);
             if (slot.cmd_pool) vkDestroyCommandPool(device_, slot.cmd_pool, nullptr);
         }
@@ -559,7 +1073,9 @@ void VulkanNvnEngine::destroy_vulkan() {
         destroy_buffer(support_ubo_);
         destroy_buffer(dummy_ubo_);
         sampler_cache_.destroy();
-        shader_lib_.destroy(device_lost_);
+        if (pipeline_cache_changes_ > saved_pipeline_misses_)
+            shader_lib_.save_pipeline_cache(device_lost_);
+        shader_lib_.destroy();
         vkDestroyDevice(device_, nullptr);
     }
 #ifdef INKYPAINT_PC_WINDOW
@@ -656,7 +1172,8 @@ bool VulkanNvnEngine::allocate_staging(FrameSlot &slot, VkDeviceSize bytes, VkDe
     }
     const VkDeviceSize slab = std::max<VkDeviceSize>(StagingRingBytes, (bytes + 65535ull) & ~65535ull);
     BufferAlloc extra = create_buffer(slab,
-                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
     slot.overflow_staging.push_back(extra);
@@ -681,7 +1198,7 @@ void VulkanNvnEngine::on_memory_pool_init(uint64_t pool_guest_addr, uint64_t sto
     std::lock_guard lock(mutex_);
     if (const auto old = pool_guest_to_storage_.find(pool_guest_addr); old != pool_guest_to_storage_.end()) {
         if (const auto it = pools_by_storage_.find(old->second); it != pools_by_storage_.end()) {
-            vkDeviceWaitIdle(device_);
+            if (vkDeviceWaitIdle(device_) == VK_SUCCESS) complete_through(next_ticket_ - 1);
             destroy_buffer(it->second.gpu);
             if (mru_pool_ == &it->second) mru_pool_ = nullptr;
             pools_by_storage_.erase(it);
@@ -802,7 +1319,7 @@ void VulkanNvnEngine::on_memory_pool_finalize(uint64_t pool_guest_addr) {
     const auto map_it = pool_guest_to_storage_.find(pool_guest_addr);
     if (map_it == pool_guest_to_storage_.end()) return;
     if (const auto it = pools_by_storage_.find(map_it->second); it != pools_by_storage_.end()) {
-        vkDeviceWaitIdle(device_);
+        if (vkDeviceWaitIdle(device_) == VK_SUCCESS) complete_through(next_ticket_ - 1);
         destroy_buffer(it->second.gpu);
         if (mru_pool_ == &it->second) mru_pool_ = nullptr;
         pools_by_storage_.erase(it);
@@ -961,27 +1478,69 @@ void VulkanNvnEngine::on_program_set_shaders(const pc_aot::NvnProgramInfo &progr
     if (bp.cs) {
         const CompiledShader *cs_arr[1] = {bp.cs};
         bp.cs_layout = &shader_lib_.layout_for(cs_arr);
-        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        cpi.stage.module = bp.cs->module;
-        cpi.stage.pName = "main";
-        cpi.layout = bp.cs_layout->pipeline_layout;
-        if (vkCreateComputePipelines(device_, shader_lib_.pipeline_cache(), 1, &cpi, nullptr, &bp.compute_pipeline) == VK_SUCCESS)
-            ++stats_.pipelines_compiled;
+        if (const auto it = compute_pipelines_.find(bp.cs->module); it != compute_pipelines_.end()) {
+            bp.compute_pipeline = it->second;
+        } else if (!pending_compute_pipelines_.contains(bp.cs->module)) {
+            const VkShaderModule cs_mod = bp.cs->module;
+            const VkPipelineLayout cs_lay = bp.cs_layout->pipeline_layout;
+            auto build_cs = [this, cs_mod, cs_lay](VkPipelineCreateFlags flags) {
+                PipelineResult res{};
+                VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                cpi.flags = flags;
+                cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                cpi.stage.module = cs_mod;
+                cpi.stage.pName = "main";
+                cpi.layout = cs_lay;
+                VkPipelineCreationFeedbackCreateInfo feedback_info{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+                if (supports_pipeline_feedback_) {
+                    feedback_info.pPipelineCreationFeedback = &res.feedback;
+                    cpi.pNext = &feedback_info;
+                }
+                const auto start = std::chrono::steady_clock::now();
+                const VkResult vr = vkCreateComputePipelines(device_, shader_lib_.pipeline_cache(), 1, &cpi, nullptr, &res.pipeline);
+                res.elapsed = std::chrono::steady_clock::now() - start;
+                if (vr != VK_SUCCESS && vr != VK_PIPELINE_COMPILE_REQUIRED)
+                    res.error = "vkCreateComputePipelines failed";
+                return res;
+            };
+            bool queued = false;
+            if (supports_pipeline_cache_control_ && config_.async_pipelines && !config_.prewarm_frames) {
+                const auto cached = build_cs(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+                if (cached.pipeline) {
+                    bp.compute_pipeline = cached.pipeline;
+                    compute_pipelines_.emplace(cs_mod, cached.pipeline);
+                    record_pipeline_creation(cached.elapsed, cached.feedback, true);
+                    queued = true;
+                } else if (!cached.error) {
+                    std::packaged_task<PipelineResult()> job([build_cs] { return build_cs(0); });
+                    auto fut = job.get_future();
+                    if (enqueue_pipeline_work(std::packaged_task<void()>(std::move(job)))) {
+                        pending_compute_pipelines_.emplace(cs_mod, std::move(fut));
+                        ++stats_.async_pipeline_jobs;
+                        queued = true;
+                    }
+                }
+            }
+            if (!queued) {
+                const auto res = build_cs(0);
+                if (res.pipeline) {
+                    bp.compute_pipeline = res.pipeline;
+                    compute_pipelines_.emplace(cs_mod, res.pipeline);
+                    record_pipeline_creation(res.elapsed, res.feedback);
+                }
+            }
+        }
     }
-    programs_.insert_or_assign(program.serial, bp);
+    auto [pit, inserted] = programs_.insert_or_assign(program.serial, bp);
+    (void)inserted;
+    if (program.serial == bound_gfx_program_) bound_gfx_prog_ = &pit->second;
 }
 
 void VulkanNvnEngine::on_program_finalize(uint64_t serial) {
     std::lock_guard lock(mutex_);
-    if (const auto it = programs_.find(serial); it != programs_.end()) {
-        if (it->second.compute_pipeline) {
-            vkDeviceWaitIdle(device_);
-            vkDestroyPipeline(device_, it->second.compute_pipeline, nullptr);
-        }
-        programs_.erase(it);
-    }
+    if (serial == bound_gfx_program_) bound_gfx_prog_ = nullptr;
+    programs_.erase(serial);
 }
 
 void VulkanNvnEngine::materialize_device_local_pool(PoolEntry &pool) {
@@ -1182,13 +1741,18 @@ void VulkanNvnEngine::transition_image(VkCommandBuffer cmd, CachedTexture &tex, 
             access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             break;
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
-            stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            stage = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
             access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
             break;
+        case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT:
+            stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+            access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                     VK_ACCESS_SHADER_READ_BIT;
+            break;
         case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-            stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            stage = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
             access = VK_ACCESS_SHADER_READ_BIT;
             break;
         case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
@@ -1223,6 +1787,16 @@ void VulkanNvnEngine::transition_image(VkCommandBuffer cmd, CachedTexture &tex, 
 VulkanNvnEngine::CachedTexture *VulkanNvnEngine::get_or_create_texture(const pc_aot::NvnTexture &tex,
                                                                        bool upload_from_guest,
                                                                        VkCommandBuffer cmd) {
+    CachedTexture *ct_ptr = nullptr;
+    if (tex.serial) {
+        if (const auto sit = tex_by_serial_.find(tex.serial); sit != tex_by_serial_.end()) {
+            ct_ptr = sit->second;
+            if (!upload_from_guest ||
+                (ct_ptr->uploaded && (!ct_ptr->is_linear || ct_ptr->linear_sync_epoch == submit_epoch_))) {
+                return ct_ptr;
+            }
+        }
+    }
     const auto &d = tex.state.description;
     if (!d.width || !d.height) return nullptr;
     const auto &fmt = nvk::format(d.format);
@@ -1242,6 +1816,7 @@ VulkanNvnEngine::CachedTexture *VulkanNvnEngine::get_or_create_texture(const pc_
         }
     }
 
+    if (!ct_ptr) {
     const TextureKey key{tex.address, d.width, d.height, std::max(d.depth, 1u),
                          std::max(d.levels, 1u), static_cast<uint32_t>(d.format),
                          static_cast<uint32_t>(d.target), static_cast<uint32_t>(d.samples)};
@@ -1268,6 +1843,8 @@ VulkanNvnEngine::CachedTexture *VulkanNvnEngine::get_or_create_texture(const pc_
             : 0ull;
         ct.backing_address = backing ? backing : tex.address;
         ct.layout_size = tex.layout.size;
+        if (d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))
+            ct.linear_pitch = static_cast<uint32_t>(tex.layout.layer_size / ct.height);
         ct.is_linear = ((d.flags & NVN_TEXTURE_FLAGS_LINEAR) != 0) &&
                        ((d.flags & NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET) == 0);
         ct.serial = tex.serial;
@@ -1298,6 +1875,27 @@ VulkanNvnEngine::CachedTexture *VulkanNvnEngine::get_or_create_texture(const pc_
         if (d.target == NVN_TEXTURE_TARGET_3D)
             ii.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
 
+        if (supports_attachment_feedback_ &&
+            (ii.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))) {
+            ct.feedback_attachment = true;
+            ii.usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+        }
+        const VkImageUsageFlags base_view_usage = ii.usage;
+        if (!is_astc && fmt.block_w > 1 && ii.imageType == VK_IMAGE_TYPE_2D && ct.samples == 1) {
+            // NVN can render encoded BC blocks through a same-size integer texel view.
+            const auto block_usage = ii.usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            const auto block_flags = ii.flags | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                                     VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            VkImageFormatProperties image_props{};
+            if (vkGetPhysicalDeviceImageFormatProperties(gpu_, ii.format, ii.imageType, ii.tiling,
+                                                         block_usage, block_flags, &image_props) == VK_SUCCESS &&
+                ii.extent.width <= image_props.maxExtent.width && ii.extent.height <= image_props.maxExtent.height &&
+                ii.mipLevels <= image_props.maxMipLevels && ii.arrayLayers <= image_props.maxArrayLayers) {
+                ii.usage = block_usage;
+                ii.flags = block_flags;
+                ct.block_attachment = true;
+            }
+        }
         vk_check(vkCreateImage(device_, &ii, nullptr, &ct.image), "vkCreateImage", &device_lost_);
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(device_, ct.image, &req);
@@ -1316,6 +1914,11 @@ VulkanNvnEngine::CachedTexture *VulkanNvnEngine::get_or_create_texture(const pc_
         vi.format = ct.vk_format;
         vi.components = make_component_mapping(ct.swizzle, fmt.noalpha);
         vi.subresourceRange = {view_aspect, 0, ct.levels, 0, ct.layers};
+        VkImageViewUsageCreateInfo view_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+        if (ct.block_attachment) {
+            view_usage.usage = base_view_usage;
+            vi.pNext = &view_usage;
+        }
         vk_check(vkCreateImageView(device_, &vi, nullptr, &ct.view), "vkCreateImageView", &device_lost_);
 
         it = textures_.emplace(key, ct).first;
@@ -1348,8 +1951,11 @@ VulkanNvnEngine::CachedTexture *VulkanNvnEngine::get_or_create_texture(const pc_
             }
         }
     }
+    ct_ptr = &it->second;
+    if (tex.serial) tex_by_serial_[tex.serial] = ct_ptr;
+    }
 
-    auto &ct = it->second;
+    auto &ct = *ct_ptr;
     // Linear textures in CPU-visible pools (e.g. nn::font::TextureCache 2048x10240 R8 glyph atlas in
     // CPU_UNCACHED pools) are written directly by the CPU without WriteTexels or PoolFlush.
     // Hash 256-row bands once per submit and copy ONLY changed bands from the host-imported VkBuffer.
@@ -1547,7 +2153,7 @@ VkImageView VulkanNvnEngine::get_or_create_subview(CachedTexture &tex, const Sub
     if (key.base_level == 0 && key.level_count == tex.levels &&
         key.base_layer == 0 && key.layer_count == tex.layers &&
         key.format == tex.vk_format && key.view_type == tex.view_type &&
-        key.aspect == base_aspect && key.swizzle == tex.swizzle &&
+        key.aspect == base_aspect && key.swizzle == tex.swizzle && !key.block_attachment &&
         tex.view != VK_NULL_HANDLE) {
         return tex.view;
     }
@@ -1562,6 +2168,12 @@ VkImageView VulkanNvnEngine::get_or_create_subview(CachedTexture &tex, const Sub
     vi.subresourceRange.levelCount = std::min(std::max(1u, key.level_count), tex.levels - vi.subresourceRange.baseMipLevel);
     vi.subresourceRange.baseArrayLayer = std::min(key.base_layer, tex.layers - 1);
     vi.subresourceRange.layerCount = std::min(std::max(1u, key.layer_count), tex.layers - vi.subresourceRange.baseArrayLayer);
+    VkImageViewUsageCreateInfo view_usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+    if (tex.block_attachment) {
+        view_usage.usage = key.block_attachment ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT :
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        vi.pNext = &view_usage;
+    }
     VkImageView sv = VK_NULL_HANDLE;
     vk_check(vkCreateImageView(device_, &vi, nullptr, &sv), "vkCreateImageView subview", &device_lost_);
     tex.sub_views.emplace(key, sv);
@@ -1575,8 +2187,9 @@ VkRenderPass VulkanNvnEngine::get_or_create_render_pass(const RenderPassKey &key
     uint32_t total = 0;
     for (uint32_t i = 0; i < key.color_count; ++i) {
         auto &a = descs[total];
-        const VkImageLayout cl = ((key.color_general_mask >> i) & 1u)
-            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkImageLayout cl = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        if (key.color_feedback_mask & (1u << i)) cl = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        if (key.color_general_mask & (1u << i)) cl = VK_IMAGE_LAYOUT_GENERAL;
         a.format = key.color_formats[i];
         a.samples = sample_count(key.samples);
         a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1592,15 +2205,22 @@ VkRenderPass VulkanNvnEngine::get_or_create_render_pass(const RenderPassKey &key
     const bool has_depth = key.depth_format != VK_FORMAT_UNDEFINED;
     if (has_depth) {
         auto &a = descs[total];
-        const VkImageLayout dl = key.depth_read_only
+        VkImageLayout dl = key.depth_read_only
             ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
             : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        if (key.depth_feedback) dl = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         a.format = key.depth_format;
         a.samples = sample_count(key.samples);
         a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+#ifdef VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME
+        if (key.depth_read_only && supports_attachment_store_none_) {
+            a.storeOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+            a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE_EXT;
+        }
+#endif
         a.initialLayout = dl;
         a.finalLayout = dl;
         depth_ref = {total, dl};
@@ -1642,37 +2262,44 @@ const char *VulkanNvnEngine::ensure_render_pass(VkCommandBuffer cmd) {
     if (in_render_pass_) return nullptr;
     if (!active_color_count_ && !active_depth_) return "No active NVN render target";
 
-    RenderPassKey rp_key{};
+    RenderPassKey rp_key = active_pipeline_pass_;
     FramebufferKey fb_key{};
-    rp_key.color_count = active_color_count_;
-    rp_key.samples = active_rt_samples_ ? active_rt_samples_ : 1u;
     rp_key.color_general_mask = active_color_general_mask_;
+    rp_key.color_feedback_mask = active_color_feedback_mask_;
     for (uint32_t i = 0; i < active_color_count_; ++i) {
         auto *ct = active_color_[i];
-        const VkImageLayout want_cl = ((active_color_general_mask_ >> i) & 1u)
-            ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkImageLayout want_cl = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        if (rp_key.color_feedback_mask & (1u << i)) want_cl = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        if (rp_key.color_general_mask & (1u << i)) want_cl = VK_IMAGE_LAYOUT_GENERAL;
         transition_image(cmd, *ct, want_cl);
-        rp_key.color_formats[i] = active_color_formats_[i] != VK_FORMAT_UNDEFINED ? active_color_formats_[i] : ct->vk_format;
         fb_key.views[fb_key.count++] = active_color_views_[i] ? active_color_views_[i] : ct->view;
     }
     if (active_depth_) {
-        const VkImageLayout want_dl = active_depth_read_only_
+        VkImageLayout want_dl = active_depth_read_only_
             ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
             : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        if (active_depth_feedback_) want_dl = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         transition_image(cmd, *active_depth_, want_dl);
-        rp_key.depth_format = active_depth_format_ != VK_FORMAT_UNDEFINED ? active_depth_format_ : active_depth_->vk_format;
         rp_key.depth_read_only = active_depth_read_only_ ? 1u : 0u;
+        rp_key.depth_feedback = active_depth_feedback_;
         fb_key.views[fb_key.count++] = active_depth_view_ ? active_depth_view_ : active_depth_->view;
     }
-    active_render_pass_ = get_or_create_render_pass(rp_key);
-    active_render_pass_hash_ = RenderPassKeyHash{}(rp_key);
-    fb_key.pass = active_render_pass_;
+    fb_key.pass = get_or_create_render_pass(rp_key);
     fb_key.width = active_rt_extent_.width;
     fb_key.height = active_rt_extent_.height;
     const VkFramebuffer fb = get_or_create_framebuffer(fb_key);
 
+    if (active_depth_feedback_ || active_color_feedback_mask_) {
+        // A new pass can read attachment writes from the prior pass even when its layout is unchanged.
+        VkMemoryBarrier feedback{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        feedback.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        feedback.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                             0, 1, &feedback, 0, nullptr, 0, nullptr);
+    }
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    bi.renderPass = active_render_pass_;
+    bi.renderPass = fb_key.pass;
     bi.framebuffer = fb;
     bi.renderArea.extent = active_rt_extent_;
     vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
@@ -1680,6 +2307,8 @@ const char *VulkanNvnEngine::ensure_render_pass(VkCommandBuffer cmd) {
     in_render_pass_ = true;
     last_bound_pipe_ = VK_NULL_HANDLE;
     dyn_valid_ = false;
+    dyn_depth_valid_ = false;
+    dyn_color_valid_ = false;
     dyn_vp_dirty_ = true;
     apply_viewport_and_scissor(cmd);
     dyn_vp_dirty_ = false;
@@ -1695,9 +2324,74 @@ void VulkanNvnEngine::end_render_pass(VkCommandBuffer cmd) {
     }
     vkCmdEndRenderPass(cmd);
     in_render_pass_ = false;
+    for (uint32_t i = 0; i < active_color_count_; ++i)
+        if (written_linear_colors_ & (1u << i)) publish_linear_color(cmd, *active_color_[i]);
+    written_linear_colors_ = 0;
     last_bound_pipe_ = VK_NULL_HANDLE;
+    last_bound_gfx_dset_ = VK_NULL_HANDLE;
+    last_bound_gfx_layout_ = VK_NULL_HANDLE;
     dyn_valid_ = false;
+    dyn_depth_valid_ = false;
+    dyn_color_valid_ = false;
     dyn_vp_dirty_ = true;
+}
+
+void VulkanNvnEngine::publish_linear_color(VkCommandBuffer cmd, CachedTexture &ct) {
+    const auto &fmt = nvk::format(ct.nvn_format);
+    const uint32_t row_bytes = ct.width * fmt.bytes;
+    if (!active_slot_ || ct.samples > 1 || ct.layers != 1 || ct.levels != 1 || ct.depth != 1 ||
+        ct.aspect != VK_IMAGE_ASPECT_COLOR_BIT || fmt.block_w != 1 || fmt.block_h != 1 ||
+        !row_bytes || ct.linear_pitch < row_bytes)
+        return;
+
+    const uint64_t bytes = uint64_t(ct.linear_pitch) * (ct.height - 1) + row_bytes;
+    const uint64_t addr = horizon_.virtual_memory.contiguous_backing(ct.guest_address, bytes);
+    const auto next = pools_by_storage_.upper_bound(addr);
+    if (!addr || next == pools_by_storage_.begin()) return;
+    const auto &pool = std::prev(next)->second;
+    const uint64_t offset = addr - pool.storage_addr;
+    if ((pool.flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || offset >= pool.size || bytes > pool.size - offset)
+        return;
+
+    // The guest CPU can read a pitch-linear attachment as soon as the queue fence signals.
+    transition_image(cmd, ct, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {ct.width, ct.height, 1};
+    if (pool.gpu.buffer && offset % fmt.bytes == 0 && ct.linear_pitch % fmt.bytes == 0) {
+        VkBufferMemoryBarrier before{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        before.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        before.buffer = pool.gpu.buffer;
+        before.offset = offset;
+        before.size = bytes;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, nullptr, 1, &before, 0, nullptr);
+        region.bufferOffset = offset;
+        region.bufferRowLength = ct.linear_pitch / fmt.bytes;
+        vkCmdCopyImageToBuffer(cmd, ct.image, ct.layout, pool.gpu.buffer, 1, &region);
+        before.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        before.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 1, &before, 0, nullptr);
+        if (pool.host_imported) return;
+    }
+
+    // Pools backed by a separate Vulkan allocation need a staging copy. Keep it
+    // separate from the pool buffer so later submissions cannot overwrite it before the CPU reads.
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize staging_offset = 0;
+    uint8_t *pixels = nullptr;
+    if (!allocate_staging(*active_slot_, uint64_t(row_bytes) * ct.height + fmt.bytes - 1,
+                          16, buffer, staging_offset, pixels))
+        return;
+    const VkDeviceSize padding = (fmt.bytes - staging_offset % fmt.bytes) % fmt.bytes;
+    region.bufferOffset = staging_offset + padding;
+    region.bufferRowLength = 0;
+    vkCmdCopyImageToBuffer(cmd, ct.image, ct.layout, buffer, 1, &region);
+    active_slot_->linear_readbacks.push_back({pixels + padding, addr, ct.linear_pitch, row_bytes, ct.height});
 }
 
 void VulkanNvnEngine::apply_viewport_and_scissor(VkCommandBuffer cmd) {
@@ -1724,10 +2418,118 @@ void VulkanNvnEngine::apply_viewport_and_scissor(VkCommandBuffer cmd) {
     vkCmdSetScissor(cmd, 0, 1, &sc);
 }
 
-void VulkanNvnEngine::prepare_textures_for_layout(VkCommandBuffer cmd, const ProgramLayout &layout, bool for_graphics) {
-    if (!bound_tex_pool_) return;
-    const auto pit = horizon_.texture_descriptors.find(bound_tex_pool_);
-    if (pit == horizon_.texture_descriptors.end()) return;
+void VulkanNvnEngine::snapshot_attachment(VkCommandBuffer cmd, CachedTexture &source,
+                                          uint32_t base_level, uint32_t level_count) {
+    auto [it, created] = feedback_snapshots_.try_emplace(&source);
+    auto &entry = it->second;
+    auto &snapshot = entry.texture;
+    const uint32_t clamped_base = std::min(base_level, source.levels > 0 ? source.levels - 1u : 0u);
+    const uint32_t clamped_count = (level_count == UINT32_MAX || level_count == 0)
+        ? (source.levels - clamped_base)
+        : std::min(level_count, source.levels - clamped_base);
+    const uint32_t level_end = clamped_base + clamped_count;
+
+    if (!created) {
+        bool all_fresh = true;
+        for (uint32_t lvl = clamped_base; lvl < level_end; ++lvl) {
+            const uint64_t lvl_ep = (lvl < entry.level_epochs.size()) ? entry.level_epochs[lvl] : entry.epoch;
+            if (lvl_ep != feedback_epoch_) { all_fresh = false; break; }
+        }
+        if (all_fresh) return;
+    }
+
+    if (created) {
+        snapshot.vk_format = source.vk_format;
+        snapshot.aspect = source.aspect;
+        snapshot.view_type = source.view_type;
+        snapshot.width = source.width;
+        snapshot.height = source.height;
+        snapshot.levels = source.levels;
+        snapshot.layers = source.layers;
+        snapshot.samples = source.samples;
+        snapshot.swizzle = source.swizzle;
+        snapshot.stencil = source.stencil;
+
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = snapshot.vk_format;
+        image.extent = {snapshot.width, snapshot.height, 1};
+        image.mipLevels = snapshot.levels;
+        image.arrayLayers = snapshot.layers;
+        image.samples = sample_count(snapshot.samples);
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (snapshot.aspect == VK_IMAGE_ASPECT_COLOR_BIT)
+            image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if (snapshot.view_type == VK_IMAGE_VIEW_TYPE_CUBE || snapshot.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+            image.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        vk_check(vkCreateImage(device_, &image, nullptr, &snapshot.image), "vkCreateImage feedback snapshot", &device_lost_);
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(device_, snapshot.image, &req);
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocation.allocationSize = req.size;
+        allocation.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vk_check(vkAllocateMemory(device_, &allocation, nullptr, &snapshot.memory), "vkAllocateMemory feedback snapshot", &device_lost_);
+        vk_check(vkBindImageMemory(device_, snapshot.image, snapshot.memory, 0), "vkBindImageMemory feedback snapshot", &device_lost_);
+    }
+
+    end_render_pass(cmd);
+    transition_image(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    transition_image(cmd, snapshot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (uint32_t level = clamped_base; level < level_end; ++level) {
+        if (!created && level < entry.level_epochs.size() && entry.level_epochs[level] == feedback_epoch_)
+            continue;
+        for (const auto aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
+            if (!(source.aspect & aspect)) continue;
+            VkImageCopy region{};
+            region.srcSubresource = region.dstSubresource = {aspect, level, 0, source.layers};
+            region.extent = {std::max(1u, source.width >> level), std::max(1u, source.height >> level), 1};
+            vkCmdCopyImage(cmd, source.image, source.layout, snapshot.image, snapshot.layout, 1, &region);
+        }
+        if (level < entry.level_epochs.size()) entry.level_epochs[level] = feedback_epoch_;
+    }
+    transition_image(cmd, snapshot, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (clamped_base == 0 && clamped_count >= source.levels) entry.epoch = feedback_epoch_;
+    ++stats_.feedback_copies;
+    if (passdump_active_)
+        std::cerr << "[PD] SNAPSHOT src=0x" << std::hex << source.guest_address
+                  << " " << std::dec << source.width << "x" << source.height
+                  << " mips=" << clamped_base << "+" << clamped_count
+                  << " fmt=" << int(source.vk_format) << " epoch=" << feedback_epoch_ << "\n";
+}
+
+VkSampler VulkanNvnEngine::get_sampler_by_id(uint32_t samp_id) {
+    if (!bound_samp_pool_) return sampler_cache_.default_sampler();
+    const uint64_t gen = horizon_.sampler_pool_gen.load(std::memory_order_acquire);
+    if (gen != cached_sampler_pool_gen_) {
+        sampler_id_cache_.clear();
+        cached_sampler_pool_gen_ = gen;
+    }
+    const SamplerIdKey sk{bound_samp_pool_, samp_id};
+    if (const auto it = sampler_id_cache_.find(sk); it != sampler_id_cache_.end())
+        return it->second;
+    VkSampler samp = sampler_cache_.default_sampler();
+    if (const auto pit = horizon_.sampler_descriptors.find(bound_samp_pool_);
+        pit != horizon_.sampler_descriptors.end()) {
+        if (const auto sit = pit->second.find(samp_id); sit != pit->second.end())
+            samp = sampler_cache_.get(sit->second);
+    }
+    sampler_id_cache_.emplace(sk, samp);
+    return samp;
+}
+
+void VulkanNvnEngine::prepare_textures_for_layout(VkCommandBuffer cmd, const ProgramLayout &layout,
+                                                  const pc_nvn_pipeline_state *graphics_state,
+                                                  uint32_t fragment_outputs) {
+    const bool for_graphics = graphics_state != nullptr;
+    draw_feedback_sources_.fill(nullptr);
+    has_draw_feedback_ = false;
+    prepared_tex_bindings_.assign(layout.bindings.size(), PreparedTexBinding{});
+    prepared_tex_layout_ = &layout;
+    const auto pit = bound_tex_pool_ ? horizon_.texture_descriptors.find(bound_tex_pool_)
+                                     : horizon_.texture_descriptors.end();
+    const auto samp_pit = bound_samp_pool_ ? horizon_.sampler_descriptors.find(bound_samp_pool_)
+                                           : horizon_.sampler_descriptors.end();
 
     auto read_guest_ubo_u32 = [&](uint32_t stage, int32_t ubo_slot, uint32_t byte_off) -> uint32_t {
         if (ubo_slot < 0 || ubo_slot >= 16) return 0;
@@ -1747,38 +2549,142 @@ void VulkanNvnEngine::prepare_textures_for_layout(VkCommandBuffer cmd, const Pro
     };
 
     bool want_depth_ro = false;
+    bool want_depth_feedback = false;
     uint8_t want_color_gen = 0;
-    for (const auto &b : layout.bindings) {
+    uint8_t want_color_feedback = 0;
+    uint8_t color_writes = 0;
+    bool depth_writes = false;
+    if (for_graphics && !graphics_state->rasterizer_discard) {
+        uint32_t channels = graphics_state->channels.mask;
+        if (fragment_outputs) channels &= fragment_outputs;
+        for (uint32_t i = 0; i < active_color_count_; ++i)
+            if ((channels >> (4 * i)) & 0xfu) color_writes |= 1u << i;
+    }
+    if (for_graphics) {
+        const auto &ds = graphics_state->depth_stencil;
+        depth_writes = (ds.dt && ds.dw) || (ds.st &&
+            ((graphics_state->stencil_write_mask[0] && (ds.fail_f != NVN_STENCIL_OP_KEEP ||
+                 ds.zfail_f != NVN_STENCIL_OP_KEEP || ds.zpass_f != NVN_STENCIL_OP_KEEP)) ||
+             (graphics_state->stencil_write_mask[1] && (ds.fail_b != NVN_STENCIL_OP_KEEP ||
+                 ds.zfail_b != NVN_STENCIL_OP_KEEP || ds.zpass_b != NVN_STENCIL_OP_KEEP))));
+    }
+    for (size_t bi = 0; bi < layout.bindings.size(); ++bi) {
+        const auto &b = layout.bindings[bi];
         if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
             b.type == VK_DESCRIPTOR_TYPE_SAMPLER)
             continue;
         const uint32_t stage = vk_stage_to_nvn(b.stages);
         uint64_t tex_handle = 0;
-        if (b.kind == BindingKind::TextureBindless || b.kind == BindingKind::ImageBindless) {
+        uint64_t samp_handle = 0;
+        if (b.kind == BindingKind::TextureBindless) {
             tex_handle = read_guest_ubo_u32(stage, b.slot, b.byte_offset);
+            if (b.handle_type == 1) {
+                if (b.sampler_cbuf == 2 && b.sampler_offset >= DMSH_C2_SAMP) {
+                    const uint32_t sr = (b.sampler_offset - DMSH_C2_SAMP) / DMSH_C2_ROW;
+                    if (sr < bound_samplers_[stage].size()) samp_handle = bound_samplers_[stage][sr];
+                } else if (b.sampler_cbuf >= 3) {
+                    samp_handle = read_guest_ubo_u32(stage, b.sampler_cbuf - 3, b.sampler_offset);
+                }
+            } else if (b.handle_type == 3) {
+                samp_handle = uint64_t(b.sampler_offset / 4) << 20;
+            } else {
+                samp_handle = tex_handle;
+            }
         } else if (b.kind == BindingKind::ImageSlot) {
             if (b.slot >= 0 && b.slot < static_cast<int32_t>(bound_images_[stage].size()))
                 tex_handle = bound_images_[stage][b.slot];
+        } else if (b.kind == BindingKind::ImageBindless) {
+            tex_handle = read_guest_ubo_u32(stage, b.slot, b.byte_offset);
         } else if (b.kind == BindingKind::TextureSeparate) {
             if (b.slot >= 0 && b.slot < static_cast<int32_t>(bound_textures_[stage].size()))
                 tex_handle = bound_textures_[stage][b.slot];
+            if (b.sampler_slot >= 0 && b.sampler_slot < static_cast<int32_t>(bound_samplers_[stage].size()))
+                samp_handle = bound_samplers_[stage][b.sampler_slot];
         } else {
-            const int32_t idx = (b.kind == BindingKind::TextureCombined) ? b.slot : static_cast<int32_t>(b.binding);
-            if (idx >= 0 && idx < static_cast<int32_t>(bound_textures_[stage].size()))
-                tex_handle = bound_textures_[stage][idx];
+            if (b.slot >= 0 && b.slot < static_cast<int32_t>(bound_textures_[stage].size()))
+                tex_handle = samp_handle = bound_textures_[stage][b.slot];
         }
         const uint32_t tex_id = static_cast<uint32_t>(tex_handle & 0xfffffu);
+        const uint32_t samp_id = static_cast<uint32_t>((samp_handle >> 20) & 0xfffu);
+        auto &pb = prepared_tex_bindings_[bi];
+        pb.tex_id = tex_id;
+        pb.samp_id = samp_id;
+        if (!bound_tex_pool_ || pit == horizon_.texture_descriptors.end()) continue;
         const auto tit = pit->second.find(tex_id);
         if (tit == pit->second.end()) continue;
-        auto *ct = get_or_create_texture(tit->second.texture, true, cmd);
+        const auto &desc = tit->second;
+        auto *ct = get_or_create_texture(desc.texture, true, cmd);
         if (!ct) continue;
+        pb.ct = ct;
+        pb.view = desc.view;
+        pb.descriptor_swizzle = static_cast<uint16_t>((desc.texture.state.swizzle & 0xfffu) |
+            (nvk::format(desc.texture.state.description.format).noalpha ? 0x1000u : 0u));
+        pb.stencil = desc.texture.state.stencil;
+        pb.valid = true;
+
+        auto compute_snap_mips = [&](uint32_t &out_base, uint32_t &out_cnt) {
+            out_base = 0;
+            out_cnt = ct->levels;
+            if (desc.view.set_levels) {
+                out_base = std::min<uint32_t>(desc.view.base_level, ct->levels - 1);
+                out_cnt = desc.view.nlevels ? std::min<uint32_t>(desc.view.nlevels, ct->levels - out_base)
+                                            : (ct->levels - out_base);
+                return;
+            }
+            if (ct->levels > 1 && samp_pit != horizon_.sampler_descriptors.end()) {
+                if (const auto sit = samp_pit->second.find(samp_id); sit != samp_pit->second.end()) {
+                    const float lo_f = sit->second.min_lod;
+                    const float hi_f = sit->second.max_lod;
+                    if (lo_f >= 0.0f && hi_f >= lo_f && hi_f < float(ct->levels)) {
+                        const uint32_t lo = static_cast<uint32_t>(std::floor(lo_f));
+                        const uint32_t hi = std::min<uint32_t>(static_cast<uint32_t>(std::ceil(hi_f)), ct->levels - 1);
+                        if (lo < ct->levels && hi >= lo) {
+                            out_base = lo;
+                            out_cnt = hi - lo + 1;
+                        }
+                    }
+                }
+            }
+        };
+
+        const bool sampled = b.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        const bool sampled_feedback = ct->feedback_attachment && sampled;
+        const bool can_snapshot = sampled && !ct->block_attachment &&
+            ct->view_type != VK_IMAGE_VIEW_TYPE_1D && ct->view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY &&
+            ct->view_type != VK_IMAGE_VIEW_TYPE_3D;
         if (for_graphics && ct == active_depth_) {
-            want_depth_ro = true;
             ++diag_depth_ro_hits_;
+            if (sampled && !depth_writes && supports_attachment_store_none_) {
+                // A shader can read the depth image outside the pixels covered by the draw.
+                // Even an otherwise read-only pass must omit its attachment store.
+                want_depth_ro = true;
+                continue;
+            }
+            if (can_snapshot) {
+                uint32_t sb = 0, sc = ct->levels;
+                compute_snap_mips(sb, sc);
+                snapshot_attachment(cmd, *ct, sb, sc);
+                draw_feedback_sources_.back() = ct;
+                has_draw_feedback_ = true;
+                continue;
+            }
+            want_depth_feedback |= sampled_feedback;
+            want_depth_ro |= !sampled_feedback;
             continue;
         }
         if (const uint8_t cm = active_color_mask_for(ct)) {
-            want_color_gen |= cm;
+            if ((cm & color_writes) && can_snapshot) {
+                // NVN texture fetches see the contents before the overlapping writes.
+                // Retain that version until the next game barrier or submission.
+                uint32_t sb = 0, sc = ct->levels;
+                compute_snap_mips(sb, sc);
+                snapshot_attachment(cmd, *ct, sb, sc);
+                draw_feedback_sources_[std::countr_zero(uint32_t(cm))] = ct;
+                has_draw_feedback_ = true;
+                continue;
+            }
+            if (sampled_feedback) want_color_feedback |= cm;
+            else want_color_gen |= cm;
             ++diag_color_fb_hits_;
             continue;
         }
@@ -1790,11 +2696,16 @@ void VulkanNvnEngine::prepare_textures_for_layout(VkCommandBuffer cmd, const Pro
         }
         if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ct->uploaded = true;
     }
-    if (for_graphics && ((active_depth_ && want_depth_ro != active_depth_read_only_) ||
-                         want_color_gen != active_color_general_mask_)) {
+    want_color_feedback &= ~want_color_gen;
+    want_depth_feedback &= !want_depth_ro;
+    if (for_graphics && (want_depth_ro != active_depth_read_only_ || want_color_gen != active_color_general_mask_ ||
+                         want_color_feedback != active_color_feedback_mask_ ||
+                         want_depth_feedback != active_depth_feedback_)) {
         end_render_pass(cmd);
         active_depth_read_only_ = active_depth_ ? want_depth_ro : false;
         active_color_general_mask_ = want_color_gen;
+        active_color_feedback_mask_ = want_color_feedback;
+        active_depth_feedback_ = want_depth_feedback;
     }
 }
 
@@ -1849,7 +2760,10 @@ const char *VulkanNvnEngine::bind_descriptors_for_layout(VkCommandBuffer cmd, Vk
         }
     };
 
-    for (const auto &b : layout.bindings) {
+    const bool use_prepared = (prepared_tex_layout_ == &layout &&
+                               prepared_tex_bindings_.size() == layout.bindings.size());
+    for (size_t bi = 0; bi < layout.bindings.size(); ++bi) {
+        const auto &b = layout.bindings[bi];
         ResolvedWrite rw{&b};
         const uint32_t stage = vk_stage_to_nvn(b.stages);
         if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
@@ -1921,7 +2835,7 @@ const char *VulkanNvnEngine::bind_descriptors_for_layout(VkCommandBuffer cmd, Vk
             } else if (b.kind == BindingKind::CbufDriver1) {
                 const auto *sh = stage_shader(stage);
                 if (sh && sh->c1_buffer) {
-                    rw.buf = {sh->c1_buffer, 0, std::max<VkDeviceSize>(sh->c1_bytes.size(), 256)};
+                    rw.buf = {sh->c1_buffer, sh->c1_offset, std::max<VkDeviceSize>(sh->c1_bytes.size(), 256)};
                 } else {
                     rw.buf = {dummy_ubo_.buffer, 0, 4096};
                 }
@@ -1964,10 +2878,14 @@ const char *VulkanNvnEngine::bind_descriptors_for_layout(VkCommandBuffer cmd, Vk
             } else if (b.kind == BindingKind::CbufSupport) {
                 const float w = vp_custom_ && vp_w_ > 0.0f ? vp_w_ : static_cast<float>(std::max(1u, active_rt_extent_.width));
                 const float h = vp_custom_ && vp_h_ > 0.0f ? vp_h_ : static_cast<float>(std::max(1u, active_rt_extent_.height));
+                const float size = pipeline_state_.point_size;
+                const float point_size = std::isfinite(size) && size > 0.0f
+                    ? std::clamp(size, point_size_range_[0], point_size_range_[1]) : 1.0f;
+                // The PC shader exporter uses viewport_size.z for the NVN default point size.
+                const std::array<float, 4> viewport{w, h, point_size, 0.0f};
                 constexpr VkDeviceSize SupportBytes = 2048;
-                if (active_slot_->support_buf && active_slot_->support_w == w && active_slot_->support_h == h) {
+                if (active_slot_->support_buf && active_slot_->support_viewport == viewport) {
                     rw.buf = {active_slot_->support_buf, active_slot_->support_off, SupportBytes};
-                    sig = fnv1a(&w, sizeof w, fnv1a(&h, sizeof h, sig));
                 } else {
                     VkBuffer sb = VK_NULL_HANDLE;
                     VkDeviceSize so = 0;
@@ -1975,20 +2893,17 @@ const char *VulkanNvnEngine::bind_descriptors_for_layout(VkCommandBuffer cmd, Vk
                     if (allocate_staging(*active_slot_, SupportBytes, 256, sb, so, ptr)) {
                         std::memcpy(ptr, support_ubo_.mapped, SupportBytes);
                         const float vp_inv[4] = {1.0f / w, 1.0f / h, 0.0f, 0.0f};
-                        const float vp_sz[4] = {w, h, 0.0f, 0.0f};
                         std::memcpy(ptr + 144, vp_inv, sizeof vp_inv);
-                        std::memcpy(ptr + 160, vp_sz, sizeof vp_sz);
+                        std::memcpy(ptr + 160, viewport.data(), sizeof viewport);
                         active_slot_->support_buf = sb;
                         active_slot_->support_off = so;
-                        active_slot_->support_w = w;
-                        active_slot_->support_h = h;
+                        active_slot_->support_viewport = viewport;
                         rw.buf = {sb, so, SupportBytes};
-                        sig = fnv1a(&w, sizeof w, fnv1a(&h, sizeof h, sig));
                     } else {
                         rw.buf = {support_ubo_.buffer, 0, 65536};
-                        sig = fnv1a(&rw.buf, sizeof rw.buf, sig);
                     }
                 }
+                if (!layout.uses_push_descriptor) sig = fnv1a(&rw.buf, sizeof rw.buf, sig);
             } else if (b.kind == BindingKind::CbufSizes) {
                 // DMSH_CBSIZE_BANK (slot 25): 14 u32 bound UBO sizes rounded up to 256 bytes (cached per-stage).
                 constexpr VkDeviceSize SizeBytes = 16 * ((DMSH_CBSIZE_SLOTS + 3) / 4);
@@ -2118,147 +3033,175 @@ const char *VulkanNvnEngine::bind_descriptors_for_layout(VkCommandBuffer cmd, Vk
             VkImageView view = dummy_texture_.view;
             VkImageLayout img_layout = VK_IMAGE_LAYOUT_GENERAL;
             VkSampler samp = sampler_cache_.default_sampler();
-            uint64_t tex_handle = 0;
-            uint64_t samp_handle = 0;
+            uint32_t tex_id = 0;
+            uint32_t samp_id = 0;
+            CachedTexture *ct = nullptr;
+            view_t desc_view{};
+            uint16_t descriptor_swizzle = 0;
+            uint8_t desc_stencil = 0;
 
-            if (b.kind == BindingKind::TextureBindless) {
-                tex_handle = read_guest_ubo_u32(stage, b.slot, b.byte_offset);
-                if (b.handle_type == 1) {
-                    if (b.sampler_cbuf == 2 && b.sampler_offset >= DMSH_C2_SAMP) {
-                        const uint32_t sr = (b.sampler_offset - DMSH_C2_SAMP) / DMSH_C2_ROW;
-                        if (sr < bound_samplers_[stage].size()) samp_handle = bound_samplers_[stage][sr];
-                    } else if (b.sampler_cbuf >= 3) {
-                        samp_handle = read_guest_ubo_u32(stage, b.sampler_cbuf - 3, b.sampler_offset);
-                    }
-                } else if (b.handle_type == 3) {
-                    samp_handle = uint64_t(b.sampler_offset / 4) << 20;
-                } else {
-                    samp_handle = tex_handle;
+            if (use_prepared && b.type != VK_DESCRIPTOR_TYPE_SAMPLER) {
+                const auto &pb = prepared_tex_bindings_[bi];
+                tex_id = pb.tex_id;
+                samp_id = pb.samp_id;
+                if (pb.valid && pb.ct) {
+                    ct = pb.ct;
+                    desc_view = pb.view;
+                    descriptor_swizzle = pb.descriptor_swizzle;
+                    desc_stencil = pb.stencil;
                 }
-            } else if (b.kind == BindingKind::ImageSlot) {
-                if (b.slot >= 0 && b.slot < static_cast<int32_t>(bound_images_[stage].size()))
-                    tex_handle = bound_images_[stage][b.slot];
-            } else if (b.kind == BindingKind::ImageBindless) {
-                tex_handle = read_guest_ubo_u32(stage, b.slot, b.byte_offset);
-            } else if (b.kind == BindingKind::TextureSeparate) {
-                if (b.slot >= 0 && b.slot < static_cast<int32_t>(bound_textures_[stage].size()))
-                    tex_handle = bound_textures_[stage][b.slot];
-                if (b.sampler_slot >= 0 && b.sampler_slot < static_cast<int32_t>(bound_samplers_[stage].size()))
-                    samp_handle = bound_samplers_[stage][b.sampler_slot];
             } else {
-                const int32_t idx = (b.kind == BindingKind::TextureCombined) ? b.slot : static_cast<int32_t>(b.binding);
-                if (idx >= 0 && idx < static_cast<int32_t>(bound_textures_[stage].size()))
-                    tex_handle = samp_handle = bound_textures_[stage][idx];
-            }
-
-            const uint32_t tex_id = static_cast<uint32_t>(tex_handle & 0xfffffu);
-            const uint32_t samp_id = static_cast<uint32_t>((samp_handle >> 20) & 0xfffu);
-            if (bound_tex_pool_) {
-                if (const auto pit = horizon_.texture_descriptors.find(bound_tex_pool_);
-                    pit != horizon_.texture_descriptors.end()) {
-                    if (const auto tit = pit->second.find(tex_id); tit != pit->second.end()) {
-                        const auto &desc = tit->second;
-                        if (auto *ct = get_or_create_texture(desc.texture, false, nullptr)) {
-                            const auto &v = desc.view;
-                            const bool view_type_mismatch = (b.view_type != VK_IMAGE_VIEW_TYPE_MAX_ENUM && ct->view_type != b.view_type);
-                            if (!v.set_levels && !v.set_layers && !v.set_format &&
-                                !v.set_target && !v.set_swizzle && !v.set_dsmode && !view_type_mismatch) {
-                                view = ct->view;
-                            } else {
-                                SubViewKey svk{};
-                                svk.base_level = v.set_levels ? std::min<uint32_t>(v.base_level, ct->levels - 1) : 0u;
-                                svk.level_count = (v.set_levels && v.nlevels)
-                                    ? std::min<uint32_t>(v.nlevels, ct->levels - svk.base_level)
-                                    : (ct->levels - svk.base_level);
-                                svk.base_layer = v.set_layers ? std::min<uint32_t>(v.min_layer, ct->layers - 1) : 0u;
-                                svk.layer_count = (v.set_layers && v.nlayers)
-                                    ? std::min<uint32_t>(v.nlayers, ct->layers - svk.base_layer)
-                                    : (ct->layers - svk.base_layer);
-                                svk.view_type = v.set_target ? nvn_target_to_view_type(v.target) : ct->view_type;
-                                if (b.view_type != VK_IMAGE_VIEW_TYPE_MAX_ENUM && svk.view_type != b.view_type) {
-                                    if (b.view_type == VK_IMAGE_VIEW_TYPE_2D && ct->view_type != VK_IMAGE_VIEW_TYPE_1D && ct->view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY) {
-                                        svk.view_type = VK_IMAGE_VIEW_TYPE_2D;
-                                        svk.layer_count = 1;
-                                    } else if (b.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && ct->view_type != VK_IMAGE_VIEW_TYPE_1D && ct->view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY) {
-                                        svk.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-                                    } else if (b.view_type == VK_IMAGE_VIEW_TYPE_CUBE && svk.layer_count >= 6) {
-                                        svk.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
-                                        svk.layer_count = 6;
-                                    } else if (b.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && svk.layer_count >= 6) {
-                                        svk.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
-                                        svk.layer_count = (svk.layer_count / 6) * 6;
-                                    } else if (b.view_type == VK_IMAGE_VIEW_TYPE_1D && (ct->view_type == VK_IMAGE_VIEW_TYPE_1D || ct->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)) {
-                                        svk.view_type = VK_IMAGE_VIEW_TYPE_1D;
-                                        svk.layer_count = 1;
-                                    }
-                                }
-                                if (svk.view_type == VK_IMAGE_VIEW_TYPE_CUBE && svk.layer_count < 6)
-                                    svk.view_type = VK_IMAGE_VIEW_TYPE_2D;
-                                if (svk.view_type == VK_IMAGE_VIEW_TYPE_2D || svk.view_type == VK_IMAGE_VIEW_TYPE_1D)
-                                    svk.layer_count = 1;
-                                svk.format = ct->vk_format;
-                                bool noalpha = (ct->swizzle & 0x1000u) != 0;
-                                if (v.set_format && v.format != 0) {
-                                    const auto &vf = nvk::format(v.format);
-                                    if (vf.kind == FmtKind::Astc) {
-                                        bool astc_srgb = false;
-                                        const VkFormat nat = astc_native_vk_format(v.format, astc_srgb);
-                                        if (supports_astc_ldr_ && nat != VK_FORMAT_UNDEFINED) svk.format = nat;
-                                        else svk.format = astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-                                    } else if (vf.vk != VK_FORMAT_UNDEFINED) {
-                                        svk.format = vf.vk;
-                                    }
-                                    noalpha = vf.noalpha;
-                                }
-                                uint16_t swz = ct->swizzle & 0xfffu;
-                                if (v.set_swizzle) {
-                                    swz = static_cast<uint16_t>(
-                                        (v.swz[0] & 7u) | ((v.swz[1] & 7u) << 3) |
-                                        ((v.swz[2] & 7u) << 6) | ((v.swz[3] & 7u) << 9));
-                                }
-                                svk.swizzle = static_cast<uint16_t>(swz | (noalpha ? 0x1000u : 0u));
-                                const bool want_stencil = v.set_dsmode
-                                    ? (v.dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL)
-                                    : (ct->stencil != 0);
-                                if (want_stencil && (ct->aspect & VK_IMAGE_ASPECT_STENCIL_BIT))
-                                    svk.aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
-                                else if (ct->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
-                                    svk.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-                                else
-                                    svk.aspect = ct->aspect;
-                                view = get_or_create_subview(*ct, svk);
-                            }
-                            if (ct->is_linear) {
-                                static int lin_bind_log = 0;
-                                if (lin_bind_log++ < 10)
-                                    std::cerr << "[LIN-BIND] #" << lin_bind_log
-                                              << " addr=0x" << std::hex << ct->guest_address
-                                              << " tid=" << tex_id << " kind=" << std::dec << int(b.kind)
-                                              << " swz=0x" << std::hex << ct->swizzle
-                                              << " vswz=" << int(v.set_swizzle)
-                                              << "(" << int(v.swz[0]) << "," << int(v.swz[1]) << ","
-                                              << int(v.swz[2]) << "," << int(v.swz[3]) << ")"
-                                              << " vfmt=" << int(v.set_format) << "/0x" << v.format
-                                              << " fs=" << (prog.fs ? prog.fs->key : "none") << std::dec << "\n";
-                            }
-                            if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-                                img_layout = VK_IMAGE_LAYOUT_GENERAL;
-                            } else if (ct->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
-                                img_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-                            } else {
-                                img_layout = (ct->layout == VK_IMAGE_LAYOUT_GENERAL)
-                                    ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                uint64_t tex_handle = 0;
+                uint64_t samp_handle = 0;
+                if (b.kind == BindingKind::TextureBindless) {
+                    tex_handle = read_guest_ubo_u32(stage, b.slot, b.byte_offset);
+                    if (b.handle_type == 1) {
+                        if (b.sampler_cbuf == 2 && b.sampler_offset >= DMSH_C2_SAMP) {
+                            const uint32_t sr = (b.sampler_offset - DMSH_C2_SAMP) / DMSH_C2_ROW;
+                            if (sr < bound_samplers_[stage].size()) samp_handle = bound_samplers_[stage][sr];
+                        } else if (b.sampler_cbuf >= 3) {
+                            samp_handle = read_guest_ubo_u32(stage, b.sampler_cbuf - 3, b.sampler_offset);
+                        }
+                    } else if (b.handle_type == 3) {
+                        samp_handle = uint64_t(b.sampler_offset / 4) << 20;
+                    } else {
+                        samp_handle = tex_handle;
+                    }
+                } else if (b.kind == BindingKind::ImageSlot) {
+                    if (b.slot >= 0 && b.slot < static_cast<int32_t>(bound_images_[stage].size()))
+                        tex_handle = bound_images_[stage][b.slot];
+                } else if (b.kind == BindingKind::ImageBindless) {
+                    tex_handle = read_guest_ubo_u32(stage, b.slot, b.byte_offset);
+                } else if (b.kind == BindingKind::TextureSeparate) {
+                    if (b.slot >= 0 && b.slot < static_cast<int32_t>(bound_textures_[stage].size()))
+                        tex_handle = bound_textures_[stage][b.slot];
+                    if (b.sampler_slot >= 0 && b.sampler_slot < static_cast<int32_t>(bound_samplers_[stage].size()))
+                        samp_handle = bound_samplers_[stage][b.sampler_slot];
+                } else {
+                    if (b.slot >= 0 && b.slot < static_cast<int32_t>(bound_textures_[stage].size()))
+                        tex_handle = samp_handle = bound_textures_[stage][b.slot];
+                }
+                tex_id = static_cast<uint32_t>(tex_handle & 0xfffffu);
+                samp_id = static_cast<uint32_t>((samp_handle >> 20) & 0xfffu);
+                if (b.type != VK_DESCRIPTOR_TYPE_SAMPLER && bound_tex_pool_) {
+                    if (const auto pit = horizon_.texture_descriptors.find(bound_tex_pool_);
+                        pit != horizon_.texture_descriptors.end()) {
+                        if (const auto tit = pit->second.find(tex_id); tit != pit->second.end()) {
+                            const auto &desc = tit->second;
+                            ct = get_or_create_texture(desc.texture, false, nullptr);
+                            if (ct) {
+                                desc_view = desc.view;
+                                descriptor_swizzle = static_cast<uint16_t>((desc.texture.state.swizzle & 0xfffu) |
+                                    (nvk::format(desc.texture.state.description.format).noalpha ? 0x1000u : 0u));
+                                desc_stencil = desc.texture.state.stencil;
                             }
                         }
                     }
                 }
             }
-            if (bound_samp_pool_) {
-                if (const auto pit = horizon_.sampler_descriptors.find(bound_samp_pool_);
-                    pit != horizon_.sampler_descriptors.end()) {
-                    if (const auto sit = pit->second.find(samp_id); sit != pit->second.end())
-                        samp = sampler_cache_.get(sit->second);
+
+            if (ct) {
+                if (has_draw_feedback_ && bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+                    b.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                    std::ranges::find(draw_feedback_sources_, ct) != draw_feedback_sources_.end()) {
+                    ct = &feedback_snapshots_.at(ct).texture;
                 }
+                const auto &v = desc_view;
+                const bool view_type_mismatch = (b.view_type != VK_IMAGE_VIEW_TYPE_MAX_ENUM && ct->view_type != b.view_type);
+                if (ct->view && !v.set_levels && !v.set_layers && !v.set_format &&
+                    !v.set_target && !v.set_swizzle && !v.set_dsmode && !view_type_mismatch &&
+                    descriptor_swizzle == ct->swizzle && desc_stencil == ct->stencil) {
+                    view = ct->view;
+                } else {
+                    SubViewKey svk{};
+                    svk.base_level = v.set_levels ? std::min<uint32_t>(v.base_level, ct->levels - 1) : 0u;
+                    svk.level_count = (v.set_levels && v.nlevels)
+                        ? std::min<uint32_t>(v.nlevels, ct->levels - svk.base_level)
+                        : (ct->levels - svk.base_level);
+                    svk.base_layer = v.set_layers ? std::min<uint32_t>(v.min_layer, ct->layers - 1) : 0u;
+                    svk.layer_count = (v.set_layers && v.nlayers)
+                        ? std::min<uint32_t>(v.nlayers, ct->layers - svk.base_layer)
+                        : (ct->layers - svk.base_layer);
+                    svk.view_type = v.set_target ? nvn_target_to_view_type(v.target) : ct->view_type;
+                    if (b.view_type != VK_IMAGE_VIEW_TYPE_MAX_ENUM && svk.view_type != b.view_type) {
+                        if (b.view_type == VK_IMAGE_VIEW_TYPE_2D && ct->view_type != VK_IMAGE_VIEW_TYPE_1D && ct->view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY) {
+                            svk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+                            svk.layer_count = 1;
+                        } else if (b.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && ct->view_type != VK_IMAGE_VIEW_TYPE_1D && ct->view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY) {
+                            svk.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                        } else if (b.view_type == VK_IMAGE_VIEW_TYPE_CUBE && svk.layer_count >= 6) {
+                            svk.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
+                            svk.layer_count = 6;
+                        } else if (b.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && svk.layer_count >= 6) {
+                            svk.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+                            svk.layer_count = (svk.layer_count / 6) * 6;
+                        } else if (b.view_type == VK_IMAGE_VIEW_TYPE_1D && (ct->view_type == VK_IMAGE_VIEW_TYPE_1D || ct->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)) {
+                            svk.view_type = VK_IMAGE_VIEW_TYPE_1D;
+                            svk.layer_count = 1;
+                        }
+                    }
+                    if (svk.view_type == VK_IMAGE_VIEW_TYPE_CUBE && svk.layer_count < 6)
+                        svk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+                    if (svk.view_type == VK_IMAGE_VIEW_TYPE_2D || svk.view_type == VK_IMAGE_VIEW_TYPE_1D)
+                        svk.layer_count = 1;
+                    svk.format = ct->vk_format;
+                    bool noalpha = (descriptor_swizzle & 0x1000u) != 0;
+                    if (v.set_format && v.format != 0) {
+                        const auto &vf = nvk::format(v.format);
+                        if (vf.kind == FmtKind::Astc) {
+                            bool astc_srgb = false;
+                            const VkFormat nat = astc_native_vk_format(v.format, astc_srgb);
+                            if (supports_astc_ldr_ && nat != VK_FORMAT_UNDEFINED) svk.format = nat;
+                            else svk.format = astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+                        } else if (vf.vk != VK_FORMAT_UNDEFINED) {
+                            svk.format = vf.vk;
+                        }
+                        noalpha = vf.noalpha;
+                    }
+                    uint16_t swz = descriptor_swizzle & 0xfffu;
+                    if (v.set_swizzle) {
+                        swz = static_cast<uint16_t>(
+                            (v.swz[0] & 7u) | ((v.swz[1] & 7u) << 3) |
+                            ((v.swz[2] & 7u) << 6) | ((v.swz[3] & 7u) << 9));
+                    }
+                    svk.swizzle = static_cast<uint16_t>(swz | (noalpha ? 0x1000u : 0u));
+                    const bool want_stencil = v.set_dsmode
+                        ? (v.dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL)
+                        : (desc_stencil != 0);
+                    if (want_stencil && (ct->aspect & VK_IMAGE_ASPECT_STENCIL_BIT))
+                        svk.aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+                    else if (ct->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+                        svk.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+                    else
+                        svk.aspect = ct->aspect;
+                    view = get_or_create_subview(*ct, svk);
+                }
+                if (ct->is_linear) {
+                    static int lin_bind_log = 0;
+                    if (lin_bind_log++ < 10)
+                        std::cerr << "[LIN-BIND] #" << lin_bind_log
+                                  << " addr=0x" << std::hex << ct->guest_address
+                                  << " tid=" << tex_id << " kind=" << std::dec << int(b.kind)
+                                  << " swz=0x" << std::hex << ct->swizzle
+                                  << " vswz=" << int(v.set_swizzle)
+                                  << "(" << int(v.swz[0]) << "," << int(v.swz[1]) << ","
+                                  << int(v.swz[2]) << "," << int(v.swz[3]) << ")"
+                                  << " vfmt=" << int(v.set_format) << "/0x" << v.format
+                                  << " fs=" << (prog.fs ? prog.fs->key : "none") << std::dec << "\n";
+                }
+                if (b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                    img_layout = VK_IMAGE_LAYOUT_GENERAL;
+                } else if (ct->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+                    img_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+                } else if (ct->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+                    img_layout = ct->layout;
+                } else {
+                    img_layout = (ct->layout == VK_IMAGE_LAYOUT_GENERAL)
+                        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+            }
+            if (b.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                samp = get_sampler_by_id(samp_id);
             }
             rw.img = {samp, view, img_layout};
             sig = fnv1a(&rw.img, sizeof rw.img, sig);
@@ -2336,21 +3279,38 @@ const char *VulkanNvnEngine::bind_descriptors_for_layout(VkCommandBuffer cmd, Vk
         cache.emplace(sig, dset);
         ++stats_.descriptor_sets_written;
     }
-    vkCmdBindDescriptorSets(cmd, bind_point, layout.pipeline_layout, 0, 1, &dset, 0, nullptr);
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        if (dset != last_bound_gfx_dset_ || layout.pipeline_layout != last_bound_gfx_layout_) {
+            vkCmdBindDescriptorSets(cmd, bind_point, layout.pipeline_layout, 0, 1, &dset, 0, nullptr);
+            last_bound_gfx_dset_ = dset;
+            last_bound_gfx_layout_ = layout.pipeline_layout;
+        }
+    } else {
+        vkCmdBindDescriptorSets(cmd, bind_point, layout.pipeline_layout, 0, 1, &dset, 0, nullptr);
+    }
     return nullptr;
 }
 
 const char *VulkanNvnEngine::cb_bind_program(VkCommandBuffer, const void *program, int32_t stages) {
     const uint64_t id = reinterpret_cast<uintptr_t>(program);
     if (stages & NVN_SHADER_STAGE_COMPUTE_BIT) bound_cs_program_ = id;
-    if (stages & ~NVN_SHADER_STAGE_COMPUTE_BIT) bound_gfx_program_ = id;
+    if (stages & ~NVN_SHADER_STAGE_COMPUTE_BIT) {
+        if (id != bound_gfx_program_ || !bound_gfx_prog_) {
+            bound_gfx_program_ = id;
+            const auto it = programs_.find(id);
+            bound_gfx_prog_ = (it != programs_.end()) ? &it->second : nullptr;
+        }
+    }
     return nullptr;
 }
 
 const char *VulkanNvnEngine::cb_prepare_draw(VkCommandBuffer cmd, uint32_t primitive,
                                              const pc_nvn_pipeline_state *ps) {
-    const auto it = programs_.find(bound_gfx_program_);
-    if (it == programs_.end() || !it->second.vs || !it->second.gfx_layout) {
+    if (!bound_gfx_prog_ && bound_gfx_program_) {
+        const auto it = programs_.find(bound_gfx_program_);
+        if (it != programs_.end()) bound_gfx_prog_ = &it->second;
+    }
+    if (!bound_gfx_prog_ || !bound_gfx_prog_->vs || !bound_gfx_prog_->gfx_layout) {
         if (skip_missing_shaders_) {
             if (missing_programs_.insert(bound_gfx_program_).second)
                 std::cerr << "[RED] Skipping draws for NVN program " << bound_gfx_program_
@@ -2359,68 +3319,239 @@ const char *VulkanNvnEngine::cb_prepare_draw(VkCommandBuffer cmd, uint32_t primi
         }
         return "Unregistered or missing SPIR-V graphics program";
     }
-    const auto &prog = it->second;
+    const auto &prog = *bound_gfx_prog_;
+    if (!active_color_count_ && !active_depth_) return "No active NVN render target";
+    prepare_textures_for_layout(cmd, *prog.gfx_layout, ps, prog.fs ? prog.fs->frag_out_map : 0u);
 
-    // Upload any new guest textures and transition sampled render targets OUTSIDE the render pass.
-    prepare_textures_for_layout(cmd, *prog.gfx_layout, true);
+    PipelineKey key{};
+    std::memset(&key, 0, sizeof key);
+    uint32_t live_integer_targets = 0;
+    for (uint32_t i = 0; i < active_color_count_; ++i)
+        live_integer_targets |= integer_color_output(active_color_formats_[i]) << (i * 2);
+    key.integer_targets = live_integer_targets;
+    key.shader_modules = {prog.vs->module, prog.tcs ? prog.tcs->module : VK_NULL_HANDLE,
+                          prog.tes ? prog.tes->module : VK_NULL_HANDLE, prog.gs ? prog.gs->module : VK_NULL_HANDLE,
+                          prog.fs ? shader_lib_.fragment_module(*prog.fs, live_integer_targets) : VK_NULL_HANDLE};
+    key.layout = prog.gfx_layout->pipeline_layout;
+    key.render_pass_hash = active_pipeline_pass_hash_;
+    if (active_color_feedback_mask_) key.feedback_flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    if (active_depth_feedback_) key.feedback_flags |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+    const auto live_topo_info = nvk::topology(primitive);
+    const VkPrimitiveTopology live_vk_topo = live_topo_info.supported ? live_topo_info.topo : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    if (dyn_caps_.eds1) {
+        if (primitive == NVN_DRAW_PRIMITIVE_PATCHES) {
+            key.primitive = NVN_DRAW_PRIMITIVE_PATCHES;
+        } else if (dyn_caps_.eds1_topo_unrestricted) {
+            key.primitive = NVN_DRAW_PRIMITIVE_TRIANGLES;
+        } else {
+            switch (live_vk_topo) {
+            case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: key.primitive = NVN_DRAW_PRIMITIVE_POINTS; break;
+            case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+            case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+            case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+            case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: key.primitive = NVN_DRAW_PRIMITIVE_LINES; break;
+            default: key.primitive = NVN_DRAW_PRIMITIVE_TRIANGLES; break;
+            }
+        }
+    } else {
+        key.primitive = primitive;
+    }
+    key.color_attachments = active_color_count_;
+    key.has_depth = active_depth_ ? 1u : 0u;
+    key.rp_samples = active_rt_samples_ ? active_rt_samples_ : 1u;
+    key.y_flip = dyn_caps_.eds1 ? 0u : (current_origin_ == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT ? 1u : 0u);
+    const uint32_t live_depth_minus_one =
+        (horizon_.nvn_depth_mode.load(std::memory_order_relaxed) == NVN_DEPTH_MODE_NEAR_IS_MINUS_W) ? 1u : 0u;
+    key.depth_minus_one = dyn_caps_.eds3_depth_clip_neg_one ? 0u : live_depth_minus_one;
+    key.prim_restart = dyn_caps_.eds2 ? 0u : ps->prim_restart_enable;
+    key.depth_clamp = dyn_caps_.eds3_depth_clamp ? 0u : ps->depth_clamp_enable;
+    key.rasterizer_discard = dyn_caps_.eds2 ? 0u : ps->rasterizer_discard;
+    key.patch_size = primitive == NVN_DRAW_PRIMITIVE_PATCHES ? static_cast<uint32_t>(ps->patch_size) : 0u;
+    const uint32_t live_frag_out_map = prog.fs ? prog.fs->frag_out_map : 0u;
+    key.frag_out_map = dyn_caps_.eds3_color_write_mask ? 0u : live_frag_out_map;
+    uint32_t streams = 0;
+    for (uint32_t i = 0; i < PC_NVN_ATTRIBUTES; ++i) {
+        if (!(prog.vs->vertex_locations & (1u << i))) continue;
+        const auto &attr = ps->vertex.attributes[i];
+        if (!attr.format) continue;
+        key.vertex.attributes[i] = attr;
+        if (attr.stream < PC_NVN_STREAMS) streams |= 1u << attr.stream;
+    }
+    for (uint32_t i = 0; i < PC_NVN_STREAMS; ++i)
+        if (streams & (1u << i)) key.vertex.streams[i] = ps->vertex.streams[i];
+    if (dyn_caps_.eds2_logic_op && dyn_caps_.eds3_logic_op_enable)
+        key.color.logic_op = NVN_LOGIC_OP_COPY;
+    else if (dyn_caps_.eds2_logic_op)
+        key.color.logic_op = (ps->color.logic_op != NVN_LOGIC_OP_COPY) ? NVN_LOGIC_OP_AND : NVN_LOGIC_OP_COPY;
+    else
+        key.color.logic_op = ps->color.logic_op;
+    uint32_t live_channels_mask = 0;
+    for (uint32_t i = 0; i < active_color_count_; ++i) {
+        const uint32_t channels = 0xfu << (4 * i);
+        live_channels_mask |= ps->channels.mask & channels;
+        if (!dyn_caps_.eds3_color_write_mask)
+            key.channels.mask |= ps->channels.mask & channels;
+        if ((ps->color.blend_en & (1u << i)) && !(live_integer_targets & (3u << (2 * i)))) {
+            if (!dyn_caps_.eds3_color_blend_enable) key.color.blend_en |= 1u << i;
+            if (!dyn_caps_.eds3_color_blend_equation) {
+                key.blend[i].src_rgb = ps->blend[i].src_rgb;
+                key.blend[i].dst_rgb = ps->blend[i].dst_rgb;
+                key.blend[i].eq_rgb = ps->blend[i].eq_rgb;
+                key.blend[i].src_a = ps->blend[i].src_a;
+                key.blend[i].dst_a = ps->blend[i].dst_a;
+                key.blend[i].eq_a = ps->blend[i].eq_a;
+            }
+        }
+    }
+    key.multisample.a2c = dyn_caps_.eds3_alpha_to_coverage ? 0u : ps->multisample.a2c;
+    uint32_t offset_mode = supports_fill_non_solid_ ? ps->polygon.mode : NVN_POLYGON_MODE_FILL;
+    switch (primitive) {
+    case NVN_DRAW_PRIMITIVE_POINTS: offset_mode = NVN_POLYGON_MODE_POINT; break;
+    case NVN_DRAW_PRIMITIVE_LINES:
+    case NVN_DRAW_PRIMITIVE_LINE_LOOP:
+    case NVN_DRAW_PRIMITIVE_LINE_STRIP:
+    case NVN_DRAW_PRIMITIVE_LINES_ADJACENCY:
+    case NVN_DRAW_PRIMITIVE_LINE_STRIP_ADJACENCY: offset_mode = NVN_POLYGON_MODE_LINE; break;
+    }
+    const bool live_offset_en = (ps->polygon.offset_en & (1u << offset_mode)) != 0;
+    key.polygon = ps->polygon;
+    key.polygon.offset_en = dyn_caps_.eds2 ? 0u : (live_offset_en ? 1u : 0u);
+    if (dyn_caps_.eds1) {
+        key.polygon.cull = 0;
+        key.polygon.front = 0;
+    }
+    if (dyn_caps_.eds3_polygon_mode) key.polygon.mode = 0;
+    if (key.has_depth && !dyn_caps_.eds1) {
+        key.depth_stencil = ps->depth_stencil;
+        if (active_depth_read_only_) key.depth_stencil.dw = 0;
+        if (!key.depth_stencil.dt) key.depth_stencil.df = 0;
+        if (!key.depth_stencil.st) {
+            key.depth_stencil.sf_f = key.depth_stencil.fail_f = key.depth_stencil.zfail_f = key.depth_stencil.zpass_f = 0;
+            key.depth_stencil.sf_b = key.depth_stencil.fail_b = key.depth_stencil.zfail_b = key.depth_stencil.zpass_b = 0;
+        }
+    }
+
+    // Per-frame scene draws (>= 480x270, non-linear, after initial boot frames) compile
+    // non-blockingly on background threads so first-time shader misses never freeze gameplay.
+    // Small/offscreen/linear/boot one-shot bakes still wait synchronously so nothing is permanently lost.
+    const bool can_skip_async = config_.async_pipelines && !config_.prewarm_frames && async_skip_draws_ &&
+        linear_color_mask_ == 0 && stats_.presents >= 2 &&
+        active_rt_extent_.width >= 480 && active_rt_extent_.height >= 270;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    PipelineResult result;
+    bool cache_ready = false;
+    if (last_graphics_pipeline_ && last_graphics_pipeline_->first == key) {
+        pipe = last_graphics_pipeline_->second;
+    } else if (const auto pit = graphics_pipelines_.find(key); pit != graphics_pipelines_.end()) {
+        pipe = pit->second;
+        last_graphics_pipeline_ = &*pit;
+    } else if (const auto pend = pending_pipelines_.find(key); pend != pending_pipelines_.end()) {
+        if (pend->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            result = pend->second.get();
+            pending_pipelines_.erase(pend);
+            if (result.error) return result.error;
+            pipe = result.pipeline;
+            last_graphics_pipeline_ = &*graphics_pipelines_.emplace(key, pipe).first;
+            record_pipeline_creation(result.elapsed, result.feedback);
+        } else if (can_skip_async) {
+            return PC_NVN_SKIP_DRAW;
+        }
+    } else {
+        std::array<VkPipelineShaderStageCreateInfo, 5> stages{};
+        uint32_t count = 0;
+        auto add = [&](VkShaderModule module, VkShaderStageFlagBits stage) {
+            if (!module) return;
+            auto &s = stages[count++];
+            s.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            s.stage = stage;
+            s.module = module;
+            s.pName = "main";
+        };
+        add(key.shader_modules[0], VK_SHADER_STAGE_VERTEX_BIT);
+        add(key.shader_modules[1], VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
+        add(key.shader_modules[2], VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT);
+        add(key.shader_modules[3], VK_SHADER_STAGE_GEOMETRY_BIT);
+        add(key.shader_modules[4], VK_SHADER_STAGE_FRAGMENT_BIT);
+        const VkRenderPass pass = get_or_create_render_pass(active_pipeline_pass_);
+        auto compile = [this, pass, stages, count, key](VkPipelineCreateFlags flags, GraphicsPipelineLibraries *libraries) {
+            PipelineResult result;
+            const auto start = std::chrono::steady_clock::now();
+            result.error = create_graphics_pipeline(
+                gpu_, device_, shader_lib_.pipeline_cache(), pass, key.layout, stages.data(), count, key,
+                max_vertex_divisor_, supports_logic_op_, supports_depth_clamp_,
+                supports_fill_non_solid_, supports_depth_clip_control_, dyn_caps_, &result.pipeline,
+                supports_pipeline_feedback_ ? &result.feedback : nullptr, flags, libraries);
+            result.elapsed = std::chrono::steady_clock::now() - start;
+            return result;
+        };
+        auto *libraries = supports_graphics_libraries_ && prog.fs && !key.rasterizer_discard && !key.feedback_flags
+            ? &graphics_libraries_ : nullptr;
+        auto compile_new = [compile, libraries] {
+            if (libraries) {
+                auto linked = compile(0, libraries);
+                if (!linked.error) return linked;
+            }
+            return compile(0, nullptr);
+        };
+        if (supports_pipeline_cache_control_ && (config_.async_pipelines || libraries)) {
+            constexpr auto cache_only = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            result = compile(cache_only, nullptr);
+            if (result.error) return result.error;
+            if (!result.pipeline && libraries) {
+                auto linked = compile(cache_only, libraries);
+                if (!linked.error) result = linked;
+            }
+            if (result.pipeline) {
+                cache_ready = true;
+                if (config_.async_pipelines) ++stats_.async_cache_ready;
+            } else if (config_.async_pipelines) {
+                std::packaged_task<PipelineResult()> job(compile_new);
+                auto future = job.get_future();
+                if (enqueue_pipeline_work(std::packaged_task<void()>(std::move(job)))) {
+                    pending_pipelines_.emplace(key, std::move(future));
+                    ++stats_.async_pipeline_jobs;
+                    if (can_skip_async) return PC_NVN_SKIP_DRAW;
+                } else {
+                    result = compile_new();
+                }
+            } else {
+                result = compile_new();
+            }
+        } else {
+            result = compile_new();
+        }
+        if (result.error) return result.error;
+        if (result.pipeline) {
+            pipe = result.pipeline;
+            last_graphics_pipeline_ = &*graphics_pipelines_.emplace(key, pipe).first;
+            record_pipeline_creation(result.elapsed, result.feedback, cache_ready);
+        }
+    }
+
+    // A cache miss can compile during texture uploads and descriptor setup.
+    // Wait at the draw if needed so later passes always see its results.
     if (const char *err = ensure_render_pass(cmd)) return err;
-    if (occ_enabled_ && !occ_active_ && active_slot_ && active_slot_->occ_pool &&
+    if (occ_needed_ && !occ_active_ && active_slot_ && active_slot_->occ_pool &&
         active_slot_->occ_next < OccQueriesPerSlot) {
         occ_cur_query_ = active_slot_->occ_next++;
         vkCmdBeginQuery(cmd, active_slot_->occ_pool, occ_cur_query_, VK_QUERY_CONTROL_PRECISE_BIT);
         occ_active_ = true;
     }
-
-    PipelineKey key{};
-    std::memset(&key, 0, sizeof key);
-    key.program_id = prog.serial;
-    key.render_pass_hash = active_render_pass_hash_;
-    key.primitive = primitive;
-    key.color_attachments = active_color_count_;
-    key.has_depth = active_depth_ ? 1u : 0u;
-    key.rp_samples = active_rt_samples_ ? active_rt_samples_ : 1u;
-    key.y_flip = current_origin_ == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT ? 1u : 0u;
-    key.depth_minus_one = (horizon_.nvn_depth_mode.load(std::memory_order_relaxed) == NVN_DEPTH_MODE_NEAR_IS_MINUS_W) ? 1u : 0u;
-    key.prim_restart = ps->prim_restart_enable;
-    key.depth_clamp = ps->depth_clamp_enable;
-    key.rasterizer_discard = ps->rasterizer_discard;
-    key.patch_size = static_cast<uint32_t>(ps->patch_size);
-    key.frag_out_map = prog.fs ? prog.fs->frag_out_map : 0u;
-    key.vertex = ps->vertex;
-    std::memcpy(key.blend, ps->blend, sizeof key.blend);
-    key.color = ps->color;
-    key.channels = ps->channels;
-    key.multisample = ps->multisample;
-    key.polygon = ps->polygon;
-    key.depth_stencil = ps->depth_stencil;
-
-    VkPipeline pipe = VK_NULL_HANDLE;
-    if (const auto pit = graphics_pipelines_.find(key); pit != graphics_pipelines_.end()) {
-        pipe = pit->second;
-    } else {
-        std::array<VkPipelineShaderStageCreateInfo, 5> stages{};
-        uint32_t count = 0;
-        auto add = [&](const CompiledShader *sh) {
-            if (!sh) return;
-            auto &s = stages[count++];
-            s.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-            s.stage = sh->stage;
-            s.module = sh->module;
-            s.pName = "main";
-        };
-        add(prog.vs);
-        add(prog.tcs);
-        add(prog.tes);
-        add(prog.gs);
-        add(prog.fs);
-        const char *err = create_graphics_pipeline(
-            gpu_, device_, shader_lib_.pipeline_cache(), active_render_pass_,
-            prog.gfx_layout->pipeline_layout, stages.data(), count, key,
-            max_vertex_divisor_, supports_logic_op_, supports_depth_clamp_,
-            supports_fill_non_solid_, supports_depth_clip_control_, &pipe);
-        if (err) return err;
-        graphics_pipelines_.emplace(key, pipe);
-        ++stats_.pipelines_compiled;
+    if (const char *err = bind_descriptors_for_layout(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, *prog.gfx_layout, prog))
+        return err;
+    if (!pipe) {
+        const auto pending = pending_pipelines_.find(key);
+        if (pending == pending_pipelines_.end()) return "Vulkan graphics pipeline was not created";
+        const auto start = std::chrono::steady_clock::now();
+        result = pending->second.get();
+        stats_.async_pipeline_wait_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        pending_pipelines_.erase(pending);
+        if (result.error) return result.error;
+        pipe = result.pipeline;
+        last_graphics_pipeline_ = &*graphics_pipelines_.emplace(key, pipe).first;
+        record_pipeline_creation(result.elapsed, result.feedback);
     }
 
     if (pipe != last_bound_pipe_) {
@@ -2436,12 +3567,33 @@ const char *VulkanNvnEngine::cb_prepare_draw(VkCommandBuffer cmd, uint32_t primi
         vkCmdSetBlendConstants(cmd, ps->blend_color);
         std::memcpy(dyn_blend_color_, ps->blend_color, sizeof dyn_blend_color_);
     }
-    if (!dyn_valid_ || dyn_depth_bias_[0] != ps->depth_bias_units ||
-        dyn_depth_bias_[1] != ps->depth_bias_clamp || dyn_depth_bias_[2] != ps->depth_bias_factor) {
-        vkCmdSetDepthBias(cmd, ps->depth_bias_units, ps->depth_bias_clamp, ps->depth_bias_factor);
-        dyn_depth_bias_[0] = ps->depth_bias_units;
-        dyn_depth_bias_[1] = ps->depth_bias_clamp;
-        dyn_depth_bias_[2] = ps->depth_bias_factor;
+    const float db_u = ps->depth_bias_units;
+    const float db_c = supports_depth_bias_clamp_ ? ps->depth_bias_clamp : 0.0f;
+    const float db_f = ps->depth_bias_factor;
+    const bool db_float = (active_depth_format_ == VK_FORMAT_D32_SFLOAT ||
+                           active_depth_format_ == VK_FORMAT_D32_SFLOAT_S8_UINT);
+    if (!dyn_valid_ || dyn_depth_bias_[0] != db_u ||
+        dyn_depth_bias_[1] != db_c || dyn_depth_bias_[2] != db_f ||
+        dyn_depth_bias_float_ != db_float) {
+#ifdef VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME
+        if (pfn_cmd_set_depth_bias2_ && supports_depth_bias_unorm_ && db_float) {
+            VkDepthBiasRepresentationInfoEXT rep{VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT};
+            rep.depthBiasRepresentation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+            rep.depthBiasExact = VK_FALSE;
+            VkDepthBiasInfoEXT info{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, &rep};
+            info.depthBiasConstantFactor = db_u;
+            info.depthBiasClamp = db_c;
+            info.depthBiasSlopeFactor = db_f;
+            pfn_cmd_set_depth_bias2_(cmd, &info);
+        } else
+#endif
+        {
+            vkCmdSetDepthBias(cmd, db_u, db_c, db_f);
+        }
+        dyn_depth_bias_[0] = db_u;
+        dyn_depth_bias_[1] = db_c;
+        dyn_depth_bias_[2] = db_f;
+        dyn_depth_bias_float_ = db_float;
     }
     if (!dyn_valid_ || dyn_stencil_cmp_[0] != ps->stencil_compare_mask[0]) {
         vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, ps->stencil_compare_mask[0]);
@@ -2471,10 +3623,145 @@ const char *VulkanNvnEngine::cb_prepare_draw(VkCommandBuffer cmd, uint32_t primi
         vkCmdSetLineWidth(cmd, lw);
         dyn_line_width_ = lw;
     }
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME
+    if (dyn_caps_.eds1) {
+        const VkCullModeFlags cm = cull_mode(ps->polygon.cull);
+        if (!dyn_valid_ || dyn_cull_ != cm) { pfn_cmd_set_cull_mode_(cmd, cm); dyn_cull_ = cm; }
+        const VkFrontFace ff = front_face(ps->polygon.front, current_origin_ == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);
+        if (!dyn_valid_ || dyn_front_ != ff) { pfn_cmd_set_front_face_(cmd, ff); dyn_front_ = ff; }
+        if (!dyn_valid_ || dyn_topo_ != live_vk_topo) { pfn_cmd_set_primitive_topology_(cmd, live_vk_topo); dyn_topo_ = live_vk_topo; }
+        if (key.has_depth) {
+            const VkBool32 dt = ps->depth_stencil.dt ? VK_TRUE : VK_FALSE;
+            const VkBool32 dw = (ps->depth_stencil.dw && !active_depth_read_only_) ? VK_TRUE : VK_FALSE;
+            const VkCompareOp df = compare_op(ps->depth_stencil.df);
+            const VkBool32 st = ps->depth_stencil.st ? VK_TRUE : VK_FALSE;
+            if (!dyn_depth_valid_ || dyn_dt_ != dt) { pfn_cmd_set_depth_test_enable_(cmd, dt); dyn_dt_ = dt; }
+            if (!dyn_depth_valid_ || dyn_dw_ != dw) { pfn_cmd_set_depth_write_enable_(cmd, dw); dyn_dw_ = dw; }
+            if (!dyn_depth_valid_ || dyn_df_ != df) { pfn_cmd_set_depth_compare_op_(cmd, df); dyn_df_ = df; }
+            if (!dyn_depth_valid_ || dyn_st_ != st) { pfn_cmd_set_stencil_test_enable_(cmd, st); dyn_st_ = st; }
+            const std::array<uint32_t, 4> sop_f = {
+                static_cast<uint32_t>(stencil_op(ps->depth_stencil.fail_f)),
+                static_cast<uint32_t>(stencil_op(ps->depth_stencil.zpass_f)),
+                static_cast<uint32_t>(stencil_op(ps->depth_stencil.zfail_f)),
+                static_cast<uint32_t>(compare_op(ps->depth_stencil.sf_f)),
+            };
+            const std::array<uint32_t, 4> sop_b = {
+                static_cast<uint32_t>(stencil_op(ps->depth_stencil.fail_b)),
+                static_cast<uint32_t>(stencil_op(ps->depth_stencil.zpass_b)),
+                static_cast<uint32_t>(stencil_op(ps->depth_stencil.zfail_b)),
+                static_cast<uint32_t>(compare_op(ps->depth_stencil.sf_b)),
+            };
+            if (!dyn_depth_valid_ || dyn_sop_f_ != sop_f) {
+                pfn_cmd_set_stencil_op_(cmd, VK_STENCIL_FACE_FRONT_BIT,
+                                        static_cast<VkStencilOp>(sop_f[0]), static_cast<VkStencilOp>(sop_f[1]),
+                                        static_cast<VkStencilOp>(sop_f[2]), static_cast<VkCompareOp>(sop_f[3]));
+                dyn_sop_f_ = sop_f;
+            }
+            if (!dyn_depth_valid_ || dyn_sop_b_ != sop_b) {
+                pfn_cmd_set_stencil_op_(cmd, VK_STENCIL_FACE_BACK_BIT,
+                                        static_cast<VkStencilOp>(sop_b[0]), static_cast<VkStencilOp>(sop_b[1]),
+                                        static_cast<VkStencilOp>(sop_b[2]), static_cast<VkCompareOp>(sop_b[3]));
+                dyn_sop_b_ = sop_b;
+            }
+            dyn_depth_valid_ = true;
+        } else {
+            dyn_depth_valid_ = false;
+        }
+    }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME
+    if (dyn_caps_.eds2) {
+        const VkBool32 rd = ps->rasterizer_discard ? VK_TRUE : VK_FALSE;
+        const VkBool32 dbe = live_offset_en ? VK_TRUE : VK_FALSE;
+        const bool list_topo =
+            live_vk_topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+            live_vk_topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+            live_vk_topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+            live_vk_topo == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+            live_vk_topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY ||
+            live_vk_topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        const VkBool32 pre = (ps->prim_restart_enable && !list_topo) ? VK_TRUE : VK_FALSE;
+        if (!dyn_valid_ || dyn_rast_discard_ != rd) { pfn_cmd_set_rasterizer_discard_enable_(cmd, rd); dyn_rast_discard_ = rd; }
+        if (!dyn_valid_ || dyn_depth_bias_en_ != dbe) { pfn_cmd_set_depth_bias_enable_(cmd, dbe); dyn_depth_bias_en_ = dbe; }
+        if (!dyn_valid_ || dyn_prim_restart_ != pre) { pfn_cmd_set_primitive_restart_enable_(cmd, pre); dyn_prim_restart_ = pre; }
+    }
+    if (dyn_caps_.eds2_logic_op) {
+        const VkLogicOp lo = logic_op(ps->color.logic_op);
+        if (!dyn_valid_ || dyn_logic_op_ != lo) { pfn_cmd_set_logic_op_(cmd, lo); dyn_logic_op_ = lo; }
+    }
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    if (dyn_caps_.eds3_depth_clamp) {
+        const VkBool32 dc = ps->depth_clamp_enable ? VK_TRUE : VK_FALSE;
+        if (!dyn_valid_ || dyn_depth_clamp_ != dc) { pfn_cmd_set_depth_clamp_enable_(cmd, dc); dyn_depth_clamp_ = dc; }
+    }
+    if (dyn_caps_.eds3_polygon_mode) {
+        const VkPolygonMode pm = polygon_mode(ps->polygon.mode);
+        if (!dyn_valid_ || dyn_poly_mode_ != pm) { pfn_cmd_set_polygon_mode_(cmd, pm); dyn_poly_mode_ = pm; }
+    }
+    if (dyn_caps_.eds3_alpha_to_coverage) {
+        const VkBool32 a2c = ps->multisample.a2c ? VK_TRUE : VK_FALSE;
+        if (!dyn_valid_ || dyn_a2c_ != a2c) { pfn_cmd_set_alpha_to_coverage_enable_(cmd, a2c); dyn_a2c_ = a2c; }
+    }
+    if (dyn_caps_.eds3_logic_op_enable) {
+        const VkBool32 loe = (ps->color.logic_op != NVN_LOGIC_OP_COPY) ? VK_TRUE : VK_FALSE;
+        if (!dyn_valid_ || dyn_logic_op_en_ != loe) { pfn_cmd_set_logic_op_enable_(cmd, loe); dyn_logic_op_en_ = loe; }
+    }
+    if (dyn_caps_.eds3_depth_clip_neg_one) {
+        const VkBool32 neg1 = live_depth_minus_one ? VK_TRUE : VK_FALSE;
+        if (!dyn_valid_ || dyn_depth_neg1_ != neg1) { pfn_cmd_set_depth_clip_neg_one_(cmd, neg1); dyn_depth_neg1_ = neg1; }
+    }
+    if (active_color_count_ > 0) {
+        const bool cnt_changed = !dyn_color_valid_ || dyn_color_cnt_ != active_color_count_;
+        if (dyn_caps_.eds3_color_blend_enable) {
+            std::array<VkBool32, 8> ben{};
+            for (uint32_t i = 0; i < active_color_count_; ++i)
+                ben[i] = ((ps->color.blend_en >> i) & 1u) && !(live_integer_targets & (3u << (i * 2))) ? VK_TRUE : VK_FALSE;
+            if (cnt_changed || std::memcmp(dyn_blend_en_.data(), ben.data(), active_color_count_ * sizeof(VkBool32)) != 0) {
+                pfn_cmd_set_color_blend_enable_(cmd, 0, active_color_count_, ben.data());
+                dyn_blend_en_ = ben;
+            }
+        }
+        if (dyn_caps_.eds3_color_blend_equation) {
+            std::array<VkColorBlendEquationEXT, 8> beq{};
+            for (uint32_t i = 0; i < active_color_count_; ++i) {
+                const auto &b = ps->blend[i];
+                beq[i].srcColorBlendFactor = blend_factor(b.src_rgb);
+                beq[i].dstColorBlendFactor = blend_factor(b.dst_rgb);
+                beq[i].colorBlendOp = blend_op(b.eq_rgb);
+                beq[i].srcAlphaBlendFactor = blend_factor(b.src_a);
+                beq[i].dstAlphaBlendFactor = blend_factor(b.dst_a);
+                beq[i].alphaBlendOp = blend_op(b.eq_a);
+            }
+            if (cnt_changed || std::memcmp(dyn_blend_eq_.data(), beq.data(), active_color_count_ * sizeof(VkColorBlendEquationEXT)) != 0) {
+                pfn_cmd_set_color_blend_equation_(cmd, 0, active_color_count_, beq.data());
+                dyn_blend_eq_ = beq;
+            }
+        }
+        if (dyn_caps_.eds3_color_write_mask) {
+            std::array<VkColorComponentFlags, 8> cmask{};
+            for (uint32_t i = 0; i < active_color_count_; ++i) {
+                uint32_t m = (ps->channels.mask >> (4 * i)) & 0xfu;
+                if (live_frag_out_map != 0) m &= (live_frag_out_map >> (4 * i)) & 0xfu;
+                cmask[i] =
+                    ((m & 1u) ? VK_COLOR_COMPONENT_R_BIT : 0u) |
+                    ((m & 2u) ? VK_COLOR_COMPONENT_G_BIT : 0u) |
+                    ((m & 4u) ? VK_COLOR_COMPONENT_B_BIT : 0u) |
+                    ((m & 8u) ? VK_COLOR_COMPONENT_A_BIT : 0u);
+            }
+            if (cnt_changed || std::memcmp(dyn_color_mask_.data(), cmask.data(), active_color_count_ * sizeof(VkColorComponentFlags)) != 0) {
+                pfn_cmd_set_color_write_mask_(cmd, 0, active_color_count_, cmask.data());
+                dyn_color_mask_ = cmask;
+            }
+        }
+        dyn_color_cnt_ = active_color_count_;
+        dyn_color_valid_ = true;
+    } else {
+        dyn_color_valid_ = false;
+    }
+#endif
     dyn_valid_ = true;
 
-    if (const char *err = bind_descriptors_for_layout(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, *prog.gfx_layout, prog))
-        return err;
     if (prog.fs && prog.fs->key == "090670f92da91812") {
         static int txt_dbg = 0;
         if (txt_dbg++ < 8) {
@@ -2527,6 +3814,86 @@ const char *VulkanNvnEngine::cb_prepare_draw(VkCommandBuffer cmd, uint32_t primi
                       << "," << (ps ? ps->vertex.attributes[0].stream : 0) << "," << (ps ? ps->vertex.streams[0].stride : 0) << ")\n";
         }
     }
+    if (linear_color_mask_) {
+        for (uint32_t i = 0; i < active_color_count_; ++i)
+            if (live_channels_mask & (0xfu << (4 * i)))
+                written_linear_colors_ |= linear_color_mask_ & (1u << i);
+    }
+    if (passdump_active_) {
+        std::cerr << "[PD] DRAW #" << stats_.draws
+                  << " vs=" << (prog.vs ? prog.vs->key : "-")
+                  << " fs=" << (prog.fs ? prog.fs->key : "-")
+                  << " prim=" << primitive
+                  << " rt=" << active_rt_extent_.width << "x" << active_rt_extent_.height
+                  << " nc=" << active_color_count_
+                  << " c0=0x" << std::hex << (active_color_count_ && active_color_[0] ? active_color_[0]->guest_address : 0)
+                  << "(f" << std::dec << (active_color_count_ ? int(active_color_formats_[0]) : 0) << ")"
+                  << " d=0x" << std::hex << (active_depth_ ? active_depth_->guest_address : 0)
+                  << "(f" << std::dec << int(active_depth_format_) << ")"
+                  << " dt=" << int(key.depth_stencil.dt) << " dw=" << int(key.depth_stencil.dw)
+                  << " df=" << int(key.depth_stencil.df) << " st=" << int(key.depth_stencil.st)
+                  << " sf=" << int(key.depth_stencil.sf_f) << "/" << int(key.depth_stencil.sf_b)
+                  << " sop=" << int(key.depth_stencil.fail_f) << "," << int(key.depth_stencil.zfail_f) << "," << int(key.depth_stencil.zpass_f)
+                  << " sref=" << ps->stencil_ref[0] << "/" << ps->stencil_compare_mask[0] << "/" << ps->stencil_write_mask[0]
+                  << " cull=" << int(key.polygon.cull) << " ff=" << int(key.polygon.front)
+                  << " po=" << int(key.polygon.offset_en) << "(" << ps->depth_bias_units << "," << ps->depth_bias_factor << "," << ps->depth_bias_clamp << ")"
+                  << " bl=0x" << std::hex << key.color.blend_en
+                  << " b0=(" << std::dec << key.blend[0].src_rgb << "," << key.blend[0].dst_rgb << "," << key.blend[0].eq_rgb
+                  << "|" << key.blend[0].src_a << "," << key.blend[0].dst_a << "," << key.blend[0].eq_a
+                  << "|adv=" << key.blend[0].adv << ")"
+                  << " cm=0x" << std::hex << key.channels.mask
+                  << " af=" << std::dec << int(ps->color.alpha_func) << "(" << ps->alpha_ref << ")"
+                  << " a2c=" << int(key.multisample.a2c)
+                  << " dm1=" << key.depth_minus_one << " dc=" << key.depth_clamp
+                  << " fb=0x" << std::hex << int(active_color_feedback_mask_) << "/d" << int(active_depth_feedback_)
+                  << " dro=" << int(active_depth_read_only_) << " cgen=0x" << int(active_color_general_mask_)
+                  << std::dec;
+        const auto pit = bound_tex_pool_ ? horizon_.texture_descriptors.find(bound_tex_pool_) : horizon_.texture_descriptors.end();
+        for (const auto &b : prog.gfx_layout->bindings) {
+            if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                b.type == VK_DESCRIPTOR_TYPE_SAMPLER)
+                continue;
+            const uint32_t stage = vk_stage_to_nvn(b.stages);
+            uint64_t th = 0;
+            if (b.kind == BindingKind::TextureBindless || b.kind == BindingKind::ImageBindless) {
+                if (b.slot >= 0 && b.slot < 16) {
+                    const auto &ub = bound_ubos_[stage][b.slot];
+                    if (ub.addr && b.byte_offset + 4 <= ub.size) {
+                        uint32_t v = 0;
+                        read_guest_ubo_bytes(ub.addr + b.byte_offset, &v, 4);
+                        th = v;
+                    }
+                }
+            } else if (b.kind == BindingKind::ImageSlot) {
+                if (b.slot >= 0 && b.slot < 16) th = bound_images_[stage][b.slot];
+            } else if (b.slot >= 0 && b.slot < 256) {
+                th = bound_textures_[stage][b.slot];
+            }
+            const uint32_t tid = static_cast<uint32_t>(th & 0xfffffu);
+            const uint32_t sid = static_cast<uint32_t>((th >> 20) & 0xfffu);
+            std::cerr << " T[b" << b.binding << ",s" << b.slot << ",k" << int(b.kind) << ",vt" << int(b.view_type)
+                      << "=id" << tid << "/s" << sid;
+            if (pit != horizon_.texture_descriptors.end()) {
+                if (const auto tit = pit->second.find(tid); tit != pit->second.end()) {
+                    const auto &d = tit->second.texture.state.description;
+                    const auto &v = tit->second.view;
+                    auto *ct = get_or_create_texture(tit->second.texture, false, nullptr);
+                    const bool snapped = ct && std::ranges::find(draw_feedback_sources_, ct) != draw_feedback_sources_.end();
+                    std::cerr << ":" << d.width << "x" << d.height << "x" << std::max(1u, d.depth)
+                              << ",nf0x" << std::hex << d.format << std::dec
+                              << ",nt" << d.target << ",vf" << int(v.set_format) << "/0x" << std::hex << v.format
+                              << ",vt" << int(v.set_target) << "/" << int(v.target)
+                              << ",vs" << int(v.set_swizzle)
+                              << ",a0x" << tit->second.texture.address << std::dec
+                              << (snapped ? ",SNAP" : "");
+                } else {
+                    std::cerr << ":MISS";
+                }
+            }
+            std::cerr << "]";
+        }
+        std::cerr << "\n";
+    }
     ++stats_.draws;
     return nullptr;
 }
@@ -2548,10 +3915,25 @@ const char *VulkanNvnEngine::cb_set_rt(VkCommandBuffer cmd, const p_set_rt *rt,
         out_w = std::max(1u, ct->width >> level);
         out_h = std::max(1u, ct->height >> level);
         VkFormat view_fmt = ct->vk_format;
+        bool block_attachment = false;
+        const auto &base_fmt = nvk::format(ct->nvn_format);
         if (has_v && v.set_format && v.format != 0) {
             const auto &f = nvk::format(v.format);
-            if (f.vk != VK_FORMAT_UNDEFINED) view_fmt = f.vk;
+            if (f.vk != VK_FORMAT_UNDEFINED) {
+                view_fmt = f.vk;
+                if (base_fmt.block_w > 1 && f.block_w == 1 && f.block_h == 1) {
+                    VkFormatProperties props{};
+                    vkGetPhysicalDeviceFormatProperties(gpu_, view_fmt, &props);
+                    if (!ct->block_attachment || base_fmt.bytes != f.bytes ||
+                        !(props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+                        return VK_NULL_HANDLE;
+                    block_attachment = true;
+                    out_w = (out_w + base_fmt.block_w - 1) / base_fmt.block_w;
+                    out_h = (out_h + base_fmt.block_h - 1) / base_fmt.block_h;
+                }
+            }
         }
+        if (base_fmt.block_w > 1 && !block_attachment) return VK_NULL_HANDLE;
         out_fmt = view_fmt;
         SubViewKey svk{};
         svk.base_level = level;
@@ -2562,6 +3944,7 @@ const char *VulkanNvnEngine::cb_set_rt(VkCommandBuffer cmd, const p_set_rt *rt,
         svk.format = view_fmt;
         svk.aspect = (ct->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? ct->aspect : VK_IMAGE_ASPECT_COLOR_BIT;
         svk.swizzle = kIdentitySwizzle;
+        svk.block_attachment = block_attachment;
         return get_or_create_subview(*ct, svk);
     };
 
@@ -2581,6 +3964,7 @@ const char *VulkanNvnEngine::cb_set_rt(VkCommandBuffer cmd, const p_set_rt *rt,
             uint32_t w = ct->width, h = ct->height;
             VkFormat fmt = ct->vk_format;
             const VkImageView v = make_rt_view(ct, rt->has_cview[i] != 0, rt->cview[i], w, h, fmt);
+            if (!v) return "Unsupported NVN color attachment view";
             new_color[new_color_count] = ct;
             new_color_views[new_color_count] = v;
             new_color_formats[new_color_count] = fmt;
@@ -2600,6 +3984,7 @@ const char *VulkanNvnEngine::cb_set_rt(VkCommandBuffer cmd, const p_set_rt *rt,
             uint32_t w = new_depth->width, h = new_depth->height;
             VkFormat dfmt = new_depth->vk_format;
             new_depth_view = make_rt_view(new_depth, rt->has_dview != 0, rt->dview, w, h, dfmt);
+            if (!new_depth_view) return "Unsupported NVN depth attachment view";
             new_depth_format = dfmt;
             new_depth->uploaded = true;
             if (!extent_set) {
@@ -2635,14 +4020,192 @@ const char *VulkanNvnEngine::cb_set_rt(VkCommandBuffer cmd, const p_set_rt *rt,
     active_color_views_ = new_color_views;
     active_color_formats_ = new_color_formats;
     active_color_count_ = new_color_count;
+    linear_color_mask_ = 0;
+    for (uint32_t i = 0; i < active_color_count_; ++i)
+        if (active_color_[i]->linear_pitch) linear_color_mask_ |= 1u << i;
     active_depth_ = new_depth;
     active_depth_view_ = new_depth_view;
     active_depth_format_ = new_depth_format;
     active_depth_read_only_ = false;
+    active_depth_feedback_ = false;
     active_color_general_mask_ = 0;
+    active_color_feedback_mask_ = 0;
     active_rt_samples_ = new_samples;
     active_rt_extent_ = new_extent;
+    // Pipeline compatibility only needs attachment formats and sample counts.
+    active_pipeline_pass_ = {};
+    active_pipeline_pass_.color_count = new_color_count;
+    active_pipeline_pass_.color_formats = new_color_formats;
+    active_pipeline_pass_.depth_format = new_depth_format;
+    active_pipeline_pass_.samples = new_samples;
+    active_pipeline_pass_hash_ = RenderPassKeyHash{}(active_pipeline_pass_);
+    if (passdump_active_) {
+        std::cerr << "[PD] SET_RT nc=" << new_color_count << " ext=" << new_extent.width << "x" << new_extent.height;
+        for (uint32_t i = 0; i < new_color_count; ++i)
+            std::cerr << " c" << i << "=0x" << std::hex << new_color[i]->guest_address << "(f" << std::dec << int(new_color_formats[i]) << ")";
+        if (new_depth)
+            std::cerr << " d=0x" << std::hex << new_depth->guest_address << "(f" << std::dec << int(new_depth_format) << ")";
+        std::cerr << "\n";
+    }
     return nullptr;
+}
+
+void VulkanNvnEngine::draw_partial_clear(VkCommandBuffer cmd, const VkRect2D &rect,
+                                         int32_t color_index, uint8_t color_mask, const float rgba[4],
+                                         bool write_depth, float depth,
+                                         bool write_stencil, uint8_t stencil_ref, uint8_t stencil_mask) {
+    if (!clear_pipe_layout_) {
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        pcr.offset = 0;
+        pcr.size = sizeof(ClearPushConstants);
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+        vk_check(vkCreatePipelineLayout(device_, &plci, nullptr, &clear_pipe_layout_), "create clear pipe layout", &device_lost_);
+    }
+    if (!clear_vs_module_) {
+        const auto spv = build_clear_vs_spirv();
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = spv.size() * sizeof(uint32_t);
+        smci.pCode = spv.data();
+        vk_check(vkCreateShaderModule(device_, &smci, nullptr, &clear_vs_module_), "create clear VS", &device_lost_);
+    }
+    const bool write_color = (color_index >= 0 && static_cast<uint32_t>(color_index) < active_color_count_ && (color_mask & 0xfu) != 0);
+    if (write_color && !clear_fs_modules_[color_index]) {
+        const auto spv = build_clear_fs_spirv(static_cast<uint32_t>(color_index));
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = spv.size() * sizeof(uint32_t);
+        smci.pCode = spv.data();
+        vk_check(vkCreateShaderModule(device_, &smci, nullptr, &clear_fs_modules_[color_index]), "create clear FS", &device_lost_);
+    }
+
+    ClearPipeKey ckey{};
+    ckey.render_pass_hash = active_pipeline_pass_hash_;
+    ckey.color_count = active_color_count_;
+    ckey.samples = active_rt_samples_ ? active_rt_samples_ : 1u;
+    ckey.has_depth = active_depth_ ? 1u : 0u;
+    ckey.color_index = write_color ? static_cast<uint8_t>(color_index) : 0u;
+    ckey.color_mask = write_color ? static_cast<uint8_t>(color_mask & 0xfu) : 0u;
+    ckey.write_depth = write_depth ? 1u : 0u;
+    ckey.write_stencil = write_stencil ? 1u : 0u;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (const auto it = clear_pipelines_.find(ckey); it != clear_pipelines_.end()) {
+        pipe = it->second;
+    } else {
+        std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+        uint32_t stage_cnt = 0;
+        stages[stage_cnt].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[stage_cnt].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[stage_cnt].module = clear_vs_module_;
+        stages[stage_cnt].pName = "main";
+        ++stage_cnt;
+        if (write_color) {
+            stages[stage_cnt].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[stage_cnt].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[stage_cnt].module = clear_fs_modules_[color_index];
+            stages[stage_cnt].pName = "main";
+            ++stage_cnt;
+        }
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = sample_count(ckey.samples);
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        if (ckey.has_depth) {
+            ds.depthTestEnable = write_depth ? VK_TRUE : VK_FALSE;
+            ds.depthWriteEnable = write_depth ? VK_TRUE : VK_FALSE;
+            ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+            ds.stencilTestEnable = write_stencil ? VK_TRUE : VK_FALSE;
+            if (write_stencil) {
+                VkStencilOpState st{};
+                st.failOp = VK_STENCIL_OP_REPLACE;
+                st.passOp = VK_STENCIL_OP_REPLACE;
+                st.depthFailOp = VK_STENCIL_OP_REPLACE;
+                st.compareOp = VK_COMPARE_OP_ALWAYS;
+                st.compareMask = 0xffu;
+                st.writeMask = 0xffu;
+                st.reference = 0u;
+                ds.front = ds.back = st;
+            }
+        }
+        std::array<VkPipelineColorBlendAttachmentState, 8> blends{};
+        for (uint32_t i = 0; i < active_color_count_; ++i) {
+            blends[i].colorWriteMask = (write_color && static_cast<int32_t>(i) == color_index)
+                ? static_cast<VkColorComponentFlags>(color_mask & 0xfu) : 0u;
+        }
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = active_color_count_;
+        cb.pAttachments = active_color_count_ ? blends.data() : nullptr;
+        constexpr VkDynamicState dyn_states[] = {
+            VK_DYNAMIC_STATE_VIEWPORT,
+            VK_DYNAMIC_STATE_SCISSOR,
+            VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+            VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+        };
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dyn.dynamicStateCount = static_cast<uint32_t>(std::size(dyn_states));
+        dyn.pDynamicStates = dyn_states;
+
+        VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pci.stageCount = stage_cnt;
+        pci.pStages = stages.data();
+        pci.pVertexInputState = &vi;
+        pci.pInputAssemblyState = &ia;
+        pci.pViewportState = &vp;
+        pci.pRasterizationState = &rs;
+        pci.pMultisampleState = &ms;
+        pci.pDepthStencilState = ckey.has_depth ? &ds : nullptr;
+        pci.pColorBlendState = &cb;
+        pci.pDynamicState = &dyn;
+        pci.layout = clear_pipe_layout_;
+        pci.renderPass = get_or_create_render_pass(active_pipeline_pass_);
+        vk_check(vkCreateGraphicsPipelines(device_, shader_lib_.pipeline_cache(), 1, &pci, nullptr, &pipe),
+                 "create partial clear pipeline", &device_lost_);
+        clear_pipelines_.emplace(ckey, pipe);
+    }
+
+    if (occ_active_ && active_slot_ && active_slot_->occ_pool) {
+        vkCmdEndQuery(cmd, active_slot_->occ_pool, occ_cur_query_);
+        occ_active_ = false;
+        occ_pending_queries_.push_back(occ_cur_query_);
+    }
+
+    ClearPushConstants pc{};
+    if (rgba) std::memcpy(pc.rgba, rgba, sizeof pc.rgba);
+    pc.depth = depth;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdPushConstants(cmd, clear_pipe_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                       0, sizeof pc, &pc);
+    VkViewport full_vp{0.0f, 0.0f,
+                       static_cast<float>(active_rt_extent_.width),
+                       static_cast<float>(active_rt_extent_.height), 0.0f, 1.0f};
+    vkCmdSetViewport(cmd, 0, 1, &full_vp);
+    vkCmdSetScissor(cmd, 0, 1, &rect);
+    if (write_stencil) {
+        vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_mask);
+        vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, stencil_ref);
+    }
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+
+    last_bound_pipe_ = VK_NULL_HANDLE;
+    last_bound_gfx_dset_ = VK_NULL_HANDLE;
+    last_bound_gfx_layout_ = VK_NULL_HANDLE;
+    dyn_valid_ = false;
+    dyn_depth_valid_ = false;
+    dyn_color_valid_ = false;
+    apply_viewport_and_scissor(cmd);
+    dyn_vp_dirty_ = false;
 }
 
 const char *VulkanNvnEngine::cb_clear_color(VkCommandBuffer cmd, const p_clear_color *clear) {
@@ -2665,8 +4228,20 @@ const char *VulkanNvnEngine::cb_clear_color(VkCommandBuffer cmd, const p_clear_c
     const int32_t ry1 = std::clamp<int32_t>(rect.rect.offset.y + static_cast<int32_t>(rect.rect.extent.height), ry0, static_cast<int32_t>(active_rt_extent_.height));
     rect.rect = {{rx0, ry0}, {static_cast<uint32_t>(rx1 - rx0), static_cast<uint32_t>(ry1 - ry0)}};
     rect.layerCount = 1;
-    if ((clear->mask & 0xf) == 0 || rect.rect.extent.width == 0 || rect.rect.extent.height == 0) return nullptr;
-    vkCmdClearAttachments(cmd, 1, &att, 1, &rect);
+    const uint8_t mask4 = static_cast<uint8_t>(clear->mask & 0xfu);
+    if (mask4 == 0 || rect.rect.extent.width == 0 || rect.rect.extent.height == 0) return nullptr;
+    if (passdump_active_) {
+        std::cerr << "[PD] CLEAR_COLOR idx=" << clear->index << " mask=0x" << std::hex << clear->mask << std::dec
+                  << " rgba=(" << clear->rgba[0] << "," << clear->rgba[1] << "," << clear->rgba[2] << "," << clear->rgba[3] << ")"
+                  << " rect=(" << rect.rect.offset.x << "," << rect.rect.offset.y << "," << rect.rect.extent.width << "x" << rect.rect.extent.height << ")\n";
+    }
+    if (mask4 == 0xfu) {
+        vkCmdClearAttachments(cmd, 1, &att, 1, &rect);
+    } else {
+        draw_partial_clear(cmd, rect.rect, clear->index, mask4, clear->rgba, false, 0.0f, false, 0, 0);
+    }
+    written_linear_colors_ |= linear_color_mask_ & (1u << clear->index);
+    ++feedback_epoch_;
     return nullptr;
 }
 
@@ -2677,13 +4252,10 @@ const char *VulkanNvnEngine::cb_clear_ds(VkCommandBuffer cmd, const p_clear_ds *
         active_depth_read_only_ = false;
     }
     if (const char *err = ensure_render_pass(cmd)) return err;
-    VkImageAspectFlags aspect = 0;
-    if (clear->depth_mask && (active_depth_->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (clear->stencil_mask && (active_depth_->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
-    if (!aspect) return nullptr;
-    VkClearAttachment att{};
-    att.aspectMask = aspect;
-    att.clearValue.depthStencil = {clear->depth, static_cast<uint32_t>(clear->stencil)};
+    const bool clear_d = clear->depth_mask != 0 && (active_depth_->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const uint8_t smask = static_cast<uint8_t>(clear->stencil_mask & 0xffu);
+    const bool clear_s = smask != 0 && (active_depth_->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    if (!clear_d && !clear_s) return nullptr;
     VkClearRect rect{};
     rect.rect = scissor_custom_ ? scissor_ : VkRect2D{{0, 0}, active_rt_extent_};
     if (scissor_custom_ && current_origin_ == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT) {
@@ -2697,7 +4269,21 @@ const char *VulkanNvnEngine::cb_clear_ds(VkCommandBuffer cmd, const p_clear_ds *
     rect.rect = {{rx0, ry0}, {static_cast<uint32_t>(rx1 - rx0), static_cast<uint32_t>(ry1 - ry0)}};
     rect.layerCount = 1;
     if (rect.rect.extent.width == 0 || rect.rect.extent.height == 0) return nullptr;
-    vkCmdClearAttachments(cmd, 1, &att, 1, &rect);
+    if (passdump_active_) {
+        std::cerr << "[PD] CLEAR_DS d=" << clear->depth << "(m=" << clear->depth_mask << ") s=" << clear->stencil
+                  << "(m=0x" << std::hex << clear->stencil_mask << std::dec << ")"
+                  << " rect=(" << rect.rect.offset.x << "," << rect.rect.offset.y << "," << rect.rect.extent.width << "x" << rect.rect.extent.height << ")\n";
+    }
+    if (!clear_s || smask == 0xffu) {
+        VkClearAttachment att{};
+        att.aspectMask = (clear_d ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) | (clear_s ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+        att.clearValue.depthStencil = {clear->depth, static_cast<uint32_t>(clear->stencil)};
+        vkCmdClearAttachments(cmd, 1, &att, 1, &rect);
+    } else {
+        draw_partial_clear(cmd, rect.rect, -1, 0, nullptr, clear_d, clear->depth,
+                           true, static_cast<uint8_t>(clear->stencil & 0xffu), smask);
+    }
+    ++feedback_epoch_;
     return nullptr;
 }
 
@@ -2761,6 +4347,7 @@ const char *VulkanNvnEngine::cb_copy_b2b(VkCommandBuffer cmd, uint64_t src_addr,
     resolve_guest_buffer(src_addr, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &src);
     resolve_guest_buffer(dst_addr, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &dst);
     if (!src.buffer || !dst.buffer || size > src.available || size > dst.available) return nullptr;
+    invalidate_known_counters(dst_addr, size);
     VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     pre.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2815,6 +4402,7 @@ const char *VulkanNvnEngine::cb_copy_b2t(VkCommandBuffer cmd, const p_copy_b2t *
                           is_3d ? static_cast<uint32_t>(std::max(1, cp->r.depth)) : 1u};
     vkCmdCopyBufferToImage(cmd, src.buffer, ct->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     ct->uploaded = true;
+    ++feedback_epoch_;
     return nullptr;
 }
 
@@ -2876,6 +4464,13 @@ const char *VulkanNvnEngine::cb_copy_t2t(VkCommandBuffer cmd, const p_copy_t2t *
     const uint32_t layer_cnt = (s3d || d3d) ? 1u : std::min<uint32_t>(static_cast<uint32_t>(std::max(1, cp->sr.depth)),
                                                                        std::min(src->layers - sl_base, dst->layers - dl_base));
     const bool mirror_y = (cp->flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) != 0;
+    if (passdump_active_) {
+        std::cerr << "[PD] COPY_T2T src=0x" << std::hex << src->guest_address << "(f" << std::dec << int(src->vk_format)
+                  << ") dst=0x" << std::hex << dst->guest_address << "(f" << std::dec << int(dst->vk_format)
+                  << ") sr=(" << cp->sr.xoffset << "," << cp->sr.yoffset << "," << cp->sr.width << "x" << cp->sr.height
+                  << ") dr=(" << cp->dr.xoffset << "," << cp->dr.yoffset << "," << cp->dr.width << "x" << cp->dr.height
+                  << ") fl=0x" << std::hex << cp->flags << std::dec << "\n";
+    }
     if (cp->flags & DM_COPY_RESOLVE) {
         VkImageResolve r{};
         r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, smip, sl_base, layer_cnt};
@@ -2917,6 +4512,7 @@ const char *VulkanNvnEngine::cb_copy_t2t(VkCommandBuffer cmd, const p_copy_t2t *
                        dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, flt);
     }
     dst->uploaded = true;
+    ++feedback_epoch_;
     return nullptr;
 }
 
@@ -2924,6 +4520,7 @@ const char *VulkanNvnEngine::cb_clear_buf(VkCommandBuffer cmd, const p_clear_buf
     if (!cb->size) return nullptr;
     flush_pending_ub_updates(cmd);
     end_render_pass(cmd);
+    invalidate_known_counters(cb->addr, cb->size);
     const uint64_t fill_sz = cb->size & ~uint64_t(3);
     if (fill_sz) {
         const uint64_t backing = horizon_.virtual_memory.contiguous_backing(cb->addr, fill_sz);
@@ -2973,8 +4570,13 @@ const char *VulkanNvnEngine::cb_clear_tex(VkCommandBuffer cmd, const p_clear_tex
     const uint32_t lay_cnt = (ct_rec->has_view && ct_rec->view.set_layers && ct_rec->view.nlayers)
         ? std::min<uint32_t>(ct_rec->view.nlayers, ct->layers - base_lay) : (ct->layers - base_lay);
     VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, base_lvl, lvl_cnt, base_lay, lay_cnt};
+    if (passdump_active_) {
+        std::cerr << "[PD] CLEAR_TEX dst=0x" << std::hex << ct->guest_address << "(f" << std::dec << int(ct->vk_format)
+                  << ") lvl=" << base_lvl << "+" << lvl_cnt << " lay=" << base_lay << "+" << lay_cnt << "\n";
+    }
     vkCmdClearColorImage(cmd, ct->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &val, 1, &range);
     ct->uploaded = true;
+    ++feedback_epoch_;
     return nullptr;
 }
 
@@ -2982,7 +4584,26 @@ const char *VulkanNvnEngine::cb_dispatch(VkCommandBuffer cmd, const p_dispatch *
     flush_pending_ub_updates(cmd);
     end_render_pass(cmd);
     const auto it = programs_.find(bound_cs_program_);
-    if (it == programs_.end() || !it->second.compute_pipeline || !it->second.cs_layout) return nullptr;
+    if (it == programs_.end() || !it->second.cs || !it->second.cs_layout) return nullptr;
+    auto &cs_prog = it->second;
+    if (!cs_prog.compute_pipeline) {
+        const VkShaderModule cs_mod = cs_prog.cs->module;
+        if (const auto cit = compute_pipelines_.find(cs_mod); cit != compute_pipelines_.end()) {
+            cs_prog.compute_pipeline = cit->second;
+        } else if (const auto pit = pending_compute_pipelines_.find(cs_mod); pit != pending_compute_pipelines_.end()) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto res = pit->second.get();
+            stats_.async_pipeline_wait_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            pending_compute_pipelines_.erase(pit);
+            if (res.pipeline) {
+                compute_pipelines_.emplace(cs_mod, res.pipeline);
+                cs_prog.compute_pipeline = res.pipeline;
+                record_pipeline_creation(res.elapsed, res.feedback);
+            }
+        }
+    }
+    if (!cs_prog.compute_pipeline) return nullptr;
     pc_nvn_buffer ind_args{};
     dispatch_ind_buf_ = VK_NULL_HANDLE;
     dispatch_ind_off_ = 0;
@@ -3000,12 +4621,17 @@ const char *VulkanNvnEngine::cb_dispatch(VkCommandBuffer cmd, const p_dispatch *
             dp->z > 0 ? static_cast<uint32_t>(dp->z) : 0u,
         };
     }
-    prepare_textures_for_layout(cmd, *it->second.cs_layout, false);
+    prepare_textures_for_layout(cmd, *it->second.cs_layout, nullptr);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, it->second.compute_pipeline);
     const char *berr = bind_descriptors_for_layout(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, *it->second.cs_layout, it->second);
     dispatch_ind_buf_ = VK_NULL_HANDLE;
     dispatch_ind_off_ = 0;
     if (berr) return berr;
+    if (passdump_active_) {
+        std::cerr << "[PD] DISPATCH cs=" << (it->second.cs ? it->second.cs->key : "-")
+                  << " dim=(" << dispatch_dim_[0] << "," << dispatch_dim_[1] << "," << dispatch_dim_[2] << ")"
+                  << " ind=" << (dp->ind ? 1 : 0) << "\n";
+    }
     if (dp->ind) {
         if (ind_args.buffer && ind_args.available >= 12) vkCmdDispatchIndirect(cmd, ind_args.buffer, ind_args.offset);
     } else if (dp->x > 0 && dp->y > 0 && dp->z > 0) {
@@ -3021,16 +4647,95 @@ const char *VulkanNvnEngine::cb_dispatch(VkCommandBuffer cmd, const p_dispatch *
                          VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                          0, 1, &csmb, 0, nullptr, 0, nullptr);
     ++stats_.dispatches;
+    ++feedback_epoch_;
     return nullptr;
 }
 
-const char *VulkanNvnEngine::cb_barrier(VkCommandBuffer cmd, int32_t) {
+const char *VulkanNvnEngine::cb_barrier(VkCommandBuffer cmd, int32_t bits) {
+    if (passdump_active_)
+        std::cerr << "[PD] BARRIER bits=0x" << std::hex << bits << std::dec << "\n";
+    const uint32_t ubits = static_cast<uint32_t>(bits);
+    // Pure primitive ordering / texture-descriptor / ZCull invalidation flags are
+    // implicitly satisfied by Vulkan's submission ordering and CPU descriptor resolution.
+    constexpr uint32_t kNoOpMask =
+        NVN_BARRIER_ORDER_PRIMITIVES_BIT |
+        NVN_BARRIER_INVALIDATE_TEXTURE_DESCRIPTOR_BIT |
+        NVN_BARRIER_INVALIDATE_ZCULL_BIT;
+    if (ubits != 0 && (ubits & ~kNoOpMask) == 0)
+        return nullptr;
+
     end_render_pass(cmd);
+    ++feedback_epoch_;
+
+    VkPipelineStageFlags src_stage = 0, dst_stage = 0;
+    VkAccessFlags src_access = 0, dst_access = 0;
+    if (ubits == 0 || (ubits & ~0xffu) != 0) {
+        src_stage = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                    VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dst_stage = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        src_access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                     VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        dst_access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                     VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                     VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    } else {
+        if (ubits & (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT)) {
+            src_stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_SHADER_WRITE_BIT;
+            dst_stage |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            dst_access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        }
+        if (ubits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT) {
+            src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_access |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            dst_stage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+            dst_access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                          VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+        }
+        if (ubits & NVN_BARRIER_INVALIDATE_TEXTURE_BIT) {
+            src_stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            dst_stage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+            dst_access |= VK_ACCESS_SHADER_READ_BIT;
+        }
+        if (ubits & NVN_BARRIER_INVALIDATE_SHADER_BIT) {
+            src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_access |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            dst_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
+                         VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+            dst_access |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                          VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                          VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        }
+    }
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    mb.srcAccessMask = src_access;
+    mb.dstAccessMask = dst_access;
+    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &mb, 0, nullptr, 0, nullptr);
     return nullptr;
 }
 
@@ -3069,14 +4774,61 @@ const char *VulkanNvnEngine::cb_signal_event(VkCommandBuffer cmd, uint64_t addr,
     return nullptr;
 }
 
+bool VulkanNvnEngine::is_device_local_addr(uint64_t addr) const {
+    if (!addr) return false;
+    const uint64_t backing = horizon_.virtual_memory.contiguous_backing(addr, 1);
+    const uint64_t phys = backing ? backing : addr;
+    const auto next = pools_by_storage_.upper_bound(phys);
+    if (next == pools_by_storage_.begin()) return false;
+    const auto &pool = std::prev(next)->second;
+    return phys >= pool.storage_addr && phys < pool.storage_addr + pool.size && pool.device_local;
+}
+
+void VulkanNvnEngine::write_counter_host(uint64_t addr, uint64_t counter, uint64_t timestamp) {
+    if (!addr) return;
+    const NVNcounterData cd{counter, timestamp};
+    const uint64_t backing = horizon_.virtual_memory.contiguous_backing(addr, sizeof cd);
+    const uint64_t phys = backing ? backing : addr;
+    if (auto bytes = horizon_.arena.writable(phys, sizeof cd); bytes.size() == sizeof cd)
+        std::memcpy(bytes.data(), &cd, sizeof cd);
+    const auto next = pools_by_storage_.upper_bound(phys);
+    if (next != pools_by_storage_.begin()) {
+        const auto &pool = std::prev(next)->second;
+        if (!pool.host_imported && !pool.device_local && pool.gpu.mapped &&
+            phys >= pool.storage_addr && phys - pool.storage_addr + sizeof cd <= pool.size) {
+            std::memcpy(static_cast<uint8_t *>(pool.gpu.mapped) + (phys - pool.storage_addr), &cd, sizeof cd);
+        }
+    }
+}
+
+void VulkanNvnEngine::poll_completed_fences() {
+    std::array<FrameSlot *, FramesInFlight> pending{};
+    size_t n = 0;
+    for (auto &s : frames_) {
+        if (s.fence_ticket > completed_ticket_ && s.fence) pending[n++] = &s;
+    }
+    if (!n) return;
+    std::sort(pending.begin(), pending.begin() + n,
+              [](const FrameSlot *a, const FrameSlot *b) { return a->fence_ticket < b->fence_ticket; });
+    uint64_t highest = completed_ticket_;
+    for (size_t i = 0; i < n; ++i) {
+        if (vkGetFenceStatus(device_, pending[i]->fence) == VK_SUCCESS)
+            highest = pending[i]->fence_ticket;
+        else
+            break;
+    }
+    if (highest > completed_ticket_) complete_through(highest);
+}
+
 const char *VulkanNvnEngine::cb_reset_counter(VkCommandBuffer cmd, uint64_t type) {
     if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
-        occ_enabled_ = true;
         if (occ_active_ && active_slot_ && active_slot_->occ_pool) {
             vkCmdEndQuery(cmd, active_slot_->occ_pool, occ_cur_query_);
             occ_active_ = false;
         }
         occ_pending_queries_.clear();
+        ++occ_span_cursor_;
+        occ_needed_ = (occ_span_cursor_ < occ_span_needed_.size()) ? occ_span_needed_[occ_span_cursor_] : false;
     }
     return nullptr;
 }
@@ -3085,35 +4837,27 @@ const char *VulkanNvnEngine::cb_report_counter(VkCommandBuffer cmd, uint64_t typ
     const uint64_t ts = host_cntvct();
     if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED && cmd && active_slot_ && active_slot_->occ_pool) {
         ++acc_occ_reports_;
-        occ_enabled_ = true;
-        end_render_pass(cmd); // closes any active occlusion query and appends to occ_pending_queries_
-        pc_nvn_buffer dst{};
-        resolve_guest_buffer(addr, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &dst);
-        if (dst.buffer && dst.available >= sizeof(NVNcounterData) && (dst.offset % 4 == 0)) {
-            if (!occ_pending_queries_.empty()) {
-                const uint32_t q = occ_pending_queries_.back();
-                vkCmdCopyQueryPoolResults(cmd, active_slot_->occ_pool, q, 1, dst.buffer, dst.offset,
-                                          sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-                occ_pending_queries_.clear();
-            } else {
-                const uint64_t zero = 0;
-                vkCmdUpdateBuffer(cmd, dst.buffer, dst.offset, sizeof(uint64_t), &zero);
-            }
-            vkCmdUpdateBuffer(cmd, dst.buffer, dst.offset + sizeof(uint64_t), sizeof(uint64_t), &ts);
-            VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            post.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
-                                 0, 1, &post, 0, nullptr, 0, nullptr);
-            return nullptr;
+        if (occ_active_) {
+            vkCmdEndQuery(cmd, active_slot_->occ_pool, occ_cur_query_);
+            occ_active_ = false;
+            occ_pending_queries_.push_back(occ_cur_query_);
         }
+        ++occ_span_cursor_;
+        occ_needed_ = (occ_span_cursor_ < occ_span_needed_.size()) ? occ_span_needed_[occ_span_cursor_] : false;
+        if (!occ_pending_queries_.empty() || inflight_counters_.contains(addr)) {
+            active_slot_->occ_reports.push_back({addr, ts, occ_pending_queries_});
+            ++inflight_counters_[addr];
+        } else {
+            known_counters_[addr] = 0ull;
+            write_counter_host(addr, 0ull, ts);
+        }
+        return nullptr;
     }
     // Timestamp reports (0 and 0x10) write counter=0; other counters write 1.
     const uint64_t counter = (type == 0 || type == 0x10) ? 0ull : 1ull;
     const NVNcounterData cd{counter, ts};
-    if (cmd) {
+    if (!inflight_counters_.contains(addr)) known_counters_[addr] = counter;
+    if (cmd && is_device_local_addr(addr)) {
         pc_nvn_buffer dst{};
         resolve_guest_buffer(addr, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &dst);
         if (dst.buffer && dst.available >= sizeof(cd) && (dst.offset % 4 == 0)) {
@@ -3121,17 +4865,15 @@ const char *VulkanNvnEngine::cb_report_counter(VkCommandBuffer cmd, uint64_t typ
             vkCmdUpdateBuffer(cmd, dst.buffer, dst.offset, sizeof(cd), &cd);
             VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            post.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+            post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                                  0, 1, &post, 0, nullptr, 0, nullptr);
             return nullptr;
         }
     }
-    const uint64_t backing = horizon_.virtual_memory.contiguous_backing(addr, sizeof(NVNcounterData));
-    if (!backing) return nullptr;
-    auto bytes = horizon_.arena.writable(backing, sizeof(NVNcounterData));
-    if (bytes.size() != sizeof(NVNcounterData)) return nullptr;
-    std::memcpy(bytes.data(), &cd, sizeof cd);
+    write_counter_host(addr, counter, ts);
     return nullptr;
 }
 
@@ -3158,6 +4900,7 @@ const char *VulkanNvnEngine::cb_draw_tex(VkCommandBuffer cmd, const p_draw_tex *
     vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
     dst->uploaded = true;
+    ++feedback_epoch_;
     ++stats_.draws;
     return nullptr;
 }
@@ -3169,6 +4912,75 @@ uint32_t VulkanNvnEngine::cb_read_u32(uint64_t addr) {
     uint32_t v = 0;
     std::memcpy(&v, bytes.data(), 4);
     return v;
+}
+
+void VulkanNvnEngine::invalidate_known_counters(uint64_t addr, uint64_t size) {
+    if (!size || known_counters_.empty()) return;
+    const uint64_t end = addr + size;
+    for (auto it = known_counters_.begin(); it != known_counters_.end();) {
+        if (it->first < end && it->first + sizeof(NVNcounterData) > addr)
+            it = known_counters_.erase(it);
+        else
+            ++it;
+    }
+}
+
+void VulkanNvnEngine::poll_pending_pipelines() {
+    for (auto it = pending_pipelines_.begin(); it != pending_pipelines_.end();) {
+        if (it->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const auto res = it->second.get();
+            if (res.error) {
+                std::cerr << "[RED] Async graphics pipeline creation failed: " << res.error << "\n";
+            } else if (res.pipeline) {
+                last_graphics_pipeline_ = &*graphics_pipelines_.emplace(it->first, res.pipeline).first;
+                record_pipeline_creation(res.elapsed, res.feedback);
+            }
+            it = pending_pipelines_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = pending_compute_pipelines_.begin(); it != pending_compute_pipelines_.end();) {
+        if (it->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const auto res = it->second.get();
+            if (res.error) {
+                std::cerr << "[RED] Async compute pipeline creation failed: " << res.error << "\n";
+            } else if (res.pipeline) {
+                compute_pipelines_.emplace(it->first, res.pipeline);
+                record_pipeline_creation(res.elapsed, res.feedback);
+            }
+            it = pending_compute_pipelines_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+int VulkanNvnEngine::cb_eval_render_cond(int32_t mode, uint64_t addr) {
+    if (!addr) return 1;
+    // If either counter report is still in-flight on the GPU, render conservatively
+    // rather than culling geometry on stale or uninitialized memory.
+    if (inflight_counters_.contains(addr) || inflight_counters_.contains(addr + 16))
+        return 1;
+    auto read_counter = [&](uint64_t caddr, uint64_t &out) -> bool {
+        // For CPU-visible pools, always read guest memory after completion so CPU/ClearBuffer
+        // overwrites remain visible (matches nvn_mtl.m). For CPU_NO_ACCESS device-local pools,
+        // read from known_counters_ populated by GPU query completion.
+        if (is_device_local_addr(caddr)) {
+            if (const auto it = known_counters_.find(caddr); it != known_counters_.end()) {
+                out = it->second;
+                return true;
+            }
+            return false;
+        }
+        std::array<uint8_t, 8> bytes{};
+        if (!horizon_.virtual_memory.download(horizon_.arena, caddr, bytes)) return false;
+        std::memcpy(&out, bytes.data(), 8);
+        return true;
+    };
+    uint64_t x = 0, y = 0;
+    if (!read_counter(addr, x) || !read_counter(addr + 16, y)) return 1;
+    return (mode == 0) ? (x == y ? 1 : 0) : (x != y ? 1 : 0);
 }
 
 const char *VulkanNvnEngine::cb_prepare_indices(int32_t prim, int32_t itype, uint64_t ibuf, int32_t count, int32_t first,
@@ -3326,7 +5138,8 @@ uint64_t VulkanNvnEngine::submit_commands(uint64_t, uint32_t origin_mode, std::s
         }
         slot.ts_written = false;
     }
-    if (slot.fence_ticket > completed_ticket_) completed_ticket_ = slot.fence_ticket;
+    complete_through(slot.fence_ticket);
+    poll_completed_fences();
     vk_check(vkResetFences(device_, 1, &slot.fence), "reset frame slot fence", &device_lost_);
     vk_check(vkResetCommandBuffer(slot.cmd, 0), "reset frame command buffer", &device_lost_);
     vk_check(vkResetDescriptorPool(device_, slot.desc_pool, 0), "reset frame descriptor pool", &device_lost_);
@@ -3350,11 +5163,54 @@ uint64_t VulkanNvnEngine::submit_commands(uint64_t, uint32_t origin_mode, std::s
     ++submit_epoch_;
 
     active_slot_ = &slot;
+    ++feedback_epoch_;
     current_origin_ = origin_mode;
     in_render_pass_ = false;
     last_bound_pipe_ = VK_NULL_HANDLE;
+    last_bound_gfx_dset_ = VK_NULL_HANDLE;
+    last_bound_gfx_layout_ = VK_NULL_HANDLE;
+    prepared_tex_layout_ = nullptr;
     dyn_valid_ = false;
+    dyn_depth_valid_ = false;
+    dyn_color_valid_ = false;
     dyn_vp_dirty_ = true;
+
+    // Pre-scan stream for SAMPLES_PASSED occlusion spans so vkCmdBeginQuery(PRECISE_BIT)
+    // is only emitted during spans that actually end in an OP_REPORT_COUNTER(SAMPLES_PASSED).
+    occ_span_needed_.clear();
+    occ_span_cursor_ = 0;
+    {
+        std::vector<uint8_t> events; // 0 = reset, 1 = report
+        const uint8_t *p = stream.data();
+        size_t rem = stream.size();
+        while (rem >= sizeof(op_hdr)) {
+            op_hdr h{};
+            std::memcpy(&h, p, sizeof h);
+            if (h.size < sizeof h || h.size > rem || (h.size & 7u)) break;
+            if (h.op == OP_END) break;
+            const uint8_t *pay = p + sizeof h;
+            const size_t len = h.size - sizeof h;
+            if (h.op == OP_RESET_COUNTER && len >= 8) {
+                uint64_t type = 0;
+                std::memcpy(&type, pay, 8);
+                if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED) events.push_back(0);
+            } else if (h.op == OP_REPORT_COUNTER && len >= 16) {
+                uint64_t type = 0;
+                std::memcpy(&type, pay, 8);
+                if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED) events.push_back(1);
+            }
+            p += h.size;
+            rem -= h.size;
+        }
+        occ_span_needed_.assign(events.size() + 1, false);
+        bool report_ahead = false;
+        for (size_t i = events.size(); i-- > 0;) {
+            if (events[i] == 1) report_ahead = true;
+            else report_ahead = false;
+            occ_span_needed_[i] = report_ahead;
+        }
+    }
+    occ_needed_ = !occ_span_needed_.empty() && occ_span_needed_[0];
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -3362,8 +5218,10 @@ uint64_t VulkanNvnEngine::submit_commands(uint64_t, uint32_t origin_mode, std::s
     slot.occ_next = 0;
     occ_active_ = false;
     occ_pending_queries_.clear();
-    if (slot.occ_pool)
-        vkCmdResetQueryPool(slot.cmd, slot.occ_pool, 0, OccQueriesPerSlot);
+    if (slot.occ_pool && slot.occ_used > 0) {
+        vkCmdResetQueryPool(slot.cmd, slot.occ_pool, 0, slot.occ_used);
+        slot.occ_used = 0;
+    }
     if (slot.ts_pool) {
         vkCmdResetQueryPool(slot.cmd, slot.ts_pool, 0, 2);
         vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot.ts_pool, 0);
@@ -3405,6 +5263,28 @@ uint64_t VulkanNvnEngine::submit_commands(uint64_t, uint32_t origin_mode, std::s
     };
     rs.bind_ubo = [](void *c, VkCommandBuffer, int32_t st, int32_t idx, uint64_t a, uint64_t sz) -> const char * {
         auto &e = *static_cast<VulkanNvnEngine *>(c);
+        if (st & 0x10000) {
+            const int32_t real_st = st & 0xffff;
+            const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(sz, 32ull));
+            if (real_st < 0 || real_st >= 6 || !a || !count) return nullptr;
+            const size_t bytes = size_t(count) * sizeof(NVNbufferRange);
+            const auto src = e.horizon_.arena.readable_prefix(a, bytes);
+            if (src.size() != bytes) return nullptr;
+            bool changed = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const int32_t slot_i = idx + static_cast<int32_t>(i);
+                if (slot_i < 0 || slot_i >= 16) continue;
+                NVNbufferRange range{};
+                std::memcpy(&range, src.data() + size_t(i) * sizeof range, sizeof range);
+                auto &slot = e.bound_ubos_[real_st][slot_i];
+                if (slot.addr != range.address || slot.size != range.size) {
+                    slot = {range.address, range.size};
+                    changed = true;
+                }
+            }
+            if (changed) ++e.ubo_gen_[real_st];
+            return nullptr;
+        }
         if (st >= 0 && st < 6 && idx >= 0 && idx < 16) {
             auto &slot = e.bound_ubos_[st][idx];
             if (slot.addr != a || slot.size != sz) {
@@ -3416,6 +5296,28 @@ uint64_t VulkanNvnEngine::submit_commands(uint64_t, uint32_t origin_mode, std::s
     };
     rs.bind_ssbo = [](void *c, VkCommandBuffer, int32_t st, int32_t idx, uint64_t a, uint64_t sz) -> const char * {
         auto &e = *static_cast<VulkanNvnEngine *>(c);
+        if (st & 0x10000) {
+            const int32_t real_st = st & 0xffff;
+            const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(sz, 32ull));
+            if (real_st < 0 || real_st >= 6 || !a || !count) return nullptr;
+            const size_t bytes = size_t(count) * sizeof(NVNbufferRange);
+            const auto src = e.horizon_.arena.readable_prefix(a, bytes);
+            if (src.size() != bytes) return nullptr;
+            bool changed = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const int32_t slot_i = idx + static_cast<int32_t>(i);
+                if (slot_i < 0 || slot_i >= 16) continue;
+                NVNbufferRange range{};
+                std::memcpy(&range, src.data() + size_t(i) * sizeof range, sizeof range);
+                auto &slot = e.bound_ssbos_[real_st][slot_i];
+                if (slot.addr != range.address || slot.size != range.size) {
+                    slot = {range.address, range.size};
+                    changed = true;
+                }
+            }
+            if (changed) ++e.ssbo_gen_;
+            return nullptr;
+        }
         if (st >= 0 && st < 6 && idx >= 0 && idx < 16) {
             auto &slot = e.bound_ssbos_[st][idx];
             if (slot.addr != a || slot.size != sz) {
@@ -3505,11 +5407,15 @@ uint64_t VulkanNvnEngine::submit_commands(uint64_t, uint32_t origin_mode, std::s
     rs.read_u32 = [](void *c, uint64_t a) {
         return static_cast<VulkanNvnEngine *>(c)->cb_read_u32(a);
     };
+    rs.eval_render_cond = [](void *c, int32_t m, uint64_t a) {
+        return static_cast<VulkanNvnEngine *>(c)->cb_eval_render_cond(m, a);
+    };
 
     const auto t_rec0 = std::chrono::steady_clock::now();
     const char *replay_err = pc_nvn_replay(slot.cmd, stream.data(), stream.size(), active_rt_extent_, &rs);
     flush_pending_ub_updates(slot.cmd);
     end_render_pass(slot.cmd);
+    slot.occ_used = slot.occ_next;
     acc_rec_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_rec0).count();
     ++acc_submits_;
     if (slot.ts_pool) {
@@ -3551,12 +5457,63 @@ void VulkanNvnEngine::flush_queue(uint64_t) {
     // Submissions are already flushed to VkQueue asynchronously on SubmitCommands.
 }
 
+void VulkanNvnEngine::complete_through(uint64_t fence_ticket) {
+    if (fence_ticket <= completed_ticket_) return;
+
+    // A fence completes prior submissions on the same queue. Apply any staging
+    // copies and occlusion query reports in submission order so repeated writes
+    // leave the newest data in RAM and known_counters_.
+    std::array<FrameSlot *, FramesInFlight> completed{};
+    size_t count = 0;
+    for (auto &slot : frames_)
+        if (slot.fence_ticket && slot.fence_ticket <= fence_ticket &&
+            (!slot.linear_readbacks.empty() || !slot.occ_reports.empty()))
+            completed[count++] = &slot;
+    std::sort(completed.begin(), completed.begin() + count,
+              [](const FrameSlot *a, const FrameSlot *b) { return a->fence_ticket < b->fence_ticket; });
+    for (size_t i = 0; i < count; ++i) {
+        auto &slot = *completed[i];
+        auto &readbacks = slot.linear_readbacks;
+        for (const auto &copy : readbacks) {
+            const size_t bytes = size_t(copy.pitch) * (copy.rows - 1) + copy.row_bytes;
+            auto guest = horizon_.arena.writable(copy.address, bytes);
+            if (guest.size() != bytes) continue;
+            for (uint32_t y = 0; y < copy.rows; ++y)
+                std::memcpy(guest.data() + size_t(y) * copy.pitch,
+                            copy.pixels + size_t(y) * copy.row_bytes, copy.row_bytes);
+        }
+        readbacks.clear();
+        if (!slot.occ_reports.empty()) {
+            std::vector<uint64_t> qres;
+            if (slot.occ_pool && slot.occ_next > 0) {
+                qres.assign(slot.occ_next, 0ull);
+                vkGetQueryPoolResults(device_, slot.occ_pool, 0, slot.occ_next,
+                                      qres.size() * sizeof(uint64_t), qres.data(), sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            }
+            for (const auto &rep : slot.occ_reports) {
+                uint64_t sum = 0;
+                for (uint32_t q : rep.queries) {
+                    if (q < qres.size()) sum += qres[q];
+                }
+                known_counters_[rep.addr] = sum;
+                if (auto it = inflight_counters_.find(rep.addr); it != inflight_counters_.end()) {
+                    if (it->second <= 1) inflight_counters_.erase(it);
+                    else --it->second;
+                }
+                write_counter_host(rep.addr, sum, rep.timestamp);
+            }
+            slot.occ_reports.clear();
+        }
+    }
+    completed_ticket_ = fence_ticket;
+}
+
 void VulkanNvnEngine::finish_queue(uint64_t) {
     std::lock_guard lock(mutex_);
     if (!device_) return;
     vk_check(vkQueueWaitIdle(queue_), "vkQueueWaitIdle", &device_lost_);
-    for (const auto &slot : frames_)
-        if (slot.fence_ticket > completed_ticket_) completed_ticket_ = slot.fence_ticket;
+    complete_through(next_ticket_ - 1);
 }
 
 uint32_t VulkanNvnEngine::wait_fence(uint64_t fence_ticket, uint64_t timeout_ns) {
@@ -3567,7 +5524,7 @@ uint32_t VulkanNvnEngine::wait_fence(uint64_t fence_ticket, uint64_t timeout_ns)
         if (slot.fence_ticket == fence_ticket) {
             const VkResult res = vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, timeout_ns);
             if (res == VK_SUCCESS) {
-                if (fence_ticket > completed_ticket_) completed_ticket_ = fence_ticket;
+                complete_through(fence_ticket);
                 return NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED;
             }
             if (res == VK_TIMEOUT) return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
@@ -3581,6 +5538,19 @@ uint32_t VulkanNvnEngine::wait_fence(uint64_t fence_ticket, uint64_t timeout_ns)
 void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTexture &texture,
                                       int32_t interval, const NVNrectangle &crop) {
     std::lock_guard lock(mutex_);
+    if (config_.prewarm_frames) {
+        ++stats_.presents;
+        if (stats_.presents == config_.prewarm_frames) {
+            const bool saved = stats_.pipelines_compiled && vkQueueWaitIdle(queue_) == VK_SUCCESS &&
+                               shader_lib_.save_pipeline_cache(device_lost_);
+            std::cerr << "[PC Vulkan] pipeline prewarm " << (saved ? "complete" : "failed")
+                      << " (frames=" << stats_.presents << ", pipelines=" << stats_.pipelines_compiled
+                      << ", cache_hits=" << stats_.pipeline_cache_hits << '/' << stats_.pipeline_feedback
+                      << ", pipeline_ms=" << stats_.pipeline_create_ms << ")\n";
+            config_.prewarm_complete(saved);
+        }
+        return;
+    }
     auto *src = get_or_create_texture(texture, false, nullptr);
     const int32_t src_w = crop.width > 0 ? crop.width : static_cast<int32_t>(texture.state.description.width);
     const int32_t src_h = crop.height > 0 ? crop.height : static_cast<int32_t>(texture.state.description.height);
@@ -3608,11 +5578,15 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
             (fb_w != swapchain_extent_.width || fb_h != swapchain_extent_.height)) {
             recreate_swapchain(fb_w, fb_h);
         }
+        auto &slot = frames_[current_frame_];
         uint32_t img_idx = 0;
-        const VkResult acq = vkAcquireNextImageKHR(device_, swapchain_, 100'000'000, acquire_sem_, VK_NULL_HANDLE, &img_idx);
-        if (acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) {
-            auto &slot = frames_[current_frame_];
+        VkResult acq = VK_NOT_READY;
+        if (fb_w && fb_h) {
             vk_check(vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, UINT64_MAX), "wait present slot");
+            complete_through(slot.fence_ticket);
+            acq = vkAcquireNextImageKHR(device_, swapchain_, 100'000'000, slot.acquire_sem, VK_NULL_HANDLE, &img_idx);
+        }
+        if (acq == VK_SUCCESS || acq == VK_SUBOPTIMAL_KHR) {
             vk_check(vkResetFences(device_, 1, &slot.fence), "reset present fence");
             vk_check(vkResetCommandBuffer(slot.cmd, 0), "reset present cmd");
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -3653,17 +5627,17 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
             const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.waitSemaphoreCount = 1;
-            si.pWaitSemaphores = &acquire_sem_;
+            si.pWaitSemaphores = &slot.acquire_sem;
             si.pWaitDstStageMask = &wait_stage;
             si.commandBufferCount = 1;
             si.pCommandBuffers = &slot.cmd;
             si.signalSemaphoreCount = 1;
-            si.pSignalSemaphores = &present_sem_;
+            si.pSignalSemaphores = &present_sems_[img_idx];
             vk_check(vkQueueSubmit(queue_, 1, &si, slot.fence), "submit present");
 
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             pi.waitSemaphoreCount = 1;
-            pi.pWaitSemaphores = &present_sem_;
+            pi.pWaitSemaphores = &present_sems_[img_idx];
             pi.swapchainCount = 1;
             pi.pSwapchains = &swapchain_;
             pi.pImageIndices = &img_idx;
@@ -3671,6 +5645,10 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
             if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR)
                 recreate_swapchain(swapchain_extent_.width, swapchain_extent_.height);
             current_frame_ = (current_frame_ + 1) % FramesInFlight;
+        } else if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+            recreate_swapchain(fb_w, fb_h);
+        } else if (acq != VK_TIMEOUT && acq != VK_NOT_READY) {
+            vk_check(acq, "acquire swapchain image", &device_lost_);
         }
     } else
 #endif
@@ -3684,6 +5662,7 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
         }
         auto &slot = frames_[current_frame_];
         vk_check(vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, UINT64_MAX), "wait readback slot");
+        complete_through(slot.fence_ticket);
         vk_check(vkResetFences(device_, 1, &slot.fence), "reset readback fence");
         vk_check(vkResetCommandBuffer(slot.cmd, 0), "reset readback cmd");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -3712,25 +5691,49 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
         std::memcpy(last_frame_rgba_.data(), readback_.mapped, static_cast<size_t>(bytes));
     }
 
-    // Lock-step 60 fps pacer (disabled when interval <= 0 or target_fps == 0).
-    const auto now = std::chrono::steady_clock::now();
-    if (last_present_.time_since_epoch().count() != 0) {
-        if (config_.target_fps > 0 && interval > 0) {
-            const auto period = std::chrono::nanoseconds(
-                (1'000'000'000LL * static_cast<int64_t>(interval)) / config_.target_fps);
-            const auto target = last_present_ + period;
-            if (target > now) std::this_thread::sleep_until(target);
+    auto now = std::chrono::steady_clock::now();
+    if (config_.target_fps > 0 && interval > 0) {
+        const auto period = std::chrono::nanoseconds(
+            (1'000'000'000LL * static_cast<int64_t>(interval)) / config_.target_fps);
+        if (paced_interval_ != interval) {
+            paced_interval_ = interval;
+            present_deadline_ = last_present_.time_since_epoch().count() ? last_present_ + period : now;
         }
-        const auto after = std::chrono::steady_clock::now();
-        stats_.last_frame_ms = std::chrono::duration<double, std::milli>(after - last_present_).count();
-        last_present_ = after;
+        if (present_deadline_ > now) {
+#ifdef _WIN32
+            using TimerTicks = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
+            LARGE_INTEGER due{};
+            due.QuadPart = -std::chrono::ceil<TimerTicks>(present_deadline_ - now).count();
+            if (!present_timer_ || !SetWaitableTimer(present_timer_, &due, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(present_timer_, INFINITE) != WAIT_OBJECT_0)
+#endif
+                std::this_thread::sleep_until(present_deadline_);
+            now = std::chrono::steady_clock::now();
+        }
+        // Keep short wake-up delays from accumulating. Rebase after a missed period.
+        if (now - present_deadline_ >= period) present_deadline_ = now;
+        present_deadline_ += period;
     } else {
-        last_present_ = now;
+        paced_interval_ = 0;
+    }
+    if (last_present_.time_since_epoch().count() != 0)
+        stats_.last_frame_ms = std::chrono::duration<double, std::milli>(now - last_present_).count();
+    max_frame_ms_ = std::max(max_frame_ms_, stats_.last_frame_ms);
+    last_present_ = now;
+    poll_pending_pipelines();
+    const uint64_t pipeline_misses = pipeline_cache_changes_;
+    if (!config_.pipeline_cache_path.empty() && !device_lost_ && now >= next_cache_save_ &&
+        pipeline_misses > saved_pipeline_misses_) {
+        if (enqueue_pipeline_work(std::packaged_task<void()>([this, pipeline_misses] {
+                if (shader_lib_.save_pipeline_cache(false)) saved_pipeline_misses_ = pipeline_misses;
+            }))) {
+            next_cache_save_ = now + std::chrono::seconds(5);
+        }
     }
     ++stats_.presents;
+    passdump_active_ = (passdump_frame_ != 0 && stats_.presents == passdump_frame_);
     const bool want_dump = !dump_frame_path_.empty() && src && src_w > 0 && src_h > 0 &&
-        (stats_.presents == 2000 || stats_.presents == 2300 || stats_.presents == 2600 ||
-         stats_.presents == 2900);
+        std::ranges::find(dump_frames_, stats_.presents) != dump_frames_.end();
     if (want_dump) {
         const VkDeviceSize bytes = static_cast<VkDeviceSize>(src_w) * static_cast<VkDeviceSize>(src_h) * 4;
         if (readback_.size < bytes) {
@@ -3740,6 +5743,7 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
         }
         auto &slot = frames_[current_frame_];
         vk_check(vkWaitForFences(device_, 1, &slot.fence, VK_TRUE, UINT64_MAX), "wait dump slot");
+        complete_through(slot.fence_ticket);
         vk_check(vkResetFences(device_, 1, &slot.fence), "reset dump fence");
         vk_check(vkResetCommandBuffer(slot.cmd, 0), "reset dump cmd");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -3797,30 +5801,76 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
                   << ", draws=" << stats_.draws
                   << ", dispatches=" << stats_.dispatches
                   << ", pipelines=" << stats_.pipelines_compiled
+                  << ", cache_hits=" << stats_.pipeline_cache_hits << '/' << stats_.pipeline_feedback
+                  << ", pipeline_ms=" << stats_.pipeline_create_ms
+                  << ", async_cache_ready=" << stats_.async_cache_ready
+                  << ", async_jobs=" << stats_.async_pipeline_jobs
+                  << ", async_wait_ms=" << stats_.async_pipeline_wait_ms
                   << ", frame_ms=" << stats_.last_frame_ms
+                  << ", max_frame_ms=" << max_frame_ms_
                   << ", gpu_ms=" << avg_gpu
                   << ", rec_ms=" << avg_rec
                   << ", passes=" << avg_pass
+                  << ", depth_feedback=" << diag_depth_ro_hits_
+                  << ", color_feedback=" << diag_color_fb_hits_
+                  << ", feedback_copies=" << stats_.feedback_copies
                   << ", ubs=" << avg_ub
                   << ", occ=" << acc_occ_reports_
                   << ")\n";
         acc_gpu_ms_ = 0.0;
+        max_frame_ms_ = 0.0;
         acc_rec_ms_ = 0.0;
         acc_submits_ = 0;
         acc_passes_ = 0;
         acc_ub_updates_ = 0;
         acc_occ_reports_ = 0;
     }
+    if (stop_frame_ && stats_.presents >= stop_frame_) {
+        std::cerr << "[PC Vulkan] stopping at present #" << stats_.presents << "\n";
+        std::cerr.flush();
+        std::_Exit(0);
+    }
 }
 
 bool VulkanNvnEngine::poll_input(pc_aot::NpadLiveState &out) {
+    uint64_t sb = 0;
+    int32_t slx = 0, sly = 0, srx = 0, sry = 0;
+    bool has_script = false;
+    if (!input_script_.empty()) {
+        const uint64_t f = stats_.presents;
+        for (const auto &si : input_script_) {
+            if (f >= si.start && f <= si.end) {
+                sb |= si.buttons;
+                if (si.lx) slx = si.lx;
+                if (si.ly) sly = si.ly;
+                if (si.rx) srx = si.rx;
+                if (si.ry) sry = si.ry;
+                has_script = true;
+            }
+        }
+    }
 #ifdef INKYPAINT_PC_WINDOW
 #ifdef INKYPAINT_PC_MAC_WINDOW
-    if (!mac_window_) return false;
+    if (!mac_window_) {
+        if (!has_script) return false;
+        out = {sb, slx, sly, srx, sry};
+        return true;
+    }
     mac_window_->poll_input(out);
+    if (has_script) {
+        out.buttons |= sb;
+        if (slx) out.lx = slx;
+        if (sly) out.ly = sly;
+        if (srx) out.rx = srx;
+        if (sry) out.ry = sry;
+    }
     return true;
 #else
-    if (!glfw_window_) return false;
+    if (!glfw_window_) {
+        if (!has_script) return false;
+        out = {sb, slx, sly, srx, sry};
+        return true;
+    }
     glfwPollEvents();
     uint64_t b = 0;
     auto key = [&](int k) { return glfwGetKey(glfw_window_, k) == GLFW_PRESS; };
@@ -3871,10 +5921,21 @@ bool VulkanNvnEngine::poll_input(pc_aot::NpadLiveState &out) {
         rx = axis(pad.axes[GLFW_GAMEPAD_AXIS_RIGHT_X]);
         ry = axis(-pad.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y]);
     }
+    if (has_script) {
+        b |= sb;
+        if (slx) lx = slx;
+        if (sly) ly = sly;
+        if (srx) rx = srx;
+        if (sry) ry = sry;
+    }
     out = {b, lx, ly, rx, ry};
     return true;
 #endif
 #else
+    if (has_script) {
+        out = {sb, slx, sly, srx, sry};
+        return true;
+    }
     (void)out;
     return false;
 #endif
@@ -3909,8 +5970,8 @@ bool VulkanNvnEngine::readback_last_frame(std::vector<uint8_t> &rgba_out, uint32
 #ifdef INKYPAINT_PC_WINDOW
 void VulkanNvnEngine::init_window_swapchain() {
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    vk_check(vkCreateSemaphore(device_, &si, nullptr, &acquire_sem_), "create acquire sem");
-    vk_check(vkCreateSemaphore(device_, &si, nullptr, &present_sem_), "create present sem");
+    for (auto &slot : frames_)
+        vk_check(vkCreateSemaphore(device_, &si, nullptr, &slot.acquire_sem), "create acquire sem");
 #ifdef INKYPAINT_PC_MAC_WINDOW
     uint32_t w = 1280, h = 720;
     if (mac_window_) mac_window_->framebuffer_size(w, h);
@@ -3979,16 +6040,23 @@ void VulkanNvnEngine::recreate_swapchain(uint32_t w, uint32_t h) {
     sci.oldSwapchain = swapchain_;
     VkSwapchainKHR replacement = VK_NULL_HANDLE;
     vk_check(vkCreateSwapchainKHR(device_, &sci, nullptr, &replacement), "vkCreateSwapchainKHR");
-    if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+    destroy_swapchain();
     swapchain_ = replacement;
 
     uint32_t icount = 0;
     vkGetSwapchainImagesKHR(device_, swapchain_, &icount, nullptr);
     swapchain_images_.resize(icount);
     vkGetSwapchainImagesKHR(device_, swapchain_, &icount, swapchain_images_.data());
+    present_sems_.resize(icount);
+    VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (auto &handle : present_sems_)
+        vk_check(vkCreateSemaphore(device_, &semaphore, nullptr, &handle), "create present sem");
 }
 
 void VulkanNvnEngine::destroy_swapchain() {
+    for (auto handle : present_sems_)
+        if (handle) vkDestroySemaphore(device_, handle, nullptr);
+    present_sems_.clear();
     if (swapchain_ && device_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
     swapchain_images_.clear();

@@ -25,6 +25,7 @@ constexpr uint64_t RenderStackSize = 0x40000; // 256 KiB per audio renderer thre
 constexpr uint64_t RenderSlotStride = 0x80000;
 
 thread_local bool t_in_audren_open = false;
+thread_local AudioService::RendererSlot *t_renderer = nullptr;
 
 struct GuestAudioOutParameter {
     int32_t sample_rate;
@@ -332,6 +333,30 @@ void acquire_device_switch_notify(Ctx *ctx) {
 
 // ---------- AudioRenderer (CPU + manual in-process mode, matching dm/host/hle_audren.c) ----------
 
+std::chrono::nanoseconds renderer_period(const AudioService::RendererSlot &slot) {
+    return std::chrono::nanoseconds(1'000'000'000LL * slot.sample_count / slot.sample_rate);
+}
+
+// The render thread identifies its own system on first use. An update can arrive first.
+// Callers hold render_mutex, which also protects renderer removal.
+AudioService::RendererSlot *find_renderer(AudioService &audio, uint64_t system) {
+    if (!system) return nullptr;
+    if (t_renderer && (!t_renderer->system || t_renderer->system == system)) {
+        t_renderer->system = system;
+        return t_renderer;
+    }
+    std::lock_guard lock(audio.mutex);
+    AudioService::RendererSlot *unknown = nullptr;
+    size_t unknown_count = 0;
+    for (const auto &slot : audio.renderers) {
+        if (slot->system == system) return slot.get();
+        if (!slot->system) { unknown = slot.get(); ++unknown_count; }
+    }
+    if (unknown_count != 1) return nullptr;
+    unknown->system = system;
+    return unknown;
+}
+
 void get_audren_work_size(Ctx *ctx) {
     auto &host = horizon(ctx);
     auto &audio = host.audio;
@@ -495,22 +520,24 @@ void open_audren(Ctx *ctx) {
 
     // Background 5 ms render thread executing SDK's in-process AudioRenderSystem.
     raw_slot->worker = std::thread([&host, raw_slot] {
+        t_renderer = raw_slot;
         Ctx rctx{};
         rctx.rt = &host;
         rctx.sp = raw_slot->stack_top;
         rctx.tpidrro_el0 = raw_slot->tls_base;
-        const auto period = std::chrono::nanoseconds(
-            (1'000'000'000LL * std::max(1, raw_slot->sample_count)) / std::max(1, raw_slot->sample_rate));
+        const auto period = renderer_period(*raw_slot);
         auto next_tick = std::chrono::steady_clock::now();
         while (raw_slot->open.load(std::memory_order_relaxed)) {
             next_tick += period;
             try {
                 std::lock_guard rlock(host.audio.render_mutex);
                 if (!raw_slot->open.load(std::memory_order_relaxed)) break;
-                rctx.x[0] = raw_slot->handle_obj;
-                rctx.x[1] = raw_slot->handle_state;
-                rctx.sp = raw_slot->stack_top;
-                call_original(&rctx, host.audio.orig_exec_public);
+                if (std::chrono::steady_clock::now() >= raw_slot->render_after) {
+                    rctx.x[0] = raw_slot->handle_obj;
+                    rctx.x[1] = raw_slot->handle_state;
+                    rctx.sp = raw_slot->stack_top;
+                    call_original(&rctx, host.audio.orig_exec_public);
+                }
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "[RED] PC audren render thread error: %s\n", e.what());
                 break;
@@ -530,17 +557,18 @@ void close_audren(Ctx *ctx) {
     const uint64_t handle_obj = ctx->x[0];
     std::unique_ptr<AudioService::RendererSlot> closing;
     {
+        std::lock_guard rlock(audio.render_mutex);
         std::lock_guard lock(audio.mutex);
         for (auto it = audio.renderers.begin(); it != audio.renderers.end(); ++it) {
             if ((*it)->handle_obj == handle_obj) {
                 closing = std::move(*it);
                 audio.renderers.erase(it);
+                closing->open.store(false, std::memory_order_relaxed);
                 break;
             }
         }
     }
     if (closing) {
-        closing->open.store(false, std::memory_order_relaxed);
         if (closing->worker.joinable()) closing->worker.join();
     }
     if (audio.orig_close) {
@@ -647,8 +675,10 @@ void exec_audren_sys(Ctx *ctx) {
     std::lock_guard rlock(audio.render_mutex);
     const uint64_t sys_addr = ctx->x[0];
     if (audio.orig_exec_sys) {
+        auto *slot = find_renderer(audio, sys_addr);
         call_original(ctx, audio.orig_exec_sys);
         capture_audren_command_list(ctx, sys_addr);
+        if (slot && static_cast<uint32_t>(ctx->x[0]) == 0) slot->update_pending = false;
     } else {
         ctx->x[0] = 0;
     }
@@ -657,8 +687,27 @@ void exec_audren_sys(Ctx *ctx) {
 void update_audren_sys(Ctx *ctx) {
     auto &audio = horizon(ctx).audio;
     std::lock_guard rlock(audio.render_mutex);
-    if (audio.orig_sys_update) call_original(ctx, audio.orig_sys_update);
-    else ctx->x[0] = 0;
+    if (!audio.orig_sys_update) { ctx->x[0] = 0; return; }
+
+    auto *slot = find_renderer(audio, ctx->x[0]);
+    if (slot && slot->update_pending && audio.orig_exec_sys) {
+        // A second update can clear an effect's new-state flag before the first render
+        // consumes it. Render first, on this guest thread, with the update arguments intact.
+        std::this_thread::sleep_until(slot->render_after);
+        Ctx render{};
+        render.x[0] = ctx->x[0];
+        render.x[30] = ctx->x[30];
+        render.sp = ctx->sp;
+        render.tpidr_el0 = ctx->tpidr_el0;
+        render.tpidrro_el0 = ctx->tpidrro_el0;
+        render.fpcr = ctx->fpcr;
+        render.rt = ctx->rt;
+        const auto start = std::chrono::steady_clock::now();
+        exec_audren_sys(&render);
+        slot->render_after = start + renderer_period(*slot);
+    }
+    call_original(ctx, audio.orig_sys_update);
+    if (slot && static_cast<uint32_t>(ctx->x[0]) == 0) slot->update_pending = true;
 }
 
 void upsampler_allocate(Ctx *ctx) {
@@ -808,11 +857,12 @@ AudioService::~AudioService() {
 void AudioService::stop_all_renderers() {
     std::vector<std::unique_ptr<RendererSlot>> list;
     {
+        std::lock_guard rlock(render_mutex);
         std::lock_guard lock(mutex);
+        for (auto &slot : renderers) slot->open.store(false, std::memory_order_relaxed);
         list.swap(renderers);
     }
     for (auto &slot : list) {
-        slot->open.store(false, std::memory_order_relaxed);
         if (slot->worker.joinable()) slot->worker.join();
     }
 }
@@ -851,10 +901,19 @@ void AudioService::push_pcm16(const int16_t *samples, size_t frames, uint32_t ch
     total_frames_mixed_.fetch_add(frames, std::memory_order_relaxed);
 }
 
-size_t AudioService::drain_pcm16(std::span<int16_t> stereo_out) {
+size_t AudioService::buffered_frames() {
+    std::lock_guard lock(ring_mutex_);
+    return ring_count_;
+}
+
+size_t AudioService::drain_pcm16(std::span<int16_t> stereo_out, size_t max_buffered) {
     const size_t want_frames = stereo_out.size() / 2;
     if (!want_frames) return 0;
     std::lock_guard lock(ring_mutex_);
+    if (ring_count_ > max_buffered) {
+        ring_read_ = (ring_read_ + ring_count_ - max_buffered) % RingFrames;
+        ring_count_ = max_buffered;
+    }
     const size_t take = std::min(want_frames, ring_count_);
     for (size_t i = 0; i < take; ++i) {
         stereo_out[i * 2 + 0] = ring_[ring_read_ * 2 + 0];

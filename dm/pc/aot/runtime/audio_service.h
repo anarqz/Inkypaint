@@ -54,6 +54,10 @@ public:
         int32_t sample_count = 240;
         uint64_t stack_top = 0;
         uint64_t tls_base = 0;
+        // Protected by render_mutex.
+        uint64_t system = 0;
+        bool update_pending = false;
+        std::chrono::steady_clock::time_point render_after{};
         std::atomic<bool> open{false};
         std::atomic<uint64_t> frames{0};
         std::atomic<uint64_t> nonsilent{0};
@@ -64,7 +68,8 @@ public:
     void stop_all_renderers();
 
     // Drain mixed stereo int16 PCM frames for a platform audio sink (CoreAudio / WinMM / ALSA).
-    size_t drain_pcm16(std::span<int16_t> stereo_out);
+    size_t drain_pcm16(std::span<int16_t> stereo_out, size_t max_buffered = RingFrames);
+    size_t buffered_frames();
     uint64_t total_frames_mixed() const { return total_frames_mixed_.load(std::memory_order_relaxed); }
 
     // Internal helpers invoked by nn::audio HLE overrides.

@@ -4,6 +4,13 @@ The audio renderer (`dm/host/hle_audren.c`), AudioOut, audio devices and codecs.
 
 ## Audio renderer
 
+### Windows output paced by WASAPI endpoint padding
+
+- **Symptom:** crackling and late sound on Windows while the SDK renderer still produces 48 kHz PCM.
+- **Cause:** the polling WinMM backend drained about 30,720 frames per second on the tested system. The 500 ms ring filled and kept dropping older samples.
+- **Fix:** the PC runner uses WASAPI's shared render event and endpoint padding to feed the device. Playback starts with a short reserve, and a cap on queued PCM lets it recover after stalls. WinMM remains a fallback.
+- **Found on:** Splatoon 3 running in the x86-64 PC runtime. After the change, the endpoint drained 48,000 frames per second with about 10–15 ms held in the software ring and zero underruns in the test run.
+
 ### Running the SDK's own renderer on the CPU
 
 Check whether the SDK carries the renderer: list the `sdk` module's exports for `nn::audio::server::` and `nn::audio::dsp::CommandListProcessor`. If they are there ([Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md), SDK 16), do not write a mixer:

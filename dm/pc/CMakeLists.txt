@@ -79,11 +79,19 @@ if(INKYPAINT_PC_AOT)
     endif()
     add_executable(inkypaint-vulkan-engine-test tests/vulkan_engine_test.cpp)
     target_link_libraries(inkypaint-vulkan-engine-test PRIVATE inkypaint-pc-vulkan-engine)
-    add_dependencies(inkypaint-vulkan-engine-test pc-probe-shaders)
+    set(feedback_spv "${CMAKE_CURRENT_BINARY_DIR}/feedback.frag.spv")
+    set(feedback_glsl "${CMAKE_CURRENT_SOURCE_DIR}/tests/feedback.frag")
+    add_custom_command(OUTPUT "${feedback_spv}"
+        COMMAND Vulkan::glslangValidator -V --target-env vulkan1.1 "${feedback_glsl}" -o "${feedback_spv}"
+        DEPENDS "${feedback_glsl}"
+        VERBATIM)
+    add_custom_target(pc-feedback-shader DEPENDS "${feedback_spv}")
+    add_dependencies(inkypaint-vulkan-engine-test pc-probe-shaders pc-feedback-shader)
     add_test(NAME vulkan-nvn-engine COMMAND inkypaint-vulkan-engine-test
         "${CMAKE_CURRENT_BINARY_DIR}/probe.vert.spv"
         "${CMAKE_CURRENT_BINARY_DIR}/probe.frag.spv"
-        "${CMAKE_CURRENT_BINARY_DIR}/engine-pipeline-cache.bin")
+        "${CMAKE_CURRENT_BINARY_DIR}/engine-pipeline-cache.bin"
+        "${feedback_spv}")
 endif()
 add_test(NAME vulkan-frame COMMAND inkypaint-vulkan-probe
     "${CMAKE_CURRENT_BINARY_DIR}/probe.vert.spv"

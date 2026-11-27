@@ -154,10 +154,9 @@ void queue_wait_sync(Ctx *context) {
         context->x[0] = 0;
         return;
     }
-    if (sync.fenced && sync.fence) {
-        if (auto *backend = horizon(context).gpu_backend)
-            (void)backend->wait_fence(sync.fence, UINT64_MAX);
-    }
+    // nvnQueueWaitSync is a GPU-side queue wait, not a CPU stall.
+    // All NVN queues submit in FIFO order to the single Vulkan graphics queue,
+    // so prior GPU work fenced by sync.fence already completes in order without blocking the CPU.
     context->x[0] = 1;
 }
 

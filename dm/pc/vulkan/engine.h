@@ -12,12 +12,17 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -38,9 +43,12 @@ struct EngineConfig {
     std::filesystem::path shader_dir;
     std::filesystem::path pipeline_cache_path;
     bool windowed = false;
+    bool async_pipelines = false;
     uint32_t window_width = 1280;
     uint32_t window_height = 720;
     uint32_t target_fps = 60;
+    uint32_t prewarm_frames = 0;
+    std::function<void(bool)> prewarm_complete;
     std::string window_title = "Inkypaint (Vulkan)";
 };
 
@@ -50,8 +58,15 @@ struct EngineStats {
     uint64_t draws = 0;
     uint64_t dispatches = 0;
     uint64_t pipelines_compiled = 0;
+    uint64_t pipeline_feedback = 0;
+    uint64_t pipeline_cache_hits = 0;
+    double pipeline_create_ms = 0.0;
+    uint64_t async_cache_ready = 0;
+    uint64_t async_pipeline_jobs = 0;
+    double async_pipeline_wait_ms = 0.0;
     uint64_t descriptor_cache_hits = 0;
     uint64_t descriptor_sets_written = 0;
+    uint64_t feedback_copies = 0;
     double last_frame_ms = 0.0;
 };
 
@@ -64,6 +79,7 @@ struct EngineStats {
 //  - Lock-step 60 fps frame pacing, GLFW swapchain presentation, and live HID polling
 class VulkanNvnEngine final : public pc_aot::NvnGpuBackend {
 public:
+    bool pipeline_cache_loaded() const { return shader_lib_.pipeline_cache_loaded(); }
     static constexpr uint32_t FramesInFlight = 6;
     static constexpr uint32_t OccQueriesPerSlot = 2048;
     static constexpr VkDeviceSize StagingRingBytes = 16 * 1024 * 1024; // 16 MiB per frame slot (+ dynamic overflow)
@@ -131,10 +147,18 @@ private:
         VkCommandPool cmd_pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
+        VkSemaphore acquire_sem = VK_NULL_HANDLE;
         VkQueryPool occ_pool = VK_NULL_HANDLE;
         VkQueryPool ts_pool = VK_NULL_HANDLE;
         bool ts_written = false;
         uint32_t occ_next = 0;
+        uint32_t occ_used = 0;
+        struct PendingOccReport {
+            uint64_t addr = 0;
+            uint64_t timestamp = 0;
+            std::vector<uint32_t> queries;
+        };
+        std::vector<PendingOccReport> occ_reports;
         VkDescriptorPool desc_pool = VK_NULL_HANDLE;
         std::vector<VkDescriptorPool> overflow_desc_pools;
         BufferAlloc staging;
@@ -142,10 +166,16 @@ private:
         std::vector<BufferAlloc> overflow_staging;
         VkDeviceSize overflow_staging_cursor = 0;
         uint64_t fence_ticket = 0;
+        struct LinearReadback {
+            const uint8_t *pixels;
+            uint64_t address;
+            uint32_t pitch, row_bytes, rows;
+        };
+        std::vector<LinearReadback> linear_readbacks;
         std::unordered_map<uint64_t, VkDescriptorSet> descriptor_cache;
         VkBuffer support_buf = VK_NULL_HANDLE;
         VkDeviceSize support_off = 0;
-        float support_w = 0.0f, support_h = 0.0f;
+        std::array<float, 4> support_viewport{};
         struct CachedDrvBuf {
             VkBuffer buf = VK_NULL_HANDLE;
             VkDeviceSize off = 0;
@@ -181,6 +211,7 @@ private:
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
         uint16_t swizzle = 0; // packed 4x3-bit NVN swizzle | (noalpha << 12)
+        bool block_attachment = false;
         bool operator==(const SubViewKey &) const noexcept = default;
     };
     struct SubViewKeyHash {
@@ -191,6 +222,7 @@ private:
             mix((uint64_t(k.base_layer) << 32) | k.layer_count);
             mix((uint64_t(k.view_type) << 32) | static_cast<uint32_t>(k.format));
             mix((uint64_t(k.aspect) << 16) | k.swizzle);
+            mix(k.block_attachment);
             return static_cast<size_t>(h);
         }
     };
@@ -211,11 +243,68 @@ private:
         uint64_t guest_address = 0;
         uint64_t backing_address = 0;
         uint64_t layout_size = 0;
+        uint32_t linear_pitch = 0;
         uint64_t linear_sync_epoch = 0;
         std::vector<uint64_t> linear_band_hashes;
         uint64_t serial = 0;
         bool is_linear = false;
         bool uploaded = false;
+        bool block_attachment = false;
+        bool feedback_attachment = false;
+    };
+
+    struct FeedbackSnapshot {
+        CachedTexture texture;
+        uint64_t epoch = 0;
+        std::array<uint64_t, 16> level_epochs{};
+    };
+
+    struct ClearPipeKey {
+        uint64_t render_pass_hash = 0;
+        uint32_t color_count = 0;
+        uint32_t samples = 1;
+        uint8_t has_depth = 0;
+        uint8_t color_index = 0;
+        uint8_t color_mask = 0;
+        uint8_t write_depth = 0;
+        uint8_t write_stencil = 0;
+        bool operator==(const ClearPipeKey &) const noexcept = default;
+    };
+    struct ClearPipeKeyHash {
+        size_t operator()(const ClearPipeKey &k) const noexcept {
+            uint64_t h = 14695981039346656037ull;
+            auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+            mix(k.render_pass_hash);
+            mix((uint64_t(k.color_count) << 32) | k.samples);
+            mix(uint64_t(k.has_depth) | (uint64_t(k.color_index) << 8) |
+                (uint64_t(k.color_mask) << 16) | (uint64_t(k.write_depth) << 24) |
+                (uint64_t(k.write_stencil) << 32));
+            return static_cast<size_t>(h);
+        }
+    };
+
+    struct SamplerIdKey {
+        uint64_t pool = 0;
+        uint32_t id = 0;
+        bool operator==(const SamplerIdKey &) const noexcept = default;
+    };
+    struct SamplerIdKeyHash {
+        size_t operator()(const SamplerIdKey &k) const noexcept {
+            uint64_t h = 14695981039346656037ull;
+            h ^= k.pool; h *= 1099511628211ull;
+            h ^= k.id; h *= 1099511628211ull;
+            return static_cast<size_t>(h);
+        }
+    };
+
+    struct PreparedTexBinding {
+        CachedTexture *ct = nullptr;
+        view_t view{};
+        uint16_t descriptor_swizzle = 0;
+        uint8_t stencil = 0;
+        uint32_t tex_id = 0;
+        uint32_t samp_id = 0;
+        bool valid = false;
     };
 
     struct RenderPassKey {
@@ -225,6 +314,8 @@ private:
         uint32_t samples = 1;
         uint8_t depth_read_only = 0;
         uint8_t color_general_mask = 0;
+        uint8_t color_feedback_mask = 0;
+        bool depth_feedback = false;
         bool operator==(const RenderPassKey &) const noexcept = default;
     };
     struct RenderPassKeyHash {
@@ -236,6 +327,7 @@ private:
             mix(static_cast<uint64_t>(k.depth_format));
             mix(k.samples);
             mix((uint64_t(k.color_general_mask) << 8) | k.depth_read_only);
+            mix((uint64_t(k.color_feedback_mask) << 8) | k.depth_feedback);
             return static_cast<size_t>(h);
         }
     };
@@ -277,6 +369,9 @@ private:
 
     void init_vulkan();
     void destroy_vulkan();
+    bool enqueue_pipeline_work(std::packaged_task<void()> work);
+    void record_pipeline_creation(std::chrono::steady_clock::duration elapsed, VkPipelineCreationFeedback feedback,
+                                  bool cache_only = false);
     uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags flags) const;
     BufferAlloc create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, bool map_persistently);
     void destroy_buffer(BufferAlloc &buf);
@@ -286,12 +381,27 @@ private:
 
     CachedTexture *get_or_create_texture(const pc_aot::NvnTexture &tex, bool upload_from_guest, VkCommandBuffer cmd);
     VkImageView get_or_create_subview(CachedTexture &tex, const SubViewKey &key);
-    void prepare_textures_for_layout(VkCommandBuffer cmd, const ProgramLayout &layout, bool for_graphics);
+    void prepare_textures_for_layout(VkCommandBuffer cmd, const ProgramLayout &layout,
+                                     const pc_nvn_pipeline_state *graphics_state, uint32_t fragment_outputs = 0);
+    void snapshot_attachment(VkCommandBuffer cmd, CachedTexture &source,
+                             uint32_t base_level = 0, uint32_t level_count = UINT32_MAX);
     void transition_image(VkCommandBuffer cmd, CachedTexture &tex, VkImageLayout new_layout);
     VkRenderPass get_or_create_render_pass(const RenderPassKey &key);
     VkFramebuffer get_or_create_framebuffer(const FramebufferKey &key);
     const char *ensure_render_pass(VkCommandBuffer cmd);
     void end_render_pass(VkCommandBuffer cmd);
+    void draw_partial_clear(VkCommandBuffer cmd, const VkRect2D &rect,
+                            int32_t color_index, uint8_t color_mask, const float rgba[4],
+                            bool write_depth, float depth,
+                            bool write_stencil, uint8_t stencil_ref, uint8_t stencil_mask);
+    void write_counter_host(uint64_t addr, uint64_t counter, uint64_t timestamp);
+    void invalidate_known_counters(uint64_t addr, uint64_t size);
+    bool is_device_local_addr(uint64_t addr) const;
+    void poll_completed_fences();
+    void poll_pending_pipelines();
+    VkSampler get_sampler_by_id(uint32_t samp_id);
+    void publish_linear_color(VkCommandBuffer cmd, CachedTexture &texture);
+    void complete_through(uint64_t fence_ticket);
     void apply_viewport_and_scissor(VkCommandBuffer cmd);
     const char *bind_descriptors_for_layout(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
                                             const ProgramLayout &layout, const BoundProgram &prog);
@@ -327,6 +437,7 @@ private:
                                    uint32_t prim_restart_en, uint32_t prim_restart_idx,
                                    pc_nvn_buffer *out_buf, VkIndexType *out_type, uint32_t *out_count);
     uint32_t cb_read_u32(uint64_t addr);
+    int cb_eval_render_cond(int32_t mode, uint64_t addr);
 
 #ifdef INKYPAINT_PC_WINDOW
     void init_window_swapchain();
@@ -342,8 +453,7 @@ private:
     VkFormat swapchain_format_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swapchain_extent_{};
     std::vector<VkImage> swapchain_images_;
-    VkSemaphore acquire_sem_ = VK_NULL_HANDLE;
-    VkSemaphore present_sem_ = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> present_sems_;
 #endif
 
     pc_aot::HorizonBoot &horizon_;
@@ -359,12 +469,51 @@ private:
     bool device_lost_ = false;
     bool supports_logic_op_ = false;
     bool supports_depth_clamp_ = false;
+    bool supports_depth_bias_clamp_ = false;
     bool supports_fill_non_solid_ = false;
     bool supports_anisotropy_ = false;
     bool supports_astc_ldr_ = false;
     bool supports_depth_clip_control_ = false;
+    bool supports_depth_bias_control_ = false;
+    bool supports_depth_bias_unorm_ = false;
+#ifdef VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME
+    PFN_vkCmdSetDepthBias2EXT pfn_cmd_set_depth_bias2_ = nullptr;
+#endif
+    DynamicStateCaps dyn_caps_{};
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME
+    PFN_vkCmdSetCullModeEXT pfn_cmd_set_cull_mode_ = nullptr;
+    PFN_vkCmdSetFrontFaceEXT pfn_cmd_set_front_face_ = nullptr;
+    PFN_vkCmdSetPrimitiveTopologyEXT pfn_cmd_set_primitive_topology_ = nullptr;
+    PFN_vkCmdSetDepthTestEnableEXT pfn_cmd_set_depth_test_enable_ = nullptr;
+    PFN_vkCmdSetDepthWriteEnableEXT pfn_cmd_set_depth_write_enable_ = nullptr;
+    PFN_vkCmdSetDepthCompareOpEXT pfn_cmd_set_depth_compare_op_ = nullptr;
+    PFN_vkCmdSetStencilTestEnableEXT pfn_cmd_set_stencil_test_enable_ = nullptr;
+    PFN_vkCmdSetStencilOpEXT pfn_cmd_set_stencil_op_ = nullptr;
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME
+    PFN_vkCmdSetRasterizerDiscardEnableEXT pfn_cmd_set_rasterizer_discard_enable_ = nullptr;
+    PFN_vkCmdSetDepthBiasEnableEXT pfn_cmd_set_depth_bias_enable_ = nullptr;
+    PFN_vkCmdSetPrimitiveRestartEnableEXT pfn_cmd_set_primitive_restart_enable_ = nullptr;
+    PFN_vkCmdSetLogicOpEXT pfn_cmd_set_logic_op_ = nullptr;
+#endif
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    PFN_vkCmdSetDepthClampEnableEXT pfn_cmd_set_depth_clamp_enable_ = nullptr;
+    PFN_vkCmdSetPolygonModeEXT pfn_cmd_set_polygon_mode_ = nullptr;
+    PFN_vkCmdSetAlphaToCoverageEnableEXT pfn_cmd_set_alpha_to_coverage_enable_ = nullptr;
+    PFN_vkCmdSetLogicOpEnableEXT pfn_cmd_set_logic_op_enable_ = nullptr;
+    PFN_vkCmdSetColorBlendEnableEXT pfn_cmd_set_color_blend_enable_ = nullptr;
+    PFN_vkCmdSetColorBlendEquationEXT pfn_cmd_set_color_blend_equation_ = nullptr;
+    PFN_vkCmdSetColorWriteMaskEXT pfn_cmd_set_color_write_mask_ = nullptr;
+    PFN_vkCmdSetDepthClipNegativeOneToOneEXT pfn_cmd_set_depth_clip_neg_one_ = nullptr;
+#endif
+    bool async_skip_draws_ = true;
     bool supports_external_memory_host_ = false;
     bool supports_push_descriptor_ = false;
+    bool supports_pipeline_feedback_ = false;
+    bool supports_pipeline_cache_control_ = false;
+    bool supports_graphics_libraries_ = false;
+    bool supports_attachment_feedback_ = false;
+    bool supports_attachment_store_none_ = false;
     uint32_t max_push_descriptors_ = 0;
     PFN_vkCmdPushDescriptorSetKHR pfn_cmd_push_descriptor_set_ = nullptr;
     VkDeviceSize host_mem_align_ = 0x1000;
@@ -373,6 +522,7 @@ private:
     VkCommandBuffer upload_cmd_ = VK_NULL_HANDLE;
     VkFence upload_fence_ = VK_NULL_HANDLE;
     float max_anisotropy_ = 1.0f;
+    std::array<float, 2> point_size_range_{1.0f, 1.0f};
     float timestamp_period_ns_ = 0.0f;
     double acc_gpu_ms_ = 0.0;
     double acc_rec_ms_ = 0.0;
@@ -406,10 +556,42 @@ private:
     std::unordered_map<uint64_t, uint64_t> pool_guest_to_storage_;
 
     std::unordered_map<uint64_t, BoundProgram> programs_;
+    BoundProgram *bound_gfx_prog_ = nullptr;
     std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> textures_;
+    std::unordered_map<uint64_t, CachedTexture *> tex_by_serial_;
+    uint64_t cached_sampler_pool_gen_ = 0;
+    std::unordered_map<SamplerIdKey, VkSampler, SamplerIdKeyHash> sampler_id_cache_;
+    std::vector<PreparedTexBinding> prepared_tex_bindings_;
+    const ProgramLayout *prepared_tex_layout_ = nullptr;
+    std::unordered_map<const CachedTexture *, FeedbackSnapshot> feedback_snapshots_;
+    std::array<const CachedTexture *, 9> draw_feedback_sources_{};
+    bool has_draw_feedback_ = false;
+    uint64_t feedback_epoch_ = 0;
+    VkPipelineLayout clear_pipe_layout_ = VK_NULL_HANDLE;
+    VkShaderModule clear_vs_module_ = VK_NULL_HANDLE;
+    std::array<VkShaderModule, 8> clear_fs_modules_{};
+    std::unordered_map<ClearPipeKey, VkPipeline, ClearPipeKeyHash> clear_pipelines_;
     std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKeyHash> render_passes_;
     std::unordered_map<FramebufferKey, VkFramebuffer, FramebufferKeyHash> framebuffers_;
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> graphics_pipelines_;
+    const std::pair<const PipelineKey, VkPipeline> *last_graphics_pipeline_ = nullptr;
+    GraphicsPipelineLibraries graphics_libraries_;
+    std::unordered_map<VkShaderModule, VkPipeline> compute_pipelines_;
+    struct PipelineResult {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        const char *error = nullptr;
+        std::chrono::steady_clock::duration elapsed{};
+        VkPipelineCreationFeedback feedback{};
+    };
+    std::unordered_map<PipelineKey, std::future<PipelineResult>, PipelineKeyHash> pending_pipelines_;
+    std::unordered_map<VkShaderModule, std::future<PipelineResult>> pending_compute_pipelines_;
+    std::mutex pipeline_work_mutex_;
+    std::condition_variable_any pipeline_work_ready_;
+    std::deque<std::packaged_task<void()>> pipeline_work_;
+    std::vector<std::jthread> pipeline_workers_;
+    std::chrono::steady_clock::time_point next_cache_save_{};
+    std::atomic<uint64_t> saved_pipeline_misses_{0};
+    uint64_t pipeline_cache_changes_ = 0;
 
     // Persistent queue-level replay state across submissions
     pc_nvn_pipeline_state pipeline_state_{};
@@ -453,21 +635,31 @@ private:
     std::array<VkImageView, 8> active_color_views_{};
     std::array<VkFormat, 8> active_color_formats_{};
     uint32_t active_color_count_ = 0;
+    uint8_t linear_color_mask_ = 0;
+    uint8_t written_linear_colors_ = 0;
     CachedTexture *active_depth_ = nullptr;
     VkImageView active_depth_view_ = VK_NULL_HANDLE;
     VkFormat active_depth_format_ = VK_FORMAT_UNDEFINED;
     bool active_depth_read_only_ = false;
+    bool active_depth_feedback_ = false;
     uint8_t active_color_general_mask_ = 0;
+    uint8_t active_color_feedback_mask_ = 0;
     uint32_t active_rt_samples_ = 1;
     VkExtent2D active_rt_extent_{1280, 720};
-    VkRenderPass active_render_pass_ = VK_NULL_HANDLE;
-    uint64_t active_render_pass_hash_ = 0;
+    RenderPassKey active_pipeline_pass_{};
+    uint64_t active_pipeline_pass_hash_ = 0;
     VkPipeline last_bound_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorSet last_bound_gfx_dset_ = VK_NULL_HANDLE;
+    VkPipelineLayout last_bound_gfx_layout_ = VK_NULL_HANDLE;
     bool in_render_pass_ = false;
-    bool occ_enabled_ = false;
+    bool occ_needed_ = false;
     bool occ_active_ = false;
     uint32_t occ_cur_query_ = 0;
     std::vector<uint32_t> occ_pending_queries_;
+    std::vector<bool> occ_span_needed_;
+    size_t occ_span_cursor_ = 0;
+    std::unordered_map<uint64_t, uint64_t> known_counters_;
+    std::unordered_map<uint64_t, uint32_t> inflight_counters_;
 
     // Active compute dispatch dimensions for CbufDriver0 (DMSH_C0_DISPATCH)
     std::array<uint32_t, 3> dispatch_dim_{1, 1, 1};
@@ -493,20 +685,62 @@ private:
 
     // Cached dynamic graphics state per active render pass to avoid redundant vkCmdSet* calls
     bool dyn_valid_ = false;
+    bool dyn_depth_valid_ = false;
+    bool dyn_color_valid_ = false;
     bool dyn_vp_dirty_ = true;
     float dyn_blend_color_[4]{};
     float dyn_depth_bias_[3]{};
+    bool dyn_depth_bias_float_ = false;
     uint32_t dyn_stencil_cmp_[2]{};
     uint32_t dyn_stencil_wr_[2]{};
     uint32_t dyn_stencil_ref_[2]{};
     float dyn_line_width_ = 1.0f;
+    VkCullModeFlags dyn_cull_ = VK_CULL_MODE_NONE;
+    VkFrontFace dyn_front_ = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkPrimitiveTopology dyn_topo_ = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkBool32 dyn_dt_ = VK_FALSE;
+    VkBool32 dyn_dw_ = VK_FALSE;
+    VkCompareOp dyn_df_ = VK_COMPARE_OP_ALWAYS;
+    VkBool32 dyn_st_ = VK_FALSE;
+    std::array<uint32_t, 4> dyn_sop_f_{};
+    std::array<uint32_t, 4> dyn_sop_b_{};
+    VkBool32 dyn_rast_discard_ = VK_FALSE;
+    VkBool32 dyn_depth_bias_en_ = VK_FALSE;
+    VkBool32 dyn_prim_restart_ = VK_FALSE;
+    VkLogicOp dyn_logic_op_ = VK_LOGIC_OP_COPY;
+    VkBool32 dyn_logic_op_en_ = VK_FALSE;
+    VkBool32 dyn_depth_clamp_ = VK_FALSE;
+    VkPolygonMode dyn_poly_mode_ = VK_POLYGON_MODE_FILL;
+    VkBool32 dyn_a2c_ = VK_FALSE;
+    VkBool32 dyn_depth_neg1_ = VK_FALSE;
+    uint32_t dyn_color_cnt_ = 0;
+    std::array<VkBool32, 8> dyn_blend_en_{};
+    std::array<VkColorComponentFlags, 8> dyn_color_mask_{};
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    std::array<VkColorBlendEquationEXT, 8> dyn_blend_eq_{};
+#endif
     std::string dump_frame_path_;
+    std::vector<uint64_t> dump_frames_;
+    uint64_t passdump_frame_ = 0;
+    uint64_t stop_frame_ = 0;
+    bool passdump_active_ = false;
+    struct ScriptInput {
+        uint64_t start = 0, end = 0, buttons = 0;
+        int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    };
+    std::vector<ScriptInput> input_script_;
 
     // Offscreen readback buffer & 60 fps pacer
     BufferAlloc readback_;
     std::vector<uint8_t> last_frame_rgba_;
     uint32_t last_frame_w_ = 0, last_frame_h_ = 0;
     std::chrono::steady_clock::time_point last_present_{};
+    double max_frame_ms_ = 0.0;
+    std::chrono::steady_clock::time_point present_deadline_{};
+#ifdef _WIN32
+    void *present_timer_ = nullptr;
+#endif
+    int32_t paced_interval_ = 0;
     EngineStats stats_{};
 };
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <vector>
 
 namespace nvk {
 
@@ -128,6 +129,171 @@ VkSampleCountFlagBits sample_count(uint32_t samples) {
     }
 }
 
+void GraphicsPipelineLibraries::destroy(VkDevice device) {
+    std::lock_guard lock(mutex);
+    for (auto &cache : parts) {
+        for (auto &[key, pipeline] : cache)
+            vkDestroyPipeline(device, pipeline, nullptr);
+        cache.clear();
+    }
+}
+
+static VkResult link_graphics_libraries(VkDevice device, VkPipelineCache cache, const PipelineKey &key,
+                                        const VkGraphicsPipelineCreateInfo &full,
+                                        const DynamicStateCaps &dyn_caps,
+                                        GraphicsPipelineLibraries &libraries, VkPipeline *out,
+                                        VkPipelineCreationFeedback *feedback) {
+    constexpr VkGraphicsPipelineLibraryFlagBitsEXT subsets[] = {
+        VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
+        VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
+        VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
+        VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
+    };
+    std::array<std::vector<VkDynamicState>, 4> dyn_lists;
+    // Subset 0: Vertex Input Interface
+    if (dyn_caps.eds1) dyn_lists[0].push_back(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT);
+    if (dyn_caps.eds2) dyn_lists[0].push_back(VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT);
+    // Subset 1: Pre-Rasterization Shaders
+    dyn_lists[1] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                    VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH};
+    if (dyn_caps.eds1) {
+        dyn_lists[1].push_back(VK_DYNAMIC_STATE_CULL_MODE_EXT);
+        dyn_lists[1].push_back(VK_DYNAMIC_STATE_FRONT_FACE_EXT);
+    }
+    if (dyn_caps.eds2) {
+        dyn_lists[1].push_back(VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE_EXT);
+        dyn_lists[1].push_back(VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT);
+    }
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    if (dyn_caps.eds3_depth_clamp) dyn_lists[1].push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
+    if (dyn_caps.eds3_polygon_mode) dyn_lists[1].push_back(VK_DYNAMIC_STATE_POLYGON_MODE_EXT);
+    if (dyn_caps.eds3_depth_clip_neg_one) dyn_lists[1].push_back(VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT);
+#endif
+    // Subset 2: Fragment Shader
+    dyn_lists[2] = {VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                    VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+    if (dyn_caps.eds1 && key.has_depth) {
+        dyn_lists[2].push_back(VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT);
+        dyn_lists[2].push_back(VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT);
+        dyn_lists[2].push_back(VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT);
+        dyn_lists[2].push_back(VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT);
+        dyn_lists[2].push_back(VK_DYNAMIC_STATE_STENCIL_OP_EXT);
+    }
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    if (dyn_caps.eds3_alpha_to_coverage) dyn_lists[2].push_back(VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT);
+#endif
+    // Subset 3: Fragment Output Interface
+    dyn_lists[3] = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    if (dyn_caps.eds2_logic_op) dyn_lists[3].push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    if (dyn_caps.eds3_alpha_to_coverage) dyn_lists[3].push_back(VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT);
+    if (dyn_caps.eds3_logic_op_enable) dyn_lists[3].push_back(VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT);
+    if (key.color_attachments > 0) {
+        if (dyn_caps.eds3_color_blend_enable) dyn_lists[3].push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
+        if (dyn_caps.eds3_color_blend_equation) dyn_lists[3].push_back(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT);
+        if (dyn_caps.eds3_color_write_mask) dyn_lists[3].push_back(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT);
+    }
+#endif
+
+    std::array<VkPipeline, 4> parts{};
+    bool created_part = false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        PipelineKey part_key;
+        std::memset(&part_key, 0, sizeof part_key);
+        VkGraphicsPipelineLibraryCreateInfoEXT subset{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+        subset.flags = subsets[i];
+        VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dynamic.dynamicStateCount = static_cast<uint32_t>(dyn_lists[i].size());
+        dynamic.pDynamicStates = dyn_lists[i].empty() ? nullptr : dyn_lists[i].data();
+        VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &subset};
+        info.flags = full.flags | VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        info.pDynamicState = dyn_lists[i].empty() ? nullptr : &dynamic;
+        if (i != 0) {
+            part_key.render_pass_hash = key.render_pass_hash;
+            info.renderPass = full.renderPass;
+        }
+        switch (i) {
+        case 0:
+            part_key.vertex = key.vertex;
+            part_key.primitive = key.primitive;
+            part_key.prim_restart = key.prim_restart;
+            info.pInputAssemblyState = full.pInputAssemblyState;
+            info.pVertexInputState = full.pVertexInputState;
+            break;
+        case 1:
+            std::copy_n(key.shader_modules.begin(), 4, part_key.shader_modules.begin());
+            part_key.layout = key.layout;
+            part_key.y_flip = key.y_flip;
+            part_key.depth_minus_one = key.depth_minus_one;
+            part_key.depth_clamp = key.depth_clamp;
+            part_key.polygon = key.polygon;
+            part_key.patch_size = key.patch_size;
+            info.layout = full.layout;
+            info.stageCount = full.stageCount - 1;
+            info.pStages = full.pStages;
+            info.pViewportState = full.pViewportState;
+            info.pRasterizationState = full.pRasterizationState;
+            info.pTessellationState = full.pTessellationState;
+            break;
+        case 2:
+            part_key.shader_modules[4] = key.shader_modules[4];
+            part_key.layout = key.layout;
+            part_key.has_depth = key.has_depth;
+            part_key.depth_stencil = key.depth_stencil;
+            part_key.rp_samples = key.rp_samples;
+            part_key.multisample = key.multisample;
+            info.layout = full.layout;
+            info.stageCount = 1;
+            info.pStages = full.pStages + full.stageCount - 1;
+            info.pDepthStencilState = full.pDepthStencilState;
+            info.pMultisampleState = full.pMultisampleState;
+            break;
+        case 3:
+            part_key.color_attachments = key.color_attachments;
+            part_key.rp_samples = key.rp_samples;
+            part_key.multisample = key.multisample;
+            part_key.color = key.color;
+            part_key.channels = key.channels;
+            part_key.frag_out_map = key.frag_out_map;
+            part_key.integer_targets = key.integer_targets;
+            std::copy(std::begin(key.blend), std::end(key.blend), part_key.blend);
+            info.pColorBlendState = full.pColorBlendState;
+            info.pMultisampleState = full.pMultisampleState;
+            break;
+        }
+        {
+            std::lock_guard lock(libraries.mutex);
+            auto &part_cache = libraries.parts[i];
+            if (const auto it = part_cache.find(part_key); it != part_cache.end()) {
+                parts[i] = it->second;
+                continue;
+            }
+        }
+        VkPipeline created_pipe = VK_NULL_HANDLE;
+        const VkResult result = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, &created_pipe);
+        if (result != VK_SUCCESS) return result;
+        {
+            std::lock_guard lock(libraries.mutex);
+            auto [it, inserted] = libraries.parts[i].emplace(part_key, created_pipe);
+            parts[i] = it->second;
+            if (!inserted) vkDestroyPipeline(device, created_pipe, nullptr);
+            else created_part = true;
+        }
+    }
+
+    VkPipelineLibraryCreateInfoKHR link{VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, full.pNext};
+    link.libraryCount = static_cast<uint32_t>(parts.size());
+    link.pLibraries = parts.data();
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &link};
+    info.flags = full.flags;
+    info.layout = full.layout;
+    info.renderPass = full.renderPass;
+    const VkResult result = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, out);
+    if (feedback && created_part && !full.flags)
+        feedback->flags &= ~VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+    return result;
+}
+
 const char *create_graphics_pipeline(
     VkPhysicalDevice gpu,
     VkDevice device,
@@ -142,7 +308,11 @@ const char *create_graphics_pipeline(
     bool supports_depth_clamp,
     bool supports_fill_non_solid,
     bool supports_depth_clip_control,
-    VkPipeline *out_pipeline) {
+    const DynamicStateCaps &dyn_caps,
+    VkPipeline *out_pipeline,
+    VkPipelineCreationFeedback *feedback,
+    VkPipelineCreateFlags flags,
+    GraphicsPipelineLibraries *libraries) {
     if (!gpu || !device || !render_pass || !layout || !stages || !stage_count || !out_pipeline)
         return "Missing Vulkan graphics pipeline inputs";
 
@@ -172,7 +342,7 @@ const char *create_graphics_pipeline(
 #ifdef VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME
     VkPipelineViewportDepthClipControlCreateInfoEXT depth_clip{
         VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
-    if (supports_depth_clip_control && key.depth_minus_one) {
+    if (supports_depth_clip_control && key.depth_minus_one && !dyn_caps.eds3_depth_clip_neg_one) {
         depth_clip.negativeOneToOne = VK_TRUE;
         viewport.pNext = &depth_clip;
     }
@@ -218,7 +388,7 @@ const char *create_graphics_pipeline(
     for (uint32_t i = 0; i < rt_count; ++i) {
         auto &att = attachments[i];
         const auto &b = key.blend[i];
-        att.blendEnable = ((key.color.blend_en >> i) & 1u) ? VK_TRUE : VK_FALSE;
+        att.blendEnable = ((key.color.blend_en >> i) & 1u) && !(key.integer_targets & (3u << (i * 2))) ? VK_TRUE : VK_FALSE;
         att.srcColorBlendFactor = blend_factor(b.src_rgb);
         att.dstColorBlendFactor = blend_factor(b.dst_rgb);
         att.colorBlendOp = blend_op(b.eq_rgb);
@@ -241,7 +411,7 @@ const char *create_graphics_pipeline(
     blend.attachmentCount = rt_count;
     blend.pAttachments = attachments.data();
 
-    constexpr VkDynamicState dynamic_states[] = {
+    std::vector<VkDynamicState> dynamic_states = {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR,
         VK_DYNAMIC_STATE_BLEND_CONSTANTS,
@@ -251,11 +421,47 @@ const char *create_graphics_pipeline(
         VK_DYNAMIC_STATE_STENCIL_REFERENCE,
         VK_DYNAMIC_STATE_LINE_WIDTH,
     };
+    if (dyn_caps.eds1) {
+        dynamic_states.push_back(VK_DYNAMIC_STATE_CULL_MODE_EXT);
+        dynamic_states.push_back(VK_DYNAMIC_STATE_FRONT_FACE_EXT);
+        dynamic_states.push_back(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT);
+        if (key.has_depth) {
+            dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT);
+            dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT);
+            dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT);
+            dynamic_states.push_back(VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT);
+            dynamic_states.push_back(VK_DYNAMIC_STATE_STENCIL_OP_EXT);
+        }
+    }
+    if (dyn_caps.eds2) {
+        dynamic_states.push_back(VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE_EXT);
+        dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT);
+        dynamic_states.push_back(VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT);
+    }
+    if (dyn_caps.eds2_logic_op) dynamic_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
+#ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
+    if (dyn_caps.eds3_depth_clamp) dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT);
+    if (dyn_caps.eds3_polygon_mode) dynamic_states.push_back(VK_DYNAMIC_STATE_POLYGON_MODE_EXT);
+    if (dyn_caps.eds3_alpha_to_coverage) dynamic_states.push_back(VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT);
+    if (dyn_caps.eds3_logic_op_enable) dynamic_states.push_back(VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT);
+    if (key.color_attachments > 0) {
+        if (dyn_caps.eds3_color_blend_enable) dynamic_states.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
+        if (dyn_caps.eds3_color_blend_equation) dynamic_states.push_back(VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT);
+        if (dyn_caps.eds3_color_write_mask) dynamic_states.push_back(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT);
+    }
+    if (dyn_caps.eds3_depth_clip_neg_one) dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT);
+#endif
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = static_cast<uint32_t>(std::size(dynamic_states));
-    dynamic.pDynamicStates = dynamic_states;
+    dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+    dynamic.pDynamicStates = dynamic_states.data();
 
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.flags = flags | key.feedback_flags;
+    VkPipelineCreationFeedbackCreateInfo feedback_info{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+    if (feedback) {
+        feedback_info.pPipelineCreationFeedback = feedback;
+        info.pNext = &feedback_info;
+    }
     info.stageCount = stage_count;
     info.pStages = stages;
     info.pVertexInputState = &vertex_input.info;
@@ -269,7 +475,12 @@ const char *create_graphics_pipeline(
     info.layout = layout;
     info.renderPass = render_pass;
 
-    const VkResult res = vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, out_pipeline);
+    const bool use_libraries = libraries && !key.rasterizer_discard && stage_count >= 2 &&
+                               stages[stage_count - 1].stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+    const VkResult res = use_libraries ? link_graphics_libraries(device, cache, key, info, dyn_caps, *libraries, out_pipeline, feedback)
+                                       : vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, out_pipeline);
+    if (res == VK_PIPELINE_COMPILE_REQUIRED && (flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT))
+        return nullptr;
     if (res != VK_SUCCESS) return "vkCreateGraphicsPipelines failed";
     return nullptr;
 }

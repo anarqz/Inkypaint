@@ -17,6 +17,11 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#include <mmsystem.h>
+#endif
 
 using pc_aot::GuestArena;
 
@@ -251,6 +256,13 @@ int main(int argc, char **argv) {
         horizon.threads.attach_main(context);
         context.rt = &horizon;
         if (boot) {
+#ifdef _WIN32
+            // Presentation and audio both sleep against sub-16 ms deadlines.
+            struct TimerResolution {
+                bool active = timeBeginPeriod(1) == TIMERR_NOERROR;
+                ~TimerResolution() { if (active) timeEndPeriod(1); }
+            } timer_resolution;
+#endif
             if (const auto *romfs = std::getenv("DM_ROMFS")) horizon.romfs.set_image(romfs);
             if (argc == 4) {
                 const auto *main_module = find_module("main");
@@ -262,13 +274,36 @@ int main(int argc, char **argv) {
             if (!std::getenv("DM_PC_NO_AUDIO")) audio_sink.start();
 #ifdef INKYPAINT_AOT_VULKAN
             std::unique_ptr<nvk::VulkanNvnEngine> vk_engine;
+            const char *prewarm = std::getenv("DM_PC_PREWARM_FRAMES");
+            if (prewarm && std::getenv("DM_PC_NO_VULKAN"))
+                throw std::invalid_argument("Pipeline prewarm requires Vulkan");
             if (!std::getenv("DM_PC_NO_VULKAN")) {
                 nvk::EngineConfig vk_cfg{};
                 if (const auto *sd = std::getenv("DM_PC_SHADER_DIR")) vk_cfg.shader_dir = sd;
                 if (const auto *pc = std::getenv("DM_PC_PIPELINE_CACHE")) vk_cfg.pipeline_cache_path = pc;
+                else if (!vk_cfg.shader_dir.empty()) vk_cfg.pipeline_cache_path = vk_cfg.shader_dir / "vk-pipeline.cache";
+                vk_cfg.async_pipelines = true;
+                if (const auto *async = std::getenv("DM_PC_ASYNC_PIPELINES")) vk_cfg.async_pipelines = std::atoi(async) != 0;
                 if (const auto *win = std::getenv("DM_PC_WINDOW")) vk_cfg.windowed = std::atoi(win) != 0;
                 if (const auto *fps = std::getenv("DM_PC_FPS")) vk_cfg.target_fps = static_cast<uint32_t>(std::max(0, std::atoi(fps)));
+                if (prewarm) {
+                    const std::string_view count(prewarm);
+                    const auto [end, ec] = std::from_chars(count.begin(), count.end(), vk_cfg.prewarm_frames);
+                    if (ec != std::errc{} || end != count.end() || !vk_cfg.prewarm_frames ||
+                        vk_cfg.pipeline_cache_path.empty())
+                        throw std::invalid_argument("Pipeline prewarm requires a positive frame count and cache path");
+                    vk_cfg.async_pipelines = false;
+                    vk_cfg.windowed = false;
+                    vk_cfg.target_fps = 0;
+                    // The build tool runs this guest in a separate process with a temporary save.
+                    // Present can run on a guest worker thread. Exit after the cache has been committed.
+                    vk_cfg.prewarm_complete = [](bool saved) { std::_Exit(saved ? 0 : 1); };
+                }
                 vk_engine = std::make_unique<nvk::VulkanNvnEngine>(horizon, vk_cfg);
+                if (prewarm && std::getenv("DM_PC_PREWARM_REUSE") && vk_engine->pipeline_cache_loaded()) {
+                    std::cerr << "[PC Vulkan] pipeline prewarm reused\n";
+                    return 0;
+                }
                 horizon.gpu_backend = vk_engine.get();
                 std::cerr << "PC Vulkan engine active on " << vk_engine->device_name()
                           << " (target " << vk_cfg.target_fps << " fps)\n";

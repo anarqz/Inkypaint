@@ -39,84 +39,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand address = context.IAdd(Register(op.SrcA, RegisterType.Gpr), Const(offset));
 
-            IEnumerable<Block> targets = context.CurrBlock.Successors.Skip(startIndex);
+            // Keep the comparisons at the indirect branch. Chaining them through destination
+            // blocks makes SPIR-V structurization lose alternate paths to shared joins.
+            Block[] targets = context.CurrBlock.Successors.Skip(startIndex)
+                .DistinctBy(target => target.Address).OrderBy(target => target.Address).ToArray();
 
-            bool allTargetsSinglePred = true;
-            int total = context.CurrBlock.Successors.Count - startIndex;
-            int count = 0;
-
-            foreach (Block target in targets.OrderBy(x => x.Address))
+            for (int i = 0; i < targets.Length - 1; i++)
             {
-                if (++count < total && (target.Predecessors.Count > 1 || target.Address <= context.CurrBlock.Address))
-                {
-                    allTargetsSinglePred = false;
-                    break;
-                }
+                ulong target = targets[i].Address;
+                context.BranchIfTrue(context.GetLabel(target), context.ICompareEqual(address, Const((int)target)));
             }
 
-            if (allTargetsSinglePred)
-            {
-                // Chain blocks, each target block will check if the BRX target address
-                // matches its own address, if not, it jumps to the next target which will do the same check,
-                // until it reaches the last possible target, which executed unconditionally.
-                // We can only do this if the BRX block is the only predecessor of all target blocks.
-                // Additionally, this is not supported for blocks located before the current block,
-                // since it will be too late to insert a label, but this is something that can be improved
-                // in the future if necessary.
-
-                IOrderedEnumerable<Block> sortedTargets = targets.OrderBy(x => x.Address);
-
-                Block currentTarget = null;
-                ulong firstTargetAddress = 0;
-
-                foreach (Block nextTarget in sortedTargets)
-                {
-                    if (currentTarget != null)
-                    {
-                        if (currentTarget.Address != nextTarget.Address)
-                        {
-                            context.SetBrxTarget(currentTarget.Address, address, (int)currentTarget.Address, nextTarget.Address);
-                        }
-                    }
-                    else
-                    {
-                        firstTargetAddress = nextTarget.Address;
-                    }
-
-                    currentTarget = nextTarget;
-                }
-
-                context.Branch(context.GetLabel(firstTargetAddress));
-            }
-            else
-            {
-                // Emit the branches sequentially.
-                // This generates slightly worse code, but should work for all cases.
-
-                IOrderedEnumerable<Block> sortedTargets = targets.OrderByDescending(x => x.Address);
-                ulong lastTargetAddress = ulong.MaxValue;
-
-                count = 0;
-
-                foreach (Block target in sortedTargets)
-                {
-                    Operand label = context.GetLabel(target.Address);
-
-                    if (++count < total)
-                    {
-                        if (target.Address != lastTargetAddress)
-                        {
-                            context.BranchIfTrue(label, context.ICompareEqual(address, Const((int)target.Address)));
-                        }
-
-                        lastTargetAddress = target.Address;
-                    }
-                    else
-                    {
-                        context.Branch(label);
-                    }
-                }
-            }
+            context.Branch(context.GetLabel(targets[^1].Address));
         }
 
         public static void Cal(EmitterContext context)

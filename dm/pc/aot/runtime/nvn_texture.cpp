@@ -334,6 +334,7 @@ template<bool Image> void register_texture(Ctx *context) {
     auto &descriptors = pool_entry->second;
     if (!context->x[2]) {
         descriptors.erase(index);
+        host.texture_pool_gen.fetch_add(1, std::memory_order_relaxed);
         return;
     }
 
@@ -344,6 +345,7 @@ template<bool Image> void register_texture(Ctx *context) {
     if constexpr (Image) texture.state.description.flags |= NVN_TEXTURE_FLAGS_IMAGE;
     const auto view = context->x[3] ? read_guest<view_t>(context, context->x[3]) : view_t{};
     descriptors.insert_or_assign(index, TextureDescriptor{texture, view});
+    host.texture_pool_gen.fetch_add(1, std::memory_order_relaxed);
 }
 
 void debug_label(Ctx *) {

@@ -221,6 +221,7 @@ static class SwshXlate
                 var flags = TranslationFlags.MetalImageAtomics |
                     (job["rt"] != null ? 0 : TranslationFlags.MetalUniformBounds | TranslationFlags.MetalBufferImageBias | TranslationFlags.MetalStorageBounds) |
                     (job["debug"] is JsonNode dbg && !(bool)dbg ? 0 : TranslationFlags.DebugMode) |
+                    (job["nvn_draw_point_size"] is JsonNode pointSize && (bool)pointSize ? TranslationFlags.NvnDrawPointSize : 0) |
                     ((string)job["stage"] == "cs" ? TranslationFlags.Compute : 0) |
                     ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0);
                 RayTracingProgram rt = ReadRayTracingProgram(job["rt"] as JsonObject);

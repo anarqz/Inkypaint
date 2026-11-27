@@ -209,8 +209,13 @@ template<size_t DescriptorSize, bool Samplers = false> void initialize_descripto
     write_guest(context, context->x[0], DescriptorPool{context->x[1], offset, uint32_t(count), 0});
     auto &state = horizon(context);
     std::lock_guard lock(state.mutex);
-    if constexpr (Samplers) state.sampler_descriptors[context->x[0]].clear();
-    else state.texture_descriptors[context->x[0]].clear();
+    if constexpr (Samplers) {
+        state.sampler_descriptors[context->x[0]].clear();
+        state.sampler_pool_gen.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        state.texture_descriptors[context->x[0]].clear();
+        state.texture_pool_gen.fetch_add(1, std::memory_order_relaxed);
+    }
     context->x[0] = 1;
 }
 
@@ -218,8 +223,13 @@ template<bool Samplers> void finalize_descriptor_pool(Ctx *context) {
     write_guest(context, context->x[0], DescriptorPool{});
     auto &state = horizon(context);
     std::lock_guard lock(state.mutex);
-    if constexpr (Samplers) state.sampler_descriptors.erase(context->x[0]);
-    else state.texture_descriptors.erase(context->x[0]);
+    if constexpr (Samplers) {
+        state.sampler_descriptors.erase(context->x[0]);
+        state.sampler_pool_gen.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        state.texture_descriptors.erase(context->x[0]);
+        state.texture_pool_gen.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void debug_label(Ctx *) {
