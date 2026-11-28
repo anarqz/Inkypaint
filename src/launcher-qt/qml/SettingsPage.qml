@@ -31,14 +31,18 @@ PageScroll {
             required property var modelData
             objectName: modelData.title
             Layout.fillWidth: true
-            enabled: app.prepared || app.settings.exists
-            opacity: enabled ? 1 : 0.5
+            id: card
+            // the settings belong to the prepared game, but the language is there before setup: a player picks the
+            // launcher's language for the setup screens too (the game's file is made with the first change)
+            readonly property bool ready: app.prepared || app.settings.exists
             ColumnLayout {
                 width: parent.width
                 spacing: 16
                 InkText { text: qsTr(modelData.title); kind: "title" }
                 Flow {
                     visible: modelData.title === "Graphics"
+                    enabled: card.ready
+                    opacity: enabled ? 1 : 0.5
                     Layout.fillWidth: true
                     spacing: 10
                     Repeater {
@@ -58,6 +62,8 @@ PageScroll {
                 }
                 RowLayout {
                     visible: modelData.title === "Controls"
+                    enabled: card.ready
+                    opacity: enabled ? 1 : 0.5
                     InkButton { text: qsTr("Change keyboard input"); onClicked: app.pane = "keyboardInput" }
                     InkButton { text: qsTr("Change controller input"); onClicked: app.pane = "controllerInput" }
                 }
@@ -72,6 +78,8 @@ PageScroll {
                         readonly property string shownDetail: modelData.key === "language" && app.customLanguages ? "" : qsTr(modelData.detail)
                         Layout.fillWidth: true
                         spacing: 16
+                        enabled: card.ready || modelData.key === "language"
+                        opacity: enabled ? 1 : 0.5
                         ColumnLayout {
                             // the room the control leaves: its preferred width 0, so a long detail wraps instead
                             // of running under the control, and a row without one still pushes it to the right

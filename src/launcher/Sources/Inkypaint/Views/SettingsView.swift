@@ -22,7 +22,23 @@ struct SettingsView: View {
 
     var body: some View {
         let settings = model.settings
+        // the settings belong to the prepared game, but the language is there before setup: a player picks the
+        // launcher's language for the setup screens too (the game's file is made with the first change)
+        let ready = model.isPrepared || settings.exists
         Form {
+            if !ready {
+                Section {
+                    ContentUnavailableView {
+                        Label(L("Set Up the Game First"), systemImage: "slider.horizontal.3")
+                    } description: {
+                        Text(L("Settings belong to the prepared game."))
+                    } actions: {
+                        Button(L("Go to Game Files")) { model.pane = .files }
+                            .buttonStyle(.glassProminent)
+                            .tint(Ink.purple)
+                    }
+                }
+            }
             if !inputPage.isEmpty { Button(L("Back to Settings")) { model.pane = .settings } }
             if inputPage == "controller" {
                 Section {
@@ -52,15 +68,16 @@ struct SettingsView: View {
                                 Button(L(preset)) { settings.applyGraphicsPreset(preset) }
                             }
                         }
+                        .disabled(!ready)
                         Text(L("Settings marked next launch need a restart. Change individual settings below."))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if group.title == "Controls" {
-                        Button(L("Change keyboard input")) { model.pane = .keyboardInput }
-                        Button(L("Change controller input")) { model.pane = .controllerInput }
+                        Button(L("Change keyboard input")) { model.pane = .keyboardInput }.disabled(!ready)
+                        Button(L("Change controller input")) { model.pane = .controllerInput }.disabled(!ready)
                     }
                     ForEach(group.settings) { def in
-                        if def.key == "language" { languageRows(def, settings) } else { row(def, settings) }
+                        if def.key == "language" { languageRows(def, settings) } else { row(def, settings).disabled(!ready) }
                     }
                 } header: {
                     HStack(spacing: 10) {
@@ -86,6 +103,7 @@ struct SettingsView: View {
                         .disabled(!settings.exists)
                     Spacer()
                     Button(L("Reset to Defaults"), role: .destructive) { confirmReset = true }
+                        .disabled(!ready)
                 }
                 if let error = settings.error {
                     Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -94,22 +112,6 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(inputPage == "keyboard" ? L("Keyboard input") : inputPage == "controller" ? L("Controller input") : L("Settings"))
-        .disabled(!model.isPrepared && !settings.exists)
-        .overlay {
-            if !model.isPrepared && !settings.exists {
-                ContentUnavailableView {
-                    Label(L("Set Up the Game First"), systemImage: "slider.horizontal.3")
-                } description: {
-                    Text(L("Settings belong to the prepared game."))
-                } actions: {
-                    Button(L("Go to Game Files")) { model.pane = .files }
-                        .buttonStyle(.glassProminent)
-                        .tint(Ink.purple)
-                }
-                .glassEffect(.regular, in: .rect(cornerRadius: 28))
-                .padding(40)
-            }
-        }
         .confirmationDialog(L("Reset all game settings to their defaults?"), isPresented: $confirmReset) {
             Button(L("Reset"), role: .destructive) { settings.resetAll() }
         }
