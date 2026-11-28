@@ -174,6 +174,7 @@ typedef struct SslConn {
     int verify_error;  /* the Result of the failed certificate check, until GetVerifyCertError */
     int sock_err;      /* the stack's error (SNX_E*) under the last TLS call */
     int alert;         /* the fatal alert the server sent during it, -1 for none */
+    u8 grid0;          /* inkypaint: conn_prepare sent it to GRID0+ (grid0_tls_note) */
     u8 option[SSL_OPT_COUNT];
     char host[SSL_HOST_MAX + 1];
 } SslConn;
