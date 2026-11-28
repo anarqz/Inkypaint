@@ -901,6 +901,13 @@ setting Camera vertical sensitivity
     default 100
     step 1
     help The native mouse camera's vertical turn, in percent of the horizontal one
+setting Screen-space camera turn
+    key mouselook_screen_space
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = the native mouse camera moves the same distance on screen on both axes at any tilt: the vertical
+    help turn is scaled by the cosine of the pitch. 0 = equal degrees on both axes
 setting Input rate
     key input_rate
     int 50 240

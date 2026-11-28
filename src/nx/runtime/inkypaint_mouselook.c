@@ -7,11 +7,17 @@
    0xa8fbe20 is the player camera's main update (x0 the PlayerCamera). Its gyro path: a per-pass sample lands
    at camera+0x166c/+0x1670 (0xa8f5530), written by an earlier pass and only read by the update, which feeds
    it through an input filter into the direction the view error-chases, and the chase turns 0.15 of the
-   error a pass (0xa8ff3fc to 0xa8ff4c0) while camera+0x1770 only tracks what it has not applied yet. The
-   wrapper adds the mouse's counts to the sample, so no rate and no dt: the turn is independent of how
-   often the update runs. The pitch the update takes from the controller's attitude matrix at
-   [[camera+0x1970]+0x60]+0x3f50 (stored at camera+0x162c, 0xa8fe2c8), which the wrapper sets to the pitch
-   the mouse has turned to, so the game's limits still apply. */
+   error a pass (0xa8ff3fc to 0xa8ff4c0) while camera+0x1770 only tracks what it has not applied yet. That
+   filter is per pass and nonlinear, so a turn that arrives after skipped updates did not add up.
+
+   The wrapper turns the view vector at camera+0x18c/+0x190/+0x194 itself, after the update, by the mouse's
+   turn. The game's own rotation blocks also turn this vector, and the wrapper's turn is applied last, so the
+   movement is one to one with the mouse and has no per-pass smoothing. The per-pass sample at camera+0x166c is
+   not written.
+
+   The pitch the update takes from the controller's attitude matrix at [[camera+0x1970]+0x60]+0x3f50 (stored
+   at camera+0x162c, 0xa8fe2c8), which the wrapper sets to the pitch the mouse has turned to, so the game's
+   limits still apply. */
 #include "nx/runtime/inkypaint_mouselook.h"
 #include "nx/runtime/inkypaint_mouselook_common.h"
 #include "nx/runtime/driver/inkypaint.h"
@@ -22,12 +28,6 @@
 
 static EngineHook g_camera;
 
-static void splatoon_yaw_add(MouselookCam* m, uint64_t camera, uint64_t sensor, float yaw, float rad) {
-    /* the sample at +0x166c/+0x1670 is a per-pass turn the update only reads, so it keeps what this adds */
-    inkypaint_write_f32(camera + 0x166c, inkypaint_read_f32(camera + 0x166c) + yaw);
-    inkypaint_write_f32(camera + 0x1670, inkypaint_read_f32(camera + 0x1670) + yaw);
-}
-
 /* The camera stops looking up before 80: with that as the end, the mouse went past where the view stopped
    and had to come back the difference before it looked down again. 60 removed it in play (mouselook_up
    sets it) */
@@ -36,7 +36,6 @@ static MouselookCam g_cam = {
     .sensor_off = 0x1970,
     .sensor_link = 0x60,
     .view_off = 0x18c,
-    .yaw_add = splatoon_yaw_add,
     .limit_up = 60.0f,
     .limit_down = -PITCH_LIMIT,
     .trace = -1,
