@@ -40,13 +40,11 @@ void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineH
     if (kbm_look_take(&dx, &dy) && camera) {
         float scale = BASE_DEG * (float)g_settings.camera_sensitivity / 100.0f;
         float sy = (float)g_settings.camera_vertical_sensitivity / 100.0f;
-        float vs = g_settings.screen_space_camera_turn ? cosf(m->pitch_deg * PI_F / 180.0f) : 1.0f;
-        if (vs < 0.0f) vs = 0.0f;
         if (trace) {
             m->trace_dx += dx;
             m->trace_dy += dy;
         }
-        m->pitch_deg -= dy * scale * sy * vs * (g_settings.mouse_invert_vertical ? -1.0f : 1.0f);
+        m->pitch_deg -= dy * scale * sy * (g_settings.mouse_invert_vertical ? -1.0f : 1.0f);
         m->pitch_deg = fminf(fmaxf(m->pitch_deg, m->limit_down), m->limit_up);
         if (dx != 0) view_turn = YAW_SIGN * dx * scale;
         if (sensor) {
@@ -72,7 +70,15 @@ void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineH
     }
     m->was_hold = hold;
     hook->original(c, entry);
-    if (view_turn != 0.0f) turn_view(m, camera, view_turn);
+    if (view_turn != 0.0f) {
+        /* The vertical is the reference axis. A yaw of one degree covers only cos(pitch) degrees on the screen,
+           so the horizontal turn is divided by that cosine. The vertical turn stays the calibrated one, and both
+           axes cover the same distance on the screen at any tilt without the whole camera slowing down. The
+           pitch is the clamped one of this pass, after the hold has reset it. */
+        if (g_settings.screen_space_camera_turn)
+            view_turn /= fmaxf(cosf(m->pitch_deg * PI_F / 180.0f), 0.05f);
+        turn_view(m, camera, view_turn);
+    }
     /* mouselook_trace=1: the pitch we set, what the camera holds after its update, the tilt parameter and
        the angle the game chases with it when the game has them, and the view, about every third of a second */
     if (trace) {
