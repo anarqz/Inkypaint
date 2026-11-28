@@ -8,8 +8,11 @@ Writes <gen dir>/<module>_NNN.cpp (functions), <gen dir>/<module>_table.cpp (add
 and <gen dir>/<module>_stats.json (coverage and the most common unsupported encodings).
 """
 import argparse
+import array
 import collections
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
+import mmap
 import os
 import re
 import struct
@@ -38,7 +41,8 @@ def disasm(word, pc):
 class Module:
     def __init__(self, out: Path, name: str):
         self.info = json.loads((out / f"{name}.json").read_text())
-        self.img = (out / f"{name}.img").read_bytes()
+        self._img_file = (out / f"{name}.img").open("rb")
+        self.img = mmap.mmap(self._img_file.fileno(), 0, access=mmap.ACCESS_READ)
         self.base = 0  # lifted module-relative; generated code adds the runtime base MB
         self.funcs = json.loads((out / f"{name}.funcs.json").read_text())
         self.starts = {
@@ -50,6 +54,33 @@ class Module:
         self.leaf_returns = set()
         text = next(s for s in self.info["segments"] if s["name"] == "text")
         self.text = (self.base + text["addr"], self.base + text["addr"] + text["size"])
+
+    def close(self):
+        if getattr(self, "img", None) is not None:
+            self.img.close()
+            self.img = None
+        if getattr(self, "_img_file", None) is not None:
+            self._img_file.close()
+            self._img_file = None
+
+    def word(self, addr):
+        return struct.unpack_from("<I", self.img, addr - self.base)[0]
+
+    def read(self, addr, size, signed):
+        fmt = {1: "b", 2: "h", 4: "i", 8: "q"}[size]
+        return struct.unpack_from("<" + (fmt if signed else fmt.upper()), self.img, addr - self.base)[0]
+
+
+class WorkerModule:
+    """Lightweight read-only view of a module for ProcessPoolExecutor workers (shares .img via mmap)."""
+    def __init__(self, img_path: Path, text, starts, direct_starts, leaf_returns):
+        self._img_file = img_path.open("rb")
+        self.img = mmap.mmap(self._img_file.fileno(), 0, access=mmap.ACCESS_READ)
+        self.base = 0
+        self.text = text
+        self.starts = starts
+        self.direct_starts = direct_starts
+        self.leaf_returns = leaf_returns
 
     def word(self, addr):
         return struct.unpack_from("<I", self.img, addr - self.base)[0]
@@ -518,19 +549,35 @@ VREG_RE = re.compile(r"c->v\[(\d+)\]")
 VWRITE_RE = re.compile(r"\bV_(\d+)(?:\.(?:lo|hi|b|h|w|f|d)(?:\[[^\]]*\])?)?\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)")
 VSETL_RE = re.compile(r"\bsetl<[^<>()]*>\(V_(\d+),")
 VBIT0 = 40   # V register n's bit in the dirty sets: 1 << (VBIT0 + n)
+_LDST_RE = re.compile(r"\b(ld|st)<([^<>()]*)>\(")
+_TAIL_RET_RE = re.compile(r"\s*return;")
+_SP_WRITE_RE = re.compile(r"\bSP_\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)")
+_FLAG_FIELD_WRITE_RE = re.compile(r"\bF\.(n|z|cf|vf)\s*=(?!=)")
+_FLAG_WHOLE_WRITE_RE = re.compile(r"\bF\s*=(?!=)")
+_XREG_USED_RE = re.compile(r"\bX_(\d+)\b")
+_VREG_USED_RE = re.compile(r"\bV_(\d+)\b")
+_MB_RE = re.compile(r"\bMB\b")
 
 
 def rewrite_line(text):
     """A line with registers, sp and flags as locals and its escapes wrapped: \\x01W<n>\\x01 (write back) and \\x01R
     (read again) placeholders, filled in by regcache. -> (text, escapes, ends): whether it has escapes that
     continue, and whether every way through it leaves the function."""
-    text = FLAG_HELPERS_RE.sub(lambda m: f"{m.group(1)}{m.group(2) or ''}(&F{m.group(3)}", text)
-    text = REG_RE.sub(r"X_\1", text)
-    if VREGCACHE:
-        text = VREG_RE.sub(r"V_\1", text)
-    text = text.replace("c->sp", "SP_")
-    text = FLAG_RE.sub(r"F.\1", text)
-    text = re.sub(r"\b(ld|st)<([^<>()]*)>\(", lambda m: f"{m.group(1)}m<{m.group(2)}>(M_, ", text)
+    if "c->" in text or "(c" in text:
+        if "(" in text:
+            text = FLAG_HELPERS_RE.sub(lambda m: f"{m.group(1)}{m.group(2) or ''}(&F{m.group(3)}", text)
+        if "c->" in text:
+            text = REG_RE.sub(r"X_\1", text)
+            if VREGCACHE:
+                text = VREG_RE.sub(r"V_\1", text)
+            if "c->sp" in text:
+                text = text.replace("c->sp", "SP_")
+            if "c->" in text:
+                text = FLAG_RE.sub(r"F.\1", text)
+    if "<" in text and ("ld<" in text or "st<" in text):
+        text = _LDST_RE.sub(lambda m: f"{m.group(1)}m<{m.group(2)}>(M_, ", text)
+    if "(c" not in text and "return" not in text:
+        return text, False
     res, i, resumes = [], 0, False
     while True:
         m = CALL_RE.search(text, i)
@@ -563,10 +610,10 @@ def rewrite_line(text):
         stmt = text[m.start():j + 1]
         res.append(text[i:m.start()])
         k = j + 1
-        tail = re.match(r"\s*return;", text[k:])
+        tail = _TAIL_RET_RE.match(text, k)
         if tail:
             res.append("{ \x01W " + stmt + " return; }")
-            k += tail.end()
+            k = tail.end()
         elif name in NORETURN:
             res.append("{ \x01W " + stmt + " }")
         else:
@@ -581,13 +628,17 @@ SP_BIT, FLAGS_BIT = 1 << 32, 1 << 33
 
 def written_bits(text):
     bits = 0
-    for n in WRITE_RE.findall(text):
-        bits |= 1 << int(n)
-    for n in VWRITE_RE.findall(text) + VSETL_RE.findall(text):
-        bits |= 1 << (VBIT0 + int(n))
-    if re.search(r"\bSP_\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)", text):
+    if "X_" in text:
+        for n in WRITE_RE.findall(text):
+            bits |= 1 << int(n)
+    if VREGCACHE and "V_" in text:
+        for n in VWRITE_RE.findall(text):
+            bits |= 1 << (VBIT0 + int(n))
+        for n in VSETL_RE.findall(text):
+            bits |= 1 << (VBIT0 + int(n))
+    if "SP_" in text and _SP_WRITE_RE.search(text):
         bits |= SP_BIT
-    if "&F" in text or re.search(r"\bF\.(n|z|cf|vf)\s*=(?!=)", text) or re.search(r"\bF\s*=(?!=)", text):
+    if "F" in text and ("&F" in text or _FLAG_FIELD_WRITE_RE.search(text) or _FLAG_WHOLE_WRITE_RE.search(text)):
         bits |= FLAGS_BIT
     return bits
 
@@ -595,13 +646,12 @@ def written_bits(text):
 def regcache(units, entries):
     """Rewrites the units' lines to keep registers in locals; -> the function's declarations. A write-back stores
     the locals that may differ from the Ctx there: written since the entry or the last escape on some way to it."""
-    escapes = []
     for u in units:
         if u["text"] is None:
             u["w"], u["resumes"] = 0, False
             continue
         u["text"], u["resumes"] = rewrite_line(u["text"])
-        u["w"] = written_bits(u["text"].replace("\x01R", ""))
+        u["w"] = written_bits(u["text"].replace("\x01R", "") if "\x01R" in u["text"] else u["text"])
     # forward dataflow: registers that may differ from the Ctx on entry to each unit
     dirty = [None] * len(units)
     work = []
@@ -617,10 +667,10 @@ def regcache(units, entries):
                 dirty[j] = out if dirty[j] is None else dirty[j] | out
                 work.append(j)
     text_all = "\n".join(u["text"] for u in units if u["text"])
-    regs = sorted({int(n) for n in re.findall(r"\bX_(\d+)\b", text_all)})
+    regs = sorted({int(n) for n in _XREG_USED_RE.findall(text_all)}) if "X_" in text_all else []
     sp_used = "SP_" in text_all
     flags_used = "F." in text_all or "&F" in text_all or "F = " in text_all
-    vregs = sorted({int(n) for n in re.findall(r"\bV_(\d+)\b", text_all)})
+    vregs = sorted({int(n) for n in _VREG_USED_RE.findall(text_all)}) if VREGCACHE and "V_" in text_all else []
     rl = [f"X_{n} = c->x[{n}];" for n in regs] + [f"V_{n} = c->v[{n}];" for n in vregs]
     if sp_used:
         rl.append("SP_ = c->sp;")
@@ -630,7 +680,8 @@ def regcache(units, entries):
 
     def write_back(bits):
         wb = [f"c->x[{n}] = X_{n};" for n in range(32) if bits >> n & 1]
-        wb += [f"c->v[{n}] = V_{n};" for n in range(32) if bits >> (VBIT0 + n) & 1]
+        if VREGCACHE:
+            wb += [f"c->v[{n}] = V_{n};" for n in range(32) if bits >> (VBIT0 + n) & 1]
         if bits & SP_BIT:
             wb.append("c->sp = SP_;")
         if bits & FLAGS_BIT:
@@ -639,13 +690,17 @@ def regcache(units, entries):
 
     uses_mb = False
     for i, u in enumerate(units):
-        if u["text"] is None:
+        t = u["text"]
+        if t is None:
             continue
         # (unreachable units: everything their line writes)
-        t = u["text"].replace("\x01W", write_back((dirty[i] or 0) | u["w"])).replace("\x01R", reload)
-        if re.search(r"\bMB\b", t):
+        if "\x01W" in t:
+            t = t.replace("\x01W", write_back((dirty[i] or 0) | u["w"]))
+        if "\x01R" in t:
+            t = t.replace("\x01R", reload)
+        if "MB" in t and _MB_RE.search(t):
             uses_mb = True
-            t = re.sub(r"\bMB\b", "MB_", t)
+            t = _MB_RE.sub("MB_", t)
         u["text"] = t
     decls = []
     if "M_" in text_all:
@@ -676,6 +731,56 @@ def tail_call(mod, target, pc, callees):
     return f"call_indirect(c, {a64.guest_addr(target)}); return;"
 
 
+_WORKER_MOD = None
+_WORKER_ASM = False
+
+
+def _pack_u64_set(values):
+    return array.array("Q", values).tobytes()
+
+
+def _unpack_u64_set(raw):
+    arr = array.array("Q")
+    arr.frombytes(raw)
+    return set(arr)
+
+
+def _worker_init(img_path_str, module_name, text_range, starts_raw, direct_raw, leaf_raw, asm_flag):
+    global _WORKER_MOD, _WORKER_ASM, PREFIX
+    PREFIX = module_name
+    _WORKER_ASM = asm_flag
+    _WORKER_MOD = WorkerModule(
+        Path(img_path_str),
+        text_range,
+        _unpack_u64_set(starts_raw),
+        _unpack_u64_set(direct_raw),
+        _unpack_u64_set(leaf_raw),
+    )
+
+
+def _lift_batch(batch):
+    mod = _WORKER_MOD
+    asm_flag = _WORKER_ASM
+    direct_starts = mod.direct_starts
+    local_stats = {
+        "functions": 0,
+        "instructions": 0,
+        "functions_with_unsupported": 0,
+        "jump_tables": 0,
+        "jump_tables_superset": 0,
+        "indirect_tail_calls": 0,
+        "blocked_by": collections.Counter(),
+        "unsupported_insns": collections.Counter(),
+    }
+    results = []
+    for start, size, entries, clean_addrs, is_hot in batch:
+        code, callees, ok = lift_function(mod, start, size, asm_flag, local_stats, entries)
+        direct_callees = tuple(t for t in callees if t in direct_starts)
+        defs = tuple(entries) if entries else (start,)
+        results.append((code, direct_callees, ok, defs, clean_addrs, is_hot))
+    return results, local_stats
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
@@ -687,6 +792,7 @@ def main():
     ap.add_argument("--include-leaf-returns", action="store_true",
                     help="Include every discovered single-instruction RET entry in a subset build")
     ap.add_argument("--chunk", type=int, default=600)
+    ap.add_argument("--jobs", "-j", type=int, default=1, help="parallel worker processes for function lifting")
     ap.add_argument("--asm", action="store_true", help="annotate each line with its disassembly")
     ap.add_argument("--stats-only", action="store_true")
     ap.add_argument("--hot", help="file of function names (<module>_<hex>, one a line): lifted into <module>_hot_*.cpp, "
@@ -785,43 +891,87 @@ def main():
     for f in funcs:
         if "region" in f:
             region_members.setdefault(f["region"], []).append(f)
-    for idx, f in enumerate(funcs):
+
+    work_items = []
+    for f in funcs:
         start = mod.base + f["addr"]
         is_hot = f["addr"] in hot or any(m["addr"] in hot for m in region_members.get(f.get("region"), []))
         if "region" in f:
             if f["region"] != f["addr"]:
                 continue  # lifted together with the region's first entry
             members = region_members[f["region"]]
-            entries = sorted({mod.base + a for m in members for a in (m["addr"], *m.get("extra_entries", ()))})
-            code, callees, ok = lift_function(mod, start, sum(m["size"] for m in members), a.asm, stats, entries)
-            if ok:
-                clean.extend(m["addr"] for m in members)
-            defs = set(entries)
+            entries = sorted({mod.base + addr for m in members for addr in (m["addr"], *m.get("extra_entries", ()))})
+            clean_addrs = tuple(m["addr"] for m in members)
+            work_items.append((start, sum(m["size"] for m in members), entries, clean_addrs, is_hot))
         elif f.get("extra_entries"):
             entries = sorted({start, *(mod.base + e for e in f["extra_entries"])})
-            code, callees, ok = lift_function(mod, start, f["size"], a.asm, stats, entries)
-            if ok:
-                clean.append(f["addr"])
-            defs = set(entries)
+            work_items.append((start, f["size"], entries, (f["addr"],), is_hot))
         else:
-            code, callees, ok = lift_function(mod, start, f["size"], a.asm, stats)
-            if ok:
-                clean.append(f["addr"])
-            defs = {start}
+            work_items.append((start, f["size"], None, (f["addr"],), is_hot))
+
+    def emit_item(code, direct_callees, ok, defs, clean_addrs, is_hot):
+        if ok:
+            clean.extend(clean_addrs)
         is_huge = len(code) >= HUGE_FN_BYTES and not is_hot
         target = hotc if is_hot else (o0c if is_huge else normal)
         target.count += 1
         target.bytes += len(code)
         target.code.append(code)
-        target.defs |= defs
-        target.callees |= {t for t in callees if t in mod.direct_starts}
+        target.defs.update(defs)
+        target.callees.update(direct_callees)
         if target.count >= target.size or target.bytes >= target.max_bytes:
             target.flush()
-        if idx % 20000 == 0 and idx:
-            print(f"  {idx:,}/{len(funcs):,}", flush=True)
+
+    total_items = len(work_items)
+    workers = max(1, min(a.jobs, os.cpu_count() or 1))
+    if workers > 1 and total_items >= 2000:
+        batch_size = max(250, min(1000, total_items // (workers * 8)))
+        batches = [work_items[i:i + batch_size] for i in range(0, total_items, batch_size)]
+        initargs = (
+            str(Path(a.out) / f"{a.module}.img"),
+            a.module,
+            mod.text,
+            _pack_u64_set(mod.starts),
+            _pack_u64_set(mod.direct_starts),
+            _pack_u64_set(mod.leaf_returns),
+            bool(a.asm),
+        )
+        done_items = 0
+        next_report = 20000
+        ready = {}
+        next_batch = 0
+        with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init, initargs=initargs) as pool:
+            futs = {pool.submit(_lift_batch, b): bi for bi, b in enumerate(batches)}
+            for fut in as_completed(futs):
+                bi = futs[fut]
+                batch_res, local_stats = fut.result()
+                ready[bi] = (batch_res, local_stats)
+                done_items += len(batch_res)
+                while done_items >= next_report and next_report < total_items:
+                    print(f"  {done_items:,}/{total_items:,}", flush=True)
+                    next_report += 20000
+                while next_batch in ready:
+                    b_res, b_stats = ready.pop(next_batch)
+                    for k in ("functions", "instructions", "functions_with_unsupported",
+                              "jump_tables", "jump_tables_superset", "indirect_tail_calls"):
+                        stats[k] += b_stats[k]
+                    stats["blocked_by"].update(b_stats["blocked_by"])
+                    stats["unsupported_insns"].update(b_stats["unsupported_insns"])
+                    for item in b_res:
+                        emit_item(*item)
+                    next_batch += 1
+    else:
+        direct_starts = mod.direct_starts
+        for idx, (start, size, entries, clean_addrs, is_hot) in enumerate(work_items):
+            code, callees, ok = lift_function(mod, start, size, a.asm, stats, entries)
+            defs = tuple(entries) if entries else (start,)
+            emit_item(code, (t for t in callees if t in direct_starts), ok, defs, clean_addrs, is_hot)
+            if idx % 20000 == 0 and idx:
+                print(f"  {idx:,}/{total_items:,}", flush=True)
     normal.flush()
     hotc.flush()
     o0c.flush()
+    mod.close()
     if not a.stats_only:
         for old in gen.glob(f"{a.module}_*.cpp"):
             suffix = old.stem[len(a.module) + 1:]

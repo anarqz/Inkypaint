@@ -1,16 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef _USE_MATH_DEFINES
+#define _USE_MATH_DEFINES
+#endif
+#include <cmath>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 #include "guest_memory.h"
+#include "motion_fusion.h"
 #include "npad_state.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cmath>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
-#if defined(__linux__)
+#include <vector>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <hidsdi.h>
+#include <hidpi.h>
+#include <setupapi.h>
+#elif defined(__linux__)
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -117,52 +136,464 @@ struct SixAxisState {
 };
 static_assert(sizeof(SixAxisState) == 0x60);
 
-struct LinuxImuReader {
-    std::mutex mu;
+struct MotionSample {
+    uint64_t t_ns = 0;
     float acc[3]{0.0f, 0.0f, -1.0f};
     float gyro[3]{0.0f, 0.0f, 0.0f};
     float angle[3]{0.0f, 0.0f, 0.0f};
     float dir[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
-    int64_t sampling = 1 << 16;
-    bool active = false;
+};
+
+// Cross-platform Six-Axis IMU reader & sensor fusion ported from nxnative's Apple Silicon
+// motion_fusion.h + hle_hid.c (Mahony tilt correction, automatic rest-offset bias learning,
+// 128-entry timestamped ring with 5 ms interpolation).
+struct HostImuReader {
+    static constexpr uint64_t SixPeriodNs = 5'000'000ull;
+    static constexpr uint64_t MotionStaleNs = 300'000'000ull;
+    static constexpr uint64_t RestGapNs = 100'000'000ull;
+    static constexpr uint64_t BlendMaxNs = 50'000'000ull;
+    static constexpr size_t RingSize = 128;
+
+    std::mutex mu;
+    motion_state st{};
+    motion_rest rest{};
+    motion_map axis_map{{0, 1, 2}, {1, 1, 1}, 1, 1};
+    float motion_gain = 0.5f;
+    bool motion_off = false;
+    bool motion_log = false;
+    uint64_t last_sample_ns = 0;
+    uint64_t logged_ns = 0;
+    MotionSample ring[RingSize]{};
+    size_t ring_head = 0;
+    size_t ring_count = 0;
+    int64_t hwm_tick = 0;
     std::atomic_bool started{false};
+    std::atomic_bool env_loaded{false};
+
+    static uint64_t monotonic_ns() {
+        static const auto t0 = std::chrono::steady_clock::now();
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()) +
+            SixPeriodNs * 64ull;
+    }
+
+    void load_env_once() {
+        if (env_loaded.exchange(true)) return;
+        std::lock_guard lock(mu);
+        motion_reset(&st);
+        motion_rest_reset(&rest);
+        if (const char *e = std::getenv("DM_MOTION"); e && *e) motion_off = (std::atoi(e) == 0);
+        if (const char *e = std::getenv("DM_MOTION_AXES"); e && *e) {
+            if (!motion_map_parse(&axis_map, e))
+                std::fprintf(stderr, "[hid] DM_MOTION_AXES='%s' invalid; using identity x,y,z\n", e);
+        }
+        if (const char *e = std::getenv("DM_MOTION_ACC_SIGN"); e && std::atof(e) < 0.0)
+            axis_map.acc_sign = -1.0f;
+        if (const char *e = std::getenv("DM_MOTION_GAIN"); e && *e)
+            motion_gain = static_cast<float>(std::atof(e));
+        if (const char *e = std::getenv("DM_MOTION_LOG"); e && std::atoi(e) != 0)
+            motion_log = true;
+    }
 
     void ensure_started() {
+        load_env_once();
+        if (motion_off) return;
         if (started.exchange(true)) return;
-#if defined(__linux__)
+#if defined(_WIN32)
+        std::thread([this] { run_windows(); }).detach();
+#elif defined(__linux__)
         std::thread([this] { run_linux(); }).detach();
 #endif
     }
 
-#if defined(__linux__)
-    static void ortho_integrate(float dir[9], const float gyro_rev_s[3], float dt) {
-        constexpr float TwoPi = 6.28318530718f;
-        const float wx = gyro_rev_s[0] * TwoPi * dt;
-        const float wy = gyro_rev_s[1] * TwoPi * dt;
-        const float wz = gyro_rev_s[2] * TwoPi * dt;
-        // Small-angle right-multiply: R' = R * (I + [w]_x)
-        float n[9];
-        for (int r = 0; r < 3; ++r) {
-            const float rx = dir[r * 3 + 0], ry = dir[r * 3 + 1], rz = dir[r * 3 + 2];
-            n[r * 3 + 0] = rx + ry * wz - rz * wy;
-            n[r * 3 + 1] = ry + rz * wx - rx * wz;
-            n[r * 3 + 2] = rz + rx * wy - ry * wx;
+    // Push one sample already mapped into Switch SixAxis frame:
+    // acc_sw: gravity vector in G ((0, 0, -1) lying flat face-up)
+    // rot_sw: angular velocity in rad/s (+X pitch nose up, +Y roll right-down, +Z yaw left)
+    void push_switch_sample(const float acc_sw[3], const float rot_sw[3], uint64_t sample_ns = 0) {
+        if (motion_off) return;
+        for (int i = 0; i < 3; ++i)
+            if (!std::isfinite(acc_sw[i]) || !std::isfinite(rot_sw[i])) return;
+        const uint64_t now = monotonic_ns();
+        const uint64_t t = sample_ns ? sample_ns : now;
+        std::lock_guard lock(mu);
+        if (!last_sample_ns || now - last_sample_ns > MotionStaleNs) {
+            motion_reset(&st);
+            ring_head = 0;
+            ring_count = 0;
+            if (last_sample_ns) motion_rest_reset(&rest);
+            last_sample_ns = 0;
+        } else if (t > last_sample_ns && (t - last_sample_ns) > RestGapNs) {
+            motion_rest_break(&rest);
         }
-        // Gram-Schmidt orthonormalize rows.
-        auto norm3 = [](float *v) {
-            const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-            if (l > 1e-6f) { v[0] /= l; v[1] /= l; v[2] /= l; }
-        };
-        norm3(&n[0]);
-        const float d01 = n[0] * n[3] + n[1] * n[4] + n[2] * n[5];
-        for (int i = 0; i < 3; ++i) n[3 + i] -= d01 * n[i];
-        norm3(&n[3]);
-        n[6] = n[1] * n[5] - n[2] * n[4];
-        n[7] = n[2] * n[3] - n[0] * n[5];
-        n[8] = n[0] * n[4] - n[1] * n[3];
-        std::memcpy(dir, n, sizeof n);
+        if (last_sample_ns && t <= last_sample_ns) return;
+        const float dt = last_sample_ns ? static_cast<float>(double(t - last_sample_ns) * 1e-9) : 0.0f;
+        const double t_sec = double(t) * 1e-9;
+        // Learn and smoothly subtract controller gyro rest bias (Apple Silicon motion_fusion.h).
+        float rot_corr[3];
+        motion_rest_update(&rest, acc_sw, rot_sw, t_sec);
+        motion_rest_apply(&rest, rot_sw, t_sec, rot_corr);
+        motion_update(&st, &axis_map, acc_sw, rot_corr, dt, motion_gain);
+        if (motion_log && (!logged_ns || t - logged_ns > 1'000'000'000ull)) {
+            logged_ns = t;
+            std::fprintf(stderr,
+                         "[hid] motion: acc %+.2f %+.2f %+.2f G, gyro %+.3f %+.3f %+.3f rev/s "
+                         "(flat still = acc 0 0 -1)\n",
+                         st.acc[0], st.acc[1], st.acc[2], st.gyro[0], st.gyro[1], st.gyro[2]);
+        }
+        last_sample_ns = t;
+        MotionSample &slot = ring[(ring_head + ring_count) % RingSize];
+        slot.t_ns = t;
+        motion_fill(&st, slot.acc, slot.gyro, slot.angle, slot.dir);
+        if (ring_count < RingSize) ++ring_count;
+        else ring_head = (ring_head + 1) % RingSize;
     }
 
+    static void sample_at(const MotionSample *r, size_t n, uint64_t t, MotionSample &o) {
+        if (t <= r[0].t_ns) { o = r[0]; o.t_ns = t; return; }
+        if (t >= r[n - 1].t_ns) { o = r[n - 1]; o.t_ns = t; return; }
+        size_t lo = 0, hi = n - 1;
+        while (hi - lo > 1) {
+            const size_t mid = (lo + hi) / 2;
+            if (r[mid].t_ns <= t) lo = mid; else hi = mid;
+        }
+        const MotionSample &a = r[lo], &b = r[hi];
+        const float f = static_cast<float>(double(t - a.t_ns) / double(b.t_ns - a.t_ns));
+        o.t_ns = t;
+        for (int i = 0; i < 3; ++i) {
+            o.acc[i] = a.acc[i] + (b.acc[i] - a.acc[i]) * f;
+            o.gyro[i] = a.gyro[i] + (b.gyro[i] - a.gyro[i]) * f;
+            o.angle[i] = a.angle[i] + (b.angle[i] - a.angle[i]) * f;
+        }
+        const MotionSample &nearest = (f < 0.5f) ? a : b;
+        std::memcpy(o.dir, nearest.dir, sizeof o.dir);
+        if (b.t_ns - a.t_ns > BlendMaxNs) return;
+        float R[3][3];
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                R[i][j] = a.dir[3 * i + j] + (b.dir[3 * i + j] - a.dir[3 * i + j]) * f;
+        for (int j = 0; j < 3; ++j)
+            if (R[0][j] * R[0][j] + R[1][j] * R[1][j] + R[2][j] * R[2][j] < 0.25f) return;
+        m3_orthonormalize(R);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                o.dir[3 * i + j] = R[i][j];
+    }
+
+    bool is_at_rest() {
+        ensure_started();
+        std::lock_guard lock(mu);
+        if (!last_sample_ns || monotonic_ns() - last_sample_ns > MotionStaleNs) return true;
+        const float g2 = st.gyro[0] * st.gyro[0] + st.gyro[1] * st.gyro[1] + st.gyro[2] * st.gyro[2];
+        return g2 < (0.01f * 0.01f);
+    }
+
+    int fill_states(SixAxisState *out, int count) {
+        ensure_started();
+        if (!out || count <= 0) return 0;
+        const uint64_t now = monotonic_ns();
+        MotionSample hist[RingSize];
+        size_t hist_n = 0;
+        int64_t tick = static_cast<int64_t>(now / SixPeriodNs);
+        {
+            std::lock_guard lock(mu);
+            if (tick < hwm_tick) tick = hwm_tick;
+            else hwm_tick = tick;
+            if (last_sample_ns && ring_count > 0 && now >= last_sample_ns && (now - last_sample_ns) <= MotionStaleNs) {
+                for (size_t i = 0; i < ring_count; ++i)
+                    hist[i] = ring[(ring_head + i) % RingSize];
+                hist_n = ring_count;
+            }
+        }
+        for (int i = 0; i < count; ++i) {
+            const int64_t samp = tick - i;
+            SixAxisState &s = out[i];
+            std::memset(&s, 0, sizeof s);
+            s.delta_ns = static_cast<int64_t>(SixPeriodNs);
+            s.sampling = samp;
+            s.attributes = 1u; // IsConnected
+            if (hist_n > 0) {
+                MotionSample ms{};
+                sample_at(hist, hist_n, static_cast<uint64_t>(samp) * SixPeriodNs, ms);
+                std::memcpy(s.acc, ms.acc, sizeof s.acc);
+                std::memcpy(s.gyro, ms.gyro, sizeof s.gyro);
+                std::memcpy(s.angle, ms.angle, sizeof s.angle);
+                std::memcpy(s.dir, ms.dir, sizeof s.dir);
+            } else {
+                s.acc[2] = -1.0f;
+                s.dir[0] = s.dir[4] = s.dir[8] = 1.0f;
+            }
+        }
+        return count;
+    }
+
+#if defined(_WIN32)
+    static int16_t read_i16_le(const uint8_t *p) {
+        return static_cast<int16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
+    }
+
+    enum class WinPadKind { None, DualSense, DualShock4, SwitchPro };
+
+    struct SonyCal {
+        float gyro_bias[3]{0.0f, 0.0f, 0.0f};
+        float gyro_scale[3]{
+            (2000.0f / 32768.0f) * (3.14159265359f / 180.0f),
+            (2000.0f / 32768.0f) * (3.14159265359f / 180.0f),
+            (2000.0f / 32768.0f) * (3.14159265359f / 180.0f),
+        };
+        float acc_bias[3]{0.0f, 0.0f, 0.0f};
+        float acc_scale[3]{1.0f / 8192.0f, 1.0f / 8192.0f, 1.0f / 8192.0f};
+        bool calibrated = false;
+    };
+
+    static bool load_sony_calibration(HANDLE h, WinPadKind kind, size_t feat_len, bool &is_bt, SonyCal &cal) {
+        cal = {};
+        is_bt = false;
+        constexpr float DegToRad = 3.14159265359f / 180.0f;
+        const size_t buf_len = std::max<size_t>(feat_len, 64);
+        std::vector<uint8_t> buf(buf_len, 0);
+
+        // Reading Feature Report 0x05 both fetches factory IMU calibration AND switches
+        // Bluetooth DualSense (0x31) / DualShock 4 (0x11) into full IMU report mode.
+        if (kind == WinPadKind::DualSense) {
+            buf[0] = 0x05;
+            if (!HidD_GetFeature(h, buf.data(), static_cast<ULONG>(buf.size()))) return false;
+            const int16_t g_bias[3] = {read_i16_le(&buf[1]), read_i16_le(&buf[3]), read_i16_le(&buf[5])};
+            const int16_t g_plus[3] = {read_i16_le(&buf[7]), read_i16_le(&buf[11]), read_i16_le(&buf[15])};
+            const int16_t g_minus[3] = {read_i16_le(&buf[9]), read_i16_le(&buf[13]), read_i16_le(&buf[17])};
+            const int32_t speed_2x = int32_t(read_i16_le(&buf[19])) + int32_t(read_i16_le(&buf[21]));
+            const int16_t a_plus[3] = {read_i16_le(&buf[23]), read_i16_le(&buf[27]), read_i16_le(&buf[31])};
+            const int16_t a_minus[3] = {read_i16_le(&buf[25]), read_i16_le(&buf[29]), read_i16_le(&buf[33])};
+            if (speed_2x > 0) {
+                for (int i = 0; i < 3; ++i) {
+                    const int32_t denom = int32_t(g_plus[i]) - int32_t(g_minus[i]);
+                    if (denom > 0) {
+                        cal.gyro_bias[i] = float(g_bias[i]);
+                        cal.gyro_scale[i] = (float(speed_2x) / float(denom)) * DegToRad;
+                    }
+                    const int32_t range_2g = int32_t(a_plus[i]) - int32_t(a_minus[i]);
+                    if (range_2g > 0) {
+                        cal.acc_bias[i] = float(a_plus[i]) - float(range_2g) * 0.5f;
+                        cal.acc_scale[i] = 2.0f / float(range_2g);
+                    }
+                }
+                cal.calibrated = true;
+            }
+            return true;
+        }
+
+        if (kind == WinPadKind::DualShock4) {
+            // Try USB report 0x02 first, then BT report 0x05 (which also enables BT 0x11 IMU).
+            buf[0] = 0x02;
+            bool ok = HidD_GetFeature(h, buf.data(), static_cast<ULONG>(buf.size())) != FALSE;
+            if (!ok) {
+                std::fill(buf.begin(), buf.end(), 0);
+                buf[0] = 0x05;
+                ok = HidD_GetFeature(h, buf.data(), static_cast<ULONG>(buf.size())) != FALSE;
+                if (ok) is_bt = true;
+            }
+            if (!ok) return false;
+            const int16_t g_bias[3] = {read_i16_le(&buf[1]), read_i16_le(&buf[3]), read_i16_le(&buf[5])};
+            int16_t g_plus[3], g_minus[3];
+            if (!is_bt) {
+                g_plus[0] = read_i16_le(&buf[7]);  g_minus[0] = read_i16_le(&buf[9]);
+                g_plus[1] = read_i16_le(&buf[11]); g_minus[1] = read_i16_le(&buf[13]);
+                g_plus[2] = read_i16_le(&buf[15]); g_minus[2] = read_i16_le(&buf[17]);
+            } else {
+                g_plus[0] = read_i16_le(&buf[7]);  g_plus[1] = read_i16_le(&buf[9]);  g_plus[2] = read_i16_le(&buf[11]);
+                g_minus[0] = read_i16_le(&buf[13]); g_minus[1] = read_i16_le(&buf[15]); g_minus[2] = read_i16_le(&buf[17]);
+            }
+            const int32_t speed_2x = int32_t(read_i16_le(&buf[19])) + int32_t(read_i16_le(&buf[21]));
+            const int16_t a_plus[3] = {read_i16_le(&buf[23]), read_i16_le(&buf[27]), read_i16_le(&buf[31])};
+            const int16_t a_minus[3] = {read_i16_le(&buf[25]), read_i16_le(&buf[29]), read_i16_le(&buf[33])};
+            if (speed_2x > 0) {
+                for (int i = 0; i < 3; ++i) {
+                    const int32_t denom = int32_t(g_plus[i]) - int32_t(g_minus[i]);
+                    if (denom > 0) {
+                        cal.gyro_bias[i] = float(g_bias[i]);
+                        cal.gyro_scale[i] = (float(speed_2x) / float(denom)) * DegToRad;
+                    }
+                    const int32_t range_2g = int32_t(a_plus[i]) - int32_t(a_minus[i]);
+                    if (range_2g > 0) {
+                        cal.acc_bias[i] = float(a_plus[i]) - float(range_2g) * 0.5f;
+                        cal.acc_scale[i] = 2.0f / float(range_2g);
+                    }
+                }
+                cal.calibrated = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    static HANDLE open_windows_imu_device(WinPadKind &out_kind, uint16_t &out_vid, uint16_t &out_pid,
+                                          size_t &out_in_len, size_t &out_feat_len) {
+        GUID hid_guid{};
+        HidD_GetHidGuid(&hid_guid);
+        HDEVINFO devs = SetupDiGetClassDevsW(&hid_guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (devs == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+
+        HANDLE found = INVALID_HANDLE_VALUE;
+        SP_DEVICE_INTERFACE_DATA if_data{};
+        if_data.cbSize = sizeof if_data;
+        for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(devs, nullptr, &hid_guid, idx, &if_data); ++idx) {
+            DWORD req = 0;
+            SetupDiGetDeviceInterfaceDetailW(devs, &if_data, nullptr, 0, &req, nullptr);
+            if (!req) continue;
+            std::vector<uint8_t> detail_buf(req);
+            auto *detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W *>(detail_buf.data());
+            detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+            if (!SetupDiGetDeviceInterfaceDetailW(devs, &if_data, detail, req, nullptr, nullptr)) continue;
+
+            HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_OVERLAPPED, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                h = CreateFileW(detail->DevicePath, GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_OVERLAPPED, nullptr);
+            }
+            if (h == INVALID_HANDLE_VALUE) continue;
+
+            HIDD_ATTRIBUTES attrs{};
+            attrs.Size = sizeof attrs;
+            WinPadKind kind = WinPadKind::None;
+            if (HidD_GetAttributes(h, &attrs)) {
+                if (attrs.VendorID == 0x054Cu) {
+                    if (attrs.ProductID == 0x0CE6u || attrs.ProductID == 0x0DF2u)
+                        kind = WinPadKind::DualSense;
+                    else if (attrs.ProductID == 0x05C4u || attrs.ProductID == 0x09CCu || attrs.ProductID == 0x0BA0u)
+                        kind = WinPadKind::DualShock4;
+                } else if (attrs.VendorID == 0x057Eu && attrs.ProductID == 0x2009u) {
+                    kind = WinPadKind::SwitchPro;
+                }
+            }
+            if (kind == WinPadKind::None) {
+                CloseHandle(h);
+                continue;
+            }
+            PHIDP_PREPARSED_DATA ppd = nullptr;
+            HIDP_CAPS caps{};
+            bool ok_caps = HidD_GetPreparsedData(h, &ppd) &&
+                           HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS &&
+                           caps.UsagePage == 0x01u && (caps.Usage == 0x05u || caps.Usage == 0x04u) &&
+                           caps.InputReportByteLength >= 32;
+            if (ppd) HidD_FreePreparsedData(ppd);
+            if (!ok_caps) {
+                CloseHandle(h);
+                continue;
+            }
+            out_kind = kind;
+            out_vid = attrs.VendorID;
+            out_pid = attrs.ProductID;
+            out_in_len = caps.InputReportByteLength;
+            out_feat_len = caps.FeatureReportByteLength;
+            found = h;
+            break;
+        }
+        SetupDiDestroyDeviceInfoList(devs);
+        return found;
+    }
+
+    void run_windows() {
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) return;
+        for (;;) {
+            WinPadKind kind = WinPadKind::None;
+            uint16_t vid = 0, pid = 0;
+            size_t in_len = 0, feat_len = 0;
+            HANDLE h = open_windows_imu_device(kind, vid, pid, in_len, feat_len);
+            if (h == INVALID_HANDLE_VALUE) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+            SonyCal cal{};
+            bool is_bt = false;
+            if (kind == WinPadKind::DualSense || kind == WinPadKind::DualShock4) {
+                load_sony_calibration(h, kind, feat_len, is_bt, cal);
+            }
+            const char *kind_name = (kind == WinPadKind::DualSense) ? "DualSense"
+                                  : (kind == WinPadKind::DualShock4) ? "DualShock 4"
+                                  : "Switch Pro";
+            std::fprintf(stderr, "PC HID IMU opened (Windows): %s (%04x:%04x, in=%zu, feat=%zu, cal=%d)\n",
+                         kind_name, vid, pid, in_len, feat_len, int(cal.calibrated));
+
+            std::vector<uint8_t> buf(std::max<size_t>(in_len, 128), 0);
+            for (;;) {
+                ResetEvent(ev);
+                OVERLAPPED ov{};
+                ov.hEvent = ev;
+                DWORD got = 0;
+                BOOL ok = ReadFile(h, buf.data(), static_cast<DWORD>(in_len), &got, &ov);
+                if (!ok) {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_IO_PENDING) {
+                        const DWORD w = WaitForSingleObject(ev, 500);
+                        if (w == WAIT_TIMEOUT) {
+                            CancelIo(h);
+                            GetOverlappedResult(h, &ov, &got, TRUE);
+                            continue;
+                        }
+                        if (w != WAIT_OBJECT_0 || !GetOverlappedResult(h, &ov, &got, FALSE)) break;
+                    } else {
+                        break;
+                    }
+                }
+                if (got < 28) continue;
+
+                const uint8_t rid = buf[0];
+                if (kind == WinPadKind::DualSense || kind == WinPadKind::DualShock4) {
+                    size_t gyro_off = 0, acc_off = 0;
+                    if (kind == WinPadKind::DualSense) {
+                        // USB input report 0x01 has in_len == 64; Bluetooth uses 0x31 (in_len == 78)
+                        // while Bluetooth 0x01 is a 10-byte legacy report without IMU (zero-padded by hidclass).
+                        if (rid == 0x01 && in_len == 64 && got >= 28) { gyro_off = 16; acc_off = 22; }
+                        else if (rid == 0x31 && got >= 29) { gyro_off = 17; acc_off = 23; }
+                        else continue;
+                    } else {
+                        if (rid == 0x01 && in_len == 64 && got >= 25) { gyro_off = 13; acc_off = 19; }
+                        else if (rid == 0x11 && got >= 27) { gyro_off = 15; acc_off = 21; }
+                        else continue;
+                    }
+                    const float gx = (float(read_i16_le(&buf[gyro_off + 0])) - cal.gyro_bias[0]) * cal.gyro_scale[0];
+                    const float gy = (float(read_i16_le(&buf[gyro_off + 2])) - cal.gyro_bias[1]) * cal.gyro_scale[1];
+                    const float gz = (float(read_i16_le(&buf[gyro_off + 4])) - cal.gyro_bias[2]) * cal.gyro_scale[2];
+                    const float ax = (float(read_i16_le(&buf[acc_off + 0])) - cal.acc_bias[0]) * cal.acc_scale[0];
+                    const float ay = (float(read_i16_le(&buf[acc_off + 2])) - cal.acc_bias[1]) * cal.acc_scale[1];
+                    const float az = (float(read_i16_le(&buf[acc_off + 4])) - cal.acc_bias[2]) * cal.acc_scale[2];
+                    // DualSense/DS4 sensor frame (matches dm/host/motion_pro.h ds4_motion_decode):
+                    // +X right, +Y up (+1g specific force flat), +Z toward player.
+                    // Switch SixAxis frame: +X right, +Y forward, +Z up (-1g gravity flat).
+                    const float acc_sw[3] = {-ax, az, -ay};
+                    const float rot_sw[3] = {gx, -gz, gy};
+                    push_switch_sample(acc_sw, rot_sw);
+                } else if (kind == WinPadKind::SwitchPro && rid == 0x30 && got >= 49) {
+                    // Switch Pro report 0x30 (matches dm/host/motion_pro.h pro_motion_decode):
+                    // 3 IMU frames starting at byte 13 (12 bytes each, 5 ms apart), LSM6DS3 70 mdps/LSB.
+                    constexpr float ProAccG = 1.0f / 4096.0f;
+                    constexpr float ProGyroRad = 0.070f * (3.14159265359f / 180.0f);
+                    const uint64_t now = monotonic_ns();
+                    for (int k = 0; k < 3; ++k) {
+                        const size_t off = 13 + size_t(k) * 12;
+                        const float ax = float(read_i16_le(&buf[off + 0])) * ProAccG;
+                        const float ay = float(read_i16_le(&buf[off + 2])) * ProAccG;
+                        const float az = float(read_i16_le(&buf[off + 4])) * ProAccG;
+                        const float gx = float(read_i16_le(&buf[off + 6])) * ProGyroRad;
+                        const float gy = float(read_i16_le(&buf[off + 8])) * ProGyroRad;
+                        const float gz = float(read_i16_le(&buf[off + 10])) * ProGyroRad;
+                        const float acc_sw[3] = {ay, -ax, -az};
+                        const float rot_sw[3] = {-gy, gx, gz};
+                        const uint64_t ts = now - uint64_t(2 - k) * SixPeriodNs;
+                        push_switch_sample(acc_sw, rot_sw, ts);
+                    }
+                }
+            }
+            std::fprintf(stderr, "PC HID IMU disconnected (Windows): %s\n", kind_name);
+            CloseHandle(h);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        CloseHandle(ev);
+    }
+#elif defined(__linux__)
     static int open_imu_device(float &acc_scale, float &gyro_scale, bool &is_sony) {
         DIR *d = opendir("/dev/input");
         if (!d) return -1;
@@ -182,10 +613,11 @@ struct LinuxImuReader {
                 ioctl(fd, EVIOCGABS(ABS_X), &ax);
                 ioctl(fd, EVIOCGABS(ABS_RX), &rx);
                 acc_scale = ax.resolution > 0 ? 1.0f / float(ax.resolution) : (1.0f / 8192.0f);
-                gyro_scale = rx.resolution > 0 ? 1.0f / (float(rx.resolution) * 360.0f) : (1.0f / (1024.0f * 360.0f));
+                constexpr float DegToRad = 3.14159265359f / 180.0f;
+                gyro_scale = rx.resolution > 0 ? (DegToRad / float(rx.resolution)) : (DegToRad / 1024.0f);
                 is_sony = (std::strstr(name, "Sony") != nullptr || std::strstr(name, "DualSense") != nullptr ||
                            std::strstr(name, "DualShock") != nullptr);
-                std::fprintf(stderr, "PC HID IMU opened: %s (%s, acc_res=%d, gyro_res=%d)\n",
+                std::fprintf(stderr, "PC HID IMU opened (Linux): %s (%s, acc_res=%d, gyro_res=%d)\n",
                              path, name, ax.resolution, rx.resolution);
                 found_fd = fd;
                 break;
@@ -223,14 +655,12 @@ struct LinuxImuReader {
             dlclose(dl);
             return false;
         }
-        // SDL_INIT_GAMEPAD=0x2000 | SDL_INIT_SENSOR=0x8000; SDL_SENSOR_ACCEL=1, SDL_SENSOR_GYRO=2.
         if (!sdl_init(0x2000u | 0x8000u)) {
             dlclose(dl);
             return false;
         }
         void *pad = nullptr;
         bool has_accel = false, has_gyro = false;
-        auto last_t = std::chrono::steady_clock::now();
         for (;;) {
             sdl_update();
             if (!pad) {
@@ -246,8 +676,6 @@ struct LinuxImuReader {
                         const char *nm = sdl_name ? sdl_name(pad) : "Gamepad";
                         std::fprintf(stderr, "PC HID SDL3 IMU opened: %s (accel=%d gyro=%d)\n",
                                      nm ? nm : "Gamepad", int(has_accel), int(has_gyro));
-                        std::lock_guard lock(mu);
-                        active = has_accel || has_gyro;
                     }
                 }
                 if (ids && sdl_free) sdl_free(ids);
@@ -259,23 +687,10 @@ struct LinuxImuReader {
             float a[3]{0.0f, 9.80665f, 0.0f}, g[3]{0.0f, 0.0f, 0.0f};
             if (has_accel) sdl_get(pad, 1, a, 3);
             if (has_gyro) sdl_get(pad, 2, g, 3);
-            const auto now = std::chrono::steady_clock::now();
-            const float dt = std::clamp(std::chrono::duration<float>(now - last_t).count(), 0.001f, 0.05f);
-            last_t = now;
             constexpr float InvG = 1.0f / 9.80665f;
-            constexpr float InvTwoPi = 1.0f / 6.28318530718f;
-            // SDL3 gamepad sensor frame: +X right, +Y up (+9.81 flat), +Z toward player.
-            // Switch SixAxis frame: +X right, +Y forward, +Z up (-1g flat).
-            const float sa[3] = {a[0] * InvG, -a[2] * InvG, -a[1] * InvG};
-            const float sg[3] = {g[0] * InvTwoPi, -g[2] * InvTwoPi, g[1] * InvTwoPi};
-            {
-                std::lock_guard lock(mu);
-                std::memcpy(acc, sa, sizeof sa);
-                std::memcpy(gyro, sg, sizeof sg);
-                for (int k = 0; k < 3; ++k) angle[k] += sg[k] * dt;
-                ortho_integrate(dir, sg, dt);
-                ++sampling;
-            }
+            const float acc_sw[3] = {-a[0] * InvG, a[2] * InvG, -a[1] * InvG};
+            const float rot_sw[3] = {g[0], -g[2], g[1]};
+            push_switch_sample(acc_sw, rot_sw);
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
         if (pad && sdl_close) sdl_close(pad);
@@ -285,16 +700,11 @@ struct LinuxImuReader {
     void run_linux() {
         if (run_sdl3()) return;
         float acc_scale = 1.0f / 8192.0f;
-        float gyro_scale = 1.0f / (1024.0f * 360.0f);
+        float gyro_scale = (3.14159265359f / 180.0f) / 1024.0f;
         bool is_sony = true;
         int fd = open_imu_device(acc_scale, gyro_scale, is_sony);
         if (fd < 0) return;
         float raw_a[3]{0, 0, 0}, raw_g[3]{0, 0, 0};
-        auto last_t = std::chrono::steady_clock::now();
-        {
-            std::lock_guard lock(mu);
-            active = true;
-        }
         for (;;) {
             input_event ev[32];
             const ssize_t n = read(fd, ev, sizeof ev);
@@ -315,71 +725,69 @@ struct LinuxImuReader {
                     default: break;
                     }
                 } else if (ev[i].type == EV_SYN && ev[i].code == SYN_REPORT) {
-                    const auto now = std::chrono::steady_clock::now();
-                    const float dt = std::clamp(std::chrono::duration<float>(now - last_t).count(), 0.0005f, 0.05f);
-                    last_t = now;
-                    float sa[3], sg[3];
+                    float acc_sw[3], rot_sw[3];
                     if (is_sony) {
-                        // DualSense/DualShock Linux hid-playstation: X=right, Y=up(+1g flat), Z=toward player.
-                        // Switch SixAxis: X=right, Y=forward, Z=up(-1g flat).
-                        sa[0] = raw_a[0];
-                        sa[1] = -raw_a[2];
-                        sa[2] = -raw_a[1];
-                        sg[0] = raw_g[0];
-                        sg[1] = -raw_g[2];
-                        sg[2] = raw_g[1];
+                        acc_sw[0] = -raw_a[0];
+                        acc_sw[1] = raw_a[2];
+                        acc_sw[2] = -raw_a[1];
+                        rot_sw[0] = raw_g[0];
+                        rot_sw[1] = -raw_g[2];
+                        rot_sw[2] = raw_g[1];
                     } else {
-                        // Nintendo Pro/Joy-Con hid-nintendo already matches Switch axes.
-                        sa[0] = raw_a[0]; sa[1] = raw_a[1]; sa[2] = raw_a[2];
-                        sg[0] = raw_g[0]; sg[1] = raw_g[1]; sg[2] = raw_g[2];
+                        acc_sw[0] = raw_a[0]; acc_sw[1] = raw_a[1]; acc_sw[2] = raw_a[2];
+                        rot_sw[0] = raw_g[0]; rot_sw[1] = raw_g[1]; rot_sw[2] = raw_g[2];
                     }
-                    std::lock_guard lock(mu);
-                    std::memcpy(acc, sa, sizeof sa);
-                    std::memcpy(gyro, sg, sizeof sg);
-                    for (int k = 0; k < 3; ++k) angle[k] += sg[k] * dt;
-                    ortho_integrate(dir, sg, dt);
-                    ++sampling;
+                    push_switch_sample(acc_sw, rot_sw);
                 }
             }
         }
     }
 #endif
-
-    SixAxisState snapshot() {
-        ensure_started();
-        std::lock_guard lock(mu);
-        SixAxisState s{};
-        s.delta_ns = 5'000'000;
-        s.sampling = active ? sampling : (++sampling);
-        std::memcpy(s.acc, acc, sizeof acc);
-        std::memcpy(s.gyro, gyro, sizeof gyro);
-        std::memcpy(s.angle, angle, sizeof angle);
-        std::memcpy(s.dir, dir, sizeof dir);
-        s.attributes = 1u; // IsConnected
-        return s;
-    }
 };
 
-LinuxImuReader &imu_reader() {
-    static LinuxImuReader reader;
+HostImuReader &imu_reader() {
+    static HostImuReader reader;
     return reader;
+}
+
+uint32_t six_style_index(uint32_t s) {
+    if (s & (FullKey | (1u << 5))) return 3;
+    if (s & Handheld) return 4;
+    if (s & JoyDual) return 5;
+    if (s & JoyLeft) return 6;
+    if (s & JoyRight) return 7;
+    return 0;
 }
 
 void get_six_axis_handles(Ctx *ctx) {
     const uint64_t out_addr = ctx->x[0];
     const int32_t max_count = static_cast<int32_t>(ctx->x[1]);
+    const uint32_t id = ctx->x[2] ? read_guest<uint32_t>(ctx, ctx->x[2]) : 0u;
+    const uint32_t req_style = static_cast<uint32_t>(ctx->x[3]);
     if (!out_addr || max_count <= 0) {
         ctx->x[0] = 0;
         return;
     }
     imu_reader().ensure_started();
-    const uint32_t handle = 1u;
-    write_guest(ctx, out_addr, handle);
-    ctx->x[0] = 1;
+    const uint32_t shown = six_style_index(req_style & style(horizon(ctx), id & 0xffu));
+    const uint32_t idx = shown ? shown : six_style_index(req_style);
+    if (!idx) {
+        ctx->x[0] = 0;
+        return;
+    }
+    const int32_t want = (req_style & (Handheld | JoyDual)) ? 2 : 1;
+    const int32_t count = std::min(want, max_count);
+    const uint32_t dev0 = (idx == 7u) ? 1u : 0u;
+    for (int32_t i = 0; i < count; ++i) {
+        const uint32_t handle = idx | ((id & 0xffu) << 8) | ((uint32_t(i) + dev0) << 16);
+        write_guest(ctx, out_addr + uint64_t(i) * sizeof(uint32_t), handle);
+    }
+    ctx->x[0] = static_cast<uint64_t>(count);
 }
 
 void get_six_axis_state(Ctx *ctx) {
-    const auto s = imu_reader().snapshot();
+    SixAxisState s{};
+    imu_reader().fill_states(&s, 1);
     write_guest(ctx, ctx->x[0], s);
 }
 
@@ -389,12 +797,25 @@ void get_six_axis_states(Ctx *ctx) {
         const size_t bytes = size_t(count) * sizeof(SixAxisState);
         auto out = horizon(ctx).arena.writable(ctx->x[0], bytes);
         if (out.size() == bytes) {
-            auto s = imu_reader().snapshot();
-            for (int32_t i = 0; i < count; ++i, --s.sampling)
-                std::memcpy(out.data() + size_t(i) * sizeof s, &s, sizeof s);
+            std::array<SixAxisState, MaxHistory> tmp{};
+            imu_reader().fill_states(tmp.data(), count);
+            std::memcpy(out.data(), tmp.data(), bytes);
         }
     }
     ctx->x[0] = static_cast<uint64_t>(count);
+}
+
+void get_gyro_zero_drift_mode(Ctx *ctx) {
+    // Match nxnative Apple Silicon hle_hid.c: Standard zero-drift mode (1).
+    ctx->x[0] = 1;
+}
+
+void start_six_axis_sensor(Ctx *) {
+    imu_reader().ensure_started();
+}
+
+void is_six_axis_at_rest(Ctx *ctx) {
+    ctx->x[0] = imu_reader().is_at_rest() ? 1u : 0u;
 }
 
 void clear_keyboard_state(Ctx *ctx) {
@@ -410,11 +831,16 @@ GuestFn hid_override(std::string_view name) {
         return get_six_axis_state;
     if (name == "_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE")
         return get_six_axis_states;
+    if (name == "_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE")
+        return get_gyro_zero_drift_mode;
+    if (name == "_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE")
+        return is_six_axis_at_rest;
+    if (name == "_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE")
+        return start_six_axis_sensor;
     if (name == "_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE" ||
-        name == "_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE" ||
         name == "_ZN2nn3hid29IsUsbFullKeyControllerEnabledEv")
         return no_states;
-    if (name == "_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE" ||
+    if (name == "_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE" ||
         name == "_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE" ||
         name == "_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE" ||
         name == "_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE" ||

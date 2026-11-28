@@ -26,7 +26,9 @@ PC_DIR = TOOLS_DIR.parents[1]
 
 def run(cmd: list[str], cwd: Path | None = None):
     print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, check=True)
+    res = subprocess.run(cmd, cwd=cwd)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
 
 
 def _hash_file_meta(h: "hashlib._Hash", label: str, path: Path):
@@ -166,6 +168,7 @@ def main():
             lift_cmd = [
                 py, str(TOOLS_DIR / "lift.py"), str(images), mod, str(gen),
                 "--chunk", str(args.chunk), "--include-leaf-returns",
+                "--jobs", str(max(1, args.jobs)),
             ]
             if only_file_path:
                 lift_cmd += ["--only-file", str(only_file_path)]
@@ -200,7 +203,12 @@ def main():
         if clang_c and clang_cxx:
             cmake_cmd += [f"-DCMAKE_C_COMPILER={clang_c}", f"-DCMAKE_CXX_COMPILER={clang_cxx}"]
         if sys.platform.startswith("linux") and shutil.which("ld.lld"):
-            cmake_cmd += ["-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"]
+            try:
+                probe = subprocess.run(["ld.lld", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if probe.returncode == 0:
+                    cmake_cmd += ["-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"]
+            except OSError:
+                pass
 
     # If an existing CMakeCache points at a different source tree or compiler (e.g., dev checkout vs bundled launcher),
     # clear the stale cache so CMake can reconfigure cleanly instead of aborting.
