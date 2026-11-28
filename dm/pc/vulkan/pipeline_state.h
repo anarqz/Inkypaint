@@ -87,6 +87,7 @@ struct DynamicStateCaps {
     bool eds3_color_blend_equation = false;
     bool eds3_color_write_mask = false;
     bool eds3_depth_clip_neg_one = false;
+    bool vertex_input_dynamic = false;
 };
 
 struct GraphicsPipelineLibraries {

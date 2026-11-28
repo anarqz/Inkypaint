@@ -108,6 +108,26 @@ VkFormat vertex_format(uint32_t f, bool* exact) {
     if (exact) *exact = ex;
     return r;
 }
+
+const std::array<VkFormat, 256> &vertex_format_lut() {
+    static const std::array<VkFormat, 256> lut = [] {
+        std::array<VkFormat, 256> table{};
+        for (uint32_t f = 0; f < 256; ++f) {
+            bool ex = false;
+            const VkFormat vk = vertex_format(f, &ex);
+            table[f] = ex ? vk : VK_FORMAT_UNDEFINED;
+        }
+        return table;
+    }();
+    return lut;
+}
+}
+
+VkFormat pc_nvn_vertex_format(uint32_t nvn_format) {
+    if (nvn_format < 256) return vertex_format_lut()[nvn_format];
+    bool ex = false;
+    const VkFormat vk = vertex_format(nvn_format, &ex);
+    return ex ? vk : VK_FORMAT_UNDEFINED;
 }
 
 const char *pc_nvn_vertex_input(VkPhysicalDevice gpu, const pc_nvn_vertex_state *state,

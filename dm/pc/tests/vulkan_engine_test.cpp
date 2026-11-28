@@ -1025,6 +1025,10 @@ int main(int argc, char **argv) {
                     float vc3[20]{};
                     vc3[4 + 0] = 1.f; vc3[8 + 1] = 1.f; vc3[12 + 2] = 1.f; vc3[16 + 3] = 1.f;
                     std::memcpy(a2.writable(pm2 + 0x2a000, sizeof vc3).data(), vc3, sizeof vc3);
+                    const float translations[] = {4.f, 0.f};
+                    const uint64_t update_data = pm2 + 0x2a100;
+                    std::memcpy(a2.writable(update_data, sizeof translations).data(),
+                                translations, sizeof translations);
 
                     const uint64_t va3 = o2 + 0x7d00, vs3 = o2 + 0x7e00;
                     x2.x[0] = va3; rt2.call(x2, lk2("nvnVertexAttribStateSetDefaults"));
@@ -1054,6 +1058,16 @@ int main(int argc, char **argv) {
                         x2.x[0] = cb2; x2.x[1] = 1; x2.x[2] = vs3; rt2.call(x2, lk2("nvnCommandBufferBindVertexStreamState"));
                         x2.x[0] = cb2; x2.x[1] = 0; x2.x[2] = pm2 + 0x29000; x2.x[3] = sizeof qv; rt2.call(x2, lk2("nvnCommandBufferBindVertexBuffer"));
                         x2.x[0] = cb2; x2.x[1] = NVN_DRAW_PRIMITIVE_TRIANGLES; x2.x[2] = 0; x2.x[3] = 6; rt2.call(x2, lk2("nvnCommandBufferDrawArrays"));
+                        if (fr == 4) {
+                            // The earlier draw must see the original transform. The overlapping
+                            // updates must write the translated value and then restore it in order.
+                            for (size_t i = 0; i < std::size(translations); ++i) {
+                                x2.x[0] = cb2; x2.x[1] = pm2 + 0x2a000; x2.x[2] = 256;
+                                x2.x[3] = 7 * sizeof(float); x2.x[4] = sizeof(float);
+                                x2.x[5] = update_data + i * sizeof(float);
+                                rt2.call(x2, lk2("nvnCommandBufferUpdateUniformBuffer"));
+                            }
+                        }
                         x2.x[0] = cb2; rt2.call(x2, lk2("nvnCommandBufferEndRecording"));
                         st2(pm2 + 0x3300, x2.x[0]);
                         x2.x[0] = q2; x2.x[1] = 1; x2.x[2] = pm2 + 0x3300; rt2.call(x2, lk2("nvnQueueSubmitCommands"));
@@ -1064,6 +1078,8 @@ int main(int argc, char **argv) {
                     }
                     e2.readback_last_frame(px, rw, rh);
                     const uint8_t *sc = px.data() + ((rh / 2) * rw + (rw / 2)) * 4;
+                    if (sc[1] < 200)
+                        throw std::runtime_error("A later uniform update changed an earlier draw");
                     std::cout << "  [diag] real_S3_blit(cull=BACK,CCW,real_cache) center=(" << int(sc[0]) << "," << int(sc[1]) << ","
                               << int(sc[2]) << "," << int(sc[3]) << ")\n";
                     // Also test TRIANGLE_STRIP with EDS1 dynamic topology on same pipeline!

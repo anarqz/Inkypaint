@@ -49,7 +49,8 @@ struct EngineConfig {
     uint32_t target_fps = 60;
     uint32_t prewarm_frames = 0;
     std::function<void(bool)> prewarm_complete;
-    std::string window_title = "Inkypaint (Vulkan)";
+    std::string window_title = "Inkypaint";
+    std::filesystem::path window_icon_path;
 };
 
 struct EngineStats {
@@ -172,7 +173,15 @@ private:
             uint32_t pitch, row_bytes, rows;
         };
         std::vector<LinearReadback> linear_readbacks;
-        std::unordered_map<uint64_t, VkDescriptorSet> descriptor_cache;
+        struct DescCacheEntry {
+            uint64_t key = 0;
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            uint32_t gen = 0;
+        };
+        std::vector<DescCacheEntry> desc_cache;
+        uint32_t desc_cache_gen = 1;
+        uint32_t desc_cache_count = 0;
+        uint32_t fence_waiters = 0;
         VkBuffer support_buf = VK_NULL_HANDLE;
         VkDeviceSize support_off = 0;
         std::array<float, 4> support_viewport{};
@@ -283,23 +292,30 @@ private:
         }
     };
 
-    struct SamplerIdKey {
-        uint64_t pool = 0;
-        uint32_t id = 0;
-        bool operator==(const SamplerIdKey &) const noexcept = default;
+    struct CachedTexPoolEntry {
+        uint32_t gen = 0;
+        CachedTexture *ct = nullptr;
+        view_t view{};
+        VkImageView default_view = VK_NULL_HANDLE;
+        VkImageViewType default_view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+        uint16_t descriptor_swizzle = 0;
+        uint8_t stencil = 0;
+        bool valid = false;
     };
-    struct SamplerIdKeyHash {
-        size_t operator()(const SamplerIdKey &k) const noexcept {
-            uint64_t h = 14695981039346656037ull;
-            h ^= k.pool; h *= 1099511628211ull;
-            h ^= k.id; h *= 1099511628211ull;
-            return static_cast<size_t>(h);
-        }
+
+    struct CachedSampPoolEntry {
+        uint32_t gen = 0;
+        VkSampler sampler = VK_NULL_HANDLE;
+        float min_lod = 0.0f;
+        float max_lod = 1000.0f;
+        bool has_desc = false;
     };
 
     struct PreparedTexBinding {
         CachedTexture *ct = nullptr;
         view_t view{};
+        VkImageView default_view = VK_NULL_HANDLE;
+        VkImageViewType default_view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
         uint16_t descriptor_swizzle = 0;
         uint8_t stencil = 0;
         uint32_t tex_id = 0;
@@ -336,7 +352,7 @@ private:
         VkRenderPass pass = VK_NULL_HANDLE;
         uint32_t count = 0;
         std::array<VkImageView, 9> views{};
-        uint32_t width = 0, height = 0;
+        uint32_t width = 0, height = 0, layers = 1;
         bool operator==(const FramebufferKey &) const noexcept = default;
     };
     struct FramebufferKeyHash {
@@ -348,6 +364,7 @@ private:
             for (uint32_t i = 0; i < k.count && i < k.views.size(); ++i)
                 mix(reinterpret_cast<uintptr_t>(k.views[i]));
             mix((uint64_t(k.width) << 32) | k.height);
+            mix(k.layers);
             return static_cast<size_t>(h);
         }
     };
@@ -399,9 +416,22 @@ private:
     bool is_device_local_addr(uint64_t addr) const;
     void poll_completed_fences();
     void poll_pending_pipelines();
+    const CachedTexPoolEntry *resolve_tex_pool_entry(uint32_t tex_id, VkCommandBuffer cmd, bool upload_from_guest);
+    const CachedSampPoolEntry *resolve_samp_pool_entry(uint32_t samp_id);
     VkSampler get_sampler_by_id(uint32_t samp_id);
+    static VkDescriptorSet desc_cache_find(const FrameSlot &slot, uint64_t sig);
+    static void desc_cache_insert(FrameSlot &slot, uint64_t sig, VkDescriptorSet set);
+    void invalidate_pool_mru(const PoolEntry *target = nullptr);
+    void invalidate_desc_fastpath();
+    uint64_t execute_submit_locked(std::unique_lock<std::mutex> &lock, uint64_t ticket,
+                                   uint32_t origin_mode, std::span<const uint8_t> stream);
+    void drain_submit_queue();
+    void handle_window_close_if_requested();
+    void apply_window_icon();
     void publish_linear_color(VkCommandBuffer cmd, CachedTexture &texture);
     void complete_through(uint64_t fence_ticket);
+    void retire_pool_buffer(PoolEntry &pool);
+    void flush_deferred_buffers(uint64_t fence_ticket);
     void apply_viewport_and_scissor(VkCommandBuffer cmd);
     const char *bind_descriptors_for_layout(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
                                             const ProgramLayout &layout, const BoundProgram &prog);
@@ -506,6 +536,9 @@ private:
     PFN_vkCmdSetColorWriteMaskEXT pfn_cmd_set_color_write_mask_ = nullptr;
     PFN_vkCmdSetDepthClipNegativeOneToOneEXT pfn_cmd_set_depth_clip_neg_one_ = nullptr;
 #endif
+#ifdef VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME
+    PFN_vkCmdSetVertexInputEXT pfn_cmd_set_vertex_input_ = nullptr;
+#endif
     bool async_skip_draws_ = true;
     bool supports_external_memory_host_ = false;
     bool supports_push_descriptor_ = false;
@@ -552,15 +585,32 @@ private:
 
     // Memory pools keyed by storage_addr (for O(log N) range lookup) + pool_guest_addr index
     std::map<uint64_t, PoolEntry> pools_by_storage_;
-    PoolEntry *mru_pool_ = nullptr;
+    struct PoolMru {
+        uint64_t start = 0;
+        uint64_t end = 0;
+        PoolEntry *pool = nullptr;
+    };
+    std::array<PoolMru, 8> pool_mru_{};
+    uint32_t pool_mru_next_ = 0;
     std::unordered_map<uint64_t, uint64_t> pool_guest_to_storage_;
+    struct DeferredBuffer {
+        uint64_t ticket = 0;
+        BufferAlloc buf;
+    };
+    std::deque<DeferredBuffer> deferred_buffers_;
 
     std::unordered_map<uint64_t, BoundProgram> programs_;
     BoundProgram *bound_gfx_prog_ = nullptr;
     std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> textures_;
     std::unordered_map<uint64_t, CachedTexture *> tex_by_serial_;
-    uint64_t cached_sampler_pool_gen_ = 0;
-    std::unordered_map<SamplerIdKey, VkSampler, SamplerIdKeyHash> sampler_id_cache_;
+    uint64_t cached_tex_pool_gen_ = 0;
+    uint64_t cached_tex_pool_addr_ = 0;
+    uint32_t tex_cache_epoch_ = 1;
+    std::vector<CachedTexPoolEntry> tex_pool_flat_;
+    uint64_t cached_samp_pool_gen_ = 0;
+    uint64_t cached_samp_pool_addr_ = 0;
+    uint32_t samp_cache_epoch_ = 1;
+    std::vector<CachedSampPoolEntry> samp_pool_flat_;
     std::vector<PreparedTexBinding> prepared_tex_bindings_;
     const ProgramLayout *prepared_tex_layout_ = nullptr;
     std::unordered_map<const CachedTexture *, FeedbackSnapshot> feedback_snapshots_;
@@ -645,6 +695,7 @@ private:
     uint8_t active_color_general_mask_ = 0;
     uint8_t active_color_feedback_mask_ = 0;
     uint32_t active_rt_samples_ = 1;
+    uint32_t active_rt_layers_ = 1;
     VkExtent2D active_rt_extent_{1280, 720};
     RenderPassKey active_pipeline_pass_{};
     uint64_t active_pipeline_pass_hash_ = 0;
@@ -719,6 +770,52 @@ private:
 #ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
     std::array<VkColorBlendEquationEXT, 8> dyn_blend_eq_{};
 #endif
+#ifdef VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME
+    bool dyn_vin_valid_ = false;
+    uint32_t dyn_vin_bind_cnt_ = 0;
+    uint32_t dyn_vin_attr_cnt_ = 0;
+    std::array<VkVertexInputBindingDescription2EXT, PC_NVN_STREAMS> dyn_vin_bindings_{};
+    std::array<VkVertexInputAttributeDescription2EXT, PC_NVN_ATTRIBUTES> dyn_vin_attrs_{};
+#endif
+    // Consecutive-draw descriptor & texture prep fast-skip state
+    const ProgramLayout *last_desc_layout_ = nullptr;
+    const CompiledShader *last_desc_vs_ = nullptr;
+    const CompiledShader *last_desc_fs_ = nullptr;
+    std::array<uint64_t, 6> last_desc_ubo_gen_{};
+    uint64_t last_desc_ssbo_gen_ = 0;
+    std::array<uint64_t, 6> last_desc_handle_gen_{};
+    uint64_t last_desc_ub_gen_ = 0;
+    uint64_t last_desc_tex_pool_ = 0;
+    uint64_t last_desc_samp_pool_ = 0;
+    uint32_t last_desc_tex_epoch_ = 0;
+    uint32_t last_desc_samp_epoch_ = 0;
+    uint64_t last_desc_rt_gen_ = 0;
+    uint64_t active_rt_gen_ = 1;
+    std::array<float, 4> last_desc_vp_{};
+    bool last_prep_has_rt_alias_ = true;
+
+    // Async command submission worker thread (overlaps CPU Vulkan recording with guest AOT)
+    struct PendingSubmit {
+        uint64_t ticket = 0;
+        uint32_t origin_mode = 0;
+        std::vector<uint8_t> stream;
+    };
+    bool async_submit_enabled_ = false;
+    std::mutex submit_q_mutex_;
+    std::condition_variable submit_q_cv_;
+    std::condition_variable submit_done_cv_;
+    std::condition_variable fence_waiter_cv_;
+    std::deque<PendingSubmit> submit_queue_;
+    std::vector<std::vector<uint8_t>> submit_buf_pool_;
+    bool submit_worker_stop_ = false;
+    uint64_t queued_ticket_ = 0;
+    std::exception_ptr submit_error_;
+    std::thread submit_worker_;
+    std::atomic<uint64_t> submitted_ticket_{0};
+    std::atomic<uint64_t> completed_ticket_atomic_{0};
+    std::atomic<uint32_t> spin_wait_misses_{0};
+    std::thread::id window_thread_id_{};
+    std::atomic_bool window_closing_{false};
     std::string dump_frame_path_;
     std::vector<uint64_t> dump_frames_;
     uint64_t passdump_frame_ = 0;

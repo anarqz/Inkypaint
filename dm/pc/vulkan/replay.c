@@ -4,8 +4,17 @@
 
 const char PC_NVN_SKIP_DRAW[] = "skip-draw";
 
+typedef struct {
+    VkBuffer vb_buf[16];
+    VkDeviceSize vb_off[16];
+    VkBuffer ib_buf;
+    VkDeviceSize ib_off;
+    VkIndexType ib_type;
+    int ib_valid;
+} replay_bind_shadow;
+
 static const char *bind_vertices(VkCommandBuffer commands, const pc_nvn_replay_state *state,
-                                 uint32_t slot, uint64_t address, uint64_t size) {
+                                 replay_bind_shadow *shadow, uint32_t slot, uint64_t address, uint64_t size) {
     if (slot >= state->vertex_bindings || !state->resolve)
         return "Unsupported NVN vertex buffer binding";
     if (!size && !address) return NULL;
@@ -13,8 +22,25 @@ static const char *bind_vertices(VkCommandBuffer commands, const pc_nvn_replay_s
     pc_nvn_buffer resolved = {0};
     state->resolve(state->context, address, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &resolved);
     if (!resolved.buffer || size > resolved.available) return "Unmapped NVN vertex buffer range";
+    if (slot < 16 && shadow->vb_buf[slot] == resolved.buffer && shadow->vb_off[slot] == resolved.offset)
+        return NULL;
     vkCmdBindVertexBuffers(commands, slot, 1, &resolved.buffer, &resolved.offset);
+    if (slot < 16) {
+        shadow->vb_buf[slot] = resolved.buffer;
+        shadow->vb_off[slot] = resolved.offset;
+    }
     return NULL;
+}
+
+static void bind_indices_shadowed(VkCommandBuffer commands, replay_bind_shadow *shadow,
+                                  VkBuffer buf, VkDeviceSize off, VkIndexType type) {
+    if (shadow->ib_valid && shadow->ib_buf == buf && shadow->ib_off == off && shadow->ib_type == type)
+        return;
+    vkCmdBindIndexBuffer(commands, buf, off, type);
+    shadow->ib_buf = buf;
+    shadow->ib_off = off;
+    shadow->ib_type = type;
+    shadow->ib_valid = 1;
 }
 
 static pc_nvn_buffer resolve_indirect(const pc_nvn_replay_state *state, uint64_t address, uint32_t length) {
@@ -110,6 +136,8 @@ static const char *prepare_draw(VkCommandBuffer commands, const pc_nvn_replay_st
 const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t size,
                           VkExtent2D extent, const pc_nvn_replay_state *state) {
     if (!records || !state) return "Missing NVN stream or replay state";
+    replay_bind_shadow shadow;
+    memset(&shadow, 0, sizeof shadow);
     const uint8_t *bytes = records;
     while (size >= sizeof(op_hdr)) {
         op_hdr header;
@@ -223,19 +251,19 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                         if (st.face & NVN_FACE_FRONT) state->pipeline->stencil_compare_mask[0] = (uint32_t)st.value_mask;
                         if (st.face & NVN_FACE_BACK) state->pipeline->stencil_compare_mask[1] = (uint32_t)st.value_mask;
                     }
-                    if (commands) vkCmdSetStencilCompareMask(commands, face, (uint32_t)st.value_mask);
+                    if (commands && !state->prepare_draw) vkCmdSetStencilCompareMask(commands, face, (uint32_t)st.value_mask);
                 } else if (st.which == 1) {
                     if (state->pipeline) {
                         if (st.face & NVN_FACE_FRONT) state->pipeline->stencil_write_mask[0] = (uint32_t)st.mask;
                         if (st.face & NVN_FACE_BACK) state->pipeline->stencil_write_mask[1] = (uint32_t)st.mask;
                     }
-                    if (commands) vkCmdSetStencilWriteMask(commands, face, (uint32_t)st.mask);
+                    if (commands && !state->prepare_draw) vkCmdSetStencilWriteMask(commands, face, (uint32_t)st.mask);
                 } else if (st.which == 2) {
                     if (state->pipeline) {
                         if (st.face & NVN_FACE_FRONT) state->pipeline->stencil_ref[0] = (uint32_t)st.ref;
                         if (st.face & NVN_FACE_BACK) state->pipeline->stencil_ref[1] = (uint32_t)st.ref;
                     }
-                    if (commands) vkCmdSetStencilReference(commands, face, (uint32_t)st.ref);
+                    if (commands && !state->prepare_draw) vkCmdSetStencilReference(commands, face, (uint32_t)st.ref);
                 }
             }
             break;
@@ -274,7 +302,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             if (length < sizeof lw) return "Invalid NVN line width record";
             memcpy(&lw, payload, sizeof lw);
             if (state->pipeline) state->pipeline->line_width = lw.w;
-            if (commands) vkCmdSetLineWidth(commands, lw.w);
+            if (commands && !state->prepare_draw) vkCmdSetLineWidth(commands, lw.w);
             break;
         }
         case OP_PATCH_SIZE: {
@@ -378,7 +406,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_bind_vbuf1 bind;
             if (length != sizeof bind) return "Invalid NVN vertex buffer record";
             memcpy(&bind, payload, sizeof bind);
-            const char *error = bind_vertices(commands, state, bind.index, bind.addr, bind.size);
+            const char *error = bind_vertices(commands, state, &shadow, bind.index, bind.addr, bind.size);
             if (error) return error;
             break;
         }
@@ -392,7 +420,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 length != offsetof(p_bind_vbuf, r) + (size_t)bind.n * sizeof(bind.r[0]))
                 return "Invalid NVN vertex binding count";
             for (int32_t i = 0; i < bind.n; ++i) {
-                const char *error = bind_vertices(commands, state, (uint32_t)bind.first + (uint32_t)i,
+                const char *error = bind_vertices(commands, state, &shadow, (uint32_t)bind.first + (uint32_t)i,
                                                   bind.r[i].address, bind.r[i].size);
                 if (error) return error;
             }
@@ -639,7 +667,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                                                               &ib, &vk_it, &out_cnt);
                     if (ierr) return ierr;
                     if (!out_cnt) break;
-                    vkCmdBindIndexBuffer(commands, ib.buffer, ib.offset, vk_it);
+                    bind_indices_shadowed(commands, &shadow, ib.buffer, ib.offset, vk_it);
                     vkCmdDrawIndexed(commands, out_cnt, draw.instances ? (uint32_t)draw.instances : 1,
                                      0, 0, (uint32_t)draw.base_instance);
                 } else {
@@ -697,7 +725,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                                                           &resolved, &type, &out_cnt);
                 if (ierr) return ierr;
                 if (!out_cnt) break;
-                vkCmdBindIndexBuffer(commands, resolved.buffer, resolved.offset, type);
+                bind_indices_shadowed(commands, &shadow, resolved.buffer, resolved.offset, type);
                 vkCmdDrawIndexed(commands, out_cnt, insts, 0, base_v, base_inst);
                 break;
             }
@@ -713,7 +741,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             const uint64_t index_bytes = draw.ind ? stride : (uint64_t)draw.count * stride;
             if (!resolved.buffer || resolved.offset % stride || index_bytes > resolved.available)
                 return "Unmapped or misaligned NVN index buffer range";
-            vkCmdBindIndexBuffer(commands, resolved.buffer, resolved.offset, type);
+            bind_indices_shadowed(commands, &shadow, resolved.buffer, resolved.offset, type);
             if (draw.ind) {
                 const uint32_t sz = sizeof(VkDrawIndexedIndirectCommand);
                 const pc_nvn_buffer args = resolve_indirect(state, draw.ind, sz);
@@ -745,7 +773,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 pc_nvn_buffer resolved = {0};
                 state->resolve(state->context, md.ibuf, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &resolved);
                 if (!resolved.buffer) return "Unmapped NVN multi-draw index buffer";
-                vkCmdBindIndexBuffer(commands, resolved.buffer, resolved.offset, type);
+                bind_indices_shadowed(commands, &shadow, resolved.buffer, resolved.offset, type);
                 const uint32_t stride = md.stride ? (uint32_t)md.stride : (uint32_t)sizeof(VkDrawIndexedIndirectCommand);
                 const pc_nvn_buffer args = resolve_indirect(state, md.ind, stride);
                 if (!args.buffer) return "Unmapped NVN multi-draw indirect buffer";

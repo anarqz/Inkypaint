@@ -153,6 +153,9 @@ static VkResult link_graphics_libraries(VkDevice device, VkPipelineCache cache, 
     // Subset 0: Vertex Input Interface
     if (dyn_caps.eds1) dyn_lists[0].push_back(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT);
     if (dyn_caps.eds2) dyn_lists[0].push_back(VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE_EXT);
+#ifdef VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME
+    if (dyn_caps.vertex_input_dynamic) dyn_lists[0].push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_EXT);
+#endif
     // Subset 1: Pre-Rasterization Shaders
     dyn_lists[1] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                     VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH};
@@ -317,8 +320,10 @@ const char *create_graphics_pipeline(
         return "Missing Vulkan graphics pipeline inputs";
 
     pc_vk_vertex_input vertex_input{};
-    if (const char *err = pc_nvn_vertex_input(gpu, &key.vertex, max_vertex_divisor, &vertex_input))
-        return err;
+    if (!dyn_caps.vertex_input_dynamic) {
+        if (const char *err = pc_nvn_vertex_input(gpu, &key.vertex, max_vertex_divisor, &vertex_input))
+            return err;
+    }
 
     const auto topo = nvk::topology(key.primitive);
     if (!topo.supported)
@@ -451,6 +456,9 @@ const char *create_graphics_pipeline(
     }
     if (dyn_caps.eds3_depth_clip_neg_one) dynamic_states.push_back(VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT);
 #endif
+#ifdef VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME
+    if (dyn_caps.vertex_input_dynamic) dynamic_states.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_EXT);
+#endif
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
     dynamic.pDynamicStates = dynamic_states.data();
@@ -464,7 +472,7 @@ const char *create_graphics_pipeline(
     }
     info.stageCount = stage_count;
     info.pStages = stages;
-    info.pVertexInputState = &vertex_input.info;
+    info.pVertexInputState = dyn_caps.vertex_input_dynamic ? nullptr : &vertex_input.info;
     info.pInputAssemblyState = &assembly;
     info.pViewportState = &viewport;
     info.pRasterizationState = &raster;

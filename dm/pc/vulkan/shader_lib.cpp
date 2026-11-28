@@ -37,6 +37,7 @@ constexpr uint16_t OpTypeImage = 25;
 constexpr uint16_t OpTypeSampler = 26;
 constexpr uint16_t OpTypeSampledImage = 27;
 constexpr uint16_t OpTypePointer = 32;
+constexpr uint16_t OpMemberName = 6;
 constexpr uint16_t OpConstant = 43;
 constexpr uint16_t OpFunction = 54;
 constexpr uint16_t OpVariable = 59;
@@ -45,8 +46,10 @@ constexpr uint16_t OpStore = 62;
 constexpr uint16_t OpAccessChain = 65;
 constexpr uint16_t OpInBoundsAccessChain = 66;
 constexpr uint16_t OpDecorate = 71;
+constexpr uint16_t OpMemberDecorate = 72;
 constexpr uint16_t OpBitcast = 124;
 constexpr uint32_t CapabilityFloat64 = 10;
+constexpr uint32_t CapabilityCullDistance = 33;
 
 constexpr uint32_t DecBlock = 2;
 constexpr uint32_t DecBufferBlock = 3;
@@ -55,6 +58,8 @@ constexpr uint32_t DecBinding = 33;
 constexpr uint32_t DecDescriptorSet = 34;
 constexpr uint32_t DecLocation = 30;
 constexpr uint32_t DecNoContraction = 42;
+constexpr uint32_t BuiltInClipDistance = 3;
+constexpr uint32_t BuiltInCullDistance = 4;
 
 constexpr uint32_t StorageUniformConstant = 0;
 constexpr uint32_t StorageInput = 1;
@@ -365,6 +370,56 @@ void trim_unused_float64(std::vector<uint32_t> &words) {
     }
     // The exporter declares Float64 when its translation target supports it, even on shaders with no doubles.
     if (capability) words.erase(words.begin() + capability, words.begin() + capability + 2);
+}
+
+void trim_unused_cull_distance(std::vector<uint32_t> &words) {
+    // The NVN translator emits a four-member per-vertex block with eight clip
+    // distances and one cull distance. Vulkan counts the declared array sizes,
+    // even when the shader never accesses the members. The NVN translator
+    // never uses CullDistance. Leave ClipDistance available to existing
+    // shaders and drop only the unused trailing member.
+    std::unordered_set<uint32_t> clip_blocks;
+    std::unordered_set<uint32_t> cull_blocks;
+    std::unordered_set<uint32_t> trimmed;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t count = words[i] >> 16;
+        const auto op = static_cast<uint16_t>(words[i]);
+        if (!count || i + count > words.size()) return;
+        if (op == OpFunction) break;
+        if (op == OpCapability && count == 2) {
+            if (words[i + 1] == CapabilityCullDistance) return;
+        } else if (op == OpMemberDecorate && count == 5 && words[i + 3] == DecBuiltIn) {
+            if (words[i + 2] == 2 && words[i + 4] == BuiltInClipDistance)
+                clip_blocks.insert(words[i + 1]);
+            if (words[i + 2] == 3 && words[i + 4] == BuiltInCullDistance)
+                cull_blocks.insert(words[i + 1]);
+        } else if (op == OpTypeStruct && count == 6 &&
+                   clip_blocks.contains(words[i + 1]) && cull_blocks.contains(words[i + 1])) {
+            trimmed.insert(words[i + 1]);
+        }
+        i += count;
+    }
+    if (trimmed.empty()) return;
+
+    size_t out = 5;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t count = words[i] >> 16;
+        const auto op = static_cast<uint16_t>(words[i]);
+        if (op == OpFunction) {
+            std::memmove(words.data() + out, words.data() + i, (words.size() - i) * sizeof(uint32_t));
+            out += words.size() - i;
+            break;
+        } else if (op == OpTypeStruct && count == 6 && trimmed.contains(words[i + 1])) {
+            constexpr uint32_t kept = 5;
+            words[out++] = (kept << 16) | OpTypeStruct;
+            for (uint32_t n = 1; n < kept; ++n) words[out++] = words[i + n];
+        } else if (!((op == OpMemberDecorate || op == OpMemberName) && count >= 4 &&
+                     trimmed.contains(words[i + 1]) && words[i + 2] == 3)) {
+            for (uint32_t n = 0; n < count; ++n) words[out++] = words[i + n];
+        }
+        i += count;
+    }
+    words.resize(out);
 }
 
 std::vector<uint32_t> type_fragment_outputs(std::span<const uint32_t> words, uint32_t targets) {
@@ -1019,6 +1074,8 @@ const CompiledShader *ShaderLibrary::register_spirv(const std::string &hex_key,
     const uint32_t bind_offset = stage_binding_offset(stage);
     std::vector<uint32_t> patched(words.begin(), words.end());
     trim_unused_float64(patched);
+    if (stage & (VK_SHADER_STAGE_ALL_GRAPHICS & ~VK_SHADER_STAGE_FRAGMENT_BIT))
+        trim_unused_cull_distance(patched);
     patch_spirv_vertex_invariance(patched, stage);
     // Keep pre-NaN-clamp fragment words for integer render target variants (type_fragment_outputs),
     // where Maxwell fragment registers carry raw integer bits bitcast to float.

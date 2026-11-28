@@ -25,6 +25,9 @@ typedef struct {
     VkPipelineVertexInputStateCreateInfo info;
 } pc_vk_vertex_input;
 
+// Fast O(1) NVN vertex format -> exact Vulkan VkFormat lookup (VK_FORMAT_UNDEFINED if unsupported/inexact).
+VkFormat pc_nvn_vertex_format(uint32_t nvn_format);
+
 // max_divisor is 1 unless the Vulkan device enabled vertex attribute divisors.
 // The pipeline create info points into the caller's output storage.
 const char *pc_nvn_vertex_input(VkPhysicalDevice gpu, const pc_nvn_vertex_state *state,
