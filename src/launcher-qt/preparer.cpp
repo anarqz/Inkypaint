@@ -102,7 +102,12 @@ int Preparer::jobs() {
 void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly, bool applyGrid0Mods) {
     if (running()) return;
     if (!Bundled::isComplete()) {
-        fail("Bundled build toolchain is incomplete (missing: " + Bundled::missingDescription() + ").");
+#ifdef Q_OS_WIN
+        fail("Bundled build toolchain is incomplete (missing: " + Bundled::missingDescription() +
+             "). Make sure you extracted the entire Inkypaint-win64 zip folder and ran inkypaint.exe from inside it.");
+#else
+        fail("Build toolchain is incomplete (missing: " + Bundled::missingDescription() + ").");
+#endif
         return;
     }
     cancelled_ = false;

@@ -22,6 +22,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <mmsystem.h>
+#else
+#include <csignal>
 #endif
 
 using pc_aot::GuestArena;
@@ -257,6 +259,10 @@ void load_linked(const std::filesystem::path &directory, GuestArena &arena, pc_a
 
 
 int main(int argc, char **argv) {
+#ifndef _WIN32
+    // Prevent OpenSSL / socket writes to peer-closed sockets from silently killing the process with SIGPIPE.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     try {
         if (argc < 3 || argc > 11)
             throw std::invalid_argument("Usage: inkypaint-aot-run <linked directory> <--boot|module+hex offset> [x0..x7, hex]");

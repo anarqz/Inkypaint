@@ -459,7 +459,13 @@ def main() -> int:
             ]
             if shader_facts.is_file():
                 prewarm_cmd += ["--facts", str(shader_facts)]
-            run_step(prewarm_cmd, env, rep)
+            try:
+                run_step(prewarm_cmd, env, rep)
+            except Exception as prewarm_err:
+                # Prewarm is an optional cache warmup; never block launching an otherwise ready build.
+                if pipeline_cache.is_file() and pipeline_cache.stat().st_size == 0:
+                    pipeline_cache.unlink(missing_ok=True)
+                rep.log(f"Warning: optional pipeline prewarm skipped ({prewarm_err}). Pipelines will compile on first play.")
 
         rep.progress(1.0, "Ready to play")
         rep.emit("done", runner=str(runner_exe), work_dir=str(work_dir))

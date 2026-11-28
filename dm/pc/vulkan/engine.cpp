@@ -540,14 +540,15 @@ void VulkanNvnEngine::init_vulkan() {
                 supports_attachment_store_none_ = true;
             }
 #endif
-            // Intel Windows Vulkan drivers (observed on Arc A750 101.9175) advertise
-            // graphicsPipelineLibraryFastLinking, but fast-linked GPL shader libraries
-            // miscompile opaque PBR VS/FS interfaces/uniforms, producing negative HDR RGB
-            // (neon green/teal/blue chromatic blobs and jet-black shadowed surfaces).
-            // Monolithic pipelines with EDS1/2/3 + VkPipelineCache + async workers stay
-            // fast and render cleanly. Allow forcing GPL via DM_PC_FORCE_PIPELINE_LIBRARIES.
-            const bool intel_gpl_quirk = (props.vendorID == 0x8086u) && !std::getenv("DM_PC_FORCE_PIPELINE_LIBRARIES");
-            supports_graphics_libraries_ = !intel_gpl_quirk && !std::getenv("DM_PC_NO_PIPELINE_LIBRARIES") &&
+            // Fast-linked VK_EXT_graphics_pipeline_library shader libraries miscompile or
+            // corrupt shader interfaces/outputs across multiple drivers (observed on Intel
+            // Arc Windows, AMD RADV Linux producing purple ink/rock corruption, and AMD
+            // Windows RX 5700 XT crashing during cold prewarm). Monolithic pipelines with
+            // EDS1/2/3 + DYN_VIN + VkPipelineCache + async workers stay fast and render
+            // cleanly on all vendors. Keep GPL opt-in via DM_PC_FORCE_PIPELINE_LIBRARIES=1.
+            const char *force_gpl = std::getenv("DM_PC_FORCE_PIPELINE_LIBRARIES");
+            const bool want_gpl = force_gpl && *force_gpl && std::strcmp(force_gpl, "0") != 0;
+            supports_graphics_libraries_ = want_gpl && !std::getenv("DM_PC_NO_PIPELINE_LIBRARIES") &&
                 has_ext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && has_ext(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
             if (supports_graphics_libraries_) {
                 VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT library_props{
@@ -3960,20 +3961,28 @@ const char *VulkanNvnEngine::cb_prepare_draw(VkCommandBuffer cmd, uint32_t primi
     case NVN_DRAW_PRIMITIVE_LINE_STRIP_ADJACENCY: offset_mode = NVN_POLYGON_MODE_LINE; break;
     }
     const bool live_offset_en = (ps->polygon.offset_en & (1u << offset_mode)) != 0;
-    key.polygon = ps->polygon;
+    // Copy only defined bitfields (never whole-struct assignment) so uninitialized
+    // upper padding bits in poly_st / ds_st cannot pollute memcmp-based PipelineKey.
     key.polygon.offset_en = dyn_caps_.eds2 ? 0u : (live_offset_en ? 1u : 0u);
-    if (dyn_caps_.eds1) {
-        key.polygon.cull = 0;
-        key.polygon.front = 0;
+    if (!dyn_caps_.eds1) {
+        key.polygon.cull = ps->polygon.cull;
+        key.polygon.front = ps->polygon.front;
     }
-    if (dyn_caps_.eds3_polygon_mode) key.polygon.mode = 0;
+    if (!dyn_caps_.eds3_polygon_mode) key.polygon.mode = ps->polygon.mode;
     if (key.has_depth && !dyn_caps_.eds1) {
-        key.depth_stencil = ps->depth_stencil;
-        if (active_depth_read_only_) key.depth_stencil.dw = 0;
-        if (!key.depth_stencil.dt) key.depth_stencil.df = 0;
-        if (!key.depth_stencil.st) {
-            key.depth_stencil.sf_f = key.depth_stencil.fail_f = key.depth_stencil.zfail_f = key.depth_stencil.zpass_f = 0;
-            key.depth_stencil.sf_b = key.depth_stencil.fail_b = key.depth_stencil.zfail_b = key.depth_stencil.zpass_b = 0;
+        key.depth_stencil.dt = ps->depth_stencil.dt;
+        key.depth_stencil.dw = active_depth_read_only_ ? 0u : ps->depth_stencil.dw;
+        if (key.depth_stencil.dt) key.depth_stencil.df = ps->depth_stencil.df;
+        key.depth_stencil.st = ps->depth_stencil.st;
+        if (key.depth_stencil.st) {
+            key.depth_stencil.sf_f = ps->depth_stencil.sf_f;
+            key.depth_stencil.sf_b = ps->depth_stencil.sf_b;
+            key.depth_stencil.fail_f = ps->depth_stencil.fail_f;
+            key.depth_stencil.zfail_f = ps->depth_stencil.zfail_f;
+            key.depth_stencil.zpass_f = ps->depth_stencil.zpass_f;
+            key.depth_stencil.fail_b = ps->depth_stencil.fail_b;
+            key.depth_stencil.zfail_b = ps->depth_stencil.zfail_b;
+            key.depth_stencil.zpass_b = ps->depth_stencil.zpass_b;
         }
     }
 

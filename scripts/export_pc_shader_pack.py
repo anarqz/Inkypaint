@@ -204,7 +204,7 @@ def main():
     parser.add_argument("--prewarm-romfs", type=Path, help="RomFS image for the prewarm boot")
     parser.add_argument("--prewarm-profile", type=Path, help="optional game.tsv for the prewarm boot")
     parser.add_argument("--prewarm-frames", type=int, default=2300, help="number of game presents to prewarm")
-    parser.add_argument("--prewarm-timeout", type=int, default=600, help="seconds allowed for the prewarm boot")
+    parser.add_argument("--prewarm-timeout", type=int, default=900, help="seconds allowed for the prewarm boot")
     parser.add_argument("--pipeline-cache", type=Path, help="prewarm cache output (default: out_dir/vk-pipeline.cache)")
     args = parser.parse_args()
     if args.prewarm_runner and (not args.prewarm_linked or not args.prewarm_romfs):

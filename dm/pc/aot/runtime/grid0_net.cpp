@@ -8,6 +8,7 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -172,7 +173,10 @@ int32_t last_host_errno(bool is_connect = false) {
     return wsa_to_guest_errno(WSAGetLastError(), is_connect);
 }
 #else
-void ensure_winsock() {}
+void ensure_winsock() {
+    static std::once_flag once;
+    std::call_once(once, [] { std::signal(SIGPIPE, SIG_IGN); });
+}
 
 int32_t posix_to_guest_errno(int err) {
     switch (err) {
