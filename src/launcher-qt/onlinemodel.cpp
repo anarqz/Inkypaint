@@ -80,7 +80,7 @@ void OnlineModel::setDevServer(bool on, const QString& caFile) {
 void OnlineModel::signIn(const QString& user, const QString& password, const QString& serverText) {
     QString username = user.trimmed(), server = serverText.trimmed().isEmpty() ? Grid0::defaultServer : serverText.trimmed();
     if (username.isEmpty() || password.isEmpty()) {
-        error_ = "Enter your GRID0+ user name and password.";
+        error_ = tr("Enter your GRID0+ user name and password.");
         emit changed();
         return;
     }
@@ -195,7 +195,7 @@ void OnlineModel::uploadSupportLogs(const QString& game, const QJsonObject& logs
     if (!session_ || busy_.contains("supportLogs")) return;
     supportLogResult_.clear();
     if (logs.isEmpty()) {
-        supportLogResult_ = "No game logs were found.";
+        supportLogResult_ = tr("No game logs were found.");
         emit changed();
         return;
     }
@@ -207,7 +207,7 @@ void OnlineModel::uploadSupportLogs(const QString& game, const QJsonObject& logs
         if (session_ != session) return;
         busy_.remove("supportLogs");
         if (why.isEmpty() && r.ok())
-            supportLogResult_ = "Logs sent to GRID0+ support. " + r.json().value("report").toString();
+            supportLogResult_ = tr("Logs sent to GRID0+ support. %1").arg(r.json().value("report").toString());
         else
             supportLogResult_ = why.isEmpty() ? r.message() : why;
         emit changed();
@@ -239,18 +239,18 @@ void OnlineModel::sendRequest(const QString& code) {
     for (QChar c : code)
         if (c.isDigit()) digits += c;
     if (digits.size() != 12) {
-        error_ = "A friend code has twelve digits: SW-1234-5678-9012.";
+        error_ = tr("A friend code has twelve digits: SW-1234-5678-9012.");
         emit changed();
         return;
     }
     QString formatted = "SW-" + digits.mid(0, 4) + "-" + digits.mid(4, 4) + "-" + digits.mid(8, 4);
     QJsonObject json{{"friendCode", formatted}};
-    act(formatted, "POST", "/emulator/v1/friend-requests", &json, "Friend request sent to " + formatted + ".",
+    act(formatted, "POST", "/emulator/v1/friend-requests", &json, tr("Friend request sent to %1.").arg(formatted),
         [this] { emit requestSent(); });
 }
 void OnlineModel::accept(const QString& id, const QString& nickname) {
     QJsonObject json;
-    act(id, "POST", "/emulator/v1/friend-requests/" + id + "/accept", &json, "You and " + nickname + " are friends now.");
+    act(id, "POST", "/emulator/v1/friend-requests/" + id + "/accept", &json, tr("You and %1 are friends now.").arg(nickname));
 }
 void OnlineModel::decline(const QString& id) {
     QJsonObject json;
@@ -261,7 +261,8 @@ void OnlineModel::cancel(const QString& id) {
     act(id, "POST", "/emulator/v1/friend-requests/" + id + "/cancel", &json, QString());
 }
 void OnlineModel::remove(const QString& id, const QString& nickname) {
-    act(id, "DELETE", "/emulator/v1/friends/" + id, nullptr, nickname + " was removed from your friends.");
+    act(id, "DELETE", "/emulator/v1/friends/" + id, nullptr, tr("%1 was removed from your friends.").arg(nickname)
+);
 }
 void OnlineModel::dismissNotice() {
     notice_.clear();

@@ -170,8 +170,7 @@ Updater::Updater(const QString& currentVersion, QObject* parent) : QObject(paren
             log.remove();
             settings.remove("pendingNotes");
             state_ = "failed";
-            error_ = "The last update didn't finish (" + why + "), so this is still the old version. Download it from "
-                     "the release page and unpack it over this install's folder.";
+            error_ = tr("The last update didn't finish (%1), so this is still the old version. Download it from the release page and unpack it over this install's folder.").arg(why);
         } else if (text.trimmed().endsWith("done")) {
             log.remove(); // a swap that still runs keeps its log
         }
@@ -228,7 +227,7 @@ void Updater::loadHistory() {
     if (historyLoading_) return;
     history_.clear();
     historyLoading_ = true;
-    historyStatus_ = "Loading release notes…";
+    historyStatus_ = QT_TR_NOOP("Loading release notes…"); // QML compares it, then shows it through qsTr
     emit historyChanged();
     loadHistoryPage(1);
 }
@@ -246,7 +245,7 @@ void Updater::loadHistoryPage(int page) {
         const auto doc = QJsonDocument::fromJson(reply->readAll());
         if (reply->error() != QNetworkReply::NoError || !doc.isArray()) {
             historyLoading_ = false;
-            historyStatus_ = "Couldn’t load release notes. Close and reopen to retry.";
+            historyStatus_ = QT_TR_NOOP("Couldn’t load release notes. Close and reopen to retry.");
             emit historyChanged();
             return;
         }
@@ -262,7 +261,7 @@ void Updater::loadHistoryPage(int page) {
             loadHistoryPage(page + 1);
         } else {
             historyLoading_ = false;
-            historyStatus_ = history_.isEmpty() ? "No releases found." : QString();
+            historyStatus_ = history_.isEmpty() ? QT_TR_NOOP("No releases found.") : QString();
         }
         emit historyChanged();
     });
@@ -271,8 +270,8 @@ void Updater::loadHistoryPage(int page) {
 void Updater::loadReleaseDetails(const QString& tag) {
     const int requestId = ++detailsRequest_;
     releaseCommits_.clear();
-    releaseNote_ = "Loading release note…";
-    commitStatus_ = "Loading commits…";
+    releaseNote_ = tr("Loading release note…");
+    commitStatus_ = tr("Loading commits…");
     emit detailsChanged();
     const auto encoded = QString::fromLatin1(QUrl::toPercentEncoding(tag));
     QNetworkRequest request{QUrl(QString(releaseApi).chopped(QStringLiteral("latest").size()) + "tags/" + encoded)};
@@ -284,12 +283,12 @@ void Updater::loadReleaseDetails(const QString& tag) {
         if (requestId != detailsRequest_) return;
         const auto release = QJsonDocument::fromJson(reply->readAll()).object();
         releaseNote_ = reply->error() == QNetworkReply::NoError && !release.isEmpty()
-            ? release.value("body").toString() : QStringLiteral("Couldn’t load the release note.");
+            ? release.value("body").toString() : tr("Couldn’t load the release note.");
         emit detailsChanged();
     });
 
     if (!historyStatus_.isEmpty() && history_.isEmpty()) {
-        commitStatus_ = "Couldn’t determine the previous release.";
+        commitStatus_ = tr("Couldn’t determine the previous release.");
         emit detailsChanged();
         return;
     }
@@ -323,7 +322,7 @@ void Updater::loadCommits(const QString& tag, const QString& previous, int reque
         const auto comparison = doc.object().value("commits");
         if (reply->error() != QNetworkReply::NoError ||
             (previous.isEmpty() ? !doc.isArray() : !comparison.isArray())) {
-            commitStatus_ = "Couldn’t load the commit list.";
+            commitStatus_ = tr("Couldn’t load the commit list.");
             emit detailsChanged();
             return;
         }
@@ -336,9 +335,9 @@ void Updater::loadCommits(const QString& tag, const QString& previous, int reque
                 releaseCommits_.append(QVariantMap{{"id", id.left(8)}, {"title", message.section('\n', 0, 0)},
                                                    {"message", message}});
         }
-        commitStatus_ = releaseCommits_.isEmpty() ? QStringLiteral("No new commits.")
+        commitStatus_ = releaseCommits_.isEmpty() ? tr("No new commits.")
             : previous.isEmpty() && commits.size() >= firstReleaseCommits
-            ? QStringLiteral("The %1 newest commits. There is no earlier release to compare with.").arg(firstReleaseCommits)
+            ? tr("The %1 newest commits. There is no earlier release to compare with.").arg(firstReleaseCommits)
             : QString();
         emit detailsChanged();
     });
@@ -407,7 +406,7 @@ void Updater::download(const UpdateLogic::Asset& asset, const QString& expected)
         reply->abort();
         reply->deleteLater();
         net_.setTransferTimeout(20000);
-        fail("Can't write the download to " + path + ".");
+        fail(tr("Can't write the download to %1.").arg(path));
         return;
     }
     connect(reply, &QNetworkReply::readyRead, this, [reply, file] { file->write(reply->readAll()); });
@@ -420,14 +419,14 @@ void Updater::download(const UpdateLogic::Asset& asset, const QString& expected)
         file->write(reply->readAll());
         file->close();
         reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) return fail("The download failed: " + reply->errorString());
+        if (reply->error() != QNetworkReply::NoError) return fail(tr("The download failed: %1").arg(reply->errorString()));
         if (!expected.isEmpty()) {
             QFile in(path);
             QCryptographicHash hash(QCryptographicHash::Sha256);
             if (!in.open(QIODevice::ReadOnly) || !hash.addData(&in) ||
                 QString::fromLatin1(hash.result().toHex()) != expected) {
                 QFile::remove(path);
-                return fail("The download doesn't match its checksum, so it was thrown away.");
+                return fail(tr("The download doesn't match its checksum, so it was thrown away."));
             }
         }
         unpack(path);
@@ -447,7 +446,7 @@ void Updater::unpack(const QString& archive) {
         tar->deleteLater();
         if (code != 0) {
             QDir(staging).removeRecursively();
-            return fail("Couldn't unpack the update.");
+            return fail(tr("Couldn't unpack the update."));
         }
         QString exe = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
         QString root = staging;
@@ -456,19 +455,19 @@ void Updater::unpack(const QString& archive) {
             if (dirs.size() == 1 && QFileInfo::exists(staging + "/" + dirs[0] + "/" + exe)) root = staging + "/" + dirs[0];
             else {
                 QDir(staging).removeRecursively();
-                return fail("The update doesn't hold the launcher.");
+                return fail(tr("The update doesn't hold the launcher."));
             }
         }
         QString ready = parent.absoluteFilePath(install.dirName() + ".new");
         QDir(ready).removeRecursively();
-        if (!QDir().rename(root, ready)) return fail("Couldn't prepare the update.");
+        if (!QDir().rename(root, ready)) return fail(tr("Couldn't prepare the update."));
         if (root != staging) QDir(staging).removeRecursively();
         swapAndQuit(ready);
     });
     tar->start("tar", {"-xf", archive, "-C", staging});
     if (!tar->waitForStarted(5000)) {
         tar->deleteLater();
-        fail("This system has no tar to unpack the update with.");
+        fail(tr("This system has no tar to unpack the update with."));
     }
 }
 
@@ -482,7 +481,7 @@ void Updater::swapAndQuit(const QString& stagedDir) {
     QString exe = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
     QString script = workDir() + (windows ? "/swap.cmd" : "/swap.sh");
     QFile f(script);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return fail("Couldn't write the update's script.");
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return fail(tr("Couldn't write the update's script."));
     f.write(UpdateLogic::swapScript(windows, QCoreApplication::applicationPid(), QCoreApplication::applicationDirPath(),
                                     stagedDir, exe)
                 .toUtf8());
@@ -501,6 +500,7 @@ void Updater::swapAndQuit(const QString& stagedDir) {
         swap.setProgram("/bin/sh");
         swap.setArguments({script});
     }
-    if (!swap.startDetached()) return fail("Couldn't start the update.");
+    if (!swap.startDetached()) return fail(tr("Couldn't start the update."));
+
     QCoreApplication::quit();
 }

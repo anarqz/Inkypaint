@@ -22,7 +22,7 @@ struct GamePaths: Equatable {
 
     var isRaiders: Bool { titleID == "0400380020056000" }
     var name: String { isRaiders ? "Splatoon Raiders" : Game.name }
-    var version: String { isRaiders ? "Experimental" : Game.version }
+    var version: String { isRaiders ? L("Experimental") : Game.version }
 
     static var appSupport: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

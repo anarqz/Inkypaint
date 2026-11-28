@@ -20,8 +20,8 @@ Popup {
 
     // each game's ink and one line about it; the games themselves come from AppModel::games
     readonly property var looks: [
-        { tint: Theme.lime, splat: "burst", line: "Turf wars, Salmon Run and the Splatfests, online on GRID0+." },
-        { tint: Theme.orange, splat: "streak", line: "The single-player expedition. Experimental: it needs your decrypted dump." }
+        { tint: Theme.lime, splat: "burst", line: QT_TR_NOOP("Turf wars, Salmon Run and the Splatfests, online on GRID0+.") },
+        { tint: Theme.orange, splat: "streak", line: QT_TR_NOOP("The single-player expedition. Experimental: it needs your decrypted dump.") }
     ]
 
     function choose(game) {
@@ -37,9 +37,9 @@ Popup {
             Layout.margins: 28
             Layout.bottomMargin: 0
             spacing: 4
-            InkText { text: "Choose your game"; kind: "ink"; inkSize: 30 }
+            InkText { text: qsTr("Choose your game"); kind: "ink"; inkSize: 30 }
             InkText {
-                text: app.installedCount > 1 ? "Both games are set up. Pick what to play." : "Pick a game to play or to set up."
+                text: app.installedCount > 1 ? qsTr("Both games are set up. Pick what to play.") : qsTr("Pick a game to play or to set up.")
                 kind: "secondary"
             }
         }
@@ -62,7 +62,7 @@ Popup {
                     border.width: modelData.selected ? 2 : 1
                     border.color: modelData.selected ? look.tint : Qt.rgba(look.tint.r, look.tint.g, look.tint.b, 0.4)
                     Accessible.role: Accessible.Button
-                    Accessible.name: modelData.name + (modelData.installed ? ", ready" : ", not set up")
+                    Accessible.name: (modelData.installed ? qsTr("%1, ready") : qsTr("%1, not set up")).arg(modelData.name)
                     SplatMark {
                         splat: card.look.splat
                         color: Qt.rgba(card.look.tint.r, card.look.tint.g, card.look.tint.b, 0.35)
@@ -84,7 +84,7 @@ Popup {
                             Text {
                                 id: status
                                 anchors.centerIn: parent
-                                text: card.modelData.installed ? "Ready to play" : "Not set up"
+                                text: card.modelData.installed ? qsTr("Ready to play") : qsTr("Not set up")
                                 color: card.modelData.installed ? Theme.lime : Theme.secondary
                                 font.pixelSize: 12
                                 font.weight: Font.Bold
@@ -93,12 +93,13 @@ Popup {
                         Item { Layout.fillHeight: true }
                         InkText { text: card.modelData.name; kind: "title"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
                         InkText { text: card.modelData.version; kind: "caption" }
-                        InkText { text: card.look.line; kind: "secondary"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                        InkText { text: qsTr(card.look.line); kind: "secondary"; Layout.fillWidth: true; wrapMode: Text.WordWrap }
                         InkButton {
                             Layout.topMargin: 8
                             prominent: true
                             tint: card.look.tint
-                            text: card.modelData.installed ? "Play" : "Set up"
+                            text: card.modelData.installed ? qsTr("Play") : qsTr("Set up")
+
                             onClicked: chooser.choose(card.modelData)
                         }
                     }

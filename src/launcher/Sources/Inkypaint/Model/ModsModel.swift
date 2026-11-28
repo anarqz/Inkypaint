@@ -139,32 +139,32 @@ enum ModFiles {
     /// Promote a single nested installed payload without deleting its wrapper or overwriting files.
     static func normalizeInstalled(_ mod: URL) -> String? {
         let payloads = hasRomfs(mod) || hasCode(mod) || hasSdmc(mod) ? [mod] : roots(mod)
-        guard payloads.count == 1 else { return "No usable romfs/exefs at \(mod.path). Re-add the original folder or archive." }
+        guard payloads.count == 1 else { return L("No usable romfs/exefs at %1. Re-add the original folder or archive.", mod.path) }
         let root = payloads[0].standardizedFileURL, base = mod.standardizedFileURL
-        guard root.path == base.path || root.path.hasPrefix(base.path + "/") else { return "The mod payload is outside its installed folder." }
+        guard root.path == base.path || root.path.hasPrefix(base.path + "/") else { return L("The mod payload is outside its installed folder.") }
         let companions = sdCompanions(root, within: base)
         do {
             for part in entries(root) where ["romfs", "exefs", "sdmc"].contains(part.lowercased()) {
                 let source = root.appendingPathComponent(part), target = base.appendingPathComponent(part.lowercased())
                 if source.path == target.path || FileManager.default.fileExists(atPath: target.path) { continue }
-                guard isDir(source) else { return "The mod payload is a link. Add the original folder instead." }
+                guard isDir(source) else { return L("The mod payload is a link. Add the original folder instead.") }
                 try FileManager.default.moveItem(at: source, to: target)
             }
             for companion in companions {
                 let sd = base.appendingPathComponent("sdmc"), target = sd.appendingPathComponent(companion.lastPathComponent)
                 try fm.createDirectory(at: sd, withIntermediateDirectories: true)
-                guard !fm.fileExists(atPath: target.path) else { return "Duplicate SD companion folder: \(target.path)." }
+                guard !fm.fileExists(atPath: target.path) else { return L("Duplicate SD companion folder: %1.", target.path) }
                 try fm.moveItem(at: companion, to: target)
             }
-        } catch { return "Couldn't normalize mod folders: \(error.localizedDescription)" }
-        return hasRomfs(mod) || hasCode(mod) || hasSdmc(mod) ? nil : "No supported files at \(mod.path)."
+        } catch { return L("Couldn't normalize mod folders: %1", error.localizedDescription) }
+        return hasRomfs(mod) || hasCode(mod) || hasSdmc(mod) ? nil : L("No supported files at %1.", mod.path)
     }
 
     private static func copyPayload(_ source: URL, _ destination: URL) throws {
         let from = source.resolvingSymlinksInPath().standardizedFileURL.path
         let to = destination.resolvingSymlinksInPath().standardizedFileURL.path
         guard isDir(source), from != to, !to.hasPrefix(from + "/") else {
-            throw NSError(domain: "Inkypaint.Mods", code: 2, userInfo: [NSLocalizedDescriptionKey: "The mod source is a link or contains the installation folder. Add the original bundle from another folder."])
+            throw NSError(domain: "Inkypaint.Mods", code: 2, userInfo: [NSLocalizedDescriptionKey: L("The mod source is a link or contains the installation folder. Add the original bundle from another folder.")])
         }
         try fm.copyItem(at: source, to: destination)
     }
@@ -188,7 +188,7 @@ enum ModFiles {
                 try copyPayload(companion, sd.appendingPathComponent(companion.lastPathComponent))
             }
             guard hasRomfs(staging) || hasCode(staging) || hasSdmc(staging) else {
-                throw NSError(domain: "Inkypaint.Mods", code: 1, userInfo: [NSLocalizedDescriptionKey: "No usable romfs or exefs was copied from \(root.path)."])
+                throw NSError(domain: "Inkypaint.Mods", code: 1, userInfo: [NSLocalizedDescriptionKey: L("No usable romfs or exefs was copied from %1.", root.path)])
             }
             try fm.moveItem(at: staging, to: to)
         } catch {
@@ -268,20 +268,20 @@ final class ModsModel {
         guard !paths.isRaiders else { return }
         let files = coxxFiles(paths)
         guard !FileManager.default.fileExists(atPath: files.active.path) else {
-            error = "Turn off the selected patches before replacing the catalog."
+            error = L("Turn off the selected patches before replacing the catalog.")
             return
         }
         var lines = coxxLines(url)
         let sections = coxxSections(lines)
         guard lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) ==
             "@nsobid-28C4287AEE36F7499DA60F3E68B54C70DA382D75", !sections.isEmpty else {
-            error = "Choose Coxxs’ Splatoon 3 11.3.0 patch file."
+            error = L("Choose Coxxs’ Splatoon 3 11.3.0 patch file.")
             return
         }
         for patch in sections { lines[patch.id] = "@disabled" }
         error = nil
         do { try saveCoxxLines(lines, to: files.catalog) }
-        catch { self.error = "Couldn’t save the patch catalog." }
+        catch { self.error = L("Couldn’t save the patch catalog.") }
         refresh(paths, settings)
     }
 
@@ -299,7 +299,7 @@ final class ModsModel {
             } else if exists {
                 try FileManager.default.removeItem(at: files.active)
             }
-        } catch { self.error = "Couldn’t save the patch selection." }
+        } catch { self.error = L("Couldn’t save the patch selection.") }
         refresh(paths, settings)
     }
 
@@ -312,7 +312,7 @@ final class ModsModel {
         let legacy = folder(paths).appendingPathComponent(Self.coxxFolder).appendingPathComponent("exefs/coxxs.pchtxt")
         if !paths.isRaiders && fm.fileExists(atPath: legacy.path) && !fm.fileExists(atPath: files.active.path) {
             do { try fm.moveItem(at: legacy, to: files.active) }
-            catch { self.error = "Couldn’t move the existing Coxxs patch selection." }
+            catch { self.error = L("Couldn’t move the existing Coxxs patch selection.") }
         }
         let active = fm.fileExists(atPath: files.active.path)
         let stamp = try? String(contentsOf: paths.gameDir.appendingPathComponent("\(paths.titleID).abi"), encoding: .utf8)
@@ -338,9 +338,9 @@ final class ModsModel {
         guard !name.isEmpty, !name.contains("/"), !name.hasPrefix(".") else { return }
         do {
             try FileManager.default.removeItem(at: folder(paths).appendingPathComponent(name))
-            notice = "Removed \(name)."
+            notice = L("Removed %1.", name)
         } catch {
-            self.error = "Couldn't remove all of \(name). Is the game running?"
+            self.error = L("Couldn't remove all of %1. Is the game running?", name)
         }
         settings.setRaw("mods_off", ModFiles.setOff(settings.file.value("mods_off") ?? "", name, false), section: Self.section)
         refresh(paths, settings)
@@ -356,7 +356,7 @@ final class ModsModel {
         let result = await Task.detached { () -> (added: [String], error: String?) in
             let fm = FileManager.default
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: source.path, isDirectory: &isDir) else { return ([], "\(source.lastPathComponent) isn't there any more.") }
+            guard fm.fileExists(atPath: source.path, isDirectory: &isDir) else { return ([], L("%1 isn't there any more.", source.lastPathComponent)) }
             try? fm.createDirectory(at: mods, withIntermediateDirectories: true)
             var base = source, unpacked: URL?
             let fallback = isDir.boolValue ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent
@@ -373,14 +373,13 @@ final class ModsModel {
                     tar.waitUntilExit()
                 } catch {}
                 guard tar.terminationReason == .exit, tar.terminationStatus == 0 else {
-                    return ([], "Couldn't unpack \(source.lastPathComponent). Unpack it yourself and add the folder.")
+                    return ([], L("Couldn't unpack %1. Unpack it yourself and add the folder.", source.lastPathComponent))
                 }
                 base = dir
             }
             let roots = ModFiles.roots(base)
             if roots.isEmpty {
-                return ([], "\(fallback) has no romfs or exefs folder, so it isn't a mod inkypaint can use. A mod keeps its "
-                            + "files in romfs/ (and code patches in exefs/).")
+                return ([], L("%1 has no romfs or exefs folder, so it isn't a mod inkypaint can use. A mod keeps its files in romfs/ (and code patches in exefs/).", fallback))
             }
             var added: [String] = []
             for root in roots {
@@ -388,7 +387,7 @@ final class ModsModel {
                 do {
                     try ModFiles.install(root, to: mods.appendingPathComponent(name), packageBase: base)
                 } catch {
-                    return (added, "Couldn't copy the mod: \(error.localizedDescription)")
+                    return (added, L("Couldn't copy the mod: %1", error.localizedDescription))
                 }
                 added.append(name)
             }
@@ -397,8 +396,8 @@ final class ModsModel {
         busy = false
         error = result.error
         notice = result.added.isEmpty ? nil
-            : result.added.count == 1 ? "Added \(result.added[0])."
-            : "Added \(result.added.count) mods: \(result.added.joined(separator: ", "))."
+            : result.added.count == 1 ? L("Added %1.", result.added[0])
+            : L("Added %1 mods: %2.", result.added.count, result.added.joined(separator: ", "))
         refresh(paths, settings)
     }
 }

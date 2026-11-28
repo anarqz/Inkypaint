@@ -33,142 +33,115 @@ QVariantMap group(const QString& title, const QString& icon, const QVariantList&
 const QVariantList& catalog() {
     static const QVariantList groups = [] {
         QVariantList languages;
-        const char* names[] = {"Japanese", "English (US)", "French", "German", "Italian", "Spanish", "Chinese", "Korean",
-                               "Dutch", "Portuguese", "Russian", "Taiwanese", "English (UK)", "French (Canada)",
-                               "Spanish (Latin America)", "Chinese (simplified)", "Chinese (traditional)",
-                               "Portuguese (Brazil)"};
+        // each language by its own name, never translated (the launcher's catalog of each: AppModel::catalogFor)
+        const char* names[] = {"日本語", "English (US)", "Français", "Deutsch", "Italiano", "Español", "中文（中国）",
+                               "한국어", "Nederlands", "Português", "Русский", "中文（台灣）", "English (UK)",
+                               "Français (Canada)", "Español (Latinoamérica)", "简体中文", "繁體中文",
+                               "Português (Brasil)"};
         for (int i = 0; i < int(sizeof names / sizeof *names); i++)
-            languages.append(option(QString::number(i), QString::fromLatin1(names[i])));
+            languages.append(option(QString::number(i), QString::fromUtf8(names[i])));
         return QVariantList{
-            group("Profile", "controls",
-                  {setting("offline_player_name", "User", "Offline player name",
-                           "Up to 32 UTF-8 bytes. Leave blank to use the profile name.", "text", "", true)}),
-            group("Display", "display",
-                  {setting("fullscreen", "Display", "Start in full screen", "F11 or Alt+Enter switches while you play.",
+            group(QT_TR_NOOP("Profile"), "controls",
+                  {setting("offline_player_name", "User", QT_TR_NOOP("Offline player name"), QT_TR_NOOP("Up to 32 UTF-8 bytes. Leave blank to use the profile name."), "text", "", true)}),
+            group(QT_TR_NOOP("Display"), "display",
+                  {setting("fullscreen", "Display", QT_TR_NOOP("Start in full screen"), QT_TR_NOOP("F11 or Alt+Enter switches while you play."),
                            "toggle", "0", true),
-                   setting("docked", "Display", "TV mode", "The console in its dock. Off plays as handheld, at 1280×720.",
+                   setting("docked", "Display", QT_TR_NOOP("TV mode"), QT_TR_NOOP("The console in its dock. Off plays as handheld, at 1280×720."),
                            "toggle", "1", true),
-                   setting("adapt_aspect", "Graphics", "Fill wide windows",
-                           "Widens the world to the window, the interface stays 16:9.", "toggle", "1", true),
-                   setting("language", "Display", "Game language", "", "choice", "1", true, languages)}),
-            group("Graphics", "graphics",
-                  {setting("resolution", "Graphics", "Resolution", "Scale the 3D scene, keeping the interface at its normal resolution. 1× follows the game. Above 1× the game gets more graphics memory and uses at least 6 GB of memory.",
+                   setting("adapt_aspect", "Graphics", QT_TR_NOOP("Fill wide windows"), QT_TR_NOOP("Widens the world to the window, the interface stays 16:9."), "toggle", "1", true),
+                   setting("language", "Display", QT_TR_NOOP("Language"), QT_TR_NOOP("The launcher and the game."), "choice", "1", true, languages)}),
+            group(QT_TR_NOOP("Graphics"), "graphics",
+                  {setting("resolution", "Graphics", QT_TR_NOOP("Resolution"), QT_TR_NOOP("Scale the 3D scene, keeping the interface at its normal resolution. 1× follows the game. Above 1× the game gets more graphics memory and uses at least 6 GB of memory."),
                            "choice", "1", true,
-                           {option("0.25", "0.25×"), option("0.5", "0.5×"), option("0.75", "0.75×"), option("1", "1× (console)"),
+                           {option("0.25", "0.25×"), option("0.5", "0.5×"), option("0.75", "0.75×"), option("1", QT_TR_NOOP("1× (console)")),
                             option("1.5", "1.5×"), option("2", "2×"), option("3", "3×"), option("4", "4×")}),
-                   setting("fps_limit", "Performance", "Frame rate", "F4 turns the limit off and on while you play.",
+                   setting("fps_limit", "Performance", QT_TR_NOOP("Frame rate"), QT_TR_NOOP("F4 turns the limit off and on while you play."),
                            "choice", "game", false,
-                           {option("game", "As the game asks (60)"), option("30", "30 FPS"), option("100", "100 FPS"), option("120", "120 FPS"),
-                            option("0", "Unlimited")}),
-                   setting("smooth_motion", "Performance", "Smooth motion (experimental)",
-                           "Experimental interpolation with 60 Hz game logic. Uses the frame rate chosen above when it exceeds "
-                           "60 FPS; otherwise targets 120. Requires GPU headroom.",
+                           {option("game", QT_TR_NOOP("As the game asks (60)")), option("30", "30 FPS"), option("100", "100 FPS"), option("120", "120 FPS"),
+                            option("0", QT_TR_NOOP("Unlimited"))}),
+                   setting("smooth_motion", "Performance", QT_TR_NOOP("Smooth motion (experimental)"), QT_TR_NOOP("Experimental interpolation with 60 Hz game logic. Uses the frame rate chosen above when it exceeds 60 FPS; otherwise targets 120. Requires GPU headroom."),
                            "toggle", "0", true),
-                   setting("memory_fit_mode", "Performance", "Low memory start",
-                           "Auto stops Raiders when the PC has less than about 10 GB of free memory to give it. "
-                           "Off starts it anyway. The game then uses swap if it needs more than the PC has, which can be slow.",
+                   setting("memory_fit_mode", "Performance", QT_TR_NOOP("Low memory start"), QT_TR_NOOP("Auto stops Raiders when the PC has less than about 10 GB of free memory to give it. Off starts it anyway. The game then uses swap if it needs more than the PC has, which can be slow."),
                            "choice", "0", true,
-                           {option("0", "Auto (stop if memory is short)"), option("1", "Off (start anyway)")}),
-                   setting("vsync", "Graphics", "VSync", "Waits for the display: no tearing.", "toggle", "1", false),
-                   setting("anisotropy", "Graphics", "Texture filtering", "Sharper textures at a glancing angle.", "choice",
-                           "0", true, {option("0", "As the game asks"), option("1", "Off"), option("2", "2×"), option("4", "4×"), option("8", "8×"), option("16", "16×")}),
-                   setting("shadows", "Graphics", "Shadows", "Toggle shadow maps and shadow post-processing in the engine.", "toggle", "1", true),
-                   setting("bloom", "Graphics", "Bloom", "Bright lights glow.", "toggle", "1", true),
-                   setting("depth_of_field", "Graphics", "Depth of field", "The game's focus blur.", "toggle", "1", true),
-                   setting("vignette", "Graphics", "Vignette", "The game's vignette pass.", "toggle", "1", true),
-                   setting("fog", "Graphics", "Fog", "Depth and height fog.", "toggle", "1", true),
-                   setting("dynamic_resolution", "Graphics", "Dynamic resolution", "Adjust scene quality to completed GPU work. Resolution is the maximum scale.", "toggle", "0", true),
-                   setting("dynamic_resolution_min", "Graphics", "Minimum render scale", "The lower limit for dynamic resolution.", "choice", "0.5", true,
+                           {option("0", QT_TR_NOOP("Auto (stop if memory is short)")), option("1", QT_TR_NOOP("Off (start anyway)"))}),
+                   setting("vsync", "Graphics", "VSync", QT_TR_NOOP("Waits for the display: no tearing."), "toggle", "1", false),
+                   setting("anisotropy", "Graphics", QT_TR_NOOP("Texture filtering"), QT_TR_NOOP("Sharper textures at a glancing angle."), "choice",
+                           "0", true, {option("0", QT_TR_NOOP("As the game asks")), option("1", QT_TR_NOOP("Off")), option("2", "2×"), option("4", "4×"), option("8", "8×"), option("16", "16×")}),
+                   setting("shadows", "Graphics", QT_TR_NOOP("Shadows"), QT_TR_NOOP("Toggle shadow maps and shadow post-processing in the engine."), "toggle", "1", true),
+                   setting("bloom", "Graphics", QT_TR_NOOP("Bloom"), QT_TR_NOOP("Bright lights glow."), "toggle", "1", true),
+                   setting("depth_of_field", "Graphics", QT_TR_NOOP("Depth of field"), QT_TR_NOOP("The game's focus blur."), "toggle", "1", true),
+                   setting("vignette", "Graphics", QT_TR_NOOP("Vignette"), QT_TR_NOOP("The game's vignette pass."), "toggle", "1", true),
+                   setting("fog", "Graphics", QT_TR_NOOP("Fog"), QT_TR_NOOP("Depth and height fog."), "toggle", "1", true),
+                   setting("dynamic_resolution", "Graphics", QT_TR_NOOP("Dynamic resolution"), QT_TR_NOOP("Adjust scene quality to completed GPU work. Resolution is the maximum scale."), "toggle", "0", true),
+                   setting("dynamic_resolution_min", "Graphics", QT_TR_NOOP("Minimum render scale"), QT_TR_NOOP("The lower limit for dynamic resolution."), "choice", "0.5", true,
                            {option("0.25", "0.25×"), option("0.5", "0.5×"), option("0.625", "0.625×"), option("0.75", "0.75×"), option("1", "1×")}),
-                   setting("dynamic_resolution_fps", "Graphics", "Dynamic resolution target", "GPU frame budget. Does not change the game's speed or frame-rate limit.", "choice", "60", true,
+                   setting("dynamic_resolution_fps", "Graphics", QT_TR_NOOP("Dynamic resolution target"), QT_TR_NOOP("GPU frame budget. Does not change the game's speed or frame-rate limit."), "choice", "60", true,
                            {option("30", "30 FPS"), option("60", "60 FPS"), option("90", "90 FPS"), option("120", "120 FPS")}),
-                   setting("texture_lod_bias", "Graphics", "Texture detail", "Coarser mipmaps reduce sampling detail. Texture allocations stay the same.", "choice", "0", true,
-                           {option("0", "Game"), option("1", "Reduced"), option("2", "Low"), option("3", "Lowest")}),
-                   setting("presentation_filter", "Graphics", "Window scaling filter", "Resizing the final image. The game upscales the scene separately.", "choice", "1", false,
-                           {option("1", "Linear"), option("0", "Nearest")})}),
-            group("Controls", "controls", {
-                setting("keyboard_mouse_enabled", "Keyboard and mouse", "Keyboard and mouse input",
-                        "Controller activity takes priority. Keyboard and mouse resume after the controller is idle.", "toggle", "1", false),
-                setting("native_mouse_camera", "Keyboard and mouse", "Experimental mouse camera",
-                        "The mouse turns the camera directly, like a PC game, and the game's motion controls are not "
-                        "needed. Turn it off to use the regular mouse aim below, which works like motion controls.",
+                   setting("texture_lod_bias", "Graphics", QT_TR_NOOP("Texture detail"), QT_TR_NOOP("Coarser mipmaps reduce sampling detail. Texture allocations stay the same."), "choice", "0", true,
+                           {option("0", QT_TR_NOOP("Game")), option("1", QT_TR_NOOP("Reduced")), option("2", QT_TR_NOOP("Low")), option("3", QT_TR_NOOP("Lowest"))}),
+                   setting("presentation_filter", "Graphics", QT_TR_NOOP("Window scaling filter"), QT_TR_NOOP("Resizing the final image. The game upscales the scene separately."), "choice", "1", false,
+                           {option("1", QT_TR_NOOP("Linear")), option("0", QT_TR_NOOP("Nearest"))})}),
+            group(QT_TR_NOOP("Controls"), "controls", {
+                setting("keyboard_mouse_enabled", "Keyboard and mouse", QT_TR_NOOP("Keyboard and mouse input"), QT_TR_NOOP("Controller activity takes priority. Keyboard and mouse resume after the controller is idle."), "toggle", "1", false),
+                setting("native_mouse_camera", "Keyboard and mouse", QT_TR_NOOP("Experimental mouse camera"), QT_TR_NOOP("The mouse turns the camera directly, like a PC game, and the game's motion controls are not needed. Turn it off to use the regular mouse aim below, which works like motion controls."),
                         "toggle", "0", false),
-                setting("gamepad_menu_layout", "Controllers", "Xbox/PlayStation layout in menus",
-                        "Bottom button confirms in menus and activates visible A-button interaction prompts. Gameplay restores its own layout when the prompt disappears. Prompts keep Nintendo labels.", "toggle", "0", false)}),
-            group("Controller input", "controls",
-                  {setting("gamepad_deadzone", "Controllers", "Stick dead zone", "Ignore small stick movements around the center.", "choice", "20", false,
+                setting("gamepad_menu_layout", "Controllers", QT_TR_NOOP("Xbox/PlayStation layout in menus"), QT_TR_NOOP("Bottom button confirms in menus and activates visible A-button interaction prompts. Gameplay restores its own layout when the prompt disappears. Prompts keep Nintendo labels."), "toggle", "0", false)}),
+            group(QT_TR_NOOP("Controller input"), "controls",
+                  {setting("gamepad_deadzone", "Controllers", QT_TR_NOOP("Stick dead zone"), QT_TR_NOOP("Ignore small stick movements around the center."), "choice", "20", false,
                            {option("0", "0%"), option("5", "5%"), option("10", "10%"), option("15", "15%"), option("20", "20%"), option("25", "25%"), option("30", "30%"), option("40", "40%")}),
-                   setting("gamepad_rumble", "Controllers", "Rumble",
-                           "How strongly your controller vibrates when the game asks. Off turns it off.", "choice", "100",
+                   setting("gamepad_rumble", "Controllers", QT_TR_NOOP("Rumble"), QT_TR_NOOP("How strongly your controller vibrates when the game asks. Off turns it off."), "choice", "100",
                            false,
-                           {option("0", "Off"), option("40", "Light"), option("70", "Medium"), option("100", "Full")}),
-                   setting("gamepad_map", "Controllers", "Controller buttons", "Gameplay mappings. The optional menu layout swaps A/B and X/Y in menus.", "controller_map", "", false)}),
-            group("Keyboard and mouse", "keyboard",
-                  {setting("mouse_aim", "Keyboard and mouse", "Mouse aim",
-                           "The regular way to aim with the mouse: click in the game's window and it aims the way motion "
-                           "controls do (turn the game's motion controls on). Left Alt lets the mouse go, and the game's "
-                           "menu does too. The experimental mouse camera replaces this while it is on.",
+                           {option("0", QT_TR_NOOP("Off")), option("40", QT_TR_NOOP("Light")), option("70", QT_TR_NOOP("Medium")), option("100", QT_TR_NOOP("Full"))}),
+                   setting("gamepad_map", "Controllers", QT_TR_NOOP("Controller buttons"), QT_TR_NOOP("Gameplay mappings. The optional menu layout swaps A/B and X/Y in menus."), "controller_map", "", false)}),
+            group(QT_TR_NOOP("Keyboard and mouse"), "keyboard",
+                  {setting("mouse_aim", "Keyboard and mouse", QT_TR_NOOP("Mouse aim"), QT_TR_NOOP("The regular way to aim with the mouse: click in the game's window and it aims the way motion controls do (turn the game's motion controls on). Left Alt lets the mouse go, and the game's menu does too. The experimental mouse camera replaces this while it is on."),
                            "toggle", "1", false),
-                   setting("mouse_sensitivity", "Keyboard and mouse", "Mouse sensitivity",
-                           "How far the mouse turns the aim. The game's own motion sensitivity applies on top.", "choice",
+                   setting("mouse_sensitivity", "Keyboard and mouse", QT_TR_NOOP("Mouse sensitivity"), QT_TR_NOOP("How far the mouse turns the aim. The game's own motion sensitivity applies on top."), "choice",
                            "100", false,
                            {option("25", "25%"), option("50", "50%"), option("75", "75%"), option("100", "100%"),
                             option("125", "125%"), option("150", "150%"), option("200", "200%"), option("300", "300%"),
                             option("400", "400%")}),
-                   setting("mouse_sensitivity_y", "Keyboard and mouse", "Vertical sensitivity",
-                           "The up and down aim, compared to left and right.", "choice", "100", false,
-                           {option("50", "50%"), option("75", "75%"), option("100", "Same"), option("125", "125%"),
+                   setting("mouse_sensitivity_y", "Keyboard and mouse", QT_TR_NOOP("Vertical sensitivity"), QT_TR_NOOP("The up and down aim, compared to left and right."), "choice", "100", false,
+                           {option("50", "50%"), option("75", "75%"), option("100", QT_TR_NOOP("Same")), option("125", "125%"),
                             option("150", "150%")}),
-                   setting("mouse_invert_y", "Keyboard and mouse", "Invert vertical aim", "", "toggle", "0", false),
-                   key("ls_up", "Move forward", "W"), key("ls_down", "Move back", "S"), key("ls_left", "Move left", "A"),
-                   key("ls_right", "Move right", "D"), key("zr", "Shoot (ZR)", "Mouse Left"),
-                   key("r", "Sub weapon (R)", "Mouse Right"), key("zl", "Swim (ZL)", "Left Shift"),
-                   key("b", "Jump (B)", "Space, Backspace"), key("r3", "Special weapon (R stick)", "E"),
-                   key("x", "Map (X)", "Tab"), key("y", "Camera behind you (Y)", "R"), key("a", "A", "F, Return"),
-                   key("l", "L", "Q"), key("l3", "L stick click", "C"), key("up", "This way! (D-pad up)", "Up"),
-                   key("down", "Booyah! (D-pad down)", "Down"), key("left", "D-pad left", "Left"),
-                   key("right", "D-pad right", "Right"), key("plus", "Plus", "P"), key("minus", "Minus", "M"),
-                   key("rs_up", "Camera up", "I"), key("rs_down", "Camera down", "K"), key("rs_left", "Camera left", "J"),
-                   key("rs_right", "Camera right", "L"), key("cursor", "Free the mouse", "Left Alt")}),
-            group("Keys in menus", "keyboard",
-                  {setting("mouse_in_menus", "Keyboard and mouse", "Mouse in menus",
-                           "The game's menus let the mouse go: point at a button and the menu's cursor goes there, "
-                           "click to pick it. The keys below are the menus' own while one is up.",
+                   setting("mouse_invert_y", "Keyboard and mouse", QT_TR_NOOP("Invert vertical aim"), "", "toggle", "0", false),
+                   key("ls_up", QT_TR_NOOP("Move forward"), "W"), key("ls_down", QT_TR_NOOP("Move back"), "S"), key("ls_left", QT_TR_NOOP("Move left"), "A"),
+                   key("ls_right", QT_TR_NOOP("Move right"), "D"), key("zr", QT_TR_NOOP("Shoot (ZR)"), "Mouse Left"),
+                   key("r", QT_TR_NOOP("Sub weapon (R)"), "Mouse Right"), key("zl", QT_TR_NOOP("Swim (ZL)"), "Left Shift"),
+                   key("b", QT_TR_NOOP("Jump (B)"), "Space, Backspace"), key("r3", QT_TR_NOOP("Special weapon (R stick)"), "E"),
+                   key("x", QT_TR_NOOP("Map (X)"), "Tab"), key("y", QT_TR_NOOP("Camera behind you (Y)"), "R"), key("a", "A", "F, Return"),
+                   key("l", "L", "Q"), key("l3", QT_TR_NOOP("L stick click"), "C"), key("up", QT_TR_NOOP("This way! (D-pad up)"), "Up"),
+                   key("down", QT_TR_NOOP("Booyah! (D-pad down)"), "Down"), key("left", QT_TR_NOOP("D-pad left"), "Left"),
+                   key("right", QT_TR_NOOP("D-pad right"), "Right"), key("plus", "Plus", "P"), key("minus", "Minus", "M"),
+                   key("rs_up", QT_TR_NOOP("Camera up"), "I"), key("rs_down", QT_TR_NOOP("Camera down"), "K"), key("rs_left", QT_TR_NOOP("Camera left"), "J"),
+                   key("rs_right", QT_TR_NOOP("Camera right"), "L"), key("cursor", QT_TR_NOOP("Free the mouse"), "Left Alt")}),
+            group(QT_TR_NOOP("Keys in menus"), "keyboard",
+                  {setting("mouse_in_menus", "Keyboard and mouse", QT_TR_NOOP("Mouse in menus"), QT_TR_NOOP("The game's menus let the mouse go: point at a button and the menu's cursor goes there, click to pick it. The keys below are the menus' own while one is up."),
                            "toggle", "1", false),
-                   menuKey("a", "Pick (A)", "Return, Space, F"), menuKey("b", "Back (B)", "Backspace, Mouse Right"),
-                   menuKey("l", "Tab left (L)", "Q"), menuKey("r", "Tab right (R)", "E"), menuKey("x", "X", "X, Tab"),
+                   menuKey("a", QT_TR_NOOP("Pick (A)"), "Return, Space, F"), menuKey("b", QT_TR_NOOP("Back (B)"), "Backspace, Mouse Right"),
+                   menuKey("l", QT_TR_NOOP("Tab left (L)"), "Q"), menuKey("r", QT_TR_NOOP("Tab right (R)"), "E"), menuKey("x", "X", "X, Tab"),
                    menuKey("y", "Y", "Y"), menuKey("zl", "ZL", "Z"), menuKey("zr", "ZR", "C"),
                    menuKey("up", "Up", "Up, W"), menuKey("down", "Down", "Down, S"), menuKey("left", "Left", "Left, A"),
                    menuKey("right", "Right", "Right, D"), menuKey("plus", "Plus", "P"), menuKey("minus", "Minus", "M"),
-                   menuKey("l3", "L stick click", "Left Shift"), menuKey("r3", "R stick click", "Left Ctrl"),
-                   menuKey("rs_up", "Right stick up", "I"), menuKey("rs_down", "Right stick down", "K"),
-                   menuKey("rs_left", "Right stick left", "J"), menuKey("rs_right", "Right stick right", "L")}),
-            group("LAN play", "network",
-                  {setting("network", "Network", "Network", "Lets the game use your connection. LAN play and online play need it.",
+                   menuKey("l3", QT_TR_NOOP("L stick click"), "Left Shift"), menuKey("r3", QT_TR_NOOP("R stick click"), "Left Ctrl"),
+                   menuKey("rs_up", QT_TR_NOOP("Right stick up"), "I"), menuKey("rs_down", QT_TR_NOOP("Right stick down"), "K"),
+                   menuKey("rs_left", QT_TR_NOOP("Right stick left"), "J"), menuKey("rs_right", QT_TR_NOOP("Right stick right"), "L")}),
+            group(QT_TR_NOOP("LAN play"), "network",
+                  {setting("network", "Network", QT_TR_NOOP("Network"), QT_TR_NOOP("Lets the game use your connection. LAN play and online play need it."),
                            "toggle", "0", false),
-                   setting("lan_adapter", "Network", "LAN adapter",
-                           "Where the game looks for LAN and local-play lobbies. Pick ZeroTier's adapter to play with friends "
-                           "on your ZeroTier network as if you were on one LAN.",
+                   setting("lan_adapter", "Network", QT_TR_NOOP("LAN adapter"), QT_TR_NOOP("Where the game looks for LAN and local-play lobbies. Pick ZeroTier's adapter to play with friends on your ZeroTier network as if you were on one LAN."),
                            "adapter", "", false)}),
-            group("Shaders", "shaders",
-                  {setting("async_pipelines", "Performance", "Compile shaders in the background",
-                           "No pause when something new appears: it shows up a few frames late instead.", "toggle", "0", false),
-                   setting("pipeline_libraries", "Performance", "Pipeline libraries",
-                           "Links the parts of a pipeline that compile once. Off makes each pipeline compile its shaders whole.",
+            group(QT_TR_NOOP("Shaders"), "shaders",
+                  {setting("async_pipelines", "Performance", QT_TR_NOOP("Compile shaders in the background"), QT_TR_NOOP("No pause when something new appears: it shows up a few frames late instead."), "toggle", "0", false),
+                   setting("pipeline_libraries", "Performance", QT_TR_NOOP("Pipeline libraries"), QT_TR_NOOP("Links the parts of a pipeline that compile once. Off makes each pipeline compile its shaders whole."),
                            "toggle", "1", true),
-                   setting("quick_pipelines", "Performance", "Quick first draws",
-                           "Compiles a quick pipeline for a new draw and replaces it with an optimized one in the background. "
-                           "Needs Pipeline libraries off.", "toggle", "0", true),
-                   setting("prepare_shaders", "Performance", "Shaders of earlier runs",
-                           "Made before the game starts for no stutter, or while it plays to start sooner.", "choice", "2", true,
-                           {option("2", "Before starting"), option("1", "While playing"), option("0", "Off")}),
-                   setting("startup_pipeline_seed", "Performance", "Startup shader seed",
-                           "Uses the prepared pipeline seed in the game's data folder when no shader cache exists yet. "
-                           "Works with Shaders of earlier runs set to Before starting.", "toggle", "1", true),
-                   setting("precise_float", "Performance", "Shader math",
-                           "Fast lets the driver optimize the game's shaders. Exact rounds as the Switch does.", "choice",
+                   setting("quick_pipelines", "Performance", QT_TR_NOOP("Quick first draws"), QT_TR_NOOP("Compiles a quick pipeline for a new draw and replaces it with an optimized one in the background. Needs Pipeline libraries off."), "toggle", "0", true),
+                   setting("prepare_shaders", "Performance", QT_TR_NOOP("Shaders of earlier runs"), QT_TR_NOOP("Made before the game starts for no stutter, or while it plays to start sooner."), "choice", "2", true,
+                           {option("2", QT_TR_NOOP("Before starting")), option("1", QT_TR_NOOP("While playing")), option("0", QT_TR_NOOP("Off"))}),
+                   setting("startup_pipeline_seed", "Performance", QT_TR_NOOP("Startup shader seed"), QT_TR_NOOP("Uses the prepared pipeline seed in the game's data folder when no shader cache exists yet. Works with Shaders of earlier runs set to Before starting."), "toggle", "1", true),
+                   setting("precise_float", "Performance", QT_TR_NOOP("Shader math"), QT_TR_NOOP("Fast lets the driver optimize the game's shaders. Exact rounds as the Switch does."), "choice",
                            "2", false,
-                           {option("2", "Fast (recommended)"), option("1", "Exact"), option("0", "Fast everywhere")})}),
+                           {option("2", QT_TR_NOOP("Fast (recommended)")), option("1", QT_TR_NOOP("Exact")), option("0", QT_TR_NOOP("Fast everywhere"))})}),
         };
     }();
     return groups;
@@ -227,14 +200,14 @@ QString GameSettings::value(const QString& key) const {
 
 void GameSettings::save() {
     QString why;
-    error_ = file_.save(path_, &why) ? QString() : QStringLiteral("Couldn't save the settings: ") + why;
+    error_ = file_.save(path_, &why) ? QString() : tr("Couldn't save the settings: %1").arg(why);
     revision_++;
     emit changed();
 }
 
 void GameSettings::set(const QString& key, const QString& value) {
     if (key == "offline_player_name" && value.toUtf8().size() > 32) {
-        error_ = "The offline player name must fit in 32 UTF-8 bytes.";
+        error_ = tr("The offline player name must fit in 32 UTF-8 bytes.");
         emit changed();
         return;
     }
@@ -255,7 +228,8 @@ void GameSettings::setRaw(const QString& key, const QString& value, const QStrin
 QString GameSettings::label(const QString& key) const {
     QVariantMap d = def(key);
     QString v = value(key), kind = d.value("kind").toString();
-    if (kind == "toggle") return v == "0" ? QStringLiteral("Off") : QStringLiteral("On");
+    // English, as the table has it: QML shows it through qsTr
+    if (kind == "toggle") return v == "0" ? QStringLiteral(QT_TR_NOOP("Off")) : QStringLiteral(QT_TR_NOOP("On"));
     const QVariantList options = kind == "adapter" ? adapters() : d.value("options").toList();
     for (const QVariant& o : options)
         if (o.toMap().value("value").toString() == v) return o.toMap().value("label").toString();
@@ -269,8 +243,8 @@ QString GameSettings::keyName(int key, quint32 nativeScanCode, int modifiers) co
 }
 
 QVariantList GameSettings::adapters() const {
-    QVariantList out{option("", "Automatic (the one the internet goes through)"),
-                     option("virtual", "Virtual LAN when connected (ZeroTier, Hamachi, Radmin)")};
+    QVariantList out{option("", tr("Automatic (the one the internet goes through)")),
+                     option("virtual", tr("Virtual LAN when connected (ZeroTier, Hamachi, Radmin)"))};
     for (const QNetworkInterface& i : QNetworkInterface::allInterfaces()) {
         if (!(i.flags() & QNetworkInterface::IsUp) || (i.flags() & QNetworkInterface::IsLoopBack)) continue;
         QString address;
@@ -280,13 +254,14 @@ QVariantList GameSettings::adapters() const {
         QString name = i.humanReadableName(), lower = name.toLower();
         bool virtualLan = lower.contains("zerotier") || lower.contains("hamachi") || lower.contains("radmin") ||
                           lower.startsWith("zt") || lower.startsWith("feth") || lower.startsWith("ham");
-        QString kind = virtualLan ? QStringLiteral(" (virtual LAN)")
-                       : i.type() == QNetworkInterface::Wifi ? QStringLiteral(" (Wi-Fi)")
-                       : i.type() == QNetworkInterface::Ethernet ? QStringLiteral(" (Ethernet)")
-                                                                 : QString();
-        out.append(option(name, name + ", " + address + kind));
+        QString label = virtualLan ? tr("%1, %2 (virtual LAN)")
+                        : i.type() == QNetworkInterface::Wifi ? QStringLiteral("%1, %2 (Wi-Fi)")
+                        : i.type() == QNetworkInterface::Ethernet ? QStringLiteral("%1, %2 (Ethernet)")
+                                                                  : QStringLiteral("%1, %2");
+        out.append(option(name, label.arg(name, address)));
     }
-    out.append(option("all", "Every adapter (experimental)"));
+    out.append(option("all", tr("Every adapter (experimental)")));
+
     return out;
 }
 

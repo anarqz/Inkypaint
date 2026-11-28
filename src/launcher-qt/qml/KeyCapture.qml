@@ -31,8 +31,8 @@ RowLayout {
             font.family: Theme.family
             font.pixelSize: 14
             color: field.listening || root.current !== "" ? Theme.text : Theme.secondary
-            text: field.listening ? "Press a key or button…"
-                : root.current === "None" ? "No key"
+            text: field.listening ? qsTr("Press a key or button…")
+                : root.current === "None" ? qsTr("No key")
                 : root.current !== "" ? root.current : root.fallback
         }
         function stop() { listening = false; focus = false }
@@ -71,13 +71,14 @@ RowLayout {
         enabled: root.current !== ""
         onClicked: root.picked("")
         ToolTip.visible: hovered
-        ToolTip.text: "The default: " + root.fallback
+        ToolTip.text: qsTr("The default: %1").arg(root.fallback)
     }
     InkButton {
         text: "✕"
         enabled: root.current !== "None"
         onClicked: root.picked("None")
         ToolTip.visible: hovered
-        ToolTip.text: "No key"
+        ToolTip.text: qsTr("No key")
+
     }
 }

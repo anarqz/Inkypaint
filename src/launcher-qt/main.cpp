@@ -8,6 +8,7 @@
 #include "presencemodel.h"
 #include "updater.h"
 #include "shortcutsmodel.h"
+#include "translator.h"
 #include "controllerinput.h"
 #include <QGuiApplication>
 #include <QIcon>
@@ -71,6 +72,10 @@ int main(int argc, char** argv) {
     QQuickStyle::setStyle("Basic"); // drawn by the app's own components, the same on every system
     migrateLauncherSettings();
     AppModel model;
+    // the launcher's language, before anything below makes its text
+    LauncherTranslator translator;
+    translator.loadCatalog(model.language());
+    QCoreApplication::installTranslator(&translator);
     PresenceModel presence(&model); // Discord's rich presence: inert without an application ID
     ShortcutsModel shortcuts(&model);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &presence, [&presence] { presence.shutdown(); });
@@ -80,6 +85,12 @@ int main(int argc, char** argv) {
     engine.rootContext()->setContextProperty("app", &model);
     engine.rootContext()->setContextProperty("updater", &updater);
     engine.rootContext()->setContextProperty("shortcuts", &shortcuts);
+    // a live switch: the other catalog, then every qsTr binding again
+    QObject::connect(&model, &AppModel::languageChanged, &engine, [&] {
+        translator.loadCatalog(model.language());
+        engine.retranslate();
+    });
+
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(1); },
                      Qt::QueuedConnection);
     engine.loadFromModule("Inkypaint", "Main");

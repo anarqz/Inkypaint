@@ -12,11 +12,11 @@ GlassCard {
     ColumnLayout {
         width: parent.width
         spacing: 14
-        InkText { text: "Sign in to GRID0+"; kind: "title" }
+        InkText { text: qsTr("Sign in to GRID0+"); kind: "title" }
         InkField {
             id: userField
             Layout.fillWidth: true
-            placeholderText: "User name"
+            placeholderText: qsTr("User name")
             text: online.username
             enabled: online.account !== "signingIn"
             onAccepted: passwordField.forceActiveFocus()
@@ -24,13 +24,14 @@ GlassCard {
         InkField {
             id: passwordField
             Layout.fillWidth: true
-            placeholderText: "Password"
+            placeholderText: qsTr("Password")
             echoMode: TextInput.Password
             enabled: online.account !== "signingIn"
             onAccepted: card.signIn()
         }
         InkText {
-            text: (serverField.visible ? "▾ " : "▸ ") + "Server"
+            text: (serverField.visible ? "▾ " : "▸ ") + qsTr("Server")
+
             kind: "secondary"
             MouseArea { anchors.fill: parent; onClicked: serverField.visible = !serverField.visible; cursorShape: Qt.PointingHandCursor }
         }
@@ -45,14 +46,14 @@ GlassCard {
         RowLayout {
             Layout.fillWidth: true
             spacing: 10
-            InkText { text: "Don't have an account?"; kind: "secondary" }
+            InkText { text: qsTr("Don't have an account?"); kind: "secondary" }
             InkButton {
-                text: "Register here!"
+                text: qsTr("Register here!")
                 onClicked: Qt.openUrlExternally("https://discord.gg/splatfest")
             }
         }
         InkText {
-            text: "Use /register with the GRID0+ bot on the Splatfest Discord server."
+            text: qsTr("Use /register with the GRID0+ bot on the Splatfest Discord server.")
             kind: "caption"
             Layout.fillWidth: true
         }
@@ -60,8 +61,8 @@ GlassCard {
             Layout.fillWidth: true
             spacing: 16
             InkText {
-                text: "Your password stays on this PC, "
-                    + (Qt.platform.os === "windows" ? "protected for your Windows account." : "readable only by your user.")
+                text: Qt.platform.os === "windows" ? qsTr("Your password stays on this PC, protected for your Windows account.")
+                                                   : qsTr("Your password stays on this PC, readable only by your user.")
                 kind: "caption"
                 Layout.fillWidth: true
             }

@@ -30,6 +30,11 @@ class AppModel : public QObject {
     Q_PROPERTY(QString spaceLine READ spaceLine NOTIFY changed)
     Q_PROPERTY(bool hideWhilePlaying READ hideWhilePlaying WRITE setHideWhilePlaying NOTIFY changed)
     Q_PROPERTY(bool discordPresence READ discordPresence WRITE setDiscordPresence NOTIFY changed)
+    // The launcher's language (dist/launcher/i18n): the game ini's language, or its own when custom_languages is on
+    Q_PROPERTY(bool customLanguages READ customLanguages WRITE setCustomLanguages NOTIFY languageSettingsChanged)
+    Q_PROPERTY(QString launcherLanguage READ launcherLanguage WRITE setLauncherLanguage NOTIFY languageSettingsChanged)
+    Q_PROPERTY(QString language READ language NOTIFY languageChanged) // the catalog code in effect, "en" for none
+    Q_PROPERTY(QVariantList launcherLanguages READ launcherLanguages CONSTANT) // the picker's: value code, label name
     Q_PROPERTY(QUrl logo READ logo NOTIFY changed)
     Q_PROPERTY(QString version READ version CONSTANT) // inkypaint's, as v0.2.0 is shown
     Q_PROPERTY(QString gameName READ gameName NOTIFY changed)
@@ -72,6 +77,13 @@ public:
     void setHideWhilePlaying(bool on);
     bool discordPresence() const { return discord_; }
     void setDiscordPresence(bool on);
+    bool customLanguages() const { return customLanguages_; }
+    void setCustomLanguages(bool on);
+    QString launcherLanguage() const { return launcherLanguage_; }
+    void setLauncherLanguage(const QString& code);
+    QString language() const { return language_; }
+    static QVariantList launcherLanguages();
+    static QString catalogFor(const QString& iniLanguage); // the game ini's language value -> catalog code
     qint64 gamePid() const { return game_ ? game_->processId() : 0; }
     QDateTime gameStarted() const { return started_; }
     bool gameOnline() const { return gameOnline_; } // this run was started with the GRID0+ sign-in
@@ -143,6 +155,8 @@ signals:
     void restoreRequested();
     void quitRequested(); // Escape in the game: ask whether to close it, then answerQuit
     void directLaunchFinished(int status);
+    void languageChanged();         // the effective code changed: load its catalog and retranslate
+    void languageSettingsChanged(); // custom_languages or launcher_language
 
 private:
     void ended(int status, QProcess::ExitStatus how);
@@ -150,6 +164,7 @@ private:
     void pollQuitRequest();
     void setSetupStep(const QString& step);
     void startPrepare(); // prepare, from the start again if the last one ended
+    void updateLanguage();
     QString pane_ = "play";
     QString setupStep_ = "idle";
     QString recompileAsk_;
@@ -170,6 +185,10 @@ private:
     bool hide_ = true;
     bool direct_ = false;
     bool discord_ = true;
+    bool customLanguages_ = false;
+    QString launcherLanguage_ = QStringLiteral("en");
+    QString language_ = QStringLiteral("en");
+
     bool gameOnline_ = false; // the running game got the GRID0+ password: it plays online
     int optimization_ = 3;    // the recompile's level for the game's code, kept for the next recompile
     bool profileTiers_ = false;   // the recompile's --aot_profile_tiers

@@ -86,11 +86,9 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
     if (!Bundled::isComplete()) {
         const QString path = Bundled::runtime();
         if (QFileInfo(path).isFile())
-            fail("The runtime isn't executable: " + path + "\nCheck its file permissions.");
+            fail(tr("The runtime isn't executable: %1\nCheck its file permissions.").arg(path));
         else
-            fail("The runtime (scarletnx) was not found at: " + path +
-                 "\nFor a source build, build scarletnx and set INKYPAINT_RUNTIME to its full path. "
-                 "For a downloaded package, reinstall the complete package.");
+            fail(tr("The runtime (scarletnx) was not found at: %1\nFor a source build, build scarletnx and set INKYPAINT_RUNTIME to its full path. For a downloaded package, reinstall the complete package.").arg(path));
         return;
     }
     cancelled_ = false;
@@ -111,17 +109,17 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
         extract_ = 1;
     } else {
         if (recompileOnly) {
-            fail("The extracted game is missing. Set up the game again from the Files page.");
+            fail(tr("The extracted game is missing. Set up the game again from the Files page."));
             return;
         }
         if (paths.raiders()) {
             if (paths.sourcePackage.isEmpty()) {
-                fail("Choose a decrypted Raiders folder or NUP file. No keys are needed.");
+                fail(tr("Choose a decrypted Raiders folder or NUP file. No keys are needed."));
                 return;
             }
             extractArgs_ = {"--data", paths.data, "-x", paths.sourcePackage, "--out", paths.work()};
         } else if (!sources->complete()) {
-            fail("Choose the game, its update and your prod.keys first.");
+            fail(tr("Choose the game, its update and your prod.keys first."));
             return;
         } else {
             extractArgs_ = {"--data", paths.data, "-x", sources->base_, "--update", sources->update_, "--keys",
@@ -138,10 +136,10 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
 /// The next command: the extraction (unless it is there), then the recompile
 void Preparer::step() {
     if (phase_ == "extracting") {
-        detail_ = "Reading the game";
+        detail_ = tr("Reading the game");
         run(extractArgs_);
     } else {
-        detail_ = "Translating the game for this PC";
+        detail_ = tr("Translating the game for this PC");
         QString outdir = paths_.recompiled();
         const QFileInfo installed(paths_.gameDir());
         if (installed.isSymLink()) { // also a game whose old code a stopped recompile deleted: it is made there again
@@ -168,7 +166,7 @@ void Preparer::installDlc(const QString& file, const GameSources* sources, const
     dlc_ = true;
     extractArgs_.clear();
     if (!paths.isPrepared() || !Bundled::isComplete()) {
-        fail("Prepare the base game and install the runtime first.");
+        fail(tr("Prepare the base game and install the runtime first."));
         return;
     }
     paths_ = paths;
@@ -195,7 +193,7 @@ void Preparer::retryDlc() {
     extract_ = compile_ = 0;
     functionProgress_ = false;
     phase_ = "installingDlc";
-    detail_ = "Installing optional DLC; the base game is kept";
+    detail_ = tr("Installing optional DLC; the base game is kept");
     emit changed();
     run(extractArgs_);
 }
@@ -211,7 +209,7 @@ void Preparer::run(const QStringList& args) {
     append("> scarletnx " + args.join(' '));
     connect(process_, &QProcess::readyReadStandardOutput, this, [this] { consume(process_->readAllStandardOutput()); });
     connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) fail("The runtime couldn't start: " + process_->errorString());
+        if (e == QProcess::FailedToStart) fail(tr("The runtime couldn't start: %1").arg(process_->errorString()));
     });
     connect(process_, &QProcess::finished, this, [this](int status, QProcess::ExitStatus how) {
         consume(process_->readAllStandardOutput());
@@ -220,7 +218,7 @@ void Preparer::run(const QStringList& args) {
         process_->deleteLater();
         process_ = nullptr;
         if (cancelled_) {
-            fail("Stopped. Preparing again picks up where it stopped.");
+            fail(tr("Stopped. Preparing again picks up where it stopped."));
             return;
         }
         if (status != 0 || how != QProcess::NormalExit) {
@@ -228,14 +226,14 @@ void Preparer::run(const QStringList& args) {
             for (int i = log_.size() - 1; i >= 0 && last.isEmpty(); i--)
                 if (log_[i].contains("error", Qt::CaseInsensitive) || log_[i].contains("cannot", Qt::CaseInsensitive))
                     last = log_[i];
-            fail(last.isEmpty() ? QString("The runtime stopped with status %1.").arg(status) : last);
+            fail(last.isEmpty() ? tr("The runtime stopped with status %1.").arg(status) : last);
             return;
         }
         if (dlc_ && !dlcQueue_.isEmpty()) {
             int at = extractArgs_.indexOf("--install-dlc");
             if (at >= 0 && at + 1 < extractArgs_.size()) {
                 extractArgs_[at + 1] = localPath(dlcQueue_.takeFirst());
-                detail_ = QString("Installing optional DLC; %1 more after this one").arg(dlcQueue_.size());
+                detail_ = tr("Installing optional DLC; %1 more after this one").arg(dlcQueue_.size());
                 emit changed();
                 run(extractArgs_);
                 return;
@@ -250,11 +248,11 @@ void Preparer::run(const QStringList& args) {
         compile_ = 1;
         if (paths_.isPrepared()) {
             phase_ = "done";
-            detail_ = "Done";
+            detail_ = tr("Done");
             emit changed();
             emit finished();
         } else {
-            fail("The recompile ended without making the game. See the details.");
+            fail(tr("The recompile ended without making the game. See the details."));
         }
     });
     process_->start();
@@ -302,7 +300,7 @@ void Preparer::parse(const QString& row) {
     QList<qint64> n = numbers(t);
     if (t.startsWith("extracted ") && n.size() >= 2 && n[1] > 0) { // "extracted 1229 of 3164 MB (38%)"
         extract_ = qMin(1.0, double(n[0]) / double(n[1]));
-        detail_ = QString("Extracted %1 of %2 MB").arg(n[0]).arg(n[1]);
+        detail_ = tr("Extracted %1 of %2 MB").arg(n[0]).arg(n[1]);
         emit changed();
         if (!log_.isEmpty() && log_.last().trimmed().startsWith("extracted ")) {
             log_.last() = row;
@@ -312,16 +310,18 @@ void Preparer::parse(const QString& row) {
     } else if (t.startsWith("completed functions ") && n.size() >= 2 && n[1] > 0) {
         functionProgress_ = true;
         compile_ = qMin(1.0, double(n[0]) / double(n[1]));
-        detail_ = QString("Completed %1 of %2 functions").arg(n[0]).arg(n[1]);
-        if (compile_ == 1.0) detail_ += ". Finishing the recompile.";
+        detail_ = (compile_ == 1.0 ? tr("Completed %1 of %2 functions. Finishing the recompile.")
+                                   : tr("Completed %1 of %2 functions")).arg(n[0]).arg(n[1]);
+
         emit changed();
     } else if (!functionProgress_ && t.startsWith("compiled block ") && n.size() >= 2 && n[1] > 0) { // "compiled block 37/246: code_36"
         compile_ = qMin(1.0, double(n[0]) / double(n[1]));
-        detail_ = compile_ == 1.0 ? QStringLiteral("Finishing the recompile")
-                                  : QString("Compiled %1 of %2 blocks").arg(n[0]).arg(n[1]);
+        detail_ = compile_ == 1.0 ? tr("Finishing the recompile")
+                                  : tr("Compiled %1 of %2 blocks").arg(n[0]).arg(n[1]);
         emit changed();
     } else if (t.startsWith("Built ")) {
-        detail_ = "Verifying the output";
+        detail_ = tr("Verifying the output");
+
         emit changed();
     }
     append(row);

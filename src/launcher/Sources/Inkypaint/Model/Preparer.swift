@@ -92,7 +92,7 @@ final class Preparer {
                profileTiers: Bool = false, branchProfiles: Bool = true) {
         guard !isRunning else { return }
         guard let runtime = Bundled.runtime else {
-            phase = .failed("This copy of inkypaint doesn't contain the runtime. Build the app with ./inkypaint.sh launcher.")
+            phase = .failed(L("This copy of inkypaint doesn't contain the runtime. Build the app with ./inkypaint.sh launcher."))
             return
         }
         cancelled = false
@@ -120,7 +120,7 @@ final class Preparer {
         installingDlc = true
         dlcArgs = []
         guard paths.isPrepared, Bundled.runtime != nil else {
-            phase = .failed("Prepare the base game and install the runtime first.")
+            phase = .failed(L("Prepare the base game and install the runtime first."))
             return
         }
         dlcPaths = paths
@@ -139,17 +139,17 @@ final class Preparer {
         compileFraction = 0
         functionProgress = false
         phase = .installingDlc
-        detail = "Installing optional DLC; the base game is kept"
+        detail = L("Installing optional DLC; the base game is kept")
         let args = dlcArgs
         Task {
             do {
                 try await execute(runtime, args)
                 extractFraction = 1
                 compileFraction = 1
-                phase = paths.isPrepared ? .done : .failed("The base game is no longer available.")
-                detail = "DLC installed"
+                phase = paths.isPrepared ? .done : .failed(L("The base game is no longer available."))
+                detail = L("DLC installed")
             } catch {
-                phase = .failed(cancelled ? "DLC installation stopped." : error.localizedDescription)
+                phase = .failed(cancelled ? L("DLC installation stopped.") : error.localizedDescription)
             }
             process = nil
         }
@@ -169,21 +169,21 @@ final class Preparer {
                 extractFraction = 1
             } else {
                 if recompileOnly {
-                    phase = .failed("The extracted game is missing. Set up the game again from the Files page.")
+                    phase = .failed(L("The extracted game is missing. Set up the game again from the Files page."))
                     return
                 }
                 phase = .extracting
-                detail = "Reading the game"
+                detail = L("Reading the game")
                 var args: [String]
                 if paths.isRaiders {
                     guard let package = paths.sourcePackage else {
-                        phase = .failed("Choose a decrypted Raiders folder or NUP file first.")
+                        phase = .failed(L("Choose a decrypted Raiders folder or NUP file first."))
                         return
                     }
                     args = ["--data", data, "-x", package.path]
                 } else {
                     guard let base = sources.base, let update = sources.update, let keys = sources.prodKeys else {
-                        phase = .failed("Choose the game, its update and your prod.keys first.")
+                        phase = .failed(L("Choose the game, its update and your prod.keys first."))
                         return
                     }
                     args = ["--data", data, "-x", base.path, "--update", update.path, "--keys", keys.path]
@@ -193,7 +193,7 @@ final class Preparer {
                 try await execute(runtime, args)
             }
             phase = .recompiling
-            detail = "Translating the game for Apple silicon"
+            detail = L("Translating the game for Apple silicon")
             let target = paths.gameDir.resolvingSymlinksInPath()
             // not only a prepared game's: a stopped recompile deleted the old code, and the game is made there again
             let outdir = target.lastPathComponent == paths.titleID ? target.deletingLastPathComponent() : paths.recompiled
@@ -209,10 +209,10 @@ final class Preparer {
             if !branchProfiles { args.append("--ir_branch_profile=off") }
             try await execute(runtime, args, expectedTitle: paths.titleID)
             compileFraction = 1
-            phase = paths.isPrepared ? .done : .failed("The recompile ended without making the game. See the details.")
-            if phase == .done { detail = "Done" }
+            phase = paths.isPrepared ? .done : .failed(L("The recompile ended without making the game. See the details."))
+            if phase == .done { detail = L("Done") }
         } catch {
-            phase = .failed(cancelled ? "Stopped. Preparing again picks up where it stopped." : error.localizedDescription)
+            phase = .failed(cancelled ? L("Stopped. Preparing again picks up where it stopped.") : error.localizedDescription)
         }
         process = nil
     }
@@ -221,7 +221,7 @@ final class Preparer {
         let status: Int32
         let last: String
         var errorDescription: String? {
-            last.isEmpty ? "The runtime stopped with status \(status)." : last
+            last.isEmpty ? L("The runtime stopped with status %1.", status) : last
         }
     }
 
@@ -273,21 +273,21 @@ final class Preparer {
         // "extracted 1229 of 3164 MB (38%)"
         if t.hasPrefix("extracted "), let n = numbers(t), n.count >= 2, n[1] > 0 {
             extractFraction = min(1, Double(n[0]) / Double(n[1]))
-            detail = "Extracted \(n[0]) of \(n[1]) MB"
+            detail = L("Extracted %1 of %2 MB", n[0], n[1])
             if log.last?.hasPrefix("  extracted ") == true { log[log.count - 1] = row; return }
         } else if t.hasPrefix("completed functions "), let n = numbers(t), n.count >= 2, n[1] > 0 {
             functionProgress = true
             compileFraction = min(1, Double(n[0]) / Double(n[1]))
-            detail = "Completed \(n[0]) of \(n[1]) functions"
-            if compileFraction == 1 { detail += ". Finishing the recompile." }
+            detail = compileFraction == 1 ? L("Completed %1 of %2 functions. Finishing the recompile.", n[0], n[1])
+                : L("Completed %1 of %2 functions", n[0], n[1])
         // Older runtimes report only completed blocks.
         } else if !functionProgress, t.hasPrefix("compiled block "), let n = numbers(t), n.count >= 2, n[1] > 0 {
             compileFraction = min(1, Double(n[0]) / Double(n[1]))
-            detail = compileFraction == 1 ? "Finishing the recompile" : "Compiled \(n[0]) of \(n[1]) blocks"
+            detail = compileFraction == 1 ? L("Finishing the recompile") : L("Compiled %1 of %2 blocks", n[0], n[1])
         } else if t.hasPrefix("Recompiling ") {
-            detail = "Translating the game for Apple silicon"
+            detail = L("Translating the game for Apple silicon")
         } else if t.hasPrefix("Built ") {
-            detail = "Verifying the output"
+            detail = L("Verifying the output")
         }
         append(row)
     }

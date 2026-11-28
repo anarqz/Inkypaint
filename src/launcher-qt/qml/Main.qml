@@ -17,11 +17,11 @@ ApplicationWindow {
     font.family: Theme.family
 
     readonly property var panes: [
-        { id: "play", title: "Play", glyph: "▶" },
-        { id: "online", title: "Online", glyph: "◉" },
-        { id: "settings", title: "Settings", glyph: "⚙" },
-        { id: "mods", title: "Mods", glyph: "✚" },
-        { id: "files", title: "Game Files", glyph: "▤" }
+        { id: "play", title: QT_TR_NOOP("Play"), glyph: "▶" },
+        { id: "online", title: QT_TR_NOOP("Online"), glyph: "◉" },
+        { id: "settings", title: QT_TR_NOOP("Settings"), glyph: "⚙" },
+        { id: "mods", title: QT_TR_NOOP("Mods"), glyph: "✚" },
+        { id: "files", title: QT_TR_NOOP("Game Files"), glyph: "▤" }
     ]
 
     // the game's settings and the preparation, read again when the window comes back to the front
@@ -96,11 +96,11 @@ ApplicationWindow {
         background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
         contentItem: ColumnLayout {
             spacing: 10
-            InkText { text: notesPopup.history ? "Release notes" : notesPopup.heading; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
+            InkText { text: notesPopup.history ? qsTr("Release notes") : notesPopup.heading; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
             InkChoice {
                 visible: notesPopup.history && notesPopup.releases.length > 0
                 Layout.leftMargin: 24
-                Accessible.name: "Release version"
+                Accessible.name: qsTr("Release version")
                 options: notesPopup.releases
                 current: notesPopup.selectedRelease ? notesPopup.selectedRelease.value : ""
                 onPicked: value => notesPopup.selectedTag = value
@@ -115,11 +115,12 @@ ApplicationWindow {
                 ColumnLayout {
                     width: parent.width
                     spacing: 8
-                    InkText { text: "Commits"; kind: "title"; Layout.fillWidth: true }
+                    InkText { text: qsTr("Commits"); kind: "title"; Layout.fillWidth: true }
                     InkText {
                         visible: text.length > 0
                         text: updater.historyStatus === "Loading release notes…" || !notesPopup.detailTag
-                              ? updater.historyStatus : updater.commitStatus
+                              ? qsTr(updater.historyStatus) : updater.commitStatus
+
                         kind: "secondary"
                         Layout.fillWidth: true
                     }
@@ -139,7 +140,7 @@ ApplicationWindow {
                                 }
                                 InkButton {
                                     text: expanded ? "▴" : "▾"
-                                    Accessible.name: expanded ? "Hide commit message" : "Show commit message"
+                                    Accessible.name: expanded ? qsTr("Hide commit message") : qsTr("Show commit message")
                                     onClicked: expanded = !expanded
                                 }
                             }
@@ -152,14 +153,14 @@ ApplicationWindow {
                             }
                         }
                     }
-                    InkText { text: "Release Note"; kind: "title"; Layout.fillWidth: true; Layout.topMargin: 12 }
+                    InkText { text: qsTr("Release Note"); kind: "title"; Layout.fillWidth: true; Layout.topMargin: 12 }
                     TextArea {
                         Layout.fillWidth: true
                         readOnly: true
                         wrapMode: TextEdit.Wrap
                         textFormat: TextEdit.MarkdownText
                         text: updater.historyStatus === "Loading release notes…" || !notesPopup.detailTag
-                              ? updater.historyStatus : updater.releaseNote || "This release has no notes."
+                              ? qsTr(updater.historyStatus) : updater.releaseNote || qsTr("This release has no notes.")
                         color: Theme.text
                         font.family: Theme.family
                         background: null
@@ -172,7 +173,7 @@ ApplicationWindow {
                 Layout.margins: 24
                 Layout.topMargin: 6
                 Item { Layout.fillWidth: true }
-                InkButton { text: "Close"; prominent: true; onClicked: notesPopup.close() }
+                InkButton { text: qsTr("Close"); prominent: true; onClicked: notesPopup.close() }
             }
         }
     }
@@ -181,7 +182,7 @@ ApplicationWindow {
         target: updater
         function onChanged() {
             if (updater.justUpdated && !notesPopup.opened) {
-                notesPopup.openRelease(updater.updatedVersion, "inkypaint " + updater.updatedVersion + " is installed")
+                notesPopup.openRelease(updater.updatedVersion, qsTr("inkypaint %1 is installed").arg(updater.updatedVersion))
             }
         }
     }
@@ -209,14 +210,14 @@ ApplicationWindow {
         contentItem: ColumnLayout {
             spacing: 14
             InkText {
-                text: "Are you sure you want to recompile " + app.gameName + "?"
+                text: qsTr("Are you sure you want to recompile %1?").arg(app.gameName)
                 kind: "title"
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0
             }
             InkText {
-                text: (app.prepared ? "The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay. " : "")
-                      + "The game can't be played until it finishes, which can take a while."
+                text: (app.prepared ? qsTr("The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay.") + " " : "")
+                      + qsTr("The game can't be played until it finishes, which can take a while.")
                 kind: "secondary"
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24
@@ -228,7 +229,7 @@ ApplicationWindow {
                 spacing: 10
                 Item { Layout.fillWidth: true }
                 InkButton {
-                    text: "Recompile"
+                    text: qsTr("Recompile")
                     destructive: true
                     onClicked: app.answerRecompile(true)
                     Keys.onReturnPressed: clicked()
@@ -236,7 +237,7 @@ ApplicationWindow {
                 }
                 InkButton {
                     id: cancelRecompile
-                    text: "Cancel"
+                    text: qsTr("Cancel")
                     prominent: true
                     onClicked: app.answerRecompile(false)
                     Keys.onReturnPressed: clicked()
@@ -261,8 +262,8 @@ ApplicationWindow {
         background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
         contentItem: ColumnLayout {
             spacing: 14
-            InkText { text: "Close " + app.gameName + "?"; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
-            InkText { text: "The game will close."; kind: "secondary"; Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24 }
+            InkText { text: qsTr("Close %1?").arg(app.gameName); kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
+            InkText { text: qsTr("The game will close."); kind: "secondary"; Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24 }
             RowLayout {
                 Layout.fillWidth: true
                 Layout.margins: 24
@@ -270,13 +271,13 @@ ApplicationWindow {
                 spacing: 10
                 Item { Layout.fillWidth: true }
                 InkButton {
-                    text: "Close the game"
+                    text: qsTr("Close the game")
                     destructive: true
                     onClicked: { quitPopup.answered = true; quitPopup.close(); app.answerQuit(true) }
                 }
                 InkButton {
                     id: keepPlaying
-                    text: "Keep playing"
+                    text: qsTr("Keep playing")
                     prominent: true
                     onClicked: { quitPopup.answered = true; quitPopup.close(); app.answerQuit(false) }
                     Keys.onReturnPressed: clicked()
@@ -315,7 +316,7 @@ ApplicationWindow {
                     border.width: activeFocus ? 3 : 1
                     opacity: app.playing || app.preparer.running ? 0.6 : 1
                     Accessible.role: Accessible.Button
-                    Accessible.name: "Game: " + app.gameName + ". Choose another game"
+                    Accessible.name: qsTr("Game: %1. Choose another game").arg(app.gameName)
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 12
@@ -326,7 +327,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: 0
                             InkText { text: app.gameName; kind: "headline"; Layout.fillWidth: true; elide: Text.ElideRight; wrapMode: Text.NoWrap }
-                            InkText { text: app.prepared ? app.gameVersion : "Not set up"; kind: "caption"; Layout.fillWidth: true; elide: Text.ElideRight }
+                            InkText { text: app.prepared ? app.gameVersion : qsTr("Not set up"); kind: "caption"; Layout.fillWidth: true; elide: Text.ElideRight }
                         }
                         Text { text: "⌄"; color: Theme.secondary; font.pixelSize: 18 }
                     }
@@ -359,7 +360,7 @@ ApplicationWindow {
                             anchors.rightMargin: 12
                             spacing: 12
                             Text { text: modelData.glyph; color: selected ? Theme.lime : Theme.secondary; font.pixelSize: 15 }
-                            InkText { text: modelData.title; kind: "headline"; Layout.fillWidth: true; wrapMode: Text.NoWrap }
+                            InkText { text: qsTr(modelData.title); kind: "headline"; Layout.fillWidth: true; wrapMode: Text.NoWrap }
                             Rectangle { // the badge: the preparation's percent, or incoming requests
                                 readonly property string label: modelData.id === "files" && app.preparer.running
                                         ? (app.preparer.fraction > 0 && app.preparer.fraction < 1 ? Math.floor(app.preparer.fraction * 100) + "%" : "…")
@@ -381,10 +382,10 @@ ApplicationWindow {
                     Layout.margins: 6
                     SplatMark { splat: "drip"; color: Theme.purple; size: 30; angle: -18 }
                     InkText { text: "inkypaint"; kind: "ink"; inkSize: 20; anchors.verticalCenter: parent.verticalCenter }
-                    InkText { text: "v" + app.version; kind: "caption"; anchors.verticalCenter: parent.verticalCenter; Accessible.name: "Inkypaint version " + app.version }
+                    InkText { text: "v" + app.version; kind: "caption"; anchors.verticalCenter: parent.verticalCenter; Accessible.name: qsTr("Inkypaint version %1").arg(app.version) }
                 }
                 InkButton {
-                    text: "Release notes"
+                    text: qsTr("Release notes")
                     Layout.leftMargin: 6
                     onClicked: notesPopup.openHistory()
                 }
@@ -416,24 +417,25 @@ ApplicationWindow {
                     InkText {
                         Layout.fillWidth: true
                         wrapMode: Text.Wrap
-                        text: updater.state === "downloading" ? "Downloading inkypaint " + updater.version + " (" + Math.round(updater.progress * 100) + "%)"
-                            : updater.state === "failed" ? "The update failed. " + updater.error
-                            : "inkypaint " + updater.version + " is out."
+                        text: updater.state === "downloading" ? qsTr("Downloading inkypaint %1 (%2%)").arg(updater.version).arg(Math.round(updater.progress * 100))
+                            : updater.state === "failed" ? qsTr("The update failed. %1").arg(updater.error)
+                            : qsTr("inkypaint %1 is out.").arg(updater.version)
                     }
                     InkButton {
                         visible: updater.state === "available"
                         prominent: true
-                        text: updater.canApply ? "Update and restart" : "See what's new"
+                        text: updater.canApply ? qsTr("Update and restart") : qsTr("See what's new")
                         enabled: !app.playing
                         onClicked: updater.install()
                     }
                     InkButton {
                         visible: updater.state === "available" && updater.canApply
-                        text: "What's new"
+                        text: qsTr("What's new")
                         onClicked: notesPopup.openRelease(updater.version, "inkypaint " + updater.version)
                     }
-                    InkButton { visible: updater.state === "failed"; text: "Open the page"; onClicked: updater.openPage() }
-                    InkButton { visible: updater.state !== "downloading"; text: "Later"; onClicked: updater.dismiss() }
+                    InkButton { visible: updater.state === "failed"; text: qsTr("Open the page"); onClicked: updater.openPage() }
+                    InkButton { visible: updater.state !== "downloading"; text: qsTr("Later")
+; onClicked: updater.dismiss() }
                 }
             }
             StackLayout {

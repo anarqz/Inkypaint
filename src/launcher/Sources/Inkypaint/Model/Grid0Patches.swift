@@ -63,7 +63,7 @@ final class Grid0Patches {
     /// Brings the patches up to date with the newest release
     func update(_ paths: GamePaths) async {
         guard !paths.isRaiders else {
-            status = .failed("This patch release supports Splatoon 3 only.")
+            status = .failed(L("This patch release supports Splatoon 3 only."))
             return
         }
         guard status != .checking else { return }
@@ -71,13 +71,13 @@ final class Grid0Patches {
         do {
             let tag = try await newestTag()
             let entries = try await manifest(tag)
-            guard !entries.isEmpty else { throw Grid0Error.refused("The newest GRID0+ release has no patches for 11.3.0.") }
+            guard !entries.isEmpty else { throw Grid0Error.refused(L("The newest GRID0+ release has no patches for 11.3.0.")) }
             let fm = FileManager.default
             var downloaded: [(Entry, Data)] = []
             for e in entries where (try? Data(contentsOf: Self.file(paths, e.category))).map(Self.sha256) != e.sha256 {
                 let (data, response) = try await URLSession.shared.data(from: URL(string: Self.downloads + tag + "/" + e.asset)!)
                 guard (response as? HTTPURLResponse)?.statusCode == 200, Self.sha256(data) == e.sha256 else {
-                    throw Grid0Error.refused("\(e.category) doesn't match the release's manifest. Nothing was changed.")
+                    throw Grid0Error.refused(L("%1 doesn't match the release's manifest. Nothing was changed.", e.category))
                 }
                 downloaded.append((e, data))
             }
@@ -110,7 +110,7 @@ final class Grid0Patches {
         request.setValue("inkypaint", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw Grid0Error.unreachable("GitHub answered \((response as? HTTPURLResponse)?.statusCode ?? 0)")
+            throw Grid0Error.unreachable(L("GitHub answered %1", (response as? HTTPURLResponse)?.statusCode ?? 0))
         }
         return data
     }
@@ -123,7 +123,7 @@ final class Grid0Patches {
                   let serial = Int(tag.dropFirst(8)) else { return nil }
             return (serial, tag)
         }
-        guard let newest = tags.max(by: { $0.0 < $1.0 }) else { throw Grid0Error.refused("No GRID0+ patch release was found.") }
+        guard let newest = tags.max(by: { $0.0 < $1.0 }) else { throw Grid0Error.refused(L("No GRID0+ patch release was found.")) }
         return newest.1
     }
 
@@ -137,7 +137,7 @@ final class Grid0Patches {
         for p in patches where (p["targets"] as? [String])?.contains("emulator") == true {
             guard let dest = p["dest"] as? String, let sha = p["sha256"] as? String, let asset = p["asset"] as? String,
                   let match = dest.wholeMatch(of: safe), sha.wholeMatch(of: #/[a-f0-9]{64}/#) != nil, asset == sha + ".ips"
-            else { throw Grid0Error.refused("The GRID0+ manifest has an entry inkypaint can't trust.") }
+            else { throw Grid0Error.refused(L("The GRID0+ manifest has an entry inkypaint can't trust.")) }
             if String(match.2).uppercased() == Grid0.gameBuild { out.append(Entry(category: String(match.1), sha256: sha, asset: asset)) }
         }
         return out

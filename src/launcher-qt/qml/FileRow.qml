@@ -29,5 +29,6 @@ RowLayout {
             Layout.fillWidth: true
         }
     }
-    InkButton { text: path === "" ? "Choose…" : "Change…"; onClicked: parent.choose() }
+    InkButton { text: path === "" ? qsTr("Choose…") : qsTr("Change…")
+; onClicked: parent.choose() }
 }

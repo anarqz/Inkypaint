@@ -72,7 +72,7 @@ final class OnlineModel {
         let server = server.trimmingCharacters(in: .whitespaces).isEmpty ? Grid0.defaultServer
             : server.trimmingCharacters(in: .whitespaces)
         guard !username.isEmpty, !password.isEmpty else {
-            error = "Enter your GRID0+ user name and password."
+            error = L("Enter your GRID0+ user name and password.")
             return
         }
         account = .signingIn
@@ -140,19 +140,19 @@ final class OnlineModel {
     func sendRequest(_ code: String) async -> Bool {
         let digits = code.filter(\.isNumber)
         guard digits.count == 12 else {
-            error = "A friend code has twelve digits: SW-1234-5678-9012."
+            error = L("A friend code has twelve digits: SW-1234-5678-9012.")
             return false
         }
         let formatted = "SW-" + [0, 4, 8].map { i in
             String(digits[digits.index(digits.startIndex, offsetBy: i)..<digits.index(digits.startIndex, offsetBy: i + 4)])
         }.joined(separator: "-")
-        return await act(formatted, done: "Friend request sent to \(formatted).") {
+        return await act(formatted, done: L("Friend request sent to %1.", formatted)) {
             try await $0.sendRequest(friendCode: formatted)
         }
     }
 
     func accept(_ r: Grid0FriendRequest) async {
-        _ = await act(r.id, done: "You and \(r.other.nickname) are friends now.") { try await $0.settle(r.id, "accept") }
+        _ = await act(r.id, done: L("You and %1 are friends now.", r.other.nickname)) { try await $0.settle(r.id, "accept") }
     }
     func decline(_ r: Grid0FriendRequest) async {
         _ = await act(r.id, done: nil) { try await $0.settle(r.id, "deny") }
@@ -161,16 +161,16 @@ final class OnlineModel {
         _ = await act(r.id, done: nil) { try await $0.settle(r.id, "cancel") }
     }
     func remove(_ f: Grid0Player) async {
-        _ = await act(f.id, done: "\(f.nickname) was removed from your friends.") { try await $0.remove(friend: f.id) }
+        _ = await act(f.id, done: L("%1 was removed from your friends.", f.nickname)) { try await $0.remove(friend: f.id) }
     }
 
     func uploadSupportLogs(game: String, logs: [String: String]) async -> String {
-        guard let session else { return "Sign in to GRID0+ to send logs." }
-        guard !logs.isEmpty else { return "No game logs were found." }
+        guard let session else { return L("Sign in to GRID0+ to send logs.") }
+        guard !logs.isEmpty else { return L("No game logs were found.") }
         do {
             let response = try await session.call("POST", "/emulator/v1/support-logs", json: ["game": game, "logs": logs])
             guard response.ok else { return response.message }
-            return "Logs sent to GRID0+ support. " + (response.json?["report"] as? String ?? "")
+            return L("Logs sent to GRID0+ support.") + " " + (response.json?["report"] as? String ?? "")
         } catch {
             return error.localizedDescription
         }

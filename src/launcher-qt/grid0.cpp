@@ -3,6 +3,7 @@
 #include "grid0.h"
 #include "game.h"
 #include <QCryptographicHash>
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QJsonDocument>
@@ -44,7 +45,7 @@ QString Grid0Response::message() const {
     QJsonObject j = json();
     for (const char* k : {"message", "error", "detail", "title"})
         if (j.value(k).isString()) return j.value(k).toString();
-    return QString("The server answered %1.").arg(status);
+    return QCoreApplication::translate("Launcher", QT_TR_NOOP("The server answered %1.")).arg(status);
 }
 
 /// The status line, the headers and the body (a chunked one put together)
@@ -116,9 +117,9 @@ static void grid0Connect(const QString& address, quint16 port, const QString& tl
         *finished = true;
         Grid0Response r;
         if (!error.isEmpty()) {
-            done({}, "Couldn't reach GRID0+: " + error);
+            done({}, QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't reach GRID0+: %1")).arg(error));
         } else if (!parseResponse(*received, &r)) {
-            done({}, "GRID0+ sent an answer inkypaint doesn't understand.");
+            done({}, QCoreApplication::translate("Launcher", QT_TR_NOOP("GRID0+ sent an answer inkypaint doesn't understand.")));
         } else {
             done(r, QString());
         }
@@ -160,7 +161,7 @@ void grid0Request(const QString& server, const QString& host, const QString& met
     QString address;
     quint16 port = 0;
     if (!Grid0::endpoint(server, &address, &port)) {
-        done({}, QString("\"%1\" isn't a server address. Use host or host:port.").arg(server));
+        done({}, QCoreApplication::translate("Launcher", QT_TR_NOOP("\"%1\" isn't a server address. Use host or host:port.")).arg(server));
         return;
     }
     const bool publicAccount = port == 443 &&
@@ -199,9 +200,9 @@ void Grid0Session::signIn(std::function<void(const QString&)> done) {
                  [self = QPointer<Grid0Session>(this), done](const Grid0Response& r, const QString& error) {
                      if (!self) return; // signed out meanwhile
                      if (!error.isEmpty()) return done(error);
-                     if (!r.ok()) return done(r.status == 401 ? "Wrong user name or password." : r.message());
+                     if (!r.ok()) return done(r.status == 401 ? Grid0Session::tr("Wrong user name or password.") : r.message());
                      QString token = r.json().value("accessToken").toString();
-                     if (token.isEmpty()) return done("GRID0+ sent an answer inkypaint doesn't understand.");
+                     if (token.isEmpty()) return done(Grid0Session::tr("GRID0+ sent an answer inkypaint doesn't understand."));
                      self->access_ = token;
                      done(QString());
                  });
@@ -249,7 +250,7 @@ bool Grid0Credentials::save(const QString& account, const QString& password, QSt
 #ifdef Q_OS_WIN
     DATA_BLOB in{DWORD(secret.size()), reinterpret_cast<BYTE*>(secret.data())}, out{};
     if (!CryptProtectData(&in, L"inkypaint GRID0+", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
-        if (error) *error = "Couldn't protect the password with Windows' data protection.";
+        if (error) *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't protect the password with Windows' data protection."));
         return false;
     }
     secret = QByteArray(reinterpret_cast<const char*>(out.pbData), int(out.cbData));
@@ -263,7 +264,7 @@ bool Grid0Credentials::save(const QString& account, const QString& password, QSt
 #endif
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
-        if (error) *error = "Couldn't create the local credentials file.";
+        if (error) *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't create the local credentials file."));
         return false;
     }
 #ifndef Q_OS_WIN
@@ -271,7 +272,8 @@ bool Grid0Credentials::save(const QString& account, const QString& password, QSt
 #endif
     f.write(QJsonDocument(j).toJson(QJsonDocument::Compact));
     if (!f.commit()) {
-        if (error) *error = "Couldn't write the local credentials file.";
+        if (error) *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't write the local credentials file."));
+
         return false;
     }
     return true;

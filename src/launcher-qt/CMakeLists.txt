@@ -17,7 +17,7 @@ qt_add_executable(inkypaint WIN32
     main.cpp launchersettings.cpp launchersettings.h game.cpp game.h inifile.cpp inifile.h gamesettings.cpp gamesettings.h preparer.cpp preparer.h
     grid0.cpp grid0.h grid0patches.cpp grid0patches.h onlinemodel.cpp onlinemodel.h keynames.cpp keynames.h modfiles.cpp modfiles.h modsmodel.cpp modsmodel.h
     appmodel.cpp appmodel.h discordipc.h discordpresence.cpp discordpresence.h presencescene.cpp presencescene.h
-    presencemodel.cpp presencemodel.h updater.cpp updater.h)
+    presencemodel.cpp presencemodel.h updater.cpp updater.h translator.cpp translator.h)
 add_library(inkypaint-shortcuts STATIC ../launcher/Shortcuts/shortcuts.cpp)
 target_include_directories(inkypaint-shortcuts PUBLIC ../launcher/Shortcuts/include)
 target_sources(inkypaint PRIVATE shortcutsmodel.cpp shortcutsmodel.h)
@@ -61,7 +61,14 @@ set(dist "${CMAKE_CURRENT_SOURCE_DIR}/../../dist/launcher")
 set_source_files_properties("${dist}/AppIcon-1024.png" PROPERTIES QT_RESOURCE_ALIAS AppIcon.png)
 qt_add_resources(inkypaint assets PREFIX /inkypaint/assets BASE "${dist}"
     FILES "${dist}/splat-burst.png" "${dist}/splat-drip.png" "${dist}/splat-streak.png" "${dist}/AppIcon-1024.png")
+# the launcher's translations (dist/launcher/i18n/<code>.json, tools/launcher_i18n.py) at :/inkypaint/i18n. There can
+# be none: English is the source text and needs no catalog
+file(GLOB launcher_catalogs CONFIGURE_DEPENDS "${dist}/i18n/*.json")
+if(launcher_catalogs)
+    qt_add_resources(inkypaint i18n PREFIX /inkypaint/i18n BASE "${dist}/i18n" FILES ${launcher_catalogs})
+endif()
 target_link_libraries(inkypaint PRIVATE Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2)
+
 if(WIN32)
     target_sources(inkypaint PRIVATE inkypaint.rc)
     target_link_libraries(inkypaint PRIVATE crypt32) # DPAPI, the GRID0+ password

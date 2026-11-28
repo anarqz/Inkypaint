@@ -118,6 +118,14 @@ with a temporary settings store and a synthetic prepared-game folder. it doesn't
 arguments. with `QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software`, it checks that fallback file and folder
 pickers open using only the packaged QML modules. missing `Qt.labs.folderlistmodel` must fail that test.
 
+## Translations
+
+The English text in the source is the key of every translation, the same in this launcher and the Mac's. QML marks it with `qsTr("...")`, C++ classes with `tr("...")`, and other C++ with `QCoreApplication::translate("Launcher", QT_TR_NOOP("..."))`. The settings table in `gamesettings.cpp` marks its titles, details and choices with `QT_TR_NOOP`, and the QML that shows them calls `qsTr(value)`, so a change of language redraws them. `tools/launcher_i18n.py extract` lists what it finds.
+
+The catalogs are `dist/launcher/i18n/<code>.json`, objects from the English text to the translation. The build embeds each one it finds at `:/inkypaint/i18n/`, and builds fine with none. `LauncherTranslator` (`translator.cpp`) looks a text up by itself and ignores the context. A missing catalog or string shows the English text.
+
+The launcher follows the game's language (Settings, Display). With "Separate launcher and game languages" on, it keeps its own (`custom_languages` and `launcher_language` in the launcher's settings). A change loads the other catalog and retranslates the window at once. Text that C++ made earlier, such as a status line, changes when C++ makes it again.
+
 ## Updates
 
 A moment after it starts, the launcher asks the project's Forgejo (`git.doughston.dev/GRID0-net/Inkypaint`) for the latest release. If its tag is newer than the launcher's version, a banner offers it. The check is silent when the network fails, and the Settings page can turn it off (`checkForUpdates`). Setting `INKYPAINT_NO_UPDATE_CHECK` skips it, and `INKYPAINT_UPDATE_URL` points it at another release API (for a test server).

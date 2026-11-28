@@ -12,14 +12,14 @@ PageScroll {
     Dialog {
         id: confirmSupportLogs
         anchors.centerIn: parent
-        title: "Send logs to GRID0+ support?"
+        title: qsTr("Send logs to GRID0+ support?")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
         onAccepted: app.uploadSupportLogs()
         contentItem: InkText {
             width: 360
             wrapMode: Text.WordWrap
-            text: "Send the selected game's latest diagnostic logs with your GRID0+ username. Logs may include local paths and system information."
+            text: qsTr("Send the selected game's latest diagnostic logs with your GRID0+ username. Logs may include local paths and system information.")
         }
     }
     readonly property var prep: app.preparer
@@ -27,17 +27,17 @@ PageScroll {
     readonly property bool showProgress: prep.running || prep.phase !== "idle" || downloading
     // the slider's four levels, in its order: 0 is the recompile's fastest and the game's slowest, 3 the opposite
     readonly property var optimizationWords: [
-        "the fastest recompile, the slowest game",
-        "a quick recompile with some optimization",
-        "a balanced recompile and game",
-        "the fastest game, the slowest recompile"
+        QT_TR_NOOP("the fastest recompile, the slowest game"),
+        QT_TR_NOOP("a quick recompile with some optimization"),
+        QT_TR_NOOP("a balanced recompile and game"),
+        QT_TR_NOOP("the fastest game, the slowest recompile")
     ]
 
     Hero {
-        title: app.prepared ? app.gameName + " is ready" : "Set up " + app.gameName
-        subtitle: app.prepared ? "Recompiled for this PC, from your own copy of the game."
-                               : app.raiders ? "Choose a decrypted folder or NUP package. No encryption keys are needed."
-                               : "inkypaint turns your copy of the game into an app for this PC. You need the game, its 11.3.0 update and your console's keys."
+        title: app.prepared ? qsTr("%1 is ready").arg(app.gameName) : qsTr("Set up %1").arg(app.gameName)
+        subtitle: app.prepared ? qsTr("Recompiled for this PC, from your own copy of the game.")
+                               : app.raiders ? qsTr("Choose a decrypted folder or NUP package. No encryption keys are needed.")
+                               : qsTr("inkypaint turns your copy of the game into an app for this PC. You need the game, its 11.3.0 update and your console's keys.")
         glyph: "▤"
     }
 
@@ -48,16 +48,16 @@ PageScroll {
         ColumnLayout {
             width: parent.width
             spacing: 10
-            InkText { text: "Recompile optimization"; kind: "headline" }
+            InkText { text: qsTr("Recompile optimization"); kind: "headline" }
             InkText {
-                text: "How hard the recompiler works on the game's code. A higher level takes longer to recompile and makes the game faster. The level applies when the game is recompiled next."
+                text: qsTr("How hard the recompiler works on the game's code. A higher level takes longer to recompile and makes the game faster. The level applies when the game is recompiled next.")
                 kind: "secondary"
                 Layout.fillWidth: true
             }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 14
-                InkText { text: "Faster recompile"; kind: "caption" }
+                InkText { text: qsTr("Faster recompile"); kind: "caption" }
                 InkSlider {
                     objectName: "recompileOptimization"
                     Layout.fillWidth: true
@@ -67,10 +67,10 @@ PageScroll {
                     value: app.recompileOptimization
                     enabled: app.setupStep === "idle" && !app.playing && !app.recompileProfileTiers
                     opacity: app.recompileProfileTiers ? 0.4 : 1
-                    Accessible.name: "Recompile optimization"
+                    Accessible.name: qsTr("Recompile optimization")
                     onMoved: app.recompileOptimization = value
                 }
-                InkText { text: "Faster game"; kind: "caption" }
+                InkText { text: qsTr("Faster game"); kind: "caption" }
             }
             Item { // the track's labels, each under its step
                 Layout.fillWidth: true
@@ -88,7 +88,7 @@ PageScroll {
                     }
                 }
             }
-            InkText { text: "O" + app.recompileOptimization + ": " + page.optimizationWords[app.recompileOptimization] }
+            InkText { text: "O" + app.recompileOptimization + ": " + qsTr(page.optimizationWords[app.recompileOptimization]) }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 14
@@ -96,9 +96,9 @@ PageScroll {
                     Layout.fillWidth: true
                     Layout.preferredWidth: 0
                     spacing: 2
-                    InkText { text: "Profile-guided AOT tiers"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                    InkText { text: qsTr("Profile-guided AOT tiers"); font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
                     InkText {
-                        text: "At O2 with a layout profile, compiles the functions the profile ranks first at O2 and the rest at O1, so the recompile ends sooner."
+                        text: qsTr("At O2 with a layout profile, compiles the functions the profile ranks first at O2 and the rest at O1, so the recompile ends sooner.")
                         kind: "caption"
                         Layout.fillWidth: true
                     }
@@ -107,7 +107,7 @@ PageScroll {
                     objectName: "recompileProfileTiers"
                     checked: app.recompileProfileTiers
                     enabled: app.setupStep === "idle" && !app.playing
-                    Accessible.name: "Profile-guided AOT tiers"
+                    Accessible.name: qsTr("Profile-guided AOT tiers")
                     onToggled: app.recompileProfileTiers = checked
                 }
             }
@@ -118,9 +118,9 @@ PageScroll {
                     Layout.fillWidth: true
                     Layout.preferredWidth: 0
                     spacing: 2
-                    InkText { text: "Measured branch profiles"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                    InkText { text: qsTr("Measured branch profiles"); font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
                     InkText {
-                        text: "Uses the branch counts that match this build, so LLVM favors the paths the game takes. Off compiles without the weights."
+                        text: qsTr("Uses the branch counts that match this build, so LLVM favors the paths the game takes. Off compiles without the weights.")
                         kind: "caption"
                         Layout.fillWidth: true
                     }
@@ -129,7 +129,7 @@ PageScroll {
                     objectName: "recompileBranchProfiles"
                     checked: app.recompileBranchProfiles
                     enabled: app.setupStep === "idle" && !app.playing
-                    Accessible.name: "Measured branch profiles"
+                    Accessible.name: qsTr("Measured branch profiles")
                     onToggled: app.recompileBranchProfiles = checked
                 }
             }
@@ -147,11 +147,11 @@ PageScroll {
             Layout.fillWidth: true
             ColumnLayout {
                 width: parent.width
-                InkText { text: "Decrypted game files"; kind: "title" }
+                InkText { text: qsTr("Decrypted game files"); kind: "title" }
                 InkText { text: app.sourcePackage || app.sourceFolder || "Select a .nup file or the folder containing exefs/main and romfs."; kind: "secondary"; Layout.fillWidth: true }
-                InkButton { text: "Choose Raiders Folder…"; onClicked: decryptedDialog.open() }
-                InkButton { text: "Choose NUP…"; onClicked: nupDialog.open() }
-                InkText { text: "NUP files are verified and extracted before compiling. Keep space for the extracted game as well as the package."; kind: "caption"; Layout.fillWidth: true }
+                InkButton { text: qsTr("Choose Raiders Folder…"); onClicked: decryptedDialog.open() }
+                InkButton { text: qsTr("Choose NUP…"); onClicked: nupDialog.open() }
+                InkText { text: qsTr("NUP files are verified and extracted before compiling. Keep space for the extracted game as well as the package."); kind: "caption"; Layout.fillWidth: true }
             }
         }
         DropArea { // files or folders dropped anywhere on the steps
@@ -170,9 +170,9 @@ PageScroll {
                         spacing: 14
                         RowLayout { spacing: 12
                             StepBadge { number: 1; done: app.sources.base !== "" && app.sources.update !== "" }
-                            InkText { text: "The game"; kind: "title" } }
-                        FileRow { title: "Splatoon 3"; hint: "The base game's NSP (0100C2500FC20000)"; path: app.sources.base; onChoose: page.pick("base") }
-                        FileRow { title: "Update 11.3.0"; hint: "The update's NSP (0100C2500FC20800, v2752512)"; path: app.sources.update; onChoose: page.pick("update") }
+                            InkText { text: qsTr("The game"); kind: "title" } }
+                        FileRow { title: "Splatoon 3"; hint: qsTr("The base game's NSP (0100C2500FC20000)"); path: app.sources.base; onChoose: page.pick("base") }
+                        FileRow { title: qsTr("Update 11.3.0"); hint: qsTr("The update's NSP (0100C2500FC20800, v2752512)"); path: app.sources.update; onChoose: page.pick("update") }
                     }
                 }
                 GlassCard {
@@ -182,9 +182,9 @@ PageScroll {
                         spacing: 14
                         RowLayout { spacing: 12
                             StepBadge { number: 2; done: app.sources.prodKeys !== "" }
-                            InkText { text: "Your keys"; kind: "title" } }
-                        FileRow { title: "prod.keys"; hint: "Dumped from your console"; path: app.sources.prodKeys; onChoose: page.pick("prodKeys") }
-                        FileRow { title: "title.keys"; hint: "Optional"; path: app.sources.titleKeys; onChoose: page.pick("titleKeys") }
+                            InkText { text: qsTr("Your keys"); kind: "title" } }
+                        FileRow { title: "prod.keys"; hint: qsTr("Dumped from your console"); path: app.sources.prodKeys; onChoose: page.pick("prodKeys") }
+                        FileRow { title: "title.keys"; hint: qsTr("Optional"); path: app.sources.titleKeys; onChoose: page.pick("titleKeys") }
                     }
                 }
                 GlassCard {
@@ -194,11 +194,11 @@ PageScroll {
                         spacing: 10
                         RowLayout { spacing: 12
                             StepBadge { number: 3; done: true }
-                            InkText { text: "Where it goes"; kind: "title" } }
+                            InkText { text: qsTr("Where it goes"); kind: "title" } }
                         RowLayout {
                             Layout.fillWidth: true
                             InkText { text: "📁  " + app.dataFolder; font.family: Theme.mono; elide: Text.ElideMiddle; wrapMode: Text.NoWrap; Layout.fillWidth: true }
-                            InkButton { text: "Change…"; onClicked: dataDialog.open() }
+                            InkButton { text: qsTr("Change…"); onClicked: dataDialog.open() }
                         }
                         InkText { text: app.spaceLine; kind: "caption" }
                     }
@@ -210,18 +210,18 @@ PageScroll {
             InkButton {
                 prominent: true
                 large: true
-                text: "Prepare " + app.gameName
+                text: qsTr("Prepare %1").arg(app.gameName)
                 iconText: "✦"
                 enabled: ((!app.raiders && app.sources.complete) || app.extracted || (app.raiders && app.sourcePackage !== "")) && app.setupStep === "idle"
                 onClicked: app.requestPrepare()
             }
-            InkButton { visible: !app.raiders; text: "Find in a Folder…"; anchors.verticalCenter: parent.verticalCenter; onClicked: scanDialog.open() }
+            InkButton { visible: !app.raiders; text: qsTr("Find in a Folder…"); anchors.verticalCenter: parent.verticalCenter; onClicked: scanDialog.open() }
         }
         InkText { text: app.raiders ? "The first compile can take a long time. Progress and compiler details appear here once it starts." : "Most of an hour on a typical PC, and 13 GB of disk. The PC stays usable meanwhile. Drop the files here, or a folder that holds them."; kind: "caption"; Layout.fillWidth: true }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder; Layout.topMargin: 6; Layout.bottomMargin: 6 }
-        InkText { text: "Prepared the game already?"; kind: "headline" }
-        InkText { text: "Choose its data folder to play it from here."; kind: "secondary"; Layout.fillWidth: true }
-        InkButton { text: "Use an Existing Data Folder…"; onClicked: dataDialog.open() }
+        InkText { text: qsTr("Prepared the game already?"); kind: "headline" }
+        InkText { text: qsTr("Choose its data folder to play it from here."); kind: "secondary"; Layout.fillWidth: true }
+        InkButton { text: qsTr("Use an Existing Data Folder…"); onClicked: dataDialog.open() }
         InkText {
             visible: page.dataMessage !== ""
             text: page.dataMessage
@@ -250,11 +250,11 @@ PageScroll {
                         spacing: 2
                         InkText {
                             kind: "title"
-                            text: page.downloading ? "Getting GRID0+'s patches" : ({ idle: "Getting ready", extracting: "Extracting the game", recompiling: "Recompiling for this PC",
-                                     installingDlc: "Installing optional DLC", done: "All done", failed: "Preparing stopped" })[prep.phase]
+                            text: page.downloading ? qsTr("Getting GRID0+'s patches") : qsTr(({ idle: QT_TR_NOOP("Getting ready"), extracting: QT_TR_NOOP("Extracting the game"), recompiling: QT_TR_NOOP("Recompiling for this PC"),
+                                     installingDlc: QT_TR_NOOP("Installing optional DLC"), done: QT_TR_NOOP("All done"), failed: QT_TR_NOOP("Preparing stopped") })[prep.phase] || "")
                         }
                         InkText {
-                            text: page.downloading ? "Downloading them first, so the game is compiled with them once." : prep.detail
+                            text: page.downloading ? qsTr("Downloading them first, so the game is compiled with them once.") : prep.detail
                             kind: "secondary"
                             Layout.fillWidth: true
                         }
@@ -284,25 +284,26 @@ PageScroll {
                 }
                 InkText {
                     visible: prep.running && prep.started !== ""
-                    text: "Started " + prep.started + ". You can leave this running."
+                    text: qsTr("Started %1. You can leave this running.").arg(prep.started)
                     kind: "caption"
                 }
                 InkText { visible: prep.phase === "failed"; text: prep.failure; color: Theme.orange; Layout.fillWidth: true }
                 RowLayout {
                     Layout.fillWidth: true
-                    InkButton { visible: prep.running; text: "Stop"; onClicked: prep.cancel() }
+                    InkButton { visible: prep.running; text: qsTr("Stop"); onClicked: prep.cancel() }
                     InkButton {
                         visible: prep.phase === "done"
                         prominent: true
                         tint: Theme.lime
-                        text: "Play " + app.gameName
+                        text: qsTr("Play %1").arg(app.gameName)
+
                         iconText: "▶"
                         onClicked: { prep.reset(); app.refresh(); app.pane = "play" }
                     }
-                    InkButton { visible: prep.phase === "failed"; prominent: true; text: "Try Again"; onClicked: prep.installingDlc ? prep.retryDlc() : app.prepare() }
-                    InkButton { visible: prep.phase === "failed"; text: "Back"; onClicked: prep.reset() }
+                    InkButton { visible: prep.phase === "failed"; prominent: true; text: qsTr("Try Again"); onClicked: prep.installingDlc ? prep.retryDlc() : app.prepare() }
+                    InkButton { visible: prep.phase === "failed"; text: qsTr("Back"); onClicked: prep.reset() }
                     Item { Layout.fillWidth: true }
-                    InkButton { text: details.visible ? "Hide Details" : "Details"; onClicked: details.visible = !details.visible }
+                    InkButton { text: details.visible ? qsTr("Hide Details") : qsTr("Details"); onClicked: details.visible = !details.visible }
                 }
             }
         }
@@ -344,16 +345,16 @@ PageScroll {
             ColumnLayout {
                 width: parent.width
                 spacing: 10
-                InkText { text: "Recompile"; kind: "headline" }
+                InkText { text: qsTr("Recompile"); kind: "headline" }
                 InkText {
-                    text: "After an update of inkypaint that changes how games are translated, the game is recompiled from its extraction."
+                    text: qsTr("After an update of inkypaint that changes how games are translated, the game is recompiled from its extraction.")
                     kind: "secondary"
                     Layout.fillWidth: true
                 }
                 Row {
                     spacing: 10
-                    InkButton { text: "Recompile…"; enabled: app.extracted && app.setupStep === "idle"; onClicked: app.askRecompile(true) }
-                    InkButton { text: "Use Another Data Folder…"; onClicked: dataDialog.open() }
+                    InkButton { text: qsTr("Recompile…"); enabled: app.extracted && app.setupStep === "idle"; onClicked: app.askRecompile(true) }
+                    InkButton { text: qsTr("Use Another Data Folder…"); onClicked: dataDialog.open() }
                 }
             }
         }
@@ -363,17 +364,17 @@ PageScroll {
             ColumnLayout {
                 width: parent.width
                 spacing: 12
-                RowLayout { InkText { text: "Game"; kind: "secondary"; Layout.preferredWidth: 110 } InkText { text: app.gameName + " " + app.gameVersion } }
+                RowLayout { InkText { text: qsTr("Game"); kind: "secondary"; Layout.preferredWidth: 110 } InkText { text: app.gameName + " " + app.gameVersion } }
                 RowLayout {
                     Layout.fillWidth: true
-                    InkText { text: "Data folder"; kind: "secondary"; Layout.preferredWidth: 110 }
+                    InkText { text: qsTr("Data folder"); kind: "secondary"; Layout.preferredWidth: 110 }
                     InkText { text: app.dataFolder; font.family: Theme.mono; elide: Text.ElideMiddle; wrapMode: Text.NoWrap; Layout.fillWidth: true }
                 }
                 Row {
                     spacing: 10
                     InkButton { text: Qt.platform.os === "windows" ? "Show in Explorer" : "Show in Files"; onClicked: app.revealGameFolder() }
-                    InkButton { text: "Show Game Log"; onClicked: app.revealGameLog() }
-                    InkButton { text: "Show Save Location"; onClicked: app.revealSaveLocation() }
+                    InkButton { text: qsTr("Show Game Log"); onClicked: app.revealGameLog() }
+                    InkButton { text: qsTr("Show Save Location"); onClicked: app.revealSaveLocation() }
                 }
                 InkText {
                     visible: app.saveNote.length > 0
@@ -384,13 +385,13 @@ PageScroll {
                     Layout.fillWidth: true
                 }
                 InkButton {
-                    text: "Send Logs to GRID0+ Support…"
+                    text: qsTr("Send Logs to GRID0+ Support…")
                     enabled: app.online.signedIn && !app.playing && !app.online.busy.includes("supportLogs")
                     onClicked: confirmSupportLogs.open()
                 }
                 InkText {
                     visible: !app.online.signedIn
-                    text: "Sign in to GRID0+ to send logs."
+                    text: qsTr("Sign in to GRID0+ to send logs.")
                     kind: "caption"
                 }
                 InkText {
@@ -410,18 +411,18 @@ PageScroll {
         ColumnLayout {
             width: parent.width
             spacing: 12
-            InkText { text: "DLC (optional)"; kind: "headline" }
-            InkText { text: "Install your own Expansion Pass DLC packages, several at once if you like. No recompile needed. The base game works without them. DLC gameplay is untested."; kind: "secondary"; Layout.fillWidth: true }
-            FileRow { title: "prod.keys"; hint: "Choose your keys if they are not already available"; path: app.sources.prodKeys; onChoose: page.pick("prodKeys") }
-            FileRow { title: "title.keys"; hint: "Optional; needed for packages that use title keys"; path: app.sources.titleKeys; onChoose: page.pick("titleKeys") }
-            InkButton { text: "Install DLC…"; enabled: !app.playing && app.setupStep === "idle"; onClicked: dlcDialog.open() }
+            InkText { text: qsTr("DLC (optional)"); kind: "headline" }
+            InkText { text: qsTr("Install your own Expansion Pass DLC packages, several at once if you like. No recompile needed. The base game works without them. DLC gameplay is untested."); kind: "secondary"; Layout.fillWidth: true }
+            FileRow { title: "prod.keys"; hint: qsTr("Choose your keys if they are not already available"); path: app.sources.prodKeys; onChoose: page.pick("prodKeys") }
+            FileRow { title: "title.keys"; hint: qsTr("Optional; needed for packages that use title keys"); path: app.sources.titleKeys; onChoose: page.pick("titleKeys") }
+            InkButton { text: qsTr("Install DLC…"); enabled: !app.playing && app.setupStep === "idle"; onClicked: dlcDialog.open() }
         }
     }
     FileDialog {
         id: dlcDialog
-        title: "Choose DLC packages"
+        title: qsTr("Choose DLC packages")
         fileMode: FileDialog.OpenFiles
-        nameFilters: ["Switch packages (*.nsp *.dnsp *.xci *.dxci)", "All files (*)"]
+        nameFilters: [qsTr("Switch packages (*.nsp *.dnsp *.xci *.dxci)"), qsTr("All files (*)")]
         onAccepted: app.installDlcs(selectedFiles.map(function(f) { return f.toString() }))
     }
     property string slot: ""
@@ -429,33 +430,33 @@ PageScroll {
 
     FileDialog {
         id: fileDialog
-        title: "Choose a file"
-        nameFilters: page.slot === "base" || page.slot === "update" ? ["Switch packages (*.nsp)", "All files (*)"]
-                   : ["Keys (*.keys)", "All files (*)"]
+        title: qsTr("Choose a file")
+        nameFilters: page.slot === "base" || page.slot === "update" ? ["Switch packages (*.nsp)", qsTr("All files (*)")]
+                   : [qsTr("Keys (*.keys)"), qsTr("All files (*)")]
         onAccepted: app.sources.setSlot(page.slot, selectedFile.toString())
     }
     FolderDialog {
         id: decryptedDialog
-        title: "Choose the decrypted Raiders folder"
-        onAccepted: page.dataMessage = app.useDecryptedFolder(selectedFolder.toString()) ? "" : "That folder must contain exefs/main and romfs."
+        title: qsTr("Choose the decrypted Raiders folder")
+        onAccepted: page.dataMessage = app.useDecryptedFolder(selectedFolder.toString()) ? "" : qsTr("That folder must contain exefs/main and romfs.")
     }
     FileDialog {
         id: nupDialog
-        title: "Choose a decrypted Raiders NUP"
-        nameFilters: ["NX Packages (*.nup *.NUP)"]
-        onAccepted: page.dataMessage = app.useNupFile(selectedFile.toString()) ? "" : "Choose a readable NUP v1 file. Full validation runs when you prepare the game."
+        title: qsTr("Choose a decrypted Raiders NUP")
+        nameFilters: [qsTr("NX Packages (*.nup *.NUP)")]
+        onAccepted: page.dataMessage = app.useNupFile(selectedFile.toString()) ? "" : qsTr("Choose a readable NUP v1 file. Full validation runs when you prepare the game.")
     }
     FolderDialog {
         id: scanDialog
-        title: "Choose the folder that holds the game and the keys"
+        title: qsTr("Choose the folder that holds the game and the keys")
         onAccepted: app.sources.scan(selectedFolder.toString())
     }
     FolderDialog {
         id: dataDialog
-        title: "Choose a data folder"
+        title: qsTr("Choose a data folder")
         onAccepted: {
             app.useDataFolder(selectedFolder.toString())
-            page.dataMessage = app.prepared ? "" : "No prepared game there yet: preparing puts it in this folder."
+            page.dataMessage = app.prepared ? "" : qsTr("No prepared game there yet: preparing puts it in this folder.")
         }
     }
 
@@ -485,9 +486,9 @@ PageScroll {
         }
         contentItem: ColumnLayout {
             spacing: 14
-            InkText { text: "Play online?"; kind: "title" }
+            InkText { text: qsTr("Play online?"); kind: "title" }
             InkText {
-                text: "Online play on GRID0+ needs patches compiled into the game. Sign in now and they're downloaded before the recompile, so it only happens once. Without them, adding online later means recompiling again."
+                text: qsTr("Online play on GRID0+ needs patches compiled into the game. Sign in now and they're downloaded before the recompile, so it only happens once. Without them, adding online later means recompiling again.")
                 kind: "secondary"
                 Layout.fillWidth: true
             }
@@ -495,9 +496,9 @@ PageScroll {
             InkText { visible: app.online.error !== ""; text: app.online.error; color: Theme.orange; Layout.fillWidth: true }
             RowLayout {
                 Layout.fillWidth: true
-                InkButton { text: "Cancel"; onClicked: app.cancelSetup() }
+                InkButton { text: qsTr("Cancel"); onClicked: app.cancelSetup() }
                 Item { Layout.fillWidth: true }
-                InkButton { text: "Set Up Without Online"; onClicked: app.prepareOffline() }
+                InkButton { text: qsTr("Set Up Without Online"); onClicked: app.prepareOffline() }
             }
         }
     }

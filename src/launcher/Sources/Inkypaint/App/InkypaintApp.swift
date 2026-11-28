@@ -31,6 +31,8 @@ enum LauncherMain {
 struct InkypaintApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
+    /// The menus follow the launcher's language too
+    @ObservedObject private var localizer = Localizer.shared
 
     var body: some Scene {
         Window("inkypaint", id: "main") {
@@ -42,17 +44,17 @@ struct InkypaintApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {}
-            CommandMenu("Game") {
-                Button("Play") { model.play() }
+            CommandMenu(L("Game")) {
+                Button(L("Play")) { model.play() }
                     .keyboardShortcut("r")
                     .disabled(!model.isPrepared || model.isPlaying)
-                Button("Quit Game") { model.stop() }
+                Button(L("Quit Game")) { model.stop() }
                     .keyboardShortcut(".")
                     .disabled(!model.isPlaying)
                 Divider()
-                Button("Show Game Folder") { model.paths.gameDir.revealInFinder() }
+                Button(L("Show Game Folder")) { model.paths.gameDir.revealInFinder() }
                     .disabled(!model.isPrepared)
-                Button("Show Launcher Logs") { GamePaths.logs.revealInFinder() }
+                Button(L("Show Launcher Logs")) { GamePaths.logs.revealInFinder() }
             }
             CommandGroup(after: .sidebar) {
                 ForEach(Array(Pane.allCases.enumerated()), id: \.element) { i, pane in

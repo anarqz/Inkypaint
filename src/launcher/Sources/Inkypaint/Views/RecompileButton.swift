@@ -4,10 +4,11 @@ import SwiftUI
 
 /// What every Recompile button asks before anything changes: the old code is deleted as the recompile starts.
 enum RecompileQuestion {
-    static func title(_ name: String) -> String { "Are you sure you want to recompile \(name)?" }
+    static func title(_ name: String) -> String { L("Are you sure you want to recompile %1?", name) }
     static func message(prepared: Bool) -> String {
-        (prepared ? "The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay. " : "")
-            + "The game can't be played until it finishes, which can take a while."
+        let wait = L("The game can't be played until it finishes, which can take a while.")
+        guard prepared else { return wait }
+        return L("The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay.") + " " + wait
     }
 }
 
@@ -23,8 +24,8 @@ struct RecompileButton: View {
     var body: some View {
         Button(title) { asking = true }
             .confirmationDialog(RecompileQuestion.title(model.paths.name), isPresented: $asking) {
-                Button("Recompile") { model.recompile() }
-                Button("Cancel", role: .cancel) {}
+                Button(L("Recompile")) { model.recompile() }
+                Button(L("Cancel"), role: .cancel) {}
             } message: {
                 Text(RecompileQuestion.message(prepared: model.isPrepared))
             }
