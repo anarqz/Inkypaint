@@ -103,6 +103,7 @@ public:
     uint64_t ev_netclock = 0;
     uint64_t ev_ec_purchased = 0;
     uint64_t str_gai_unavailable = 0;
+    uint64_t guest_errno_location = 0;
 
     // BCAT local cache state
     std::atomic_bool bcat_mounted{false};

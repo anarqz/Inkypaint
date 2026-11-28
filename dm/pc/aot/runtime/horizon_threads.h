@@ -18,14 +18,21 @@ inline constexpr uint32_t FirstWorkerHandle = 0xc0000;
 
 class HorizonThreads {
 public:
-    explicit HorizonThreads(GuestArena &arena);
+    explicit HorizonThreads(GuestArena &arena, std::condition_variable *extra_cv = nullptr);
     ~HorizonThreads();
 
     void attach_main(Ctx &context);
+    void activate_fiber_context(Ctx &context);
     void stop();
     bool service(Ctx *context, uint32_t immediate);
     bool close(uint32_t handle);
     bool wait_handle(uint32_t handle, int64_t timeout_ns, uint32_t &result);
+    bool cancel_sync(uint32_t handle);
+    bool has_cancel();
+    bool consume_cancel();
+    bool is_stopping();
+    int thread_state(uint32_t handle); // -1 = not a thread, 0 = running, 1 = exited
+    uint32_t wait_cancelled_only(int64_t timeout_ns);
     void check_interrupt(Ctx &context);
 
 private:
@@ -37,7 +44,9 @@ private:
         uint64_t mask = 1;
         bool closed = false;
         bool exited = false;
+        bool sync_canceled = false;
         Ctx context{};
+        Ctx *active_context = nullptr;
         std::thread host{};
     };
 
@@ -73,6 +82,7 @@ private:
     GuestArena &arena_;
     std::mutex mutex_;
     std::condition_variable changed_;
+    std::condition_variable *extra_cv_ = nullptr;
     std::map<uint32_t, Thread> workers_;
     Thread main_;
     Ctx *main_context_ = nullptr;

@@ -231,15 +231,20 @@ def bitfield(w, sf, rd, rn):
     U, S = ut(sf), st_(sf)
     src = rd_(rn, sf)
     if opc == 2:  # UBFM
+        info = {}
         if imms == size - 1:
             expr = f"{src} >> {immr}" if immr else src
+            if immr and (size - immr) <= 12:
+                info = {"op": "ubfx", "rd": rd, "rn": rn, "mask": mask(size - immr)}
         elif imms + 1 == immr:
             expr = f"({U})({src} << {size - 1 - imms})"
         elif imms < immr:
             expr = f"({U})(({src} & {hexc(mask(imms + 1), sf)}) << {size - immr})"
         else:
-            expr = f"({src} >> {immr}) & {hexc(mask(imms - immr + 1), sf)}"
-        return Insn(code=[wr(rd, sf, expr)])
+            m = mask(imms - immr + 1)
+            expr = f"({src} >> {immr}) & {hexc(m, sf)}"
+            info = {"op": "ubfx", "rd": rd, "rn": rn, "mask": m}
+        return Insn(code=[wr(rd, sf, expr)], info=info)
     if opc == 0:  # SBFM
         if imms == size - 1:
             expr = f"({U})(({S}){src} >> {immr})"
@@ -284,7 +289,12 @@ def dp_reg(w):
                 expr = {0: f"{a} & {b}", 1: f"{a} | {b}", 2: f"{a} ^ {b}", 3: f"{a} & {b}"}[opc]
             if opc == 3:
                 expr = f"logic_flags{B}(c, {expr})"
-            info = {"op": "mov", "rd": rd, "rm": rm} if opc == 1 and rn == 31 and not n and amt == 0 else {}
+            if opc == 1 and rn == 31 and not n and amt == 0:
+                info = {"op": "mov", "rd": rd, "rm": rm}
+            elif opc == 0 and not n and amt == 0:
+                info = {"op": "and_reg", "rd": rd, "rn": rn, "rm": rm}
+            else:
+                info = {}
             return Insn(code=[wr(rd, sf, expr)], info=info)
         op, s = bits(w, 30, 30), bits(w, 29, 29)
         if not op2 & 1:  # add/sub shifted register

@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -59,6 +60,16 @@ struct HorizonBoot {
     std::atomic_int32_t hid_lx{0}, hid_ly{0}, hid_rx{0}, hid_ry{0};
     uint64_t next_account_token = 0x5553455200000000;
     std::unordered_set<uint64_t> open_account_sessions;
+
+    struct Grid0Account {
+        uint64_t id = 0;
+        int64_t expiry = 0;
+        std::string token;
+        bool online = false;
+        bool ready() const;
+    };
+    Grid0Account grid0_account;
+
     uint32_t nvn_api_major = 55;
     uint32_t nvn_api_minor = 15;
     std::atomic_uint32_t nvn_depth_mode{0}; // NVN_DEPTH_MODE_NEAR_IS_MINUS_W default
@@ -77,7 +88,7 @@ struct HorizonBoot {
     std::unordered_map<uint32_t, VsyncClock::time_point> vsync_events;
     uint32_t next_vsync_handle = 0xe0000;
     struct GenericEvent { bool signaled = false; bool auto_clear = false; };
-    std::unordered_map<uint32_t, GenericEvent> generic_events;
+    std::unordered_map<uint32_t, std::shared_ptr<GenericEvent>> generic_events;
     uint32_t next_event_handle = 0x110000;
     std::condition_variable event_cv;
     uint64_t attach_readable_event = 0;
@@ -89,7 +100,7 @@ struct HorizonBoot {
     void read_profile(const std::filesystem::path &path, std::string_view main_build_id);
 
     std::mutex mutex;
-    HorizonThreads threads{arena};
+    HorizonThreads threads{arena, &event_cv};
 
     // Ctx::rt points to the boot services for this guest.
     static void service(Ctx *ctx, uint32_t immediate);
@@ -97,4 +108,8 @@ struct HorizonBoot {
 };
 GuestFn hid_override(std::string_view name);
 GuestFn account_override(std::string_view name);
+bool is_grid0_compatible_build(std::string_view main_build_id);
+bool init_grid0_account_from_stream(HorizonBoot &horizon, std::istream &input, bool compatible_build);
+bool init_grid0_account_from_stdin(HorizonBoot &horizon, std::string_view main_build_id);
+bool grid0_user_handle_ready(const HorizonBoot &horizon, uint64_t handle_guest_addr);
 } // namespace pc_aot

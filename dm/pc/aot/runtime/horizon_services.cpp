@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "horizon_services.h"
 #include "horizon_boot.h"
+#include "grid0_net.h"
 
 #include <algorithm>
 #include <array>
@@ -369,12 +370,20 @@ uint32_t bcat_file_open_impl(HorizonBoot &h, uint64_t self_addr, std::string_vie
     if (root.empty()) return BcatNotFound;
     const auto full = root / std::string(dir) / std::string(file);
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(full, ec)) return BcatNotFound;
+    if (!std::filesystem::is_regular_file(full, ec)) {
+        if (h.grid0_account.ready())
+            std::fprintf(stderr, "PC GRID0+ BCAT missing %.*s/%.*s\n",
+                         int(dir.size()), dir.data(), int(file.size()), file.data());
+        return BcatNotFound;
+    }
     auto handle = std::make_unique<HorizonServices::BcatFileHandle>();
     handle->stream.open(full, std::ios::binary);
     if (!handle->stream) return BcatNotFound;
     handle->size = static_cast<int64_t>(std::filesystem::file_size(full, ec));
     if (ec) return ResFail;
+    if (h.grid0_account.ready())
+        std::fprintf(stderr, "PC GRID0+ BCAT opened %.*s/%.*s (%lld bytes)\n",
+                     int(dir.size()), dir.data(), int(file.size()), file.data(), static_cast<long long>(handle->size));
     std::lock_guard lock(h.services.mutex);
     const uint64_t tok = h.services.next_bcat_token++;
     h.services.bcat_files.emplace(tok, std::move(handle));
@@ -418,7 +427,9 @@ void bcat_file_read(Ctx *ctx) {
     auto &st = it->second->stream;
     st.clear();
     st.seekg(offset);
+    if (!st) { ctx->x[0] = ResFail; return; }
     st.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(size));
+    if (st.bad() || (st.fail() && !st.eof())) { ctx->x[0] = ResFail; return; }
     const uint64_t got = static_cast<uint64_t>(st.gcount());
     write_mem(h, out_addr, got);
     ctx->x[0] = ResOk;
@@ -537,17 +548,22 @@ void bcat_enumerate(Ctx *ctx) {
     ctx->x[0] = ResOk;
 }
 
-struct BcatProgress { uint32_t result; int32_t status; };
-void bcat_progress_ctor(Ctx *ctx) { write_mem(boot(ctx), ctx->x[0], BcatProgress{0, 0}); }
+struct BcatProgress { uint32_t result = ResOk; int32_t status = 0; uint64_t downloaded = 0; };
+void bcat_progress_ctor(Ctx *ctx) { write_mem(boot(ctx), ctx->x[0], BcatProgress{}); }
 void bcat_progress_status(Ctx *ctx) {
     BcatProgress p{};
     read_mem(boot(ctx), ctx->x[0], p);
     ctx->x[0] = static_cast<uint64_t>(static_cast<uint32_t>(p.status));
 }
 void bcat_progress_result(Ctx *ctx) {
-    BcatProgress p{ResFail, 0};
+    BcatProgress p{ResFail};
     read_mem(boot(ctx), ctx->x[0], p);
     ctx->x[0] = p.result;
+}
+void bcat_progress_downloaded(Ctx *ctx) {
+    BcatProgress progress{};
+    read_mem(boot(ctx), ctx->x[0], progress);
+    ctx->x[0] = progress.downloaded;
 }
 void bcat_request_sync(Ctx *ctx) {
     auto &h = boot(ctx);
@@ -556,15 +572,44 @@ void bcat_request_sync(Ctx *ctx) {
     const auto root = bcat_root_path();
     if (root.empty()) { ctx->x[0] = BcatNotFound; return; }
     const std::string name = read_cstr(h, ctx->x[1], 32);
+    if (!bcat_valid_name(name)) { ctx->x[0] = BcatNotFound; return; }
     std::error_code ec;
-    const bool found = bcat_valid_name(name) && std::filesystem::is_directory(root / name, ec);
-    write_mem(h, self_addr, BcatProgress{found ? ResOk : BcatNotFound, BcatStatusDone});
+    uint64_t bytes = 0;
+    uint32_t files = 0;
+    for (std::filesystem::directory_iterator it(root / name, ec), end; !ec && it != end; it.increment(ec)) {
+        const bool regular = it->is_regular_file(ec);
+        if (ec) break;
+        if (!regular || !bcat_valid_name(it->path().filename().string())) continue;
+        const auto size = it->file_size(ec);
+        if (ec) break;
+        if (size > UINT64_MAX - bytes) { ec = std::make_error_code(std::errc::value_too_large); break; }
+        bytes += size;
+        ++files;
+    }
+    const bool available = !ec && files != 0;
+    if (h.grid0_account.ready()) {
+        if (available) std::fprintf(stderr, "PC GRID0+ BCAT %s ready (%u files, %llu bytes)\n",
+                                   name.c_str(), files, static_cast<unsigned long long>(bytes));
+        else std::fprintf(stderr, "PC GRID0+ BCAT %s unavailable\n", name.c_str());
+    }
+    if (!write_mem(h, self_addr, BcatProgress{available ? ResOk : BcatNotFound, BcatStatusDone, available ? bytes : 0})) {
+        ctx->x[0] = ResFail;
+        return;
+    }
     ctx->x[0] = ResOk;
 }
 
 // ============================================================================
 // nn::account AsyncContext & extras
 // ============================================================================
+void account_ensure_tok_async(Ctx *ctx) {
+    auto &h = boot(ctx);
+    ctx->x[0] = (ctx->x[0] && grid0_user_handle_ready(h, ctx->x[1])) ? ResOk : ResFail;
+}
+void account_ac_get_result(Ctx *ctx) {
+    auto &h = boot(ctx);
+    ctx->x[0] = (ctx->x[0] && h.grid0_account.ready()) ? ResOk : ResFail;
+}
 void account_ac_get_event(Ctx *ctx) {
     boot(ctx).services.bind_system_event(ctx, ctx->x[1], true, false);
     ctx->x[0] = ResOk;
@@ -582,8 +627,63 @@ void account_na_get_buf(Ctx *ctx) {
 }
 
 // ============================================================================
-// nn::friends
+// nn::friends (serves atomic GRID0+ friend snapshots & avatars from launcher)
 // ============================================================================
+struct Grid0Friend {
+    uint64_t id;
+    uint64_t title;
+    uint32_t state;
+    uint8_t favorite;
+    char nickname[33];
+    uint8_t field[0xc0];
+    uint8_t reserved[2];
+};
+static_assert(sizeof(Grid0Friend) == 248);
+
+int read_grid0_friends(std::vector<Grid0Friend> &out) {
+    out.clear();
+    const char *path = std::getenv("DM_GRID0_FRIENDS");
+    if (!path || !*path) return -1;
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec || (sz % sizeof(Grid0Friend)) != 0 || sz > 300 * sizeof(Grid0Friend)) return -1;
+    const size_t count = static_cast<size_t>(sz / sizeof(Grid0Friend));
+    out.resize(count);
+    if (count > 0) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) { out.clear(); return -1; }
+        f.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(sz));
+        if (static_cast<uint64_t>(f.gcount()) != sz) { out.clear(); return -1; }
+        for (auto &rec : out) rec.nickname[32] = '\0';
+    }
+    return static_cast<int>(count);
+}
+
+const Grid0Friend *find_grid0_friend(const std::vector<Grid0Friend> &list, uint64_t id) {
+    for (const auto &f : list) {
+        if (f.id == id) return &f;
+    }
+    return nullptr;
+}
+
+void write_friend_record(uint8_t out[0x200], const Grid0Friend &f, uint64_t game_program_id) {
+    std::memset(out, 0, 0x200);
+    std::memcpy(out + 0x00, &f.id, 8);
+    const uint64_t prefix = 0x1100000000000000ull;
+    std::memcpy(out + 0x08, &prefix, 8);
+    std::memcpy(out + 0x10, &f.id, 8);
+    std::memcpy(out + 0x18, f.nickname, 32);
+    std::memcpy(out + 0x40, out, 16);
+    const int64_t online_time = INT64_MAX;
+    std::memcpy(out + 0x50, &online_time, 8);
+    std::memcpy(out + 0x58, &f.state, 4);
+    const uint64_t prog_id = game_program_id ? game_program_id : 0x0100C2500FC20000ull;
+    out[0x5c] = (f.state == 2 && f.title == prog_id) ? 1u : 0u;
+    std::memcpy(out + 0x60, f.field, 0xc0);
+    out[0x120] = f.favorite;
+    out[0x128] = 1;
+}
+
 void friends_ac_ctor(Ctx *ctx) { write_mem(boot(ctx), ctx->x[0], ResFail); }
 void friends_ac_get_event(Ctx *ctx) {
     boot(ctx).services.bind_system_event(ctx, ctx->x[1], true, false);
@@ -600,8 +700,78 @@ void friends_ac_result(Ctx *ctx) {
     ctx->x[0] = res;
 }
 void friends_ensure(Ctx *ctx) {
-    if (ctx->x[0]) write_mem(boot(ctx), ctx->x[0], ResFail);
-    ctx->x[0] = ResFail;
+    if (!ctx->x[0]) { ctx->x[0] = ResFail; return; }
+    std::vector<Grid0Friend> list;
+    const uint32_t res = read_grid0_friends(list) < 0 ? ResFail : ResOk;
+    write_mem(boot(ctx), ctx->x[0], res);
+    ctx->x[0] = res;
+}
+void friends_list_ids(Ctx *ctx) {
+    auto &h = boot(ctx);
+    const uint64_t count_addr = ctx->x[0];
+    const uint64_t out_addr = ctx->x[1];
+    const int32_t off = static_cast<int32_t>(ctx->x[2]);
+    const int32_t n = static_cast<int32_t>(ctx->x[3]);
+    if (!count_addr || off < 0 || n < 0 || (n && !out_addr)) { ctx->x[0] = ResFail; return; }
+    write_mem(h, count_addr, int32_t{0});
+    std::vector<Grid0Friend> list;
+    const int total = read_grid0_friends(list);
+    if (total < 0) { ctx->x[0] = ResFail; return; }
+    int32_t written = 0;
+    for (int i = off; i < total && written < n; ++i) {
+        write_mem(h, out_addr + uint64_t(written) * 8u, list[static_cast<size_t>(i)].id);
+        ++written;
+    }
+    write_mem(h, count_addr, written);
+    ctx->x[0] = ResOk;
+}
+void friends_profile_list_impl(Ctx *ctx, uint64_t ctx_addr, uint64_t out_addr, uint64_t ids_addr, int32_t n) {
+    auto &h = boot(ctx);
+    if (!ctx_addr || n < 0 || n > 300 || (n && (!out_addr || !ids_addr))) { ctx->x[0] = ResFail; return; }
+    write_mem(h, ctx_addr, ResFail);
+    std::vector<Grid0Friend> list;
+    if (read_grid0_friends(list) < 0) { ctx->x[0] = ResFail; return; }
+    for (int32_t i = 0; i < n; ++i) {
+        uint64_t id = 0;
+        read_mem(h, ids_addr + uint64_t(i) * 8u, id);
+        uint8_t prof[0x100]{};
+        if (const auto *f = find_grid0_friend(list, id)) {
+            std::memcpy(prof, &f->id, 8);
+            std::memcpy(prof + 8, f->nickname, 33);
+            prof[0xd0] = 1;
+        }
+        auto dst = h.arena.writable(out_addr + uint64_t(i) * 0x100u, 0x100);
+        if (dst.size() == 0x100) std::memcpy(dst.data(), prof, 0x100);
+    }
+    write_mem(h, ctx_addr, ResOk);
+    ctx->x[0] = ResOk;
+}
+void friends_get_profile_list(Ctx *ctx) {
+    friends_profile_list_impl(ctx, ctx->x[0], ctx->x[1], ctx->x[2], static_cast<int32_t>(ctx->x[3]));
+}
+void friends_get_profile_list_uid(Ctx *ctx) {
+    friends_profile_list_impl(ctx, ctx->x[0], ctx->x[1], ctx->x[3], static_cast<int32_t>(ctx->x[4]));
+}
+void friends_update_info_impl(Ctx *ctx, uint64_t out_addr, uint64_t ids_addr, int32_t n) {
+    auto &h = boot(ctx);
+    if (n < 0 || n > 300 || (n && (!out_addr || !ids_addr))) { ctx->x[0] = ResFail; return; }
+    std::vector<Grid0Friend> list;
+    if (read_grid0_friends(list) < 0) { ctx->x[0] = ResFail; return; }
+    for (int32_t i = 0; i < n; ++i) {
+        uint64_t id = 0;
+        read_mem(h, ids_addr + uint64_t(i) * 8u, id);
+        uint8_t rec[0x200]{};
+        if (const auto *f = find_grid0_friend(list, id)) write_friend_record(rec, *f, h.program_id);
+        auto dst = h.arena.writable(out_addr + uint64_t(i) * 0x200u, 0x200);
+        if (dst.size() == 0x200) std::memcpy(dst.data(), rec, 0x200);
+    }
+    ctx->x[0] = ResOk;
+}
+void friends_update_info(Ctx *ctx) {
+    friends_update_info_impl(ctx, ctx->x[0], ctx->x[1], static_cast<int32_t>(ctx->x[2]));
+}
+void friends_update_info_uid(Ctx *ctx) {
+    friends_update_info_impl(ctx, ctx->x[0], ctx->x[2], static_cast<int32_t>(ctx->x[3]));
 }
 void friends_list_empty_fail(Ctx *ctx) {
     if (ctx->x[0]) write_mem(boot(ctx), ctx->x[0], int32_t{0});
@@ -612,12 +782,41 @@ void friends_blocked_ok(Ctx *ctx) {
     ctx->x[0] = ResOk;
 }
 void friends_profile_image(Ctx *ctx) {
-    if (!ctx->x[0] || !ctx->x[1]) { ctx->x[0] = ResFail; return; }
-    write_mem(boot(ctx), ctx->x[1], uint64_t{0});
+    auto &h = boot(ctx);
+    const uint64_t self_addr = ctx->x[0];
+    const uint64_t count_addr = ctx->x[1];
+    const uint64_t out_addr = ctx->x[2];
+    const uint64_t cap = ctx->x[3];
+    if (!self_addr || !count_addr) { ctx->x[0] = ResFail; return; }
+    write_mem(h, count_addr, uint64_t{0});
+    const char *folder = std::getenv("DM_GRID0_IMAGES");
+    if (!folder || !*folder) { ctx->x[0] = ResOk; return; }
+    uint8_t valid_flag = 0;
+    uint64_t id = 0;
+    if (!read_mem(h, self_addr + 0x128, valid_flag) || !valid_flag || !read_mem(h, self_addr + 0x10, id)) {
+        ctx->x[0] = ResOk;
+        return;
+    }
+    char name[32]{};
+    std::snprintf(name, sizeof(name), "%016llx.jpg", static_cast<unsigned long long>(id));
+    const auto path = std::filesystem::path(folder) / name;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) { ctx->x[0] = ResOk; return; }
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (!ec && sz > 0 && sz <= 0x40000 && sz <= cap && out_addr) {
+        std::ifstream f(path, std::ios::binary);
+        auto dst = h.arena.writable(out_addr, static_cast<size_t>(sz));
+        if (f && dst.size() == sz) {
+            f.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(sz));
+            if (static_cast<uint64_t>(f.gcount()) == sz) write_mem(h, count_addr, static_cast<uint64_t>(sz));
+        }
+    }
     ctx->x[0] = ResOk;
 }
 void friends_list_avail(Ctx *ctx) {
-    if (ctx->x[0]) write_mem(boot(ctx), ctx->x[0], uint8_t{0});
+    std::vector<Grid0Friend> list;
+    const uint8_t avail = read_grid0_friends(list) >= 0 ? 1u : 0u;
+    if (ctx->x[0]) write_mem(boot(ctx), ctx->x[0], avail);
     ctx->x[0] = ResOk;
 }
 void friends_nq_event(Ctx *ctx) {
@@ -1126,6 +1325,64 @@ void time_netclock_event(Ctx *ctx) {
     auto &h = boot(ctx);
     ctx->x[0] = h.services.get_or_create_event_object(ctx, h.services.ev_netclock, true);
 }
+void time_netclock_result(Ctx *ctx) {
+    ctx->x[0] = grid0_online(boot(ctx)) ? ResOk : ResFail;
+}
+void time_netclock_accurate(Ctx *ctx) {
+    ctx->x[0] = grid0_online(boot(ctx)) ? 1u : 0u;
+}
+void pctl_free_comm(Ctx *ctx) {
+    ctx->x[0] = grid0_online(boot(ctx)) ? 1u : 0u;
+}
+
+// ============================================================================
+// Native host libc memory/string accelerators (avoids AOT-lifted byte loops)
+// ============================================================================
+void libc_memmove(Ctx *ctx) {
+    const uint64_t dst = ctx->x[0];
+    const uint64_t src = ctx->x[1];
+    const uint64_t n = ctx->x[2];
+    if (!n || dst == src) return;
+    const auto mem = boot(ctx).arena.bytes();
+    if (dst < mem.size() && n <= mem.size() - dst && src < mem.size() && n <= mem.size() - src) {
+        std::memmove(mem.data() + dst, mem.data() + src, static_cast<size_t>(n));
+    }
+}
+
+void libc_memset(Ctx *ctx) {
+    const uint64_t dst = ctx->x[0];
+    const int val = static_cast<int>(ctx->x[1] & 0xffu);
+    const uint64_t n = ctx->x[2];
+    if (!n) return;
+    const auto mem = boot(ctx).arena.bytes();
+    if (dst < mem.size() && n <= mem.size() - dst) {
+        std::memset(mem.data() + dst, val, static_cast<size_t>(n));
+    }
+}
+
+void libc_memcmp(Ctx *ctx) {
+    const uint64_t a = ctx->x[0];
+    const uint64_t b = ctx->x[1];
+    const uint64_t n = ctx->x[2];
+    if (!n || a == b) { ctx->x[0] = 0; return; }
+    const auto mem = boot(ctx).arena.bytes();
+    if (a < mem.size() && n <= mem.size() - a && b < mem.size() && n <= mem.size() - b) {
+        const int r = std::memcmp(mem.data() + a, mem.data() + b, static_cast<size_t>(n));
+        ctx->x[0] = static_cast<uint64_t>(static_cast<int64_t>(r));
+        return;
+    }
+    ctx->x[0] = 0;
+}
+
+void libc_strlen(Ctx *ctx) {
+    const uint64_t s = ctx->x[0];
+    const auto mem = boot(ctx).arena.bytes();
+    if (s >= mem.size()) { ctx->x[0] = 0; return; }
+    const auto *p = mem.data() + s;
+    const size_t max_n = mem.size() - static_cast<size_t>(s);
+    const void *z = std::memchr(p, 0, max_n);
+    ctx->x[0] = z ? static_cast<uint64_t>(static_cast<const uint8_t *>(z) - p) : 0;
+}
 
 // ============================================================================
 // nn::swkbd::ShowKeyboard (UTF-8 / UTF-16 + DM_KBD env var)
@@ -1286,6 +1543,40 @@ void err_show_log(Ctx *ctx) {
                  static_cast<unsigned long long>(ctx->x[0]));
 }
 
+void err_show_result(Ctx *ctx) {
+    const uint32_t res = static_cast<uint32_t>(ctx->x[0]);
+    const uint32_t mod = res & 0x1ffu;
+    const uint32_t desc = (res >> 9) & 0x1fffu;
+    std::fprintf(stderr, "PC nn::err::ShowError(Result=0x%08x -> %04u-%04u) suppressed\n",
+                 res, 2000u + mod, desc);
+}
+
+void err_show_code(Ctx *ctx) {
+    const uint32_t cat = static_cast<uint32_t>(ctx->x[0] & 0xffffffffu);
+    const uint32_t num = static_cast<uint32_t>(ctx->x[0] >> 32);
+    std::fprintf(stderr, "PC nn::err::ShowError(ErrorCode=%04u-%04u, raw=0x%llx) suppressed\n",
+                 cat, num, static_cast<unsigned long long>(ctx->x[0]));
+}
+
+void err_show_variant(Ctx *ctx) {
+    auto &h = boot(ctx);
+    uint32_t w[4]{};
+    if (ctx->x[0]) read_mem(h, ctx->x[0], w);
+    const uint32_t res = w[1];
+    const uint32_t mod = res & 0x1ffu;
+    const uint32_t desc = (res >> 9) & 0x1fffu;
+    std::fprintf(stderr, "PC nn::err::ShowError(Variant @0x%llx: type=%u w1=0x%08x w2=0x%08x w3=0x%08x -> %04u-%04u) suppressed\n",
+                 static_cast<unsigned long long>(ctx->x[0]), w[0], w[1], w[2], w[3], 2000u + mod, desc);
+}
+
+void err_show_app(Ctx *ctx) {
+    auto &h = boot(ctx);
+    uint32_t code = 0;
+    if (ctx->x[0]) read_mem(h, ctx->x[0], code);
+    const std::string msg = ctx->x[0] ? read_cstr(h, ctx->x[0] + 8, 256) : std::string{};
+    std::fprintf(stderr, "PC nn::err::ShowApplicationError(code=%u, msg='%s') suppressed\n", code, msg.c_str());
+}
+
 // ============================================================================
 // nn::crypto::GenerateCryptographicallyRandomBytes & nn::diag
 // ============================================================================
@@ -1429,12 +1720,12 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZN2nn4bcat21DeliveryCacheProgress6UpdateEv", ret_void},
     {"_ZNK2nn4bcat21DeliveryCacheProgress9GetStatusEv", bcat_progress_status},
     {"_ZNK2nn4bcat21DeliveryCacheProgress9GetResultEv", bcat_progress_result},
-    {"_ZNK2nn4bcat21DeliveryCacheProgress18GetWholeDownloadedEv", ret_ok},
+    {"_ZNK2nn4bcat21DeliveryCacheProgress18GetWholeDownloadedEv", bcat_progress_downloaded},
 
     // nn::account AsyncContext & extras
-    {"_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", ret_fail},
+    {"_ZN2nn7account44EnsureNetworkServiceAccountIdTokenCacheAsyncEPNS0_12AsyncContextERKNS0_10UserHandleE", account_ensure_tok_async},
     {"_ZN2nn7account12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", account_ac_get_event},
-    {"_ZN2nn7account12AsyncContext9GetResultEv", ret_fail},
+    {"_ZN2nn7account12AsyncContext9GetResultEv", account_ac_get_result},
     {"_ZN2nn7account12AsyncContext6CancelEv", ret_ok},
     {"_ZN2nn7account12AsyncContext7HasDoneEPb", account_ac_has_done},
     {"_ZN2nn7account12AsyncContextD1Ev", ret_void},
@@ -1461,15 +1752,15 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZNK2nn7friends12AsyncContext9GetResultEv", friends_ac_result},
     {"_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextE", friends_ensure},
     {"_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextERKNS_7account3UidE", friends_ensure},
-    {"_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdEiiRKNS0_12FriendFilterE", friends_list_empty_fail},
+    {"_ZN2nn7friends13GetFriendListEPiPNS_7account23NetworkServiceAccountIdEiiRKNS0_12FriendFilterE", friends_list_ids},
     {"_ZN2nn7friends13GetFriendListEPiPNS0_6FriendEiiRKNS0_12FriendFilterE", friends_list_empty_fail},
     {"_ZN2nn7friends13GetFriendListEPiPNS0_6FriendERKNS_7account3UidEiiRKNS0_12FriendFilterE", friends_list_empty_fail},
     {"_ZN2nn7friends18GetBlockedUserListEPiPNS_7account23NetworkServiceAccountIdEii", friends_blocked_ok},
     {"_ZN2nn7friends18GetBlockedUserListEPiPNS_7account23NetworkServiceAccountIdERKNS2_3UidEii", friends_list_empty_fail},
-    {"_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileEPKNS_7account23NetworkServiceAccountIdEi", friends_ensure},
-    {"_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileERKNS_7account3UidEPKNS5_23NetworkServiceAccountIdEi", friends_ensure},
-    {"_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendEPKNS_7account23NetworkServiceAccountIdEi", ret_fail},
-    {"_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3_23NetworkServiceAccountIdEi", ret_fail},
+    {"_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileEPKNS_7account23NetworkServiceAccountIdEi", friends_get_profile_list},
+    {"_ZN2nn7friends14GetProfileListEPNS0_12AsyncContextEPNS0_7ProfileERKNS_7account3UidEPKNS5_23NetworkServiceAccountIdEi", friends_get_profile_list_uid},
+    {"_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendEPKNS_7account23NetworkServiceAccountIdEi", friends_update_info},
+    {"_ZN2nn7friends16UpdateFriendInfoEPNS0_6FriendERKNS_7account3UidEPKNS3_23NetworkServiceAccountIdEi", friends_update_info_uid},
     {"_ZNK2nn7friends6Friend15GetProfileImageEPmPvm", friends_profile_image},
     {"_ZN2nn7friends27CheckFriendListAvailabilityEPbRKNS_7account3UidE", friends_list_avail},
     {"_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_", ret_fail},
@@ -1712,7 +2003,7 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZN2nn4time25AdjustableUserSystemClock21GetSystemClockContextEPNS0_18SystemClockContextE", time_get_context},
     {"_ZN2nn4time26StandardNetworkSystemClock21GetSystemClockContextEPNS0_18SystemClockContextE", time_get_context},
     {"_ZN2nn4time28AdjustableNetworkSystemClock21GetSystemClockContextEPNS0_18SystemClockContextE", time_get_context},
-    {"_ZN2nn4time26StandardNetworkSystemClock20IsAccuracySufficientEv", ret_one},
+    {"_ZN2nn4time26StandardNetworkSystemClock20IsAccuracySufficientEv", time_netclock_accurate},
     {"_ZN2nn4time19StandardSteadyClock19GetCurrentTimePointEPNS0_20SteadyClockTimePointE", time_get_steady},
     {"_ZN2nn4time38GetStandardSteadyClockCurrentTimePointEPNS0_20SteadyClockTimePointE", time_get_steady},
     {"_ZN2nn4time19StandardSteadyClock3nowEv", time_steady_now},
@@ -1738,7 +2029,7 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask10InitializeENS_2os14EventClearModeE", ret_ok},
     {"_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9StartTaskEv", time_netclock_start},
     {"_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask14GetFinishEventEv", time_netclock_event},
-    {"_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9GetResultEv", ret_fail},
+    {"_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9GetResultEv", time_netclock_result},
 
     // nn::swkbd
     {"_ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE", swkbd_show},
@@ -1767,14 +2058,14 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZN2nn2ec22FinalizePurchasedEventEv", ret_void},
     {"_ZN2nn2ec17GetPurchasedEventEv", ec_get_purchased_event},
     {"_ZN2nn2ec20PopPurchasedItemInfoEPNS0_17PurchasedItemInfoE", ret_ok},
-    {"_ZN2nn3err9ShowErrorENS0_9ErrorCodeE", err_show_log},
-    {"_ZN2nn3err9ShowErrorENS_6ResultE", err_show_log},
-    {"_ZN2nn3err9ShowErrorERKNS0_18ErrorResultVariantE", err_show_log},
+    {"_ZN2nn3err9ShowErrorENS0_9ErrorCodeE", err_show_code},
+    {"_ZN2nn3err9ShowErrorENS_6ResultE", err_show_result},
+    {"_ZN2nn3err9ShowErrorERKNS0_18ErrorResultVariantE", err_show_variant},
     {"_ZN2nn3err40ShowUnacceptableAddOnContentVersionErrorEv", err_show_log},
     {"_ZN2nn3err50ShowUnacceptableAddOnContentForUpgradeVersionErrorEv", err_show_log},
     {"_ZN2nn3err39ShowUnacceptableApplicationVersionErrorEv", err_show_log},
-    {"_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", err_show_log},
-    {"_ZN2nn3err23ShowNetworkServiceErrorENS0_9ErrorCodeE", err_show_log},
+    {"_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", err_show_app},
+    {"_ZN2nn3err23ShowNetworkServiceErrorENS0_9ErrorCodeE", err_show_code},
     {"_ZN2nn3ngc15ProfanityFilterD1Ev", ret_void},
     {"_ZN2nn3ngc15ProfanityFilter10InitializeEPvm", ret_ok},
     {"_ZN2nn3ngc15ProfanityFilter10InitializeEPvmb", ret_ok},
@@ -1790,9 +2081,9 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZN2nn3ngc47CheckProfanityWordsInTextForPlatformRegionChinaEPbPKc", ngc_check_cn},
     {"_ZN2nn3ngc46MaskProfanityWordsInTextForPlatformRegionChinaEPc", ret_ok},
     {"_ZN2nn4pctl10InitializeEv", ret_void},
-    {"_ZN2nn4pctl28IsFreeCommunicationAvailableEv", ret_ok},
-    {"_ZN2nn4pctl32CheckFreeCommunicationPermissionEb", ret_ok},
-    {"_ZN2nn4pctl25TryBeginFreeCommunicationEb", ret_ok},
+    {"_ZN2nn4pctl28IsFreeCommunicationAvailableEv", pctl_free_comm},
+    {"_ZN2nn4pctl32CheckFreeCommunicationPermissionEb", pctl_free_comm},
+    {"_ZN2nn4pctl25TryBeginFreeCommunicationEb", pctl_free_comm},
     {"_ZN2nn4pctl20EndFreeCommunicationEv", ret_void},
     {"_ZN2nn4pctl26GetStereoVisionRestrictionEv", ret_ok},
     {"_ZN2nn4pctl26SetStereoVisionRestrictionEb", ret_void},
@@ -1819,6 +2110,13 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZN2nn4diag13GetSymbolNameEPcmm", diag_get_symbol_name},
     {"_ZN2nn4diag6detail9AbortImplEv", diag_abort_void},
     {"_ZN2nn4diag6detail9AbortImplEPKNS_6ResultE", diag_abort_impl},
+
+    // Native host libc hot-path accelerators
+    {"memcpy", libc_memmove},
+    {"memmove", libc_memmove},
+    {"memset", libc_memset},
+    {"memcmp", libc_memcmp},
+    {"strlen", libc_strlen},
 };
 
 } // namespace
@@ -1840,11 +2138,14 @@ void HorizonServices::register_import(std::string_view name, uint64_t addr) {
     else if (name == "_ZN2nn5codec42GetOpusMultiStreamDecoderStereoStreamCountEPKNS0_26OpusMultiStreamDecoderTypeE") opus.ms_stereo_streams = addr;
     else if (name == "_ZN2nn5codec27ResetOpusMultiStreamDecoderEPNS0_26OpusMultiStreamDecoderTypeE") opus.ms_reset = addr;
     else if (name == "_ZN2nn5codec32DecodeOpusMultiStreamInterleavedEPNS0_26OpusMultiStreamDecoderTypeEPmPiPsmPKvm") opus.ms_decode_interleaved = addr;
+    else if (name == "__errno_location") guest_errno_location = addr;
     else if (name.starts_with("_ZN2nn5codec") || name.starts_with("_ZNK2nn5codec"))
         opus.cpp_aliases.emplace(std::string(name), addr);
 }
 
 GuestFn HorizonServices::override_for(std::string_view name) {
+    if (const auto net = grid0_net_override(name)) return net;
+    if (const auto tls = grid0_tls_override(name)) return tls;
     for (const auto &entry : kOverrides) {
         if (entry.name == name) return entry.fn;
     }

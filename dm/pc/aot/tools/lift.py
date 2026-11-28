@@ -41,7 +41,11 @@ class Module:
         self.img = (out / f"{name}.img").read_bytes()
         self.base = 0  # lifted module-relative; generated code adds the runtime base MB
         self.funcs = json.loads((out / f"{name}.funcs.json").read_text())
-        self.starts = {self.base + f["addr"] for f in self.funcs}
+        self.starts = {
+            self.base + a
+            for f in self.funcs
+            for a in (f["addr"], *f.get("extra_entries", ()))
+        }
         self.direct_starts = self.starts
         self.leaf_returns = set()
         text = next(s for s in self.info["segments"] if s["name"] == "text")
@@ -203,8 +207,14 @@ def reaching_const(mod, insns, preds, i, reg):
     return values.pop() if len(values) == 1 else None
 
 
-def table_bound(insns, i, idx_reg):
-    """Find `cmp idx, #N` guarding the jump (following register copies); returns entry count N+1."""
+def table_bound(mod, insns, i, idx_reg):
+    """Find a bound guarding the jump-table index (following register copies).
+
+    Returns `(count, bitmask)`:
+      - `cmp idx, #N` -> `(N + 1, None)`
+      - `and idx, src, #mask` / `and idx, src, reg_const` / `ubfx` -> `(mask + 1, mask)`
+      - unknown -> `(None, None)`
+    """
     aliases = {idx_reg}
     for j in range(i - 1, max(-1, i - 40), -1):
         ins = insns[j][2]
@@ -212,20 +222,33 @@ def table_bound(insns, i, idx_reg):
             continue
         info = ins.info
         if info.get("op") == "subs" and info.get("rd") == 31 and info.get("rn") in aliases:
-            return info["imm"] + 1
+            return info["imm"] + 1, None
         written = gp_writes(insns[j][1], ins)[0] & aliases
         if not written:
             continue
         # Earlier values of an overwritten register are unrelated to the index, unless the
         # write is a copy whose source carries the same value.
         aliases -= written
-        if info.get("op") == "mov":
+        op = info.get("op")
+        if op == "mov":
             aliases.add(info["rm"])
-        elif info.get("op") == "and_imm" and info["imm"] == 0xFFFFFFFF:
-            aliases.add(info["rn"])  # zero-extension: the 32-bit compare bounds it the same way
+        elif op == "and_imm":
+            if info["imm"] == 0xFFFFFFFF:
+                aliases.add(info["rn"])  # zero-extension: the 32-bit compare bounds it the same way
+            elif 0 < info["imm"] <= 4095:
+                return info["imm"] + 1, info["imm"]
+        elif op == "ubfx":
+            if 0 < info["mask"] <= 4095:
+                return info["mask"] + 1, info["mask"]
+        elif op == "and_reg":
+            m = const_value(mod, insns, j, info["rm"])
+            if m is None:
+                m = const_value(mod, insns, j, info["rn"])
+            if m is not None and 0 < m <= 4095:
+                return m + 1, m
         if not aliases:
-            return None
-    return None
+            return None, None
+    return None, None
 
 
 def resolve_jump_table(mod, insns, i, reg, start, end, tables=None):
@@ -259,26 +282,40 @@ def resolve_jump_table(mod, insns, i, reg, start, end, tables=None):
     if table is None:
         preds = preds or build_preds(insns, start, tables)
         table = reaching_const(mod, insns, preds, k, ld["rn"])
-    count = table_bound(insns, k, ld["rm"])
+    count, bitmask = table_bound(mod, insns, k, ld["rm"])
 
     if base is not None and table is not None:
-        # With a known bound the table is read exactly. Without one, read until an entry leaves
-        # the function: every real entry is valid, so this only ever adds extra (harmless) labels.
-        exact = bool(count) and count <= 4096
-        targets = []
-        for e in range(count if exact else 1024):
-            try:
-                t = (base + (mod.read(table + e * size, size, signed) << shift)) & ((1 << 64) - 1)
-            except struct.error:
-                break
-            if not (start <= t < end) or t & 3:
-                break
-            targets.append(t)
-        else:
-            if exact:
+        if bitmask is not None:
+            # Sparse bitmasked switch tables (e.g. `and w9, w10, #0x13`) only index values where
+            # `(e & ~bitmask) == 0`; LLVM fills unreachable holes with an out-of-function sentinel.
+            targets = []
+            ok = True
+            for e in range(bitmask + 1):
+                if e & ~bitmask:
+                    continue
+                try:
+                    t = (base + (mod.read(table + e * size, size, signed) << shift)) & ((1 << 64) - 1)
+                except struct.error:
+                    ok = False
+                    break
+                if not (start <= t < end) or t & 3:
+                    ok = False
+                    break
+                targets.append(t)
+            if ok and targets:
                 return targets, True
-        if not exact and targets:
-            return targets, True
+        elif count is not None and count <= 4096:
+            targets = []
+            for e in range(count):
+                try:
+                    t = (base + (mod.read(table + e * size, size, signed) << shift)) & ((1 << 64) - 1)
+                except struct.error:
+                    break
+                if not (start <= t < end) or t & 3:
+                    break
+                targets.append(t)
+            else:
+                return targets, True
 
     lo, hi = start, end
     if base is not None and size == 1:
@@ -755,10 +792,16 @@ def main():
             if f["region"] != f["addr"]:
                 continue  # lifted together with the region's first entry
             members = region_members[f["region"]]
-            entries = [mod.base + m["addr"] for m in members]
+            entries = sorted({mod.base + a for m in members for a in (m["addr"], *m.get("extra_entries", ()))})
             code, callees, ok = lift_function(mod, start, sum(m["size"] for m in members), a.asm, stats, entries)
             if ok:
                 clean.extend(m["addr"] for m in members)
+            defs = set(entries)
+        elif f.get("extra_entries"):
+            entries = sorted({start, *(mod.base + e for e in f["extra_entries"])})
+            code, callees, ok = lift_function(mod, start, f["size"], a.asm, stats, entries)
+            if ok:
+                clean.append(f["addr"])
             defs = set(entries)
         else:
             code, callees, ok = lift_function(mod, start, f["size"], a.asm, stats)
@@ -786,7 +829,10 @@ def main():
                 old.unlink()
 
     if not a.stats_only:
-        lifted = sorted(mod.leaf_returns | {mod.base + f["addr"] for f in funcs})
+        lifted = sorted(
+            mod.leaf_returns
+            | {mod.base + a for f in funcs for a in (f["addr"], *f.get("extra_entries", ()))}
+        )
         decls = "".join(f"void {fname(t)}(Ctx* c);\n" for t in lifted if t not in mod.leaf_returns)
         if mod.leaf_returns:
             decls += "static void leaf_return(Ctx*) {}\n"

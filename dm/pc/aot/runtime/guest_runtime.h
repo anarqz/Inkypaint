@@ -4,6 +4,7 @@
 #include "table.h"
 
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +33,7 @@ public:
 
     // Install overrides before executing guest code.
     void register_override(uint64_t address, GuestFn function);
+    bool register_fiber_override(std::string_view name, uint64_t address);
 
     void call(Ctx &context, uint64_t address) const;
     void call_original(Ctx &context, uint64_t address) const;
@@ -53,8 +55,15 @@ private:
     Yield yield_;
     std::vector<Module> modules_;
     std::unordered_map<uint64_t, GuestFn> overrides_;
+    uint64_t dispatch_fiber_address_ = 0;
+    uint64_t finalize_fiber_address_ = 0;
+    bool dispatch_fiber_layout_matches_ = false;
 };
 
 } // namespace pc_aot
 
 void call_original(Ctx *ctx, uint64_t target);
+
+namespace pc_aot {
+void notify_guest_fiber_waiters();
+}

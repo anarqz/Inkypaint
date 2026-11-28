@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -35,6 +36,21 @@ struct CompiledModule {
 #include "run_modules.inc"
 
 namespace {
+std::string read_nacp_title(const std::filesystem::path &nacp_path) {
+    std::ifstream f(nacp_path, std::ios::binary);
+    if (!f) return {};
+    // NACP starts with 16 language entries of 0x300 bytes each (0x200 title + 0x100 publisher).
+    std::array<char, 0x200> buf{};
+    for (int lang = 0; lang < 16; ++lang) {
+        f.seekg(static_cast<std::streamoff>(lang) * 0x300, std::ios::beg);
+        if (!f.read(buf.data(), static_cast<std::streamsize>(buf.size()))) break;
+        size_t len = 0;
+        while (len < buf.size() && buf[len] != '\0') ++len;
+        if (len > 0) return std::string(buf.data(), len);
+    }
+    return {};
+}
+
 uint64_t hex(std::string_view text) {
     if (text.starts_with("0x")) text.remove_prefix(2);
     uint64_t value{};
@@ -264,10 +280,11 @@ int main(int argc, char **argv) {
             } timer_resolution;
 #endif
             if (const auto *romfs = std::getenv("DM_ROMFS")) horizon.romfs.set_image(romfs);
+            const auto *main_module = find_module("main");
             if (argc == 4) {
-                const auto *main_module = find_module("main");
                 horizon.read_profile(argv[3], main_module ? main_module->id : "");
             }
+            pc_aot::init_grid0_account_from_stdin(horizon, main_module ? main_module->id : "");
             if (const auto *mode = std::getenv("DM_OPMODE")) horizon.operation_mode = std::atoi(mode) != 0;
             if (const auto *api = std::getenv("DM_NVN_API")) horizon.set_nvn_api(api);
             pc_aot::AudioSink audio_sink(horizon.audio);
@@ -286,6 +303,23 @@ int main(int argc, char **argv) {
                 if (const auto *async = std::getenv("DM_PC_ASYNC_PIPELINES")) vk_cfg.async_pipelines = std::atoi(async) != 0;
                 if (const auto *win = std::getenv("DM_PC_WINDOW")) vk_cfg.windowed = std::atoi(win) != 0;
                 if (const auto *fps = std::getenv("DM_PC_FPS")) vk_cfg.target_fps = static_cast<uint32_t>(std::max(0, std::atoi(fps)));
+                if (const auto *title = std::getenv("DM_PC_TITLE"); title && *title) {
+                    vk_cfg.window_title = title;
+                } else if (const auto *romfs_env = std::getenv("DM_ROMFS"); romfs_env && *romfs_env) {
+                    const auto extract_dir = std::filesystem::path(romfs_env).parent_path();
+                    if (auto nacp_title = read_nacp_title(extract_dir / "control.nacp"); !nacp_title.empty())
+                        vk_cfg.window_title = std::move(nacp_title);
+                }
+                if (const auto *icon = std::getenv("DM_PC_ICON"); icon && *icon) {
+                    vk_cfg.window_icon_path = icon;
+                } else if (const auto *romfs_env = std::getenv("DM_ROMFS"); romfs_env && *romfs_env) {
+                    const auto extract_dir = std::filesystem::path(romfs_env).parent_path();
+                    std::error_code ec;
+                    if (std::filesystem::exists(extract_dir / "icon.jpg", ec))
+                        vk_cfg.window_icon_path = extract_dir / "icon.jpg";
+                    else if (std::filesystem::exists(extract_dir / "icon.png", ec))
+                        vk_cfg.window_icon_path = extract_dir / "icon.png";
+                }
                 if (prewarm) {
                     const std::string_view count(prewarm);
                     const auto [end, ec] = std::from_chars(count.begin(), count.end(), vk_cfg.prewarm_frames);
@@ -357,6 +391,7 @@ int main(int argc, char **argv) {
                     horizon.audio.orig_upsampler_alloc = addr;
 
                 if (!registered_override_addrs.insert(addr).second) continue;
+                if (runtime.register_fiber_override(step.name, addr)) continue;
 
                 GuestFn service = initialize_service;
                 if (const auto svc = pc_aot::HorizonServices::override_for(step.name)) service = svc;

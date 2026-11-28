@@ -15,6 +15,12 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 namespace pc_aot {
 namespace {
 constexpr uint64_t InvalidAddress = 0xcc01;
@@ -85,19 +91,67 @@ std::optional<std::string> normalize_path(std::string_view rest) {
 
 struct RomFsService::Image {
     std::ifstream file;
+    std::mutex file_mutex;
+    uint64_t size = 0;
+#ifdef _WIN32
+    struct UnmapView {
+        void operator()(const uint8_t *data) const { UnmapViewOfFile(data); }
+    };
+    std::unique_ptr<const uint8_t, UnmapView> mapped;
+#endif
     std::unique_ptr<romfs_img, decltype(&romfs_image_free_index)> index{nullptr, romfs_image_free_index};
     std::unordered_set<std::string> mounts;
     std::unordered_map<uint64_t, uint64_t> files;
     uint64_t next_handle = 0x10;
     const bool trace = std::getenv("DM_FS") != nullptr;
 
-    explicit Image(const std::filesystem::path &path) : file(path, std::ios::binary | std::ios::ate) {
-        const std::streamoff size = file.tellg();
-        if (size >= 0) index.reset(romfs_image_load_index(size, read_at, &file));
+    explicit Image(const std::filesystem::path &path) {
+#ifdef _WIN32
+        // A read-only view uses the OS file cache on demand. Loader threads
+        // can copy separate parts of the image without sharing a file cursor.
+        const HANDLE image = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (image != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER length{};
+            if (GetFileSizeEx(image, &length) && length.QuadPart > 0 && uint64_t(length.QuadPart) <= SIZE_MAX) {
+                if (const HANDLE mapping = CreateFileMappingW(image, nullptr, PAGE_READONLY, 0, 0, nullptr)) {
+                    mapped.reset(static_cast<const uint8_t *>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0)));
+                    CloseHandle(mapping);
+                    if (mapped) size = static_cast<uint64_t>(length.QuadPart);
+                }
+            }
+            CloseHandle(image);
+        }
+#endif
+        if (!size) {
+            file.open(path, std::ios::binary | std::ios::ate);
+            const std::streamoff length = file.tellg();
+            if (length > 0) size = static_cast<uint64_t>(length);
+        }
+        if (size) index.reset(romfs_image_load_index(size, [](void *source, void *buf, size_t count, uint64_t off) {
+            return int(static_cast<Image *>(source)->read(buf, count, off));
+        }, this));
         if (!index) throw std::runtime_error("Invalid or incomplete DMROMFS1 image: " + path.string());
-        std::cerr << "Mounted PC RomFS image (" << std::dec << index->n << " entries)\n";
+        std::cerr << "Mounted PC RomFS image (" << std::dec << index->n << " entries"
+#ifdef _WIN32
+                  << (mapped ? ", mapped reads" : ", stream reads")
+#endif
+                  << ")\n";
         if (index->damaged)
             std::cerr << "[RED] PC RomFS image contains " << index->damaged << " damaged entries\n";
+    }
+
+    bool read(void *buffer, size_t count, uint64_t offset) {
+        if (offset > size || count > size - offset) return false;
+        if (!count) return true;
+#ifdef _WIN32
+        if (mapped) {
+            std::memcpy(buffer, mapped.get() + offset, count);
+            return true;
+        }
+#endif
+        std::lock_guard lock(file_mutex);
+        return read_at(&file, buffer, count, offset);
     }
 
     int64_t find(std::string_view path) const {
@@ -338,7 +392,7 @@ void RomFsService::read_exact(Ctx *context) { read_file(context, true); }
 void RomFsService::read_file(Ctx *context, bool exact) {
     const auto *args = context->x + (exact ? 0 : 1);
     auto &service = from(context);
-    std::lock_guard lock(service.mutex_);
+    std::unique_lock lock(service.mutex_);
 
     if (const auto hf = service.host_files_.find(args[0]); hf != service.host_files_.end()) {
         const auto offset = args[1], requested = args[3];
@@ -371,6 +425,8 @@ void RomFsService::read_file(Ctx *context, bool exact) {
     const auto file = image->files.find(args[0]);
     if (file == image->files.end()) { context->x[0] = InvalidHandle; return; }
     const auto &entry = image->index->e[file->second];
+    // The image and its index stay alive after a guest handle is closed.
+    lock.unlock();
     const auto offset = args[1], requested = args[3];
     if (offset > INT64_MAX) { context->x[0] = FsFailure; return; }
     const uint64_t available = offset < entry.b ? entry.b - offset : 0;
@@ -382,7 +438,7 @@ void RomFsService::read_file(Ctx *context, bool exact) {
         context->x[0] = InvalidAddress;
         return;
     }
-    if (count && !read_at(&image->file, output.data(), count, entry.a + offset)) {
+    if (count && !image->read(output.data(), count, entry.a + offset)) {
         context->x[0] = FsFailure;
         return;
     }

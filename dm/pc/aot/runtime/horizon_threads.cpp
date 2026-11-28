@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "horizon_threads.h"
+#include "guest_runtime.h"
 #include "startup.h"
 
 #include <algorithm>
@@ -16,6 +17,7 @@ constexpr uint32_t InvalidState = 0xfa01;
 constexpr uint32_t InvalidAddress = 0xcc01;
 constexpr uint32_t InvalidEnum = 0xf001;
 constexpr uint32_t TimedOut = 0xea01;
+constexpr uint32_t Cancelled = 0xec01;
 constexpr uint32_t WaitersBit = 0x40000000;
 constexpr uint32_t CurrentThread = 0xffff8000;
 constexpr uint32_t FirstWorker = BootThreadHandle + 1;
@@ -27,7 +29,8 @@ thread_local uint32_t current_handle = BootThreadHandle;
 struct ExitThread {};
 } // namespace
 
-HorizonThreads::HorizonThreads(GuestArena &arena) : arena_(arena) {
+HorizonThreads::HorizonThreads(GuestArena &arena, std::condition_variable *extra_cv)
+    : arena_(arena), extra_cv_(extra_cv) {
     main_.id = BootThreadId;
     next_id_ = BootThreadId + 1;
 }
@@ -40,16 +43,29 @@ void HorizonThreads::stop() {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
-        for (auto &[handle, thread] : workers_)
+        for (auto &[handle, thread] : workers_) {
             thread.context.halt.store(1, std::memory_order_relaxed);
+            if (thread.active_context) thread.active_context->halt.store(1, std::memory_order_relaxed);
+        }
     }
     changed_.notify_all();
+    notify_guest_fiber_waiters();
+    if (extra_cv_) extra_cv_->notify_all();
     for (auto &[handle, thread] : workers_)
         if (thread.host.joinable()) thread.host.join();
 }
 
 void HorizonThreads::attach_main(Ctx &context) {
     main_context_ = &context;
+}
+
+void HorizonThreads::activate_fiber_context(Ctx &context) {
+    std::lock_guard lock(mutex_);
+    if (auto *thread = find(CurrentThread)) {
+        thread->active_context = &context;
+        if (stopping_ || failure_) context.halt.store(1, std::memory_order_relaxed);
+        else context.halt.store(0, std::memory_order_relaxed);
+    }
 }
 
 HorizonThreads::Thread *HorizonThreads::find(uint32_t handle) {
@@ -163,12 +179,20 @@ void HorizonThreads::run(Thread &thread) {
     {
         std::lock_guard lock(mutex_);
         thread.exited = true;
+        thread.active_context = nullptr;
         if (failure && !failure_ && !stopping_) {
             failure_ = failure;
             main_context_->halt.store(1, std::memory_order_relaxed);
+            if (main_.active_context) main_.active_context->halt.store(1, std::memory_order_relaxed);
+            for (auto &[handle, worker] : workers_) {
+                worker.context.halt.store(1, std::memory_order_relaxed);
+                if (worker.active_context) worker.active_context->halt.store(1, std::memory_order_relaxed);
+            }
         }
     }
     changed_.notify_all();
+    if (failure) notify_guest_fiber_waiters();
+    if (extra_cv_) extra_cv_->notify_all();
 }
 
 void HorizonThreads::check_interrupt(Ctx &context) {
@@ -188,33 +212,102 @@ bool HorizonThreads::close(uint32_t handle) {
     return true;
 }
 
+bool HorizonThreads::cancel_sync(uint32_t handle) {
+    {
+        std::lock_guard lock(mutex_);
+        auto *thread = find(handle);
+        if (!thread) return false;
+        thread->sync_canceled = true;
+    }
+    changed_.notify_all();
+    return true;
+}
+
+bool HorizonThreads::has_cancel() {
+    std::lock_guard lock(mutex_);
+    const auto *thread = find(CurrentThread);
+    return thread && thread->sync_canceled;
+}
+
+bool HorizonThreads::consume_cancel() {
+    std::lock_guard lock(mutex_);
+    auto *thread = find(CurrentThread);
+    if (!thread || !thread->sync_canceled) return false;
+    thread->sync_canceled = false;
+    return true;
+}
+
+bool HorizonThreads::is_stopping() {
+    std::lock_guard lock(mutex_);
+    return stopping_ || failure_ != nullptr;
+}
+
+int HorizonThreads::thread_state(uint32_t handle) {
+    std::lock_guard lock(mutex_);
+    const auto *thread = find(handle);
+    if (!thread) return -1;
+    return (thread != &main_ && thread->exited) ? 1 : 0;
+}
+
+uint32_t HorizonThreads::wait_cancelled_only(int64_t timeout_ns) {
+    std::unique_lock lock(mutex_);
+    if (stopping_ && current_handle != BootThreadHandle) throw ExitThread{};
+    if (failure_) std::rethrow_exception(failure_);
+    if (timeout_ns == 0) return TimedOut;
+    auto *self = find(CurrentThread);
+    if (!self) return InvalidHandle;
+    if (self->sync_canceled) {
+        self->sync_canceled = false;
+        return Cancelled;
+    }
+    const auto ready = [&] { return self->sync_canceled || stopping_ || failure_; };
+    if (timeout_ns < 0) changed_.wait(lock, ready);
+    else changed_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), ready);
+    if (stopping_ && current_handle != BootThreadHandle) throw ExitThread{};
+    if (failure_) std::rethrow_exception(failure_);
+    if (self->sync_canceled) {
+        self->sync_canceled = false;
+        return Cancelled;
+    }
+    return TimedOut;
+}
+
 bool HorizonThreads::wait_handle(uint32_t handle, int64_t timeout_ns, uint32_t &result) {
     std::unique_lock lock(mutex_);
-    if (stopping_) throw ExitThread{};
+    if (stopping_ && current_handle != BootThreadHandle) throw ExitThread{};
+    if (failure_) std::rethrow_exception(failure_);
     auto *thread = find(handle);
     if (!thread) return false;
-    if (thread == &main_) {
-        // Main thread never signals exit while running.
-        if (timeout_ns == 0) { result = TimedOut; return true; }
-        if (timeout_ns > 0)
-            changed_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), [this] { return stopping_ || failure_; });
-        else
-            changed_.wait(lock, [this] { return stopping_ || failure_; });
-        if (stopping_) throw ExitThread{};
-        if (failure_) std::rethrow_exception(failure_);
+    if (thread != &main_ && thread->exited) {
+        result = 0;
+        return true;
+    }
+    if (timeout_ns == 0) {
         result = TimedOut;
         return true;
     }
-    const auto done = [&] { return thread->exited || stopping_ || failure_; };
-    if (timeout_ns == 0) {
-        result = thread->exited ? 0 : TimedOut;
+    auto *self = find(CurrentThread);
+    if (self && self->sync_canceled) {
+        self->sync_canceled = false;
+        result = Cancelled;
         return true;
     }
+    const auto done = [&] {
+        return (thread != &main_ && thread->exited)
+            || (self && self->sync_canceled)
+            || stopping_ || failure_;
+    };
     if (timeout_ns < 0) changed_.wait(lock, done);
     else changed_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), done);
-    if (stopping_) throw ExitThread{};
+    if (stopping_ && current_handle != BootThreadHandle) throw ExitThread{};
     if (failure_) std::rethrow_exception(failure_);
-    result = thread->exited ? 0 : TimedOut;
+    if (thread != &main_ && thread->exited) result = 0;
+    else if (self && self->sync_canceled) {
+        self->sync_canceled = false;
+        result = Cancelled;
+    } else {
+        result = TimedOut;
+    }
     return true;
 }
 
@@ -398,7 +491,12 @@ bool HorizonThreads::service(Ctx *context, uint32_t immediate) {
         throw ExitThread{};
     case 0x0b: { // SleepThread
         const auto ns = static_cast<int64_t>(context->x[0]);
-        if (ns > 0) {
+        if (ns > 0 && ns <= 50'000'000LL) {
+            // Short sleeps don't need to sit on the global condition variable (avoids thundering-herd
+            // wakeups when other threads signal unrelated mutexes/condvars during loading).
+            lock.unlock();
+            std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+        } else if (ns > 0) {
             changed_.wait_for(lock, std::chrono::nanoseconds(ns), [this] { return stopping_ || failure_; });
         } else {
             lock.unlock();

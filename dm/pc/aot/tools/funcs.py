@@ -229,6 +229,44 @@ def assign_regions(img, funcs):
             del f["region"]
 
 
+def collect_extra_entries(img, funcs, t0, t1):
+    """Record cross-function branch targets that land inside another function (e.g. IPS code-cave
+    patches that detour out of a function and branch back into its interior or mid-cave).
+
+    Storing them as `extra_entries` on the enclosing function preserves existing chunk boundaries
+    while generating multi-entry switch dispatchers and table entries for every reachable target.
+    """
+    all_starts = [f["addr"] for f in funcs]
+    start_set = set(all_starts)
+    extra_map = {}
+    for f in funcs:
+        lo = f["addr"]
+        hi = lo + f["size"]
+        f_reg = f.get("region")
+        for pc in range(lo, hi, 4):
+            word = struct.unpack_from("<I", img, pc)[0]
+            t, is_call = branch_target(word, pc)
+            if t is None or is_call or not (t0 <= t < t1) or (t & 3):
+                continue
+            if lo <= t < hi or t in start_set:
+                continue
+            idx = bisect.bisect_right(all_starts, t) - 1
+            if idx < 0:
+                continue
+            g = funcs[idx]
+            if not (g["addr"] < t < g["addr"] + g["size"]):
+                continue
+            if f_reg is not None and g.get("region") == f_reg:
+                continue  # already lifted in the same multi-entry region
+            extra_map.setdefault(idx, set()).add(t)
+    total = 0
+    for idx, targets in extra_map.items():
+        funcs[idx]["extra_entries"] = sorted(targets)
+        total += len(targets)
+    if total:
+        print(f"  {total:,} cross-function interior branch entries across {len(extra_map):,} functions")
+
+
 def discover(out, name, img):
     info = json.loads((out / f"{name}.json").read_text())
     text = next(s for s in info["segments"] if s["name"] == "text")
@@ -277,6 +315,7 @@ def discover(out, name, img):
             entry["name"] = names[s]
         funcs.append(entry)
     assign_regions(img, funcs)
+    collect_extra_entries(img, funcs, t0, t1)
 
     covered = sum(f["size"] for f in funcs)
     (out / f"{name}.funcs.json").write_text(json.dumps(funcs))

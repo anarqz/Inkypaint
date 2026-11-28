@@ -275,14 +275,58 @@ class Nso:
         }
 
 
+def apply_grid0_mods(nso: Nso, mods_dir: Path) -> list[str]:
+    import sys
+    tools_dir = Path(__file__).resolve().parents[3] / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    import grid0_ips
+
+    if nso.module_id[:40].upper() != grid0_ips.BUILD_ID or any(c != "0" for c in nso.module_id[40:]):
+        raise ValueError("Grid0+ patches require Splatoon 3 11.3.0")
+    paths = grid0_ips.from_mods(mods_dir)
+    text_seg = nso.segments[0]
+    text_end = text_seg["addr"] + text_seg["size"]
+    img = bytearray(nso.img)
+    changed = set()
+    patch_names: list[str] = []
+    for path in paths:
+        patch_name = path.parent.parent.name
+        patch_count = 0
+        try:
+            for offset, replacement in grid0_ips.records(path.read_bytes()):
+                end = offset + len(replacement)
+                if offset < 0 or end > text_end or offset % 4 or len(replacement) % 4:
+                    raise ValueError(f"invalid code range {offset:#x}..{end:#x}")
+                words = set(range(offset, end, 4))
+                if changed & words:
+                    raise ValueError(f"overlapping Grid0+ code change at {offset:#x}")
+                changed.update(words)
+                img[offset:end] = replacement
+                patch_count += 1
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
+        if patch_count:
+            patch_names.append(patch_name)
+    if not changed:
+        raise ValueError("no Grid0+ code changes found")
+    nso.img = bytes(img)
+    text_seg["data"] = nso.img[text_seg["addr"]:text_end]
+    return patch_names
+
+
 def main():
     parser = argparse.ArgumentParser(description="Unpack local ExeFS NSO modules")
     parser.add_argument("exefs", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--no-elf", action="store_true", help="Skip the ELF copies for disassemblers")
+    parser.add_argument("--grid0-mods", type=Path, default=None, help="Apply Grid0+ IPS patches from mods directory to main")
     args = parser.parse_args()
     exefs, out = args.exefs, args.out
     out.mkdir(parents=True, exist_ok=True)
+    stamp_path = out / "grid0-patches.stamp"
+    if stamp_path.exists():
+        stamp_path.unlink()
 
     # Lay modules out back to back the way rtld does, so cross-module addresses are stable.
     base = 0x8000000
@@ -292,10 +336,17 @@ def main():
         if not path.exists():
             continue
         nso = Nso(path)
+        applied_patches: list[str] = []
+        if name == "main" and args.grid0_mods is not None:
+            applied_patches = apply_grid0_mods(nso, args.grid0_mods)
+            stamp_path.write_text("\n".join(applied_patches) + "\n", encoding="utf-8")
+            print(f"main     applied Grid0+ IPS patches: {', '.join(applied_patches)}")
         (out / f"{name}.img").write_bytes(nso.img)
         if not args.no_elf:
             (out / f"{name}.elf").write_bytes(nso.to_elf())
         info = nso.summary(base)
+        if applied_patches:
+            info["grid0_patches"] = applied_patches
         (out / f"{name}.json").write_text(json.dumps(info, indent=1))
         c = info["counts"]
         text = nso.segments[0]["size"]

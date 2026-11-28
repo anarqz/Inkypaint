@@ -12,6 +12,16 @@ from pathlib import Path
 
 from bootstrap_overrides import HOST_BOOT_IMPORTS, HOST_BOOT_OVERRIDES
 
+# Runtime-only PLT/indirect overrides (do not require re-lifting existing generated C++).
+RUNTIME_FAST_OVERRIDES = (
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "strlen",
+    "poll",
+)
+
 U64 = struct.Struct("<Q")
 MASK = (1 << 64) - 1
 PUBLIC = ("GLOBAL", "WEAK", "GNU_UNIQUE")
@@ -163,7 +173,8 @@ def link(source, output):
                 "".join(f"{step}\t{module}\t{offset:#x}\n" for step, module, offset in plan),
                 encoding="ascii",
             )
-            overrides = [(name, *symbols[name]) for name in HOST_BOOT_OVERRIDES if name in symbols]
+            override_names = list(dict.fromkeys((*HOST_BOOT_OVERRIDES, *RUNTIME_FAST_OVERRIDES)))
+            overrides = [(name, *symbols[name]) for name in override_names if name in symbols]
             (stage / "startup-overrides.tsv").write_text(
                 "".join(f"{name}\t{module}\t{offset:#x}\n" for name, module, offset in overrides),
                 encoding="ascii",
