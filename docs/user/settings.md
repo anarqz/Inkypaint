@@ -26,9 +26,12 @@ Settings show a group for each section ([GUI launcher](gui.md)).
 
 `Game.ini`: help rewritten at startup, most settings hot-reload. `--key=value` overrides one run.
 Restart for `docked` (`Auto` follows the host's power while the game runs, and `hotkey_tv_mode` and the game's menu's
-**TV mode** change the mode for the run), `fullscreen`, `language`, `resolution`,
+**TV mode** change the mode for the run), `fullscreen`, `language`, `resolution`, `lod_scale`, `anti_aliasing`,
+`lens_flares`, `shadow_map_scale`, `shadow_cascades`, `field_env_effects`, `tv_resolution`,
+`emulated_tv_resolution`, `vulkan_video`,
 `anisotropy`, `memory_gb`, `memory_fit_mode`, `heap_max_mb`, `thread_stack_mb`, `map_limit_mb`, `map_limit_files`,
-`airplane_mode`, `ldn`, `room`, `pipeline_threads`, `pipeline_libraries`, `prepare_shaders`, `compress_shader_cache`,
+`airplane_mode`, `ldn`, `room`, `pipeline_threads`, `pipeline_libraries`, `pipeline_optimize`, `pipeline_warm`,
+`prepare_shaders`, `compress_shader_cache`,
 `compress_prepared_shaders`, `jit_threads`, `vertex_input_dynamic_state`, `astc_mode`, every `vk_ext_*`, and
 the `[Debug]` settings other than `log`, `auto_stub_ipc` and `diag`.
 `scarletnx --settings` prints each setting the launcher's Settings offer, one a line: its section, key, default,
@@ -63,6 +66,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `showcase_corner` | `br` | The corner `showcase` draws in: `tl` top left, `tr` top right, `bl` bottom left, `br` bottom right |
 | `stats` | `0` | `1` draws the frames a second, the last frame's time, the processor and memory the game takes, the share of the time the GPU's graphics queue was busy and its busy time a frame over the last second, from Vulkan timestamps, the video memory the game uses of the driver's budget for it, from `VK_EXT_memory_budget` (`?` where the system or the device does not tell), and a graph of its last 120 frames' times (guides at 60 and 30 FPS, a frame slower than 30 FPS in red) in a corner over the game. Under the graph, while they apply: that the capture key (`hotkey_capture`) takes a RenderDoc capture (`renderdoc`), the captures written and the last one's file, and the debugger tracing the game (its name on Linux, Android and FreeBSD, `?` on Windows and macOS). F12 or the game's menu turns it on and off |
 | `stats_corner` | `tl` | The corner `stats` draws in, as `showcase_corner`'s; in showcase's own corner it goes beside showcase's box, toward the middle |
+| `emulated_tv_resolution` | `1` | Raiders only: the picture its engine renders its window and its UI at, in place of the 4K one it builds for a TV. `0` is 3840x2160, `1` is 1920x1080, `2` is 1280x720, `3` is 854x480. The runtime patches the engine's resolution table when the game starts |
 | `adapt_aspect` | `1` | Expand the world to the window's aspect ratio, with the UI centered in a 16:9 area |
 | `aspect_ratio` | `0` | 0 = follow the window; a positive width/height ratio overrides it (2.333333 for 21:9) |
 | `hdr_upload_sanitize` | `1` | Clear NaN and infinity components from guest float texture uploads before HDR processing |
@@ -82,6 +86,12 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
 | `depth_of_field` | `1` | Keep the game's focus blur, or disable it in the engine's environment settings |
 | `vignette` | `1` | Keep the engine's vignette, or disable its vignette pass |
 | `fog` | `1` | Keep the engine's depth and height fog, or disable both |
+| `lod_scale` | `1` | `1` keeps the game's model detail distances. A lower value makes each model take its far detail earlier, which lowers the vertex cost of a frame |
+| `anti_aliasing` | `1` | Keep the game's shader anti-aliasing, or make its pass take the plain variant |
+| `lens_flares` | `1` | Keep the game's lens flares, or turn both of their passes off in the engine's environment settings |
+| `shadow_map_scale` | `1` | `1` keeps the engine's shadow map size. A lower value scales it down, which lowers the cost of the shadow passes |
+| `shadow_cascades` | `0` | The most shadow cascades the engine draws. `0` keeps what the game asks. Fewer lower the cost of shadows |
+| `field_env_effects` | `1` | Keep the field's environment effects, or turn their passes off in the engine's environment settings |
 | `shadows` | `1` | `0` skips shadow maps |
 | `vsync` | `1` | Images are shown only on the display's refresh, so nothing tears. `0` doesn't wait for it: the newest image is shown on the next refresh where the display can do that, else at once (which may tear). A display that can do neither waits for the refresh as `1` does. A 3DS game takes it too (`--vsync=0`), its window saying at start which it got |
 | `frame_pacing` | `1` | With VSync and `fps_limit=game`: `0` paces the game's frames by a timer; `1` also has the next frame wait until the one before is on the display (`VK_KHR_present_wait` or `VK_GOOGLE_display_timing`), so frames don't queue for it; `2` also holds each frame of a game that asks for two refreshes or more a frame until its refresh, where the display can say when (`VK_EXT_present_timing` or `VK_GOOGLE_display_timing`). Where the display can't do one, the one before it |
@@ -213,6 +223,8 @@ The settings, each with its extension and, where one took it in, the Vulkan vers
 | `pipeline_threads` | `0` | Threads that make the GPU's new pipelines while the game goes on, and those of earlier runs before it starts with `prepare_shaders=2`. `0` uses all the computer's threads but two, two to twelve. `1` to `32` is that many. Past the first two they run at the system's low priority (nice +10 on Linux and Android, the utility QoS class on macOS and iOS, below normal on Windows, the idle class where FreeBSD allows it), so more make a first run's new pipelines sooner and the game's own threads still go first |
 | `async_pipelines` | `1` | `1` skips what a new shader draws while its pipeline is made, where the game would otherwise pause until it is ready. The game no longer stops where a new shader first appears, and the things that shader draws show up a few frames later. It is on by default because Metal took up to 0.6 s to compile one of a game's larger programs. `0` waits for every pipeline |
 | `pipeline_libraries` | `1` | `1` makes a new pipeline from parts of its shaders that compile once, where the GPU has graphics pipeline libraries, and makes an optimized one in the background. A new state of a known shader then costs a link of a few milliseconds, not a compile. `0` compiles each pipeline whole |
+| `pipeline_optimize` | `1` | `1` optimizes a pipeline that was linked from libraries in the background. `0` keeps the fast link and skips the second compile, at some drawing speed |
+| `pipeline_warm` | `1` | `1` compiles the large shipped shaders into the driver's cache before a draw asks for them. `2` compiles every shipped program's parts, a long first compile that later runs take from the cache. `0` compiles only what draws and an earlier session's cache need |
 | `prepare_shaders` | `2` | Prepares the shaders the game ships in its files and executables ahead of time, so the game's draws needn't make them and it stutters less. They are prepared again after ScarletNX, the GPU or its driver is updated. `0` (Off) makes each shader only when the game first draws with it. `1` (While playing) prepares them in the background, and the game uses them once all are ready. `2` (Before starting) prepares them behind a loading screen in the launcher theme's look, which also waits for the shader cache of earlier sessions, so an opening movie doesn't stutter. A key that types, an arrow or the keypad, a gamepad button other than Home, or a tap starts the game at once, and the rest is prepared while it runs. Esc twice quits (on Android, back opens the menu, whose Exit quits). F2 or a gamepad's Home opens the menu, and F11 or Alt+Enter switches fullscreen, without starting the game. The screen shows only when the wait passes a quarter second, its words are in English, and a timed run (`--seconds`) starts its clock after it |
 | `compress_shader_cache` | `1` | `1` packs the shaders and pipelines saved from earlier sessions (`shader_cache/<id>.<driver>.vkshaders`) with zstd, about 70 shaders at a time: about a quarter of the space, a few milliseconds more to read when the game starts, and up to 7 ms on the thread that made the last of each 70 new shaders. `0` saves them as they are made. What is packed already is read either way |
 | `compress_prepared_shaders` | `1` | `1` packs each shader `prepare_shaders` makes (`shader_cache/<id>.<driver>.vkshipped`) with zstd on its own: about a quarter of the space, about 50 microseconds more for each as it is prepared, and 15 the first time a draw uses it. `0` saves them as they are made. What is packed already is read either way |
@@ -243,6 +255,7 @@ The settings, each with its extension and, where one took it in, the Vulkan vers
 | `mouselook_sensitivity` | `100` | How far the native mouse camera turns horizontally, in percent: 100 = 0.06 degrees a count |
 | `mouselook_vertical_sensitivity` | `100` | The native mouse camera's vertical turn, in percent of the horizontal one |
 | `mouselook_screen_space` | `0` | 1 = the native mouse camera moves the same distance on screen on both axes at any tilt: the vertical turn is scaled by the cosine of the pitch. 0 = equal degrees on both axes |
+| `input_rate` | `100` | The rate the mouse and keyboard are collected at, in samples a second, between the display's passes. A higher rate lowers the mouse's latency, at a small CPU cost |
 | `mouse_sensitivity` | `100` | How far the mouse turns the aim, in percent: 100 = 0.06 degrees of the controller's turn per count |
 | `mouse_sensitivity_y` | `100` | The vertical aim's sensitivity, in percent of the horizontal one |
 | `mouse_invert_y` | `0` | 1 = moving the mouse up aims down |

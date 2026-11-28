@@ -27,18 +27,20 @@ description: "Build the ScarletNX runtime and recompile games correctly. Avoid t
    `Set-ExecutionPolicy -Scope Process Bypass` first. Then `. scripts\env.ps1` puts the toolchain on PATH in that
    window.
 
-   **Incremental builds.** Keep `build/default` and build it again after an edit. The configure runs one time:
+   **Incremental builds.** Keep `build/default` and build it again after an edit. The configure runs once:
    ```
-   nix develop --command cmake -S . -B build/default \
+   pkg=$(nix build .#scarletnx --no-link --print-out-paths)
+   rpath=$(nix develop --command objdump -p "$pkg/bin/scarletnx" | awk '/RUNPATH/{print $2}')
+   nix develop --command cmake --preset default \
        -DSNX_RECOMPILED_DIR="$HOME/.local/share/inkypaint/data/recompiled" \
-       -DCMAKE_BUILD_RPATH="$(objdump -p /nix/store/wz9lpakbnxyi8vpmg41pii5pi2v29npp-scarletnx-0.3.0/bin/scarletnx | awk '/RUNPATH/{print $2}')"
+       -DCMAKE_BUILD_RPATH="$rpath"
    nix develop --command cmake --build build/default --target scarletnx --parallel "$(nproc)"
    ```
    The build after an edit compiles only the changed files and links, about 4 s here. It also deploys, because
    `SNX_RECOMPILED_DIR` points at the games. The RPATH makes the local binary find libX11, libwayland, ALSA and
-   Vulkan. Without it, SDL prints `No available video device`. The nix store path in the command is the package
-   that `nix build .#scarletnx` made and it stays valid. A nix build starts a new build directory in the store
-   each time, so use it only for a release, not for each edit.
+   Vulkan. Without it, SDL prints `No available video device`. The command asks the build for the package, so it
+   finds the new one after an update. A nix build starts a new build directory in the store each time, so use it
+   only for a release, not for each edit.
 
    **Clean.** To discard the incremental objects, run `rm -rf build/default` and the configure above again. To
    keep the configure and discard the objects only, run

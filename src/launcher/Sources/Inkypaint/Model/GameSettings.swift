@@ -77,6 +77,16 @@ enum SettingsCatalog {
             SettingDef(key: "language", section: "Display", title: "Game language", detail: "",
                        kind: .choice(languages.enumerated().map { (String($0.offset), $0.element) }),
                        defaultValue: "1", nextLaunch: true),
+            SettingDef(key: "stats", section: "Display", title: "Show stats",
+                       detail: "Frames a second, frame times, and the processor, memory and GPU load, in a corner of "
+                           + "the game. F12 switches it while you play.", kind: .toggle, defaultValue: "0"),
+            SettingDef(key: "stats_corner", section: "Display", title: "Stats corner", detail: "",
+                       kind: .choice([("tl", "Top left"), ("tr", "Top right"), ("bl", "Bottom left"),
+                                      ("br", "Bottom right")]), defaultValue: "tl"),
+            SettingDef(key: "tv_resolution", section: "Display", title: "TV mode picture",
+                       detail: "The picture the game is told the TV shows in TV mode. A Switch game is told 1920×1080.",
+                       kind: .choice([("0", "1920×1080"), ("1", "Follow the display"), ("2", "3840×2160")]),
+                       defaultValue: "1", nextLaunch: true),
         ]),
         SettingGroup(title: "Graphics", symbol: "paintbrush.pointed", settings: [
             // renderer and vulkan_driver in one picker (GameSettings.rendererChoice): Vulkan through a driver, or Metal
@@ -107,6 +117,12 @@ enum SettingsCatalog {
                        kind: .toggle, defaultValue: "0", nextLaunch: true),
             SettingDef(key: "vsync", section: "Graphics", title: "VSync", detail: "Waits for the display: no tearing.",
                        kind: .toggle, defaultValue: "1"),
+            SettingDef(key: "frame_pacing", section: "Performance", title: "Frame pacing",
+                       detail: "With VSync on: the game's next frame can also wait until the frame before is on the "
+                           + "display, so frames don't queue for it. A display whose refresh is no whole fraction of "
+                           + "the game's frame is never waited for.",
+                       kind: .choice([("0", "Timer"), ("1", "Display (recommended)"), ("2", "Display and hold")]),
+                       defaultValue: "1"),
             SettingDef(key: "anisotropy", section: "Graphics", title: "Texture filtering",
                        detail: "Sharper textures at a glancing angle.",
                        kind: .choice([("0", "As the game asks"), ("1", "Off"), ("2", "2×"), ("4", "4×"), ("8", "8×"), ("16", "16×")]),
@@ -117,6 +133,29 @@ enum SettingsCatalog {
             SettingDef(key: "depth_of_field", section: "Graphics", title: "Depth of field", detail: "The game's focus blur.", kind: .toggle, defaultValue: "1", nextLaunch: true),
             SettingDef(key: "vignette", section: "Graphics", title: "Vignette", detail: "The game's vignette pass.", kind: .toggle, defaultValue: "1", nextLaunch: true),
             SettingDef(key: "fog", section: "Graphics", title: "Fog", detail: "Depth and height fog.", kind: .toggle, defaultValue: "1", nextLaunch: true),
+            SettingDef(key: "lod_scale", section: "Graphics", title: "Model detail",
+                       detail: "Lower values make the game switch models to their simpler detail earlier, which lowers "
+                           + "the vertex cost of a frame.",
+                       kind: .choice([("1", "Game"), ("0.6", "Reduced"), ("0.35", "Low"), ("0.2", "Lowest")]),
+                       defaultValue: "1", nextLaunch: true),
+            SettingDef(key: "anti_aliasing", section: "Graphics", title: "Anti-aliasing",
+                       detail: "The game's own shader anti-aliasing pass. Off takes the plain variant.",
+                       kind: .toggle, defaultValue: "1", nextLaunch: true),
+            SettingDef(key: "lens_flares", section: "Graphics", title: "Lens flares",
+                       detail: "The game's lens flare passes. Off turns both off in the engine.",
+                       kind: .toggle, defaultValue: "1", nextLaunch: true),
+            SettingDef(key: "shadow_map_scale", section: "Graphics", title: "Shadow map scale",
+                       detail: "The engine's shadow map size. Lower values scale it down, which lowers the cost of "
+                           + "the shadow passes.",
+                       kind: .choice([("1", "Game"), ("0.5", "Half"), ("0.25", "Quarter")]),
+                       defaultValue: "1", nextLaunch: true),
+            SettingDef(key: "shadow_cascades", section: "Graphics", title: "Shadow cascades",
+                       detail: "The most shadow cascades the engine draws. Fewer lower the cost of shadows.",
+                       kind: .choice([("0", "Game"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")]),
+                       defaultValue: "0", nextLaunch: true),
+            SettingDef(key: "field_env_effects", section: "Graphics", title: "Environment effects",
+                       detail: "The field's environment effects. Off turns their passes off in the engine.",
+                       kind: .toggle, defaultValue: "1", nextLaunch: true),
             SettingDef(key: "dynamic_resolution", section: "Graphics", title: "Dynamic resolution",
                        detail: "Adjust scene quality to completed GPU work. Resolution is the maximum scale.", kind: .toggle, defaultValue: "0", nextLaunch: true),
             SettingDef(key: "dynamic_resolution_min", section: "Graphics", title: "Minimum render scale",
@@ -131,6 +170,9 @@ enum SettingsCatalog {
             SettingDef(key: "presentation_filter", section: "Graphics", title: "Window scaling filter",
                        detail: "Resizing the final image. The game upscales the scene separately.",
                        kind: .choice([("1", "Linear"), ("0", "Nearest")]), defaultValue: "1"),
+            SettingDef(key: "vulkan_video", section: "Graphics", title: "Vulkan Video decode",
+                       detail: "H.264 movies decode on the GPU where the driver has Vulkan Video. Experimental.",
+                       kind: .toggle, defaultValue: "0", nextLaunch: true),
         ]),
         SettingGroup(title: "Controls", symbol: "gamecontroller", settings: [
             SettingDef(key: "keyboard_mouse_enabled", section: "Keyboard and mouse", title: "Keyboard and mouse input",
@@ -140,14 +182,14 @@ enum SettingsCatalog {
                            + "needed. Turn it off to use the regular mouse aim below, which works like motion controls.",
                        kind: .toggle, defaultValue: "0"),
             SettingDef(key: "mouselook_sensitivity", section: "Keyboard and mouse", title: "Camera sensitivity",
-                       detail: "How far the experimental mouse camera turns left and right.",
+                       detail: "How far the experimental mouse camera turns horizontally.",
                        kind: .choice([("25", "25%"), ("50", "50%"), ("75", "75%"), ("100", "100%"),
                                       ("125", "125%"), ("150", "150%"), ("200", "200%"), ("300", "300%"),
                                       ("400", "400%"), ("600", "600%"), ("800", "800%"), ("1000", "1000%")]),
                        defaultValue: "100"),
             SettingDef(key: "mouselook_vertical_sensitivity", section: "Keyboard and mouse",
                        title: "Camera vertical sensitivity",
-                       detail: "The up and down turn of the experimental mouse camera, compared to left and right.",
+                       detail: "The up and down turn of the experimental mouse camera, compared to the horizontal one.",
                        kind: .choice([("50", "50%"), ("75", "75%"), ("100", "Same"), ("125", "125%"),
                                       ("150", "150%"), ("200", "200%")]),
                        defaultValue: "100"),
@@ -156,6 +198,11 @@ enum SettingsCatalog {
                        detail: "The experimental mouse camera moves the same distance on screen on both axes. When "
                            + "you look up or down, the vertical turn slows so it matches the horizontal one.",
                        kind: .toggle, defaultValue: "0"),
+            SettingDef(key: "input_rate", section: "Keyboard and mouse", title: "Input rate",
+                       detail: "How often the mouse and keyboard are collected between the display's passes. A higher "
+                           + "rate lowers the mouse's latency, at a small CPU cost.",
+                       kind: .choice([("60", "60 Hz"), ("100", "100 Hz"), ("125", "125 Hz"),
+                                      ("144", "144 Hz"), ("240", "240 Hz")]), defaultValue: "100"),
             SettingDef(key: "gamepad_menu_layout", section: "Controllers", title: "Xbox/PlayStation layout in menus",
                        detail: "Bottom button confirms in menus and activates visible A-button interaction prompts. Gameplay restores its own layout when the prompt disappears. Prompts keep Nintendo labels.", kind: .toggle, defaultValue: "0"),
         ]),
@@ -166,6 +213,15 @@ enum SettingsCatalog {
                        detail: "How strongly your controller vibrates when the game asks. Off turns it off.",
                        kind: .choice([("0", "Off"), ("40", "Light"), ("70", "Medium"), ("100", "Full")]),
                        defaultValue: "100"),
+            SettingDef(key: "gamepad_swap_ab", section: "Controllers", title: "Swap A and B",
+                       detail: "A and B trade places in play, for Xbox and PlayStation layouts.",
+                       kind: .toggle, defaultValue: "0"),
+            SettingDef(key: "gamepad_background", section: "Controllers", title: "Background input",
+                       detail: "The controllers still play the game while its window is not focused.",
+                       kind: .toggle, defaultValue: "0"),
+            SettingDef(key: "gamepad_joycon_pair", section: "Controllers", title: "Pair Joy-Cons",
+                       detail: "A left and right Joy-Con play together. Restart the game after changing this.",
+                       kind: .choice([("0", "Separate"), ("1", "Together")]), defaultValue: "1"),
             SettingDef(key: "gamepad_map", section: "Controllers", title: "Controller buttons",
                        detail: "Gameplay mappings. The optional menu layout swaps A/B and X/Y in menus.", kind: .controllerMap, defaultValue: ""),
         ]),
@@ -224,6 +280,10 @@ enum SettingsCatalog {
             SettingDef(key: "pipeline_libraries", section: "Performance", title: "Pipeline libraries",
                        detail: "Links the parts of a pipeline that compile once. Off makes each pipeline compile its shaders whole.",
                        kind: .toggle, defaultValue: "1", nextLaunch: true),
+            SettingDef(key: "pipeline_optimize", section: "Performance", title: "Pipeline optimization",
+                       detail: "A pipeline linked from libraries is optimized in the background, for faster GPU "
+                           + "drawing. Off keeps the fast link and skips the second compile, at some drawing speed.",
+                       kind: .toggle, defaultValue: "1", nextLaunch: true),
             SettingDef(key: "quick_pipelines", section: "Performance", title: "Quick first draws",
                        detail: "Compiles a quick pipeline for a new draw and replaces it with an optimized one in the background. Needs Pipeline libraries off.",
                        kind: .toggle, defaultValue: "0", nextLaunch: true),
@@ -231,9 +291,19 @@ enum SettingsCatalog {
                        detail: "Made before the game starts for no stutter, or while it plays to start sooner.",
                        kind: .choice([("2", "Before starting"), ("1", "While playing"), ("0", "Off")]),
                        defaultValue: "2", nextLaunch: true),
+            SettingDef(key: "pipeline_warm", section: "Performance", title: "Pipeline warming",
+                       detail: "Shaders found during preparation are compiled into the driver's cache before a draw "
+                           + "asks for them. All parts is a long first compile that later runs take from the cache.",
+                       kind: .choice([("0", "Off"), ("1", "Large parts only"), ("2", "All parts")]),
+                       defaultValue: "1", nextLaunch: true),
             SettingDef(key: "startup_pipeline_seed", section: "Performance", title: "Startup shader seed",
                        detail: "Uses the prepared pipeline seed in the game's data folder when no shader cache exists yet. Works with Shaders of earlier runs set to Before starting.",
                        kind: .toggle, defaultValue: "1", nextLaunch: true),
+            SettingDef(key: "memory_gb", section: "Performance", title: "Memory",
+                       detail: "The memory the game sees. A game that runs out on the console's amount needs more.",
+                       kind: .choice([("0", "Console's (3.2 GB)"), ("6", "6 GB (4.8 GB)"), ("8", "8 GB (6.8 GB)"),
+                                      ("10", "10 GB (8 GB)"), ("12", "12 GB (experimental)")]),
+                       defaultValue: "0", nextLaunch: true),
             SettingDef(key: "precise_float", section: "Performance", title: "Shader math",
                        detail: "Fast lets Metal optimize the game's shaders. Exact rounds as the Switch does.",
                        kind: .choice([("2", "Fast (recommended)"), ("1", "Exact"), ("0", "Fast everywhere")]),
@@ -283,10 +353,12 @@ final class GameSettings {
         file = IniFile.load(url)
     }
 
-    /// The graphics options that act through Splatoon 3's own hooks (inkypaint_graphics.c, inkypaint_framerate.c) do
-    /// nothing in Raiders. Every other setting is the runtime's, for any game
+    /// The graphics options that act through the 0100 executable's own hooks alone (its LOD bind and vignette
+    /// binder have no twin in Raiders, and the framerate hooks drive smooth motion and dynamic resolution
+    /// there) do nothing in Raiders, so its page doesn't list them. Every other setting is the runtime's or
+    /// works through both executables' hooks, for any game
     static let splatoonOnly: Set<String> = [
-        "adapt_aspect", "bloom", "depth_of_field", "vignette", "fog", "smooth_motion",
+        "adapt_aspect", "vignette", "smooth_motion", "lod_scale",
         "dynamic_resolution", "dynamic_resolution_min", "dynamic_resolution_fps",
     ]
     func appliesToGame(_ key: String) -> Bool { !isRaiders || !Self.splatoonOnly.contains(key) }

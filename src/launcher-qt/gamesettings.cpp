@@ -59,7 +59,7 @@ const QVariantList& catalog() {
                             option("br", "Bottom right")}),
                    setting("tv_resolution", "Display", "TV mode picture",
                            "The picture the game is told the TV shows in TV mode. A Switch game is told 1920×1080.",
-                           "choice", "1", false,
+                           "choice", "1", true,
                            {option("0", "1920×1080"), option("1", "Follow the display"), option("2", "3840×2160")})}),
             group("Graphics", "graphics",
                   {setting("resolution", "Graphics", "Resolution", "Scale the 3D scene, keeping the interface at its normal resolution. 1× follows the game. Above 1× the game gets more graphics memory and uses at least 6 GB of memory.",
@@ -245,12 +245,12 @@ const QVariantList& catalog() {
                            {option("0", "Timer"), option("1", "Display (recommended)"), option("2", "Display and hold")}),
                    setting("memory_gb", "Performance", "Memory",
                            "The memory the game sees. A game that runs out on the console's amount needs more.",
-                           "choice", "0", false,
+                           "choice", "0", true,
                            {option("0", "Console's (3.2 GB)"), option("6", "6 GB (4.8 GB)"), option("8", "8 GB (6.8 GB)"),
                             option("10", "10 GB (8 GB)"), option("12", "12 GB (experimental)")}),
                    setting("vulkan_video", "Graphics", "Vulkan Video decode",
                            "H.264 movies decode on the GPU where the driver has Vulkan Video. Experimental.",
-                           "toggle", "0", false)}),
+                           "toggle", "0", true)}),
         };
     }();
     return groups;
