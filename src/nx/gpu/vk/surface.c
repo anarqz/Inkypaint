@@ -259,17 +259,6 @@ static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 
     s->is_rt = is_rt;
     s->msaa = (u8)msaa;
     if (is_rt) g_rt_made++;
-    if (is_rt && g_settings.stats && w >= 1024 && h >= 576) {
-        static struct { u32 w, h, f; } seen[64];
-        static u32 nseen;
-        u32 i;
-        for (i = 0; i < nseen; i++)
-            if (seen[i].w == w && seen[i].h == h && seen[i].f == (u32)f.vk) break;
-        if (i == nseen && nseen < 64) {
-            seen[nseen].w = w, seen[nseen].h = h, seen[nseen].f = (u32)f.vk, ++nseen;
-            WARN("diag rt: %llums %ux%u format %d scaled %dx%d\n", (unsigned long long)(plat_ns() / 1000000ull), w, h, (int)f.vk, s->sw, s->sh);
-        }
-    }
     if (is_rt) s->layer_size = bl ? bl_size(guest_w(s) * f.bpp, guest_h(s), bh) : (u64)pitch * guest_h(s);
     s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageUsageFlags usage =
@@ -288,9 +277,8 @@ static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 
         (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
         VkImageCreateFlags storage_flags =
             storage_format != f.vk ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0;
-        VkImageFormatProperties image_props;
         if (vk_image_format_properties(f.vk, VK_IMAGE_TYPE_2D, usage | VK_IMAGE_USAGE_STORAGE_BIT, storage_flags,
-                                       &image_props)) {
+                                       NULL)) {
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
             flags |= storage_flags;
             s->storage_capable = 1;

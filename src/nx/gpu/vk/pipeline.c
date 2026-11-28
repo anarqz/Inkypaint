@@ -2935,7 +2935,8 @@ static int ship_make(const u8* code, u64 h, int stage, u32 len, u64 qh, u32 len_
     if (spv) at = pf_shader_into(&g_pf.ship, &s, 0, spv, nw, NULL, 0, NULL);
     /* warming takes a program's part into the driver's cache before a draw asks for it. Value 2 takes every shipped
        program's part, not only a large one's: a long first compile that later runs take from the cache */
-    if (translated && (g_settings.pipeline_speculative_warming > 1 || nw >= SHIP_WARM_WORDS))
+    if (translated && g_settings.pipeline_speculative_warming &&
+        (g_settings.pipeline_speculative_warming > 1 || nw >= SHIP_WARM_WORDS))
         ship_warm(stage, s.indexed, spv, nw);
     free(spv);
     free(s.cbr.r);
@@ -3100,7 +3101,8 @@ void vk_pipeline_prepare(RendererPrepare* p) {
     p->warm_made = (u32)__atomic_load_n(&g_plib.warm_made, __ATOMIC_RELAXED);
     p->warm_hit = (u32)__atomic_load_n(&g_plib.warm_hit, __ATOMIC_RELAXED);
     p->loaded = loaded;
-    p->done = loaded && __atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE) && p->pipes_made >= p->pipes;
+    p->done = loaded && __atomic_load_n(&g_pf.ship_ready, __ATOMIC_ACQUIRE) && p->pipes_made >= p->pipes &&
+              p->warm_made >= p->warm;
     pm_lock(&g_pf.note_lock);
     p->notes = g_pf.nnote < RENDERER_NOTES ? (int)g_pf.nnote : RENDERER_NOTES;
     for (int i = 0; i < p->notes; i++) /* oldest first */

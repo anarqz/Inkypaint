@@ -129,8 +129,7 @@ static void capture_image_drop(Surf* image, int defer) {
 }
 static int capture_image_make(Surf* image, const Surf* target, VkFormat format, u32 bytes, VkImageUsageFlags usage) {
     VkImageFormatProperties properties;
-    if (vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-                                                 usage, 0, &properties) != VK_SUCCESS ||
+    if (!vk_image_format_properties(format, VK_IMAGE_TYPE_2D, usage, 0, &properties) ||
         !(properties.sampleCounts & vk_surf_samples(target)) || target->sw > properties.maxExtent.width ||
         target->sh > properties.maxExtent.height || target->layers > properties.maxArrayLayers)
         return 0;
@@ -184,8 +183,8 @@ Surf* vk_capture_mixed_target(VkCapture* capture, u32 index) {
 
 static VkFormat mixed_validity_format(const Surf* shape, VkImageUsageFlags usage) {
     if (!g_capture.validity_r8_checked) {
-        g_capture.validity_r8_supported = vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, VK_FORMAT_R8_UNORM,
-            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &g_capture.validity_r8) == VK_SUCCESS;
+        g_capture.validity_r8_supported = vk_image_format_properties(VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D, usage, 0,
+                                                                     &g_capture.validity_r8);
         g_capture.validity_r8_checked = 1;
     }
     return vk_capture_validity_format(g_capture.validity_r8_supported ? &g_capture.validity_r8 : NULL,

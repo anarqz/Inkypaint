@@ -29,7 +29,8 @@ static int has_features(VkFormat f, VkFormatFeatureFlags2 need) {
 }
 
 /* the device's answers about its formats never change, and the questions repeat while surfaces and textures are
-   made: the answer of a format is kept, so a burst of creations asks the driver once */
+   made: the answer of a format is kept, so a burst of creations asks the driver once. The GPU thread alone calls
+   this, so the cache needs no lock. N covers every core format; an extended one past it is asked each time */
 const VkFormatProperties* vk_format_properties(VkFormat f) {
     enum { N = 256 };
     static VkFormatProperties known[N];
@@ -65,7 +66,7 @@ int vk_image_format_properties(VkFormat f, VkImageType type, VkImageUsageFlags u
             if (kept[i].ok && out) *out = kept[i].props;
             return kept[i].ok;
         }
-    VkImageFormatProperties p;
+    VkImageFormatProperties p = {0};
     int ok = vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, f, type, VK_IMAGE_TILING_OPTIMAL, usage, flags, &p) ==
              VK_SUCCESS;
     if (n < (int)(sizeof kept / sizeof kept[0])) kept[n++] = (struct Answer){f, type, usage, flags, ok, p};

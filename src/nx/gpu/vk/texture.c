@@ -1338,16 +1338,11 @@ void vk_tex_note_writeback(Surf* t) {
 }
 
 static int format_samples(VkFormat f) {
-    static VkFormat ok[64], bad[64];
-    static int nok, nbad;
-    for (int i = 0; i < nok; i++)
-        if (ok[i] == f) return 1;
+    static VkFormat bad[64];
+    static int nbad;
     for (int i = 0; i < nbad; i++)
         if (bad[i] == f) return 0;
-    VkFormatProperties p;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
-    int r = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-    if (r && nok < 64) ok[nok++] = f;
+    int r = (vk_format_properties(f)->optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
     if (!r && nbad < 64) {
         bad[nbad++] = f;
         WARN("vulkan: the GPU can't sample format %d (textures in it aren't drawn)\n", (int)f);

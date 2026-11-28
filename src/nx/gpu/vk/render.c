@@ -1230,9 +1230,7 @@ static int vertex_format_ok(VkFormat f) {
         if (ok[i] == f) return 1;
     for (int i = 0; i < nbad; i++)
         if (bad[i] == f) return 0;
-    VkFormatProperties p;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
-    int r = (p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
+    int r = (vk_format_properties(f)->bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
     if (r && nok < 64) ok[nok++] = f;
     if (!r && nbad < 64) {
         bad[nbad++] = f;
