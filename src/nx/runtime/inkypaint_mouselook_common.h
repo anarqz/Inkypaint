@@ -10,18 +10,12 @@
 #define INKYPAINT_MOUSELOOK_COMMON_H
 #include "nx/runtime/inkypaint_hooks.h"
 
-#define BASE_DEG    0.06f /* degrees per count at 100%, as kbm.c's motion aim */
-#define PI_F        3.14159265358979f
-#define YAW_SIGN    (-1.0f)
-/* mouselook_vertical_sensitivity scales the vertical turn. At 100 it matches the horizontal turn, so both
-   axes turn the same angle for the same count. */
 #define PITCH_LIMIT 80.0f /* mouselook_up and mouselook_down set the two ends, in degrees */
-#define SENTINEL_PITCH (-90.0f) /* what the camera holds as its pitch while it ignores the attitude */
 
 typedef struct MouselookCam {
     /* The camera object's field offsets: the pitch it holds in degrees while it reads the attitude, the
        link to the controller's sensor block (sensor_off on the camera, sensor_link on the link), and the
-       view vector. hold_off names a sensor-side tilt parameter the wrapper holds at zero through the
+       view vector. hold_off names a camera-side tilt parameter the wrapper holds at zero through the
        sentinel and once at engage, and angle_off the angle the game chases with it, for the trace: both 0
        when the game has no such path. */
     uint32_t pitch_off, sensor_off, sensor_link, view_off, hold_off, angle_off;

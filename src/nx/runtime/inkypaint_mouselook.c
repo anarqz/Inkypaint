@@ -47,8 +47,9 @@ void inkypaint_mouselook_init(void) {
     /* The setting is not read yet here (the keyboard and mouse table is applied after startup), so the hook goes in
        on this executable and kbm_look_take is asked each frame: off, the wrapper only runs the original */
     if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_TITLE_ID) return;
+    static const uint32_t words[4] = {0xd104c3ff, 0x6d093bef, 0x6d0a33ed, 0x6d0b2beb};
     g_camera.address = 0xa8fbe20;
-    memcpy(g_camera.words, ((const uint32_t[4]){0xd104c3ff, 0x6d093bef, 0x6d0a33ed, 0x6d0b2beb}), 16);
+    memcpy(g_camera.words, words, sizeof words);
     g_camera.wrapper = camera_update;
     g_camera.name = "camera";
     if (!inkypaint_hook_install(&g_camera)) return;

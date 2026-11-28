@@ -157,7 +157,8 @@ setting Emulated TV resolution
     startup
     words 4K|1080p|720p|480p
     help The picture one game's engine renders its window and its UI at, in place of the 4K one it builds for a
-    help TV: 0 = 3840x2160, 1 = 1920x1080, 2 = 1280x720, 3 = 854x480. The engine reads it at its start
+    help TV: 0 = 3840x2160, 1 = 1920x1080, 2 = 1280x720, 3 = 854x480. Raiders only: the runtime patches the
+    help engine's resolution table when the game starts
 setting Fullscreen
     key fullscreen
     int 0 1
@@ -1369,13 +1370,13 @@ setting Mouselook trace
     help the camera
 setting Mouselook limit up
     key mouselook_up
-    float 0 90
+    float 0 80
     default 0
     startup
     help The highest pitch native_mouse_camera turns the camera to, in degrees, from 1. 0 = the hook's own limit
 setting Mouselook limit down
     key mouselook_down
-    float -90 0
+    float -80 0
     default 0
     startup
     help The lowest pitch native_mouse_camera turns the camera to, in degrees, to -1. 0 = the hook's own limit

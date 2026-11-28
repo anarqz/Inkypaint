@@ -43,8 +43,9 @@ static void camera_update(CPU* c, uint64_t entry) {
 void inkypaint_mouselook_raiders_init(void) {
     if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_RAIDERS_TITLE_ID) return;
     /* The addresses and words below are the product.100 build's. */
+    static const uint32_t words[4] = {0xd503237f, 0xd10603ff, 0x6d0e3bef, 0x6d0f33ed};
     g_raiders_camera.address = 0xa47f220;
-    memcpy(g_raiders_camera.words, ((const uint32_t[4]){0xd503237f, 0xd10603ff, 0x6d0e3bef, 0x6d0f33ed}), 16);
+    memcpy(g_raiders_camera.words, words, sizeof words);
     g_raiders_camera.wrapper = camera_update;
     g_raiders_camera.name = "raiders camera";
     if (!inkypaint_hook_install(&g_raiders_camera)) return;

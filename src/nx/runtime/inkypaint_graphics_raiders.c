@@ -66,7 +66,8 @@ static void present_size_patch(void) {
         gw32(table + i * 8, picked[pick][0]);
         gw32(table + i * 8 + 4, picked[pick][1]);
     }
-    mem_set_state(page, 0x1000, MS_CODE, PERM_R);
+    if (mem_set_state(page, 0x1000, MS_CODE, PERM_R))
+        WARN("hooks: the resolution table's page did not return to read-only\n");
     LOG("hooks: the game's picture is %ux%u\n", picked[pick][0], picked[pick][1]);
 }
 static void put_byte(u64 a, u8 v) {
@@ -93,24 +94,19 @@ static void aa_draw(CPU* c, u64 entry) {
    the first with those effects turned off. */
 static void bloom_or_dof(CPU* c, u64 entry) {
     int off = entry == g_rbloom.address ? !g_settings.bloom : !g_settings.depth_of_field;
-    if (off && c->x[2]) gw32(c->x[2], 0);
-    (entry == g_rbloom.address ? g_rbloom : g_rdof).original(c, entry);
+    inkypaint_env_set(c, entry, off, &g_rbloom, &g_rdof);
 }
 static void shadows_off(CPU* c, u64 entry) {
-    if (!g_settings.shadows && c->x[2]) gw32(c->x[2], 0);
-    (entry == g_rshadow.address ? g_rshadow : g_rshadow_pp).original(c, entry);
+    inkypaint_env_set(c, entry, !g_settings.shadows, &g_rshadow, &g_rshadow_pp);
 }
 static void fog_off(CPU* c, u64 entry) {
-    if (!g_settings.fog && c->x[2]) gw32(c->x[2], 0);
-    (entry == g_rzfog.address ? g_rzfog : g_ryfog).original(c, entry);
+    inkypaint_env_set(c, entry, !g_settings.fog, &g_rzfog, &g_ryfog);
 }
 static void flares_off(CPU* c, u64 entry) {
-    if (!g_settings.lens_flares && c->x[2]) gw32(c->x[2], 0);
-    (entry == g_rflare_small.address ? g_rflare_small : g_rflare_large).original(c, entry);
+    inkypaint_env_set(c, entry, !g_settings.lens_flares, &g_rflare_small, &g_rflare_large);
 }
 static void envfx_off(CPU* c, u64 entry) {
-    if (!g_settings.environment_effects && c->x[2]) gw32(c->x[2], 0);
-    g_renvfx.original(c, entry);
+    inkypaint_env_set(c, entry, !g_settings.environment_effects, &g_renvfx, NULL);
 }
 /* DynamicShadowMapSize: two u32s at the value's address, each rounded up to a multiple of 8 by the
    original and checked against 2048. */
@@ -133,13 +129,15 @@ void inkypaint_graphics_raiders_init(void) {
     if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_RAIDERS_TITLE_ID) return;
     /* The addresses and words below are the product.100 build's. */
     present_size_patch();
+    static const u32 apply_words[4] = {0xd503237f, 0xd10143ff, 0xa9017bfd, 0xa9025ff8};
+    static const u32 aa_words[4] = {0xd503237f, 0xd10503ff, 0xa90e7bfd, 0xa90f6ffc};
     g_rapply.address = 0xb50ac60;
-    memcpy(g_rapply.words, ((const u32[4]){0xd503237f, 0xd10143ff, 0xa9017bfd, 0xa9025ff8}), 16);
+    memcpy(g_rapply.words, apply_words, sizeof apply_words);
     g_rapply.wrapper = present_size_apply;
     g_rapply.name = "present size apply";
     inkypaint_hook_install(&g_rapply);
     g_aa.address = 0xb43d2a0;
-    memcpy(g_aa.words, ((const u32[4]){0xd503237f, 0xd10503ff, 0xa90e7bfd, 0xa90f6ffc}), 16);
+    memcpy(g_aa.words, aa_words, sizeof aa_words);
     g_aa.wrapper = aa_draw;
     g_aa.name = "anti-aliasing pass";
     inkypaint_hook_install(&g_aa);
@@ -156,6 +154,8 @@ void inkypaint_graphics_raiders_init(void) {
         {0x91ef3e0, {0xf946b028, 0xb4000268, 0xb9400049, 0x11001d29}, shadow_map_set, "shadow map size"},
         {0x91ef460, {0xf946b028, 0xb4000188, 0xb9400049, 0xb943890a}, cascades_set, "shadow cascades"}
     };
+    /* A hook that does not match is said and not installed, so its wrapper never answers. Each wrapper
+       selects its original by entry, so a skipped hook leaves no wrapper to call a null original */
     EngineHook* hook[] = {&g_rbloom,        &g_rdof,         &g_rshadow,     &g_rshadow_pp,
                           &g_rzfog,         &g_ryfog,        &g_rflare_small, &g_rflare_large,
                           &g_renvfx,        &g_rshadow_map,  &g_rcascades};

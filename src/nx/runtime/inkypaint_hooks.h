@@ -24,6 +24,8 @@ int inkypaint_hook_install(EngineHook* h);
 /* A guest float at an address. */
 float inkypaint_read_f32(uint64_t address);
 void inkypaint_write_f32(uint64_t address, float value);
-/* Installs the engine hooks of the game that runs. Each game's hook file gates itself by title. */
-void inkypaint_engine_init(void);
+/* The environment setters share one body: zero the value the setter at entry points at in x2 when off, then
+   run the record's original. a and b are the two records that share a wrapper, entry telling them apart, and
+   b is NULL for a wrapper that serves one record. */
+void inkypaint_env_set(CPU* c, uint64_t entry, int off, EngineHook* a, EngineHook* b);
 #endif

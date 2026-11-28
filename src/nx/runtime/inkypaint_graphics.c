@@ -83,6 +83,7 @@ static void quality(CPU* c, u64 entry) {
             int off = effect == 1 ? !g_settings.bloom : effect == 2 ? !g_settings.depth_of_field :
                       effect < 5 ? !g_settings.shadows : effect == 5 ? !g_settings.vignette : !g_settings.fog;
             if (!off) continue;
+            if (!g_graphics.hook[effect].original) continue;
             CPU call = *c;
             call.x[31] -= 16;
             call.x[1] = scene;
@@ -173,8 +174,7 @@ static void aa_to_string(CPU* c, u64 entry) {
    on a thunk sees each value the game applies, defaults included. Each takes the scene in x1 and the value's
    address in x2. The two lens-flare records share one wrapper: entry tells them apart. */
 static void flares_set(CPU* c, u64 entry) {
-    if (!g_settings.lens_flares && c->x[2]) gw32(c->x[2], 0);
-    (entry == g_flares_small.address ? g_flares_small : g_flares_large).original(c, entry);
+    inkypaint_env_set(c, entry, !g_settings.lens_flares, &g_flares_small, &g_flares_large);
 }
 /* DynamicShadowMapSize: two int32s at the value's address, width and height, which the original rounds up to
    a multiple of 8. */
@@ -195,8 +195,7 @@ static void cascades_set(CPU* c, u64 entry) {
 }
 /* FieldEnvEffectEnable: one byte. The holder lives at a global ([[0xe058360]]), so the setter reads no scene. */
 static void envfx_set(CPU* c, u64 entry) {
-    if (!g_settings.environment_effects && c->x[2]) gw32(c->x[2], 0);
-    g_envfx.original(c, entry);
+    inkypaint_env_set(c, entry, !g_settings.environment_effects, &g_envfx, NULL);
 }
 void inkypaint_graphics_init(void) {
     if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_TITLE_ID) return;
@@ -234,7 +233,7 @@ void inkypaint_graphics_init(void) {
         {0x9286100, {0xf0026e88, 0x912c4108, 0xf9400100, 0xb4000060}, "height fog"}
     };
     for (unsigned i = 0; i < 8; i++)
-        if (sites[i].address < g_code_lo || sites[i].address + 0x20 >= g_code_hi ||
+        if (sites[i].address < g_code_lo || sites[i].address >= g_code_hi || g_code_hi - sites[i].address < 16 ||
             gr32(sites[i].address) != sites[i].words[0] || gr32(sites[i].address + 4) != sites[i].words[1] ||
             gr32(sites[i].address + 8) != sites[i].words[2] || gr32(sites[i].address + 12) != sites[i].words[3]) {
             WARN("graphics: quality hook %s does not match this executable\n", sites[i].name);

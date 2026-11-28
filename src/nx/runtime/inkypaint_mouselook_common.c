@@ -7,6 +7,11 @@
 #include "nx/memory/mem.h"
 #include <math.h>
 
+#define BASE_DEG       0.06f /* degrees per count at 100%, as kbm.c's motion aim */
+#define PI_F           3.14159265358979f
+#define YAW_SIGN       (-1.0f)
+#define SENTINEL_PITCH (-90.0f) /* what the camera holds as its pitch while it ignores the attitude */
+
 /* The controller's attitude block on the sensor: the wrapper owns the +0x10/+0x1c entries, and the game
    reads its pitch from them (-57.29578 * atan2 of the two). */
 #define ATTITUDE 0x3f50
@@ -27,26 +32,11 @@ void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineH
     float dx, dy, view_turn = 0.0f;
     int hold, trace = g_settings.mouselook_trace;
     /* While the camera holds its sentinel pitch it ignores the attitude (a screen being entered, an init):
-       keep the matrix level every pass, or the camera takes the stale pitch of the last screen when it
-       engages again, and the mouse's pitch starts from level, as a controller held at rest does */
-    hold = camera && fabsf(inkypaint_read_f32(camera + m->pitch_off) - SENTINEL_PITCH) < 0.01f &&
-           fabsf(m->pitch_deg - SENTINEL_PITCH) > 1.0f;
+       the matrix stays level, and the mouse's pitch starts again from level, as a controller held at rest
+       does. Otherwise the stale pitch of the last screen is what the camera jumps to when it engages */
+    hold = camera && fabsf(inkypaint_read_f32(camera + m->pitch_off) - SENTINEL_PITCH) < 0.01f;
     sensor = camera ? gr64(camera + m->sensor_off) : 0;
     if (sensor) sensor = gr64(sensor + m->sensor_link);
-    if (hold) {
-        m->pitch_deg = 0;
-        if (sensor) {
-            inkypaint_write_f32(sensor + ATTITUDE + 0x10, 0.0f);
-            inkypaint_write_f32(sensor + ATTITUDE + 0x1c, 1.0f);
-        }
-        /* a sensor-side tilt parameter the game's rendered pitch chases: hold it at rest, or the stale
-           value of the last screen drives the chase into the sky when the camera engages */
-        if (m->hold_off) inkypaint_write_f32(camera + m->hold_off, 0.0f);
-    } else if (m->was_hold && m->hold_off) {
-        /* the camera engages: hold the tilt once more, so the chase it runs this pass starts from rest */
-        inkypaint_write_f32(camera + m->hold_off, 0.0f);
-    }
-    m->was_hold = hold;
     if (kbm_look_take(&dx, &dy) && camera) {
         float scale = BASE_DEG * (float)g_settings.camera_sensitivity / 100.0f;
         float sy = (float)g_settings.camera_vertical_sensitivity / 100.0f;
@@ -65,18 +55,38 @@ void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineH
             inkypaint_write_f32(sensor + ATTITUDE + 0x1c, cosf(rad));
         }
     }
+    if (hold) {
+        /* after the mouse's turn, so a turn that arrives during the transition is consumed and the matrix
+           the camera engages with is level */
+        m->pitch_deg = 0;
+        if (sensor) {
+            inkypaint_write_f32(sensor + ATTITUDE + 0x10, 0.0f);
+            inkypaint_write_f32(sensor + ATTITUDE + 0x1c, 1.0f);
+        }
+        /* a camera-side tilt parameter the game's rendered pitch chases: hold it at rest, or the stale
+           value of the last screen drives the chase into the sky when the camera engages */
+        if (m->hold_off) inkypaint_write_f32(camera + m->hold_off, 0.0f);
+    } else if (m->was_hold && m->hold_off) {
+        /* the camera engages: hold the tilt once more, so the chase it runs this pass starts from rest */
+        inkypaint_write_f32(camera + m->hold_off, 0.0f);
+    }
+    m->was_hold = hold;
     hook->original(c, entry);
     if (view_turn != 0.0f) turn_view(m, camera, view_turn);
     /* mouselook_trace=1: the pitch we set, what the camera holds after its update, the tilt parameter and
        the angle the game chases with it when the game has them, and the view, about every third of a second */
-    if (trace && camera && ++m->trace_n % 20 == 0) {
-        LOG("mouselook: ours %.1f | pitch %.1f | dx %.1f | dy %.1f | tilt %.3f | angle %.1f | view %.3f %.3f "
-            "%.3f\n",
-            m->pitch_deg, inkypaint_read_f32(camera + m->pitch_off), m->trace_dx, m->trace_dy,
-            m->hold_off ? inkypaint_read_f32(camera + m->hold_off) : 0.0f,
-            m->angle_off ? inkypaint_read_f32(camera + m->angle_off) : 0.0f,
-            inkypaint_read_f32(camera + m->view_off), inkypaint_read_f32(camera + m->view_off + 4),
-            inkypaint_read_f32(camera + m->view_off + 8));
+    if (trace) {
+        if (camera && ++m->trace_n % 20 == 0) {
+            LOG("mouselook: ours %.1f | pitch %.1f | dx %.1f | dy %.1f | tilt %.3f | angle %.1f | view %.3f "
+                "%.3f %.3f\n",
+                m->pitch_deg, inkypaint_read_f32(camera + m->pitch_off), m->trace_dx, m->trace_dy,
+                m->hold_off ? inkypaint_read_f32(camera + m->hold_off) : 0.0f,
+                m->angle_off ? inkypaint_read_f32(camera + m->angle_off) : 0.0f,
+                inkypaint_read_f32(camera + m->view_off), inkypaint_read_f32(camera + m->view_off + 4),
+                inkypaint_read_f32(camera + m->view_off + 8));
+            m->trace_dx = m->trace_dy = 0;
+        }
+    } else {
         m->trace_dx = m->trace_dy = 0;
     }
 }
