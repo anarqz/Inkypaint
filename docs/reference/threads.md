@@ -4,6 +4,21 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 
 ## Thread creation and cores
 
+### PC RomFS loading threads read the image independently
+
+- **Symptom:** asset loading remains slow on Windows while the game continues to present frames.
+- **Cause:** the PC RomFS service held its shared filesystem mutex across each seek and read in one stream. Parallel loader jobs queued behind every disk read and kept other filesystem operations waiting.
+- **Fix:** Windows maps the read-only RomFS image through the host file cache. The service resolves each handle under the filesystem mutex and releases it before reading immutable image data. The stream fallback uses its own cursor lock. The mount log reports whether Windows used mapped or stream reads.
+- **Found on:** [Splatoon 3 on Windows](../../HANDOFF.md#qt-launcher-and-grid0-boot). End-to-end load times are pending gameplay verification.
+
+### AOT fiber switches preserve the native continuation
+
+- **Symptom:** Windows reports `0xc0000005` in the lifted SDK's `SwitchToFiber` during boot, shortly after the first Vulkan presents.
+- **Symptom:** A thread-local fiber implementation then reported `Cannot resume a guest fiber without its original host stack` when another worker resumed the fiber.
+- **Cause:** `DispatchFiberContext` saves the old AArch64 stack and restores the next fiber's stack and link register. A lifted return used the previous native C++ continuation. Keeping that native stack in a worker-local table preserved the continuation only while the fiber stayed on that worker.
+- **Fix:** verify the SDK's register-frame implementation by its code fingerprint. Save the guest frame and suspend the corresponding Windows fiber. A scheduler publishes the native continuation after switching away from its stack. Any worker can then claim that continuation, restore the guest frame, and supply the current thread's TLS and interruption state. The worker's root stack stays on its own OS thread. Finalizing a suspended guest fiber releases its native stack.
+- **Found on:** [Splatoon 3 on Windows](../../HANDOFF.md#qt-launcher-and-grid0-boot). Gameplay verification is pending.
+
 ### Publishing a new thread's scheduler fields
 
 - **Symptom:** TSan reports `thread_main` writing `host_work` while `thr_runnable` reads it during a same-core yield (`t_notify_sched`, issue #411).

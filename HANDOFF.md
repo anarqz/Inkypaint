@@ -2,11 +2,30 @@
 
 Updated November 27, 2026.
 
-The Windows x86-64 AOT runner boots Splatoon 3 11.3.0 (title ID
+The Windows x86-64 AOT runner has booted Splatoon 3 11.3.0 (title ID
 `0100C2500FC20000`) and reaches character creation and tutorial gameplay. It runs the
 game through the nxnative Horizon and NVN runtime with a Vulkan renderer. The goal
 is to replace ScarletNX in Inkypaint once rendering, frame pacing, and audio hold
 up in gameplay. The current test GPU is an Intel Arc A750.
+
+## Qt launcher and GRID0 boot
+
+The Qt launcher now starts the Windows runner with GRID0+ account and network
+configuration. The November 27 launcher logs show account setup, a successful
+Vulkan pipeline-cache load, and at least ten presents before the process exits.
+Windows recorded both recent crashes at RVA `0x2248d2bb`, which resolves to
+`sdk+0x143a50` (`SwitchToFiber`). See [AOT fiber switches preserve the native
+continuation](docs/reference/threads.md#aot-fiber-switches-preserve-the-native-continuation).
+The follow-up launch at 21:30 reached the fiber override and stopped when a
+worker resumed another worker's suspended fiber. The runtime now shares those
+continuations across workers, and the next launcher run reached gameplay.
+
+That run confirms GRID0+ account setup in the log,
+and the prepared work folder contains BCAT deliveries for all four regions.
+The launcher now records the refresh result, and the runner logs guest network
+availability, BCAT region completion, and game requests for cached files. The
+in-game news remains unverified. Windows now reads the immutable RomFS image
+without holding the filesystem lock across each asset read.
 
 ## Workspace
 

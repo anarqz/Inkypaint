@@ -27,6 +27,27 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - A sampled depth attachment that the draw leaves unchanged uses a read-only layout with `STORE_OP_NONE` when supported. An ordinary attachment store can write the image even when the draw disables depth and stencil writes. Particle vertex shaders in the Splatoon 3 tutorial sample the active depth image before rasterization, so the depth transition covers vertex shader reads as well as fragment shader reads and depth tests. Drivers without the no-store operation use the existing snapshot for sampled 2D depth attachments.
 - **Found on:** Splatoon 3's Vulkan tutorial uses sampled color and depth attachments during its geometry and effects passes.
 
+### Unused vertex distances exceed the Vulkan interface limit
+
+- **Symptom:** Vulkan reports `VUID-RuntimeSpirv-maxCombinedClipAndCullDistances-00710` for an NVN vertex shader on a device that supports eight combined distances.
+- **Cause:** the translated per-vertex block declares eight clip distances and one cull distance even when the shader uses neither. Vulkan checks the declared interface sizes.
+- **Fix:** at shader-module creation, remove the unused trailing cull-distance member from the translated block. Preserve all eight clip distances and keep the original interface for modules that declare the cull-distance capability.
+- **Check:** the Windows `vulkan-nvn-engine` test loads a Splatoon 3 shader fixture with the same interface. On the Arc A750, the Vulkan validation error appeared before the fix. The shader produces the expected output with the error gone after trimming.
+
+### Deferred uniform updates keep Vulkan buffer write order
+
+- **Symptom:** a draw can read a later uniform value, or overlapping updates can publish the wrong final value. Synchronization validation reports a write-after-write hazard in `vkCmdUpdateBuffer`.
+- **Cause:** the Vulkan replay stages uniform snapshots while drawing and publishes the inline updates to the original GPU buffers together. It ordered later readers after the batch. Earlier buffer users and overlapping writes inside the batch had no dependency.
+- **Fix:** order the first transfer after earlier buffer users. Track the resolved Vulkan buffer ranges in the batch and order transfers when their writes overlap. Non-overlapping writes and staging snapshots retain the deferred path.
+- **Check:** `vulkan-nvn-engine` draws with the Splatoon 3 vertex shader fixture, then records two inline updates to the same transform word. The expected pixels stay intact and the write-after-write hazard reported by Vulkan synchronization validation is gone.
+
+### Intel Vulkan graphics pipeline library fast-linking corruption
+
+- **Symptom:** shadowed or curved surfaces on Intel Arc GPUs show neon green/teal/blue chromatic blobs and jet-black patches in HDR (`B10G11R11_UFLOAT`) passes while monolithic pipelines render cleanly.
+- **Cause:** Intel's Windows Vulkan driver (observed on Arc A750 `101.9175`) advertises `graphicsPipelineLibraryFastLinking`, but fast-linked `VK_EXT_graphics_pipeline_library` VS/FS libraries miscompile opaque PBR shader interfaces/uniforms, producing negative HDR RGB values that clamp per channel to zero. In addition, skipping asynchronous draws for square/layered/depth-only targets `>= 480x270` can drop one-shot lighting bakes on a cold pipeline cache.
+- **Fix:** disable `VK_EXT_graphics_pipeline_library` on Intel GPUs (`vendorID == 0x8086`, overridable via `DM_PC_FORCE_PIPELINE_LIBRARIES=1`), relying on monolithic pipelines with EDS1/2/3, `VkPipelineCache`, and async workers. Restrict `can_skip_async` to single-layer widescreen color render targets (`width > height`, `>= 640x360`) so one-shot square/cubemap/depth bakes always complete synchronously on cold caches.
+- **Check:** isolated Splatoon 3 Vulkan tutorial captures through frame 7000 on Intel Arc A750 (including cold-cache default settings) render with zero chromatic blobs or black patches and full scene brightness.
+
 ### Pitch-linear color targets written back before a Vulkan fence
 
 - **Symptom:** characters are too dark in shadow even though direct lighting draws correctly.

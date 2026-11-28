@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the inkypaint contributors
+#include "preparer.h"
+#include "grid0patches.h"
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QThread>
+#include <QUrl>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
+
+static QString localPath(const QString& file) {
+    QUrl u(file);
+    return u.isLocalFile() ? u.toLocalFile() : file;
+}
+
+void GameSources::take(const QString& file) {
+    const QString path = localPath(file);
+    const QFileInfo f(path);
+    const QString name = f.fileName().toLower();
+    if (f.isDir()) {
+        scan(path);
+        return;
+    }
+    if (name == "prod.keys") prodKeys_ = path;
+    else if (name == "title.keys") titleKeys_ = path;
+    else if (f.suffix().toLower() == "nsp" || f.suffix().toLower() == "xci") {
+        if (name.contains(Game::updateID.toLower()) || name.contains("[upd]")) update_ = path;
+        else if (name.contains(Game::titleID.toLower()) || name.contains("[base]")) base_ = path;
+    } else return;
+    emit changed();
+}
+
+void GameSources::scan(const QString& folder) {
+    QDir dir(localPath(folder));
+    for (const QFileInfo& f : dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (f.isDir()) {
+            for (const QFileInfo& g : QDir(f.filePath()).entryInfoList(QDir::Files)) take(g.filePath());
+        } else {
+            take(f.filePath());
+        }
+    }
+}
+
+void GameSources::setSlot(const QString& slot, const QString& file) {
+    const QString path = localPath(file);
+    if (slot == "base") base_ = path;
+    else if (slot == "update") update_ = path;
+    else if (slot == "prodKeys") prodKeys_ = path;
+    else if (slot == "titleKeys") titleKeys_ = path;
+    emit changed();
+}
+
+Preparer::Preparer(QObject* parent) : QObject(parent) {}
+
+QString Preparer::started() const { return started_.isValid() ? started_.toString("HH:mm") : QString(); }
+
+int Preparer::jobs() {
+    const int threads = qMax(2, QThread::idealThreadCount());
+#ifdef Q_OS_WIN
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    if (GlobalMemoryStatusEx(&m)) {
+        const qint64 gb = qint64(m.ullTotalPhys >> 30);
+        if (gb <= 8) return qMin(4, threads);
+        return int(qBound<qint64>(qint64(2), (gb - 2) / 2, qint64(threads)));
+    }
+#endif
+    return qMin(8, threads);
+}
+
+void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly, bool applyGrid0Mods) {
+    if (running()) return;
+    if (!Bundled::isComplete()) {
+        fail("Bundled build toolchain is incomplete (missing: " + Bundled::missingDescription() + ").");
+        return;
+    }
+    cancelled_ = false;
+    log_.clear();
+    emit logChanged();
+    started_ = QDateTime::currentDateTime();
+    fraction_ = 0.02;
+    paths_ = paths;
+    QDir().mkpath(paths_.workDir());
+
+    QStringList args;
+    args << Bundled::prepareScript()
+         << "--work-dir" << paths_.workDir()
+         << "--jobs" << QString::number(jobs())
+         << "--progress" << "json";
+
+    if (!Bundled::toolchainRoot().isEmpty()) args << "--toolchain-dir" << Bundled::toolchainRoot();
+    if (!Bundled::nxExtract().isEmpty()) args << "--nx-extract" << Bundled::nxExtract();
+    if (!Bundled::dmshXlate().isEmpty()) args << "--dmsh-xlate" << Bundled::dmshXlate();
+
+    if (recompileOnly || paths_.isExtracted()) {
+        args << "--recompile-only";
+        if (paths_.isPrepared()) args << "--skip-shaders";
+        phase_ = "recompiling";
+        detail_ = "Recompiling x86-64 AOT + Vulkan build";
+    } else if (!paths_.sourceFolder.isEmpty()) {
+        args << "--decrypted" << paths_.sourceFolder;
+        phase_ = "extracting";
+        detail_ = "Preparing from decrypted folder";
+    } else if (sources && sources->complete()) {
+        args << "--base" << sources->base_
+             << "--update" << sources->update_
+             << "--keys" << sources->prodKeys_;
+        phase_ = "extracting";
+        detail_ = "Extracting NSP packages";
+    } else {
+        fail("Choose the base game NSP, update 11.3.0 NSP, and prod.keys (or an already-prepared folder) first.");
+        return;
+    }
+
+    if (applyGrid0Mods && Grid0Patches::installed(paths_)) {
+        args << "--grid0-mods" << paths_.modsDir();
+    }
+
+    emit changed();
+
+    process_ = new QProcess(this);
+    process_->setProgram(Bundled::python());
+    process_->setArguments(args);
+    process_->setProcessEnvironment(Bundled::environment(false));
+    process_->setProcessChannelMode(QProcess::MergedChannels);
+    append("> " + QFileInfo(Bundled::python()).fileName() + " " + args.join(' '));
+
+    connect(process_, &QProcess::readyReadStandardOutput, this, [this] { consume(process_->readAllStandardOutput()); });
+    connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart) fail("The bundled compiler toolchain couldn't start: " + process_->errorString());
+    });
+    connect(process_, &QProcess::finished, this, [this](int status, QProcess::ExitStatus how) {
+        consume(process_->readAllStandardOutput());
+        if (!partial_.trimmed().isEmpty()) {
+            logDirty_ = false;
+            parse(partial_);
+            if (logDirty_) {
+                logDirty_ = false;
+                emit logChanged();
+            }
+        }
+        partial_.clear();
+        process_->deleteLater();
+        process_ = nullptr;
+        if (cancelled_) {
+            fail("Stopped. Preparing again picks up where it stopped.");
+            return;
+        }
+        if (status != 0 || how != QProcess::NormalExit) {
+            if (phase_ != "failed") {
+                QString last;
+                for (int i = log_.size() - 1; i >= 0 && last.isEmpty(); --i)
+                    if (log_[i].contains("error", Qt::CaseInsensitive) || log_[i].contains("failed", Qt::CaseInsensitive))
+                        last = log_[i];
+                fail(last.isEmpty() ? QString("Preparation exited with status %1.").arg(status) : last);
+            }
+            return;
+        }
+        if (paths_.isPrepared()) {
+            fraction_ = 1.0;
+            phase_ = "done";
+            detail_ = "Ready to play";
+            emit changed();
+            emit finished();
+        } else {
+            fail("Preparation finished without producing a playable build. Check Details.");
+        }
+    });
+    process_->start();
+}
+
+void Preparer::cancel() {
+    cancelled_ = true;
+    if (process_) process_->kill();
+}
+
+void Preparer::reset() {
+    if (running()) return;
+    phase_ = "idle";
+    fraction_ = 0.0;
+    failure_.clear();
+    emit changed();
+}
+
+void Preparer::fail(const QString& why) {
+    phase_ = "failed";
+    failure_ = why;
+    emit changed();
+    emit finished();
+}
+
+void Preparer::consume(const QByteArray& bytes) {
+    static const QRegularExpression kLineSplit(QStringLiteral("[\r\n]"));
+    partial_ += QString::fromUtf8(bytes);
+    QStringList rows = partial_.split(kLineSplit);
+    partial_ = rows.takeLast();
+    logDirty_ = false;
+    for (const QString& row : rows)
+        if (!row.trimmed().isEmpty()) parse(row);
+    if (logDirty_) {
+        logDirty_ = false;
+        emit logChanged();
+    }
+}
+
+void Preparer::parse(const QString& row) {
+    const QString t = row.trimmed();
+    if (t.startsWith('{') && t.endsWith('}')) {
+        const QJsonDocument doc = QJsonDocument::fromJson(t.toUtf8());
+        if (doc.isObject()) {
+            const QJsonObject o = doc.object();
+            const QString ev = o.value("ev").toString();
+            if (ev == "stage") {
+                const QString name = o.value("name").toString();
+                detail_ = o.value("detail").toString();
+                if (name.contains("Extract", Qt::CaseInsensitive) && o.value("k").toInt() == 1) phase_ = "extracting";
+                else phase_ = "recompiling";
+                if (o.contains("frac") && !o.value("frac").isNull()) fraction_ = o.value("frac").toDouble();
+                append("[" + QString::number(o.value("k").toInt()) + "/" + QString::number(o.value("n").toInt()) + "] " + name + ": " + detail_, false);
+                emit changed();
+                return;
+            }
+            if (ev == "progress") {
+                if (o.contains("frac")) fraction_ = o.value("frac").toDouble();
+                if (!o.value("detail").toString().isEmpty()) detail_ = o.value("detail").toString();
+                emit changed();
+                return;
+            }
+            if (ev == "log") {
+                const QString msg = o.value("msg").toString();
+                // Track ninja [done/total] compilation progress automatically.
+                static const QRegularExpression kNinjaRx(QStringLiteral("^\\[(\\d+)/(\\d+)\\]"));
+                const QRegularExpressionMatch m = kNinjaRx.match(msg);
+                if (m.hasMatch()) {
+                    const double done = m.captured(1).toDouble();
+                    const double total = m.captured(2).toDouble();
+                    if (total > 0) {
+                        fraction_ = 0.20 + 0.45 * qBound(0.0, done / total, 1.0);
+                        detail_ = QString("Compiling game modules (%1/%2)").arg(m.captured(1), m.captured(2));
+                        emit changed();
+                    }
+                }
+                append(msg, false);
+                return;
+            }
+            if (ev == "error") {
+                fail(o.value("msg").toString());
+                return;
+            }
+            if (ev == "done") {
+                fraction_ = 1.0;
+                detail_ = "Ready to play";
+                emit changed();
+                return;
+            }
+        }
+    }
+    append(t, false);
+}
+
+void Preparer::append(const QString& row, bool emitSignal) {
+    log_.append(row);
+    if (log_.size() > 500) log_.erase(log_.begin(), log_.begin() + (log_.size() - 500));
+    if (emitSignal) emit logChanged();
+    else logDirty_ = true;
+}

@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 the inkypaint contributors
+cmake_minimum_required(VERSION 3.21)
+project(inkypaint_launcher VERSION 1.0 LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+find_package(Qt6 6.5 REQUIRED COMPONENTS Gui Network Qml Quick QuickControls2)
+qt_standard_project_setup(REQUIRES 6.5)
+
+qt_add_executable(inkypaint WIN32
+    main.cpp
+    launchersettings.cpp launchersettings.h
+    game.cpp game.h
+    inifile.cpp inifile.h
+    gamesettings.cpp gamesettings.h
+    preparer.cpp preparer.h
+    grid0.cpp grid0.h
+    grid0patches.cpp grid0patches.h
+    onlinemodel.cpp onlinemodel.h
+    appmodel.cpp appmodel.h
+    discordipc.h discordpresence.cpp discordpresence.h
+    presencescene.cpp presencescene.h
+    presencemodel.cpp presencemodel.h
+    updater.cpp updater.h
+    shortcutsmodel.cpp shortcutsmodel.h)
+
+add_library(inkypaint-shortcuts STATIC ../launcher/Shortcuts/shortcuts.cpp)
+target_include_directories(inkypaint-shortcuts PUBLIC ../launcher/Shortcuts/include)
+target_link_libraries(inkypaint PRIVATE inkypaint-shortcuts)
+if(WIN32)
+    target_link_libraries(inkypaint-shortcuts PUBLIC ole32 uuid)
+endif()
+
+set(INKYPAINT_DISCORD_APP_ID "1566012059571982356" CACHE STRING "Discord application ID")
+set(INKYPAINT_DISCORD_APP_ID_RAIDERS "" CACHE STRING "Discord Raiders application ID")
+unset(INKYPAINT_VERSION CACHE)
+set(INKYPAINT_VERSION "0.4.0-nxnative")
+target_compile_definitions(inkypaint PRIVATE
+    INKYPAINT_DISCORD_APP_ID="${INKYPAINT_DISCORD_APP_ID}"
+    INKYPAINT_DISCORD_APP_ID_RAIDERS="${INKYPAINT_DISCORD_APP_ID_RAIDERS}"
+    INKYPAINT_VERSION="${INKYPAINT_VERSION}")
+
+set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+file(GLOB launcher_qml_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/qml/*.qml")
+foreach(qml_source IN LISTS launcher_qml_sources)
+    get_filename_component(qml_name "${qml_source}" NAME)
+    set_source_files_properties("${qml_source}" PROPERTIES QT_RESOURCE_ALIAS "${qml_name}")
+endforeach()
+
+qt_add_qml_module(inkypaint
+    URI Inkypaint
+    VERSION 1.0
+    OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/Inkypaint"
+    QML_FILES
+        qml/Main.qml qml/Theme.qml qml/PageScroll.qml qml/Hero.qml qml/PlayPage.qml qml/FilesPage.qml
+        qml/SettingsPage.qml qml/OnlinePage.qml qml/SplatMark.qml qml/GlassCard.qml qml/InkButton.qml
+        qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/InkSlider.qml
+        qml/StepBadge.qml qml/Banner.qml qml/Avatar.qml qml/InkBackdrop.qml qml/FileRow.qml
+        qml/PlayerRow.qml qml/SignInCard.qml)
+
+set(dist "${CMAKE_CURRENT_SOURCE_DIR}/../../dist/launcher")
+set_source_files_properties("${dist}/AppIcon-1024.png" PROPERTIES QT_RESOURCE_ALIAS AppIcon.png)
+qt_add_resources(inkypaint assets PREFIX /inkypaint/assets BASE "${dist}"
+    FILES "${dist}/splat-burst.png" "${dist}/splat-drip.png" "${dist}/splat-streak.png" "${dist}/AppIcon-1024.png")
+
+target_link_libraries(inkypaint PRIVATE Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2)
+if(WIN32)
+    target_sources(inkypaint PRIVATE inkypaint.rc)
+    target_link_libraries(inkypaint PRIVATE crypt32)
+    target_compile_definitions(inkypaint PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
+
+install(TARGETS inkypaint RUNTIME DESTINATION .)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(inkypaint-launcher-test tests/launcher_nxnative_test.cpp
+        game.cpp game.h inifile.cpp inifile.h gamesettings.cpp gamesettings.h
+        grid0.cpp grid0.h grid0patches.cpp grid0patches.h)
+    target_include_directories(inkypaint-launcher-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(inkypaint-launcher-test PRIVATE Qt6::Gui Qt6::Network inkypaint-shortcuts)
+    if(WIN32)
+        target_link_libraries(inkypaint-launcher-test PRIVATE crypt32)
+    endif()
+    add_test(NAME launcher_nxnative COMMAND inkypaint-launcher-test)
+endif()

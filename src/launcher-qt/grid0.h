@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the inkypaint contributors
+#pragma once
+#include <QByteArray>
+#include <QJsonObject>
+#include <QMap>
+#include <QObject>
+#include <QString>
+#include <functional>
+
+/// GRID0+ client for the nxnative Windows Qt launcher.
+/// Launcher requests for the default server use the public account endpoint.
+/// Custom servers use the console hostname and the SwitchNet Local CA.
+namespace Grid0 {
+inline const QString defaultServer = QStringLiteral("login.doughston.dev");
+inline const QString legacyServer = QStringLiteral("89.168.58.206");
+inline const QString accountHost = QStringLiteral("e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com");
+inline const QString gameBuild = QStringLiteral("28C4287AEE36F7499DA60F3E68B54C70DA382D75");
+bool endpoint(const QString& server, QString* host, quint16* port);
+}
+
+struct Grid0Response {
+    int status = 0;
+    QByteArray body;
+    bool ok() const { return status >= 200 && status < 300; }
+    QJsonObject json() const;
+    QString message() const;
+};
+
+void grid0Request(const QString& server, const QString& host, const QString& method, const QString& path,
+                  const QMap<QByteArray, QByteArray>& headers, const QByteArray& body,
+                  std::function<void(const Grid0Response&, const QString& error)> done);
+
+/// Builds the 3-line nxnative stdin credential payload ("<hex_id>\n<exp>\n<jwt>\n") from an idToken JWT.
+bool grid0BuildGameCredential(const QString& idToken, QByteArray* payloadOut, QString* errorOut = nullptr);
+
+QVariantMap grid0Player(const QJsonObject& json);
+
+class Grid0Session : public QObject {
+    Q_OBJECT
+public:
+    Grid0Session(const QString& server, const QString& username, const QString& password, QObject* parent = nullptr);
+    using Done = std::function<void(const Grid0Response&, const QString& error)>;
+
+    void signIn(std::function<void(const QString& error)> done);
+    void call(const QString& method, const QString& path, const QJsonObject* json, Done done);
+    /// Refreshes sign-in and produces the 3-line nxnative stdin credential payload.
+    void gameCredential(std::function<void(const QByteArray& payload, const QString& error)> done);
+    /// Publishes PLAYING / ONLINE presence to GRID0+.
+    void setGamePresence(const QString& titleID, bool playing, std::function<void(const QString& error)> done = {});
+    /// Downloads a friend's JPEG avatar from the SwitchNet/Nintendo image host.
+    void profileImage(const QString& url, std::function<void(const QByteArray& jpeg, const QString& error)> done);
+    /// Syncs BCAT manifest & files (with SHA-256 verification) into cacheDir.
+    void syncBcat(const QString& titleID, const QString& cacheDir, std::function<void(const QString& error)> done);
+
+    QString server() const { return server_; }
+    QString username() const { return username_; }
+
+private:
+    void attempt(const QString& method, const QString& path, const QByteArray& body, bool hasBody, int n, Done done);
+    QString server_, username_, password_, access_, idToken_;
+};
+
+namespace Grid0Credentials {
+QString savedAccount();
+bool save(const QString& account, const QString& password, QString* error);
+QString load(const QString& account);
+void remove(const QString& account);
+}
