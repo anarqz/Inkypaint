@@ -5,7 +5,8 @@ else()
     project(inkypaint_pc LANGUAGES C CXX)
 endif()
 
-find_package(Vulkan REQUIRED COMPONENTS glslangValidator)
+find_package(Vulkan REQUIRED)
+find_package(Vulkan QUIET COMPONENTS glslangValidator)
 
 add_library(inkypaint-pc-vulkan STATIC
     vulkan/astc.cpp
@@ -27,35 +28,50 @@ target_link_libraries(inkypaint-vulkan-probe PRIVATE inkypaint-pc-vulkan)
 option(INKYPAINT_PC_WINDOW "Enable desktop Vulkan presentation (GLFW or native Cocoa on macOS)" OFF)
 option(INKYPAINT_PC_WINDOW_TEST "Exercise presentation and resize on the current display" OFF)
 set(inkypaint_has_glfw OFF)
+set(inkypaint_glfw_target "")
 set(inkypaint_has_mac_window OFF)
 if(INKYPAINT_PC_WINDOW)
-    find_package(glfw3 3.4 CONFIG QUIET)
+    find_package(glfw3 3.3 CONFIG QUIET)
     if(glfw3_FOUND)
         set(inkypaint_has_glfw ON)
+        set(inkypaint_glfw_target glfw)
+    elseif(NOT WIN32 AND NOT APPLE)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(GLFW3 QUIET IMPORTED_TARGET glfw3>=3.3)
+            if(GLFW3_FOUND)
+                set(inkypaint_has_glfw ON)
+                set(inkypaint_glfw_target PkgConfig::GLFW3)
+            endif()
+        endif()
+    endif()
+    if(inkypaint_has_glfw)
         target_compile_definitions(inkypaint-vulkan-probe PRIVATE INKYPAINT_PC_WINDOW)
-        target_link_libraries(inkypaint-vulkan-probe PRIVATE glfw)
+        target_link_libraries(inkypaint-vulkan-probe PRIVATE ${inkypaint_glfw_target})
     elseif(APPLE)
         set(inkypaint_has_mac_window ON)
     else()
-        find_package(glfw3 3.4 CONFIG REQUIRED)
+        find_package(glfw3 3.3 CONFIG REQUIRED)
     endif()
 elseif(INKYPAINT_PC_WINDOW_TEST)
     message(FATAL_ERROR "INKYPAINT_PC_WINDOW_TEST requires INKYPAINT_PC_WINDOW")
 endif()
 
-foreach(stage vert frag)
-    set(input "${CMAKE_CURRENT_SOURCE_DIR}/probe.${stage}")
-    set(output "${CMAKE_CURRENT_BINARY_DIR}/probe.${stage}.spv")
-    add_custom_command(
-        OUTPUT "${output}"
-        COMMAND Vulkan::glslangValidator -V --target-env vulkan1.1 "${input}" -o "${output}"
-        DEPENDS "${input}"
-        VERBATIM
-    )
-    list(APPEND shader_outputs "${output}")
-endforeach()
-add_custom_target(pc-probe-shaders DEPENDS ${shader_outputs})
-add_dependencies(inkypaint-vulkan-probe pc-probe-shaders)
+if(TARGET Vulkan::glslangValidator)
+    foreach(stage vert frag)
+        set(input "${CMAKE_CURRENT_SOURCE_DIR}/probe.${stage}")
+        set(output "${CMAKE_CURRENT_BINARY_DIR}/probe.${stage}.spv")
+        add_custom_command(
+            OUTPUT "${output}"
+            COMMAND Vulkan::glslangValidator -V --target-env vulkan1.1 "${input}" -o "${output}"
+            DEPENDS "${input}"
+            VERBATIM
+        )
+        list(APPEND shader_outputs "${output}")
+    endforeach()
+    add_custom_target(pc-probe-shaders DEPENDS ${shader_outputs})
+    add_dependencies(inkypaint-vulkan-probe pc-probe-shaders)
+endif()
 
 enable_testing()
 option(INKYPAINT_PC_AOT "Build the x86-64 AArch64 recompiler and Vulkan NVN engine" OFF)
@@ -67,7 +83,7 @@ if(INKYPAINT_PC_AOT)
     target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC inkypaint-pc-vulkan inkypaint-aot-runtime)
     if(inkypaint_has_glfw)
         target_compile_definitions(inkypaint-pc-vulkan-engine PUBLIC INKYPAINT_PC_WINDOW)
-        target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC glfw)
+        target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC ${inkypaint_glfw_target})
         if(WIN32)
             target_link_libraries(inkypaint-pc-vulkan-engine PRIVATE windowscodecs ole32)
         elseif(NOT APPLE)
@@ -86,21 +102,23 @@ if(INKYPAINT_PC_AOT)
         target_compile_definitions(inkypaint-aot-run PRIVATE INKYPAINT_AOT_VULKAN)
         target_link_libraries(inkypaint-aot-run PRIVATE inkypaint-pc-vulkan-engine)
     endif()
-    add_executable(inkypaint-vulkan-engine-test tests/vulkan_engine_test.cpp)
-    target_link_libraries(inkypaint-vulkan-engine-test PRIVATE inkypaint-pc-vulkan-engine)
-    set(feedback_spv "${CMAKE_CURRENT_BINARY_DIR}/feedback.frag.spv")
-    set(feedback_glsl "${CMAKE_CURRENT_SOURCE_DIR}/tests/feedback.frag")
-    add_custom_command(OUTPUT "${feedback_spv}"
-        COMMAND Vulkan::glslangValidator -V --target-env vulkan1.1 "${feedback_glsl}" -o "${feedback_spv}"
-        DEPENDS "${feedback_glsl}"
-        VERBATIM)
-    add_custom_target(pc-feedback-shader DEPENDS "${feedback_spv}")
-    add_dependencies(inkypaint-vulkan-engine-test pc-probe-shaders pc-feedback-shader)
-    add_test(NAME vulkan-nvn-engine COMMAND inkypaint-vulkan-engine-test
-        "${CMAKE_CURRENT_BINARY_DIR}/probe.vert.spv"
-        "${CMAKE_CURRENT_BINARY_DIR}/probe.frag.spv"
-        "${CMAKE_CURRENT_BINARY_DIR}/engine-pipeline-cache.bin"
-        "${feedback_spv}")
+    if(TARGET Vulkan::glslangValidator)
+        add_executable(inkypaint-vulkan-engine-test tests/vulkan_engine_test.cpp)
+        target_link_libraries(inkypaint-vulkan-engine-test PRIVATE inkypaint-pc-vulkan-engine)
+        set(feedback_spv "${CMAKE_CURRENT_BINARY_DIR}/feedback.frag.spv")
+        set(feedback_glsl "${CMAKE_CURRENT_SOURCE_DIR}/tests/feedback.frag")
+        add_custom_command(OUTPUT "${feedback_spv}"
+            COMMAND Vulkan::glslangValidator -V --target-env vulkan1.1 "${feedback_glsl}" -o "${feedback_spv}"
+            DEPENDS "${feedback_glsl}"
+            VERBATIM)
+        add_custom_target(pc-feedback-shader DEPENDS "${feedback_spv}")
+        add_dependencies(inkypaint-vulkan-engine-test pc-probe-shaders pc-feedback-shader)
+        add_test(NAME vulkan-nvn-engine COMMAND inkypaint-vulkan-engine-test
+            "${CMAKE_CURRENT_BINARY_DIR}/probe.vert.spv"
+            "${CMAKE_CURRENT_BINARY_DIR}/probe.frag.spv"
+            "${CMAKE_CURRENT_BINARY_DIR}/engine-pipeline-cache.bin"
+            "${feedback_spv}")
+    endif()
 endif()
 add_test(NAME vulkan-frame COMMAND inkypaint-vulkan-probe
     "${CMAKE_CURRENT_BINARY_DIR}/probe.vert.spv"

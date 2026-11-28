@@ -75,12 +75,21 @@ def find_toolchain_bin(explicit: Path | None) -> Path | None:
     app_root = REPO_ROOT.parent
     candidates.append(app_root / "toolchain" / "bin")
     candidates.append(REPO_ROOT / "toolchain" / "bin")
-    candidates.append(Path(r"C:\msys64\clang64\bin"))
+    if sys.platform == "win32":
+        candidates.append(Path(r"C:\msys64\clang64\bin"))
+    else:
+        candidates.extend([Path("/usr/local/bin"), Path("/usr/bin")])
     for c in candidates:
         if (c / "clang++.exe").is_file() and (c / "cmake.exe").is_file():
             return c.resolve()
         if (c / "clang++").is_file() and (c / "cmake").is_file():
             return c.resolve()
+    # On Linux/macOS, clang++ and cmake may live in different PATH directories (e.g. /usr/bin + /usr/local/bin).
+    if sys.platform != "win32":
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        cmk = shutil.which("cmake")
+        if cxx and cmk:
+            return Path(cxx).resolve().parent
     return None
 
 
@@ -103,16 +112,31 @@ def find_tool(explicit: Path | None, name: str, fallback_rel: list[Path]) -> Pat
 
 def build_env(toolchain_bin: Path | None) -> dict[str, str]:
     env = os.environ.copy()
+    if sys.platform != "win32":
+        appdir = env.get("APPDIR", "")
+        if appdir:
+            ld = env.get("LD_LIBRARY_PATH", "")
+            if ld:
+                kept = [p for p in ld.split(":") if p and not p.startswith(appdir)]
+                if kept:
+                    env["LD_LIBRARY_PATH"] = ":".join(kept)
+                else:
+                    env.pop("LD_LIBRARY_PATH", None)
+            for var in ("PYTHONHOME", "PYTHONPATH"):
+                if env.get(var, "").startswith(appdir):
+                    env.pop(var, None)
     if toolchain_bin:
-        env["PATH"] = str(toolchain_bin) + os.pathsep + env.get("PATH", "")
         tc_root = toolchain_bin.parent
-        env.setdefault("CMAKE_PREFIX_PATH", str(tc_root))
-        if (tc_root / "include").is_dir():
-            env.setdefault("OPENSSL_ROOT_DIR", str(tc_root))
-        # Ensure bundled Python finds its stdlib cleanly on portable installs.
-        py_lib = tc_root / "lib"
-        if list(py_lib.glob("python3.*")):
-            env.setdefault("PYTHONHOME", str(tc_root))
+        is_system_unix = sys.platform != "win32" and tc_root in (Path("/usr"), Path("/usr/local"), Path("/"))
+        if not is_system_unix:
+            env["PATH"] = str(toolchain_bin) + os.pathsep + env.get("PATH", "")
+            env.setdefault("CMAKE_PREFIX_PATH", str(tc_root))
+            if (tc_root / "include").is_dir():
+                env.setdefault("OPENSSL_ROOT_DIR", str(tc_root))
+            # Ensure bundled Python finds its stdlib cleanly on portable installs.
+            py_lib = tc_root / "lib"
+            if list(py_lib.glob("python3.*")):
+                env.setdefault("PYTHONHOME", str(tc_root))
     return env
 
 
@@ -134,12 +158,31 @@ def run_step(cmd: list[str], env: dict[str, str], rep: Reporter, cwd: Path | Non
         line = raw.rstrip("\r\n")
         if line:
             tail.append(line)
-            if len(tail) > 40:
+            if len(tail) > 80:
                 tail.pop(0)
             rep.log(line)
     rc = proc.wait()
     if rc != 0:
-        msg = tail[-1] if tail else f"Command exited with code {rc}"
+        msg = ""
+        error_markers = (
+            "CMake Error",
+            "Could NOT find",
+            "Could not find",
+            "fatal error:",
+            "error:",
+            "undefined reference",
+            "No such file",
+        )
+        for i in range(len(tail) - 1, -1, -1):
+            if any(m in tail[i] for m in error_markers):
+                # Include the following detail line for multi-line CMake Error blocks.
+                snippet = [tail[i]]
+                if i + 1 < len(tail) and not tail[i + 1].startswith(("Call Stack", "--", "Traceback", "subprocess.")):
+                    snippet.append(tail[i + 1])
+                msg = " | ".join(snippet)
+                break
+        if not msg:
+            msg = tail[-1] if tail else f"Command exited with code {rc}"
         raise RuntimeError(f"{Path(cmd[0]).name} failed (exit {rc}): {msg}")
 
 
@@ -214,7 +257,7 @@ def main() -> int:
     parser.add_argument("--toolchain-dir", type=Path, default=None, help="Portable clang/cmake/ninja/python toolchain root")
     parser.add_argument("--nx-extract", type=Path, default=None, help="Path to nx_extract executable")
     parser.add_argument("--dmsh-xlate", type=Path, default=None, help="Path to dmsh_xlate executable")
-    parser.add_argument("--jobs", "-j", type=int, default=max(1, min(os.cpu_count() or 4, 8)), help="Parallel build/shader workers")
+    parser.add_argument("--jobs", "-j", type=int, default=max(1, os.cpu_count() or 4), help="Parallel build/shader workers")
     parser.add_argument("--recompile-only", action="store_true", help="Recompile from existing extract/ inside --work-dir")
     parser.add_argument("--relink-only", action="store_true", help="Only refresh pc/linked/ overrides and rebuild inkypaint-aot-run.exe")
     parser.add_argument("--skip-shaders", action="store_true", help="Skip shader split and SPIR-V translation if already present")
@@ -246,7 +289,14 @@ def main() -> int:
 
         tc_bin = find_toolchain_bin(args.toolchain_dir)
         if not tc_bin:
-            raise RuntimeError("Portable compiler toolchain (clang++, cmake, ninja) not found")
+            if sys.platform == "win32":
+                raise RuntimeError("Portable compiler toolchain (clang++, cmake, ninja) not found")
+            missing_tools = [t for t in ("clang++", "cmake", "ninja") if not shutil.which(t)]
+            raise RuntimeError(
+                "Compiler toolchain not found (missing on PATH: " +
+                (", ".join(missing_tools) if missing_tools else "clang++/cmake") +
+                "). Install clang, cmake, and ninja with your package manager."
+            )
         env = build_env(tc_bin)
         py = sys.executable
 

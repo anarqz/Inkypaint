@@ -11,6 +11,8 @@
 #include <QUrl>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#elif defined(Q_OS_LINUX)
+#include <QFile>
 #endif
 
 static QString localPath(const QString& file) {
@@ -61,16 +63,40 @@ QString Preparer::started() const { return started_.isValid() ? started_.toStrin
 
 int Preparer::jobs() {
     const int threads = qMax(2, QThread::idealThreadCount());
+    bool envOk = false;
+    const int envJobs = qEnvironmentVariableIntValue("INKYPAINT_JOBS", &envOk);
+    if (envOk && envJobs > 0) return qBound(1, envJobs, threads * 2);
+
+    qint64 totalGb = 0;
 #ifdef Q_OS_WIN
     MEMORYSTATUSEX m{};
     m.dwLength = sizeof(m);
     if (GlobalMemoryStatusEx(&m)) {
-        const qint64 gb = qint64(m.ullTotalPhys >> 30);
-        if (gb <= 8) return qMin(4, threads);
-        return int(qBound<qint64>(qint64(2), (gb - 2) / 2, qint64(threads)));
+        totalGb = qint64((m.ullTotalPhys + (512ULL << 20)) >> 30);
+    }
+#elif defined(Q_OS_LINUX)
+    QFile meminfo(QStringLiteral("/proc/meminfo"));
+    if (meminfo.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        while (!meminfo.atEnd()) {
+            const QByteArray line = meminfo.readLine();
+            if (line.startsWith("MemTotal:")) {
+                const QList<QByteArray> parts = line.simplified().split(' ');
+                if (parts.size() >= 2) {
+                    const qint64 kb = parts[1].toLongLong();
+                    if (kb > 0) totalGb = (kb + (512LL << 10)) >> 20;
+                }
+                break;
+            }
+        }
     }
 #endif
-    return qMin(8, threads);
+    if (totalGb > 0) {
+        // Reserve ~2 GB for OS/launcher; each Clang AOT job uses ~0.5-1.0 GB once giant
+        // *_o0_* chunks compile at -O0 without RT_FORCE_INLINE.
+        if (totalGb <= 8) return qBound(2, int(totalGb - 2), threads);
+        return int(qBound<qint64>(4, totalGb - 2, qint64(threads)));
+    }
+    return threads;
 }
 
 void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly, bool applyGrid0Mods) {
@@ -235,14 +261,26 @@ void Preparer::parse(const QString& row) {
                 const QString msg = o.value("msg").toString();
                 // Track ninja [done/total] compilation progress automatically.
                 static const QRegularExpression kNinjaRx(QStringLiteral("^\\[(\\d+)/(\\d+)\\]"));
+                static const QRegularExpression kLiftRx(QStringLiteral("^([0-9,]+)/([0-9,]+)$"));
                 const QRegularExpressionMatch m = kNinjaRx.match(msg);
                 if (m.hasMatch()) {
                     const double done = m.captured(1).toDouble();
                     const double total = m.captured(2).toDouble();
                     if (total > 0) {
-                        fraction_ = 0.20 + 0.45 * qBound(0.0, done / total, 1.0);
+                        fraction_ = 0.25 + 0.40 * qBound(0.0, done / total, 1.0);
                         detail_ = QString("Compiling game modules (%1/%2)").arg(m.captured(1), m.captured(2));
                         emit changed();
+                    }
+                } else {
+                    const QRegularExpressionMatch lm = kLiftRx.match(msg.trimmed());
+                    if (lm.hasMatch()) {
+                        const double done = QString(lm.captured(1)).remove(',').toDouble();
+                        const double total = QString(lm.captured(2)).remove(',').toDouble();
+                        if (total >= 1000) {
+                            fraction_ = 0.15 + 0.10 * qBound(0.0, done / total, 1.0);
+                            detail_ = QString("Lifting AArch64 functions (%1/%2)").arg(lm.captured(1), lm.captured(2));
+                            emit changed();
+                        }
                     }
                 }
                 append(msg, false);

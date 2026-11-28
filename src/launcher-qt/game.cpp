@@ -161,6 +161,13 @@ QString Bundled::toolchainRoot() {
 #ifdef Q_OS_WIN
         const QString msys = QStringLiteral("C:/msys64/clang64");
         if (QFileInfo(QDir(msys).filePath(QStringLiteral("bin/clang++.exe"))).isFile()) return msys;
+#else
+        const QString sysClang = QStandardPaths::findExecutable(QStringLiteral("clang++"));
+        if (!sysClang.isEmpty()) {
+            QDir d = QFileInfo(sysClang).absoluteDir();
+            if (d.cdUp()) return d.absolutePath();
+        }
+        if (QFileInfo(QStringLiteral("/usr/bin/clang++")).isFile()) return QStringLiteral("/usr");
 #endif
         return {};
     }();
@@ -247,13 +254,34 @@ QString Bundled::missingDescription() {
 
 QProcessEnvironment Bundled::environment(bool grid0Stdin) {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+#ifndef Q_OS_WIN
+    // When running inside a Linux AppImage, strip the AppImage mount from LD_LIBRARY_PATH
+    // and Python env vars so system tools (python3, cmake, clang++, ninja) link against the
+    // host distro's libraries instead of the AppImage's bundled Qt/OpenSSL/libstdc++ libs.
+    const QString appDir = env.value(QStringLiteral("APPDIR"));
+    if (!appDir.isEmpty()) {
+        const QString ld = env.value(QStringLiteral("LD_LIBRARY_PATH"));
+        if (!ld.isEmpty()) {
+            QStringList kept;
+            for (const QString& part : ld.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
+                if (!part.startsWith(appDir)) kept << part;
+            }
+            if (kept.isEmpty()) env.remove(QStringLiteral("LD_LIBRARY_PATH"));
+            else env.insert(QStringLiteral("LD_LIBRARY_PATH"), kept.join(QLatin1Char(':')));
+        }
+        if (env.value(QStringLiteral("PYTHONHOME")).startsWith(appDir)) env.remove(QStringLiteral("PYTHONHOME"));
+        if (env.value(QStringLiteral("PYTHONPATH")).startsWith(appDir)) env.remove(QStringLiteral("PYTHONPATH"));
+    }
+#endif
     const QString bin = toolchainBin();
     if (!bin.isEmpty()) {
         const QString cur = env.value(QStringLiteral("PATH"));
 #ifdef Q_OS_WIN
         env.insert(QStringLiteral("PATH"), QDir::toNativeSeparators(bin) + QLatin1Char(';') + cur);
 #else
-        env.insert(QStringLiteral("PATH"), bin + QLatin1Char(':') + cur);
+        if (bin != QStringLiteral("/usr/bin") && bin != QStringLiteral("/usr/local/bin")) {
+            env.insert(QStringLiteral("PATH"), bin + QLatin1Char(':') + cur);
+        }
 #endif
     }
     if (grid0Stdin) env.insert(QStringLiteral("INKYPAINT_GRID0_STDIN"), QStringLiteral("1"));

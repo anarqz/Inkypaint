@@ -50,7 +50,9 @@ struct DesktopWindow {
     GLFWwindow *handle{};
     DesktopWindow() {
         glfwSetErrorCallback([](int, const char *error) { std::cerr << error << '\n'; });
+#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 4)
         glfwInitVulkanLoader(vkGetInstanceProcAddr);
+#endif
         if (!glfwInit()) throw std::runtime_error("Could not initialize GLFW");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         handle = glfwCreateWindow(640, 480, "Inkypaint Vulkan", nullptr, nullptr);

@@ -24,10 +24,11 @@ PageScroll {
     readonly property var prep: app.preparer
     readonly property bool downloading: app.setupStep === "downloadingPatches"
     readonly property bool showProgress: prep.running || prep.phase !== "idle" || downloading
+    readonly property string osLabel: Qt.platform.os === "windows" ? "Windows" : Qt.platform.os === "osx" ? "macOS" : "Linux"
 
     Hero {
         title: app.prepared ? app.gameName + " is ready" : "Set up " + app.gameName
-        subtitle: app.prepared ? "Prepared for Windows x86-64 + Vulkan (nxnative)."
+        subtitle: app.prepared ? "Prepared for " + page.osLabel + " x86-64 + Vulkan (nxnative)."
                                : "Point to an existing prepared folder, or compile directly from your Splatoon 3 base NSP, 11.3.0 update NSP, and prod.keys."
         glyph: "▤"
     }
@@ -106,7 +107,13 @@ PageScroll {
             }
             InkButton { text: "Find in a Folder…"; anchors.verticalCenter: parent.verticalCenter; onClicked: scanDialog.open() }
         }
-        InkText { text: "Compiles the native Windows x86-64 + Vulkan build using the bundled toolchain (no MSYS2 or .NET install required). Drop NSP/keys files here, or pick a folder."; kind: "caption"; Layout.fillWidth: true }
+        InkText {
+            text: Qt.platform.os === "windows"
+                ? "Compiles the native Windows x86-64 + Vulkan build using the bundled toolchain (no MSYS2 or .NET install required). Drop NSP/keys files here, or pick a folder."
+                : "Compiles the native " + page.osLabel + " x86-64 + Vulkan build using your system compiler toolchain (clang, cmake, ninja). Drop NSP/keys files here, or pick a folder."
+            kind: "caption"
+            Layout.fillWidth: true
+        }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder; Layout.topMargin: 6; Layout.bottomMargin: 6 }
         InkText { text: "Already have a prepared nxnative copy?"; kind: "headline" }
         InkText { text: "Choose your existing 0100C2500FC20000-work folder (or let Inkypaint detect it automatically)."; kind: "secondary"; Layout.fillWidth: true }
@@ -143,7 +150,7 @@ PageScroll {
                         spacing: 2
                         InkText {
                             kind: "title"
-                            text: page.downloading ? "Getting GRID0+'s patches" : ({ idle: "Getting ready", extracting: "Extracting game files", recompiling: "Compiling for Windows x86-64",
+                            text: page.downloading ? "Getting GRID0+'s patches" : ({ idle: "Getting ready", extracting: "Extracting game files", recompiling: "Compiling for " + page.osLabel + " x86-64",
                                      done: "All done", failed: "Preparing stopped" })[prep.phase]
                         }
                         InkText {

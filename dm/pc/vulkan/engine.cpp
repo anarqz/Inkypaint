@@ -392,7 +392,9 @@ void VulkanNvnEngine::init_vulkan() {
         const char *const *exts = MacWindow::required_extensions(count);
         if (exts && count) inst_exts.assign(exts, exts + count);
 #else
+#if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 4)
         glfwInitVulkanLoader(vkGetInstanceProcAddr);
+#endif
         if (!glfwInit()) throw std::runtime_error("Could not initialize GLFW");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         glfw_window_ = glfwCreateWindow(static_cast<int>(config_.window_width),

@@ -21,9 +21,15 @@ AppModel::AppModel(QObject* parent) : QObject(parent) {
     cachedLastPlayed_ = s.value("lastPlayed").toDateTime();
 
     cachedToolchainReady_ = Bundled::isComplete();
+#ifdef Q_OS_WIN
     cachedToolchainStatus_ = cachedToolchainReady_
         ? QStringLiteral("Bundled compiler & tools ready (no MSYS2 required).")
         : QStringLiteral("Bundled tools missing: ") + Bundled::missingDescription();
+#else
+    cachedToolchainStatus_ = cachedToolchainReady_
+        ? QStringLiteral("Compiler & tools ready.")
+        : QStringLiteral("Missing build tools: ") + Bundled::missingDescription();
+#endif
 
     {
         QString logoPath = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("splatoon3-logo.png"));
