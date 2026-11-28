@@ -24,8 +24,8 @@ static void turn_view(MouselookCam* m, uint64_t camera, float degrees) {
 
 void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineHook* hook) {
     uint64_t camera = c->x[0], sensor = 0;
-    float dx, dy, rad, view_turn = 0.0f;
-    int hold;
+    float dx, dy, view_turn = 0.0f;
+    int hold, trace = g_settings.mouselook_trace;
     /* While the camera holds its sentinel pitch it ignores the attitude (a screen being entered, an init):
        keep the matrix level every pass, or the camera takes the stale pitch of the last screen when it
        engages again, and the mouse's pitch starts from level, as a controller held at rest does */
@@ -52,14 +52,15 @@ void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineH
         float sy = (float)g_settings.camera_vertical_sensitivity / 100.0f;
         float vs = g_settings.screen_space_camera_turn ? cosf(m->pitch_deg * PI_F / 180.0f) : 1.0f;
         if (vs < 0.0f) vs = 0.0f;
-        m->trace_dx += dx;
-        m->trace_dy += dy;
-        m->pitch_deg -= PITCH_GAIN * PITCH_SIGN * dy * scale * sy * vs *
-                        (g_settings.mouse_invert_vertical ? -1.0f : 1.0f);
+        if (trace) {
+            m->trace_dx += dx;
+            m->trace_dy += dy;
+        }
+        m->pitch_deg -= dy * scale * sy * vs * (g_settings.mouse_invert_vertical ? -1.0f : 1.0f);
         m->pitch_deg = fminf(fmaxf(m->pitch_deg, m->limit_down), m->limit_up);
-        rad = -m->pitch_deg * PI_F / 180.0f;
         if (dx != 0) view_turn = YAW_SIGN * dx * scale;
         if (sensor) {
+            float rad = -m->pitch_deg * PI_F / 180.0f;
             inkypaint_write_f32(sensor + ATTITUDE + 0x10, sinf(rad));
             inkypaint_write_f32(sensor + ATTITUDE + 0x1c, cosf(rad));
         }
@@ -68,8 +69,7 @@ void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineH
     if (view_turn != 0.0f) turn_view(m, camera, view_turn);
     /* mouselook_trace=1: the pitch we set, what the camera holds after its update, the tilt parameter and
        the angle the game chases with it when the game has them, and the view, about every third of a second */
-    if (m->trace < 0) m->trace = g_settings.mouselook_trace;
-    if (m->trace && camera && ++m->trace_n % 20 == 0) {
+    if (trace && camera && ++m->trace_n % 20 == 0) {
         LOG("mouselook: ours %.1f | pitch %.1f | dx %.1f | dy %.1f | tilt %.3f | angle %.1f | view %.3f %.3f "
             "%.3f\n",
             m->pitch_deg, inkypaint_read_f32(camera + m->pitch_off), m->trace_dx, m->trace_dy,

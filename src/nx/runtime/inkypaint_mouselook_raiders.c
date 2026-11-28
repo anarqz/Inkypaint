@@ -19,7 +19,6 @@
 #include "nx/runtime/inkypaint_mouselook_raiders.h"
 #include "nx/runtime/inkypaint_mouselook_common.h"
 #include "nx/runtime/driver/inkypaint.h"
-#include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/hle/hle.h"
 #include <string.h>
@@ -35,7 +34,6 @@ static MouselookCam g_cam = {
     .angle_off = 0x15c0,
     .limit_up = 60.0f,
     .limit_down = -PITCH_LIMIT,
-    .trace = -1,
 };
 
 static void camera_update(CPU* c, uint64_t entry) {

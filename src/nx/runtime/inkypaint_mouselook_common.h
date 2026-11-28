@@ -13,10 +13,8 @@
 #define BASE_DEG    0.06f /* degrees per count at 100%, as kbm.c's motion aim */
 #define PI_F        3.14159265358979f
 #define YAW_SIGN    (-1.0f)
-#define PITCH_SIGN  (1.0f)
-/* Both axes turn the same angle for the same count at 100% vertical sensitivity. The setting
-   mouselook_vertical_sensitivity scales the vertical one on top of this. */
-#define PITCH_GAIN 1.0f
+/* mouselook_vertical_sensitivity scales the vertical turn. At 100 it matches the horizontal turn, so both
+   axes turn the same angle for the same count. */
 #define PITCH_LIMIT 80.0f /* mouselook_up and mouselook_down set the two ends, in degrees */
 #define SENTINEL_PITCH (-90.0f) /* what the camera holds as its pitch while it ignores the attitude */
 
@@ -31,7 +29,7 @@ typedef struct MouselookCam {
        pass, and the trace. */
     float pitch_deg, limit_up, limit_down;
     float trace_dx, trace_dy; /* the mouse counts the trace's last log covers, to measure degrees per count */
-    int trace, was_hold;
+    int was_hold;
     unsigned trace_n;
 } MouselookCam;
 

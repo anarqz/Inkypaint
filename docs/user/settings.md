@@ -240,6 +240,9 @@ The settings, each with its extension and, where one took it in, the Vulkan vers
 | `device_motion` | `0` (iOS `1`) | Use the phone's accelerometer and gyroscope for player 1 when no physical controller is connected. The game's own motion controls must also be enabled. |
 | `mouse_aim` | `1` | 1 = the mouse aims as the controller's motion sensor does (the game's motion controls on) once a click in the window takes it; Free the mouse's key, the menu or another window lets it go |
 | `native_mouse_camera` | `0` | 1 = the mouse turns the player's camera directly, like a PC game, instead of acting as the controller's motion sensor. Chosen before launch. 0 = the game's own camera code runs unchanged |
+| `mouselook_sensitivity` | `100` | How far the native mouse camera turns horizontally, in percent: 100 = 0.06 degrees a count |
+| `mouselook_vertical_sensitivity` | `100` | The native mouse camera's vertical turn, in percent of the horizontal one |
+| `mouselook_screen_space` | `0` | 1 = the native mouse camera moves the same distance on screen on both axes at any tilt: the vertical turn is scaled by the cosine of the pitch. 0 = equal degrees on both axes |
 | `mouse_sensitivity` | `100` | How far the mouse turns the aim, in percent: 100 = 0.06 degrees of the controller's turn per count |
 | `mouse_sensitivity_y` | `100` | The vertical aim's sensitivity, in percent of the horizontal one |
 | `mouse_invert_y` | `0` | 1 = moving the mouse up aims down |
