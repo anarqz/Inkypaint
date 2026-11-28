@@ -194,7 +194,7 @@ def main():
     parser.add_argument("out_dir", type=Path, help="output directory for <key>.spv files (DM_PC_SHADER_DIR)")
     parser.add_argument("--translator", type=Path, default=DEFAULT_TRANSLATOR, help="path to dmsh_xlate")
     parser.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 4, help="parallel translator workers")
-    parser.add_argument("--batch-size", type=int, default=32, help="shaders per dmsh_xlate invocation")
+    parser.add_argument("--batch-size", type=int, default=128, help="shaders per dmsh_xlate invocation")
     parser.add_argument("--keys", type=Path, default=None, help="optional file of 16-hex shader keys (or pso_user.tsv)")
     parser.add_argument("--facts", type=Path, default=None, help="optional shader_facts.tsv from the game profile")
     parser.add_argument("--limit", type=int, default=0, help="export at most N shaders (0 = all)")
@@ -250,8 +250,10 @@ def main():
 
     failed = 0
     if pending:
-        batches = [pending[i:i + args.batch_size] for i in range(0, len(pending), args.batch_size)]
+        total_pending = len(pending)
+        batches = [pending[i:i + args.batch_size] for i in range(0, total_pending, args.batch_size)]
         exported = 0
+        done_batches = 0
         workers = max(1, min(args.jobs, len(batches)))
         with ProcessPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(translate_batch, str(translator), str(args.out_dir), b) for b in batches]
@@ -259,7 +261,10 @@ def main():
                 ok, bad = fut.result()
                 exported += ok
                 failed += bad
-        print(f"Exported {exported} SPIR-V shaders to {args.out_dir} (skipped {skipped}, failed {failed})")
+                done_batches += 1
+                if done_batches == len(batches) or done_batches % max(1, len(batches) // 20) == 0:
+                    print(f"Translated {exported + failed}/{total_pending} SPIR-V shaders...", flush=True)
+        print(f"Exported {exported} SPIR-V shaders to {args.out_dir} (skipped {skipped}, failed {failed})", flush=True)
     else:
         print(f"Nothing to export ({skipped} already present in {args.out_dir})")
 

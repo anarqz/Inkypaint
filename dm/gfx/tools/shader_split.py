@@ -108,6 +108,27 @@ def zstd_mod():
         except ImportError: red(f'Python {sys.version_info[0]}.{sys.version_info[1]} has no compression.zstd (3.14+): pip install backports.zstd')
     return zstd
 
+def zstd_decompress_bytes(d):
+    """Decompress one or more concatenated zstd frames in-process (Python 3.14 compression.zstd / backports.zstd / zstandard),
+    falling back to the external `zstd` CLI only when no Python zstd library is available."""
+    try:
+        from compression import zstd
+        return zstd.decompress(d)
+    except ImportError:
+        pass
+    try:
+        from backports import zstd
+        return zstd.decompress(d)
+    except ImportError:
+        pass
+    try:
+        import io, zstandard
+        with zstandard.ZstdDecompressor().stream_reader(io.BytesIO(d)) as reader:
+            return reader.read()
+    except ImportError:
+        pass
+    return subprocess.run(['zstd', '-d', '-c', '-q'], input=d, capture_output=True, check=True).stdout
+
 NVN2_KEY_CTL = 0x48
 def nvn2_ctl(ctl):
     """An NVN2 (Switch 2) control section: version 0xc9 at +4, the code area's length at +0x44 (dmsh_ampere.py). +0x30 holds the section's length in BNSH files (0xd8; 0xd0 in
@@ -2062,7 +2083,7 @@ def nlg4_unzs(d):
         if d[p:p + 4] == ZSTD_MAGIC: n = zstd_frame_len(d, p); frames.append(d[p:p + n]); p += n
         elif not d[p]: p += 1
         else: red(f'not a zstd frame at {p:#x} ({d[p:p + 8].hex(" ")})')
-    return subprocess.run(['zstd', '-d', '-c', '-q'], input=b''.join(frames), capture_output=True, check=True).stdout
+    return zstd_decompress_bytes(b''.join(frames))
 
 def nlg4_programs(idx):
     """The shader table of a revision-4 index: 12-byte entries {u8 kind (1 code area, 2 control section), u16 type, u8 number, u32 length, u32 offset in its section}, four per shader
@@ -3441,7 +3462,7 @@ def unzs(path):
     frames that name one with that dictionary from ZDICTS"""
     d = open(path, 'rb').read()
     did = zs_dict_id(d)
-    if not did: return subprocess.run(['zstd', '-d', '-c', '-q'], input=d, capture_output=True, check=True).stdout
+    if not did: return zstd_decompress_bytes(d)
     return unzs_dict(d, did, path)
 
 def frame_size(f):

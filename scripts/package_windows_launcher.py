@@ -250,7 +250,7 @@ def package_toolchain(out_dir: Path, clang64: Path, objdump: Path):
     tool_exes = [
         "clang.exe", "clang++.exe", "clang-scan-deps.exe", "lld.exe", "ld.lld.exe", "lld-link.exe",
         "llvm-ar.exe", "llvm-ranlib.exe", "llvm-rc.exe", "llvm-objcopy.exe",
-        "cmake.exe", "ninja.exe", "glslangValidator.exe", "python.exe", "python3.exe",
+        "cmake.exe", "ninja.exe", "glslangValidator.exe", "zstd.exe", "python.exe", "python3.exe",
     ]
     copied_bins: list[Path] = []
     for name in tool_exes:
