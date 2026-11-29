@@ -16,20 +16,55 @@
    reads its pitch from them (-57.29578 * atan2 of the two). */
 #define ATTITUDE 0x3f50
 
-/* Rotates the view vector at view_off about world +Y by degrees. This is the game's own turn axis and sense
-   (its rotation block turns by its yaw accumulator the same way), with no per-pass decay, so the movement is
-   one to one with the mouse. */
-static void turn_view(MouselookCam* m, uint64_t camera, float degrees) {
-    uint64_t at = camera + m->view_off;
+/* The pitch, in degrees, of the direction the game renders, for a camera that keeps it as an eye point and
+   an interest point that its update writes each pass (the interest point through a pointer). The camera's
+   pitch field is only an input to that direction, so the screen-space factor must use the direction itself.
+   The call runs after the update, and falls back to the pitch field when the points are not usable. */
+static float rendered_pitch_deg(MouselookCam* m, uint64_t camera) {
+    uint64_t interest;
+    float dx, dy, dz, horizontal;
+    if (!m->interest_ptr_off || !camera) return m->pitch_deg;
+    interest = gr64(camera + m->interest_ptr_off);
+    if (!interest) return m->pitch_deg;
+    dx = inkypaint_read_f32(camera + m->eye_off) - inkypaint_read_f32(interest);
+    dy = inkypaint_read_f32(camera + m->eye_off + 4) - inkypaint_read_f32(interest + 4);
+    dz = inkypaint_read_f32(camera + m->eye_off + 8) - inkypaint_read_f32(interest + 8);
+    horizontal = sqrtf(dx * dx + dz * dz);
+    if (!(horizontal > 1e-6f)) return m->pitch_deg;
+    return atan2f(dy, horizontal) * (180.0f / PI_F);
+}
+
+/* The vector at an inline offset or behind a pointer. Zero means the world origin. */
+static uint64_t vector_at(uint64_t camera, uint32_t offset, uint32_t pointer) {
+    if (pointer) return gr64(camera + pointer);
+    return offset ? camera + offset : 0;
+}
+
+/* Rotates every point of the game's turn list about its pivot by degrees, about world +Y. This is the
+   game's own turn axis and sense. It has no per-pass decay, so the movement is one to one with the mouse. */
+static void turn_targets(MouselookCam* m, uint64_t camera, float degrees) {
     float a = degrees * PI_F / 180.0f, s = sinf(a), c = cosf(a);
-    float x = inkypaint_read_f32(at), z = inkypaint_read_f32(at + 8);
-    inkypaint_write_f32(at, x * c + z * s);
-    inkypaint_write_f32(at + 8, -x * s + z * c);
+    unsigned i;
+    for (i = 0; i < m->turns_n; i++) {
+        const MouselookTurn* turn = &m->turns[i];
+        uint64_t point = vector_at(camera, turn->point_off, turn->point_ptr);
+        uint64_t pivot = vector_at(camera, turn->pivot_off, turn->pivot_ptr);
+        float px = 0.0f, pz = 0.0f, dx, dz;
+        if (!point) continue;
+        if (pivot) {
+            px = inkypaint_read_f32(pivot);
+            pz = inkypaint_read_f32(pivot + 8);
+        }
+        dx = inkypaint_read_f32(point) - px;
+        dz = inkypaint_read_f32(point + 8) - pz;
+        inkypaint_write_f32(point, px + dx * c + dz * s);
+        inkypaint_write_f32(point + 8, pz - dx * s + dz * c);
+    }
 }
 
 void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineHook* hook) {
     uint64_t camera = c->x[0], sensor = 0;
-    float dx, dy, view_turn = 0.0f;
+    float dx, dy, view_turn = 0.0f, screen_pitch;
     int hold, trace = g_settings.mouselook_trace;
     /* While the camera holds its sentinel pitch it ignores the attitude (a screen being entered, an init):
        the matrix stays level, and the mouse's pitch starts again from level, as a controller held at rest
@@ -70,24 +105,30 @@ void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineH
     }
     m->was_hold = hold;
     hook->original(c, entry);
+    /* The screen-space factor needs the pitch the screen shows. One game renders its pitch field, the other
+       renders a direction that the pitch field only feeds, so read that direction when the game has one. */
+    screen_pitch = m->pitch_deg;
+    if ((trace || g_settings.screen_space_camera_turn) && m->interest_ptr_off)
+        screen_pitch = rendered_pitch_deg(m, camera);
     if (view_turn != 0.0f) {
         /* The vertical is the reference axis. A yaw of one degree covers only cos(pitch) degrees on the screen,
            so the horizontal turn is divided by that cosine. The vertical turn stays the calibrated one, and both
            axes cover the same distance on the screen at any tilt without the whole camera slowing down. The
-           pitch is the clamped one of this pass, after the hold has reset it. */
+           pitch is the rendered one of this pass, after the hold has reset the level. */
         if (g_settings.screen_space_camera_turn)
-            view_turn /= fmaxf(cosf(m->pitch_deg * PI_F / 180.0f), 0.05f);
-        turn_view(m, camera, view_turn);
+            view_turn /= fmaxf(cosf(screen_pitch * PI_F / 180.0f), 0.05f);
+        turn_targets(m, camera, view_turn);
     }
     /* mouselook_trace=1: the pitch we set, what the camera holds after its update, the tilt parameter and
-       the angle the game chases with it when the game has them, and the view, about every third of a second */
+       the angle the game chases with it when the game has them, the pitch the screen shows, and the view,
+       about every third of a second */
     if (trace) {
         if (camera && ++m->trace_n % 20 == 0) {
-            LOG("mouselook: ours %.1f | pitch %.1f | dx %.1f | dy %.1f | tilt %.3f | angle %.1f | view %.3f "
-                "%.3f %.3f\n",
+            LOG("mouselook: ours %.1f | pitch %.1f | dx %.1f | dy %.1f | tilt %.3f | angle %.1f | screen %.1f "
+                "| view %.3f %.3f %.3f\n",
                 m->pitch_deg, inkypaint_read_f32(camera + m->pitch_off), m->trace_dx, m->trace_dy,
                 m->hold_off ? inkypaint_read_f32(camera + m->hold_off) : 0.0f,
-                m->angle_off ? inkypaint_read_f32(camera + m->angle_off) : 0.0f,
+                m->angle_off ? inkypaint_read_f32(camera + m->angle_off) : 0.0f, screen_pitch,
                 inkypaint_read_f32(camera + m->view_off), inkypaint_read_f32(camera + m->view_off + 4),
                 inkypaint_read_f32(camera + m->view_off + 8));
             m->trace_dx = m->trace_dy = 0;

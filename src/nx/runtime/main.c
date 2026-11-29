@@ -13,7 +13,6 @@
 #include "nx/runtime/inkypaint_graphics_raiders.h"
 #include "nx/runtime/inkypaint_framerate.h"
 #include "nx/runtime/inkypaint_mouselook.h"
-#include "nx/runtime/inkypaint_mouselook_raiders.h"
 #include "nx/runtime/inkypaint_presence.h"
 #include "nx/runtime/inkypaint_teamlight.h"
 #include "nx/runtime/inkypaint_calltrace.h"
@@ -1371,7 +1370,6 @@ int snx_main(int argc, char** argv) {
     inkypaint_graphics_raiders_init();
     inkypaint_framerate_init();
     inkypaint_mouselook_init();
-    inkypaint_mouselook_raiders_init();
     inkypaint_presence_init();
     inkypaint_ui_init();
     inkypaint_calltrace_init(); /* last: it wraps every slot, the hooks above too */

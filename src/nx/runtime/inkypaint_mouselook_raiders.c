@@ -1,54 +1,57 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors */
-/* The raiders build's player camera (native_mouse_camera): the mouse turns the camera directly, as the
-   0100 build does. The wrapper's body is in inkypaint_mouselook_common.c.
+/* The raiders build (product.100) camera data. The wrapper's body is in inkypaint_mouselook_common.c and
+   the shared init is in inkypaint_mouselook.c. This file holds only what this game supplies.
 
-   0xa47f220 is the player camera's main update (x0 the camera). Its view vector is camera+0x198 (x), +0x19c
-   (y) and +0x1a0 (z), and the update turns it each pass from its yaw input at camera+0x1608. The wrapper
-   turns that view vector itself after the update, by the mouse's whole turn, so the movement is one to one
-   and no per-pass smoothing shapes it. The pitch the update takes from the controller's attitude matrix at
-   [[camera+0x1828]+0x68]+0x3f50 (stored at camera+0x15c8, 0xa481410), which the wrapper sets to the pitch the
-   mouse has turned to, so the game's limits still apply.
+   0xa47f220 is the player camera's main update (x0 the camera). The wrapper turns the view vector
+   camera+0x198/+0x1a0 about world +Y after the update, by the mouse's whole turn. This field is the one
+   that reaches the picture: a run with this turn moved the view, and a run that turned the eye/interest
+   pair instead did not move the horizontal view at all (2026-11-29). The update builds its own look
+   direction and transform before the hook returns, so this turn is not part of that transform. But the
+   write is after the update and before the render, and the picture reads this field, so the presented
+   frame has the turn. It is not a frame late.
 
-   The pitch the game RENDERS does not come from that field: it is an eye/interest height pair that a spline
-   chases, and the chase's parameter is the sensor-side tilt at camera+0x178, copied each pass from the
-   six-axis pipeline. With no motion data that pipeline holds its stale value, so at an engage the chase
-   runs its angle (camera+0x15c0) to its up target of -75 and the camera looks at the sky, whatever the
-   pitch field says. The wrapper holds the tilt at rest through the sentinel and once at engage, so the
-   chase starts from its near-level default instead. */
-#include "nx/runtime/inkypaint_mouselook_raiders.h"
+   The update's look direction is built from the eye at camera+0x70 and the interest point behind the
+   pointer at camera+0x60, and camera+0x198 is the degenerate fallback of that build. The eye/interest pair
+   was turned after the update, together with the chased interest target camera+0x1674 about the chased eye
+   target camera+0x1680, on the theory that the next pass would keep the turn. It did not: the horizontal
+   view did not move. The chase and reset overwrite that pair before it reaches the picture, or the picture
+   reads another field. Do not repeat that change without a trace of the rendered direction.
+
+   The pitch the update takes from the controller's attitude matrix at [[camera+0x1828]+0x68]+0x3f50 is
+   stored at camera+0x15c8, which the wrapper sets to the pitch the mouse has turned to, so the game's
+   limits still apply. The pitch the game RENDERS is the elevation of the eye-to-interest direction, so the
+   screen-space factor reads that direction.
+
+   The game renders an eye/interest height pair that a spline chases, and the chase's parameter is the
+   sensor-side tilt at camera+0x178. With no motion data that pipeline holds its stale value, so at an
+   engage the chase runs its angle (camera+0x15c0) to its up target of -75 and the camera looks at the sky.
+   The wrapper holds the tilt at rest through the sentinel and once at engage, so the chase starts from its
+   near-level default instead. */
+#include "nx/runtime/inkypaint_mouselook.h"
 #include "nx/runtime/inkypaint_mouselook_common.h"
 #include "nx/runtime/driver/inkypaint.h"
-#include "nx/runtime/platform/log.h"
-#include "nx/hle/hle.h"
-#include <string.h>
 
-static EngineHook g_raiders_camera;
+/* one heading, turned in place: a zero pivot is the world origin */
+static const MouselookTurn g_turns_0400[] = {{0, 0, 0x198, 0}};
 
-static MouselookCam g_cam = {
-    .pitch_off = 0x15c8,
-    .sensor_off = 0x1828,
-    .sensor_link = 0x68,
-    .view_off = 0x198,
-    .hold_off = 0x178,
-    .angle_off = 0x15c0,
-    .limit_up = 60.0f,
-    .limit_down = -PITCH_LIMIT,
+MouselookGame g_mouselook_0400 = {
+    .title_id = INKYPAINT_RAIDERS_TITLE_ID,
+    .name = "raiders camera",
+    .hook = {.address = 0xa47f220, .words = {0xd503237f, 0xd10603ff, 0x6d0e3bef, 0x6d0f33ed}},
+    .camera =
+        {
+            .pitch_off = 0x15c8,
+            .sensor_off = 0x1828,
+            .sensor_link = 0x68,
+            .view_off = 0x198,
+            .hold_off = 0x178,
+            .angle_off = 0x15c0,
+            .eye_off = 0x70,
+            .interest_ptr_off = 0x60,
+            .turns = g_turns_0400,
+            .turns_n = 1,
+            .limit_up = 60.0f,
+            .limit_down = -PITCH_LIMIT,
+        },
 };
-
-static void camera_update(CPU* c, uint64_t entry) {
-    inkypaint_mouselook_update(c, entry, &g_cam, &g_raiders_camera);
-}
-
-void inkypaint_mouselook_raiders_init(void) {
-    if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_RAIDERS_TITLE_ID) return;
-    /* The addresses and words below are the product.100 build's. */
-    static const uint32_t words[4] = {0xd503237f, 0xd10603ff, 0x6d0e3bef, 0x6d0f33ed};
-    g_raiders_camera.address = 0xa47f220;
-    memcpy(g_raiders_camera.words, words, sizeof words);
-    g_raiders_camera.wrapper = camera_update;
-    g_raiders_camera.name = "raiders camera";
-    if (!inkypaint_hook_install(&g_raiders_camera)) return;
-    inkypaint_mouselook_limits(&g_cam);
-    LOG("mouselook: raiders camera hook ready, used while native_mouse_camera is on\n");
-}
