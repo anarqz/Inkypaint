@@ -22,6 +22,11 @@ int gamepad_slot_kept_type(int slot);
    notice, and its end when the controller returns or + (plus, held on any controller) is let go. now_ns:
    plat_ns's, the clock the gamepads' arrivals and leavings and the overlay's notices are told by */
 void gamepad_console(int plus, u64 now_ns);
+/* before SDL starts: under Steam Input, the controllers that Steam hides become motion sources behind its pad */
+void gamepad_steam_reveal(void);
+/* 1 for a controller that Steam hides, open for its sensors only: its buttons and sticks are Steam's pad's, and the
+   menu, the prepare screen and the players ignore its events */
+int gamepad_motion_only(u32 id);
 /* enumerate connected SDL joysticks at startup, or inspect one newly attached joystick */
 void gamepad_scan(void);
 void gamepad_detect(u32 id);

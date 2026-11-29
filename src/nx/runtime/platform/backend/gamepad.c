@@ -175,18 +175,120 @@ int gamepad_of_player(int slot) {
     return i;
 }
 
-static int is_open(SDL_JoystickID id) {
-    int i;
-    for (i = 0; i < SNX_GAMEPADS; i++)
-        if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) return 1;
-    return 0;
-}
 /* the lines of snx_pad_motion_enable (pad_sdl.c), which turns a pad's motion sensors on */
 static void say_motion(int warn, const char* line) {
     if (warn)
         WARN("input: %s\n", line);
     else
         LOG("input: %s\n", line);
+}
+/* Steam Input. A game that Steam starts gets SDL_GAMECONTROLLER_IGNORE_DEVICES, the vendor and product ids of the
+   controllers that Steam reads itself, and sees Steam's virtual gamepad in their place. That pad has no motion
+   sensors, so the gyro did nothing under Steam. gamepad_steam_reveal clears the list before SDL starts. Each player
+   still plays on Steam's pad, so Steam's remaps apply and no press is read twice. A listed controller is opened for
+   its gyro and accelerometer only (g_behind), and the player on the Steam pad in front of it reads them. Steam turns
+   a controller's gyro off (its reports then hold zeros) while the game's Steam layout binds nothing to the gyro */
+#define STEAM_LISTED_MAX 32
+static u16 g_steam_listed[STEAM_LISTED_MAX][2]; /* vendor, product */
+static int g_steam_listed_n;
+static SDL_Gamepad* g_behind[SNX_GAMEPADS];
+void gamepad_steam_reveal(void) {
+    const char* at = getenv(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
+    char* end;
+    while (at && *at && g_steam_listed_n < STEAM_LISTED_MAX) { /* "0x28DE/0x1102,0x28DE/0x1142,..." */
+        unsigned long vendor = strtoul(at, &end, 0), product;
+        if (end == at || *end != '/') break;
+        at = end + 1;
+        product = strtoul(at, &end, 0);
+        if (end == at || vendor > 0xffff || product > 0xffff) break;
+        g_steam_listed[g_steam_listed_n][0] = (u16)vendor;
+        g_steam_listed[g_steam_listed_n][1] = (u16)product;
+        g_steam_listed_n++;
+        at = end + strspn(end, ", ");
+    }
+    if (!g_steam_listed_n) return;
+    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, "", SDL_HINT_OVERRIDE);
+    LOG("input: Steam Input hides %d controller type(s) from the game: they are opened for their motion sensors "
+        "only, behind Steam's virtual gamepad\n",
+        g_steam_listed_n);
+}
+/* the ids of the device itself: SDL reports a Steam pad's vendor and product as those of the controller behind it,
+   and only the GUID keeps the pad's own */
+static void own_ids(SDL_JoystickID id, u16* vendor, u16* product) {
+    SDL_GetJoystickGUIDInfo(SDL_GetJoystickGUIDForID(id), vendor, product, NULL, NULL);
+}
+/* Steam's virtual gamepad, by the ids that SDL tells it by (SDL_IsJoystickSteamVirtualGamepad): 28de:11ff, and on
+   macOS an Xbox 360 wired pad (045e:028e) of version 0 */
+static int steam_pad(SDL_JoystickID id) {
+    u16 vendor, product, version;
+    SDL_GetJoystickGUIDInfo(SDL_GetJoystickGUIDForID(id), &vendor, &product, &version, NULL);
+#ifdef __APPLE__
+    if (vendor == 0x045e && product == 0x028e && version == 0) return 1;
+#endif
+    return (vendor == 0x28de && product == 0x11ff) ||
+           (vendor && (vendor != SDL_GetJoystickVendorForID(id) || product != SDL_GetJoystickProductForID(id)));
+}
+static int steam_listed(SDL_JoystickID id) {
+    u16 vendor, product;
+    int i;
+    own_ids(id, &vendor, &product);
+    for (i = 0; i < g_steam_listed_n; i++)
+        if (g_steam_listed[i][0] == vendor && g_steam_listed[i][1] == product) return 1;
+    return 0;
+}
+/* the controller behind a player's Steam pad: the k-th listed one with the ids that the k-th such pad reports, else
+   the k-th listed one */
+static SDL_Gamepad* behind(int slot) {
+    SDL_Gamepad* g = slot >= 0 && slot < SNX_GAMEPADS ? g_pads[slot] : NULL;
+    u16 vendor, product, v, p;
+    int i, k = 0, any = 0, pass;
+    if (!g || !g_steam_listed_n || !steam_pad(SDL_GetGamepadID(g))) return NULL;
+    vendor = SDL_GetGamepadVendor(g);
+    product = SDL_GetGamepadProduct(g);
+    for (i = 0; i < slot; i++)
+        if (g_pads[i] && steam_pad(SDL_GetGamepadID(g_pads[i]))) {
+            any++;
+            k += SDL_GetGamepadVendor(g_pads[i]) == vendor && SDL_GetGamepadProduct(g_pads[i]) == product;
+        }
+    for (pass = 0; pass < 2; pass++) {
+        int left = pass ? any : k;
+        for (i = 0; i < SNX_GAMEPADS; i++) {
+            if (!g_behind[i]) continue;
+            own_ids(SDL_GetGamepadID(g_behind[i]), &v, &p);
+            if ((pass || (v == vendor && p == product)) && left-- == 0) return g_behind[i];
+        }
+    }
+    return NULL;
+}
+/* a listed controller, for its sensors */
+static void open_behind(SDL_JoystickID id) {
+    u16 vendor, product;
+    int i;
+    for (i = 0; i < SNX_GAMEPADS && g_behind[i]; i++) continue;
+    if (i == SNX_GAMEPADS) return;
+    if (!(g_behind[i] = SDL_OpenGamepad(id))) {
+        WARN("input: cannot open %s behind Steam Input for its motion sensors: %s\n",
+             SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "a controller", SDL_GetError());
+        return;
+    }
+    own_ids(id, &vendor, &product);
+    LOG("input: motion from %s (%04x:%04x), the controller behind Steam Input's virtual gamepad. Its buttons come "
+        "from Steam's pad. Without a gyro binding in the game's Steam layout, Steam sends its gyro as zeros\n",
+        SDL_GetGamepadName(g_behind[i]) ? SDL_GetGamepadName(g_behind[i]) : "a controller", vendor, product);
+    snx_pad_motion_enable(g_behind[i], say_motion);
+}
+int gamepad_motion_only(u32 id) {
+    int i;
+    for (i = 0; i < SNX_GAMEPADS; i++)
+        if (g_behind[i] && SDL_GetGamepadID(g_behind[i]) == id) return 1;
+    return 0;
+}
+static int is_open(SDL_JoystickID id) {
+    int i;
+    for (i = 0; i < SNX_GAMEPADS; i++)
+        if ((g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) || (g_behind[i] && SDL_GetGamepadID(g_behind[i]) == id))
+            return 1;
+    return 0;
 }
 /* SDL reads SDL_GAMECONTROLLERCONFIG_FILE during initialization. Without that override, load the user's mappings
    from the same configuration directory as the game's .ini. Mapping a connected joystick raises GAMEPAD_ADDED. */
@@ -315,6 +417,10 @@ void gamepad_open(u32 id) {
     int i;
     char guid[33];
     if (is_open(id)) return;
+    if (g_steam_listed_n && steam_listed(id)) {
+        open_behind(id);
+        return;
+    }
     if (g_settings.controller_assignment) { /* as a console's: opened first, as its serial says who it is */
         SDL_Gamepad* g = SDL_OpenGamepad(id);
         char who[64];
@@ -373,6 +479,12 @@ void gamepad_open(u32 id) {
 }
 void gamepad_close(u32 id) {
     int i;
+    for (i = 0; i < SNX_GAMEPADS; i++)
+        if (g_behind[i] && SDL_GetGamepadID(g_behind[i]) == id) {
+            SDL_CloseGamepad(g_behind[i]);
+            g_behind[i] = NULL;
+            return;
+        }
     for (i = 0; i < SNX_GAMEPADS; i++)
         if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) {
             g_left_type[i] = SDL_GetGamepadType(g_pads[i]);
@@ -586,8 +698,11 @@ void gamepad_state_slot(int slot, u64* buttons, i32 sticks[4]) {
 void gamepad_sensor_event(u32 id, int type, const float data[3]) {
     SensorSum* to;
     int slot, i;
-    for (slot = 0; slot < SNX_GAMEPADS; slot++)
-        if (g_pads[slot] && SDL_GetGamepadID(g_pads[slot]) == id) break;
+    for (slot = 0; slot < SNX_GAMEPADS; slot++) { /* the player whose motion this pad gives */
+        SDL_Gamepad* from = behind(slot);
+        if (!from) from = g_pads[slot];
+        if (from && SDL_GetGamepadID(from) == id) break;
+    }
     if (slot == SNX_GAMEPADS) return;
     switch (type) {
     case SDL_SENSOR_ACCEL: to = &g_accel_sum[slot][SUM_MAIN]; break;
@@ -637,6 +752,7 @@ void gamepad_motion(int slot, PadMotion out[2]) {
     int left, right;
     memset(out, 0, 2 * sizeof *out);
     if (slot < 0 || slot >= SNX_GAMEPADS || !(g = g_pads[slot])) return;
+    if (behind(slot)) g = behind(slot); /* Steam's pad: the motion of the controller behind it */
     left = sample_sensor(g, slot, SUM_LEFT, SDL_SENSOR_ACCEL_L, SDL_SENSOR_GYRO_L, &out[0]);
     right = sample_sensor(g, slot, SUM_RIGHT, SDL_SENSOR_ACCEL_R, SDL_SENSOR_GYRO_R, &out[1]);
     if (!left && !right) sample_sensor(g, slot, SUM_MAIN, SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO, &out[0]);

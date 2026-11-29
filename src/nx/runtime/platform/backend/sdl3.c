@@ -625,6 +625,7 @@ void video_init(const char* title, const char* addons) {
     /* gamescope composites X11 windows (Xwayland) as its games' own; its Wayland side is newer, and a ROG Ally in game
        mode showed black with the game heard. X11 first there, Wayland if it isn't */
     if (backend_gamescope()) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
+    gamepad_steam_reveal();
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) fatal("SDL could not start its video: %s", SDL_GetError());
     gamepad_scan();
     /* SDL subsystem initialization belongs to the main thread, before the guest can open audout sessions. */
@@ -951,9 +952,11 @@ static int fatal_screen(const char* msg) {
                         done = 1;
                     break;
                 /* a gamepad's the same: the D-pad moves, A does the item in focus, any other button closes */
-                case SDL_EVENT_GAMEPAD_BUTTON_DOWN: button = e.gbutton.button; break;
+                case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+                    if (!gamepad_motion_only(e.gbutton.which)) button = e.gbutton.button;
+                    break;
                 case SDL_EVENT_GAMEPAD_BUTTON_UP:
-                    if (e.gbutton.button != button) break;
+                    if (e.gbutton.button != button || gamepad_motion_only(e.gbutton.which)) break;
                     button = -1;
                     if (e.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP)
                         panel.focus = (panel.focus + SNX_OVERLAY_ERROR_ITEMS - 1) % SNX_OVERLAY_ERROR_ITEMS;
@@ -1527,7 +1530,7 @@ static u32* press_pad(SDL_JoystickID id) {
    opens a waiting pad (press_pads_held), so a report that came before then doesn't press. One that comes after does:
    no event tells a pad's first report from a press */
 static void press_pad_held(SDL_JoystickID id, int opened) {
-    SDL_Gamepad* pad = SDL_GetGamepadFromID(id);
+    SDL_Gamepad* pad = gamepad_motion_only(id) ? NULL : SDL_GetGamepadFromID(id);
     u32* held = pad ? press_pad(id) : NULL;
     if (!held) return;
     if (opened) *held = 0;
@@ -1857,6 +1860,13 @@ void video_poll(void) {
             gamepad_sensor_event(e.gsensor.which, e.gsensor.sensor, e.gsensor.data);
             continue;
         }
+        if (((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+             gamepad_motion_only(e.gbutton.which)) ||
+            (e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && gamepad_motion_only(e.gaxis.which)) ||
+            ((e.type == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN || e.type == SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION ||
+              e.type == SDL_EVENT_GAMEPAD_TOUCHPAD_UP) &&
+             gamepad_motion_only(e.gtouchpad.which)))
+            continue; /* Steam's pad gives the same press */
         int action = e.type == SDL_EVENT_KEY_DOWN ? key_action(&e.key) : -1; /* the runtime key it is */
         if (press_event(&e, action)) continue;
         if (aim_event(&e)) continue;

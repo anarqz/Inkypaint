@@ -1223,6 +1223,13 @@ snx_test_target(snx-test-gamepad 11)
 target_link_libraries(snx-test-gamepad PRIVATE scarletnx-common snx_pad_sdl snx_splash m)
 target_include_directories(snx-test-gamepad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
 add_test(NAME gamepad COMMAND snx-test-gamepad)
+add_executable(snx-test-gamepad-steam gamepad_steam.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/backend/gamepad.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/connect.c" "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
+    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
+snx_test_target(snx-test-gamepad-steam 11)
+target_link_libraries(snx-test-gamepad-steam PRIVATE scarletnx-common snx_pad_sdl snx_splash m)
+target_include_directories(snx-test-gamepad-steam PRIVATE "${PROJECT_BINARY_DIR}/generated")
+add_test(NAME gamepad_steam COMMAND snx-test-gamepad-steam)
 
 add_executable(snx-test-kbm kbm.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/backend/kbm.c"
     "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_motion.c")

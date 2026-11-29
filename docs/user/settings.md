@@ -283,6 +283,13 @@ The settings, each with its extension and, where one took it in, the Vulkan vers
 | `gamepad_p<N>_type` | `0` | The controller the game sees for player N: `0` as it is, `1` Pro Controller, `2` two Joy-Cons, `3` a left Joy-Con, `4` a right one |
 | `gamepad_p<N>_swap_ab`, `gamepad_p<N>_rumble`, `gamepad_p<N>_map` | `-1`, `-10`, empty | Player N's own `gamepad_swap_ab`, `gamepad_rumble` and `gamepad_map`; at these values, every player's |
 
+Steam Input: a game that Steam starts sees Steam's virtual gamepad in place of the controllers that Steam reads, and
+that pad has no gyro. The runtime clears Steam's list (`SDL_GAMECONTROLLER_IGNORE_DEVICES`) before SDL starts. Each
+player still plays on Steam's pad, so Steam's remaps apply, and the motion comes from the controller behind it. The log
+says `input: motion from ... the controller behind Steam Input's virtual gamepad`. Steam sends a controller's gyro as
+zeros while the game's Steam layout binds nothing to the gyro. In the layout, set Gyro Behavior to "As Mouse", with its
+activation on a button that the game does not use.
+
 ## Shortcuts
 
 The runtime's keys while a game plays. Each is a key as SDL names it (`F1`, `Pause`, `Return`, `Escape`, `A`), after
