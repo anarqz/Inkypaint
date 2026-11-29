@@ -248,9 +248,7 @@ void vk_rtdump_event(const char* what, const Surf* s) {
 }
 
 static int blittable(VkFormat f) {
-    VkFormatProperties p = {0};
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
-    return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
+    return (vk_format_properties(f)->optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
 }
 
 /* one color target as it is at the end of the pass */

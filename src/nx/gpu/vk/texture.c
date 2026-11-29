@@ -766,7 +766,6 @@ static VkFormat later_bc7(VkFormat rgba8) {
 /* t's image in format fmt: what tex_create makes it (vf has to live until it is made), storage where fmt is sampled
    so too (*storage) */
 static void tex_info(const Surf* t, VkFormat fmt, VkImageCreateInfo* ii, VkViewFormats* vf, int* storage) {
-    VkFormatProperties fp;
     const int is3d = t->type == VK_IMAGE_VIEW_TYPE_3D;
     *ii = (VkImageCreateInfo){.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                               .imageType = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
@@ -780,7 +779,7 @@ static void tex_info(const Surf* t, VkFormat fmt, VkImageCreateInfo* ii, VkViewF
                                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                        (t->msaa ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &fp);
+    VkFormatProperties fp = *vk_format_properties(fmt);
     *storage = !t->msaa && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
     if (*storage) ii->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (!is3d && t->layers >= 6 && t->w == t->h && !t->msaa) ii->flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -909,8 +908,7 @@ static void tex_image_swap(Surf* t, VkImage img, VmaAllocation mem, u64 bytes, V
     t->mem = mem;
     vk_surf_bytes(t, bytes);
     t->f.vk = fmt;
-    VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &fp);
+    VkFormatProperties fp = *vk_format_properties(fmt);
     t->storage_capable = !t->msaa && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
     t->layout = copied ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     t->stage = copied ? VK_PIPELINE_STAGE_2_COPY_BIT : 0;
@@ -1340,16 +1338,11 @@ void vk_tex_note_writeback(Surf* t) {
 }
 
 static int format_samples(VkFormat f) {
-    static VkFormat ok[64], bad[64];
-    static int nok, nbad;
-    for (int i = 0; i < nok; i++)
-        if (ok[i] == f) return 1;
+    static VkFormat bad[64];
+    static int nbad;
     for (int i = 0; i < nbad; i++)
         if (bad[i] == f) return 0;
-    VkFormatProperties p;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
-    int r = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-    if (r && nok < 64) ok[nok++] = f;
+    int r = (vk_format_properties(f)->optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
     if (!r && nbad < 64) {
         bad[nbad++] = f;
         WARN("vulkan: the GPU can't sample format %d (textures in it aren't drawn)\n", (int)f);
@@ -1514,10 +1507,8 @@ static Surf* tex_create(u64 gva, u32 w, u32 h, u32 layers, u32 d3, u32 levels, V
 /* a scaled target (resolution= other than 1) reaches an image of the guest's size by a blit, which f's tiling has to
    take both ways */
 static int can_blit(VkFormat f) {
-    VkFormatProperties p = {0};
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
-    return (p.optimalTilingFeatures & need) == need;
+    return (vk_format_properties(f)->optimalTilingFeatures & need) == need;
 }
 /* rt's top-left sw x sh pixels, all its layers, into c at the guest's size, as a write-back would give them to guest
    memory (scale_blit: integers nearest): blitted straight where c has rt's format, else into an image of rt's format

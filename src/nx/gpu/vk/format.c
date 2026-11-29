@@ -28,6 +28,52 @@ static int has_features(VkFormat f, VkFormatFeatureFlags2 need) {
     return (features.optimalTilingFeatures & need) == need;
 }
 
+/* the device's answers about its formats never change, and the questions repeat while surfaces and textures are
+   made: the answer of a format is kept, so a burst of creations asks the driver once. The GPU thread alone calls
+   this, so the cache needs no lock. N covers every core format; an extended one past it is asked each time */
+const VkFormatProperties* vk_format_properties(VkFormat f) {
+    enum { N = 256 };
+    static VkFormatProperties known[N];
+    static u32 seen[(N + 31) / 32];
+    if ((unsigned)f >= N) {
+        static VkFormatProperties odd;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &odd);
+        return &odd;
+    }
+    if (!(seen[f >> 5] & (1u << (f & 31)))) {
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &known[f]);
+        seen[f >> 5] |= 1u << (f & 31);
+    }
+    return &known[f];
+}
+
+/* vkGetPhysicalDeviceImageFormatProperties of an OPTIMAL-tiling image, kept by format, type, usage and flags:
+   1 with *out filled when the device takes the format, 0 when it does not (out can be null) */
+int vk_image_format_properties(VkFormat f, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags,
+                               VkImageFormatProperties* out) {
+    struct Answer {
+        VkFormat f;
+        VkImageType type;
+        VkImageUsageFlags usage;
+        VkImageCreateFlags flags;
+        int ok;
+        VkImageFormatProperties props;
+    };
+    static struct Answer kept[64];
+    static int n;
+    for (int i = 0; i < n; i++)
+        if (kept[i].f == f && kept[i].type == type && kept[i].usage == usage && kept[i].flags == flags) {
+            if (kept[i].ok && out) *out = kept[i].props;
+            return kept[i].ok;
+        }
+    VkImageFormatProperties p = {0};
+    int ok = vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, f, type, VK_IMAGE_TILING_OPTIMAL, usage, flags, &p) ==
+             VK_SUCCESS;
+    if (n < (int)(sizeof kept / sizeof kept[0])) kept[n++] = (struct Answer){f, type, usage, flags, ok, p};
+    if (ok && out) *out = p;
+    return ok;
+}
+
 int vk_format_minmax_filter(VkFormat f) {
     return g_vk.feat12.samplerFilterMinmax && has_features(f, VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT);
 }
@@ -379,11 +425,10 @@ VkFmt vk_tic_format(u32 w0, int srgb) { return tic_format(w0, srgb, native_block
 VkFmt vk_tic_format_3d(u32 w0, int srgb) {
     VkFmt f = vk_tic_format(w0, srgb);
     if (!is_native_block(f.vk)) return f;
-    VkImageFormatProperties p;
-    if (vkGetPhysicalDeviceImageFormatProperties(
-            g_vk.phys, f.vk, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL,
-            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &p) == VK_SUCCESS)
+    if (vk_image_format_properties(f.vk, VK_IMAGE_TYPE_3D,
+                                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, NULL))
         return f;
     return tic_format(w0, srgb, 0);
 }
@@ -433,8 +478,6 @@ VkFormat vk_raw_format(u32 bpp) {
 
 int vk_ms_supported(VkFormat f, VkImageUsageFlags usage, VkImageCreateFlags flags, u32 msaa) {
     VkImageFormatProperties p;
-    if (vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, f, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, flags,
-                                                 &p) != VK_SUCCESS)
-        return 0;
+    if (!vk_image_format_properties(f, VK_IMAGE_TYPE_2D, usage, flags, &p)) return 0;
     return (p.sampleCounts & ds_msaa_samples(msaa)) != 0;
 }

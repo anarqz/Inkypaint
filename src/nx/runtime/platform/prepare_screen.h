@@ -27,7 +27,7 @@ void prepare_screen_set(const SnxRunTheme* theme, const char* name, const SnxPre
                         const char (*notes)[SNX_PREPARE_NOTE_SIZE], int nnotes, const char* foot, u64 now_ms);
 struct RendererPrepare;
 /* the kinds of step prepare_screen_steps makes, by their place in its began */
-enum { SNX_PREPARE_FIND, SNX_PREPARE_TRANSLATE, SNX_PREPARE_PIPES, SNX_PREPARE_KINDS };
+enum { SNX_PREPARE_FIND, SNX_PREPARE_TRANSLATE, SNX_PREPARE_PIPES, SNX_PREPARE_WARM, SNX_PREPARE_KINDS };
 /* The steps for the renderer's progress p (gpu/renderer.h) into steps, SNX_PREPARE_KINDS at most, each once it has
    work: the files looked in for the game's shaders (how many, and the one looked in now), the shaders translated, and
    the pipelines of earlier runs made. began: when each kind of step was first seen at work, 0 until it is (then set to

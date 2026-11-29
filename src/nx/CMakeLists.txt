@@ -36,7 +36,7 @@ endfunction()
 snx_component(core runtime/main.c runtime/maintenance.c runtime/arm.c runtime/loader.c runtime/rtapi.c runtime/hints.c runtime/clock.c runtime/pause.c runtime/state.c runtime/state_fns.c runtime/state_file.c runtime/crash.c runtime/options.c runtime/deprecated_env.c
               runtime/profile.c
               runtime/startup.c runtime/gdbstub.c runtime/present.c runtime/guest_jit.c runtime/guest_stats.c
-              runtime/cheats.c runtime/nce/nce.c runtime/nce/nce_host.c runtime/nce/nce_net.c runtime/inkypaint_display.c runtime/inkypaint_mouselook.c runtime/inkypaint_presence.c runtime/inkypaint_teamlight.c runtime/inkypaint_launcher.c runtime/inkypaint_graphics.c runtime/inkypaint_heapscale.c runtime/inkypaint_framerate.c runtime/inkypaint_calltrace.c runtime/inkypaint_ui.c runtime/inkypaint_npln.c)
+              runtime/cheats.c runtime/nce/nce.c runtime/nce/nce_host.c runtime/nce/nce_net.c runtime/inkypaint_display.c runtime/inkypaint_mouselook_common.c runtime/inkypaint_mouselook_0100.c runtime/inkypaint_mouselook.c runtime/inkypaint_mouselook_raiders.c runtime/inkypaint_presence.c runtime/inkypaint_teamlight.c runtime/inkypaint_launcher.c runtime/inkypaint_hooks.c runtime/inkypaint_graphics.c runtime/inkypaint_graphics_raiders.c runtime/inkypaint_heapscale.c runtime/inkypaint_framerate.c runtime/inkypaint_calltrace.c runtime/inkypaint_ui.c runtime/inkypaint_npln.c)
 target_link_libraries(snx_core PRIVATE snx_driver snx_lz4 snx_zstd snx_build_info)
 target_link_libraries(snx_core PUBLIC snx_settings_runtime) # the game's .ini's tables (cmake/settings.cmake)
 if(APPLE)

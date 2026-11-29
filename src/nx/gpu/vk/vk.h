@@ -830,6 +830,12 @@ VkFmt vk_tic_format_3d(u32 w0, int srgb);
 int vk_format_storage_write(VkFormat f);
 /* whether a sampler may take the least or greatest of the texels its linear filter reads of f (min/max reduction) */
 int vk_format_minmax_filter(VkFormat f);
+/* the device's answers about its formats, kept so a burst of creations asks the driver once */
+const VkFormatProperties* vk_format_properties(VkFormat f);
+/* OPTIMAL-tiling vkGetPhysicalDeviceImageFormatProperties, kept by format, type, usage and flags: 1 with *out
+   filled when the device takes the format, 0 when it does not (out can be null) */
+int vk_image_format_properties(VkFormat f, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags,
+                               VkImageFormatProperties* out);
 int vk_tic_reads_stencil(const u32* tic);
 /* sRGB and linear views of the same bytes: the twin of a color format, or the format itself when it has none */
 VkFormat vk_srgb_as(VkFormat f, int srgb);

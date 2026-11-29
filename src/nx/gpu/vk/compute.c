@@ -1042,7 +1042,7 @@ int vk_buffer_image(const u32* tic, int kind, VkBufImg* out) {
     bytes = texels * f.bpp;
     element = kind == 1 ? 4 : f.bpp;
     if (bytes > (64ull << 20) || bytes / element > g_vk.props.limits.maxTexelBufferElements) return 0;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &fp);
+    fp = *vk_format_properties(fmt);
     want = VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT |
            (kind == 1 ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT : 0);
     if ((fp.bufferFeatures & want) != want) return 0;

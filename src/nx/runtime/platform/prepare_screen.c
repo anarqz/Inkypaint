@@ -98,6 +98,11 @@ int prepare_screen_steps(const RendererPrepare* p, SnxPrepareStep* st, u64 began
                          p->pipes_made >= p->pipes);
         snprintf(s->detail, sizeof s->detail, "%s", "from earlier sessions");
     }
+    if (p->warm) { /* the shipped programs' parts, made into the driver's cache before their draws ask */
+        s = prepare_step(st, &n, &began[SNX_PREPARE_WARM], now_ms, "WARMING SHADERS", p->warm_made, p->warm,
+                         !p->scanning && p->warm_made >= p->warm);
+        snprintf(s->detail, sizeof s->detail, "parts for their first draws, %u already in the cache", p->warm_hit);
+    }
     return n;
 }
 

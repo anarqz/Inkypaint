@@ -10,6 +10,7 @@
 #include "nx/runtime/maintenance.h"
 #include "nx/runtime/inkypaint_display.h"
 #include "nx/runtime/inkypaint_graphics.h"
+#include "nx/runtime/inkypaint_graphics_raiders.h"
 #include "nx/runtime/inkypaint_framerate.h"
 #include "nx/runtime/inkypaint_mouselook.h"
 #include "nx/runtime/inkypaint_presence.h"
@@ -857,8 +858,18 @@ static void frontend_loop(void) {
         next += period;
         if (now > next + 100000000u)
             next = now;
-        else if (next > now)
-            plat_sleep_ns((i64)(next - now));
+        else
+            while (next > now && !g_quit) {
+                /* the mouse is collected between the display's passes at the input rate, so its motion
+                   lands in counts of that period whatever rate the game draws at: the camera that takes
+                   it does not wait for this loop's next pass */
+                unsigned hz = g_settings.input_rate;
+                u64 slice = next - now;
+                if (hz > 0 && slice > 1000000000ull / hz) slice = 1000000000ull / hz;
+                plat_sleep_ns((i64)slice);
+                now = plat_ns();
+                if (next > now) video_poll();
+            }
     }
     ini_poll(1); /* the settings the game's menu changed, even over an edit of the file */
     inkypaint_presence_exit(); /* on the thread that writes it */
@@ -924,7 +935,7 @@ static void prepare_wait(const char* title) {
             break;
         }
         /* a line after STALL_NS without progress, so that a pass that hangs leaves a trace */
-        at = p.files_seen + p.programs_done + p.pipes_made;
+        at = p.files_seen + p.programs_done + p.pipes_made + p.warm_made;
         if (at != was) {
             was = at;
             moved = now;
@@ -1357,6 +1368,7 @@ int snx_main(int argc, char** argv) {
     if (!g_arm_mod && !nce_on()) jit_init(launch_patches);
     inkypaint_display_init();
     inkypaint_graphics_init();
+    inkypaint_graphics_raiders_init();
     inkypaint_framerate_init();
     inkypaint_mouselook_init();
     inkypaint_presence_init();

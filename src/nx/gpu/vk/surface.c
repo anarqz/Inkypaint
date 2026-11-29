@@ -272,16 +272,13 @@ static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 
        encoded twice and comes out washed out */
     VkFormat storage_format = vk_srgb_as(f.vk, 0);
     VkImageCreateFlags flags = 0;
-    VkFormatProperties format_props;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, storage_format, &format_props);
+    VkFormatProperties format_props = *vk_format_properties(storage_format);
     if ((!msaa || g_vk.feat.shaderStorageImageMultisample) &&
         (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
         VkImageCreateFlags storage_flags =
             storage_format != f.vk ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0;
-        VkImageFormatProperties image_props;
-        if (vkGetPhysicalDeviceImageFormatProperties(g_vk.phys, f.vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-                                                     usage | VK_IMAGE_USAGE_STORAGE_BIT, storage_flags,
-                                                     &image_props) == VK_SUCCESS) {
+        if (vk_image_format_properties(f.vk, VK_IMAGE_TYPE_2D, usage | VK_IMAGE_USAGE_STORAGE_BIT, storage_flags,
+                                       NULL)) {
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
             flags |= storage_flags;
             s->storage_capable = 1;
@@ -550,9 +547,7 @@ VkImage vk_unscaled_image(const Surf* s, u32 layers, VmaAllocation* mem) {
     return img;
 }
 static int blit_ok(VkFormat f, VkFormatFeatureFlags need) {
-    VkFormatProperties p;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
-    return (p.optimalTilingFeatures & need) == need;
+    return (vk_format_properties(f)->optimalTilingFeatures & need) == need;
 }
 /* a scaled target's contents move between its image and guest memory by blits: 0 when its format can't be blitted
    (said once) */

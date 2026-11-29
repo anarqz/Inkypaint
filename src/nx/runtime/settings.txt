@@ -150,6 +150,15 @@ setting TV resolution
     help The picture that the game is told the TV shows in TV mode: 0 = 1920x1080; 1 = 3840x2160 where the window's
     help display's mode is that large, else 1920x1080; 2 = 3840x2160 on any display. One game renders the parts it made
     help for a 4K TV only when this answer is 3840x2160. A Switch game is told 1920x1080
+setting Emulated TV resolution
+    key emulated_tv_resolution
+    int 0 3
+    default 1
+    startup
+    words 4K|1080p|720p|480p
+    help The picture one game's engine renders its window and its UI at, in place of the 4K one it builds for a
+    help TV: 0 = 3840x2160, 1 = 1920x1080, 2 = 1280x720, 3 = 854x480. Raiders only: the runtime patches the
+    help engine's resolution table when the game starts
 setting Fullscreen
     key fullscreen
     int 0 1
@@ -312,6 +321,46 @@ setting Shadows
     startup
     words Off|On
     help 0 = disables depth shadows and shadow post-processing in the engine
+setting Model detail
+    key lod_scale
+    float 0.05 1
+    default 1
+    startup
+    help 1 keeps the game's model detail distances. A lower value makes each model take its far detail
+    help earlier, which lowers the vertex cost of a frame
+setting Anti-aliasing
+    key anti_aliasing
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help Keep the game's shader anti-aliasing, or make the anti-aliasing pass take its plain variant
+setting Lens flares
+    key lens_flares
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help Keep the game's lens flares, or turn both of their passes off in the engine's environment settings
+setting Shadow map scale
+    key shadow_map_scale
+    float 0.05 1
+    default 1
+    startup
+    help 1 keeps the engine's shadow map size. A lower value scales it down, which lowers the cost of the shadow passes
+setting Shadow cascades
+    key shadow_cascades
+    int 0 8
+    default 0
+    startup
+    help The most shadow cascades the engine draws. 0 keeps what the game asks. Fewer lower the cost of shadows
+setting Environment effects
+    key field_env_effects
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help Keep the field's environment effects, or turn their passes off in the engine's environment settings
 setting Vsync
     key vsync
     label VSync
@@ -576,12 +625,13 @@ setting Quick pipelines
     help The draw waits for a usable pipeline. An optimized pipeline replaces it after a background compile
 setting Pipeline speculative warming
     key pipeline_warm
-    int 0 1
+    int 0 2
     default 1
     startup
-    words Off|On
+    words Off|Large|All
     help 1 = large shaders found during preparation are compiled into the driver's cache in the background, before a
-    help draw asks for them. 0 compiles only the pipelines draws or an earlier session's pipeline cache need
+    help draw asks for them. 2 = every shipped program's parts are, a long first compile that later runs take from the
+    help cache. 0 compiles only the pipelines draws or an earlier session's pipeline cache need
 setting Prepare shaders
     key prepare_shaders
     int 0 2
@@ -840,6 +890,31 @@ setting Native mouse camera
     words Off|On
     help 1 = the mouse turns the player's camera directly, like a PC game, instead of acting as the controller's
     help motion sensor. Chosen before launch. 0 = the game's own camera code runs unchanged
+setting Camera sensitivity
+    key mouselook_sensitivity
+    int 1 1000
+    default 100
+    step 1
+    help How far the native mouse camera turns horizontally, in percent: 100 = 0.06 degrees a count
+setting Camera vertical sensitivity
+    key mouselook_vertical_sensitivity
+    int 1 1000
+    default 100
+    step 1
+    help The native mouse camera's vertical turn, in percent of the horizontal one
+setting Screen-space camera turn
+    key mouselook_screen_space
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = the native mouse camera moves the same distance on screen on both axes at any tilt: the horizontal
+    help turn is divided by the cosine of the pitch, up to 3 times at the steep ends. 0 = equal degrees on both axes
+setting Input rate
+    key input_rate
+    int 50 240
+    default 100
+    help The rate input is collected at, in samples a second, between the display's own passes. The mouse's
+    help motion reaches the game in counts of this rate's period, so the native mouse camera turns evenly
 setting Mouse sensitivity
     key mouse_sensitivity
     int 5 1000
@@ -1310,13 +1385,13 @@ setting Mouselook trace
     help the camera
 setting Mouselook limit up
     key mouselook_up
-    float 0 90
+    float 0 80
     default 0
     startup
     help The highest pitch native_mouse_camera turns the camera to, in degrees, from 1. 0 = the hook's own limit
 setting Mouselook limit down
     key mouselook_down
-    float -90 0
+    float -80 0
     default 0
     startup
     help The lowest pitch native_mouse_camera turns the camera to, in degrees, to -1. 0 = the hook's own limit
