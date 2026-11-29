@@ -8,6 +8,7 @@
 #include <math.h>
 
 #define BASE_DEG       0.06f /* degrees per count at 100%, as kbm.c's motion aim */
+#define SCREEN_SPACE_MAX 3.0f  /* the largest horizontal speedup at a steep pitch */
 #define PI_F           3.14159265358979f
 #define YAW_SIGN       (-1.0f)
 #define SENTINEL_PITCH (-90.0f) /* what the camera holds as its pitch while it ignores the attitude */
@@ -116,7 +117,9 @@ void inkypaint_mouselook_update(CPU* c, uint64_t entry, MouselookCam* m, EngineH
            axes cover the same distance on the screen at any tilt without the whole camera slowing down. The
            pitch is the rendered one of this pass, after the hold has reset the level. */
         if (g_settings.screen_space_camera_turn)
-            view_turn /= fmaxf(cosf(screen_pitch * PI_F / 180.0f), 0.05f);
+            /* the exact factor is 1/cos, which grows without bound near straight down or up. The cap keeps
+               the last degrees from turning the camera several times faster than the rest */
+            view_turn /= fmaxf(cosf(screen_pitch * PI_F / 180.0f), 1.0f / SCREEN_SPACE_MAX);
         turn_targets(m, camera, view_turn);
     }
     /* mouselook_trace=1: the pitch we set, what the camera holds after its update, the tilt parameter and

@@ -130,8 +130,8 @@ const QVariantList& catalog() {
                         {option("50", "50%"), option("75", "75%"), option("100", "Same"), option("125", "125%"),
                          option("150", "150%"), option("200", "200%")}),
                 setting("mouselook_screen_space", "Keyboard and mouse", "Screen-space camera turn",
-                        "The experimental mouse camera moves the same distance on screen on both axes. When you look "
-                        "up or down, the vertical turn slows so it matches the horizontal one on screen.",
+                        "The experimental mouse camera moves the same distance on screen on both axes. The horizontal "
+                        "turn is divided by the cosine of the vertical angle, up to three times at the steep ends.",
                         "toggle", "0", false),
                 setting("gamepad_menu_layout", "Controllers", "Xbox/PlayStation layout in menus",
                         "Bottom button confirms in menus and activates visible A-button interaction prompts. Gameplay restores its own layout when the prompt disappears. Prompts keep Nintendo labels.", "toggle", "0", false)}),

@@ -195,8 +195,9 @@ enum SettingsCatalog {
                        defaultValue: "100"),
             SettingDef(key: "mouselook_screen_space", section: "Keyboard and mouse",
                        title: "Screen-space camera turn",
-                       detail: "The experimental mouse camera moves the same distance on screen on both axes. When "
-                           + "you look up or down, the vertical turn slows so it matches the horizontal one.",
+                       detail: "The experimental mouse camera moves the same distance on screen on both axes. The "
+                           + "horizontal turn is divided by the cosine of the vertical angle, up to three times at "
+                           + "the steep ends.",
                        kind: .toggle, defaultValue: "0"),
             SettingDef(key: "input_rate", section: "Keyboard and mouse", title: "Input rate",
                        detail: "How often the mouse and keyboard are collected between the display's passes. A higher "

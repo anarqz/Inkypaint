@@ -908,7 +908,7 @@ setting Screen-space camera turn
     default 0
     words Off|On
     help 1 = the native mouse camera moves the same distance on screen on both axes at any tilt: the horizontal
-    help turn is divided by the cosine of the pitch. 0 = equal degrees on both axes
+    help turn is divided by the cosine of the pitch, up to 3 times at the steep ends. 0 = equal degrees on both axes
 setting Input rate
     key input_rate
     int 50 240
