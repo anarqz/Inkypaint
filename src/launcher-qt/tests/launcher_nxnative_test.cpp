@@ -68,8 +68,14 @@ int main(int argc, char** argv) {
     gs.setPath(gp.settings());
     gs.set("nickname", "SquidKid");
     gs.set("fps_limit", "60");
+    gs.set("fullscreen", "1");
+    gs.set("aspect_mode", "dynamic");
+    gs.set("perf_overlay", "1");
     assert(gs.value("nickname") == "SquidKid");
     assert(gs.label("fps_limit") == "60 FPS");
+    assert(gs.value("fullscreen") == "1");
+    assert(gs.label("aspect_mode") == "Dynamic (match window)");
+    assert(gs.value("perf_overlay") == "1");
 
     std::cout << "launcher_nxnative passed\n";
     return 0;

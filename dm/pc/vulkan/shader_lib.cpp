@@ -913,12 +913,14 @@ uint32_t ShaderLibrary::find_host_mem_type(uint32_t bits) const {
 
 void ShaderLibrary::init(VkPhysicalDevice gpu, VkDevice device, const std::filesystem::path &shader_dir,
                          const std::filesystem::path &pipeline_cache_path,
-                         bool supports_push_descriptor, uint32_t max_push_descriptors) {
+                         bool supports_push_descriptor, uint32_t max_push_descriptors,
+                         uint32_t max_dynamic_ubos) {
     destroy();
     gpu_ = gpu;
     device_ = device;
     supports_push_descriptor_ = supports_push_descriptor;
     max_push_descriptors_ = max_push_descriptors;
+    max_dynamic_ubos_ = max_dynamic_ubos;
     shader_dir_ = shader_dir;
     cache_path_ = pipeline_cache_path;
 
@@ -1034,6 +1036,7 @@ bool ShaderLibrary::allocate_c1(VkDeviceSize bytes, VkBuffer &out_buf, VkDeviceS
 void ShaderLibrary::destroy() {
     if (device_) {
         for (const auto &[h, layout] : layouts_) {
+            if (layout.update_template) vkDestroyDescriptorUpdateTemplate(device_, layout.update_template, nullptr);
             if (layout.pipeline_layout) vkDestroyPipelineLayout(device_, layout.pipeline_layout, nullptr);
             if (layout.set_layout) vkDestroyDescriptorSetLayout(device_, layout.set_layout, nullptr);
         }
@@ -1197,6 +1200,20 @@ const ProgramLayout &ShaderLibrary::layout_for(std::span<const CompiledShader *c
         return a.binding < b.binding;
     });
 
+    uint64_t total_descs = 0;
+    for (const auto &b : list) total_descs += b.count;
+    const bool use_push = supports_push_descriptor_ && total_descs > 0 && total_descs <= max_push_descriptors_;
+    uint32_t dyn_ubo_count = 0;
+    if (!use_push && max_dynamic_ubos_ > 0) {
+        for (auto &b : list) {
+            if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.kind == BindingKind::CbufGame &&
+                b.count == 1 && dyn_ubo_count < max_dynamic_ubos_) {
+                b.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+                ++dyn_ubo_count;
+            }
+        }
+    }
+
     const uint64_t key = hash_bindings(list);
     const auto [first, last] = layouts_.equal_range(key);
     for (auto it = first; it != last; ++it)
@@ -1204,7 +1221,6 @@ const ProgramLayout &ShaderLibrary::layout_for(std::span<const CompiledShader *c
 
     std::vector<VkDescriptorSetLayoutBinding> vk_bindings;
     vk_bindings.reserve(list.size());
-    uint64_t total_descs = 0;
     for (const auto &b : list) {
         VkDescriptorSetLayoutBinding entry{};
         entry.binding = b.binding;
@@ -1212,9 +1228,7 @@ const ProgramLayout &ShaderLibrary::layout_for(std::span<const CompiledShader *c
         entry.descriptorCount = b.count;
         entry.stageFlags = b.stages;
         vk_bindings.push_back(entry);
-        total_descs += b.count;
     }
-    const bool use_push = supports_push_descriptor_ && total_descs > 0 && total_descs <= max_push_descriptors_;
     VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     if (use_push) dsl.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     dsl.bindingCount = static_cast<uint32_t>(vk_bindings.size());
@@ -1232,7 +1246,63 @@ const ProgramLayout &ShaderLibrary::layout_for(std::span<const CompiledShader *c
         throw std::runtime_error("vkCreatePipelineLayout failed");
     }
 
-    const auto it = layouts_.emplace(key, ProgramLayout{set_layout, pipe_layout, std::move(list), use_push});
+    VkDescriptorUpdateTemplate update_template = VK_NULL_HANDLE;
+    if (!use_push && !list.empty()) {
+        std::vector<VkDescriptorUpdateTemplateEntry> entries;
+        entries.reserve(list.size());
+        for (size_t i = 0; i < list.size(); ++i) {
+            VkDescriptorUpdateTemplateEntry e{};
+            e.dstBinding = list[i].binding;
+            e.dstArrayElement = 0;
+            e.descriptorCount = 1;
+            e.descriptorType = list[i].type;
+            e.offset = i * sizeof(DescUpdateSlot);
+            e.stride = sizeof(DescUpdateSlot);
+            entries.push_back(e);
+        }
+        VkDescriptorUpdateTemplateCreateInfo tci{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
+        tci.descriptorUpdateEntryCount = static_cast<uint32_t>(entries.size());
+        tci.pDescriptorUpdateEntries = entries.data();
+        tci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+        tci.descriptorSetLayout = set_layout;
+        if (vkCreateDescriptorUpdateTemplate(device_, &tci, nullptr, &update_template) != VK_SUCCESS)
+            update_template = VK_NULL_HANDLE;
+    }
+
+    ProgramLayout out{};
+    out.set_layout = set_layout;
+    out.pipeline_layout = pipe_layout;
+    out.update_template = update_template;
+    out.dynamic_ubo_count = dyn_ubo_count;
+    out.uses_push_descriptor = use_push;
+    for (const auto &b : list) {
+        if (b.kind == BindingKind::TextureBindless || b.kind == BindingKind::ImageBindless ||
+            b.kind == BindingKind::SbufBindlessUbo)
+            out.has_bindless_ubo_refs = true;
+        uint16_t slot_mask = 0;
+        if ((b.kind == BindingKind::CbufGame || b.kind == BindingKind::SbufBindlessUbo ||
+             b.kind == BindingKind::TextureBindless || b.kind == BindingKind::ImageBindless) &&
+            b.slot >= 0 && b.slot < 16) {
+            slot_mask |= static_cast<uint16_t>(1u << b.slot);
+        }
+        if (b.kind == BindingKind::TextureBindless && b.handle_type == 1 &&
+            b.sampler_cbuf >= 3 && b.sampler_cbuf - 3 < 16) {
+            slot_mask |= static_cast<uint16_t>(1u << (b.sampler_cbuf - 3));
+        }
+        if (b.kind == BindingKind::Auto && b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+            b.binding < 16) {
+            slot_mask |= static_cast<uint16_t>(1u << b.binding);
+        }
+        if (!slot_mask) continue;
+        if (b.stages & VK_SHADER_STAGE_VERTEX_BIT) out.ubo_slot_masks[0] |= slot_mask;
+        if (b.stages & VK_SHADER_STAGE_FRAGMENT_BIT) out.ubo_slot_masks[1] |= slot_mask;
+        if (b.stages & VK_SHADER_STAGE_GEOMETRY_BIT) out.ubo_slot_masks[2] |= slot_mask;
+        if (b.stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) out.ubo_slot_masks[3] |= slot_mask;
+        if (b.stages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) out.ubo_slot_masks[4] |= slot_mask;
+        if (b.stages & VK_SHADER_STAGE_COMPUTE_BIT) out.ubo_slot_masks[5] |= slot_mask;
+    }
+    out.bindings = std::move(list);
+    const auto it = layouts_.emplace(key, std::move(out));
     return it->second;
 }
 

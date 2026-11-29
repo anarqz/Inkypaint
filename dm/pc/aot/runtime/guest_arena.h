@@ -36,6 +36,9 @@ public:
     Region query(uint64_t address) const;
     std::span<const uint8_t> readable_prefix(uint64_t address, size_t limit) const;
     std::span<uint8_t> writable(uint64_t address, size_t size) const;
+    bool has_write_watch() const { return write_watch_; }
+    size_t page_size() const { return page_; }
+    bool collect_dirty_pages(uint64_t address, size_t size, std::vector<uint64_t> &out_pages, bool reset = true) const;
 
 private:
     Region query_locked(uint64_t address) const;
@@ -56,6 +59,7 @@ private:
     uint8_t *memory_;
     size_t size_;
     size_t page_;
+    bool write_watch_ = false;
     mutable std::mutex mutex_;
     std::vector<Region> regions_;
     std::vector<StackMapping> stack_mappings_;

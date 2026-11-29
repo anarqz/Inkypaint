@@ -4,7 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
+#include <cstring>
 #include <fstream>
+#include <iostream>
 #include <random>
 #include <sstream>
 
@@ -334,6 +337,79 @@ void HorizonBoot::set_nvn_api(std::string_view value) {
     const auto minor = component(value.substr(dot + 1));
     nvn_api_major = major;
     nvn_api_minor = minor;
+}
+
+void HorizonBoot::sync_dynamic_resolution() {
+    constexpr float kBase16x9 = 16.0f / 9.0f;
+    uint32_t target_w = 1920;
+    uint32_t target_h = 1080;
+    if (aspect_mode.load(std::memory_order_relaxed) == 1u && backing_render_w > 1920u && backing_render_h >= 720u) {
+        const float win_ar = std::clamp(window_aspect.load(std::memory_order_relaxed), 0.5f, 4.5f);
+        if (std::fabs(win_ar - kBase16x9) / kBase16x9 >= 0.015f) {
+            const float max_ar = static_cast<float>(backing_render_w) / static_cast<float>(backing_render_h);
+            if (win_ar <= max_ar) {
+                target_h = backing_render_h;
+                const uint32_t rounded = static_cast<uint32_t>(
+                    std::lround(static_cast<double>(target_h) * static_cast<double>(win_ar) / 16.0)) * 16u;
+                target_w = std::clamp(rounded, 512u, backing_render_w);
+            } else {
+                target_w = backing_render_w;
+                const uint32_t rounded = static_cast<uint32_t>(
+                    std::lround(static_cast<double>(target_w) / static_cast<double>(win_ar) / 8.0)) * 8u;
+                target_h = std::clamp(rounded, 360u, backing_render_h);
+            }
+        }
+    }
+    const float target_ar = static_cast<float>(target_w) / static_cast<float>(target_h);
+    const uint32_t prev_w = live_render_w.exchange(target_w, std::memory_order_relaxed);
+    const uint32_t prev_h = live_render_h.exchange(target_h, std::memory_order_relaxed);
+    render_aspect.store(target_ar, std::memory_order_relaxed);
+
+    bool applied = false;
+    if (gfxmgr_instance_bss) {
+        if (const auto slot = arena.readable_prefix(gfxmgr_instance_bss, sizeof(uint64_t)); slot.size() == sizeof(uint64_t)) {
+            uint64_t gfxmgr = 0;
+            std::memcpy(&gfxmgr, slot.data(), sizeof gfxmgr);
+            if (gfxmgr) {
+                if (auto sz = arena.writable(gfxmgr + 904, 8); sz.size() == 8) {
+                    uint32_t cur[2]{};
+                    std::memcpy(cur, sz.data(), sizeof cur);
+                    if (cur[0] >= 320u && cur[0] <= 4096u && cur[1] >= 240u && cur[1] <= 2160u &&
+                        (cur[0] != target_w || cur[1] != target_h)) {
+                        cur[0] = target_w;
+                        cur[1] = target_h;
+                        std::memcpy(sz.data(), cur, sizeof cur);
+                        applied = true;
+                    }
+                }
+            }
+        }
+    }
+    if (const uint64_t disp = display_buffer_addr.load(std::memory_order_acquire)) {
+        if (auto crop_mem = arena.writable(disp + 82, 18); crop_mem.size() == 18) {
+            int32_t crop[4]{};
+            std::memcpy(crop, crop_mem.data() + 2, sizeof crop);
+            if (crop[0] != 0 || crop[1] != 0 ||
+                crop[2] != static_cast<int32_t>(target_w) || crop[3] != static_cast<int32_t>(target_h)) {
+                crop_mem[0] = 1; // mCropDirty = 1
+                crop[0] = 0;
+                crop[1] = 0;
+                crop[2] = static_cast<int32_t>(target_w);
+                crop[3] = static_cast<int32_t>(target_h);
+                std::memcpy(crop_mem.data() + 2, crop, sizeof crop);
+                applied = true;
+            }
+        }
+    }
+    if (applied || prev_w != target_w || prev_h != target_h) {
+        static uint32_t logged_w = 0, logged_h = 0;
+        if (logged_w != target_w || logged_h != target_h) {
+            logged_w = target_w;
+            logged_h = target_h;
+            std::cerr << "[PC Aspect] live render resolution -> " << target_w << "x" << target_h
+                      << " (aspect " << target_ar << ", backing " << backing_render_w << "x" << backing_render_h << ")\n";
+        }
+    }
 }
 
 void HorizonBoot::read_profile(const std::filesystem::path &path, std::string_view main_build_id) {

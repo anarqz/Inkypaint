@@ -7,6 +7,7 @@ endif()
 
 find_package(Vulkan REQUIRED)
 find_package(Vulkan QUIET COMPONENTS glslangValidator)
+set(INKYPAINT_PC_RUNTIME_FINGERPRINT "" CACHE STRING "Content fingerprint from the PC title build driver")
 
 add_library(inkypaint-pc-vulkan STATIC
     vulkan/astc.cpp
@@ -77,7 +78,7 @@ enable_testing()
 option(INKYPAINT_PC_AOT "Build the x86-64 AArch64 recompiler and Vulkan NVN engine" OFF)
 if(INKYPAINT_PC_AOT)
     add_subdirectory(aot)
-    add_library(inkypaint-pc-vulkan-engine STATIC vulkan/engine.cpp)
+    add_library(inkypaint-pc-vulkan-engine STATIC vulkan/engine.cpp vulkan/perf_overlay.cpp)
     target_compile_features(inkypaint-pc-vulkan-engine PUBLIC cxx_std_20)
     target_include_directories(inkypaint-pc-vulkan-engine PRIVATE ../gfx/tex)
     target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC inkypaint-pc-vulkan inkypaint-aot-runtime)
@@ -99,6 +100,13 @@ if(INKYPAINT_PC_AOT)
         target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC "-framework Cocoa" "-framework QuartzCore")
     endif()
     if(TARGET inkypaint-aot-run)
+        if(INKYPAINT_PC_RUNTIME_FINGERPRINT)
+            foreach(runtime_target IN ITEMS inkypaint-pc-vulkan inkypaint-pc-vulkan-engine
+                                            inkypaint-aot-runtime inkypaint-aot-run)
+                target_compile_definitions(${runtime_target} PRIVATE
+                    INKYPAINT_PC_RUNTIME_FINGERPRINT=${INKYPAINT_PC_RUNTIME_FINGERPRINT})
+            endforeach()
+        endif()
         target_compile_definitions(inkypaint-aot-run PRIVATE INKYPAINT_AOT_VULKAN)
         target_link_libraries(inkypaint-aot-run PRIVATE inkypaint-pc-vulkan-engine)
     endif()

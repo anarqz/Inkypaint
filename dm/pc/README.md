@@ -43,6 +43,9 @@ test on a machine with a desktop session. The default offscreen tests write
 
 ### Windows x86-64 with MSYS2 CLANG64
 
+For the full Windows build, including the game runner with debugger symbols
+and the Qt launcher, see [build.md](../../build.md).
+
 Open the **MSYS2 CLANG64** terminal and update it with `pacman -Syu`. If the
 update closes the terminal, reopen it and repeat that command. Install the
 toolchain and the Vulkan probe and AOT runtime dependencies:
@@ -275,6 +278,23 @@ RTSS Vulkan manifest to `VK_ADD_IMPLICIT_LAYER_PATH` for the game process.
 For a custom RTSS install, add the full path to `RTSSVkLayer64.json` to that
 variable. Point RTSS application profiles at `inkypaint-aot-run.exe`.
 Set `DM_PC_RTSS=0` to skip the launcher's manifest lookup.
+
+### OpenSSL development files on Linux
+
+The PC build uses the system OpenSSL headers and libraries. If a Fedora
+x86-64 build reports a missing `openssl/configuration-x86_64.h`, install
+`openssl-devel.x86_64` with `sudo dnf install openssl-devel.x86_64`. If that
+package is installed and its header is missing, repair it with
+`sudo dnf reinstall openssl-devel.x86_64`. CMake checks the selected headers
+and libraries before compiling the runtime.
+
+### Rebuilding the runtime from an updated package
+
+The title build fingerprints the bundled host sources and includes the digest
+in the CMake compile commands for the PC runtime, renderer, and runner. Ninja
+rebuilds those objects together when the package contents change, even if a ZIP
+extraction preserved timestamps older than the previous build. The lifted
+game objects retain their own incremental build rules.
 
 ### Prepare the Vulkan pipeline cache during a PC build
 

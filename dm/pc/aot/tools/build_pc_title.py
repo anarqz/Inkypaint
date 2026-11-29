@@ -80,6 +80,23 @@ def compute_link_fingerprint(images: Path) -> str:
     return h.hexdigest()
 
 
+def compute_runtime_fingerprint() -> str:
+    # ZIP extraction and AppImage mounts can give changed sources older mtimes
+    # than the previous build's objects. Key the host compile commands on bytes.
+    dm = PC_DIR.parent
+    roots = (PC_DIR, dm / "gfx" / "nvn", dm / "gfx" / "tex", dm / "host")
+    extensions = {".c", ".cc", ".cpp", ".mm", ".h", ".hpp", ".inc", ".inl", ".cmake"}
+    h = hashlib.sha256()
+    for root in roots:
+        for source in sorted(root.rglob("*")):
+            if (source.suffix in extensions or source.name == "CMakeLists.txt") and source.is_file():
+                if root == dm / "host" and source.suffix not in {".h", ".inc"}:
+                    continue
+                h.update(source.relative_to(dm).as_posix().encode("utf-8") + b"\0")
+                h.update(hashlib.sha256(source.read_bytes()).digest())
+    return h.hexdigest()
+
+
 def lifted_outputs_ready(images: Path, gen: Path, modules: list[str]) -> bool:
     for mod in modules:
         if not (images / f"{mod}.img").is_file():
@@ -183,6 +200,7 @@ def main():
     want_window = "ON" if args.window else "OFF"
     want_modules_str = ";".join(modules)
     want_o0_str = ";".join(f.strip() for f in args.o0_files.split(",") if f.strip()) if args.o0_files else ""
+    runtime_fingerprint = compute_runtime_fingerprint()
 
     cmake_cmd = [
         "cmake", "-S", str(PC_DIR), "-B", str(build),
@@ -192,6 +210,7 @@ def main():
         f"-DINKYPAINT_PC_WINDOW={want_window}",
         f"-DINKYPAINT_AOT_RUN_MODULE={want_modules_str}",
         f"-DINKYPAINT_AOT_RUN_SOURCES={gen}",
+        f"-DINKYPAINT_PC_RUNTIME_FINGERPRINT:STRING={runtime_fingerprint}",
     ]
     use_ninja = bool(shutil.which("ninja"))
     if use_ninja:
@@ -248,6 +267,7 @@ def main():
                 or cache_vals.get("INKYPAINT_AOT_RUN_MODULE:STRING") != want_modules_str
                 or have_gen != want_gen
                 or cache_vals.get("INKYPAINT_AOT_O0_FILES:STRING", "") != want_o0_str
+                or cache_vals.get("INKYPAINT_PC_RUNTIME_FINGERPRINT:STRING") != runtime_fingerprint
             ):
                 opts_match = False
             build_ninja = build / "build.ninja"

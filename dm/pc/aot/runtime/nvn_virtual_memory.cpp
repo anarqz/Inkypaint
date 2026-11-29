@@ -4,6 +4,7 @@
 #include "guest_arena.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iterator>
 #include <vector>
@@ -28,12 +29,14 @@ uint64_t NvnVirtualMemory::reserve(uint64_t owner, uint64_t size) {
     if (size > VirtualEnd - address) return 0;
     release_locked(owner);
     pools_.emplace(address, Pool{owner, size, {}});
+    generation_.fetch_add(1, std::memory_order_release);
     return address;
 }
 
 void NvnVirtualMemory::release(uint64_t owner) {
     std::lock_guard lock(mutex_);
     release_locked(owner);
+    generation_.fetch_add(1, std::memory_order_release);
 }
 
 void NvnVirtualMemory::release_locked(uint64_t owner) {
@@ -90,26 +93,76 @@ bool NvnVirtualMemory::map(uint64_t base, std::span<const Mapping> requests) {
             request.offset > pool.size || request.size > pool.size - request.offset)
             return false;
     for (const auto &request : requests) replace(pool, request);
+    generation_.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+namespace {
+struct VmTlsEntry {
+    const NvnVirtualMemory *vm = nullptr;
+    uint64_t gen = 0;
+    uint64_t vstart = 0;
+    uint64_t vend = 0;
+    uint64_t phys_base = 0;
+};
+} // namespace
+
+bool NvnVirtualMemory::lookup_contiguous_run(uint64_t address, uint64_t size,
+                                             uint64_t &out_vstart, uint64_t &out_vend,
+                                             uint64_t &out_phys_base) {
+    if (address < VirtualBase) {
+        out_vstart = address;
+        out_vend = address + size;
+        out_phys_base = address;
+        return true;
+    }
+    const uint64_t gen = generation_.load(std::memory_order_acquire);
+    thread_local std::array<VmTlsEntry, 8> tls_cache{};
+    thread_local uint32_t tls_next = 0;
+    for (const auto &e : tls_cache) {
+        if (e.vm == this && e.gen == gen && address >= e.vstart && address < e.vend &&
+            size <= e.vend - address) {
+            out_vstart = e.vstart;
+            out_vend = e.vend;
+            out_phys_base = e.phys_base;
+            return true;
+        }
+    }
+    std::lock_guard lock(mutex_);
+    const auto after = pools_.upper_bound(address);
+    if (after == pools_.begin()) return false;
+    const auto &[base, pool] = *std::prev(after);
+    const auto offset = address - base;
+    const auto next = pool.mapped.upper_bound(offset);
+    if (offset >= pool.size || next == pool.mapped.begin()) return false;
+    const auto &[start, run] = *std::prev(next);
+    if (offset >= run.end || size > run.end - offset) return false;
+    out_vstart = base + start;
+    out_vend = base + run.end;
+    out_phys_base = run.address;
+    const uint64_t cur_gen = generation_.load(std::memory_order_relaxed);
+    tls_cache[tls_next++ & 7u] = {this, cur_gen, out_vstart, out_vend, out_phys_base};
     return true;
 }
 
 uint64_t NvnVirtualMemory::contiguous_backing(uint64_t address, uint64_t size) {
     if (address < VirtualBase) return address;
-    std::lock_guard lock(mutex_);
-    const auto after = pools_.upper_bound(address);
-    if (after == pools_.begin()) return 0;
-    const auto &[base, pool] = *std::prev(after);
-    const auto offset = address - base;
-    const auto next = pool.mapped.upper_bound(offset);
-    if (offset >= pool.size || next == pool.mapped.begin()) return 0;
-    const auto &[start, run] = *std::prev(next);
-    if (offset >= run.end || size > run.end - offset) return 0;
-    return run.address + (offset - start);
+    uint64_t vs = 0, ve = 0, pb = 0;
+    if (!lookup_contiguous_run(address, size, vs, ve, pb)) return 0;
+    return pb + (address - vs);
 }
 
 bool NvnVirtualMemory::download(GuestArena &arena, uint64_t address, std::span<uint8_t> destination) {
     if (address < VirtualBase) {
         const auto source = arena.readable_prefix(address, destination.size());
+        if (source.size() != destination.size()) return false;
+        std::memmove(destination.data(), source.data(), destination.size());
+        return true;
+    }
+    // Fast lock-free path for contiguous virtual runs (covers 99.9%+ of UBO & bindless handle reads).
+    uint64_t vs = 0, ve = 0, pb = 0;
+    if (lookup_contiguous_run(address, destination.size(), vs, ve, pb)) {
+        const auto source = arena.readable_prefix(pb + (address - vs), destination.size());
         if (source.size() != destination.size()) return false;
         std::memmove(destination.data(), source.data(), destination.size());
         return true;

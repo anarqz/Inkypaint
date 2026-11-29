@@ -58,7 +58,8 @@ void initialize(Ctx *context) {
     }
     const auto pool = read_guest<Pool>(context, builder.pool);
     const auto off = static_cast<uint64_t>(builder.offset);
-    if (pool.magic != PoolMagic || !pool.storage || off > pool.size || pool.size - off < sizeof(uint32_t)) {
+    if (pool.magic != PoolMagic || !pool.storage || off > pool.size || pool.size - off < sizeof(uint32_t) ||
+        (pool.storage + off) % alignof(uint32_t) != 0) {
         context->x[0] = 0;
         return;
     }
@@ -76,20 +77,19 @@ void get_value(Ctx *context) {
         context->x[0] = 0;
         return;
     }
+    if (auto *backend = horizon(context).gpu_backend) backend->poll_host_events();
     const auto backing = horizon(context).virtual_memory.contiguous_backing(ev.value_addr, sizeof(uint32_t));
     if (!backing) {
         context->x[0] = 0;
         return;
     }
-    const auto bytes = horizon(context).arena.readable_prefix(backing, sizeof(uint32_t));
+    const auto bytes = horizon(context).arena.writable(backing, sizeof(uint32_t));
     if (bytes.size() != sizeof(uint32_t)) {
         context->x[0] = 0;
         return;
     }
-    uint32_t value = 0;
-    std::memcpy(&value, bytes.data(), sizeof value);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    context->x[0] = value;
+    const std::atomic_ref<uint32_t> value(*reinterpret_cast<uint32_t *>(bytes.data()));
+    context->x[0] = value.load(std::memory_order_acquire);
 }
 
 void signal(Ctx *context) {
@@ -101,11 +101,9 @@ void signal(Ctx *context) {
     if (!backing) return;
     auto bytes = horizon(context).arena.writable(backing, sizeof(uint32_t));
     if (bytes.size() != sizeof(uint32_t)) return;
-    uint32_t cur = 0;
-    std::memcpy(&cur, bytes.data(), sizeof cur);
-    const uint32_t next = (mode == NVN_EVENT_SIGNAL_MODE_ADD) ? (cur + value) : value;
-    std::atomic_thread_fence(std::memory_order_release);
-    std::memcpy(bytes.data(), &next, sizeof next);
+    const std::atomic_ref<uint32_t> event(*reinterpret_cast<uint32_t *>(bytes.data()));
+    if (mode == NVN_EVENT_SIGNAL_MODE_ADD) event.fetch_add(value, std::memory_order_release);
+    else event.store(value, std::memory_order_release);
 }
 
 void get_pool(Ctx *context) {

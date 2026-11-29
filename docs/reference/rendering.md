@@ -55,6 +55,27 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** the PC vertex shader uses the NVN point size when the guest shader does not write one. After a pass writes a pitch-linear color target, the Vulkan backend copies the image out at the guest row pitch. Imported host memory receives the copy on the GPU. With staging memory, completed copies are applied before the fence wait returns.
 - **Found on:** Splatoon 3's Windows style-selection scene.
 
+### Async Vulkan buffer retirement follows submitted fences
+
+- **Symptom:** `VK_ERROR_DEVICE_LOST` at `vkQueueSubmit` during Splatoon 3 startup on a GTX 1050 Ti. The driver reports an invalid GPU write after the first VRAM mirror demotion, with zero compute dispatches.
+- **Cause:** the async worker reserves a ticket before it records or submits commands. Imported pool retirement and queue finish could advance the completed ticket to that reservation after waiting only for work already on the GPU. Replay could then destroy a mirror that its current command buffer still referenced. Repeated dirty-page uploads also lacked a dependency on earlier GPU reads and writes of the mirror.
+- **Fix:** fence completion advances through the last successful Vulkan submission. Mirror retirement accounts for the ticket being recorded, and pool replacement drains pending replay before releasing the old pool. Dirty-page copies to existing mirrors share a barrier before the first refresh and a barrier before reads resume.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md). The lifetime and ordering defects were found in code. The patched run passed the earlier failure point and lost the device again near city entry. The allocation involved in the fault remains unconfirmed. [GTX 1050 Ti logs](../../HANDOFF.md#gtx-1050-ti-device-loss-during-startup)
+
+### Vulkan passes reload attachments in the same layout
+
+- **Symptom:** the Splatoon 3 title screen on RX 6600 RADV draws the logo, sky, and some actors while most map geometry is black.
+- **Cause:** when replay resumes an attachment in its existing layout, an image transition is unnecessary and the render pass has no implicit transition dependency. Its attachment loads could run without visibility of earlier passes' stores.
+- **Fix:** the single-subpass render pass declares a framebuffer-local external dependency from color and depth/stencil stores to attachment loads and writes, including when replay resumes after a command-buffer split.
+- **Found on:** code review of the [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) RADV report. The rendering result still needs confirmation on RADV.
+
+### Vulkan allocation pressure during startup
+
+- **Symptom:** the RX 5700 XT tester reported a VRAM spike and driver reset as the Splatoon 3 startup log stopped. The last present preceded any compute dispatch or substantial mirror allocation.
+- **Cause:** the reported reset has no Vulkan result in the log. The allocator review found that an NVN pool created at an existing backing address leaked a second allocation. Mirrors also used a fixed budget derived from heap size, and replay could keep accepting work after a failed submission.
+- **Fix:** shared backing buffers remain live until their last pool owner releases them. Optional mirrors respect current Vulkan heap usage and budget. An image allocation can reclaim only feedback snapshots whose last use has completed. Fatal replay failures reject later submissions and stop queued pipeline compilation.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) on RX 5700 XT. The new memory diagnostics help identify the source of a repeated spike. [Windows report](../../HANDOFF.md#fedora-build-and-rx-5700-xt-startup-report)
+
 ### Null textures in diagnostic logs
 
 - **Symptom:** clang reports null dereferences in `nvnWindowInitialize` and `clear_tex`; clearing a null texture crashes with `DM_NVN_PASSDUMP=1`.

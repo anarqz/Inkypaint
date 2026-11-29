@@ -7,6 +7,7 @@
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -197,6 +198,12 @@ int main(int argc, char **argv) {
             ctx.x[0] = pool_bld; ctx.x[1] = pool_mem; ctx.x[2] = 0x800000;
             runtime.call(ctx, lookup("nvnMemoryPoolBuilderSetStorage"));
             ctx.x[0] = pool; ctx.x[1] = pool_bld; runtime.call(ctx, lookup("nvnMemoryPoolInitialize"));
+            const uint64_t alias_pool = obj + 0x7800;
+            ctx.x[0] = alias_pool; ctx.x[1] = pool_bld;
+            runtime.call(ctx, lookup("nvnMemoryPoolInitialize"));
+            if (!ctx.x[0]) throw std::runtime_error("Could not initialize the aliased NVN memory pool");
+            ctx.x[0] = alias_pool;
+            runtime.call(ctx, lookup("nvnMemoryPoolFinalize"));
 
             const uint64_t sd_arr = pool_mem + 0x18000;
             st<uint64_t>(sd_arr + 0, vs_code); st<uint64_t>(sd_arr + 8, vs_ctl);
@@ -299,6 +306,7 @@ int main(int argc, char **argv) {
                 runtime.call(ctx, lookup("nvnCommandBufferBindVertexBuffer"));
                 if (test_feedback) {
                     horizon.texture_descriptors[texture_pool][texture_id] = {ld<pc_aot::NvnTexture>(target_tex), {}};
+                    horizon.texture_pool_gen.fetch_add(1, std::memory_order_release);
                     ctx.x[0] = cmd; ctx.x[1] = texture_pool;
                     runtime.call(ctx, lookup("nvnCommandBufferSetTexturePool"));
                     ctx.x[0] = cmd; ctx.x[1] = NVN_SHADER_STAGE_FRAGMENT; ctx.x[2] = 0; ctx.x[3] = texture_id;
@@ -374,6 +382,21 @@ int main(int argc, char **argv) {
             std::cout << "Session OK on " << engine.device_name() << ": " << st.presents
                       << " frames, " << st.pipelines_compiled << " pipeline compiled (cache_exists="
                       << expect_cache_file << ")\n";
+            if (test_feedback && !std::getenv("DM_PC_NO_ASYNC_SUBMIT")) {
+                const std::array<uint8_t, 8> invalid_stream{};
+                const auto ticket = engine.submit_commands(queue, NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, invalid_stream);
+                if (engine.wait_fence(ticket, 2'000'000'000ull) != NVN_SYNC_WAIT_RESULT_FAILED)
+                    throw std::runtime_error("Failed Vulkan replay appeared to have a valid fence");
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    bool rejected = false;
+                    try {
+                        engine.submit_commands(queue, NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, invalid_stream);
+                    } catch (const std::runtime_error &e) {
+                        rejected = std::string_view(e.what()).find("Invalid NVN record size") != std::string_view::npos;
+                    }
+                    if (!rejected) throw std::runtime_error("Vulkan replay accepted work after its fatal error");
+                }
+            }
         };
 
         // An invalid cache must leave pipeline creation enabled and be replaced.

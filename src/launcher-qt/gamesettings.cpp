@@ -31,7 +31,14 @@ const QList<QPair<QString, QList<Entry>>>& catalog() {
             {"fps_limit", "Game", "Frame rate cap", "Target presentation rate for the Vulkan swapchain (DM_PC_FPS).", "choice", "60", {
                 {"60", "60 FPS"}, {"0", "Unlocked"}
             }},
+            {"fullscreen", "Game", "Fullscreen", "Start the game in fullscreen mode (press F11 or Alt+Enter to toggle in-game).", "toggle", "0", {}},
+            {"aspect_mode", "Game", "Aspect ratio", "Adapt 3D rendering to the window or ultrawide monitor while keeping in-game UI at 16:9 (DM_PC_ASPECT_MODE).", "choice", "dynamic", {
+                {"dynamic", "Dynamic (match window)"},
+                {"16:9", "16:9 (letterbox)"},
+                {"stretch", "Stretch to window"}
+            }},
             {"async_pipelines", "Game", "Async shader compilation", "Compile Vulkan graphics pipelines in the background to minimize stutter.", "toggle", "1", {}},
+            {"perf_overlay", "Game", "Performance overlay", "Show live FPS, frame-time graph, and GPU/CPU timings on screen (press F3 to toggle in-game).", "toggle", "0", {}},
         }},
     };
     return kCatalog;

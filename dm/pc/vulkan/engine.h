@@ -4,6 +4,7 @@
 #include "format.h"
 #include "horizon_boot.h"
 #include "nvn_backend.h"
+#include "perf_overlay.h"
 #include "pipeline_state.h"
 #include "replay.h"
 #include "sampler.h"
@@ -43,7 +44,10 @@ struct EngineConfig {
     std::filesystem::path shader_dir;
     std::filesystem::path pipeline_cache_path;
     bool windowed = false;
+    bool fullscreen = false;
     bool async_pipelines = false;
+    bool perf_overlay = false;
+    uint32_t aspect_mode = 1; // 0 = 16:9 letterbox, 1 = Dynamic (match window, 16:9 UI), 2 = Stretch
     uint32_t window_width = 1280;
     uint32_t window_height = 720;
     uint32_t target_fps = 60;
@@ -81,8 +85,9 @@ struct EngineStats {
 class VulkanNvnEngine final : public pc_aot::NvnGpuBackend {
 public:
     bool pipeline_cache_loaded() const { return shader_lib_.pipeline_cache_loaded(); }
-    static constexpr uint32_t FramesInFlight = 6;
-    static constexpr uint32_t OccQueriesPerSlot = 2048;
+    static constexpr uint32_t FramesInFlight = 8;
+    static constexpr uint32_t MaxSubmitParts = 12;
+    static constexpr uint32_t OccQueriesPerSlot = 4096;
     static constexpr VkDeviceSize StagingRingBytes = 16 * 1024 * 1024; // 16 MiB per frame slot (+ dynamic overflow)
 
     VulkanNvnEngine(pc_aot::HorizonBoot &horizon, EngineConfig config = {});
@@ -111,6 +116,7 @@ public:
                              std::span<const uint8_t> stream) override;
     void flush_queue(uint64_t queue_addr) override;
     void finish_queue(uint64_t queue_addr) override;
+    void poll_host_events() override;
     uint32_t wait_fence(uint64_t fence_ticket, uint64_t timeout_ns) override;
     void present_texture(uint64_t queue_addr, uint64_t window_addr,
                          const pc_aot::NvnTexture &texture, int32_t interval,
@@ -133,7 +139,7 @@ private:
     };
 
     struct PoolEntry {
-        uint64_t pool_guest_addr = 0;
+        uint32_t owner_count = 1;
         uint64_t storage_addr = 0;
         uint64_t size = 0;
         uint32_t flags = 0;
@@ -141,12 +147,17 @@ private:
         bool uses_explicit_flush = false;
         bool host_imported = false;
         bool device_local = false;
+        bool mirror_wanted = false;
+        bool mirror_ineligible = false;
         BufferAlloc gpu;
+        BufferAlloc mirror;
+        std::vector<std::pair<uint64_t, uint64_t>> mirror_dirty_ranges;
     };
 
     struct FrameSlot {
         VkCommandPool cmd_pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        std::array<VkCommandBuffer, MaxSubmitParts> part_cmds{};
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore acquire_sem = VK_NULL_HANDLE;
         VkQueryPool occ_pool = VK_NULL_HANDLE;
@@ -155,6 +166,8 @@ private:
         uint32_t occ_next = 0;
         uint32_t occ_used = 0;
         struct PendingOccReport {
+            enum class Kind : uint8_t { Report = 0, Fold = 1, Zero = 2 };
+            Kind kind = Kind::Report;
             uint64_t addr = 0;
             uint64_t timestamp = 0;
             std::vector<uint32_t> queries;
@@ -173,6 +186,11 @@ private:
             uint32_t pitch, row_bytes, rows;
         };
         std::vector<LinearReadback> linear_readbacks;
+        struct HostEventSignal {
+            uint64_t address;
+            uint32_t mode, value;
+        };
+        std::vector<HostEventSignal> host_events;
         struct DescCacheEntry {
             uint64_t key = 0;
             VkDescriptorSet set = VK_NULL_HANDLE;
@@ -181,6 +199,7 @@ private:
         std::vector<DescCacheEntry> desc_cache;
         uint32_t desc_cache_gen = 1;
         uint32_t desc_cache_count = 0;
+        std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>> free_desc_sets;
         uint32_t fence_waiters = 0;
         VkBuffer support_buf = VK_NULL_HANDLE;
         VkDeviceSize support_off = 0;
@@ -240,6 +259,7 @@ private:
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
+        VkDeviceSize allocation_bytes = 0;
         std::unordered_map<SubViewKey, VkImageView, SubViewKeyHash> sub_views;
         VkFormat vk_format = VK_FORMAT_UNDEFINED;
         VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
@@ -260,11 +280,13 @@ private:
         bool uploaded = false;
         bool block_attachment = false;
         bool feedback_attachment = false;
+        bool storage_capable = false;
     };
 
     struct FeedbackSnapshot {
         CachedTexture texture;
         uint64_t epoch = 0;
+        uint64_t last_use_ticket = 0;
         std::array<uint64_t, 16> level_epochs{};
     };
 
@@ -386,11 +408,36 @@ private:
 
     void init_vulkan();
     void destroy_vulkan();
+    void log_device_fault(const char *what);
+#if defined(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && defined(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME)
+    void log_fault_bindings(const VkDeviceFaultAddressInfoEXT &fault);
+    struct AddressBindingEvent {
+        VkDeviceAddress base = 0;
+        VkDeviceSize size = 0;
+        uint64_t object = 0;
+        VkObjectType type = VK_OBJECT_TYPE_UNKNOWN;
+        VkDeviceAddressBindingTypeEXT operation = VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT;
+    };
+    VkDebugUtilsMessengerEXT address_binding_messenger_ = VK_NULL_HANDLE;
+    std::mutex address_binding_mutex_;
+    std::vector<AddressBindingEvent> address_binding_events_;
+    size_t address_binding_count_ = 0;
+#endif
+    void vk_check_dev(VkResult res, const char *what);
     bool enqueue_pipeline_work(std::packaged_task<void()> work);
     void record_pipeline_creation(std::chrono::steady_clock::duration elapsed, VkPipelineCreationFeedback feedback,
                                   bool cache_only = false);
     uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags flags) const;
-    BufferAlloc create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, bool map_persistently);
+    struct MemoryBudget {
+        std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> budget{}, usage{};
+    };
+    MemoryBudget query_memory_budget() const;
+    void log_memory_budget(const char *where) const;
+    void create_image_memory(CachedTexture &texture, const VkImageCreateInfo &info);
+    void destroy_texture(CachedTexture &texture);
+    bool reclaim_completed_snapshots();
+    BufferAlloc create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
+                              bool map_persistently, bool optional_mirror = false);
     void destroy_buffer(BufferAlloc &buf);
     VkDescriptorPool create_descriptor_pool();
     bool allocate_staging(FrameSlot &slot, VkDeviceSize bytes, VkDeviceSize align,
@@ -421,16 +468,30 @@ private:
     VkSampler get_sampler_by_id(uint32_t samp_id);
     static VkDescriptorSet desc_cache_find(const FrameSlot &slot, uint64_t sig);
     static void desc_cache_insert(FrameSlot &slot, uint64_t sig, VkDescriptorSet set);
+    bool allocate_descriptor_set_batched(FrameSlot &slot, VkDescriptorSetLayout set_layout, VkDescriptorSet &out);
+    uint64_t layout_ub_range_gen(const ProgramLayout &layout) const;
     void invalidate_pool_mru(const PoolEntry *target = nullptr);
     void invalidate_desc_fastpath();
     uint64_t execute_submit_locked(std::unique_lock<std::mutex> &lock, uint64_t ticket,
                                    uint32_t origin_mode, std::span<const uint8_t> stream);
+    void execute_present_locked(std::unique_lock<std::mutex> &lock, const pc_aot::NvnTexture &texture,
+                                const NVNrectangle &crop, uint32_t fb_w, uint32_t fb_h,
+                                double paced_frame_ms, double paced_max_ms);
+    void drain_pending_flushes_locked();
     void drain_submit_queue();
     void handle_window_close_if_requested();
     void apply_window_icon();
     void publish_linear_color(VkCommandBuffer cmd, CachedTexture &texture);
+    void complete_through_fence_locked(uint64_t fence_ticket, bool has_engine_mutex);
     void complete_through(uint64_t fence_ticket);
     void retire_pool_buffer(PoolEntry &pool);
+    void retire_buffer_deferred(BufferAlloc &buf);
+    bool can_mirror_pool(const PoolEntry &pool) const;
+    void demote_pool_mirror(PoolEntry &pool);
+    void demote_mirror_for_addr(uint64_t addr);
+    void sync_mirrored_pools(VkCommandBuffer cmd);
+    PoolEntry *find_buffer_pool(uint64_t addr, VkDeviceSize &offset, VkDeviceSize &available);
+    void resolve_guest_buffer_with_mirror(uint64_t addr, pc_nvn_buffer *out_gpu, pc_nvn_buffer *out_mirror);
     void flush_deferred_buffers(uint64_t fence_ticket);
     void apply_viewport_and_scissor(VkCommandBuffer cmd);
     const char *bind_descriptors_for_layout(VkCommandBuffer cmd, VkPipelineBindPoint bind_point,
@@ -439,7 +500,7 @@ private:
     // Replay callbacks (invoked from pc_nvn_replay under mutex_)
     void materialize_device_local_pool(PoolEntry &pool);
     bool read_guest_ubo_bytes(uint64_t addr, void *dst, size_t len) const;
-    bool has_pending_ub_for_range(uint64_t addr, uint64_t size) const;
+    uint64_t pending_ub_range_gen(uint64_t addr, uint64_t size) const;
     void flush_pending_ub_updates(VkCommandBuffer cmd);
     void resolve_guest_buffer(uint64_t addr, VkBufferUsageFlags usage, pc_nvn_buffer *out);
     const char *cb_bind_program(VkCommandBuffer cmd, const void *program, int32_t stages);
@@ -468,6 +529,7 @@ private:
                                    pc_nvn_buffer *out_buf, VkIndexType *out_type, uint32_t *out_count);
     uint32_t cb_read_u32(uint64_t addr);
     int cb_eval_render_cond(int32_t mode, uint64_t addr);
+    VkCommandBuffer cb_maybe_split(VkCommandBuffer cmd, int *out_rebind_vb_ib);
 
 #ifdef INKYPAINT_PC_WINDOW
     void init_window_swapchain();
@@ -476,7 +538,14 @@ private:
 #ifdef INKYPAINT_PC_MAC_WINDOW
     std::unique_ptr<MacWindow> mac_window_;
 #else
+    void toggle_fullscreen();
     GLFWwindow *glfw_window_ = nullptr;
+    bool is_fullscreen_ = false;
+    bool fullscreen_key_was_down_ = false;
+    int saved_win_x_ = 100;
+    int saved_win_y_ = 100;
+    int saved_win_w_ = 1280;
+    int saved_win_h_ = 720;
 #endif
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
@@ -492,6 +561,7 @@ private:
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice gpu_ = VK_NULL_HANDLE;
+    VkPhysicalDeviceMemoryProperties memory_properties_{};
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
     uint32_t queue_family_ = 0;
@@ -503,6 +573,7 @@ private:
     bool supports_fill_non_solid_ = false;
     bool supports_anisotropy_ = false;
     bool supports_astc_ldr_ = false;
+    bool supports_occlusion_query_precise_ = false;
     bool supports_depth_clip_control_ = false;
     bool supports_depth_bias_control_ = false;
     bool supports_depth_bias_unorm_ = false;
@@ -540,6 +611,19 @@ private:
     PFN_vkCmdSetVertexInputEXT pfn_cmd_set_vertex_input_ = nullptr;
 #endif
     bool async_skip_draws_ = true;
+    bool is_discrete_gpu_ = false;
+    bool mirror_enabled_ = false;
+    uint64_t mirror_budget_bytes_ = 0;
+    MemoryBudget mirror_heap_budget_{};
+    uint64_t mirror_budget_epoch_ = 0;
+    uint64_t mirror_allocation_failed_epoch_ = 0;
+    VkDeviceSize cached_image_bytes_ = 0;
+    uint64_t mirror_bytes_used_ = 0;
+    uint32_t mirror_pool_count_ = 0;
+    uint32_t mirror_demoted_count_ = 0;
+    std::vector<uint64_t> write_watch_scratch_;
+    std::vector<VkBufferCopy> mirror_copy_scratch_;
+    uint64_t active_submit_ticket_ = 0;
     bool supports_external_memory_host_ = false;
     bool supports_push_descriptor_ = false;
     bool supports_pipeline_feedback_ = false;
@@ -547,7 +631,25 @@ private:
     bool supports_graphics_libraries_ = false;
     bool supports_attachment_feedback_ = false;
     bool supports_attachment_store_none_ = false;
+    bool supports_robustness2_ = false;
+    bool supports_device_fault_ = false;
+    bool supports_memory_budget_ = false;
+    std::atomic<bool> fault_logged_{false};
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    PFN_vkGetDeviceFaultInfoEXT pfn_get_device_fault_info_ = nullptr;
+#endif
     uint32_t max_push_descriptors_ = 0;
+    uint32_t max_dynamic_ubos_ = 0;
+    VkDeviceSize min_ubo_align_ = 256;
+    VkDeviceSize max_ubo_range_ = 65536;
+    VkDeviceSize min_ssbo_align_ = 16;
+    VkDeviceSize max_ssbo_range_ = 134217728;
+    uint32_t max_vertex_attr_offset_ = 2047;
+    uint32_t max_vertex_stride_ = 2048;
+    std::array<uint8_t, 256> vertex_fmt_supported_{};
+    const CompiledShader *last_draw_vs_ = nullptr;
+    const CompiledShader *last_draw_fs_ = nullptr;
+    const CompiledShader *last_dispatch_cs_ = nullptr;
     PFN_vkCmdPushDescriptorSetKHR pfn_cmd_push_descriptor_set_ = nullptr;
     VkDeviceSize host_mem_align_ = 0x1000;
     PFN_vkGetMemoryHostPointerPropertiesEXT pfn_get_host_ptr_props_ = nullptr;
@@ -559,8 +661,25 @@ private:
     float timestamp_period_ns_ = 0.0f;
     double acc_gpu_ms_ = 0.0;
     double acc_rec_ms_ = 0.0;
+    double acc_pres_ms_ = 0.0;
+    double acc_ub_ms_ = 0.0;
+    double last_submit_gpu_ms_ = 0.0;
+    double last_submit_rec_ms_ = 0.0;
+    uint32_t last_submit_passes_ = 0;
+    uint32_t last_submit_ubs_ = 0;
+    [[maybe_unused]] uint64_t prev_hud_draws_ = 0;
+    [[maybe_unused]] uint64_t prev_hud_wait_us_ = 0;
+    std::atomic<uint64_t> acc_wait_us_{0};
+    std::atomic<uint64_t> total_wait_us_{0};
+    PerfOverlay perf_overlay_;
+    std::atomic<bool> perf_overlay_enabled_{false};
+    [[maybe_unused]] bool f3_was_down_ = false;
+    uint64_t last_log_desc_hits_ = 0;
+    uint64_t last_log_desc_writes_ = 0;
     uint64_t acc_submits_ = 0;
+    uint64_t acc_parts_ = 0;
     uint64_t acc_passes_ = 0;
+    uint64_t acc_barriers_skipped_ = 0;
     uint64_t acc_ub_updates_ = 0;
     uint64_t acc_occ_reports_ = 0;
     uint32_t max_vertex_divisor_ = 1;
@@ -576,8 +695,18 @@ private:
     std::array<FrameSlot, FramesInFlight> frames_{};
     uint32_t current_frame_ = 0;
     FrameSlot *active_slot_ = nullptr;
+    VkCommandBuffer active_cmd_ = VK_NULL_HANDLE;
+    uint32_t part_idx_ = 0;
+    uint32_t part_draws_ = 0;
+    bool split_submit_enabled_ = true;
+    uint64_t gpu_work_epoch_ = 1;
+    VkCommandBuffer last_barrier_cmd_ = VK_NULL_HANDLE;
+    uint64_t last_barrier_epoch_ = 0;
+    uint32_t last_barrier_bits_ = 0;
     uint64_t next_ticket_ = 1;
+    uint64_t last_gpu_ticket_ = 0; // Protected by mutex_, set after a successful fenced submit.
     uint64_t completed_ticket_ = 0;
+    std::atomic<size_t> pending_host_events_{0};
     uint64_t submit_epoch_ = 1;
     bool skip_missing_shaders_ = false;
     std::unordered_set<std::string> missing_shader_keys_;
@@ -588,9 +717,11 @@ private:
     struct PoolMru {
         uint64_t start = 0;
         uint64_t end = 0;
+        uint64_t base_off = 0;
+        uint64_t vmem_gen = 0;
         PoolEntry *pool = nullptr;
     };
-    std::array<PoolMru, 8> pool_mru_{};
+    std::array<PoolMru, 16> pool_mru_{};
     uint32_t pool_mru_next_ = 0;
     std::unordered_map<uint64_t, uint64_t> pool_guest_to_storage_;
     struct DeferredBuffer {
@@ -625,6 +756,12 @@ private:
     std::unordered_map<FramebufferKey, VkFramebuffer, FramebufferKeyHash> framebuffers_;
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> graphics_pipelines_;
     const std::pair<const PipelineKey, VkPipeline> *last_graphics_pipeline_ = nullptr;
+    struct PipeHotEntry {
+        size_t hash = 0;
+        const std::pair<const PipelineKey, VkPipeline> *entry = nullptr;
+    };
+    std::array<PipeHotEntry, 64> pipe_hot_cache_{};
+    PipelineKey pipe_key_scratch_{};
     GraphicsPipelineLibraries graphics_libraries_;
     std::unordered_map<VkShaderModule, VkPipeline> compute_pipelines_;
     struct PipelineResult {
@@ -672,13 +809,35 @@ private:
         VkBuffer buf = VK_NULL_HANDLE;
         VkDeviceSize off = 0;
         uint64_t gen = 0;
+        uint64_t epoch = 0;
+    };
+    struct UbPageBucket {
+        uint64_t epoch = 0;
+        uint64_t gen = 0;
+        std::vector<size_t> idxs;
+    };
+    struct UbWriteSpan {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize start = 0;
+        VkDeviceSize end = 0;
     };
     std::vector<PendingUbUpdate> pending_ub_updates_;
     std::vector<uint8_t> pending_ub_data_;
-    std::unordered_map<uint64_t, std::vector<size_t>> ub_updates_by_page_;
+    std::unordered_map<uint64_t, UbPageBucket> ub_updates_by_page_;
+    std::vector<uint64_t> dirty_ub_pages_;
     std::unordered_map<uint64_t, UbSnapEntry> ub_snap_cache_;
+    std::vector<UbWriteSpan> ub_flush_spans_;
+    std::vector<size_t> ub_merge_scratch_;
+    std::vector<uint8_t> occ_events_scratch_;
     uint64_t ub_shadow_gen_ = 1;
     uint32_t pending_unflushed_ubs_ = 0;
+
+    // Lock-free fast-path for host-imported pool flush/invalidate (prevents game thread stalling on submit_worker_)
+    std::atomic<uint32_t> non_imported_cpu_pools_{0};
+    std::atomic<uint64_t> linear_pool_flush_gen_{1};
+    std::mutex flush_mutex_;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_pool_flushes_;
+    std::vector<std::pair<uint64_t, uint64_t>> flush_drain_scratch_;
 
     // Active render-target & dynamic viewport/scissor state
     std::array<CachedTexture *, 8> active_color_{};
@@ -702,14 +861,19 @@ private:
     VkPipeline last_bound_pipe_ = VK_NULL_HANDLE;
     VkDescriptorSet last_bound_gfx_dset_ = VK_NULL_HANDLE;
     VkPipelineLayout last_bound_gfx_layout_ = VK_NULL_HANDLE;
+    uint32_t last_bound_dyn_count_ = 0;
+    std::array<uint32_t, 16> last_bound_dyn_offsets_{};
     bool in_render_pass_ = false;
+    bool occ_enabled_ = false;
     bool occ_needed_ = false;
     bool occ_active_ = false;
     uint32_t occ_cur_query_ = 0;
+    uint64_t occ_running_total_ = 0;
     std::vector<uint32_t> occ_pending_queries_;
     std::vector<bool> occ_span_needed_;
     size_t occ_span_cursor_ = 0;
     std::unordered_map<uint64_t, uint64_t> known_counters_;
+    std::unordered_map<uint64_t, uint64_t> same_submit_counters_;
     std::unordered_map<uint64_t, uint32_t> inflight_counters_;
 
     // Active compute dispatch dimensions for CbufDriver0 (DMSH_C0_DISPATCH)
@@ -785,6 +949,7 @@ private:
     uint64_t last_desc_ssbo_gen_ = 0;
     std::array<uint64_t, 6> last_desc_handle_gen_{};
     uint64_t last_desc_ub_gen_ = 0;
+    uint64_t last_desc_ub_range_gen_ = 0;
     uint64_t last_desc_tex_pool_ = 0;
     uint64_t last_desc_samp_pool_ = 0;
     uint32_t last_desc_tex_epoch_ = 0;
@@ -794,28 +959,43 @@ private:
     std::array<float, 4> last_desc_vp_{};
     bool last_prep_has_rt_alias_ = true;
 
-    // Async command submission worker thread (overlaps CPU Vulkan recording with guest AOT)
+    // Async command submission & presentation worker thread (overlaps CPU Vulkan recording + present with guest AOT)
     struct PendingSubmit {
+        bool is_present = false;
         uint64_t ticket = 0;
         uint32_t origin_mode = 0;
         std::vector<uint8_t> stream;
+        pc_aot::NvnTexture present_tex{};
+        NVNrectangle present_crop{};
+        uint32_t present_fb_w = 0;
+        uint32_t present_fb_h = 0;
+        double paced_frame_ms = 0.0;
+        double paced_max_ms = 0.0;
     };
     bool async_submit_enabled_ = false;
     std::mutex submit_q_mutex_;
     std::condition_variable submit_q_cv_;
     std::condition_variable submit_done_cv_;
+    std::mutex fence_mutex_;
     std::condition_variable fence_waiter_cv_;
     std::deque<PendingSubmit> submit_queue_;
     std::vector<std::vector<uint8_t>> submit_buf_pool_;
     bool submit_worker_stop_ = false;
     uint64_t queued_ticket_ = 0;
+    uint32_t queued_presents_ = 0;
     std::exception_ptr submit_error_;
+    std::atomic<bool> submit_failed_{false};
     std::thread submit_worker_;
     std::atomic<uint64_t> submitted_ticket_{0};
     std::atomic<uint64_t> completed_ticket_atomic_{0};
     std::atomic<uint32_t> spin_wait_misses_{0};
     std::thread::id window_thread_id_{};
     std::atomic_bool window_closing_{false};
+    // Throttled GLFW input cache (avoids 30+ Win32/XInput polls per frame across guest threads)
+    std::mutex input_cache_mutex_;
+    pc_aot::NpadLiveState cached_input_{};
+    [[maybe_unused]] bool has_cached_input_ = false;
+    std::chrono::steady_clock::time_point last_input_poll_{};
     std::string dump_frame_path_;
     std::vector<uint64_t> dump_frames_;
     uint64_t passdump_frame_ = 0;
@@ -832,6 +1012,7 @@ private:
     std::vector<uint8_t> last_frame_rgba_;
     uint32_t last_frame_w_ = 0, last_frame_h_ = 0;
     std::chrono::steady_clock::time_point last_present_{};
+    [[maybe_unused]] double last_paced_frame_ms_ = 0.0;
     double max_frame_ms_ = 0.0;
     std::chrono::steady_clock::time_point present_deadline_{};
 #ifdef _WIN32

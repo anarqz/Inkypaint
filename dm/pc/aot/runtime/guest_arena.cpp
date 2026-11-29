@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -31,7 +32,12 @@ GuestArena::GuestArena(size_t size) : memory_(nullptr), size_(size), page_(0) {
 #endif
     if (!page_ || !size || size % page_) throw std::invalid_argument("Invalid AOT arena size");
 #ifdef _WIN32
-    memory_ = static_cast<uint8_t *>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
+    if (!std::getenv("DM_PC_NO_WRITE_WATCH")) {
+        memory_ = static_cast<uint8_t *>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS));
+        if (memory_) write_watch_ = true;
+    }
+    if (!memory_)
+        memory_ = static_cast<uint8_t *>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
 #else
     void *base = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base != MAP_FAILED) memory_ = static_cast<uint8_t *>(base);
@@ -333,7 +339,24 @@ void GuestArena::map_image(uint64_t address, size_t size, const std::filesystem:
 
 GuestArena::Region GuestArena::query(uint64_t address) const {
     const Snapshot *snap = snapshot_.load(std::memory_order_acquire);
-    return query_snapshot(*snap, address);
+    struct TlsEntry {
+        const GuestArena *arena = nullptr;
+        const Snapshot *snap = nullptr;
+        uint64_t start = 0;
+        uint64_t end = 0;
+        Region region{};
+    };
+    thread_local std::array<TlsEntry, 4> tls_cache{};
+    thread_local uint32_t tls_next = 0;
+    for (const auto &e : tls_cache) {
+        if (e.arena == this && e.snap == snap && address >= e.start && address < e.end)
+            return e.region;
+    }
+    const Region r = query_snapshot(*snap, address);
+    if (r.size > 0 && r.address <= UINT64_MAX - r.size) {
+        tls_cache[tls_next++ & 3u] = {this, snap, r.address, r.address + r.size, r};
+    }
+    return r;
 }
 
 GuestArena::Region GuestArena::query_snapshot(const Snapshot &snap, uint64_t address) const {
@@ -403,5 +426,41 @@ std::span<uint8_t> GuestArena::writable(uint64_t address, size_t size) const {
     const auto region = query(address);
     if (region.state == State::Free || !(region.permission & 2) || size > region.size - (address - region.address)) return {};
     return {memory_ + address, size};
+}
+
+bool GuestArena::collect_dirty_pages(uint64_t address, size_t size, std::vector<uint64_t> &out_pages, bool reset) const {
+    out_pages.clear();
+#ifdef _WIN32
+    if (!write_watch_ || !memory_ || !size || address >= size_ || size > size_ - address) return false;
+    const DWORD flags = reset ? WRITE_WATCH_FLAG_RESET : 0;
+    const uintptr_t base_ptr = reinterpret_cast<uintptr_t>(memory_);
+    constexpr ULONG_PTR kBatch = 4096;
+    std::array<void *, kBatch> batch{};
+    for (;;) {
+        ULONG_PTR count = kBatch;
+        DWORD gran = 0;
+        if (GetWriteWatch(flags, memory_ + address, size, batch.data(), &count, &gran) != 0) {
+            out_pages.clear();
+            return false;
+        }
+        if (count == 0) break;
+        out_pages.reserve(out_pages.size() + static_cast<size_t>(count));
+        for (ULONG_PTR i = 0; i < count; ++i) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(batch[i]);
+            if (p >= base_ptr) {
+                const uint64_t guest_off = static_cast<uint64_t>(p - base_ptr);
+                if (guest_off >= address && guest_off < address + size)
+                    out_pages.push_back(guest_off);
+            }
+        }
+        if (count < kBatch || !reset) break;
+    }
+    return true;
+#else
+    (void)address;
+    (void)size;
+    (void)reset;
+    return false;
+#endif
 }
 } // namespace pc_aot

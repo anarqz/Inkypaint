@@ -8,6 +8,32 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 
+include(CMakePushCheckState)
+include(CheckCXXSourceCompiles)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_LIBRARIES OpenSSL::SSL OpenSSL::Crypto)
+set(CMAKE_REQUIRED_QUIET TRUE)
+# A distribution can install the common headers and libraries without the
+# target architecture's generated OpenSSL configuration header.
+unset(INKYPAINT_OPENSSL_USABLE CACHE)
+check_cxx_source_compiles([=[
+    #include <openssl/ssl.h>
+    int main() { return TLS_method() == nullptr; }
+]=] INKYPAINT_OPENSSL_USABLE)
+cmake_pop_check_state()
+if(NOT INKYPAINT_OPENSSL_USABLE)
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"
+       AND EXISTS "/etc/os-release")
+        file(STRINGS "/etc/os-release" inkypaint_fedora_id REGEX "^ID=\"?fedora\"?$")
+        if(inkypaint_fedora_id)
+            message(FATAL_ERROR
+                "OpenSSL headers or libraries are incomplete. Run: sudo dnf install openssl-devel.x86_64")
+        endif()
+    endif()
+    message(FATAL_ERROR
+        "OpenSSL headers or libraries are incomplete for ${CMAKE_SYSTEM_PROCESSOR}. Install or repair the matching OpenSSL development package.")
+endif()
+
 set(aot_input "${CMAKE_CURRENT_BINARY_DIR}/fixture")
 set(aot_output "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(aot_sources "${aot_output}/fixture_000.cpp" "${aot_output}/fixture_table.cpp")

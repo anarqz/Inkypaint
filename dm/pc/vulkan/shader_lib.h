@@ -66,10 +66,19 @@ struct CompiledShader {
     VkDeviceMemory c1_memory = VK_NULL_HANDLE;
 };
 
+union DescUpdateSlot {
+    VkDescriptorBufferInfo buf;
+    VkDescriptorImageInfo img;
+};
+
 struct ProgramLayout {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    VkDescriptorUpdateTemplate update_template = VK_NULL_HANDLE;
     std::vector<ReflectedBinding> bindings; // set 0 bindings sorted by binding index
+    uint16_t ubo_slot_masks[6]{};           // bitmask of NVN UBO slots read per stage (CbufGame + bindless)
+    uint32_t dynamic_ubo_count = 0;
+    bool has_bindless_ubo_refs = false;
     bool uses_push_descriptor = false;
 };
 
@@ -92,7 +101,8 @@ public:
 
     void init(VkPhysicalDevice gpu, VkDevice device, const std::filesystem::path &shader_dir = {},
               const std::filesystem::path &pipeline_cache_path = {},
-              bool supports_push_descriptor = false, uint32_t max_push_descriptors = 0);
+              bool supports_push_descriptor = false, uint32_t max_push_descriptors = 0,
+              uint32_t max_dynamic_ubos = 0);
     void destroy();
 
     // Register a SPIR-V shader directly in memory (with optional .res.json and c1 bytes).
@@ -128,6 +138,7 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     bool supports_push_descriptor_ = false;
     uint32_t max_push_descriptors_ = 0;
+    uint32_t max_dynamic_ubos_ = 0;
     std::filesystem::path shader_dir_;
     std::filesystem::path cache_path_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;

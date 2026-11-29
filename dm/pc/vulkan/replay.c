@@ -133,6 +133,23 @@ static const char *prepare_draw(VkCommandBuffer commands, const pc_nvn_replay_st
     return primitive == state->primitive ? NULL : "Unsupported NVN draw for the bound pipeline";
 }
 
+static VkCommandBuffer maybe_split_cmd(VkCommandBuffer commands, const pc_nvn_replay_state *state,
+                                       replay_bind_shadow *shadow) {
+    if (!state->maybe_split) return commands;
+    int rebind = 0;
+    VkCommandBuffer next = state->maybe_split(state->context, commands, &rebind);
+    if (rebind && next) {
+        commands = next;
+        for (uint32_t i = 0; i < 16; ++i) {
+            if (shadow->vb_buf[i])
+                vkCmdBindVertexBuffers(commands, i, 1, &shadow->vb_buf[i], &shadow->vb_off[i]);
+        }
+        if (shadow->ib_valid && shadow->ib_buf)
+            vkCmdBindIndexBuffer(commands, shadow->ib_buf, shadow->ib_off, shadow->ib_type);
+    }
+    return commands;
+}
+
 const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t size,
                           VkExtent2D extent, const pc_nvn_replay_state *state) {
     if (!records || !state) return "Missing NVN stream or replay state";
@@ -557,6 +574,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             if (length < sizeof dp) return "Invalid NVN DispatchCompute record";
             memcpy(&dp, payload, sizeof dp);
             if (state->dispatch_compute) {
+                commands = maybe_split_cmd(commands, state, &shadow);
                 const char *err = state->dispatch_compute(state->context, commands, &dp);
                 if (err) return err;
             }
@@ -646,6 +664,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 if ((uint32_t)draw.mdi_i >= state->read_u32(state->context, draw.mdi_cnt)) break;
             }
             if (state->pipeline && !state->pipeline->render_enable) break;
+            commands = maybe_split_cmd(commands, state, &shadow);
             const char *error = prepare_draw(commands, state, (uint32_t)draw.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
             if (error) return error;
@@ -688,6 +707,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 if ((uint32_t)draw.mdi_i >= state->read_u32(state->context, draw.mdi_cnt)) break;
             }
             if (state->pipeline && !state->pipeline->render_enable) break;
+            commands = maybe_split_cmd(commands, state, &shadow);
             const char *error = prepare_draw(commands, state, (uint32_t)draw.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
             if (error) return error;
@@ -765,6 +785,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 if (actual < draw_cnt) draw_cnt = actual;
                 if (!draw_cnt) break;
             }
+            commands = maybe_split_cmd(commands, state, &shadow);
             const char *error = prepare_draw(commands, state, (uint32_t)md.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
             if (error) return error;

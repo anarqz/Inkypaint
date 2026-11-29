@@ -31,13 +31,14 @@ struct PipelineKey {
     uint32_t frag_out_map = 0;
     uint32_t integer_targets = 0; // Two bits per attachment: 1 unsigned, 2 signed.
     VkPipelineCreateFlags feedback_flags = 0;
-    pc_nvn_vertex_state vertex{};
     blend_st blend[8]{};
     color_st color{};
     chmask_st channels{};
     ms_st multisample{};
     poly_st polygon{};
     ds_st depth_stencil{};
+    // Keep vertex state last so dynamic-vertex-input GPUs can skip zeroing it per draw.
+    pc_nvn_vertex_state vertex{};
 
     bool operator==(const PipelineKey &other) const noexcept {
         return std::memcmp(this, &other, sizeof *this) == 0;

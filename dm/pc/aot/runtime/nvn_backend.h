@@ -73,6 +73,7 @@ public:
                                      std::span<const uint8_t> stream) = 0;
     virtual void flush_queue(uint64_t queue_addr) { (void)queue_addr; }
     virtual void finish_queue(uint64_t queue_addr) { (void)queue_addr; }
+    virtual void poll_host_events() {}
 
     // Wait for a previously issued submission fence ticket.
     // Returns an NVNsyncWaitResult value.

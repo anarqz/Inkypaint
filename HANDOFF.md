@@ -1,12 +1,105 @@
 # Inkypaint nxnative Windows handoff
 
-Updated November 27, 2026.
+Updated November 29, 2026.
 
 The Windows x86-64 AOT runner has booted Splatoon 3 11.3.0 (title ID
-`0100C2500FC20000`) and reaches character creation and tutorial gameplay. It runs the
-game through the nxnative Horizon and NVN runtime with a Vulkan renderer. The goal
-is to replace ScarletNX in Inkypaint once rendering, frame pacing, and audio hold
-up in gameplay. The current test GPU is an Intel Arc A750.
+`0100C2500FC20000`) and reaches character creation, tutorial gameplay, the city,
+and battles. It runs the game through the nxnative Horizon and NVN runtime with
+a Vulkan renderer. The goal is to replace ScarletNX in Inkypaint once rendering,
+frame pacing, and audio hold up in gameplay. Recent testing covers Intel Arc
+A750 and NVIDIA GeForce GTX 1050 Ti (4 GB VRAM, Pascal, driver `582.78`).
+
+## November 29, 2026 — GTX 1050 Ti bring-up & recent Vulkan/runtime updates
+
+### Tester build and rendering follow-up
+
+- The Windows link stopped on undefined runtime symbols after Ninja scheduled only the link step. The bundled sources define those symbols. [PC runtime rebuilds](dm/pc/README.md#rebuilding-the-runtime-from-an-updated-package) now refresh the host compile commands when the source bytes change.
+- The RX 6600 RADV log `game-0100C2500FC20000-20261129-164813-868.log` reached 6,600 presents. The title UI and some actors drew over black map geometry. Vulkan replay now [orders attachment stores before the next pass loads](docs/reference/rendering.md#vulkan-passes-reload-attachments-in-the-same-layout).
+- In areas that permit firing ink, the player can stay in the enemy-ink state when standing on clean ground. [Texture readbacks and CPU-visible events](docs/reference/nvn-objects.md#texture-readbacks-published-before-cpu-visible-events) now publish at fence completion. The reported map and ink symptoms still need tester confirmation.
+
+### Fedora build and RX 5700 XT startup report
+
+- The Fedora compiler found the common OpenSSL headers and could not open
+  `openssl/configuration-x86_64.h`. The [configure check](dm/pc/README.md#openssl-development-files-on-linux)
+  now verifies that the selected headers and libraries work together.
+- `game-0100C2500FC20000-20261129-212238-244.log` ends on the RX 5700 XT
+  after present 10 and pool 110. It records zero compute dispatches and less
+  than 1 MiB of mirrors at the last present. It contains no Vulkan error or
+  allocation failure. The tester reported a VRAM spike and driver reset.
+- Replay now shares backing buffers across same-address NVN pool handles,
+  checks the driver's [memory budget](docs/reference/rendering.md#vulkan-allocation-pressure-during-startup)
+  before allocating mirrors, and stops accepting work after a fatal replay
+  error. The next run will log image bytes and device heap usage.
+
+### GTX 1050 Ti device loss during startup
+
+The 10:35 log, `game-0100C2500FC20000-20261129-103559-894.log`, reports
+`VK_ERROR_DEVICE_LOST` at submit 176 with zero compute dispatches. The driver
+reports an invalid GPU write at `0x21c3c29000` after the first mirror demotion.
+The fault address does not identify a Vulkan resource. The
+[async buffer retirement fix](docs/reference/rendering.md#async-vulkan-buffer-retirement-follows-submitted-fences)
+addresses a premature completion race and orders dirty-page mirror copies.
+The rebuilt runner got past that point in
+`game-0100C2500FC20000-20261129-104955-599.log`. It lost the device at
+`vkQueueSubmit (split part)` on submit 451 after 24 compute dispatches.
+The invalid write was at `0x21c3b29000`. These logs do not identify the
+resource written or the command that wrote it.
+
+The next Release runner enables Vulkan address-binding reports on NVIDIA
+devices that support them. A device-loss log now includes recent binds and
+unbinds around the fault address and identifies matching guest pools, mirrors,
+or textures when available. Set `DM_PC_NO_FAULT_BINDINGS=1` to turn off that
+diagnostic. The runner also clips [cached sparse buffer lookups](docs/reference/nvn-objects.md#vulkan-buffer-offsets-from-sparse-runs)
+to their backing Vulkan buffers and includes vertex, index, and uniform reads
+in the Vulkan barrier after compute writes. The city crash and frame pacing
+still need player validation.
+
+### GTX 1050 Ti `VK_ERROR_DEVICE_LOST` (`VkResult -4`) at city entry
+- **Symptom**: On GTX 1050 Ti (dynamic aspect ratio off), the loading screen ran
+  cleanly through ~360–480 presents, then crashed immediately on city entry with
+  `wait frame slot fence failed (VkResult -4)`. Windows System Event Logs
+  confirmed an immediate GPU hardware/channel fault (`nvlddmkm` Event ID `153`
+  × 3 followed by `Display` Event ID `4101` TDR) right as Splatoon 3 first ran
+  compute shaders (`dispatches: 0 → 255`) and mirrored VRAM pools.
+- **Fixes applied** in [engine.h](dm/pc/vulkan/engine.h) and
+  [engine.cpp](dm/pc/vulkan/engine.cpp) (synced to `Inkypaint-win64\nxnative\`):
+  - Enabled `robustBufferAccess`, `VK_EXT_robustness2` (`robustBufferAccess2` +
+    `robustImageAccess2`, opt-out via `DM_PC_NO_ROBUST=1`), and
+    `shaderResourceMinLod` (41 Splatoon 3 shaders declare `OpCapability MinLod`).
+  - Added `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT` to `kMirrorUsage` in
+    `sync_mirrored_pools()` so compute `BindingKind::SbufCsUbo` bindings on
+    mirrored pools are Vulkan-valid, and switched `retire_buffer_deferred()` to
+    `completed_ticket_atomic_`.
+  - Clamped UBO ranges to `[1, maxUniformBufferRange]` (65,536 B on Pascal vs.
+    128 MB on Arc), staged UBO offsets misaligned to
+    `minUniformBufferOffsetAlignment` (256 B on Pascal vs. 64 B on Arc), and
+    clamped SSBO ranges to `[1, maxStorageBufferRange]`.
+  - Preserved `VK_IMAGE_LAYOUT_GENERAL` when a texture is bound as both
+    `STORAGE_IMAGE` and sampled in the same layout, guarded non-`storage_capable`
+    textures on storage bindings, and validated vertex formats/offsets/strides
+    in `DYN_VIN` (`vkCmdSetVertexInputEXT`).
+  - Enabled `VK_EXT_device_fault` (`log_device_fault()`) so any future
+    `VK_ERROR_DEVICE_LOST` dumps NVIDIA's exact fault description, faulting GPU
+    address/type, vendor fault code, and last VS/FS/CS shader keys.
+- **Validation pending**: Try city entry once the rebuilt runner clears startup.
+
+### Windows runtime and launcher changes
+- **Longshot Vulkan optimizations** (`guest_arena.*`, `replay.*`, `shader_lib.*`,
+  `engine.*`): discrete-GPU `DEVICE_LOCAL` VRAM buffer mirroring via Windows
+  `MEM_WRITE_WATCH` (`GetWriteWatch`), back-to-back barrier deduplication,
+  `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC` for game UBOs, and mid-submit
+  command-buffer splitting (`cb_maybe_split`). Verified on Arc A750 (`gpu_ms`
+  20.0 ms → 6.2 ms, `rec_ms` 12.6 ms → 5.0 ms, `wait_ms` 6.1 ms → 0.002 ms).
+- **Enemy-ink & own-ink stencil fixes** (`engine.*`): cumulative
+  `SAMPLES_PASSED` occlusion queries (`OccQueriesPerSlot = 4096`) and
+  GPU-ordered `vkCmdUpdateBuffer` for `TIMESTAMP`/`TIMESTAMP_TOP` reports.
+- **Performance overlay & fullscreen toggle** (`engine.*`, `src/launcher-qt/`):
+  launcher-toggleable performance graph HUD and fullscreen toggle (`F11` /
+  `Alt+Enter` / launcher setting).
+- **Dynamic aspect ratio (deferred)**: native-aspect hooks (`horizon_boot.*`,
+  `nvn_window.cpp`, `run_module.cpp`, `engine.cpp`) fire cleanly (`3840x1080`),
+  but guest hits `AbortImpl (LR 0xc7227ac)` on boot when enabled; disabled for
+  now while validating GTX 1050 Ti.
 
 ## Qt launcher and GRID0 boot
 
@@ -32,7 +125,7 @@ without holding the filesystem lock across each asset read.
 | Item | Location |
 | --- | --- |
 | Source worktree | `nxnative` |
-| Windows work | `codex/nxnative-windows` based on `c794aee35` for `origin/nxnative` |
+| Windows work | `codex/nxnative-windows`, targeting `origin/nxnative` |
 | Local tools and diagnostic logs | `nxnative-scratch` beside the worktree |
 | Prepared game files | `0100C2500FC20000-work` beside the local game dump |
 
@@ -41,10 +134,8 @@ Use separate saves and caches for diagnostic runs. The player's save is under
 
 ## Build and run
 
-Use MSYS2 CLANG64. For a fresh environment, the
-[Windows build notes](dm/pc/README.md#windows-x86-64-with-msys2-clang64) list the
-Clang, CMake, Ninja, Python, Vulkan, glslang, GLFW, and Python LZ4 packages. They
-also cover the .NET 10 tools used for extraction and shader translation.
+Use MSYS2 CLANG64. [build.md](build.md) covers the Windows packages, game
+preparation, a build with symbols, and debugging startup in GDB.
 
 From Command Prompt at the checkout root, prepare and launch the existing build:
 
@@ -78,7 +169,7 @@ scripts share `pc\vk-pipeline-win.cache`. Gameplay adds new pipeline states.
 
 ## Verification and next gameplay pass
 
-- The current Release runner built successfully. All 15 Windows PC CTests and
+- The current Release runner built successfully. All 16 Windows PC CTests and
   all six documentation checks passed. Re-run CTest from the scratch directory
   with `ctest --test-dir pc-build --output-on-failure`.
 - An isolated warm-cache boot completed 2,300 presents with 517 of 517
@@ -125,7 +216,6 @@ This section records the earlier PC bring-up. The Windows worktree, build, and g
   - `upstream`: `https://github.com/seedds/nxnative.git` (fetch only; push `DISABLED`)
 - **Pushed baseline commit**: `6403a817` (`HEAD -> nxnative, origin/nxnative`) — branched off `upstream/main` (`130ef293`), containing the Mac Splatoon 3 / Grid0+ bring-up, SwiftUI launcher (`src/launcher`), and initial PC Vulkan probe + AOT bootstrap.
   - Note: pushing the full `nxnative` history over HTTPS hit HTTP 413 (337 MiB pack); SSH (`git@git.doughston.dev:GRID0-net/Inkypaint.git`) or chunked pushes work cleanly. Subsequent commits are tiny (KB–MB).
-- **Uncommitted changes on top of `6403a817`**: All work documented in Sections 3–5 below is currently uncommitted in the working tree on `nxnative`, ready to be reviewed, committed, and pushed.
 - **Ignored local artifacts**: `/Inkypaint-nxnative-launcher.app/` (4.1 MB built bundle with local `/Users/...` paths in `Info.plist`), `/.venv/`, and `/src/launcher/.build/` are in `.gitignore`. Keep extracted game dumps, linked images, generated AOT C++, and exported `.spv` packs outside this checkout.
 
 ---

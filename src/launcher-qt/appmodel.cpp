@@ -332,7 +332,10 @@ void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlin
     env.insert(QStringLiteral("DM_PC_ASYNC_PIPELINES"), settings_.value("async_pipelines") == "0" ? "0" : "1");
     env.insert(QStringLiteral("DM_SAVE"), paths_.saveDir());
     env.insert(QStringLiteral("DM_PC_WINDOW"), QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_FULLSCREEN"), settings_.value("fullscreen") == "1" ? QStringLiteral("1") : QStringLiteral("0"));
+    env.insert(QStringLiteral("DM_PC_ASPECT_MODE"), settings_.value("aspect_mode").isEmpty() ? QStringLiteral("dynamic") : settings_.value("aspect_mode"));
     env.insert(QStringLiteral("DM_PC_FPS"), settings_.value("fps_limit").isEmpty() ? QStringLiteral("60") : settings_.value("fps_limit"));
+    env.insert(QStringLiteral("DM_PC_PERF_HUD"), settings_.value("perf_overlay") == "1" ? QStringLiteral("1") : QStringLiteral("0"));
     env.insert(QStringLiteral("DM_OPMODE"), settings_.value("operation_mode").isEmpty() ? QStringLiteral("1") : settings_.value("operation_mode"));
     env.insert(QStringLiteral("DM_LANG"), settings_.value("language").isEmpty() ? QStringLiteral("en-US") : settings_.value("language"));
 

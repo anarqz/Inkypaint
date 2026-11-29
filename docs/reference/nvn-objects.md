@@ -129,6 +129,20 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Fix:** the case is noted once without `[RED]` (`unmapped page of a sparse pool: bound to the zero buffer`, `hle_nvn.c` `nvn_vpool_unmapped`); an address in no pool and no reservation is still red. The zero buffer is shared and 64 KB: a store through it is kept, not dropped (no game is known to store there).
 - **Found on:** [Resident Evil 4](../../dm/games/0400569027BF4000/README.md).
 
+### Vulkan buffer offsets from sparse runs
+
+- **Symptom:** a cached sparse buffer lookup can accept an address whose Vulkan buffer offset lies outside the backing allocation.
+- **Cause:** a sparse run can start below the pool selected for one address in the run. Caching from the beginning of that run underflows the buffer offset when a later lookup hits its prefix.
+- **Fix:** the PC resolver shares one lookup for normal buffer binds and inline uniform updates. It caches only the intersection of the sparse run and its backing buffer, and bounds the returned byte count to that intersection.
+- **Found on:** code review during [Splatoon 3's Windows device-loss investigation](../../HANDOFF.md#gtx-1050-ti-device-loss-during-startup). The crash has yet to be mapped to a resource.
+
+### Texture readbacks published before CPU-visible events
+
+- **Symptom:** the player stays in the enemy-ink state in areas that allow firing ink, including on clean ground.
+- **Cause:** Vulkan replay could signal a guest event before the host had published its corresponding texture readback. A copy into a separate Vulkan pool also left guest RAM stale until an explicit invalidate.
+- **Fix:** readbacks honor row and image strides and stage bytes for CPU-visible non-imported pools. The fence completion path publishes the staged rows before releasing CPU-visible events. Event polling can retire completed work even while no new submissions are queued.
+- **Found on:** code review of the [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) enemy-ink report. Gameplay validation is pending.
+
 ### Virtual pools of one texture each, mapped before and after the texture
 
 - **Symptom:** `[RED] MapVirtual: non-contiguous mapping (true sparse) not implemented`, on small virtual pools; streamed textures black or missing (OCTOPATH TRAVELER's village ground and plants).

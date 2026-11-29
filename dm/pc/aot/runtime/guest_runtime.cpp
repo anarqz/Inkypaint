@@ -384,7 +384,7 @@ void GuestRuntime::call_original(Ctx &context, uint64_t address) const {
 // A translated guest repeatedly visits the same indirect call targets.
 void GuestRuntime::call(Ctx &context, uint64_t address) const {
     struct Entry { uint64_t address; GuestFn fn; };
-    static constexpr size_t count = 8192;
+    static constexpr size_t count = 32768;
     struct Cache {
         uint64_t generation{};
         std::array<Entry, count> entries{};
@@ -394,8 +394,9 @@ void GuestRuntime::call(Ctx &context, uint64_t address) const {
         cache.entries.fill({});
         cache.generation = generation_;
     }
-    auto &entry = cache.entries[(address >> 2) & (count - 1)];
-    if (!entry.fn || entry.address != address) [[unlikely]] entry = {address, find(address, context.x[30])};
+    const size_t idx = ((address >> 2) ^ (address >> 17)) & (count - 1);
+    auto &entry = cache.entries[idx];
+    if (entry.address != address || !entry.fn) [[unlikely]] entry = {address, find(address, context.x[30])};
     entry.fn(&context);
 }
 
@@ -410,7 +411,10 @@ void GuestRuntime::yield(Ctx &context) const {
 }
 } // namespace pc_aot
 
-void call_indirect(Ctx *ctx, uint64_t target) { active().call(*ctx, target); }
+void call_indirect(Ctx *ctx, uint64_t target) {
+    if (!active_runtime) [[unlikely]] active();
+    active_runtime->call(*ctx, target);
+}
 void call_original(Ctx *ctx, uint64_t target) { active().call_original(*ctx, target); }
 void guest_svc(Ctx *ctx, uint32_t imm) { active().syscall(*ctx, imm); }
 void guest_yield(Ctx *ctx) { active().yield(*ctx); }
@@ -425,8 +429,26 @@ void guest_yield(Ctx *ctx) { active().yield(*ctx); }
 
 uint64_t host_cntfrq() { return 19200000; }
 uint64_t host_cntvct() {
+#ifdef _WIN32
+    static const struct QpcState {
+        int64_t freq;
+        int64_t start;
+        QpcState() {
+            LARGE_INTEGER f{}, s{};
+            QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&s);
+            freq = f.QuadPart > 0 ? f.QuadPart : 10000000LL;
+            start = s.QuadPart;
+        }
+    } qpc;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const uint64_t dt = static_cast<uint64_t>(now.QuadPart - qpc.start);
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(dt) * 19200000ull) / static_cast<uint64_t>(qpc.freq));
+#else
     using namespace std::chrono;
     using Ticks = duration<uint64_t, std::ratio<1, 19200000>>;
     static const auto start = steady_clock::now();
     return duration_cast<Ticks>(steady_clock::now() - start).count();
+#endif
 }

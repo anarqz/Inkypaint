@@ -73,6 +73,18 @@ struct HorizonBoot {
     uint32_t nvn_api_major = 55;
     uint32_t nvn_api_minor = 15;
     std::atomic_uint32_t nvn_depth_mode{0}; // NVN_DEPTH_MODE_NEAR_IS_MINUS_W default
+    // Aspect ratio mode: 0 = 16:9 letterbox/pillarbox, 1 = Dynamic (native-aspect render, UI kept 16:9), 2 = Stretch.
+    std::atomic_uint32_t aspect_mode{1};
+    std::atomic<float> window_aspect{16.0f / 9.0f};
+    std::atomic<float> render_aspect{16.0f / 9.0f};
+    uint32_t backing_render_w = 1920;
+    uint32_t backing_render_h = 1080;
+    std::atomic_uint32_t live_render_w{1920};
+    std::atomic_uint32_t live_render_h{1080};
+    uint64_t game_framework_bss = 0;
+    uint64_t gfxmgr_instance_bss = 0;
+    std::atomic_uint64_t display_buffer_addr{0};
+    void sync_dynamic_resolution();
     uint64_t cmd_overflow_cursor = 0;
     uint64_t cmd_overflow_committed = 0;
 

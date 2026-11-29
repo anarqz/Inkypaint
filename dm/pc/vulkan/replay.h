@@ -101,6 +101,7 @@ typedef struct {
                                    pc_nvn_buffer *out_buf, VkIndexType *out_type, uint32_t *out_count);
     uint32_t (*read_u32)(void *context, uint64_t address);
     int (*eval_render_cond)(void *context, int32_t mode, uint64_t addr);
+    VkCommandBuffer (*maybe_split)(void *context, VkCommandBuffer commands, int *out_rebind_vb_ib);
 } pc_nvn_replay_state;
 
 // Sentinel returned by prepare_draw to silently skip a draw (e.g. missing optional shader).

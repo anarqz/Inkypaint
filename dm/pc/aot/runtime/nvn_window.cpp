@@ -123,6 +123,7 @@ void get_crop(Ctx *context) {
 }
 
 uint32_t acquire(Ctx *context, uint64_t address, uint64_t sync_address, uint64_t output) {
+    horizon(context).sync_dynamic_resolution();
     auto window = read_guest<Window>(context, address);
     if (window.magic != WindowMagic) return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_NATIVE_ERROR;
     if (sync_address && read_guest<Sync>(context, sync_address).magic != SyncMagic)
@@ -209,5 +210,6 @@ void nvn_window_present(Ctx *context, uint64_t queue_addr, uint64_t window_addr,
 
     if (auto *backend = horizon(context).gpu_backend)
         backend->present_texture(queue_addr, window_addr, texture, window.settings.interval, window.crop);
+    horizon(context).sync_dynamic_resolution();
 }
 } // namespace pc_aot
