@@ -1,5 +1,14 @@
 # multiplayer!
 
+## Index
+
+* [LAN / GRID0 ZeroTier](#lan--grid0-zerotier)
+* [GRID0+](#grid0)
+  * [a dev server](#a-dev-server)
+* [If it doesn't connect](#if-it-doesnt-connect)
+* [Underneath it](#underneath-it)
+* [Testing the runtime](#testing-the-runtime)
+
 LAN through GRID0 ZeroTier, or online through GRID0+! these are two separate ways to play.
 
 ## LAN / GRID0 ZeroTier
@@ -41,6 +50,22 @@ through stdin. it doesn't put the password in the command line or the game's `.i
 inkypaint redirects the relevant server names, supplies account and friend services, and provides certificates
 for the game's TLS. the trusted roots come from the host with the SwitchNet CA added, so firmware isn't needed
 for that certificate store. this isn't just turning certificate verification off!
+
+### a dev server
+
+to test fests, saves or the server itself without touching GRID0+, run switchnet's dev server on the same
+computer (`scripts/dev-server.sh setup`, `up`, then `run`, in the switchnet repo) and turn on **Dev server** on the
+launcher's Online page, with the CA file that `scripts/dev-server.sh env` names. by hand, that is `grid0=1`,
+`grid0_dev=1` and `grid0_ca_file=<the CA>` in the game's `.ini`.
+
+the game then signs in at 127.0.0.1 with an account of this computer's own. the first sign-in makes it: the
+runtime writes a random user name and password to `users/grid0-dev.ini` (mode 600), and the dev server makes an
+account for a user name it doesn't know. delete the file for a new account. the dev server also starts each new
+cloud save maxed out (the cloud half only: money, rank and level are in the game's own half).
+
+the dev server's CA replaces the SwitchNet CA for the game's TLS too, not only for the sign-in, so the game's own
+connections reach the dev server. its cloud save replaces the game's while it plays there, so test with a copy of
+the save you care about.
 
 launcher-specific details, including credential storage, are in the [macOS](../src/launcher/README.md) and
 [Windows / Linux](../src/launcher-qt/README.md) docs.

@@ -1282,6 +1282,21 @@ setting GRID0+ user
     default ""
     startup
     help The GRID0+ account's user name, the one the GRID0+ Discord bot's /register gave
+setting GRID0+ dev server
+    key grid0_dev
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = GRID0+ is a dev server (switchnet's scripts/dev-server.sh), not GRID0+ itself: the game signs in with an
+    help account of this machine's own, which the dev server makes the first time (users/grid0-dev.ini holds it), and
+    help trusts grid0_ca_file instead of the SwitchNet Local CA. grid0_server is 127.0.0.1 unless set
+setting GRID0+ dev server CA
+    key grid0_ca_file
+    text 1024
+    default ""
+    startup
+    help With grid0_dev=1: the dev server's CA certificate, a PEM file (scripts/dev-server.sh env names it)
 
 table g_user_ini
 setting Offline player name

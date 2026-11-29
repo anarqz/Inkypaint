@@ -221,12 +221,13 @@ typedef struct {
     u8 ip[4];         /* the server's address */
     u8 ip2[4];        /* the NAT check's second address, the server's own when none */
     char server[256]; /* the server's host, as grid0_server names it */
+    char user[128]; /* the account signed in to: grid0_user, or the machine's own on a dev server */
     char password[256];
     char answered[2][256]; /* the console's server name last answered with ip and ip2 */
     struct ssl_ctx_st* ctx;
     struct ssl_ctx_st* public_ctx;
     struct bio_method_st* bio;
-    unsigned char ca[2048];
+    unsigned char ca[4096]; /* DER: the SwitchNet Local CA, or grid0_ca_file's */
     size_t ca_size;
     /* the sign-in */
     char id_token[GRID0_TOKEN_MAX];

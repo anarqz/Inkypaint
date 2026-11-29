@@ -100,6 +100,45 @@ PageScroll {
         }
     }
 
+    // ---- a GRID0+ dev server on this computer, for testing fests and saves
+    GlassCard {
+        Layout.fillWidth: true
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 16
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+                    InkText { text: "Dev server"; kind: "headline" }
+                    InkText {
+                        text: "Plays on a GRID0+ dev server on this computer (scripts/dev-server.sh in switchnet), not on "
+                              + "GRID0+. The game gets an account of this computer's own there, made when it first signs "
+                              + "in, and the dev server's saves start maxed out. The dev server's cloud save replaces the "
+                              + "game's while it plays there."
+                        kind: "caption"; Layout.fillWidth: true
+                    }
+                }
+                InkSwitch {
+                    checked: online.devServer
+                    enabled: !app.playing && (checked || caField.text.trim() !== "")
+                    onToggled: online.setDevServer(checked, caField.text)
+                }
+            }
+            InkField {
+                id: caField
+                mono: true
+                Layout.fillWidth: true
+                enabled: !app.playing
+                text: online.devCaFile
+                placeholderText: "The dev server's CA file (scripts/dev-server.sh env names it)"
+                onEditingFinished: if (online.devServer) online.setDevServer(true, text)
+            }
+        }
+    }
+
     // ---- the patches GRID0+ needs in the game's code, and the recompile that puts them there
     GlassCard {
         id: patchCard
