@@ -110,7 +110,7 @@ struct Grid0Response: Sendable {
     var message: String {
         let j = json
         return (j?["message"] as? String) ?? (j?["error"] as? String) ?? (j?["detail"] as? String)
-            ?? (j?["title"] as? String) ?? "The server answered \(status)."
+            ?? (j?["title"] as? String) ?? L("The server answered %1.", status)
     }
 }
 
@@ -122,10 +122,10 @@ enum Grid0Error: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .badServer(let s): "\"\(s)\" isn't a server address. Use host or host:port."
-        case .unreachable(let why): "Couldn't reach GRID0+: \(why)"
+        case .badServer(let s): L("\"%1\" isn't a server address. Use host or host:port.", s)
+        case .unreachable(let why): L("Couldn't reach GRID0+: %1", why)
         case .refused(let why): why
-        case .badAnswer: "GRID0+ sent an answer inkypaint doesn't understand."
+        case .badAnswer: L("GRID0+ sent an answer inkypaint doesn't understand.")
         }
     }
 }
@@ -224,7 +224,7 @@ private final class Exchange: @unchecked Sendable {
                 }
                 self.connection.start(queue: self.queue)
                 self.queue.asyncAfter(deadline: .now() + 15) { [self] in
-                    finish(.failure(Grid0Error.unreachable("the server didn't answer in time")))
+                    finish(.failure(Grid0Error.unreachable(L("the server didn't answer in time"))))
                 }
             }
         }
@@ -241,7 +241,7 @@ private final class Exchange: @unchecked Sendable {
             if let data { received.append(data) }
             if done || error != nil {
                 finish(received.isEmpty ? .failure(Grid0Error.unreachable(error?.localizedDescription
-                                                                            ?? "the server closed the connection"))
+                                                                            ?? L("the server closed the connection")))
                                         : .success(received))
             } else {
                 receive()
@@ -283,10 +283,10 @@ struct Grid0Player: Identifiable, Hashable, Sendable {
     /// What a friend is up to, in words
     var activity: String {
         switch state {
-        case "PLAYING": appID.lowercased() == Game.titleID.lowercased() ? "Playing \(Game.name)" : "Playing a game"
-        case "ONLINE": "Online"
-        case "OFFLINE": "Offline"
-        default: "Status hidden"
+        case "PLAYING": appID.lowercased() == Game.titleID.lowercased() ? L("Playing %1", Game.name) : L("Playing a game")
+        case "ONLINE": L("Online")
+        case "OFFLINE": L("Offline")
+        default: L("Status hidden")
         }
     }
 }
@@ -320,7 +320,7 @@ actor Grid0Session {
         let r = try await Grid0HTTP.request(server: server, host: Grid0.accountHost, method: "POST", path: "/login",
                                             headers: ["Content-Type": "application/x-www-form-urlencoded"],
                                             body: Data(form.utf8))
-        guard r.ok else { throw Grid0Error.refused(r.status == 401 ? "Wrong user name or password." : r.message) }
+        guard r.ok else { throw Grid0Error.refused(r.status == 401 ? L("Wrong user name or password.") : r.message) }
         guard let token = r.json?["accessToken"] as? String, !token.isEmpty else { throw Grid0Error.badAnswer }
         access = token
     }
@@ -395,19 +395,19 @@ enum Grid0Credentials {
         var st = stat()
         guard lstat(directory.path, &st) == 0, st.st_uid == getuid(),
               st.st_mode & S_IFMT == S_IFDIR, chmod(directory.path, 0o700) == 0 else {
-            throw Grid0Error.refused("Couldn't secure the local credentials directory.")
+            throw Grid0Error.refused(L("Couldn't secure the local credentials directory."))
         }
         let data = try JSONSerialization.data(withJSONObject: ["account": account, "password": password])
         let temporary = directory.appendingPathComponent(UUID().uuidString)
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw Grid0Error.refused("Couldn't create the local credentials file.") }
+        guard fd >= 0 else { throw Grid0Error.refused(L("Couldn't create the local credentials file.")) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
             try handle.write(contentsOf: data)
             try handle.synchronize()
             try handle.close()
             guard rename(temporary.path, file.path) == 0 else {
-                throw Grid0Error.refused("Couldn't replace the local credentials file.")
+                throw Grid0Error.refused(L("Couldn't replace the local credentials file."))
             }
         } catch {
             try? handle.close()

@@ -62,7 +62,7 @@ void ModsModel::refresh() {
         const QString active = QDir(dir).filePath("../" SNX_COXX_SELECTION);
         const QString legacy = catalog.filePath("exefs/coxxs.pchtxt");
         if (QFileInfo::exists(legacy) && !QFileInfo::exists(active) && !QFile::rename(legacy, active))
-            error_ = "Couldn’t move the existing Coxxs patch selection.";
+            error_ = tr("Couldn’t move the existing Coxxs patch selection.");
         const auto stamp = readCatalog(QDir(paths_->gameDir()).filePath(paths_->titleID + ".abi"));
         coxxNeedsPreparation_ = paths_->isPrepared() && QFileInfo::exists(catalog.filePath(coxxCatalog))
                                  && !stamp.contains(SNX_COXX_READY);
@@ -89,21 +89,21 @@ void ModsModel::importCoxxPatches(const QUrl& url) {
     if (paths_->raiders() || !url.isLocalFile()) return;
     const QDir catalog(QDir(folder()).filePath(coxxFolder));
     if (QFileInfo::exists(QDir(folder()).filePath("../" SNX_COXX_SELECTION))) {
-        error_ = "Turn off the selected patches before replacing the catalog.";
+        error_ = tr("Turn off the selected patches before replacing the catalog.");
         emit changed();
         return;
     }
     auto lines = readCatalog(url.toLocalFile()).split('\n');
     const auto sections = coxxSections(lines);
     if (lines.first().trimmed() != "@nsobid-28C4287AEE36F7499DA60F3E68B54C70DA382D75" || sections.isEmpty()) {
-        error_ = "Choose Coxxs' Splatoon 3 11.3.0 patch file.";
+        error_ = tr("Choose Coxxs' Splatoon 3 11.3.0 patch file.");
         emit changed();
         return;
     }
     for (const auto& section : sections) lines[section.toMap().value("line").toLongLong()] = "@disabled";
     error_.clear();
     if (!QDir().mkpath(catalog.path()) || !saveCatalog(catalog.filePath(coxxCatalog), lines))
-        error_ = "Couldn't save the patch catalog.";
+        error_ = tr("Couldn't save the patch catalog.");
     refresh();
 }
 
@@ -122,7 +122,7 @@ void ModsModel::setCoxxPatch(int index, bool enabled) {
     });
     error_.clear();
     if (any ? !saveCatalog(active, lines) : exists && !QFile::remove(active))
-        error_ = "Couldn't save the patch selection.";
+        error_ = tr("Couldn't save the patch selection.");
     refresh();
 }
 
@@ -133,8 +133,8 @@ void ModsModel::setOn(const QString& name, bool on) {
 
 void ModsModel::remove(const QString& name) {
     if (name.isEmpty() || name.contains('/') || name.contains('\\') || name.startsWith('.')) return;
-    if (!QDir(QDir(folder()).filePath(name)).removeRecursively()) error_ = "Couldn't remove all of " + name + ". Is the game running?";
-    else notice_ = "Removed " + name + ".";
+    if (!QDir(QDir(folder()).filePath(name)).removeRecursively()) error_ = tr("Couldn't remove all of %1. Is the game running?").arg(name);
+    else notice_ = tr("Removed %1.").arg(name);
     settings_->setRaw("mods_off", ModFiles::setOff(settings_->value("mods_off"), name, false), section);
     refresh();
 }
@@ -174,8 +174,8 @@ static QString unpack(const QString& archive, const QString& dir) {
         QDir(dir).removeRecursively();
         QDir().mkpath(dir);
     }
-    return anyTool ? "Couldn't unpack " + QFileInfo(archive).fileName() + ". Unpack it yourself and add the folder."
-                   : "Nothing here can unpack " + QFileInfo(archive).fileName() + ". Unpack it yourself and add the folder.";
+    return anyTool ? ModsModel::tr("Couldn't unpack %1. Unpack it yourself and add the folder.").arg(QFileInfo(archive).fileName())
+                   : ModsModel::tr("Nothing here can unpack %1. Unpack it yourself and add the folder.").arg(QFileInfo(archive).fileName());
 }
 
 void ModsModel::add(const QString& source) {
@@ -196,14 +196,13 @@ void ModsModel::add(const QString& source) {
         QTemporaryDir unpacked(QFileInfo(mods).path() + "/.mod-unpacking-XXXXXX"); // beside mods/, never in it
         QString base = path, fallback = info.isDir() ? info.fileName() : info.completeBaseName();
         if (!info.isDir()) {
-            if (!unpacked.isValid()) error = "Couldn't make room to unpack the mod.";
+            if (!unpacked.isValid()) error = tr("Couldn't make room to unpack the mod.");
             else if ((error = unpack(path, unpacked.path())).isEmpty()) base = unpacked.path();
         }
         if (error.isEmpty()) {
             const QStringList roots = ModFiles::roots(base);
             if (roots.isEmpty())
-                error = fallback + " has no romfs or exefs folder, so it isn't a mod inkypaint can use. A mod keeps its "
-                                   "files in romfs/ (and code patches in exefs/).";
+                error = tr("%1 has no romfs or exefs folder, so it isn't a mod inkypaint can use. A mod keeps its files in romfs/ (and code patches in exefs/).").arg(fallback);
             for (const QString& root : roots) {
                 QString name = ModFiles::freeName(mods, root == base ? fallback : QFileInfo(root).fileName(), fallback);
                 if (!ModFiles::install(root, QDir(mods).filePath(name), &error, base)) break;
@@ -220,7 +219,8 @@ void ModsModel::finished(const QStringList& added, const QString& error) {
     busy_ = false;
     error_ = error;
     notice_ = added.isEmpty() ? QString()
-              : added.size() == 1 ? "Added " + added[0] + "."
-                                  : "Added " + QString::number(added.size()) + " mods: " + added.join(", ") + ".";
+              : added.size() == 1 ? tr("Added %1.").arg(added[0])
+                                  : tr("Added %1 mods: %2.").arg(added.size()).arg(added.join(", "));
+
     refresh();
 }

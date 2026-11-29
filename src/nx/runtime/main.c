@@ -14,6 +14,7 @@
 #include "nx/runtime/inkypaint_framerate.h"
 #include "nx/runtime/inkypaint_mouselook.h"
 #include "nx/runtime/inkypaint_presence.h"
+#include "nx/runtime/inkypaint_npln.h"
 #include "nx/runtime/inkypaint_teamlight.h"
 #include "nx/runtime/inkypaint_calltrace.h"
 #include "nx/runtime/inkypaint_ui.h"
@@ -1371,6 +1372,7 @@ int snx_main(int argc, char** argv) {
     inkypaint_framerate_init();
     inkypaint_mouselook_init();
     inkypaint_presence_init();
+    inkypaint_npln_init();
     inkypaint_ui_init();
     inkypaint_calltrace_init(); /* last: it wraps every slot, the hooks above too */
     read_npdm();

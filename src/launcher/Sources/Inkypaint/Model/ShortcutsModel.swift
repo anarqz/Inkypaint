@@ -11,7 +11,7 @@ final class ShortcutsModel {
     struct Account: Identifiable {
         var path: String
         var id: String { path }
-        var label: String { "Steam account " + URL(fileURLWithPath: path).lastPathComponent }
+        var label: String { L("Steam account %1", URL(fileURLWithPath: path).lastPathComponent) }
     }
     var accounts: [Account] {
         let users = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Steam/userdata")
@@ -29,7 +29,7 @@ final class ShortcutsModel {
     private func savePNG(_ image: NSImage, to url: URL) throws {
         guard let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:]) else {
-            throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create artwork."])
+            throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Could not create artwork.")])
         }
         try png.write(to: url, options: .atomic)
     }
@@ -69,7 +69,7 @@ final class ShortcutsModel {
             var error = [CChar](repeating: 0, count: 2048)
             let result = inky_desktop_shortcut(executable, paths.name, paths.titleID, paths.data.path,
                 art.appendingPathComponent("portrait.png").path, destination.path, &error, error.count)
-            status = result == 0 ? "Created \(destination.lastPathComponent) on your desktop." : String(cString: error)
+            status = result == 0 ? L("Created %1 on your desktop.", destination.lastPathComponent) : String(cString: error)
             if result == 0, let icon = NSImage(contentsOf: art.appendingPathComponent("portrait.png")) {
                 NSWorkspace.shared.setIcon(icon, forFile: destination.path, options: [])
             }
@@ -83,21 +83,21 @@ final class ShortcutsModel {
         guard panel.runModal() == .OK, let url = panel.url, let image = NSImage(contentsOf: url) else { return }
         do {
             try savePNG(image, to: folder(paths).appendingPathComponent("source.png"))
-            status = "Artwork selected. Add to Steam to apply it."
+            status = L("Artwork selected. Add to Steam to apply it.")
         } catch { status = error.localizedDescription }
     }
     func chooseAccount() -> String? {
         let panel = NSOpenPanel()
-        panel.title = "Choose Steam/userdata/<account number>"
+        panel.title = L("Choose Steam/userdata/<account number>")
         panel.canChooseFiles = false; panel.canChooseDirectories = true
         return panel.runModal() == .OK ? panel.url?.path : nil
     }
     func steam(_ paths: GamePaths, account: String) async {
         guard !busy else { return }
-        guard !account.isEmpty else { status = "Select a Steam account first."; return }
-        guard inky_steam_running() == 0 else { status = "Exit Steam completely, then add the game again."; return }
+        guard !account.isEmpty else { status = L("Select a Steam account first."); return }
+        guard inky_steam_running() == 0 else { status = L("Exit Steam completely, then add the game again."); return }
         busy = true
-        status = "Finding game artwork…"
+        status = L("Finding game artwork…")
         defer { busy = false }
         do {
             let dir = try folder(paths)
@@ -123,7 +123,7 @@ final class ShortcutsModel {
             var error = [CChar](repeating: 0, count: 2048)
             let result = inky_steam_shortcut(executable, paths.name, paths.titleID, paths.data.path,
                 art.appendingPathComponent("portrait.png").path, account, art.path, &error, error.count)
-            status = result == 0 ? "Added to Steam with artwork. Start Steam to play." : String(cString: error)
+            status = result == 0 ? L("Added to Steam with artwork. Start Steam to play.") : String(cString: error)
         } catch { status = error.localizedDescription }
     }
 }

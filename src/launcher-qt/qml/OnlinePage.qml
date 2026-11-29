@@ -24,8 +24,8 @@ PageScroll {
     Timer { interval: 30000; repeat: true; running: page.showing && online.signedIn; onTriggered: online.refresh() }
 
     Hero {
-        title: online.signedIn ? "Online on GRID0+" : "Play online"
-        subtitle: "Turf War, Salmon Run and your friends, on GRID0+, the community's servers. inkypaint talks to them with its own TLS: no console firmware needed."
+        title: online.signedIn ? qsTr("Online on GRID0+") : qsTr("Play online")
+        subtitle: qsTr("Turf War, Salmon Run and your friends, on GRID0+, the community's servers. inkypaint talks to them with its own TLS: no console firmware needed.")
         glyph: "◉"
         ink: Theme.magenta
         angle: 16
@@ -74,13 +74,13 @@ PageScroll {
                     id: codeButton
                     visible: (online.me.friendCode || "") !== ""
                     property bool copied: false
-                    text: copied ? "Copied" : online.me.friendCode || ""
+                    text: copied ? qsTr("Copied") : online.me.friendCode || ""
                     iconText: copied ? "✔" : "⧉"
                     font.family: Theme.mono
                     onClicked: { online.copy(online.me.friendCode); copied = true; copyTimer.restart() }
                     Timer { id: copyTimer; interval: 1500; onTriggered: codeButton.copied = false }
                     ToolTip.visible: hovered
-                    ToolTip.text: "Copy your friend code"
+                    ToolTip.text: qsTr("Copy your friend code")
                 }
             }
             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
@@ -90,13 +90,13 @@ PageScroll {
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 2
-                    InkText { text: "Play online"; kind: "headline" }
-                    InkText { text: "The game signs in to GRID0+ as you when it starts. Off, it plays offline."; kind: "caption"; Layout.fillWidth: true }
+                    InkText { text: qsTr("Play online"); kind: "headline" }
+                    InkText { text: qsTr("The game signs in to GRID0+ as you when it starts. Off, it plays offline."); kind: "caption"; Layout.fillWidth: true }
                 }
                 InkSwitch { checked: online.playsOnline; enabled: !app.playing; onToggled: online.setPlaysOnline(checked) }
-                InkButton { text: "Sign Out"; destructive: true; enabled: !app.playing; onClicked: online.signOut() }
+                InkButton { text: qsTr("Sign Out"); destructive: true; enabled: !app.playing; onClicked: online.signOut() }
             }
-            InkText { visible: app.playing; text: "Changes here apply the next time the game starts."; kind: "caption" }
+            InkText { visible: app.playing; text: qsTr("Changes here apply the next time the game starts."); kind: "caption" }
         }
     }
 
@@ -112,12 +112,9 @@ PageScroll {
                 ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 2
-                    InkText { text: "Dev server"; kind: "headline" }
+                    InkText { text: qsTr("Dev server"); kind: "headline" }
                     InkText {
-                        text: "Plays on a GRID0+ dev server on this computer (scripts/dev-server.sh in switchnet), not on "
-                              + "GRID0+. The game gets an account of this computer's own there, made when it first signs "
-                              + "in, and the dev server's saves start maxed out. The dev server's cloud save replaces the "
-                              + "game's while it plays there."
+                        text: qsTr("Plays on a GRID0+ dev server on this computer (scripts/dev-server.sh in switchnet), not on GRID0+. The game gets an account of this computer's own there, made when it first signs in, and the dev server's saves start maxed out. The dev server's cloud save replaces the game's while it plays there.")
                         kind: "caption"; Layout.fillWidth: true
                     }
                 }
@@ -133,7 +130,7 @@ PageScroll {
                 Layout.fillWidth: true
                 enabled: !app.playing
                 text: online.devCaFile
-                placeholderText: "The dev server's CA file (scripts/dev-server.sh env names it)"
+                placeholderText: qsTr("The dev server's CA file (scripts/dev-server.sh env names it)")
                 onEditingFinished: if (online.devServer) online.setDevServer(true, text)
             }
         }
@@ -158,31 +155,31 @@ PageScroll {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 3
-                InkText { text: "Game patches"; kind: "headline" }
+                InkText { text: qsTr("Game patches"); kind: "headline" }
                 InkText {
                     kind: "secondary"
                     Layout.fillWidth: true
-                    text: app.preparer.running ? "Recompiling with the patches…"
-                        : patches.status === "unknown" ? "GRID0+ patches the game's online client. Checking for them…"
-                        : patches.status === "checking" ? "Checking GRID0+'s newest patches…"
+                    text: app.preparer.running ? qsTr("Recompiling with the patches…")
+                        : patches.status === "unknown" ? qsTr("GRID0+ patches the game's online client. Checking for them…")
+                        : patches.status === "checking" ? qsTr("Checking GRID0+'s newest patches…")
                         : patches.status === "failed" ? patches.failure
-                        : patchCard.recompile ? "Downloaded (" + patches.tag + "). The game needs a recompile to use them. Only the code is redone, about as long as the first time."
-                        : "Up to date (" + patches.tag + "), and compiled into the game."
+                        : patchCard.recompile ? qsTr("Downloaded (%1). The game needs a recompile to use them. Only the code is redone, about as long as the first time.").arg(patches.tag)
+                        : qsTr("Up to date (%1), and compiled into the game.").arg(patches.tag)
                 }
             }
             BusyIndicator { visible: patches.status === "checking"; running: visible; implicitWidth: 28; implicitHeight: 28 }
-            InkButton { visible: patches.status === "failed"; text: "Try Again"; onClicked: app.updatePatches() }
+            InkButton { visible: patches.status === "failed"; text: qsTr("Try Again"); onClicked: app.updatePatches() }
             InkButton {
                 visible: patches.status !== "failed" && patches.status !== "checking" && patchCard.recompile
                 prominent: true
                 tint: Theme.lime
-                text: "Recompile Now"
+                text: qsTr("Recompile Now")
                 enabled: !app.preparer.running && !app.playing
                 onClicked: app.askRecompile()
             }
             InkButton {
                 visible: patches.status !== "failed" && patches.status !== "checking" && !patchCard.recompile
-                text: "Check for Updates"
+                text: qsTr("Check for Updates")
                 onClicked: app.updatePatches()
             }
         }
@@ -200,11 +197,11 @@ PageScroll {
                 id: codeField
                 mono: true
                 Layout.fillWidth: true
-                placeholderText: "Friend code, SW-1234-5678-9012"
+                placeholderText: qsTr("Friend code, SW-1234-5678-9012")
                 onAccepted: online.sendRequest(text)
             }
             InkButton {
-                text: "Send Request"
+                text: qsTr("Send Request")
                 enabled: codeField.text.replace(/\D/g, "").length === 12
                 onClicked: online.sendRequest(codeField.text)
             }
@@ -216,26 +213,26 @@ PageScroll {
         ColumnLayout {
             width: parent.width
             spacing: 12
-            InkText { visible: online.incoming.length > 0; text: "Friend requests"; kind: "headline" }
+            InkText { visible: online.incoming.length > 0; text: qsTr("Friend requests"); kind: "headline" }
             Repeater {
                 model: online.incoming
                 delegate: PlayerRow {
                     required property var modelData
                     player: modelData.other
                     subtitle: modelData.other.friendCode
-                    InkButton { prominent: true; tint: Theme.lime; text: "Accept"; enabled: online.busy.indexOf(modelData.id) < 0
+                    InkButton { prominent: true; tint: Theme.lime; text: qsTr("Accept"); enabled: online.busy.indexOf(modelData.id) < 0
                         onClicked: online.accept(modelData.id, modelData.other.nickname) }
-                    InkButton { text: "Decline"; enabled: online.busy.indexOf(modelData.id) < 0; onClicked: online.decline(modelData.id) }
+                    InkButton { text: qsTr("Decline"); enabled: online.busy.indexOf(modelData.id) < 0; onClicked: online.decline(modelData.id) }
                 }
             }
-            InkText { visible: online.outgoing.length > 0; text: "Sent"; kind: "headline" }
+            InkText { visible: online.outgoing.length > 0; text: qsTr("Sent"); kind: "headline" }
             Repeater {
                 model: online.outgoing
                 delegate: PlayerRow {
                     required property var modelData
                     player: modelData.other
-                    subtitle: "Waiting for an answer"
-                    InkButton { text: "Cancel"; enabled: online.busy.indexOf(modelData.id) < 0; onClicked: online.cancel(modelData.id) }
+                    subtitle: qsTr("Waiting for an answer")
+                    InkButton { text: qsTr("Cancel"); enabled: online.busy.indexOf(modelData.id) < 0; onClicked: online.cancel(modelData.id) }
                 }
             }
         }
@@ -248,23 +245,23 @@ PageScroll {
             spacing: 12
             RowLayout {
                 Layout.fillWidth: true
-                InkText { text: "Friends"; kind: "headline" }
+                InkText { text: qsTr("Friends"); kind: "headline" }
                 InkText {
                     visible: online.friends.length > 0
-                    text: online.friends.filter(f => f.online).length + " online of " + online.friends.length
+                    text: qsTr("%1 online of %2").arg(online.friends.filter(f => f.online).length).arg(online.friends.length)
                     kind: "secondary"
                 }
                 Item { Layout.fillWidth: true }
                 InkText { visible: online.refreshed !== ""; text: "Updated " + online.refreshed; kind: "caption"; color: Theme.tertiary }
-                InkButton { text: "↻"; onClicked: online.refresh(); ToolTip.visible: hovered; ToolTip.text: "Refresh" }
+                InkButton { text: "↻"; onClicked: online.refresh(); ToolTip.visible: hovered; ToolTip.text: qsTr("Refresh") }
             }
             ColumnLayout {
                 visible: online.friends.length === 0
                 Layout.fillWidth: true
                 Layout.topMargin: 10
                 Layout.bottomMargin: 10
-                InkText { text: "No friends yet"; kind: "headline"; Layout.alignment: Qt.AlignHCenter }
-                InkText { text: "Share your friend code, or send a request with someone else's."; kind: "secondary"; Layout.alignment: Qt.AlignHCenter }
+                InkText { text: qsTr("No friends yet"); kind: "headline"; Layout.alignment: Qt.AlignHCenter }
+                InkText { text: qsTr("Share your friend code, or send a request with someone else's."); kind: "secondary"; Layout.alignment: Qt.AlignHCenter }
             }
             Repeater {
                 model: online.friends
@@ -278,8 +275,8 @@ PageScroll {
                     InkButton { text: "⋯"; onClicked: friendMenu.popup() }
                     Menu {
                         id: friendMenu
-                        MenuItem { text: "Copy Friend Code"; enabled: modelData.friendCode !== ""; onTriggered: online.copy(modelData.friendCode) }
-                        MenuItem { text: "Remove Friend…"; onTriggered: { removeDialog.who = modelData; removeDialog.open() } }
+                        MenuItem { text: qsTr("Copy Friend Code"); enabled: modelData.friendCode !== ""; onTriggered: online.copy(modelData.friendCode) }
+                        MenuItem { text: qsTr("Remove Friend…"); onTriggered: { removeDialog.who = modelData; removeDialog.open() } }
                     }
                 }
             }
@@ -290,9 +287,10 @@ PageScroll {
         property var who: ({})
         anchors.centerIn: Overlay.overlay
         modal: true
-        title: "Remove " + (who.nickname || "") + " from your friends?"
+        title: qsTr("Remove %1 from your friends?").arg(who.nickname || "")
+
         standardButtons: Dialog.Ok | Dialog.Cancel
-        Text { text: "You can send them a request again later." }
+        Text { text: qsTr("You can send them a request again later.") }
         onAccepted: online.remove(who.id, who.nickname)
     }
 }

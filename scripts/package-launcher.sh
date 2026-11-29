@@ -9,7 +9,7 @@
 #     MacOS/scarletnx        the runtime: extracts, recompiles and, copied next to the game, runs it
 #     Frameworks/            MoltenVK, KosmicKrisp with its Vulkan loader and ICD JSON (when a LunarG Vulkan SDK is
 #                            installed), and Homebrew's LLVM with what it links, all found through @rpath
-#     Resources/             the icon and the ink splats
+#     Resources/             the icon, the ink splats and the catalogs of the languages (i18n/)
 #
 # The runtime must be built first (./inkypaint.sh build, which `./inkypaint.sh launcher` runs). Nothing of the game
 # goes in the app. Needs Xcode 26 (Liquid Glass is in the macOS 26 SDK). The app is signed ad hoc, for this Mac.
@@ -48,6 +48,11 @@ mkdir -p "$C/MacOS" "$C/Resources" "$C/Frameworks"
 cp "$BIN/Inkypaint" "$C/MacOS/Inkypaint"
 # the ink splats, where Bundle.main finds them (dist/launcher: the repository keeps its binaries in dist/)
 cp "$ROOT"/dist/launcher/splat-*.png "$C/Resources/"
+# the launcher's catalogs (tools/launcher_i18n.py), where Localizer.swift finds them. There can be none yet
+mkdir -p "$C/Resources/i18n"
+for f in "$ROOT"/dist/launcher/i18n/*.json; do
+    if [ -f "$f" ]; then cp "$f" "$C/Resources/i18n/"; fi
+done
 # the game's logo, when you have put it in local/branding (it is the game's: it stays out of git)
 if ls "$ROOT"/local/branding/*.png > /dev/null 2>&1; then
     cp "$ROOT"/local/branding/*.png "$C/Resources/"

@@ -14,6 +14,13 @@ int grid0_host_for(const uint8_t ip[4], char* host, size_t size) {
     (void)ip, (void)host, (void)size;
     return 0;
 }
+int grid0_unnamed(const char* host) {
+    (void)host;
+    return 0;
+}
+void grid0_tls_note(struct ssl_st* ssl, struct SnxSocket* s, int ok, int sock_err) {
+    (void)ssl, (void)s, (void)ok, (void)sock_err;
+}
 const unsigned char* grid0_ca(size_t* size) {
     *size = 0;
     return NULL;

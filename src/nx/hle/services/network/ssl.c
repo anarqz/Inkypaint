@@ -530,7 +530,8 @@ static void conn_prepare(SslConn* c) {
         ip = SSL_set1_ipaddr(c->ssl, name);
         /* no server name for an address (RFC 6066) */
         if (!ip) {
-            SSL_set_tlsext_host_name(c->ssl, name);
+            /* the certificate is checked against the name either way */
+            if (!redirected || !grid0_unnamed(name)) SSL_set_tlsext_host_name(c->ssl, name);
             SSL_set1_dnsname(c->ssl, name);
         }
     }
@@ -540,6 +541,7 @@ static void conn_prepare(SslConn* c) {
        HTTP/2 it asks for, a connection to it offers HTTP/1.1 alone (Citrosis, after citron-nextendo) */
     if (redirected && c->option[OPT_ENABLE_ALPN] && !strstr(name, "npln") && !strstr(name, "gs.nintendo.net"))
         SSL_set_alpn_protos(c->ssl, (const unsigned char*)"\x08http/1.1", 9);
+    c->grid0 = (u8)redirected;
     ERR_clear_error();
 }
 enum { OP_HANDSHAKE, OP_READ, OP_PEEK, OP_WRITE };
@@ -704,6 +706,8 @@ static int nn_ssl_sf_ISslConnection_DoHandshake(SvcObj* self) {
     size_t none;
     int r = conn_io(c, OP_HANDSHAKE, NULL, 0, &none);
     LOGV("ssl: DoHandshake(%s) -> %#x\n", c->host, (unsigned)r);
+    if (c->grid0 && r != SNX_RC_SSL_IO_WOULD_BLOCK) /* inkypaint: what a failure to reach GRID0+ was */
+        grid0_tls_note(c->ssl, c->s, !r, r == SNX_RC_SSL_IO_TIMEOUT ? SNX_ETIMEDOUT : c->sock_err);
     return r;
 }
 static int nn_ssl_sf_ISslConnection_DoHandshakeGetServerCert(SvcObj* self, IpcBuf certificates, u32* size, u32* count) {

@@ -61,7 +61,7 @@ void Grid0Patches::get(const QString& url, std::function<void(const QByteArray&,
         reply->deleteLater();
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (reply->error() != QNetworkReply::NoError || status != 200)
-            return done({}, status ? QString("GitHub answered %1").arg(status) : reply->errorString());
+            return done({}, status ? tr("GitHub answered %1").arg(status) : reply->errorString());
         done(reply->readAll(), QString());
     });
 }
@@ -73,12 +73,12 @@ struct Entry {
 }
 
 void Grid0Patches::update(const GamePaths& paths) {
-    if (paths.raiders()) return fail("This patch release supports Splatoon 3 only.");
+    if (paths.raiders()) return fail(tr("This patch release supports Splatoon 3 only."));
     if (status_ == "checking") return;
     status_ = "checking";
     emit changed();
     get(releases, [this, paths](const QByteArray& data, const QString& error) {
-        if (!error.isEmpty()) return fail("Couldn't reach GRID0+'s patches: " + error);
+        if (!error.isEmpty()) return fail(tr("Couldn't reach GRID0+'s patches: %1").arg(error));
         int best = -1;
         QString tag;
         for (const QJsonValue& v : QJsonDocument::fromJson(data).array()) { // the highest patches-<serial>
@@ -88,9 +88,9 @@ void Grid0Patches::update(const GamePaths& paths) {
             int serial = t.mid(8).toInt(&ok);
             if (!r.value("draft").toBool() && t.startsWith("patches-") && ok && serial > best) best = serial, tag = t;
         }
-        if (tag.isEmpty()) return fail("No GRID0+ patch release was found.");
+        if (tag.isEmpty()) return fail(tr("No GRID0+ patch release was found."));
         get(downloads + tag + "/manifest.json", [this, paths, tag](const QByteArray& data, const QString& error) {
-            if (!error.isEmpty()) return fail("Couldn't read the GRID0+ manifest: " + error);
+            if (!error.isEmpty()) return fail(tr("Couldn't read the GRID0+ manifest: %1").arg(error));
             // the patches for emulators and this build; a malformed entry rejects the whole manifest
             static const QRegularExpression safe("^exefs_patches/([A-Za-z0-9_-][A-Za-z0-9_.-]*)/([A-Fa-f0-9]+)\\.ips$");
             static const QRegularExpression hex64("^[a-f0-9]{64}$");
@@ -102,10 +102,10 @@ void Grid0Patches::update(const GamePaths& paths) {
                         asset = p.value("asset").toString();
                 QRegularExpressionMatch m = safe.match(dest);
                 if (!m.hasMatch() || !hex64.match(sha).hasMatch() || asset != sha + ".ips")
-                    return fail("The GRID0+ manifest has an entry inkypaint can't trust.");
+                    return fail(tr("The GRID0+ manifest has an entry inkypaint can't trust."));
                 if (m.captured(2).toUpper() == Grid0::gameBuild) entries->append({m.captured(1), sha, asset});
             }
-            if (entries->isEmpty()) return fail("The newest GRID0+ release has no patches for 11.3.0.");
+            if (entries->isEmpty()) return fail(tr("The newest GRID0+ release has no patches for 11.3.0."));
             // what differs is downloaded first; nothing is written until every file has checked out
             auto downloaded = std::make_shared<QList<QPair<Entry, QByteArray>>>();
             auto next = std::make_shared<std::function<void(int)>>();
@@ -116,7 +116,7 @@ void Grid0Patches::update(const GamePaths& paths) {
                         QDir().mkpath(QFileInfo(path).absolutePath());
                         QSaveFile f(path);
                         if (!f.open(QIODevice::WriteOnly) || f.write(d.second) < 0 || !f.commit())
-                            return fail("Couldn't write the patch " + d.first.category + ".");
+                            return fail(tr("Couldn't write the patch %1.").arg(d.first.category));
                     }
                     QSet<QString> wanted;
                     for (const Entry& e : *entries) wanted.insert(prefix + e.category);
@@ -136,7 +136,8 @@ void Grid0Patches::update(const GamePaths& paths) {
                 if (have.open(QIODevice::ReadOnly) && sha256(have.readAll()) == e.sha) return (*next)(i + 1);
                 get(downloads + tag + "/" + e.asset, [this, e, i, downloaded, next](const QByteArray& data, const QString& error) {
                     if (!error.isEmpty() || sha256(data) != e.sha)
-                        return fail(e.category + " doesn't match the release's manifest. Nothing was changed.");
+                        return fail(tr("%1 doesn't match the release's manifest. Nothing was changed.").arg(e.category));
+
                     downloaded->append({e, data});
                     (*next)(i + 1);
                 });

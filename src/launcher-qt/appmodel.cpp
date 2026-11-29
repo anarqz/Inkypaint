@@ -20,6 +20,8 @@ AppModel::AppModel(QObject* parent) : QObject(parent) {
     paths_.sourcePackage = s.value("sourcePackage/" + paths_.titleID).toString();
     hide_ = s.value("hideWhilePlaying", true).toBool();
     discord_ = s.value("discordPresence", true).toBool();
+    customLanguages_ = s.value("custom_languages", false).toBool();
+    launcherLanguage_ = s.value("launcher_language", QStringLiteral("en")).toString();
     optimization_ = qBound(0, s.value("recompileOptimization", 3).toInt(), 3);
     profileTiers_ = s.value("recompileProfileTiers", false).toBool();
     branchProfiles_ = s.value("recompileBranchProfiles", true).toBool();
@@ -31,6 +33,9 @@ AppModel::AppModel(QObject* parent) : QObject(parent) {
     settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
     settings_.setPath(paths_.settings());
     online_.setSettings(&settings_);
+    updateLanguage();
+    // the game ini's language: a pick in Settings, another game or another data folder (each reloads the file)
+    connect(&settings_, &GameSettings::changed, this, &AppModel::updateLanguage);
     if (!paths_.isPrepared()) pane_ = "files";
     connect(&preparer_, &Preparer::finished, this, [this] {
         refresh();
@@ -63,18 +68,18 @@ bool AppModel::gamingMode() const {
 }
 
 QString AppModel::statusLine() const {
-    if (playing()) return "Playing since " + QLocale().toString(started_.time(), QLocale::ShortFormat);
-    if (!prepared()) return "Not set up yet";
+    if (playing()) return tr("Playing since %1").arg(QLocale().toString(started_.time(), QLocale::ShortFormat));
+    if (!prepared()) return tr("Not set up yet");
     QDateTime last = QSettings().value("lastPlayed").toDateTime();
-    if (!last.isValid()) return "Ready to play";
+    if (!last.isValid()) return tr("Ready to play");
     qint64 days = last.date().daysTo(QDate::currentDate());
-    return days == 0 ? "Last played today" : days == 1 ? "Last played yesterday" : QString("Last played %1 days ago").arg(days);
+    return days == 0 ? tr("Last played today") : days == 1 ? tr("Last played yesterday") : tr("Last played %1 days ago").arg(days);
 }
 
 QString AppModel::spaceLine() const {
     qint64 free = freeSpace(paths_.data);
-    if (free < 0) return "Needs about 13 GB.";
-    return "Needs about 13 GB, " + QLocale().formattedDataSize(free, 1, QLocale::DataSizeTraditionalFormat) + " free.";
+    if (free < 0) return tr("Needs about 13 GB.");
+    return tr("Needs about 13 GB, %1 free.").arg(QLocale().formattedDataSize(free, 1, QLocale::DataSizeTraditionalFormat));
 }
 
 void AppModel::setRecompileOptimization(int level) {
@@ -104,7 +109,59 @@ void AppModel::setRecompileBranchProfiles(bool on) {
     emit changed();
 }
 
+QVariantList AppModel::launcherLanguages() {
+    // each by its own name, never translated
+    static const char* const table[][2] = {
+        {"en", "English"}, {"ja", "日本語"}, {"fr", "Français"}, {"fr-CA", "Français (Canada)"}, {"de", "Deutsch"},
+        {"it", "Italiano"}, {"es", "Español"}, {"es-419", "Español (Latinoamérica)"}, {"nl", "Nederlands"},
+        {"pt", "Português"}, {"pt-BR", "Português (Brasil)"}, {"ru", "Русский"}, {"ko", "한국어"},
+        {"zh-Hans", "简体中文"}, {"zh-Hant", "繁體中文"}};
+    QVariantList out;
+    for (const auto& row : table)
+        out.append(QVariantMap{{"value", QString::fromLatin1(row[0])}, {"label", QString::fromUtf8(row[1])}});
+    return out;
+}
+
+QString AppModel::catalogFor(const QString& iniLanguage) {
+    // the runtime's 18 language values (src/nx/runtime/settings.txt), in order
+    static const char* const codes[] = {"ja", "en", "fr", "de", "it", "es", "zh-Hans", "ko", "nl", "pt", "ru",
+                                        "zh-Hant", "en", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"};
+    bool ok = false;
+    int i = iniLanguage.toInt(&ok);
+    return ok && i >= 0 && i < int(sizeof codes / sizeof *codes) ? QString::fromLatin1(codes[i]) : QStringLiteral("en");
+}
+
+void AppModel::updateLanguage() {
+    QString code = customLanguages_ ? launcherLanguage_ : catalogFor(settings_.value(QStringLiteral("language")));
+    if (code == language_) return;
+    language_ = code;
+    emit languageChanged();
+    emit changed(); // the text that C++ makes (the status line) is made again in the new language
+}
+
+void AppModel::setCustomLanguages(bool on) {
+    if (on == customLanguages_) return;
+    QSettings s;
+    if (on) { // the launcher keeps the language it shows now: nothing changes on screen
+        launcherLanguage_ = language_;
+        s.setValue("launcher_language", launcherLanguage_);
+    }
+    customLanguages_ = on;
+    s.setValue("custom_languages", on);
+    emit languageSettingsChanged();
+    updateLanguage();
+}
+
+void AppModel::setLauncherLanguage(const QString& code) {
+    if (code == launcherLanguage_) return;
+    launcherLanguage_ = code;
+    QSettings().setValue("launcher_language", code);
+    emit languageSettingsChanged();
+    updateLanguage();
+}
+
 void AppModel::setDiscordPresence(bool on) {
+
     discord_ = on;
     QSettings().setValue("discordPresence", on);
     emit changed();
@@ -277,7 +334,7 @@ void AppModel::revealSaveLocation() {
     saveNote_.clear();
     for (QString folder : paths_.saveDirectories(layout.isEmpty() ? QStringLiteral("global") : layout)) {
         if (!QFileInfo(folder).isDir()) {
-            saveNote_ = "No save yet. The game will keep its saves in " + displayPath(folder) + ".";
+            saveNote_ = tr("No save yet. The game will keep its saves in %1.").arg(displayPath(folder));
             break;
         }
         // the shared folder holds every game's: this game's own save in it, when one user has one
@@ -362,7 +419,7 @@ bool AppModel::deployRuntime(QString* error) {
         if (have.exists() && have.size() == dll.size() && dll.lastModified() <= have.lastModified()) continue;
         QFile::remove(to);
         if (!QFile::copy(dll.filePath(), to)) {
-            *error = "Couldn't copy " + dll.fileName() + " into the game's folder. Is the game still running?";
+            *error = tr("Couldn't copy %1 into the game's folder. Is the game still running?").arg(dll.fileName());
             return false;
         }
     }
@@ -371,13 +428,13 @@ bool AppModel::deployRuntime(QString* error) {
     QString tmp = target + ".new";
     QFile::remove(tmp);
     if (!QFile::copy(runtime, tmp)) {
-        *error = "Couldn't copy the runtime into the game's folder.";
+        *error = tr("Couldn't copy the runtime into the game's folder.");
         return false;
     }
     QFile(tmp).setPermissions(QFile(tmp).permissions() | QFileDevice::ExeOwner | QFileDevice::ExeUser);
     QFile::remove(target);
     if (!QFile::rename(tmp, target)) {
-        *error = "Couldn't replace the game's copy of the runtime. Is the game still running?";
+        *error = tr("Couldn't replace the game's copy of the runtime. Is the game still running?");
         return false;
     }
     return true;
@@ -458,13 +515,13 @@ void AppModel::play() {
     QString why;
     if (!deployRuntime(&why)) {
         launchRecord(log, "Runtime deployment failed: " + why);
-        lastExit_ = "The game couldn't start: " + why;
+        lastExit_ = tr("The game couldn't start: %1").arg(why);
         emit changed();
         return;
     }
     if (settings_.raw("grid0") == "1") {
         if (!online_.signedIn()) {
-            lastExit_ = "Sign in to GRID0+ in the launcher before playing online.";
+            lastExit_ = tr("Sign in to GRID0+ in the launcher before playing online.");
             launchRecord(log, lastExit_);
             emit changed();
             return;
@@ -475,7 +532,7 @@ void AppModel::play() {
     // game's settings
     QString password = online_.passwordForGame();
     if (settings_.raw("grid0") == "1" && password.isNull()) {
-        lastExit_ = "Your GRID0+ credential is unavailable. Sign in again in the launcher.";
+        lastExit_ = tr("Your GRID0+ credential is unavailable. Sign in again in the launcher.");
         launchRecord(log, lastExit_);
         emit changed();
         return;
@@ -497,7 +554,7 @@ void AppModel::play() {
     connect(game_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
         if (e != QProcess::FailedToStart) return;
         launchRecord(launchLog_, "Process start failed: " + game_->errorString());
-        lastExit_ = "The game couldn't start: " + game_->errorString();
+        lastExit_ = tr("The game couldn't start: %1").arg(game_->errorString());
         game_->deleteLater();
         game_ = nullptr;
         emit changed();
@@ -562,7 +619,8 @@ void AppModel::ended(int status, QProcess::ExitStatus how) {
     bool asked = stopping_;
     stopping_ = false;
     if (!asked && (how == QProcess::CrashExit || (status != 0 && ran < 20)))
-        lastExit_ = QString("The game stopped unexpectedly (status %1). Its log is in %2.").arg(status).arg(displayPath(launchLog_));
+        lastExit_ = tr("The game stopped unexpectedly (status %1). Its log is in %2.")
+.arg(status).arg(displayPath(launchLog_));
     emit changed();
     if (direct_) emit directLaunchFinished(how == QProcess::CrashExit ? 1 : status);
 }

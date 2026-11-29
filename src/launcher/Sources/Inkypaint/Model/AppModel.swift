@@ -9,13 +9,13 @@ enum Pane: String, Hashable, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .play: "Play"
-        case .online: "Online"
-        case .keyboardInput: "Keyboard input"
-        case .controllerInput: "Controller input"
-        case .settings: "Settings"
-        case .mods: "Mods"
-        case .files: "Game Files"
+        case .play: L("Play")
+        case .online: L("Online")
+        case .keyboardInput: L("Keyboard input")
+        case .controllerInput: L("Controller input")
+        case .settings: L("Settings")
+        case .mods: L("Mods")
+        case .files: L("Game Files")
         }
     }
     var symbol: String {
@@ -82,6 +82,29 @@ final class AppModel {
         UserDefaults.standard.set(on, forKey: "hideWhilePlaying")
     }
 
+    /// The launcher's own language (Localizer): its catalog code, which a picker sets apart from the game's only when
+    /// customLanguages is on. Off, the launcher follows the game ini's language. Both apply at once
+    private(set) var customLanguages: Bool
+    private(set) var launcherLanguage: String
+    var launcherLanguageCode: String { customLanguages ? launcherLanguage : gameLanguageCode }
+    /// The catalog of the game ini's language value (SettingsCatalog.languageCatalogs)
+    var gameLanguageCode: String {
+        let value = Int(settings.file.value("language") ?? "1") ?? 1
+        return SettingsCatalog.languageCatalogs.indices.contains(value) ? SettingsCatalog.languageCatalogs[value] : "en"
+    }
+    func setCustomLanguages(_ on: Bool) {
+        guard on != customLanguages else { return }
+        // on: the launcher keeps the language it shows now, so nothing changes on screen
+        if on { setLauncherLanguage(launcherLanguageCode) }
+        customLanguages = on
+        UserDefaults.standard.set(on, forKey: "custom_languages")
+    }
+    func setLauncherLanguage(_ code: String) {
+        guard SettingsCatalog.launcherLanguages.contains(where: { $0.code == code }), code != launcherLanguage else { return }
+        launcherLanguage = code
+        UserDefaults.standard.set(code, forKey: "launcher_language")
+    }
+
     var lastPlayed: Date? {
         get { UserDefaults.standard.object(forKey: "lastPlayed") as? Date }
         set { UserDefaults.standard.set(newValue, forKey: "lastPlayed") }
@@ -107,10 +130,14 @@ final class AppModel {
         recompileOptimization = min(3, max(0, UserDefaults.standard.object(forKey: "recompileOptimization") as? Int ?? 3))
         recompileProfileTiers = UserDefaults.standard.object(forKey: "recompileProfileTiers") as? Bool ?? false
         recompileBranchProfiles = UserDefaults.standard.object(forKey: "recompileBranchProfiles") as? Bool ?? true
+        customLanguages = UserDefaults.standard.bool(forKey: "custom_languages")
+        let code = UserDefaults.standard.string(forKey: "launcher_language") ?? "en"
+        launcherLanguage = SettingsCatalog.launcherLanguages.contains(where: { $0.code == code }) ? code : "en"
         // the tiers take the O2 level: a level kept from before they were turned on would apply them to nothing
         if recompileProfileTiers && recompileOptimization != 2 { recompileOptimization = 2 }
         online.settings = settings
         if !p.isPrepared { pane = .files }
+        Localizer.shared.use(launcherLanguageCode)
     }
 
     var isPrepared: Bool { paths.isPrepared }
@@ -295,7 +322,7 @@ final class AppModel {
     }
 
     func uploadSupportLogs() async -> String {
-        guard !isPlaying, online.isSignedIn else { return "Close the game and sign in to GRID0+ first." }
+        guard !isPlaying, online.isSignedIn else { return L("Close the game and sign in to GRID0+ first.") }
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
         let prefix = "game-\(paths.titleID)-"
@@ -366,13 +393,13 @@ final class AppModel {
             // or in the game's settings; the launcher's owner-only credential store keeps it between launches
             if settings.file.value("grid0") == "1" {
                 guard online.isSignedIn else {
-                    throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: "Sign in to GRID0+ in the launcher before playing online."])
+                    throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Sign in to GRID0+ in the launcher before playing online.")])
                 }
                 online.setPlaysOnline(true)
             }
             let password = online.passwordForGame()
             if settings.file.value("grid0") == "1" && password == nil {
-                throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: "Your GRID0+ credential is unavailable. Sign in again in the launcher."])
+                throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Your GRID0+ credential is unavailable. Sign in again in the launcher.")])
             }
             let input = Pipe()
             let p = Process()
@@ -404,7 +431,7 @@ final class AppModel {
             }
         } catch {
             if let launchLog { launchRecord(launchLog, "Launch failed: \(error.localizedDescription)") }
-            lastExit = "The game couldn't start: \(error.localizedDescription)"
+            lastExit = L("The game couldn't start: %1", error.localizedDescription)
         }
     }
 
@@ -430,7 +457,7 @@ final class AppModel {
         NSApp.activate()
         // a game that stops by itself within seconds didn't start: say so, with where to look
         if !stopRequested && (reason == .uncaughtSignal || (status != 0 && ran < 20)) {
-            lastExit = "The game stopped unexpectedly (status \(status)). Its log is in \(log.abbreviatedPath)."
+            lastExit = L("The game stopped unexpectedly (status %1). Its log is in %2.", status, log.abbreviatedPath)
         }
     }
 

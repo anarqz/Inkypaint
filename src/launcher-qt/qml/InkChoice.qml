@@ -13,7 +13,7 @@ ComboBox {
     // a value set in the file by hand (or an adapter not connected now) stays selectable
     readonly property var shown: {
         for (let i = 0; i < options.length; i++) if (options[i].value === current) return options
-        return options.concat([{ value: current, label: current === "" ? "Automatic" : current }])
+        return options.concat([{ value: current, label: current === "" ? QT_TR_NOOP("Automatic") : current }])
     }
     model: shown
     textRole: "label"
@@ -29,7 +29,8 @@ ComboBox {
     contentItem: Text {
         leftPadding: 14
         rightPadding: 30
-        text: control.displayText
+        // the labels are English in the model (the settings table): shown through qsTr, so a language switch redraws them
+        text: control.currentIndex >= 0 && control.currentIndex < control.shown.length ? qsTr(control.shown[control.currentIndex].label) : control.displayText
         font: control.font
         color: Theme.text
         verticalAlignment: Text.AlignVCenter
@@ -68,7 +69,8 @@ ComboBox {
         width: ListView.view ? ListView.view.width : 300
         highlighted: control.highlightedIndex === index
         contentItem: Text {
-            text: modelData.label
+            text: qsTr(modelData.label)
+
             color: Theme.text
             font.family: Theme.family
             font.pixelSize: 14

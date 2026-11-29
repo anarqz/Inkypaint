@@ -13,10 +13,10 @@ struct NetworkAdapter: Hashable {
     var virtualLAN: Bool { name.hasPrefix("feth") || name.hasPrefix("zt") || name.hasPrefix("ham") }
 
     var label: String {
-        let kind = virtualLAN ? "virtual LAN (ZeroTier)"
-            : name.hasPrefix("en") ? "Wi-Fi or Ethernet"
+        let kind = virtualLAN ? L("virtual LAN (ZeroTier)")
+            : name.hasPrefix("en") ? L("Wi-Fi or Ethernet")
             : name.hasPrefix("utun") || name.hasPrefix("ipsec") ? "VPN"
-            : name.hasPrefix("bridge") ? "bridge" : ""
+            : name.hasPrefix("bridge") ? L("bridge") : ""
         return kind.isEmpty ? "\(name), \(address)" : "\(name), \(address) (\(kind))"
     }
 
@@ -41,11 +41,11 @@ struct NetworkAdapter: Hashable {
     /// The setting's choices: the automatic ones, then each adapter by name
     static func choices() -> [(value: String, label: String)] {
         var out: [(value: String, label: String)] = [
-            ("", "Automatic (the one the internet goes through)"),
-            ("virtual", "Virtual LAN when connected (ZeroTier, Hamachi)"),
+            ("", LN("Automatic (the one the internet goes through)")),
+            ("virtual", LN("Virtual LAN when connected (ZeroTier, Hamachi)")),
         ]
         out += current().map { (value: $0.name, label: $0.label) }
-        out.append(("all", "Every adapter (experimental)"))
+        out.append(("all", LN("Every adapter (experimental)")))
         return out
     }
 }

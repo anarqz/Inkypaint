@@ -9,13 +9,13 @@ Item {
     id: page
     FolderDialog {
         id: steamFolder
-        title: "Choose Steam/userdata/<account number>"
+        title: qsTr("Choose Steam/userdata/<account number>")
         onAccepted: steamAccount.current = selectedFolder.toString()
     }
     FileDialog {
         id: artFile
-        title: "Choose game artwork"
-        nameFilters: ["Images (*.png *.jpg *.jpeg *.webp)"]
+        title: qsTr("Choose game artwork")
+        nameFilters: [qsTr("Images (*.png *.jpg *.jpeg *.webp)")]
         onAccepted: shortcuts.chooseArtwork(selectedFile)
     }
     Popup {
@@ -29,10 +29,10 @@ Item {
         onOpened: { shortcuts.refreshAccounts(); desktopShortcut.forceActiveFocus() }
         contentItem: ColumnLayout {
             spacing: 14
-            InkText { text: "Direct game shortcuts"; kind: "title"; Layout.fillWidth: true }
-            InkText { text: "Start this game with your saved settings and GRID0+ sign-in, without opening the launcher."; Layout.fillWidth: true }
-            InkButton { id: desktopShortcut; text: "Create desktop shortcut"; enabled: !shortcuts.busy; onClicked: shortcuts.desktop() }
-            InkText { text: "Exit Steam completely before adding a game. Choose the Steam account to add it to."; kind: "secondary"; Layout.fillWidth: true }
+            InkText { text: qsTr("Direct game shortcuts"); kind: "title"; Layout.fillWidth: true }
+            InkText { text: qsTr("Start this game with your saved settings and GRID0+ sign-in, without opening the launcher."); Layout.fillWidth: true }
+            InkButton { id: desktopShortcut; text: qsTr("Create desktop shortcut"); enabled: !shortcuts.busy; onClicked: shortcuts.desktop() }
+            InkText { text: qsTr("Exit Steam completely before adding a game. Choose the Steam account to add it to."); kind: "secondary"; Layout.fillWidth: true }
             InkChoice {
                 id: steamAccount
                 options: shortcuts.accounts
@@ -41,13 +41,13 @@ Item {
                 Layout.fillWidth: true
             }
             RowLayout {
-                InkButton { text: "Choose account folder…"; enabled: !shortcuts.busy; onClicked: steamFolder.open() }
-                InkButton { text: "Add to Steam"; enabled: !shortcuts.busy; onClicked: shortcuts.steam(steamAccount.current) }
+                InkButton { text: qsTr("Choose account folder…"); enabled: !shortcuts.busy; onClicked: steamFolder.open() }
+                InkButton { text: qsTr("Add to Steam"); enabled: !shortcuts.busy; onClicked: shortcuts.steam(steamAccount.current) }
             }
-            InkText { text: "Artwork comes from Wikipedia/Wikimedia, bundled branding, or an image you choose."; kind: "secondary"; Layout.fillWidth: true }
-            InkButton { text: "Choose artwork…"; enabled: !shortcuts.busy; onClicked: artFile.open() }
+            InkText { text: qsTr("Artwork comes from Wikipedia/Wikimedia, bundled branding, or an image you choose."); kind: "secondary"; Layout.fillWidth: true }
+            InkButton { text: qsTr("Choose artwork…"); enabled: !shortcuts.busy; onClicked: artFile.open() }
             InkText { text: shortcuts.status; visible: text.length > 0; Layout.fillWidth: true }
-            InkButton { text: "Done"; onClicked: shortcutPopup.close() }
+            InkButton { text: qsTr("Done"); onClicked: shortcutPopup.close() }
         }
     }
     // the ink backdrop is Main's, behind the update banner too: the banner sits on the ink as the page's buttons do
@@ -81,14 +81,14 @@ Item {
             spacing: 10
             horizontalItemAlignment: Grid.AlignRight
             InkButton {
-                text: "Show Game Folder"
+                text: qsTr("Show Game Folder")
                 iconText: "📁"
                 onInk: true
                 enabled: app.prepared
                 onClicked: app.revealGameFolder()
             }
             InkButton {
-                text: "Show Save Location"
+                text: qsTr("Show Save Location")
                 iconText: "💾"
                 onInk: true
                 enabled: app.prepared
@@ -111,7 +111,7 @@ Item {
             InkText {
                 id: status
                 anchors.centerIn: parent
-                text: "<b>VERSION " + app.gameVersion + "</b>  ·  " + app.statusLine
+                text: qsTr("<b>VERSION %1</b>  ·  %2").arg(app.gameVersion).arg(app.statusLine)
                 textFormat: Text.StyledText
                 kind: "caption"
                 color: Qt.rgba(1, 1, 1, 0.9)
@@ -151,7 +151,8 @@ Item {
                 prominent: true
                 large: true
                 tint: Theme.purple
-                text: "Set Up " + app.gameName
+                text: qsTr("Set Up %1").arg(app.gameName)
+
                 iconText: "⬇"
                 onClicked: app.pane = "files"
             }
@@ -162,13 +163,13 @@ Item {
                 border.color: Qt.rgba(0.80, 0.95, 0.20, 0.6)
                 implicitWidth: playingLabel.implicitWidth + 44
                 implicitHeight: 48
-                InkText { id: playingLabel; anchors.centerIn: parent; text: "🎮  Playing"; kind: "title"; wrapMode: Text.NoWrap }
+                InkText { id: playingLabel; anchors.centerIn: parent; text: qsTr("🎮  Playing"); kind: "title"; wrapMode: Text.NoWrap }
             }
             InkButton {
                 visible: app.prepared && app.playing
                 large: true
                 destructive: true
-                text: "Quit Game"
+                text: qsTr("Quit Game")
                 iconText: "■"
                 onClicked: app.stop()
             }
@@ -199,7 +200,7 @@ Item {
                     prominent: true
                     large: true
                     tint: Theme.lime
-                    text: "Play"
+                    text: qsTr("Play")
                     iconText: "▶"
                     font.pixelSize: 22
                     font.weight: Font.Black
@@ -224,7 +225,7 @@ Item {
                 text: app.recompileReason
             }
             InkButton {
-                text: "Recompile game"
+                text: qsTr("Recompile game")
                 enabled: !app.playing && !app.preparer.running
                 onClicked: app.askRecompile()
             }
@@ -236,10 +237,10 @@ Item {
             spacing: 10
             Repeater {
                 model: [
-                    { title: "Resolution", value: app.settings.revision >= 0 ? app.settings.label("resolution") : "" },
-                    { title: "Frame rate", value: app.settings.revision >= 0 ? app.settings.label("fps_limit") : "" },
-                    { title: "Shaders", value: app.settings.revision >= 0 && app.settings.value("async_pipelines") !== "0" ? "In the background" : "Waited for" },
-                    { title: "Online", value: app.online.playsOnline ? "GRID0+" : "Offline" }
+                    { title: QT_TR_NOOP("Resolution"), value: app.settings.revision >= 0 ? app.settings.label("resolution") : "" },
+                    { title: QT_TR_NOOP("Frame rate"), value: app.settings.revision >= 0 ? app.settings.label("fps_limit") : "" },
+                    { title: QT_TR_NOOP("Shaders"), value: app.settings.revision >= 0 && app.settings.value("async_pipelines") !== "0" ? qsTr("In the background") : qsTr("Waited for") },
+                    { title: QT_TR_NOOP("Online"), value: app.online.playsOnline ? "GRID0+" : qsTr("Offline") }
                 ]
                 delegate: Rectangle {
                     required property var modelData
@@ -252,8 +253,8 @@ Item {
                         id: tileCol
                         anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 14 }
                         spacing: 4
-                        InkText { text: modelData.title; kind: "caption"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
-                        InkText { text: modelData.value; font.weight: Font.Bold; wrapMode: Text.NoWrap }
+                        InkText { text: qsTr(modelData.title); kind: "caption"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
+                        InkText { text: qsTr(modelData.value); font.weight: Font.Bold; wrapMode: Text.NoWrap }
                     }
                 }
             }
@@ -268,10 +269,10 @@ Item {
         Row {
             spacing: 10
             InkSwitch { checked: app.hideWhilePlaying; onToggled: app.hideWhilePlaying = checked }
-            InkText { text: "Minimize the launcher while playing"; kind: "secondary"; anchors.verticalCenter: parent.verticalCenter; wrapMode: Text.NoWrap }
+            InkText { text: qsTr("Minimize the launcher while playing"); kind: "secondary"; anchors.verticalCenter: parent.verticalCenter; wrapMode: Text.NoWrap }
         }
         InkButton {
-            text: "Game shortcuts…"
+            text: qsTr("Game shortcuts…")
             visible: app.prepared
             onClicked: shortcutPopup.open()
         }

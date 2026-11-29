@@ -5,6 +5,8 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    /// The launcher's language: a change draws the whole window again (.id below), in the new language
+    @ObservedObject private var localizer = Localizer.shared
 
     var body: some View {
         NavigationSplitView {
@@ -29,9 +31,11 @@ struct RootView: View {
             case .files: FilesView()
             }
         }
+        .id(localizer.code)
         .sheet(isPresented: Binding(get: { model.showsGameChooser }, set: { model.showsGameChooser = $0 })) {
-            GameChooser()
+            GameChooser().id(localizer.code)
         }
+        .onChange(of: model.launcherLanguageCode, initial: true) { localizer.use(model.launcherLanguageCode) }
         .onAppear {
             // two games set up: ask which to play before showing either. One game goes straight to its menu
             if model.installedCount > 1 && !model.isPlaying { model.showsGameChooser = true }
@@ -61,7 +65,7 @@ private struct Wordmark: View {
                 .font(.inkTitle(20))
             Circle().fill(Ink.lime).frame(width: 7, height: 7).offset(x: -6, y: 5)
             Spacer()
-            Button("Release notes") { showsReleaseNotes = true }
+            Button(L("Release notes")) { showsReleaseNotes = true }
         }
         .sheet(isPresented: $showsReleaseNotes) { ReleaseNotesView() }
     }
@@ -77,13 +81,13 @@ private struct ReleaseNotesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var releases: [Release] = []
     @State private var selection = ""
-    @State private var status = "Loading release notes…"
+    @State private var status = L("Loading release notes…")
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Release notes").font(.title2.bold())
+            Text(L("Release notes")).font(.title2.bold())
             if !releases.isEmpty {
-                Picker("Version", selection: $selection) {
+                Picker(L("Version"), selection: $selection) {
                     ForEach(releases, id: \.tag_name) { release in
                         Text(release.tag_name).tag(release.tag_name)
                     }
@@ -91,13 +95,13 @@ private struct ReleaseNotesView: View {
             }
             ScrollView {
                 let notes = releases.first { $0.tag_name == selection }?.body ?? ""
-                Text(notes.isEmpty ? (releases.isEmpty ? status : "This release has no notes.") : notes)
+                Text(notes.isEmpty ? (releases.isEmpty ? status : L("This release has no notes.")) : notes)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack {
                 Spacer()
-                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(L("Close")) { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
         .padding(24)
@@ -119,9 +123,9 @@ private struct ReleaseNotesView: View {
                 if batch.count < pageSize { break }
                 page += 1
             }
-            status = "No releases found."
+            status = L("No releases found.")
         } catch {
-            status = "Couldn’t load release notes. Close and reopen to retry."
+            status = L("Couldn’t load release notes. Close and reopen to retry.")
         }
     }
 }
@@ -130,8 +134,8 @@ private struct ReleaseNotesView: View {
 private func ink(for title: String) -> Color { title == Game.titleID ? Ink.lime : Color.orange }
 private func line(for title: String) -> String {
     title == Game.titleID
-        ? "Turf wars, Salmon Run and the Splatfests, online on GRID0+."
-        : "The single-player expedition. Experimental: it needs your decrypted dump."
+        ? L("Turf wars, Salmon Run and the Splatfests, online on GRID0+.")
+        : L("The single-player expedition. Experimental: it needs your decrypted dump.")
 }
 
 /// The sidebar's game card: which game this is, and the way to the chooser.
@@ -145,7 +149,7 @@ private struct GameCard: View {
                 SplatMark(splat: model.paths.isRaiders ? .streak : .burst, color: ink(for: model.paths.titleID), size: 30)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(model.paths.name).font(.headline).lineLimit(1)
-                    Text(model.isPrepared ? model.paths.version : "Not set up")
+                    Text(model.isPrepared ? model.paths.version : L("Not set up"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -156,7 +160,7 @@ private struct GameCard: View {
         .buttonStyle(.plain)
         .disabled(busy)
         .opacity(busy ? 0.6 : 1)
-        .accessibilityLabel("Game: \(model.paths.name). Choose another game")
+        .accessibilityLabel(L("Game: %1. Choose another game", model.paths.name))
     }
 }
 
@@ -168,8 +172,8 @@ private struct GameChooser: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Choose your game").font(.inkTitle(30))
-                Text(model.installedCount > 1 ? "Both games are set up. Pick what to play." : "Pick a game to play or to set up.")
+                Text(L("Choose your game")).font(.inkTitle(30))
+                Text(model.installedCount > 1 ? L("Both games are set up. Pick what to play.") : L("Pick a game to play or to set up."))
                     .foregroundStyle(.secondary)
             }
             HStack(spacing: 16) {
@@ -184,7 +188,7 @@ private struct GameChooser: View {
     private func card(_ game: AppModel.GameEntry) -> some View {
         let tint = ink(for: game.titleID)
         return VStack(alignment: .leading, spacing: 6) {
-            Text(game.installed ? "Ready to play" : "Not set up")
+            Text(game.installed ? L("Ready to play") : L("Not set up"))
                 .font(.caption.weight(.bold))
                 .padding(.horizontal, 9).padding(.vertical, 3)
                 .background((game.installed ? Ink.lime.opacity(0.22) : Color.white.opacity(0.12)), in: Capsule())
@@ -193,7 +197,7 @@ private struct GameChooser: View {
             Text(game.name).font(.title2.bold())
             Text(game.version).font(.caption).foregroundStyle(.secondary)
             Text(line(for: game.titleID)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Button(game.installed ? (game.selected ? "Continue" : "Play") : "Set up") { choose(game) }
+            Button(game.installed ? (game.selected ? L("Continue") : L("Play")) : L("Set up")) { choose(game) }
                 .buttonStyle(.borderedProminent)
                 .tint(tint)
                 .padding(.top, 8)

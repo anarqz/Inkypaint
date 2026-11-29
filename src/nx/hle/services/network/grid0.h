@@ -21,6 +21,14 @@ int grid0_on(void);
 int grid0_redirect(const char* host, uint8_t ip[4]);
 /* 1 and the console's server name last answered with ip, for a TLS connection the game names by its address */
 int grid0_host_for(const uint8_t ip[4], char* host, size_t size);
+/* 1 when a TLS hello to host on GRID0+ leaves the server name out (NPLN on the public server) */
+int grid0_unnamed(const char* host);
+/* after a TLS handshake that conn_prepare sent to GRID0+: one log line (the console's host, the peer, the server
+   name and ALPN offered, the result), and a warning that says in plain words why a failure happened. sock_err is the
+   stack's error (SNX_E*) under the handshake, SNX_ETIMEDOUT for a timeout, 0 for none */
+struct ssl_st;
+struct SnxSocket;
+void grid0_tls_note(struct ssl_st* ssl, struct SnxSocket* s, int ok, int sock_err);
 /* the SwitchNet Local CA, the server's certificates' issuer: DER, or NULL (with *size 0) when GRID0+ is off */
 const unsigned char* grid0_ca(size_t* size);
 

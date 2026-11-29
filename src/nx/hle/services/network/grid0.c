@@ -26,8 +26,20 @@
 #include <stdio.h>
 #include <time.h>
 #include <sys/stat.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <winsock2.h>
+#include <iphlpapi.h>
+#include <tlhelp32.h>
+#else
+#include <dirent.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <strings.h>
+#include <sys/socket.h>
+#endif
+#ifdef __APPLE__
+#include <libproc.h>
 #endif
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -386,6 +398,14 @@ int grid0_host_for(const uint8_t ip[4], char* host, size_t size) {
     pm_unlock(&g->lk);
     return found;
 }
+/* A VPN that reads the server name of a TLS hello (Xray's sniffing) connects to that name and drops the address, so
+   NPLN's name took the connection to the console's own servers. Without a name it keeps the address. The public
+   server serves NPLN without one: its default certificate names the NPLN hosts, and HTTP/2's :authority routes. Other
+   servers, and the hosts the public one routes on their name, keep it */
+int grid0_unnamed(const char* host) {
+    const HleGrid0* g = &g_hle.grid0;
+    return g->on && g->port == 443 && !strcasecmp(g->server, GRID0_DEFAULT_SERVER) && strstr(host, ".npln.") != NULL;
+}
 const unsigned char* grid0_ca(size_t* size) {
     *size = g_hle.grid0.on ? g_hle.grid0.ca_size : 0;
     return *size ? g_hle.grid0.ca : NULL;
@@ -522,8 +542,9 @@ static void parse_answer(char* data, size_t size, Response* r) {
     r->body[size] = 0;
     r->size = size;
 }
+/* limit: stop reading after this many bytes of the answer (0 reads it whole) */
 static void request(const char* host, const char* method, const char* path, const char* auth, const char* type,
-                    const char* body, Response* r) {
+                    const char* body, Response* r, size_t limit) {
     HleGrid0* g = &g_hle.grid0;
     SnxSocket* s = NULL;
     SnxSockAddr a;
@@ -596,7 +617,20 @@ static void request(const char* host, const char* method, const char* path, cons
             }
             data = grown;
         }
-        if (SSL_read_ex(ssl, data + size, cap - size - 1, &done) != 1) break;
+        u64 wait = plat_ns();
+        if (limit && size >= limit) break;
+        if (SSL_read_ex(ssl, data + size, cap - size - 1, &done) != 1) {
+            /* the read waited for the whole timeout: the answer stopped, it did not end. Some providers freeze the
+               connections to foreign servers after the first 16 KB or so, with no reset */
+            if (plat_ns() - wait >= (u64)(GRID0_TIMEOUT_S - 1) * 1000000000ull) {
+                snprintf(r->why, sizeof r->why,
+                         "the answer from %s stopped after %zu bytes, and nothing came for %d s: the network froze "
+                         "the connection",
+                         host, size, GRID0_TIMEOUT_S);
+                goto done;
+            }
+            break;
+        }
         size += done;
     }
     if (!size) {
@@ -612,6 +646,445 @@ done:
     SSL_free(ssl); /* and the BIO */
     if (s) snx_socket_unref(s);
     ERR_clear_error();
+}
+
+/* ============================================================ network diagnostics */
+/* A player behind a filtered network reaches GRID0+ through a VPN. Some VPNs read the TLS server name and connect to
+   that name, not to the address the game dialled: then the console's own servers answer. These notes and the check
+   after the sign-in say in plain words where a connection went */
+#define GRID0_CHECK_TIMEOUT_S 5
+#define GRID0_PROBE_NAME      "t-dce9377b-lp1.lp1.t.npln.srv.nintendo.net"
+enum { PROBE_GRID0, PROBE_OTHER, PROBE_NONE };
+typedef struct Probe {
+    int err;          /* the stack's error (SNX_E*) of the connect, or of the handshake without a certificate */
+    int cls;          /* PROBE_* */
+    u64 ms;           /* the connect and the handshake */
+    char issuer[128]; /* the common name of the issuer of the server's certificate, "" without one */
+} Probe;
+
+static int contains_ci(const char* s, const char* word) {
+    size_t n = strlen(word);
+    for (; *s; s++)
+        if (!strncasecmp(s, word, n)) return 1;
+    return 0;
+}
+static const char* errno_text(int e) {
+    switch (e) {
+        case SNX_ETIMEDOUT:
+        case SNX_EINPROGRESS: return "timeout";
+        case SNX_ECONNREFUSED: return "connection refused";
+        case SNX_ECONNRESET: return "connection reset";
+        case SNX_ECONNABORTED: return "connection closed by the network";
+        case SNX_ENETUNREACH: return "network unreachable";
+        case SNX_EHOSTUNREACH: return "host unreachable";
+        default: return "socket error";
+    }
+}
+/* 1 for 198.18.0.0/15, the addresses that a VPN's fake-IP DNS gives out */
+static int fake_ip(const u8 ip[4]) { return ip[0] == 198 && (ip[1] & 0xFE) == 18; }
+/* the server's leaf certificate. After a failed check OpenSSL keeps the chain the server sent, not the peer */
+static X509* leaf_of(const SSL* ssl) {
+    STACK_OF(X509)* chain = SSL_get_peer_cert_chain(ssl);
+    if (chain && sk_X509_num(chain) > 0) return sk_X509_value(chain, 0);
+    return SSL_get0_peer_certificate(ssl);
+}
+static void issuer_cn(X509* x, char* out, size_t size) {
+    const X509_NAME* name = x ? X509_get_issuer_name(x) : NULL;
+    int i = name ? X509_NAME_get_index_by_NID(name, NID_commonName, -1) : -1;
+    unsigned char* text = NULL;
+    out[0] = 0;
+    if (i >= 0 && ASN1_STRING_to_UTF8(&text, X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, i))) >= 0 && text)
+        snprintf(out, size, "%s", (const char*)text);
+    OPENSSL_free(text);
+}
+/* 1 when GRID0+'s CA (the SwitchNet Local CA, or a dev server's) issued x */
+static int from_grid0_ca(X509* x) {
+    const unsigned char* p = g_hle.grid0.ca;
+    X509* ca = x ? d2i_X509(NULL, &p, (long)g_hle.grid0.ca_size) : NULL;
+    int ours = ca && !X509_NAME_cmp(X509_get_issuer_name(x), X509_get_subject_name(ca));
+    X509_free(ca);
+    return ours;
+}
+/* {u8 size, the name} each into "a,b", or "none" */
+static void alpn_text(const unsigned char* p, unsigned n, char* out, size_t size) {
+    size_t at = 0;
+    unsigned i = 0;
+    out[0] = 0;
+    while (i < n && p[i] && p[i] <= n - i - 1) {
+        int w = snprintf(out + at, size - at, "%s%.*s", at ? "," : "", (int)p[i], (const char*)p + i + 1);
+        if (w < 0 || (size_t)w >= size - at) break;
+        at += (size_t)w;
+        i += 1u + p[i];
+    }
+    if (!out[0]) snprintf(out, size, "none");
+}
+
+void grid0_tls_note(struct ssl_st* ssl, struct SnxSocket* s, int ok, int sock_err) {
+    SnxSockAddr peer;
+    char host[256] = "?", offered[128], issuer[128] = "", result[160];
+    const char* sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    const unsigned char* p = NULL;
+    unsigned n = 0, port = 0;
+    X509* leaf = ok ? NULL : leaf_of(ssl);
+    memset(&peer, 0, sizeof peer);
+    if (!snx_socket_peer(s, &peer)) {
+        port = (unsigned)((const u8*)&peer.port)[0] << 8 | ((const u8*)&peer.port)[1];
+        grid0_host_for(peer.addr, host, sizeof host);
+    }
+    SSL_get0_alpn_protos(ssl, &p, &n);
+    alpn_text(p, n, offered, sizeof offered);
+    if (ok) {
+        SSL_get0_alpn_selected(ssl, &p, &n);
+        snprintf(result, sizeof result, "connected (ALPN %.*s)", n ? (int)n : 4, n ? (const char*)p : "none");
+    } else {
+        long v = SSL_get_verify_result(ssl);
+        issuer_cn(leaf, issuer, sizeof issuer);
+        snprintf(result, sizeof result, "failed, %s%s%s",
+                 sock_err ? errno_text(sock_err)
+                 : v != X509_V_OK ? X509_verify_cert_error_string(v)
+                                  : "the handshake failed",
+                 issuer[0] ? ", certificate issuer " : "", issuer);
+    }
+    LOG("GRID0+: TLS %s at %u.%u.%u.%u:%u, server name %s, ALPN offered %s: %s\n", host, peer.addr[0], peer.addr[1],
+        peer.addr[2], peer.addr[3], port, sni && sni[0] ? sni : "none", offered, result);
+    if (ok) return;
+    if (leaf && !from_grid0_ca(leaf) && contains_ci(issuer, "nintendo"))
+        WARN("GRID0+: the connection to %s reached Nintendo's own server (certificate issuer %s), not GRID0+. A VPN "
+             "or proxy sent it to Nintendo by its server name. Turn off the domain sniffing of the VPN, or send the "
+             "GRID0+ server direct\n",
+             host, issuer);
+    else if (sock_err)
+        WARN("GRID0+: the connection to %s failed (%s). The network did not let the connection to the GRID0+ server "
+             "through\n",
+             host, errno_text(sock_err));
+}
+
+/* the console's view of the probe: what answered at the server's address */
+static int probe_class(int have_cert, int ours) { return !have_cert ? PROBE_NONE : ours ? PROBE_GRID0 : PROBE_OTHER; }
+static void probe_text(const Probe* p, char* out, size_t size) {
+    if (p->cls == PROBE_GRID0)
+        snprintf(out, size, "reaches GRID0+");
+    else if (p->cls == PROBE_OTHER)
+        snprintf(out, size, "reaches another server (issuer %s)", p->issuer[0] ? p->issuer : "unknown");
+    else
+        snprintf(out, size, "no connection (timeout, refused or reset)");
+}
+/* the advice for the player, from the probe with the server name and the one without */
+/* frozen: the download test stopped (download_test), a network that freezes connections to foreign servers */
+static const char* check_advice(int named, int unnamed, int vpn, int frozen) {
+    if (unnamed == PROBE_GRID0 && frozen)
+        return vpn ? "the network freezes the connections to the GRID0+ server after the first kilobytes, so online "
+                     "play stops after the first minute. In the VPN, add a rule that sends the GRID0+ addresses through "
+                     "the VPN (not direct)"
+                   : "the network freezes the connections to the GRID0+ server after the first kilobytes, so online "
+                     "play stops after the first minute. A VPN in TUN mode can help";
+    if (named == PROBE_GRID0 && unnamed == PROBE_GRID0) return "GRID0+ can be reached. Online play should work";
+    /* the game leaves the name out of NPLN's hello (grid0_unnamed, inkypaint_npln.c), so only the name decides */
+    if (unnamed == PROBE_GRID0 && grid0_unnamed(GRID0_PROBE_NAME))
+        return named == PROBE_OTHER
+                   ? "a VPN or proxy sends connections that name Nintendo's servers to Nintendo. inkypaint leaves the "
+                     "name out of them, so online play should work"
+                   : "this network blocks connections that name Nintendo's servers. inkypaint leaves the name out of "
+                     "them, so online play should work";
+    if (unnamed == PROBE_GRID0)
+        return named == PROBE_OTHER
+                   ? "a VPN or proxy sends connections that name Nintendo's servers to Nintendo. Turn off the domain "
+                     "sniffing of the VPN, or add a rule that sends the GRID0+ server direct"
+                   : "this network blocks connections that name Nintendo's servers. inkypaint leaves the name out "
+                     "where it can, but some features can fail. A VPN in TUN mode can help";
+    if (unnamed == PROBE_OTHER)
+        return "the address of the GRID0+ server goes to another server. Check the DNS and the rules of the VPN";
+    return vpn ? "the GRID0+ server can't be reached. Run the VPN in TUN mode, or add a rule that sends the GRID0+ "
+                 "server direct"
+               : "the GRID0+ server can't be reached from this network. A firewall or the provider blocks it. A VPN "
+                 "in TUN mode can help";
+}
+
+/* a TLS handshake with the server's address on port 443, which reads the certificate and sends no data */
+static void probe(SSL_CTX* ctx, const char* name, Probe* out) {
+    HleGrid0* g = &g_hle.grid0;
+    SnxSocket* s = NULL;
+    SnxSockAddr a;
+    SnxTimeval tv = {GRID0_CHECK_TIMEOUT_S, 0};
+    SSL* ssl = NULL;
+    BIO* bio;
+    X509* leaf;
+    u64 start = plat_ns();
+    memset(out, 0, sizeof *out);
+    out->cls = PROBE_NONE;
+    if ((out->err = -snx_socket_open(&s, SNX_AF_INET, SNX_SOCK_STREAM, SNX_IPPROTO_TCP)) != 0) return;
+    snx_socket_setsockopt(s, SNX_SOL_SOCKET, SNX_SO_RCVTIMEO, &tv, sizeof tv);
+    snx_socket_setsockopt(s, SNX_SOL_SOCKET, SNX_SO_SNDTIMEO, &tv, sizeof tv);
+    memset(&a, 0, sizeof a);
+    a.family = SNX_AF_INET;
+    ((u8*)&a.port)[0] = 443 >> 8;
+    ((u8*)&a.port)[1] = 443 & 0xFF;
+    memcpy(a.addr, g->ip, 4);
+    out->err = -snx_socket_connect(s, &a);
+    if (!out->err && (ssl = SSL_new(ctx)) != NULL && (bio = BIO_new(g->bio)) != NULL) {
+        BIO_set_data(bio, s);
+        SSL_set_bio(ssl, bio, bio);
+        if (name) SSL_set_tlsext_host_name(ssl, name);
+        SSL_connect(ssl);
+        leaf = leaf_of(ssl);
+        issuer_cn(leaf, out->issuer, sizeof out->issuer);
+        out->cls = probe_class(leaf != NULL, from_grid0_ca(leaf));
+        if (!leaf) out->err = SNX_ECONNRESET;
+    }
+    out->ms = (plat_ns() - start) / 1000000;
+    SSL_free(ssl); /* and the BIO */
+    snx_socket_unref(s);
+    ERR_clear_error();
+}
+
+/* the interfaces that look like a VPN's (up, IPv4, not the loopback): point-to-point, or a VPN's word in the name */
+static int vpn_name(const char* name) {
+    static const char* const words[] = {"tun",  "utun",    "wintun",  "wg",      "tap",     "sing",   "xray",
+                                        "v2ray", "clash", "hiddify", "nekoray", "outline", "amnezia"};
+    size_t i;
+    for (i = 0; i < sizeof words / sizeof words[0]; i++)
+        if (contains_ci(name, words[i])) return 1;
+    return 0;
+}
+static void list_add(char* list, size_t size, const char* name) {
+    size_t n = strlen(list), k = strlen(name);
+    const char* at = list;
+    while (*at) { /* listed already: "a, b" */
+        const char* end = strstr(at, ", ");
+        size_t len = end ? (size_t)(end - at) : strlen(at);
+        if (len == k && !strncmp(at, name, k)) return;
+        at += len + (end ? 2 : 0);
+    }
+    snprintf(list + n, size - n, "%s%s", n ? ", " : "", name);
+}
+#ifdef _WIN32
+static int vpn_interfaces(char* list, size_t size) {
+    ULONG bytes = 16384;
+    IP_ADAPTER_ADDRESSES *all = NULL, *a;
+    ULONG r = ERROR_BUFFER_OVERFLOW;
+    int count = 0;
+    list[0] = 0;
+    while (r == ERROR_BUFFER_OVERFLOW) {
+        free(all);
+        if (!(all = (IP_ADAPTER_ADDRESSES*)malloc(bytes))) return 0;
+        r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                 NULL, all, &bytes);
+    }
+    for (a = r == NO_ERROR ? all : NULL; a; a = a->Next) {
+        char name[128] = "", description[128] = "";
+        if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || !a->FirstUnicastAddress)
+            continue;
+        WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, name, sizeof name, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, a->Description, -1, description, sizeof description, NULL, NULL);
+        if (a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL || vpn_name(name) || vpn_name(description)) {
+            char both[260];
+            snprintf(both, sizeof both, "%s (%s)", name, description);
+            list_add(list, size, both);
+            count++;
+        }
+    }
+    free(all);
+    return count;
+}
+#else
+static int vpn_interfaces(char* list, size_t size) {
+    struct ifaddrs *all = NULL, *a;
+    int count = 0;
+    list[0] = 0;
+    if (getifaddrs(&all)) return 0;
+    for (a = all; a; a = a->ifa_next) {
+        size_t before = strlen(list);
+        if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET || !(a->ifa_flags & IFF_UP) ||
+            (a->ifa_flags & IFF_LOOPBACK) || !((a->ifa_flags & IFF_POINTOPOINT) || vpn_name(a->ifa_name)))
+            continue;
+        list_add(list, size, a->ifa_name);
+        count += strlen(list) != before;
+    }
+    freeifaddrs(all);
+    return count;
+}
+#endif
+/* The programs that change where the game's connections go, by their process names (lower case, without .exe).
+   A DPI bypass (zapret's winws and nfqws) sends decoy packets before the TLS hello: GRID0+ got them in place of NPLN's
+   hello, and the game went back to the Plaza 19 s after it connected. A VPN client is listed so that the log says
+   which one to change */
+typedef struct {
+    const char *process, *name;
+    int dpi;
+} NetTool;
+static const NetTool net_tools[] = {
+    {"winws", "zapret (winws)", 1},     {"nfqws", "zapret (nfqws)", 1},     {"tpws", "zapret (tpws)", 1},
+    {"goodbyedpi", "GoodbyeDPI", 1},    {"ciadpi", "ByeDPI", 1},            {"byedpi", "ByeDPI", 1},
+    {"spoofdpi", "SpoofDPI", 1},        {"v2rayn", "v2rayN", 0},            {"xray", "Xray", 0},
+    {"sing-box", "sing-box", 0},        {"nekoray", "NekoRay", 0},          {"nekobox", "NekoBox", 0},
+    {"throne", "Throne", 0},            {"hiddify", "Hiddify", 0},          {"happ", "Happ", 0},
+    {"clash-verge", "Clash Verge", 0},  {"verge-mihomo", "mihomo", 0},      {"mihomo", "mihomo", 0},
+    {"v2raya", "v2rayA", 0},            {"amneziavpn", "AmneziaVPN", 0},    {"amneziawg", "AmneziaWG", 0},
+    {"outline", "Outline", 0},          {"outline-client", "Outline", 0},
+};
+/* a process name: the tool it is, or NULL */
+static const NetTool* net_tool(const char* process) {
+    char name[64];
+    size_t i, n = strlen(process);
+    if (n >= sizeof name) return NULL;
+    for (i = 0; i <= n; i++) name[i] = (char)tolower((unsigned char)process[i]);
+    if (n > 4 && !strcmp(name + n - 4, ".exe")) name[n - 4] = 0;
+    for (i = 0; i < sizeof net_tools / sizeof net_tools[0]; i++)
+        if (!strcmp(name, net_tools[i].process)) return &net_tools[i];
+    return NULL;
+}
+static void tool_add(const char* process, char* list, size_t size, int* dpi) {
+    const NetTool* t = net_tool(process);
+    if (!t) return;
+    list_add(list, size, t->name);
+    *dpi |= t->dpi;
+}
+/* the tools that run now, in list ("a, b"): 0 none, 1 some, 2 a DPI bypass among them */
+static int net_tools_running(char* list, size_t size) {
+    int dpi = 0;
+    list[0] = 0;
+#if defined(_WIN32)
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        PROCESSENTRY32W e;
+        if (snap == INVALID_HANDLE_VALUE) return 0;
+        e.dwSize = sizeof e;
+        for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+            char name[MAX_PATH];
+            if (WideCharToMultiByte(CP_UTF8, 0, e.szExeFile, -1, name, sizeof name, NULL, NULL))
+                tool_add(name, list, size, &dpi);
+        }
+        CloseHandle(snap);
+    }
+#elif defined(__APPLE__)
+    {
+        int n = proc_listallpids(NULL, 0), i;
+        pid_t* pids = n > 0 ? (pid_t*)calloc((size_t)n + 64, sizeof *pids) : NULL;
+        if (!pids) return 0;
+        n = proc_listallpids(pids, (int)(((size_t)n + 64) * sizeof *pids));
+        for (i = 0; i < n; i++) {
+            char name[256];
+            if (proc_name(pids[i], name, sizeof name) > 0) tool_add(name, list, size, &dpi);
+        }
+        free(pids);
+    }
+#else
+    {
+        DIR* d = opendir("/proc");
+        struct dirent* e;
+        if (!d) return 0;
+        while ((e = readdir(d)) != NULL) {
+            char path[64], name[64];
+            FILE* f;
+            if (!isdigit((unsigned char)e->d_name[0])) continue;
+            snprintf(path, sizeof path, "/proc/%s/comm", e->d_name);
+            if (!(f = fopen(path, "r"))) continue;
+            if (fgets(name, sizeof name, f)) {
+                name[strcspn(name, "\n")] = 0;
+                tool_add(name, list, size, &dpi);
+            }
+            fclose(f);
+        }
+        closedir(d);
+    }
+#endif
+    return list[0] ? 1 + dpi : 0;
+}
+/* a proxy's URL without its user and password */
+static void proxy_log(const char* what, const char* url) {
+    const char* scheme = strstr(url, "://");
+    const char* host = scheme ? scheme + 3 : url;
+    const char* at = strchr(host, '@');
+    const char* slash = strchr(host, '/');
+    if (at && (!slash || at < slash)) host = at + 1;
+    LOG("GRID0+: network check: proxy %s=%.*s%s\n", what, scheme ? (int)(scheme + 3 - url) : 0, url, host);
+}
+static int proxies(void) {
+    static const char* const names[] = {"HTTPS_PROXY", "https_proxy", "HTTP_PROXY",
+                                        "http_proxy",  "ALL_PROXY",   "all_proxy"};
+    size_t i;
+    int found = 0;
+    for (i = 0; i < sizeof names / sizeof names[0]; i++) {
+        const char* v = getenv(names[i]);
+        if (v && v[0]) {
+            proxy_log(names[i], v);
+            found = 1;
+        }
+    }
+#ifdef _WIN32
+    {
+        const char* key = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+        DWORD enable = 0, size = sizeof enable;
+        char server[512];
+        if (RegGetValueA(HKEY_CURRENT_USER, key, "ProxyEnable", RRF_RT_REG_DWORD, NULL, &enable, &size) ==
+                ERROR_SUCCESS &&
+            enable) {
+            size = sizeof server;
+            if (RegGetValueA(HKEY_CURRENT_USER, key, "ProxyServer", RRF_RT_REG_SZ, NULL, server, &size) !=
+                ERROR_SUCCESS)
+                server[0] = 0;
+            proxy_log("Windows ProxyServer", server[0] ? server : "(none)");
+            found = 1;
+        }
+    }
+#endif
+    return found;
+}
+
+static int download_test(void);
+/* once, after the sign-in, on the worker: where the server's address goes, and why it may not be reached */
+static void network_check(void) {
+    HleGrid0* g = &g_hle.grid0;
+    const u8* ip = g->ip;
+    char vpn[512], tool_list[256], named_text[192], unnamed_text[192];
+    int vpns, proxy, tools, frozen, fake = fake_ip(ip);
+    const char* advice;
+    Probe named, unnamed;
+    SSL_CTX* ctx;
+    LOG("GRID0+: network check: server %s at %u.%u.%u.%u%s\n", g->server, ip[0], ip[1], ip[2], ip[3],
+        fake ? ", an address in 198.18.0.0/15: a VPN gives fake addresses (fake-IP DNS)" : "");
+    vpns = vpn_interfaces(vpn, sizeof vpn);
+    if (vpns)
+        LOG("GRID0+: network check: interfaces that look like a VPN: %s\n", vpn);
+    else
+        LOG("GRID0+: network check: no interface looks like a VPN\n");
+    tools = net_tools_running(tool_list, sizeof tool_list);
+    if (tools)
+        LOG("GRID0+: network check: programs that change the network: %s\n", tool_list);
+    if (tools == 2)
+        WARN("GRID0+: network check: a DPI bypass runs (%s). Its decoy packets can reach the GRID0+ server in place of "
+             "the game's own, and the game then goes back to the Plaza. Add %u.%u.%u.%u and %s to its exclude list, "
+             "or stop it while you play\n",
+             tool_list, ip[0], ip[1], ip[2], ip[3], g->server);
+    proxy = proxies();
+    if (proxy)
+        LOG("GRID0+: network check: the game does not use a system proxy, so a VPN must run in TUN mode for online "
+            "play\n");
+    tls_setup(0); /* the BIO method */
+    ctx = g->bio ? SSL_CTX_new(TLS_client_method()) : NULL;
+    if (!ctx || !SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION)) {
+        SSL_CTX_free(ctx);
+        LOG("GRID0+: network check: OpenSSL can't make a TLS context: no probes\n");
+        return;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL); /* the certificate is read, not trusted: nothing is sent */
+    probe(ctx, GRID0_PROBE_NAME, &named);
+    probe(ctx, NULL, &unnamed);
+    SSL_CTX_free(ctx);
+    probe_text(&named, named_text, sizeof named_text);
+    probe_text(&unnamed, unnamed_text, sizeof unnamed_text);
+    LOG("GRID0+: network check: probe with the server name %s: %s after %llu ms, issuer %s: %s\n", GRID0_PROBE_NAME,
+        named.err ? errno_text(named.err) : "connected", (unsigned long long)named.ms,
+        named.issuer[0] ? named.issuer : "none", named_text);
+    LOG("GRID0+: network check: probe without a server name: %s after %llu ms, issuer %s: %s\n",
+        unnamed.err ? errno_text(unnamed.err) : "connected", (unsigned long long)unnamed.ms,
+        unnamed.issuer[0] ? unnamed.issuer : "none", unnamed_text);
+    frozen = unnamed.cls == PROBE_GRID0 && download_test() < 0;
+    advice = check_advice(named.cls, unnamed.cls, vpns || fake || proxy, frozen);
+    if (!frozen && unnamed.cls == PROBE_GRID0 && (named.cls == PROBE_GRID0 || grid0_unnamed(GRID0_PROBE_NAME)))
+        LOG("GRID0+: network check: summary: %s\n", advice);
+    else
+        WARN("GRID0+: network check: summary: %s\n", advice);
 }
 
 /* ============================================================ the sign-in */
@@ -688,7 +1161,7 @@ static int sign_in_now(void) {
     form_escape(password, sizeof password, g->password);
     form = snx_format("username=%s&password=%s", user, password);
     OPENSSL_cleanse(password, sizeof password);
-    request(GRID0_BAAS_HOST, "POST", "/login", NULL, "application/x-www-form-urlencoded", form, &r);
+    request(GRID0_BAAS_HOST, "POST", "/login", NULL, "application/x-www-form-urlencoded", form, &r, 0);
     if (form) OPENSSL_cleanse(form, strlen(form));
     free(form);
     json = r.body ? cJSON_Parse(r.body) : NULL;
@@ -775,7 +1248,7 @@ u64 grid0_account_id(void) {
 
 /* ============================================================ the emulator API */
 /* a request to the emulator API (/emulator/v1/...) with the access token, signing in first when needed */
-static void api(const char* method, const char* path, const char* json, Response* r) {
+static void api_part(const char* method, const char* path, const char* json, Response* r, size_t limit) {
     char token[GRID0_TOKEN_MAX];
     memset(r, 0, sizeof *r);
     if (grid0_sign_in()) {
@@ -789,10 +1262,11 @@ static void api(const char* method, const char* path, const char* json, Response
         snprintf(r->why, sizeof r->why, "the sign-in gave no access token");
         return;
     }
-    request(GRID0_BAAS_HOST, method, path, token, json ? "application/json" : NULL, json, r);
+    request(GRID0_BAAS_HOST, method, path, token, json ? "application/json" : NULL, json, r, limit);
     if (r->status && (r->status < 200 || r->status >= 300))
         LOG_LIMIT(16, "GRID0+: %s %s: HTTP %d\n", method, path, r->status);
 }
+static void api(const char* method, const char* path, const char* json, Response* r) { api_part(method, path, json, r, 0); }
 
 /* ============================================================ BCAT delivery cache */
 /* Manifest paths and SHA-256 validation adapted from GRID0-Citrosis's bcat/backend/grid0_backend.cpp,
@@ -849,7 +1323,8 @@ int grid0_bcat_sync(const char* only_directory) {
     json = manifest.status == 200 && manifest.body ? cJSON_Parse(manifest.body) : NULL;
     directories = cJSON_GetObjectItemCaseSensitive(json, "directories");
     if (!bcat_manifest(directories)) {
-        WARN("GRID0+: BCAT manifest unavailable or invalid (HTTP %d); keeping cached files\n", manifest.status);
+        WARN("GRID0+: BCAT manifest unavailable or invalid (HTTP %d%s%s); keeping cached files\n", manifest.status,
+             manifest.why[0] ? ", " : "", manifest.why);
         free(manifest.body);
         cJSON_Delete(json);
         pm_unlock(&g_hle.grid0.bcat_lk);
@@ -884,7 +1359,8 @@ int grid0_bcat_sync(const char* only_directory) {
                     downloaded++;
                 else {
                     failed++;
-                    WARN("GRID0+: BCAT %s/%s failed (HTTP %d); cached file retained\n", dn, fn, response.status);
+                    WARN("GRID0+: BCAT %s/%s failed (HTTP %d%s%s); cached file retained\n", dn, fn, response.status,
+                         response.why[0] ? ", " : "", response.why);
                 }
                 free(response.body);
             }
@@ -898,6 +1374,58 @@ int grid0_bcat_sync(const char* only_directory) {
     cJSON_Delete(json);
     pm_unlock(&g_hle.grid0.bcat_lk);
     return failed ? -1 : 0;
+}
+
+/* The network check's download test: the first GRID0_TEST_BYTES of the largest BCAT file. A handshake stays under
+   16 KB, and some providers freeze a connection to a foreign server only after that, with no reset. NPLN's stream
+   then stops, and the game goes back to the Plaza */
+#define GRID0_TEST_BYTES (64u * 1024u)
+static int download_test(void) {
+    Response manifest, part;
+    char path[256];
+    cJSON *json, *dir, *file;
+    unsigned tries = 0;
+    int result = 0; /* 1 passed, -1 failed */
+    u64 start = 0;
+    memset(&part, 0, sizeof part);
+    snprintf(path, sizeof path, "/emulator/v1/bcat/%016llx", (unsigned long long)g_hle.kernel.title_id);
+    api("GET", path, NULL, &manifest);
+    json = manifest.status == 200 && manifest.body ? cJSON_Parse(manifest.body) : NULL;
+    /* the first file of GRID0_TEST_BYTES: a manifest without sizes is tried in order, a few files */
+    cJSON_ArrayForEach(dir, cJSON_GetObjectItemCaseSensitive(json, "directories")) {
+        cJSON_ArrayForEach(file, cJSON_GetObjectItemCaseSensitive(dir, "files")) {
+            const cJSON* n = cJSON_GetObjectItemCaseSensitive(file, "size");
+            const char *dn = json_text(dir, "name"), *fn = json_text(file, "name");
+            if (result || tries >= 8 || !bcat_name(dn) || !bcat_name(fn) ||
+                (cJSON_IsNumber(n) && n->valuedouble < GRID0_TEST_BYTES))
+                continue;
+            tries++;
+            snprintf(path, sizeof path, "/emulator/v1/bcat/%016llx/%s/%s", (unsigned long long)g_hle.kernel.title_id,
+                     dn, fn);
+            free(part.body);
+            start = plat_ns();
+            api_part("GET", path, NULL, &part, GRID0_TEST_BYTES);
+            if (part.status == 200 && part.size >= GRID0_TEST_BYTES / 2)
+                result = 1;
+            else if (part.status != 200)
+                result = -1;
+        }
+    }
+    if (result > 0)
+        LOG("GRID0+: network check: download test: %u KB in %llu ms, no freeze\n", GRID0_TEST_BYTES / 1024,
+            (unsigned long long)((plat_ns() - start) / 1000000));
+    else if (result < 0)
+        WARN("GRID0+: network check: download test failed: %s. The GRID0+ addresses are %u.%u.%u.%u and "
+             "%u.%u.%u.%u\n",
+             part.why[0] ? part.why : "no answer", g_hle.grid0.ip[0], g_hle.grid0.ip[1], g_hle.grid0.ip[2],
+             g_hle.grid0.ip[3], g_hle.grid0.ip2[0], g_hle.grid0.ip2[1], g_hle.grid0.ip2[2], g_hle.grid0.ip2[3]);
+    else
+        LOG("GRID0+: network check: no download test (no file of %u KB on the server%s%s)\n", GRID0_TEST_BYTES / 1024,
+            manifest.why[0] ? ": " : "", manifest.why);
+    free(part.body);
+    cJSON_Delete(json);
+    free(manifest.body);
+    return result;
 }
 
 /* a friend of the API's list ({id, nickname, login, state, appId, appField, imageUrl, isFavorite}) into f: 0, or -1 */
@@ -964,7 +1492,7 @@ static void fetch_image(u64 nsa_id, const char* url) {
         rest = url + 8;
         slash = strchr(rest, '/');
         snprintf(host, sizeof host, "%.*s", slash ? (int)(slash - rest) : (int)strlen(rest), rest);
-        if (is_console_host(host)) request(host, "GET", slash ? slash : "/", NULL, NULL, NULL, &r);
+        if (is_console_host(host)) request(host, "GET", slash ? slash : "/", NULL, NULL, NULL, &r, 0);
     }
     pm_lock(&g->lk);
     for (i = 0; i < GRID0_IMAGES_MAX; i++)
@@ -986,6 +1514,7 @@ static void fetch_image(u64 nsa_id, const char* url) {
 /* ============================================================ the worker */
 static void worker(void* arg) {
     HleGrid0* g = &g_hle.grid0;
+    int checked = 0; /* network_check has run */
     (void)arg;
     grid0_sign_in(); /* the first: the game's own then finds a token */
     pm_lock(&g->lk);
@@ -1005,6 +1534,13 @@ static void worker(void* arg) {
             if (g->images[i].state == 1) image = g->images[i].nsa_id;
         for (i = 0; image && i < (int)g->friend_count; i++) /* the friend's picture's URL, from the list */
             if (g->friends[i].nsa_id == image) snprintf(url, sizeof url, "%s", g->friends[i].image_url);
+        if (!friends && !presence && !image && !checked) { /* idle for the first time: the sign-in is done */
+            checked = 1;
+            pm_unlock(&g->lk);
+            network_check();
+            pm_lock(&g->lk);
+            continue;
+        }
         if (!friends && !presence && !image) {
             pc_wait(&g->cv, &g->lk, 5000000000ll);
             continue;

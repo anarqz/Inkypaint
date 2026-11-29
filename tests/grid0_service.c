@@ -348,6 +348,7 @@ int main(void) {
     strcpy(g_hle.grid0.server, "127.0.0.1");
     strcpy(g_hle.grid0.password, "p@ss word&=");
     strcpy(g_settings.grid0_user, "tester");
+    strcpy(g_hle.grid0.user, "tester"); /* as grid0_init copies it */
     p = g_hle.grid0.ca;
     g_hle.grid0.ca_size = (size_t)i2d_X509(ca, &p);
 
@@ -358,6 +359,63 @@ int main(void) {
     CHECK(grid0_host_for(lo.addr, token, sizeof token) &&
           !strcmp(token, "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"));
     CHECK(grid0_ca(&size) == g_hle.grid0.ca && size == g_hle.grid0.ca_size);
+    /* the TLS name: left out for NPLN on the public server alone */
+    {
+        HleGrid0* g = &g_hle.grid0;
+        char server[sizeof g->server];
+        uint16_t port = g->port;
+        const char* npln = "t-dce9377b-lp1.lp1.t.npln.srv.nintendo.net";
+        CHECK(!grid0_unnamed(npln));
+        memcpy(server, g->server, sizeof server);
+        snprintf(g->server, sizeof g->server, "%s", "login.doughston.dev");
+        g->port = 443;
+        CHECK(grid0_unnamed(npln) && grid0_unnamed("gamesync.npln.nintendo.net"));
+        CHECK(!grid0_unnamed("receive-lp1.dg.srv.nintendo.net") && !grid0_unnamed("example.com"));
+        memcpy(g->server, server, sizeof server);
+        g->port = port;
+    }
+
+    /* the network check's pure parts: fake-IP DNS, VPN names, the probe's classes and the advice */
+    {
+        const u8 fake[4] = {198, 19, 0, 7}, real[4] = {198, 20, 0, 7};
+        char text[192], list[64] = "";
+        Probe p;
+        CHECK(fake_ip(fake) && !fake_ip(real) && !fake_ip(g_hle.grid0.ip));
+        CHECK(vpn_name("utun4") && vpn_name("Wintun Userspace Tunnel") && vpn_name("sing-tun") && vpn_name("wg0"));
+        CHECK(!vpn_name("eth0") && !vpn_name("wlp3s0") && !vpn_name("en0"));
+        list_add(list, sizeof list, "tun0");
+        list_add(list, sizeof list, "wg0");
+        list_add(list, sizeof list, "tun0");
+        CHECK(!strcmp(list, "tun0, wg0"));
+        CHECK(probe_class(0, 0) == PROBE_NONE && probe_class(1, 1) == PROBE_GRID0 && probe_class(1, 0) == PROBE_OTHER);
+        memset(&p, 0, sizeof p);
+        p.cls = PROBE_OTHER;
+        snprintf(p.issuer, sizeof p.issuer, "%s", "Nintendo CA - G3");
+        probe_text(&p, text, sizeof text);
+        CHECK(!strcmp(text, "reaches another server (issuer Nintendo CA - G3)"));
+        p.cls = PROBE_NONE;
+        probe_text(&p, text, sizeof text);
+        CHECK(!strcmp(text, "no connection (timeout, refused or reset)"));
+        CHECK(strstr(check_advice(PROBE_GRID0, PROBE_GRID0, 0, 0), "should work") != NULL);
+        /* the public server: the game leaves the name out, so a VPN that routes by the name does not matter */
+        CHECK(strstr(check_advice(PROBE_OTHER, PROBE_GRID0, 1, 0),
+                     grid0_unnamed(GRID0_PROBE_NAME) ? "leaves the name out" : "sniffing") != NULL);
+        CHECK(net_tool("winws.exe") && net_tool("winws.exe")->dpi && net_tool("WinWS.EXE") && net_tool("nfqws"));
+        CHECK(net_tool("v2rayN.exe") && !net_tool("v2rayN.exe")->dpi && net_tool("sing-box"));
+        CHECK(!net_tool("explorer.exe") && !net_tool("xray-helper") && !net_tool(".exe") && !net_tool(""));
+        {
+            char tools[128];
+            CHECK(net_tools_running(tools, sizeof tools) >= 0);
+        }
+        CHECK(strstr(check_advice(PROBE_NONE, PROBE_NONE, 1, 0), "TUN mode") != NULL);
+        /* the download test froze: the advice names the freeze, whatever the name probe found */
+        CHECK(strstr(check_advice(PROBE_GRID0, PROBE_GRID0, 1, 1), "add a rule") != NULL);
+        CHECK(strstr(check_advice(PROBE_OTHER, PROBE_GRID0, 0, 1), "TUN mode") != NULL);
+        alpn_text((const unsigned char*)"\x02h2\x08http/1.1", 12, text, sizeof text);
+        CHECK(!strcmp(text, "h2,http/1.1"));
+        alpn_text(NULL, 0, text, sizeof text);
+        CHECK(!strcmp(text, "none"));
+    }
 
     /* the sign-in: the form escaped, the console's host as the server name, the token's subject the account */
     CHECK(grid0_sign_in() == 0);
@@ -453,7 +511,7 @@ int main(void) {
     server_cert = make_cert("someone.else", "DNS:someone.else", ca);
     {
         Response r;
-        request(GRID0_BAAS_HOST, "GET", "/", NULL, NULL, NULL, &r);
+        request(GRID0_BAAS_HOST, "GET", "/", NULL, NULL, NULL, &r, 0);
         CHECK(r.status == 0 && strstr(r.why, "TLS handshake"));
         CHECK(grid0_friend_image(0xb2, jpeg, sizeof jpeg, 0) == 0); /* no URL: none */
     }

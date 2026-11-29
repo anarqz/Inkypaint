@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "modfiles.h"
+#include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -86,7 +87,7 @@ bool copyTree(const QString& fromPath, const QString& to, QString* error) {
 #endif
     if (!isDir(from) || canonicalFrom.isEmpty() || canonicalTo.isEmpty() ||
         !canonicalTo.compare(canonicalFrom, casing) || canonicalTo.startsWith(canonicalFrom + '/', casing)) {
-        *error = "The mod source is a link or contains the installation folder. Add the original mod bundle from another folder.";
+        *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("The mod source is a link or contains the installation folder. Add the original mod bundle from another folder."));
         return false;
     }
     QDirIterator it(from, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
@@ -97,11 +98,11 @@ bool copyTree(const QString& fromPath, const QString& to, QString* error) {
         if (f.isSymLink()) continue; // the runtime leaves links out
         if (f.isDir()) {
             if (!QDir().mkpath(target)) {
-                *error = "Couldn't make " + QDir::toNativeSeparators(target) + ".";
+                *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't make %1.")).arg(QDir::toNativeSeparators(target));
                 return false;
             }
         } else if (!QFile::copy(path, target)) {
-            *error = "Couldn't copy " + f.fileName() + ". Is the disk full?";
+            *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't copy %1. Is the disk full?")).arg(f.fileName());
             return false;
         }
     }
@@ -208,27 +209,28 @@ QString ModFiles::normalizeInstalled(const QString& mod) {
     const QString base = QFileInfo(mod).absoluteFilePath();
     const QStringList payloads = hasRomfs(mod) || hasCode(mod) || hasSdmc(mod) ? QStringList{base} : roots(base);
     if (payloads.size() != 1)
-        return "No usable romfs/exefs at " + QDir::toNativeSeparators(base) +
-               (payloads.size() > 1 ? "; this folder contains multiple mods. Add the original folder/archive again."
-                                    : ". Check the extracted folders; shortcuts and archives inside an installed folder aren't loaded.");
+        return (payloads.size() > 1
+                    ? QCoreApplication::translate("Launcher", QT_TR_NOOP("No usable romfs/exefs at %1; this folder contains multiple mods. Add the original folder/archive again."))
+                    : QCoreApplication::translate("Launcher", QT_TR_NOOP("No usable romfs/exefs at %1. Check the extracted folders; shortcuts and archives inside an installed folder aren't loaded.")))
+            .arg(QDir::toNativeSeparators(base));
     const QString root = QFileInfo(payloads[0]).absoluteFilePath();
-    if (root != base && !root.startsWith(base + '/')) return "The mod payload is outside its installed folder.";
+    if (root != base && !root.startsWith(base + '/')) return QCoreApplication::translate("Launcher", QT_TR_NOOP("The mod payload is outside its installed folder."));
     const QStringList companions = sdCompanions(root, base);
     for (const QString& part : entries(root, QDir::Dirs)) {
         const QString lower = part.toLower();
         if (lower != "romfs" && lower != "exefs" && lower != "sdmc") continue;
         const QString from = QDir(root).filePath(part), to = QDir(base).filePath(lower);
         if (from == to || QFileInfo::exists(to)) continue;
-        if (!isDir(from)) return "The mod payload is a shortcut/link. Add the original folder instead.";
-        if (!QDir().rename(from, to)) return "Couldn't move " + QDir::toNativeSeparators(from) + " to " + QDir::toNativeSeparators(to) + ". Check folder permissions.";
+        if (!isDir(from)) return QCoreApplication::translate("Launcher", QT_TR_NOOP("The mod payload is a shortcut/link. Add the original folder instead."));
+        if (!QDir().rename(from, to)) return QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't move %1 to %2. Check folder permissions.")).arg(QDir::toNativeSeparators(from), QDir::toNativeSeparators(to));
     }
     for (const QString& source : companions) {
         const QString target = QDir(base).filePath("sdmc/" + QFileInfo(source).fileName());
-        if (!QDir().mkpath(QFileInfo(target).path())) return "Couldn't create the mod's SD data folder.";
-        if (QFileInfo::exists(target)) return "Duplicate SD companion folder: " + target + ". Keep one copy or re-add the original bundle.";
-        if (!QDir().rename(source, target)) return "Couldn't move SD companion " + source + ".";
+        if (!QDir().mkpath(QFileInfo(target).path())) return QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't create the mod's SD data folder."));
+        if (QFileInfo::exists(target)) return QCoreApplication::translate("Launcher", QT_TR_NOOP("Duplicate SD companion folder: %1. Keep one copy or re-add the original bundle.")).arg(target);
+        if (!QDir().rename(source, target)) return QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't move SD companion %1.")).arg(source);
     }
-    return hasRomfs(base) || hasCode(base) || hasSdmc(base) ? QString() : "The extracted mod has no supported files at " + QDir::toNativeSeparators(base) + ".";
+    return hasRomfs(base) || hasCode(base) || hasSdmc(base) ? QString() : QCoreApplication::translate("Launcher", QT_TR_NOOP("The extracted mod has no supported files at %1.")).arg(QDir::toNativeSeparators(base));
 }
 
 QString ModFiles::freeName(const QString& folder, const QString& wanted, const QString& fallback) {
@@ -254,7 +256,7 @@ bool ModFiles::install(const QString& root, const QString& to, QString* error, c
     QString staging = target.dir().filePath(".installing-" + target.fileName());
     QDir(staging).removeRecursively();
     bool ok = QDir().mkpath(staging);
-    if (!ok) *error = "Couldn't make the mod's folder in " + QDir::toNativeSeparators(target.path()) + ".";
+    if (!ok) *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't make the mod's folder in %1.")).arg(QDir::toNativeSeparators(target.path()));
     for (const QString& part : entries(root, QDir::Dirs)) {
         QString lower = part.toLower();
         if (!ok || (lower != "romfs" && lower != "exefs" && lower != "sdmc")) continue;
@@ -267,11 +269,12 @@ bool ModFiles::install(const QString& root, const QString& to, QString* error, c
     }
     if (ok && !hasRomfs(staging) && !hasCode(staging) && !hasSdmc(staging)) {
         ok = false;
-        *error = "No usable romfs or exefs was copied from " + QDir::toNativeSeparators(root) + ".";
+        *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("No usable romfs or exefs was copied from %1.")).arg(QDir::toNativeSeparators(root));
     }
     if (ok && !QDir().rename(staging, to)) {
         ok = false;
-        *error = "Couldn't put the mod in place.";
+        *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't put the mod in place."));
+
     }
     if (!ok) QDir(staging).removeRecursively();
     return ok;
