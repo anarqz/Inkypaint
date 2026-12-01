@@ -158,6 +158,23 @@ void gmmu_space_unmap(u64 gva, u64 size) { (void)gva, (void)size; }
 void gmmu_space_free(u64 gva, u64 size) { (void)gva, (void)size; }
 void gpu_call_early(void (*fn)(void*), void* arg) { (void)fn, (void)arg; }
 void gpu_run_early(void) {}
+/* the texel cache's guard: no early write is ever queued here, and no GPU address maps (texel_storage finds none) */
+void gpu_call_early_write(void (*fn)(void*), void* arg, u64 gva, u64 size) { (void)fn, (void)arg, (void)gva, (void)size; }
+int gpu_early_write_blocks(u64 gva, u64 size) {
+    (void)gva, (void)size;
+    return 0;
+}
+u32 gpu_early_writes_held(u32* cap) {
+    *cap = 0;
+    return 0;
+}
+u64 gpu_early_writes_seq(void) { return 0; }
+u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    (void)gva, (void)max;
+    *cpu = 0;
+    return 0;
+}
+void own_acquire(u64 addr, u64 size) { (void)addr, (void)size; }
 void mem_query(u64 addr, MemBlock* out) {
     (void)addr;
     memset(out, 0, sizeof *out);

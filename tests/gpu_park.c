@@ -9,6 +9,7 @@
    Each mark is a ClearBuffers value the stand-in renderer records; the platform's locks are pthreads */
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/maxwell/engines_int.h"
+#include "nx/gpu/nvn/nvn_replay.h"
 #include "nx/gpu/renderer.h"
 #include "support/dma_ref.h"
 #include "nx/hle/services/nvdrv.h"
@@ -32,6 +33,19 @@ int g_renderer_up = 1;
 u64 g_draws;
 /* GPU addresses are guest ones, 0 unmapped, but for two GPU pages mapped apart (0xA000 at 0x3000, 0xB000 at 0x5000):
    a pushbuffer across them isn't contiguous, and is copied */
+/* nvn_replay.c's queue jobs: this test queues none, so no call is a replay and no slot names a job */
+int nvn_replay_run(void* arg) {
+    (void)arg;
+    return 1;
+}
+u32 nvn_replay_job_slot(const void* arg) {
+    (void)arg;
+    return NVN_JOBS;
+}
+void* nvn_replay_job_arg(u32 slot) {
+    (void)slot;
+    return NULL;
+}
 u64 gmmu_translate(u64 gva) {
     if (gva >= 0xA000 && gva < 0xC000) return (gva < 0xB000 ? 0x3000 : 0x5000) + (gva & 0xFFF);
     return gva < sizeof guest ? gva : 0;

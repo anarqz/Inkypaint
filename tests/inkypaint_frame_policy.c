@@ -20,11 +20,11 @@ int main(void) {
         "EntryJobsBgGraphics", "GameCamera", "Effect", "GameVfx", "XLink"};
     for (unsigned role = 0x4c8; role <= 0x4e0; role += 8) {
         for (unsigned i = 0; i < sizeof logic / sizeof *logic; i++)
-            assert(inkypaint_frame_simulation_job(role, logic[i], 0xcda24e0));
+            assert(inkypaint_frame_simulation_job(role, logic[i], 0xcdaf550));
         for (unsigned i = 0; i < sizeof graphics / sizeof *graphics; i++)
-            assert(!inkypaint_frame_simulation_job(role, graphics[i], 0xcda24e0));
-        assert(!inkypaint_frame_simulation_job(role, "", 0xc7b56f0));
-        assert(!inkypaint_frame_simulation_job(role, "", 0x9366800));
+            assert(!inkypaint_frame_simulation_job(role, graphics[i], 0xcdaf550));
+        assert(!inkypaint_frame_simulation_job(role, "", 0xc7c2760));
+        assert(!inkypaint_frame_simulation_job(role, "", 0x9366b60));
     }
     assert(!inkypaint_frame_capture(0, 1));
     assert(inkypaint_frame_capture(1, 1));

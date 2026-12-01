@@ -34,19 +34,6 @@ void hook_guest_call(CPU* c, u64 fn, u64 a0, u64 a1, u64 a2, u64 a3) {
     boot_size = a1;
 }
 #define REJECT(call) do { expect_fatal = 1; if (!setjmp(failed)) { call; abort(); } expect_fatal = 0; } while (0)
-/* the guest boot that nv_initialize_graphics runs once: nn::gs::sdk::BootGraphicsSystem, with the pool it got */
-#define BOOT_FN 0x7100001000ull
-static u64 boot_calls, boot_memory, boot_size;
-u64 kernel_find_symbol_exact(const char* name) {
-    return strcmp(name, "_ZN2nn2gs3sdk18BootGraphicsSystemEPvm") ? 0 : BOOT_FN;
-}
-void hook_guest_call(CPU* c, u64 fn, u64 a0, u64 a1, u64 a2, u64 a3) {
-    (void)c;
-    assert(fn == BOOT_FN && a2 == 0 && a3 == 0);
-    boot_calls++;
-    boot_memory = a0;
-    boot_size = a1;
-}
 int main(void) {
     u8 memory[256];
     CPU cpu = {0}; cpu.mem = memory;

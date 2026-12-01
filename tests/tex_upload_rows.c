@@ -146,6 +146,12 @@ PFN_vkCmdCopyImage vkCmdCopyImage;
 PFN_vkCreateImageView vkCreateImageView;
 PFN_vkCreateSampler vkCreateSampler;
 PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties;
+/* format.c's cache of the device's answers: no device here, so no feature of any format */
+const VkFormatProperties* vk_format_properties(VkFormat f) {
+    static const VkFormatProperties none;
+    (void)f;
+    return &none;
+}
 /* record.c's wrappers, which the frame's command buffer goes through: made at once here */
 const char* g_rec_site_file; /* record.c's: where a copy was recorded */
 int g_rec_site_line;

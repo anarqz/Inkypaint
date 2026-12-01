@@ -89,3 +89,9 @@ void acc_playing(u64 uid[2], char* nickname, size_t size) {
     if (uid) memcpy(uid, test_playing_uid, sizeof test_playing_uid);
     if (size) snprintf(nickname, size, "%s", "Nadia");
 }
+/* main.c's flag for an Ounce game: 0, a Switch game, so am_tv_2160 answers 1920x1080 and never asks the display */
+int g_ounce;
+void backend_display_mode(u32* w, u32* h) {
+    *w = 1920;
+    *h = 1080;
+}

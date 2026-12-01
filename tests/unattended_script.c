@@ -7,10 +7,13 @@
    when it ends, a record of a replay, and each slot and line refused */
 #define plat_ns test_ns
 #include "nx/runtime/platform/unattended.c"
+#include "nx/runtime/profile.h"
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+/* profile.c's profile, which a timed exit writes: no runtime here, nothing to write */
+void snx_runtime_profile_write(void) {}
 
 static u64 g_now;
 u64 test_ns(void) { return g_now; }
