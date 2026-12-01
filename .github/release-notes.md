@@ -17,7 +17,7 @@ you'll need:
 | --- | --- | --- |
 | Windows 10/11 x86_64 | `inkypaint-@VERSION@-windows-x86_64-setup.exe` | installer |
 | | `inkypaint-@VERSION@-windows-x86_64.zip` | portable: unzip, run `inkypaint.exe` |
-| macOS 26 on Apple silicon | `inkypaint-@VERSION@-macos-arm64.zip` | unzip, move `inkypaint.app` to Applications |
+| macOS 26 on Apple silicon | `inkypaint-@VERSION@-macos-arm64.zip` | coming later: unzip, move `inkypaint.app` to Applications |
 | Linux x86_64 (glibc 2.35+, e.g. Ubuntu 22.04, Fedora 36, Debian 12 or newer) | `inkypaint-@VERSION@-linux-x86_64.tar.gz` | unpack, run `./inkypaint` |
 
 `SHA256SUMS` has the checksums if you want to check your download.
@@ -39,7 +39,7 @@ networking, and select that adapter under **Settings > LAN play**.
 
 - **Windows**: SmartScreen may warn that the installer is from an unknown publisher (it isn't signed): choose
   *More info*, then *Run anyway*. You need a GPU with Vulkan 1.3.
-- **macOS**: the app isn't notarized. The first time, open it, then go to *System Settings > Privacy & Security* and
+- **macOS**: the macOS download comes a bit after the others. The app isn't notarized. The first time, open it, then go to *System Settings > Privacy & Security* and
   choose *Open Anyway* (or run `xattr -dr com.apple.quarantine /Applications/inkypaint.app`).
 - **Linux**: you need your GPU's Vulkan driver (Mesa's RADV or ANV, or NVIDIA's) and the Vulkan loader
   (`libvulkan1` / `vulkan-icd-loader`). The launcher uses the system's OpenGL dispatch library: if it says
