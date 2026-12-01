@@ -12,6 +12,9 @@
 #define INKYPAINT_UPDATE_ID 0x0100C2500FC20800ull    /* its update */
 #define INKYPAINT_UPDATE_VERSION 2883584ull          /* v2883584, the update's content meta for 12.0.1 */
 #define INKYPAINT_UPDATE_NAME "12.0.1"
+/* the first 20 bytes of the build ID of 12.0.1's main, the executable every engine hook and GRID0+ are made for */
+#define INKYPAINT_MAIN_BUILD_ID                                                                                        \
+    {0x90, 0x55, 0x0d, 0x91, 0x01, 0xb0, 0x15, 0x32, 0x5e, 0x1a, 0x1c, 0x2d, 0x41, 0x95, 0xad, 0xb4, 0x62, 0x42, 0x2d, 0x52}
 
 /* 1 when INKYPAINT_ANY_TITLE is set in the environment: the test suite's synthetic programs and homebrew go through
    the driver as they do upstream. Nothing a player does sets it */

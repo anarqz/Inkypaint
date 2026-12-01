@@ -18,6 +18,9 @@
 #include "nx/hle/hle.h"
 #include "nx/hle/services/network/grid0.h"
 #include "nx/memory/mem.h"
+#include "nx/runtime/platform/overlay.h"
+
+#include <string.h>
 
 #define CREATE_HANDSHAKER 0x815e510ull
 #define CREATE_WORD       0xd10143ffu /* sub sp, sp, #0x50 */
@@ -47,9 +50,24 @@ static void create_handshaker(CPU* c, u64 entry) {
     create_original(c, entry);
 }
 
+/* another update's main: the hooks below check their own code and stand down, and GRID0+ serves 12.0.1 alone, so
+   the player hears it from the log and the overlay */
+static void version_check(void) {
+    static const u8 want[] = INKYPAINT_MAIN_BUILD_ID;
+    for (u32 i = 0; i < g_mod->nmods; i++) {
+        const SnxModInfo* m = &g_mod->mods[i];
+        if (strcmp(m->name, "main") || !memcmp(m->build_id, want, sizeof want)) continue;
+        WARN("inkypaint: this is not Splatoon 3 " INKYPAINT_UPDATE_NAME ". GRID0+ is for " INKYPAINT_UPDATE_NAME
+             " only, and this version might not work as expected\n");
+        /* OVERLAY_COLS_MAX (72) characters at most */
+        overlay_notice("GRID0+ is for " INKYPAINT_UPDATE_NAME " only. This game version might not work as expected.");
+    }
+}
+
 void inkypaint_npln_init(void) {
     if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_TITLE_ID)
         return;
+    version_check();
     if (CREATE_HANDSHAKER < g_code_lo || NAME_TEST >= g_code_hi || gr32(CREATE_HANDSHAKER) != CREATE_WORD ||
         gr32(NAME_TEST) != NAME_TEST_WORD) {
         WARN("npln: the TLS hook does not match this executable\n");

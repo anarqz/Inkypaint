@@ -77,12 +77,15 @@ int inkypaint_check_dump(const SnxDump* dump) {
     }
     if (!dump->patch.found)
         return snx_error("Splatoon 3 needs its %s update: give its NSP with --update", INKYPAINT_UPDATE_NAME);
-    if (dump->version != INKYPAINT_UPDATE_VERSION) {
-        if (dump->version == SNX_NO_VERSION)
-            return snx_error("the update's version cannot be read. inkypaint needs Splatoon 3 %s (v%llu)",
-                             INKYPAINT_UPDATE_NAME, INKYPAINT_UPDATE_VERSION);
-        return snx_error("this is Splatoon 3's update v%llu, and inkypaint is built for %s (v%llu) alone",
-                         (unsigned long long)dump->version, INKYPAINT_UPDATE_NAME, INKYPAINT_UPDATE_VERSION);
-    }
+    /* another update still extracts: the runtime's hooks check their code and stand down where it moved, and the
+       runtime says the same at start (inkypaint_version_check) */
+    if (dump->version == SNX_NO_VERSION)
+        snx_error("warning: the update's version cannot be read. GRID0+ is for Splatoon 3 %s (v%llu) only, and another "
+                  "version might not work as expected",
+                  INKYPAINT_UPDATE_NAME, INKYPAINT_UPDATE_VERSION);
+    else if (dump->version != INKYPAINT_UPDATE_VERSION)
+        snx_error("warning: this is Splatoon 3's update v%llu. GRID0+ is for %s (v%llu) only, and this version might "
+                  "not work as expected",
+                  (unsigned long long)dump->version, INKYPAINT_UPDATE_NAME, INKYPAINT_UPDATE_VERSION);
     return 0;
 }
