@@ -148,14 +148,14 @@ PageScroll {
             spacing: 10
             InkText { text: qsTr("Coxxs’ Patches"); kind: "headline" }
             InkText {
-                text: qsTr("For Splatoon 3 11.3.0. Patches may cause issues online. Recompile once to prepare the game. After that, restart the game to apply any changes. If selected patches write to the same location, the later patch takes priority.")
+                text: qsTr("For Splatoon 3 12.0.1. Patches may cause issues online. Recompile once to prepare the game. After that, restart the game to apply any changes. If selected patches write to the same location, the later patch takes priority.")
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
             }
             RowLayout {
                 InkButton {
                     text: qsTr("Get Patch File…")
-                    onClicked: Qt.openUrlExternally("https://github.com/Coxxs/public-pchtxt/blob/main/SPL3_PUBLIC_11.3.0.pchtxt")
+                    onClicked: Qt.openUrlExternally("https://github.com/Coxxs/public-pchtxt/blob/main/SPL3_PUBLIC_12.0.1.pchtxt")
                 }
                 InkButton {
                     text: qsTr("Import Patch File…")
@@ -186,7 +186,7 @@ PageScroll {
     }
     FileDialog {
         id: coxxDialog
-        title: qsTr("Choose Coxxs’ Splatoon 3 11.3.0 patch file")
+        title: qsTr("Choose Coxxs’ Splatoon 3 12.0.1 patch file")
         nameFilters: [qsTr("IPSwitch patches (*.pchtxt)")]
         onAccepted: if (!app.playing && !app.preparer.running) mods.importCoxxPatches(selectedFile)
     }

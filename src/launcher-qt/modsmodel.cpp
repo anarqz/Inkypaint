@@ -95,8 +95,8 @@ void ModsModel::importCoxxPatches(const QUrl& url) {
     }
     auto lines = readCatalog(url.toLocalFile()).split('\n');
     const auto sections = coxxSections(lines);
-    if (lines.first().trimmed() != "@nsobid-28C4287AEE36F7499DA60F3E68B54C70DA382D75" || sections.isEmpty()) {
-        error_ = tr("Choose Coxxs' Splatoon 3 11.3.0 patch file.");
+    if (lines.first().trimmed() != "@nsobid-90550D9101B015325E1A1C2D4195ADB462422D52" || sections.isEmpty()) {
+        error_ = tr("Choose Coxxs' Splatoon 3 12.0.1 patch file.");
         emit changed();
         return;
     }

@@ -133,10 +133,10 @@ struct ModsView: View {
         GlassCard {
             VStack(alignment: .leading, spacing: 10) {
                 Text(L("Coxxs’ Patches")).font(.headline)
-                Text(L("For Splatoon 3 11.3.0. Patches may cause issues online. Recompile once to prepare the game. After that, restart the game to apply any changes. If selected patches write to the same location, the later patch takes priority."))
+                Text(L("For Splatoon 3 12.0.1. Patches may cause issues online. Recompile once to prepare the game. After that, restart the game to apply any changes. If selected patches write to the same location, the later patch takes priority."))
                     .foregroundStyle(.secondary)
                 HStack {
-                    if let url = URL(string: "https://github.com/Coxxs/public-pchtxt/blob/main/SPL3_PUBLIC_11.3.0.pchtxt") {
+                    if let url = URL(string: "https://github.com/Coxxs/public-pchtxt/blob/main/SPL3_PUBLIC_12.0.1.pchtxt") {
                         Link(L("Get Patch File…"), destination: url)
                     }
                     Button(L("Import Patch File…")) { choosingCoxx = true }

@@ -26,7 +26,7 @@ these pages are for building, troubleshooting, or digging into how it works.
 ## Runtime and rendering
 
 these are mostly technical references inherited from ScarletNX. some examples describe upstream features or
-platforms rather than what inkypaint ships. this fork still only supports Splatoon 3 11.3.0!
+platforms rather than what inkypaint ships. this fork still only supports Splatoon 3 12.0.1!
 
 - [IPC](IPC.md), [filesystem](FILESYSTEM.md), [memory accounting](MEMORY_ACCOUNTING.md)
 - [NRO files](NRO.md) and [ldr:ro](LDR_RO.md)

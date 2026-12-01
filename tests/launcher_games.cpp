@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
     // Import a catalog without inheriting its upstream defaults, then exercise the ExeFS stamp path.
     QFile catalog(temp.filePath("fixture.pchtxt"));
     CHECK(catalog.open(QIODevice::WriteOnly));
-    catalog.write("@nsobid-28C4287AEE36F7499DA60F3E68B54C70DA382D75\n"
+    catalog.write("@nsobid-90550D9101B015325E1A1C2D4195ADB462422D52\n"
                   "@flag offset_shift 0x100\n// First\n@enabled\n100 AABB\n"
                   "// Second\n@disabled\n200 \"text\"\n");
     catalog.close();

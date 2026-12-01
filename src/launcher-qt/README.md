@@ -16,7 +16,7 @@ it handles setup, settings, mods, and GRID0+ sign-in:
   for the game's code, which it downloads and recompiles the game with.
 - **Settings** edits the game's settings file, `recompiled\0100C2500FC20000\0100C2500FC20000.ini` in the data folder.
   It includes the LAN adapter for LAN play (ZeroTier and the like).
-- **Game Files** sets the game up from the player's own files: the base game's NSP, the 11.3.0 update's NSP and
+- **Game Files** sets the game up from the player's own files: the base game's NSP, the 12.0.1 update's NSP and
   `prod.keys`. It extracts and recompiles the game with the bundled runtime and shows the progress. A stepped slider
   picks the recompiler's optimization from `O0` (the fastest recompile, the slowest game) to `O3` (the opposite), and
   the next prepare or recompile uses it.

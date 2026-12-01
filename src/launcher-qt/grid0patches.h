@@ -5,7 +5,7 @@
 #include <QNetworkAccessManager>
 #include <QObject>
 
-/// GRID0+'s patches to the game's code: IPS files for the 11.3.0 executable, from the newest patches-<serial> release
+/// GRID0+'s patches to the game's code: IPS files for the 12.0.1 executable, from the newest patches-<serial> release
 /// of GRID0-net/GRID0plus-cfw (the Mac launcher's Grid0Patches.swift). inkypaint compiles the game ahead of time, so a
 /// patch is a mod (mods/grid0plus-<category>/exefs/<build ID>.ips in the game's data folder), and the game is
 /// recompiled with it. Each file is checked against the release manifest's SHA-256 before anything is written

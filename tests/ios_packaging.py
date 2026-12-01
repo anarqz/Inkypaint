@@ -42,7 +42,7 @@ class Packaging(unittest.TestCase):
         game, dlc = "0100C2500FC20000", "0100C2500FC21001"
         install = self.root / "installed" / (game + "_data")
         install.mkdir(parents=True)
-        (install.parent / (game + ".ini")).write_text("addons=0100C2500FC20800v2752512," + dlc + "\n")
+        (install.parent / (game + ".ini")).write_text("addons=0100C2500FC20800v2883584," + dlc + "\n")
         image = install.parent / f"{game}_{dlc}_data/system/archives/{dlc}.romfs"
         image.parent.mkdir(parents=True)
         image.write_bytes(b"synthetic DLC")

@@ -23,7 +23,7 @@ in the launcher:
    which might not be the ZeroTier one!
 3. use the game's LAN mode to host or join with your friends.
 
-you don't need a GRID0+ account for this. everyone needs to be on the same game version too, this port uses 11.3.0.
+you don't need a GRID0+ account for this. everyone needs to be on the same game version too, this port uses 12.0.1.
 
 if you're editing the game's `.ini` directly, these go under `[Network]`:
 

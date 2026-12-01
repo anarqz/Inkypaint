@@ -7,7 +7,7 @@
 #   ./inkypaint.sh doctor     what this Mac has (chip, memory, Xcode, Homebrew, disk)
 #   ./inkypaint.sh setup      Homebrew packages and Ryujinx's MoltenVK (asks before installing anything)
 #   ./inkypaint.sh build      configure and build the runtime and driver into build/macos
-#   ./inkypaint.sh prepare    extract the base game with the 11.3.0 update, then recompile it
+#   ./inkypaint.sh prepare    extract the base game with the 12.0.1 update, then recompile it
 #   ./inkypaint.sh launcher   build the runtime, then the inkypaint app (SwiftUI, Xcode 26) into build/launcher
 #   ./inkypaint.sh windows    cross-build inkypaint for Windows x86_64 (runtime and Qt launcher): a portable zip and an
 #                             installer in build/ (scripts/package-windows.sh: LLVM 22+ with lld, CMake, Ninja, zstd;

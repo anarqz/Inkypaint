@@ -9,7 +9,7 @@ enum Game {
     static let name = "Splatoon 3"
     static let titleID = "0100C2500FC20000"
     static let updateID = "0100C2500FC20800"
-    static let version = "11.3.0"
+    static let version = "12.0.1"
 }
 
 /// Where a game's files live: ScarletNX's data folder (its `--data`), with the extraction in `work/` and the

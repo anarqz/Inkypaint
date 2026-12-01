@@ -16,7 +16,7 @@ these are the main pages:
   code and your friends, add friends by code, and answer friend requests. It also downloads GRID0+'s patches for the
   game's code and recompiles the game with them.
 - **Settings**: edits the game's settings file, `<data>/recompiled/0100C2500FC20000/0100C2500FC20000.ini`.
-- **Game Files**: sets the game up. You pick the base NSP, the 11.3.0 update and `prod.keys` (drag them in, or point
+- **Game Files**: sets the game up. You pick the base NSP, the 12.0.1 update and `prod.keys` (drag them in, or point
   at a folder), and it extracts and recompiles the game with a progress view. A stepped slider picks the recompiler's
   optimization from `O0` (the fastest recompile, the slowest game) to `O3` (the opposite), and the next prepare or
   recompile uses it. It can also play a game that `inkypaint.sh prepare` already made: choose that data folder

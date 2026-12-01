@@ -105,7 +105,7 @@ void Grid0Patches::update(const GamePaths& paths) {
                     return fail(tr("The GRID0+ manifest has an entry inkypaint can't trust."));
                 if (m.captured(2).toUpper() == Grid0::gameBuild) entries->append({m.captured(1), sha, asset});
             }
-            if (entries->isEmpty()) return fail(tr("The newest GRID0+ release has no patches for 11.3.0."));
+            if (entries->isEmpty()) return fail(tr("The newest GRID0+ release has no patches for 12.0.1."));
             // what differs is downloaded first; nothing is written until every file has checked out
             auto downloaded = std::make_shared<QList<QPair<Entry, QByteArray>>>();
             auto next = std::make_shared<std::function<void(int)>>();

@@ -9,7 +9,7 @@ namespace Game {
 inline const QString name = QStringLiteral("Splatoon 3");
 inline const QString titleID = QStringLiteral("0100C2500FC20000");
 inline const QString updateID = QStringLiteral("0100C2500FC20800");
-inline const QString version = QStringLiteral("11.3.0");
+inline const QString version = QStringLiteral("12.0.1");
 }
 
 /// Where a game's files live: ScarletNX's data folder (its --data), with the extraction in work/ and the recompiled

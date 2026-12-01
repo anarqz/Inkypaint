@@ -3,7 +3,7 @@
 # contributing!
 
 want to help out? rendering fixes, performance work, launcher improvements, and useful bug reports are all welcome!
-this fork is specifically for Splatoon 3 11.3.0.
+this fork is specifically for Splatoon 3 12.0.1.
 
 [build instructions](docs/dev/build.md) · [development](docs/dev/development.md) · [architecture](docs/dev/architecture.md) ·
 [agent rules](CLAUDE.md)

@@ -37,7 +37,7 @@ PageScroll {
         title: app.prepared ? qsTr("%1 is ready").arg(app.gameName) : qsTr("Set up %1").arg(app.gameName)
         subtitle: app.prepared ? qsTr("Recompiled for this PC, from your own copy of the game.")
                                : app.raiders ? qsTr("Choose a decrypted folder or NUP package. No encryption keys are needed.")
-                               : qsTr("inkypaint turns your copy of the game into an app for this PC. You need the game, its 11.3.0 update and your console's keys.")
+                               : qsTr("inkypaint turns your copy of the game into an app for this PC. You need the game, its 12.0.1 update and your console's keys.")
         glyph: "▤"
     }
 
@@ -172,7 +172,7 @@ PageScroll {
                             StepBadge { number: 1; done: app.sources.base !== "" && app.sources.update !== "" }
                             InkText { text: qsTr("The game"); kind: "title" } }
                         FileRow { title: "Splatoon 3"; hint: qsTr("The base game's NSP (0100C2500FC20000)"); path: app.sources.base; onChoose: page.pick("base") }
-                        FileRow { title: qsTr("Update 11.3.0"); hint: qsTr("The update's NSP (0100C2500FC20800, v2752512)"); path: app.sources.update; onChoose: page.pick("update") }
+                        FileRow { title: qsTr("Update 12.0.1"); hint: qsTr("The update's NSP (0100C2500FC20800, v2883584)"); path: app.sources.update; onChoose: page.pick("update") }
                     }
                 }
                 GlassCard {

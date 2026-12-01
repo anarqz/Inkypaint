@@ -16,8 +16,8 @@ enum Grid0 {
     static let legacyServer = "89.168.58.206"
     /// The host a console signs in on: the sign-in and the emulator API are served there
     static let accountHost = "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"
-    /// The executable of 11.3.0, whose patches GRID0+ publishes (its build ID)
-    static let gameBuild = "28C4287AEE36F7499DA60F3E68B54C70DA382D75"
+    /// The executable of 12.0.1, whose patches GRID0+ publishes (its build ID)
+    static let gameBuild = "90550D9101B015325E1A1C2D4195ADB462422D52"
 
     /// The SwitchNet Local CA's certificate: public, it grants nothing on its own
     static let ca: SecCertificate = {

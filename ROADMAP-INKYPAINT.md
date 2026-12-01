@@ -5,7 +5,7 @@ this is what i'm working towards, no release dates attached.
 
 ## What's already here
 
-- Splatoon 3 11.3.0, recompiled with ScarletNX as the base.
+- Splatoon 3 12.0.1, recompiled with ScarletNX as the base.
 - a SwiftUI launcher on macOS and a Qt launcher on Windows and Linux.
 - game setup, settings, mods, and GRID0+ sign-in in the launcher.
 - LAN play, including choosing a ZeroTier adapter for GRID0.

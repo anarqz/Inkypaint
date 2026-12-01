@@ -3,7 +3,7 @@
 import Foundation
 import Observation
 
-/// The files a preparation starts from: the base game's and its 11.3.0 update's NSPs, and the console's keys.
+/// The files a preparation starts from: the base game's and its 12.0.1 update's NSPs, and the console's keys.
 struct GameSources: Equatable {
     var base: URL?
     var update: URL?

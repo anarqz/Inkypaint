@@ -8,7 +8,7 @@ hour for the first recompile depending on your machine. yes, that takes too long
 you'll need:
 
 - Splatoon 3's base game NSP (`0100C2500FC20000`)
-- Its 11.3.0 update NSP (`0100C2500FC20800`, v2752512)
+- Its 12.0.1 update NSP (`0100C2500FC20800`, v2883584)
 - `prod.keys` dumped from your console (`title.keys` is optional)
 
 ## Downloads

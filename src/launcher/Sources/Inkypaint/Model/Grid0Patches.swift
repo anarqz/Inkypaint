@@ -5,7 +5,7 @@ import Foundation
 import Observation
 
 /// GRID0+'s patches to the game's code (the certificate pinning it skips, the small-match fix...): IPS files for the
-/// 11.3.0 executable, from the newest patches-<serial> release of GRID0-net/GRID0plus-cfw, the release the console
+/// 12.0.1 executable, from the newest patches-<serial> release of GRID0-net/GRID0plus-cfw, the release the console
 /// Toolbox and the GRID0 emulators install from. inkypaint compiles the game ahead of time, so a patch is a mod
 /// (mods/grid0plus-<category>/exefs/<build ID>.ips in the game's data folder), and the game is recompiled with it.
 ///
@@ -71,7 +71,7 @@ final class Grid0Patches {
         do {
             let tag = try await newestTag()
             let entries = try await manifest(tag)
-            guard !entries.isEmpty else { throw Grid0Error.refused(L("The newest GRID0+ release has no patches for 11.3.0.")) }
+            guard !entries.isEmpty else { throw Grid0Error.refused(L("The newest GRID0+ release has no patches for 12.0.1.")) }
             let fm = FileManager.default
             var downloaded: [(Entry, Data)] = []
             for e in entries where (try? Data(contentsOf: Self.file(paths, e.category))).map(Self.sha256) != e.sha256 {

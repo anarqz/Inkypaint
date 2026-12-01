@@ -274,8 +274,8 @@ final class ModsModel {
         var lines = coxxLines(url)
         let sections = coxxSections(lines)
         guard lines.first?.trimmingCharacters(in: .whitespacesAndNewlines) ==
-            "@nsobid-28C4287AEE36F7499DA60F3E68B54C70DA382D75", !sections.isEmpty else {
-            error = L("Choose Coxxs’ Splatoon 3 11.3.0 patch file.")
+            "@nsobid-90550D9101B015325E1A1C2D4195ADB462422D52", !sections.isEmpty else {
+            error = L("Choose Coxxs’ Splatoon 3 12.0.1 patch file.")
             return
         }
         for patch in sections { lines[patch.id] = "@disabled" }

@@ -1,7 +1,7 @@
 # inkypaint (a ScarletNX fork)
 
 inkypaint is a static recompilation port of Splatoon 3, one build of it: the base game `0100C2500FC20000` with the
-11.3.0 update (`v2752512`). It is a fork of ScarletNX, a Linux-first static recompiler for Switch games. The
+12.0.1 update (`v2883584`). It is a fork of ScarletNX, a Linux-first static recompiler for Switch games. The
 recompiler translates ARM64 code to LLVM IR and compiles it into a game module (`recompiled/<id>/<id>_code.so`, by
 title ID). The runtime in `src/nx/` emulates the OS (kernel, IPC, services) and the GPU. The GPU part takes Maxwell
 command buffers and shaders, and draws them with Vulkan.

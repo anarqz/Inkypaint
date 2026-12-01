@@ -8,7 +8,7 @@ as a base, and online multiplayer via either LAN! (GRID0 ZeroTier) or a proper N
 Windows, Linux, and Apple silicon Macs! the launcher handles extracting your game, recompiling it, settings,
 mods, and signing into GRID0+.
 
-Splatoon 3 support targets **11.3.0**. **Splatoon Raiders support is experimental**: both launchers accept an already decrypted ExeFS/RomFS folder, without decryption keys. Compilation is working; gameplay is still being brought up. See [Raiders development](docs/RAIDERS.md) for the current limits.
+Splatoon 3 support targets **12.0.1**. **Splatoon Raiders support is experimental**: both launchers accept an already decrypted ExeFS/RomFS folder, without decryption keys. Compilation is working; gameplay is still being brought up. See [Raiders development](docs/RAIDERS.md) for the current limits.
 
 dlc is optional! once the game is prepared, go to **Game Files → DLC (optional)** and install your own
 Expansion Pass packages, one at a time. no extra recompile needed. dlc gameplay hasn't been tested yet.
@@ -27,7 +27,7 @@ check [releases](https://git.doughston.dev/GRID0-net/Inkypaint/releases) for the
 open the launcher and head to **Game Files**. you'll need:
 
 - the base game NSP (`0100C2500FC20000`)
-- the **11.3.0** update NSP (`0100C2500FC20800`, `v2752512`)
+- the **12.0.1** update NSP (`0100C2500FC20800`, `v2883584`)
 - your `prod.keys`
 
 then prepare the game! extraction and recompilation need about 13 GB of disk space. the first recompile can take
@@ -80,7 +80,7 @@ put your own dumps and keys in these folders:
 ```
 inkypaint/
   the rom/            Splatoon 3 [0100C2500FC20000][v65536][BASE].nsp
-                      Splatoon 3 11.3.0 [0100C2500FC20800][v2752512][UPD].nsp
+                      Splatoon 3 12.0.1 [0100C2500FC20800][v2883584][UPD].nsp
   decryption keys/    prod.keys, title.keys
 ```
 

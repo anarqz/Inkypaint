@@ -213,7 +213,7 @@ The settings, each with its extension and, where one took it in, the Vulkan vers
 | Key | Default | Effect |
 | --- | --- | --- |
 | `fps_limit` | `game` | The pace the game asks for, as on the console: 60 FPS, or 30 for a game made for 30. `0` is unlimited, and `10` to `1000` is that many FPS |
-| `smooth_motion` | `0` | Experimental (inkypaint, Splatoon 3 11.3.0): the game's logic stays at 60 steps a second while frames are drawn at the numeric FPS limit above 60 (otherwise up to 120), interpolated between steps. The delta time that the game's effects and animations receive is the real time each frame shows, and a particle sprite sequence advances one frame for each simulation step. A ui2d layout animation, such as the loading screen's icon, also shows the pose of one step for each step. Effects and animations then keep the game's pace at any frame rate. Requires GPU headroom |
+| `smooth_motion` | `0` | Experimental (inkypaint, Splatoon 3 12.0.1): the game's logic stays at 60 steps a second while frames are drawn at the numeric FPS limit above 60 (otherwise up to 120), interpolated between steps. The delta time that the game's effects and animations receive is the real time each frame shows, and a particle sprite sequence advances one frame for each simulation step. A ui2d layout animation, such as the loading screen's icon, also shows the pose of one step for each step. Effects and animations then keep the game's pace at any frame rate. Requires GPU headroom |
 | `memory_gb` | `0` | Memory the game sees. Below `6` it is the console's 3.2 GB, `6` gives 4.8 GB and `8` gives 6.8 GB. Games that run out of memory on 3.2 GB need `6` |
 | `memory_fit_mode` | `0` | `0` (Auto) tells the game no more of `memory_gb`'s memory than the device can still give it, measured as the game starts, less what the rest of ScarletNX takes, so a device with less than the console has is not run out of memory, and one that can give it all tells it all of it. The log says what it measured. `1` (Off) tells it all of it. It takes the place of `memory_fit`, whose `0` was Off ([DEPRECATIONS](DEPRECATIONS.md)) |
 | `heap_max_mb` | `0` | The most heap the game can allocate, in MB. `0` is as much as the memory allows |
@@ -358,7 +358,7 @@ the key (with its modifiers held); Esc cancels, Backspace puts the default back,
 | `mouselook_trace` | `0` | 1 = logs the camera's pitch and the game's camera fields every 20 updates while native_mouse_camera turns the camera |
 | `mouselook_up` | `0` | The highest pitch native_mouse_camera turns the camera to, in degrees, from 1. 0 = the hook's own limit |
 | `mouselook_down` | `0` | The lowest pitch native_mouse_camera turns the camera to, in degrees, to -1. 0 = the hook's own limit |
-| `frame_trace` | `0` | 1 = installs the frame graph's hooks (inkypaint, Splatoon 3 11.3.0) and logs each frame's jobs and steps, with Smooth motion on or off |
+| `frame_trace` | `0` | 1 = installs the frame graph's hooks (inkypaint, Splatoon 3 12.0.1) and logs each frame's jobs and steps, with Smooth motion on or off |
 | `render_hz` | `0` | Smooth motion's frames a second, from 60 to 240, in place of the one the FPS limit gives. 0 = the FPS limit's. A rate of 60 to 240 turns Smooth motion on |
 | `camera_interpolation` | `1` | 0 = Smooth motion draws the camera of the last step, to compare with the interpolated camera |
 | `frame_keep_alternation` | `0` | For a bisection: 1 = Smooth motion keeps the framework's half-rate render alternation and its vblank wait |
@@ -372,7 +372,7 @@ the key (with its modifiers held); Esc cancels, Backspace puts the default back,
 | `frame_actor_render` | `1` | 1 = Smooth motion runs the actors' frame setup on each frame it draws, with the actors' stateful callbacks at 60 Hz |
 | `frame_model_interp` | `0` | 1 = Smooth motion interpolates the models' world transforms between steps, so characters move smoothly. Off by default: the player's hair then trailed the head while it moved, as the hair is simulated from the step's pose |
 | `frame_anim_advance` | `1` | 1 = under Smooth motion, animations advance by the game time each frame shows |
-| `call_trace` | empty | The seconds after which the call trace (inkypaint, Splatoon 3 11.3.0) starts to count the game's calls between functions. Empty: no trace |
+| `call_trace` | empty | The seconds after which the call trace (inkypaint, Splatoon 3 12.0.1) starts to count the game's calls between functions. Empty: no trace |
 | `call_trace_direct` | empty | With the call trace: the code ranges (hex lo-hi, a comma between two) that are compiled again so that their direct calls are counted too. Empty: none |
 | `call_trace_range` | empty | With the call trace: the code ranges (hex lo-hi, a comma between two) whose functions it counts. Empty: all |
 | `call_trace_objects` | `0` | With the call trace: 1 = counts the calls for each object they are made on |

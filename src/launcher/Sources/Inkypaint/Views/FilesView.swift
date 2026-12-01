@@ -103,7 +103,7 @@ struct FilesView: View {
                 Text(model.isPrepared
                      ? L("Recompiled for Apple silicon, from your own copy of the game.")
                      : model.paths.isRaiders ? L("Choose a decrypted folder or NUP package. No decryption keys are needed.")
-                     : L("inkypaint turns your copy of the game into an app for this Mac. You need the game, its 11.3.0 update and your console's keys."))
+                     : L("inkypaint turns your copy of the game into an app for this Mac. You need the game, its 12.0.1 update and your console's keys."))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -206,7 +206,7 @@ private struct SetupSteps: View {
                     FileRow(title: "Splatoon 3", hint: L("The base game's NSP (%1)", "0100C2500FC20000"), url: model.sources.base) {
                         ask(.file(.base))
                     }
-                    FileRow(title: L("Update %1", "11.3.0"), hint: L("The update's NSP (%1)", "0100C2500FC20800, v2752512"),
+                    FileRow(title: L("Update %1", "12.0.1"), hint: L("The update's NSP (%1)", "0100C2500FC20800, v2883584"),
                             url: model.sources.update) { ask(.file(.update)) }
                 }
             }
