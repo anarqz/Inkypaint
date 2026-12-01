@@ -3,7 +3,7 @@
 #ifndef INKYPAINT_UI_H
 #define INKYPAINT_UI_H
 #include "common/cpu/aarch64/cpu.h"
-/* Splatoon 3 11.3.0's menus, read from nn::ui2d and the game's buttons as it draws them. After loader_load and
+/* Splatoon 3 12.0.1's menus, read from nn::ui2d and the game's buttons as it draws them. After loader_load and
    jit_init, before any guest thread starts: hooks them when menu input, the controller layout option or ui_census needs them */
 void inkypaint_ui_init(void);
 /* the census (ui_census=1, F9): every layout drawn in the next frame, with its visible panes (name, place in the

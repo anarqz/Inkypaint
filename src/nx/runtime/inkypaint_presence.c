@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors */
-/* Splatoon 3 11.3.0: what the player is doing, for the launcher's Discord rich presence. About once a second the
+/* Splatoon 3 12.0.1: what the player is doing, for the launcher's Discord rich presence. About once a second the
    frontend's thread reads the scene's name, the content mode and, in a battle, its versus info from guest memory and
    writes <state>/<id>.presence.json (inkypaint_presence_json.h) when it changed, or every 5 seconds as a heartbeat.
 
-   Each address is a GOT slot in main that holds a pointer to the variable (as inkypaint_framerate.c's 0xdf25148):
-   - the scene manager at [[0xdf24a40]], its current scene's name at [mgr+0x2a0] (Plaza, Vss_Hiagari04, Cop_Shakeup)
-   - the content mode at [[[[0xdf28f60]]+0xd0]+0x48]+0x134c (0 the base game, 1 and 2 the DLC's)
-   - the versus info V at [[[0xdf3c1a0]]+0xd0]+0x6688, its mode at +0x38, rule at +0x3c and stage at +0x40, read
+   Each address is a GOT slot in main that holds a pointer to the variable (as inkypaint_framerate.c's 0xdf34340):
+   - the scene manager at [[0xdf33c38]], its current scene's name at [mgr+0x2a0] (Plaza, Vss_Hiagari04, Cop_Shakeup)
+   - the content mode at [[[[0xdf38158]]+0xd0]+0x48]+0x134c (0 the base game, 1 and 2 the DLC's)
+   - the versus info V at [[[0xdf4b3f8]]+0xd0]+0x6688, its mode at +0x38, rule at +0x3c and stage at +0x40, read
      only in a Vss_ scene. Which rule each number is stays the launcher's guess.
    Every read is best effort: a pointer that is null or not readable is unknown, never a fault. */
 #include "nx/runtime/inkypaint_presence.h"
@@ -29,9 +29,9 @@
 #include <unistd.h>
 #endif
 
-#define SCENE_SLOT   0xdf24a40ull
-#define CONTENT_SLOT 0xdf28f60ull
-#define VERSUS_SLOT  0xdf3c1a0ull
+#define SCENE_SLOT   0xdf33c38ull
+#define CONTENT_SLOT 0xdf38158ull
+#define VERSUS_SLOT  0xdf4b3f8ull
 #define HEARTBEAT_MS 5000ull
 
 static struct {

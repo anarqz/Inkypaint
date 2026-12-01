@@ -15,7 +15,7 @@ static inline int inkypaint_frame_render_cap(int configured_hz) {
 static inline int inkypaint_frame_simulation_job(uint32_t role, const char* name, uint64_t executor) {
     (void)role;
     /* GSYS render tasks and GameGfx's graphics delegates can have no name. */
-    if (executor == 0xc7b56f0ull || executor == 0x9366800ull) return 0;
+    if (executor == 0xc7c2760ull || executor == 0x9366b60ull) return 0;
     if (!strcmp(name, "Graphics") || !strcmp(name, "Resource") || !strcmp(name, "GameGfx") ||
         !strcmp(name, "GameGfx:PostActorCalc") || !strcmp(name, "GameGfx:UpdateDynamicLight") ||
         !strcmp(name, "EntryJobsBgGraphics")) return 0;

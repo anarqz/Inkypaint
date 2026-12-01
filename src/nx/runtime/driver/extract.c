@@ -365,7 +365,7 @@ static int extract_files(ExtractState* state, const ExtractOptions* options, con
         if (state->dump.game != INKYPAINT_TITLE_ID && !inkypaint_any_title()) return snx_error("this DLC is not Splatoon 3's");
         return extract_aoc(state);
     }
-    if (inkypaint_check_dump(&state->dump)) return 1; /* Splatoon 3 with its 11.3.0 update, nothing else */
+    if (inkypaint_check_dump(&state->dump)) return 1; /* Splatoon 3 with its 12.0.1 update, nothing else */
     if (state->dump.aoc.found && extract_aoc(state)) return 1;
     /* the keys each NCA picked needs, said before anything is written */
     if (snx_nca_keys(&state->dump, program, "The game's Program NCA") ||

@@ -1,21 +1,21 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors */
-/* Splatoon 3 11.3.0's menus as nn::ui2d draws them, and the mouse on them (inkypaint_ui.h).
+/* Splatoon 3 12.0.1's menus as nn::ui2d draws them, and the mouse on them (inkypaint_ui.h).
 
-   The SDK's ui2d is linked into main, its classes known by their RTTI: Layout::Draw (vtable slot 12, main+0xa94344)
+   The SDK's ui2d is linked into main, its classes known by their RTTI: Layout::Draw (vtable slot 12, main+0xa94654)
    draws the root pane at layout+0x18, its layout space 1920x1080 around the screen's center, y up. A pane
-   (nn::ui2d::Pane, from its constructor at main+0xaa33e0 and FindPaneByName at main+0xaa48c0):
+   (nn::ui2d::Pane, from its constructor at main+0xaa36f0 and FindPaneByName at main+0xaa4bd0):
      +0x00 vtable    +0x08 link in the parent's list {prev, next}    +0x18 parent
      +0x20 children's list head {prev, next}, each child linked at child+8
      +0x30 translate (3 floats)  +0x3c rotate (3)  +0x48 scale (2)  +0x50 size (2)
      +0x58 flag (bit 0 visible)  +0x59 alpha  +0x5a global alpha  +0x5b base position (bits 0-1 x: center, left,
      right; bits 2-3 y: center, top, bottom)  +0x70 global matrix, 3 rows of 4 floats  +0xb0 name (24 + 1)
-   A text box: its UTF-16 text at +0xd8, its length at +0x112 (TextBox::SetString, main+0xab0500).
+   A text box: its UTF-16 text at +0xd8, its length at +0x112 (TextBox::SetString, main+0xab0810).
 
    A menu is up while the squid cursor is drawn: a layout of its own (RootPane / L_Cursor_00 / N_Dummy_00), the squid
    on the button the menu's cursor is on. A button is a Parts pane (L_...) with an N_Cursor pane among its children,
    where the squid sits when the cursor is on it: the panes say which buttons are on the screen and where, and the
-   squid which one is the cursor's. The game's button objects (Init main+0x48d84e0, SetState main+0x48d84b0) don't:
+   squid which one is the cursor's. The game's button objects (Init main+0x48e5550, SetState main+0x48e5520) don't:
    most of a menu's are made before the menu opens and moving the cursor calls neither, and their touch mode (the
    TouchOn animations) is fed from the touch screen in two screens only. So a click here is the game's own
    navigation: the directional buttons pressed toward the button under the pointer, one step at a time, each step
@@ -36,7 +36,7 @@
 #include <string.h>
 
 #define MAIN(off)   (0x8007000ull + (off))
-#define LAYOUT_DRAW MAIN(0xa94344)
+#define LAYOUT_DRAW MAIN(0xa94654)
 #define CENSUS_NS   40000000ull /* a frame and some: every layout the frame draws */
 #define MAX_DEPTH   40
 #define MAX_PANES   6000

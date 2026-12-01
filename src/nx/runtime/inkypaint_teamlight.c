@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors */
-/* Splatoon 3 11.3.0: the light bar of a DualSense or DualShock 4 shows the ink color of the player's team.
-   The team color manager is at [[0xdf28298]] (a GOT slot in main). It keeps groups of four sets of 0x12c bytes, each
-   set with the color of its TeamColorDataSet row as RGBA floats from 0 to 1 at +0x110 (stored at 0x93d2430). The
-   group at +0x2b8 follows the scene, and its set index is a team index: the provider at 0x934cb20 and the player HUD
-   at 0xa8a2bcc take set[team], team being the s32 at Player+0x6b8 (0 Alpha, 1 Bravo, 2 Charlie, 3 or -1 none).
-   The local player is [[X+0x108]+8]: the HUD and 0xa355934 add 2 * -0x11c42 + 0x2388c, which is 8. A search of
-   main's GOT for that path found one X, the static object that the GOT slot 0xdf24368 points to. In the plaza it gave team 1,
+/* Splatoon 3 12.0.1: the light bar of a DualSense or DualShock 4 shows the ink color of the player's team.
+   The team color manager is at [[0xdf37490]] (a GOT slot in main). It keeps groups of four sets of 0x12c bytes, each
+   set with the color of its TeamColorDataSet row as RGBA floats from 0 to 1 at +0x110 (stored at 0x93d2790). The
+   group at +0x2b8 follows the scene, and its set index is a team index: the provider at 0x934ce80 and the player HUD
+   at 0xa8a32ac take set[team], team being the s32 at Player+0x6b8 (0 Alpha, 1 Bravo, 2 Charlie, 3 or -1 none).
+   The local player is [[X+0x108]+8]: the HUD and 0xa356044 add 2 * -0x11c42 + 0x2388c, which is 8. A search of
+   main's GOT for that path found one X, the static object that the GOT slot 0xdf33560 points to. In the plaza it gave team 1,
    and set 1 held the player's ink both times. The game fills the
    sets at start with default rows, so the read is never empty after init. Reads are best effort, like the presence. */
 #include "nx/runtime/inkypaint_teamlight.h"
@@ -18,8 +18,8 @@
 #include "common/utilities/common.h"
 #include <string.h>
 
-#define TEAMCOLOR_SLOT 0xdf28298ull
-#define PLAYERS_SLOT   0xdf24368ull
+#define TEAMCOLOR_SLOT 0xdf37490ull
+#define PLAYERS_SLOT   0xdf33560ull
 #define SET_RGBA(team) (0x2b8ull + (u64)(team) * 0x12c + 0x110)
 
 static u32 g_shown = 0xffffffffu; /* the 0xRRGGBB on the pads now, or none */

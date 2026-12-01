@@ -3,7 +3,7 @@
 #ifndef INKYPAINT_DISPLAY_H
 #define INKYPAINT_DISPLAY_H
 #include <stdint.h>
-/* After loader_load and jit_init, before any guest thread starts. Validates the 11.3.0 hook sites. */
+/* After loader_load and jit_init, before any guest thread starts. Validates the 12.0.1 hook sites. */
 void inkypaint_display_init(void);
 /* Whether the projection hooks are installed, and the matching output aspect (0.25 through 4). */
 int inkypaint_display_fill(void);

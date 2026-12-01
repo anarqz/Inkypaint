@@ -523,7 +523,7 @@ setting Smooth motion
     default 0
     startup
     words Off|On
-    help Experimental (inkypaint, Splatoon 3 11.3.0): the game's logic stays at 60 steps a second while frames are
+    help Experimental (inkypaint, Splatoon 3 12.0.1): the game's logic stays at 60 steps a second while frames are
     help drawn at the numeric FPS limit above 60 (otherwise up to 120), interpolated between steps. Requires GPU headroom
 setting Memory (GB)
     key memory_gb
@@ -1401,7 +1401,7 @@ setting Frame trace
     default 0
     startup
     words Off|On
-    help 1 = installs the frame graph's hooks (inkypaint, Splatoon 3 11.3.0) and logs each frame's jobs and steps,
+    help 1 = installs the frame graph's hooks (inkypaint, Splatoon 3 12.0.1) and logs each frame's jobs and steps,
     help with Smooth motion on or off
 setting Render rate
     key render_hz
@@ -1512,7 +1512,7 @@ setting Call trace
     text 32
     default ""
     startup
-    help The seconds after which the call trace (inkypaint, Splatoon 3 11.3.0) starts to count the game's calls
+    help The seconds after which the call trace (inkypaint, Splatoon 3 12.0.1) starts to count the game's calls
     help between functions. Empty: no trace
 setting Call trace direct
     key call_trace_direct

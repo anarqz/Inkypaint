@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors */
-/* Splatoon 3 11.3.0: NPLN (gRPC over HTTP/2) does not use nn::ssl. gRPC C-core in main has its own OpenSSL, so
+/* Splatoon 3 12.0.1 (and 11.3.0, at the same addresses): NPLN (gRPC over HTTP/2) does not use nn::ssl. gRPC C-core in main has its own OpenSSL, so
    ssl.c never sees these connections, and its grid0_unnamed rule did not reach them. A VPN that routes by the server
    name of the TLS hello (Xray, v2rayN and sing-box with sniffing and a destination override) then took NPLN's
    connections to the console's servers in place of GRID0+.

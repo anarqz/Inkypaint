@@ -18,57 +18,57 @@
 #include "nx/hle/hle.h"
 #include "nx/memory/mem.h"
 
-#define BUILD_GRAPH 0xcad8520ull
-#define MODULE_CALC 0xcda80d0ull
-#define FRAME 0xc5316d4ull
-#define CALC 0x925b1b0ull
+#define BUILD_GRAPH 0xcae5590ull
+#define MODULE_CALC 0xcdb5140ull
+#define FRAME 0xc53e744ull
+#define CALC 0x925b510ull
 /* sead::ControllerMgr::calc: refresh devices, then derive each controller's
    held/trigger/release state. Both stages must share the consumers' tick. */
-#define INPUT_CALC 0xc5a2030ull
-#define CAMERA_VIEW 0xc64c570ull
-#define SCENE_CAMERA_VIEW 0xc65aec4ull
-#define RENDER_CAMERA_VIEW 0xc74d7c8ull
-#define GAME_GFX_CALC 0x9364490ull
-#define GSYS_GLOBAL_SLOT 0xdf25148ull
-#define SCENE_RESET 0xc6db710ull
-#define ACTOR_CALC2 0x91d3db0ull
-#define ACTOR_AFTER_CALC2 0x91d3ee4ull
-#define ACTOR_SPECIAL_CALC2 0x932a8acull
+#define INPUT_CALC 0xc5af0a0ull
+#define CAMERA_VIEW 0xc6595e0ull
+#define SCENE_CAMERA_VIEW 0xc667f34ull
+#define RENDER_CAMERA_VIEW 0xc75a838ull
+#define GAME_GFX_CALC 0x93647f0ull
+#define GSYS_GLOBAL_SLOT 0xdf34340ull
+#define SCENE_RESET 0xc6e8780ull
+#define ACTOR_CALC2 0x91d40f0ull
+#define ACTOR_AFTER_CALC2 0x91d4224ull
+#define ACTOR_SPECIAL_CALC2 0x932ac0cull
 /* The actor manager's base-proc scheduling: (manager, frame info, phase mask w2, ...). The Actor module's per-frame
    job calls it with every phase (0xf). The game's own split mode (actor module byte +0x133 bit 0) calls phase 0 alone
-   once per simulation step (0xccddbb0, between catch-up steps) and phase 1 alone once per frame (0xccdc740) */
-#define ACTOR_SCHEDULE 0xcc87220ull
-#define ACTOR_MODULE_VTABLE 0xdf10cb0ull
+   once per simulation step (0xcceac20, between catch-up steps) and phase 1 alone once per frame (0xcce97b0) */
+#define ACTOR_SCHEDULE 0xcc94290ull
+#define ACTOR_MODULE_VTABLE 0xdf1fea8ull
 /* gsys's model, its virtual at +0x2b8: (model, const sead::Matrix34f* rotation and translation, row major, const
    sead::Vector3f* scale). It scales the rotation, stores the result as the g3d model's base matrix (four columns)
-   and calculates the skeleton's world matrices from it at once (nn::g3d's CalculateWorld, 0x8ae4e70). The actors
+   and calculates the skeleton's world matrices from it at once (nn::g3d's CalculateWorld, 0x8ae5180). The actors
    call it on every frame, extra ones included (2026-10-26 call census: 72 calls a frame, 61 skeletons, in step
    and extra frames alike), with the transform of their last step */
-#define MODEL_SET_MTX 0xc6a350cull
+#define MODEL_SET_MTX 0xc6b057cull
 /* Model virtual +0x2c0: material/bounds/skinning and visual animation preparation.
    Repeating an actor or UI task to reach this method also repeats game logic. */
-#define MODEL_CALC 0xc6a3658ull
+#define MODEL_CALC 0xc6b06c8ull
 #define MODEL_SLOTS 4096u
 /* gsys's animation advance: (the model's animations, the model, s0 the frames to advance). The model's per-frame
    calculation passes its frame delta, one 60 Hz step a frame since the 30 FPS alternation is cleared; the binds
    pass 0. Every frame drawn advances the skeletal, material and visibility animations by it, extra frames too:
    at 100 frames a second they played 100/60 times too fast (2026-10-26, the shoal) */
-#define ANIM_ADVANCE 0xc68f330ull
-/* The per-model "needs its calculation" test of the model walker 0xc6945c0 (guard word `stp x29, x30, [sp, #-0x20]!`). The
+#define ANIM_ADVANCE 0xc69c3a0ull
+/* The per-model "needs its calculation" test of the model walker 0xc6a1630 (guard word `stp x29, x30, [sp, #-0x20]!`). The
    walker takes the model's owner from [model+0x40] when the model has one animation set (u16 at +0x288 is 1) and
    reads through it. */
-#define MODEL_READY 0xc687250ull
+#define MODEL_READY 0xc6942c0ull
 /* The Effect module's calculation: (module, the frame's time record). It adds `int(delta * the game's step
-   rate)` to its own clock at +0x118 (`fcvtzs` at 0xcd59f24 drops the fraction). */
-#define PARTICLE_ANIM 0x8a5df50ull
+   rate)` to its own clock at +0x118 (`fcvtzs` at 0xcd66f94 drops the fraction). */
+#define PARTICLE_ANIM 0x8a5e260ull
 /* a ui2d layout animation that advances by a count of drawn frames, with its object as the argument */
-#define UI2D_FRAME_ANIM 0x93427d0ull
-#define EFFECT_CALC 0xcd59b70ull
+#define UI2D_FRAME_ANIM 0x9342b30ull
+#define EFFECT_CALC 0xcd66be0ull
 #define CALC_SLOTS 64u
 #define JOB_SLOTS 2048
 static const u64 executors[] = {
-    0xcda24e0, 0x9367870, 0xc7b56f0, 0xcda23a0, 0xcce1080, 0xcce119c, 0xccdd6d0,
-    0xccdd0a0, 0xccdd7a0, 0xce02050, 0x9366800, 0x95fb100, 0x9600cac, 0xcda2440
+    0xcdaf550, 0x9367bd0, 0xc7c2760, 0xcdaf410, 0xccee0f0, 0xccee20c, 0xccea740,
+    0xccea110, 0xccea810, 0xce0f0c0, 0x9366b60, 0x95fb690, 0x960123c, 0xcdaf4b0
 };
 typedef struct {
     u64 object, calls, skips;
@@ -546,14 +546,14 @@ static void scene_reset(CPU* c, u64 entry) {
         c->x[1] = 1;
     g_framerate.scene_reset(c, entry);
 }
-/* The plaza is a 30 FPS scene of the game: bit 0 of the GSys flags word at [[0xdf288e0]]+0x458 is what it sets (at 0x959f10c
-   and 0xba5bf04, `orr w9, w10, w9`) to split the actors' work over two alternating frames, and smooth motion's frame logic
+/* The plaza is a 30 FPS scene of the game: bit 0 of the GSys flags word at [[0xdf37ad8]]+0x458 is what it sets (at 0x959f66c
+   and 0xba68d14, `orr w9, w10, w9`) to split the actors' work over two alternating frames, and smooth motion's frame logic
    does not follow that split: the other players never appeared and the squids stood still, their hitboxes moving. Coxxs's
    60 FPS patch for 11.3.0 stops the two instructions from setting it. Cleared here before each calc instead, which runs
    the plaza as the hall (INKYPAINT_PLAZA60=0 leaves it to the game). */
 static void plaza60_clear(void) {
     static int said;
-    u64 slot = readable(0xdf288e0ull, 8) ? gr64(0xdf288e0ull) : 0;
+    u64 slot = readable(0xdf37ad8ull, 8) ? gr64(0xdf37ad8ull) : 0;
     u64 object = slot && readable(slot, 8) ? gr64(slot) : 0;
     u32 flags;
     if (!object || !readable(object + 0x458, 4)) return;
@@ -779,13 +779,13 @@ static void anim_advance(CPU* c, u64 entry) {
     }
     g_framerate.anim_advance(c, entry);
 }
-/* The per-particle animation (0x8a5df50) takes its time in s0, counted in steps of the game's 60 Hz logic:
+/* The per-particle animation (0x8a5e260) takes its time in s0, counted in steps of the game's 60 Hz logic:
    the caller gives one whole step for each drawn frame, so a particle loses one step of its life for each
    frame that the machine draws. The life ratio at particle+0x78 rises by that time over the life in
    [config+0xaac], and the size and the alpha follow the same time, so at 300 frames a second everything a
    particle does runs five times too fast. A frame that carries no simulation step has no logic time: give
    it none. The sprite sequence index at particle+0xa90 also gets one more for each call, whatever its time,
-   so take the game's one step back on such a frame. Both divisions of this time (0x8a5e3e0, 0x8a5e43c) use
+   so take the game's one step back on such a frame. Both divisions of this time (0x8a5e6f0, 0x8a5e74c) use
    it as the numerator, so a zero is safe. */
 static void particle_anim(CPU* c, u64 entry) {
     int extra = 0;
@@ -820,19 +820,19 @@ static void particle_anim(CPU* c, u64 entry) {
        and that the hold would walk the sequence back */
     if (held && g_framerate.trace && gr32(held) != before) g_framerate.particle_reversals++;
 }
-/* A ui2d layout animation that advances by a count of drawn frames (0x93427d0). The game's ui2d pass calls it
-   once for each drawn frame, with the object in x0 (0x9362100), and the object counts the frames in a word at
+/* A ui2d layout animation that advances by a count of drawn frames (0x9342b30). The game's ui2d pass calls it
+   once for each drawn frame, with the object in x0 (0x9362460), and the object counts the frames in a word at
    +0x57c. That count builds the whole pose: an angle of the count times the step that the layout node holds, a
    triangle wave from two more node fields, and the frame that each material animation evaluates, which is the
    flipbook of the layout. The function takes no time argument: the count is its only clock, so the animation runs
    at the drawn frame rate, and at 240 frames a second the loading screen's icon turns four times too fast.
    A frame that carries no simulation step shows the pose of the last step, so take one off the count before the
-   call. The call reads the count and puts its own one back (0x9343104), which leaves the count where the step
+   call. The call reads the count and puts its own one back (0x9343464), which leaves the count where the step
    left it and repeats the pose. A count of one is left alone: the call reads zero as its first call and binds
-   the panes again (0x934280c), so the hold never goes down to it.
+   the panes again (0x9342b6c), so the hold never goes down to it.
    The hold is per object, because the object comes in x0. The class is the loading icon's (its setup loads the
-   layout by name, 0x9341d1c), and the other per-frame updates of the same pass are other functions with their
-   own counters (0x93cc740, 0x9264360), so this hook covers the objects of this class only. */
+   layout by name, 0x934207c), and the other per-frame updates of the same pass are other functions with their
+   own counters (0x93ccaa0, 0x92646c0), so this hook covers the objects of this class only. */
 static void ui2d_frame_anim(CPU* c, u64 entry) {
     u64 object = c->x[0];
     if (inkypaint_framerate_extra_frame() && readable(object + 0x57c, 4)) {
@@ -846,7 +846,7 @@ static void ui2d_frame_anim(CPU* c, u64 entry) {
 }
 /* The job counts a frame for each of its calls in a word at +0x470 of its object. From that one word the
    game divides a 60 Hz seconds value into the GSYS state at +0xc34 and gives the same count to the graphics
-   effect's phase calculation (0xb7082e0), which writes three animation phases at +0xc28, +0xc2c and +0xc30.
+   effect's phase calculation (0xb70f770), which writes three animation phases at +0xc28, +0xc2c and +0xc30.
    That calculation has no vtable entry: the job calls it with one direct branch, so a hook on it never runs.
    An extra drawn frame must not count. Give the call the step's tick, so the game computes the phases and the
    seconds of the step, and put the serial one step further after it: the file records that a repeated serial
@@ -1048,8 +1048,8 @@ void inkypaint_framerate_init(void) {
         return;
     }
     static const u32 prologues[] = {
-        0xf9400801, 0xa9c12408, 0xd101c3ff, 0xf9400800, 0xb000a8a8, 0xb000a8a8, 0xd10083ff,
-        0xd101c3ff, 0xd10203ff, 0xf0009fc8, 0xf9400809, 0xa9ba7bfd, 0xf00252a8, 0xf9400800
+        0xf9400801, 0xa9c12408, 0xd101c3ff, 0xf9400800, 0xd000a8c8, 0xd000a8c8, 0xd10083ff,
+        0xd101c3ff, 0xd10203ff, 0x9000a008, 0xf9400809, 0xa9ba7bfd, 0xb0025328, 0xf9400800
     };
     for (u32 i = 0; i < sizeof executors / sizeof *executors; i++) {
         if (executors[i] < g_code_lo || executors[i] >= g_code_hi || gr32(executors[i]) != prologues[i]) {
@@ -1131,7 +1131,7 @@ void inkypaint_framerate_init(void) {
            the stateful leaves rather than repeating gameplay on extra frames. */
         g_framerate.actor_render = g_settings.actor_render;
         if (g_framerate.actor_render) {
-            if (gr32(ACTOR_SCHEDULE) != 0xd10583ff || gr32(0xccdc630ull) != 0xd10203ff ||
+            if (gr32(ACTOR_SCHEDULE) != 0xd10583ff || gr32(0xcce96a0ull) != 0xd10203ff ||
                 gr32(ACTOR_CALC2) != 0xd10183ff || gr32(ACTOR_AFTER_CALC2) != 0xd10143ff ||
                 gr32(ACTOR_SPECIAL_CALC2) != 0xa9bc7bfd)
                 fatal("Smooth motion: actor phase hooks do not match this executable");

@@ -10,15 +10,15 @@
 #define INKYPAINT_TITLE_ID 0x0100C2500FC20000ull     /* the base game */
 #define INKYPAINT_RAIDERS_TITLE_ID 0x0400380020056000ull
 #define INKYPAINT_UPDATE_ID 0x0100C2500FC20800ull    /* its update */
-#define INKYPAINT_UPDATE_VERSION 2752512ull          /* v2752512, the update's content meta for 11.3.0 */
-#define INKYPAINT_UPDATE_NAME "11.3.0"
+#define INKYPAINT_UPDATE_VERSION 2883584ull          /* v2883584, the update's content meta for 12.0.1 */
+#define INKYPAINT_UPDATE_NAME "12.0.1"
 
 /* 1 when INKYPAINT_ANY_TITLE is set in the environment: the test suite's synthetic programs and homebrew go through
    the driver as they do upstream. Nothing a player does sets it */
 int inkypaint_any_title(void);
 /* The games accepted by the player-facing extraction and recompilation paths. */
 int inkypaint_supported_title(SnxU64 title);
-/* 0 when dump is Splatoon 3's base with the 11.3.0 update over it, else nonzero with a line saying what is wrong
+/* 0 when dump is Splatoon 3's base with the 12.0.1 update over it, else nonzero with a line saying what is wrong
    and what to give instead */
 int inkypaint_check_dump(const SnxDump* dump);
 /* 1 when the draws of a vertex program are left out for a title: skip_render_map.ini, a line "<title id in hex> =

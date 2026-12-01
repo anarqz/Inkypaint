@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors */
-/* 11.3.0: gsys's resolution update publishes the primary scene's viewport scale before render-buffer preparation.
+/* 12.0.1: gsys's resolution update publishes the primary scene's viewport scale before render-buffer preparation.
    Its native parameter bindings control optional post-processing. Irradiance CPU reads land GPU results.
    GPU data textures and simulation stay native. */
 #include "nx/runtime/inkypaint_graphics.h"
@@ -64,8 +64,8 @@ static void quality(CPU* c, u64 entry) {
         __atomic_load(&g_graphics.scale, &scale, __ATOMIC_RELAXED);
         if (scale == 1 && g_settings.bloom && g_settings.depth_of_field && g_settings.shadows &&
             g_settings.vignette && g_settings.fog) return;
-        /* The same live singleton chain read by the original at 0x936acf0. No scene object is retained. */
-        u64 slot = gr64(0xdf25258), system = slot ? gr64(slot) : 0;
+        /* The same live singleton chain read by the original at 0x936b050. No scene object is retained. */
+        u64 slot = gr64(0xdf34450), system = slot ? gr64(slot) : 0;
         u64 holder = system ? gr64(system + 0x48) : 0, scene = holder ? gr64(holder) : 0;
         u64 buffers = scene ? gr64(scene + 0x3088) : 0;
         u64 context = buffers && gr32(buffers + 8) ? gr64(buffers + 0x10) : 0;
@@ -161,8 +161,8 @@ static void lod_apply(CPU* c, u64 entry) {
     if (!(__atomic_fetch_or(&g_graphics.logged, 0x100, __ATOMIC_RELAXED) & 0x100))
         LOG("graphics: model detail distances scaled %.2fx (native %.1f and %.1f)\n", scale, end, start);
 }
-/* game::gfx::AAType's value-to-string, one of the four functions of its reflection descriptor (0xdecb7a0),
-   bound to the settings item at 0xe1dd318 alone. The pipeline resolver matches the returned string, "None",
+/* game::gfx::AAType's value-to-string, one of the four functions of its reflection descriptor (0xdeda998),
+   bound to the settings item at 0xe1ef5c0 alone. The pipeline resolver matches the returned string, "None",
    "FXAA" or "SMAA", against the FXAA_TYPE define table, so an index of 0 turns the anti-aliasing pass into
    its plain variant. */
 static void aa_to_string(CPU* c, u64 entry) {
@@ -193,25 +193,25 @@ static void cascades_set(CPU* c, u64 entry) {
     if (most && c->x[2] && gr32(c->x[2]) > most) gw32(c->x[2], most);
     g_shadow_cascades.original(c, entry);
 }
-/* FieldEnvEffectEnable: one byte. The holder lives at a global ([[0xe058360]]), so the setter reads no scene. */
+/* FieldEnvEffectEnable: one byte. The holder lives at a global ([[0xe067360]]), so the setter reads no scene. */
 static void envfx_set(CPU* c, u64 entry) {
     inkypaint_env_set(c, entry, !g_settings.environment_effects, &g_envfx, NULL);
 }
 void inkypaint_graphics_init(void) {
     if (inkypaint_any_title() || g_hle.kernel.title_id != INKYPAINT_TITLE_ID) return;
-    /* The addresses and words below are the 11.3.0 build's. */
+    /* The addresses and words below are the 12.0.1 build's. */
     static const struct { u64 address; u32 words[4]; GuestFn wrapper; const char* name; } singles[] = {
-        {0xc77b184, {0xd10183ff, 0xb981300a, 0x52800188, 0x910003e9}, bounds_transform,
+        {0xc7881f4, {0xd10183ff, 0xb981300a, 0x52800188, 0x910003e9}, bounds_transform,
          "matrix-clipper bounds"},
-        {0x926bc94, {0x91002008, 0x52801609, 0x9ba92049, 0x71001c5f}, irradiance_read,
+        {0x926bff4, {0x91002008, 0x52801609, 0x9ba92049, 0x71001c5f}, irradiance_read,
          "irradiance CPU readback"},
-        {0x942d7c4, {0xd10243ff, 0xa9057bfd, 0xf90033f7, 0xa90757f6}, lod_apply, "model detail"},
-        {0xc4bc62c, {0x7100083f, 0x54000148, 0xa9be7bfd, 0xf9000bf3}, aa_to_string, "anti-aliasing type"},
-        {0x92887d4, {0xa9be7bfd, 0xa9014ff4, 0x910003fd, 0xf00264e9}, flares_set, "lens flares small"},
-        {0x9288600, {0xa9be7bfd, 0xa9014ff4, 0x910003fd, 0xf00264e9}, flares_set, "lens flares large"},
-        {0x9286880, {0xf949c828, 0xb4000268, 0xb9400049, 0x11001d29}, shadow_map_set, "shadow map size"},
-        {0x92868e8, {0xf949c828, 0xb4000188, 0xb9400049, 0xb943710a}, cascades_set, "shadow cascades"},
-        {0x928927c, {0xa9bc7bfd, 0xf9000bf7, 0xa90257f6, 0xa9034ff4}, envfx_set, "environment effects"}
+        {0x942db24, {0xd10243ff, 0xa9057bfd, 0xf90033f7, 0xa90757f6}, lod_apply, "model detail"},
+        {0xc4c969c, {0x7100083f, 0x54000148, 0xa9be7bfd, 0xf9000bf3}, aa_to_string, "anti-aliasing type"},
+        {0x9288b34, {0xa9be7bfd, 0xa9014ff4, 0x910003fd, 0xd0026569}, flares_set, "lens flares small"},
+        {0x9288960, {0xa9be7bfd, 0xa9014ff4, 0x910003fd, 0xd0026569}, flares_set, "lens flares large"},
+        {0x9286be0, {0xf949c828, 0xb4000268, 0xb9400049, 0x11001d29}, shadow_map_set, "shadow map size"},
+        {0x9286c48, {0xf949c828, 0xb4000188, 0xb9400049, 0xb943710a}, cascades_set, "shadow cascades"},
+        {0x92895dc, {0xa9bc7bfd, 0xf9000bf7, 0xa90257f6, 0xa9034ff4}, envfx_set, "environment effects"}
     };
     EngineHook* single[] = {&g_bounds, &g_irradiance, &g_lod, &g_aa,
                             &g_flares_small, &g_flares_large, &g_shadow_map, &g_shadow_cascades, &g_envfx};
@@ -223,14 +223,14 @@ void inkypaint_graphics_init(void) {
         inkypaint_hook_install(single[i]);
     }
     static const struct { u64 address; u32 words[4]; const char* name; } sites[] = {
-        {0x936ab30, {0xd10103ff, 0xa9027bfd, 0xa9034ff4, 0x910083fd}, "resolution update"},
-        {0x9286210, {0xf9556028, 0xb4000068, 0x39400049, 0x391f6109}, "bloom"},
-        {0x9286d7c, {0xf9556828, 0xb4000088, 0x39400049, 0x52826a0a}, "depth of field"},
-        {0x9285d08, {0xf940e028, 0xb4000068, 0x39400049, 0x39134109}, "depth shadows"},
-        {0x9285d30, {0xf940e028, 0xb4000068, 0x39400049, 0x3917c109}, "shadow post-processing"},
-        {0x9286fe0, {0xf9556828, 0xb40000a8, 0x39400049, 0x3943210a}, "vignette"},
-        {0x9285e80, {0x90026ea8, 0x912c4108, 0xf9400100, 0xb4000060}, "depth fog"},
-        {0x9286100, {0xf0026e88, 0x912c4108, 0xf9400100, 0xb4000060}, "height fog"}
+        {0x936ae90, {0xd10103ff, 0xa9027bfd, 0xa9034ff4, 0x910083fd}, "resolution update"},
+        {0x9286570, {0xf9556028, 0xb4000068, 0x39400049, 0x391f6109}, "bloom"},
+        {0x92870dc, {0xf9556828, 0xb4000088, 0x39400049, 0x52826a0a}, "depth of field"},
+        {0x9286068, {0xf940e028, 0xb4000068, 0x39400049, 0x39134109}, "depth shadows"},
+        {0x9286090, {0xf940e028, 0xb4000068, 0x39400049, 0x3917c109}, "shadow post-processing"},
+        {0x9287340, {0xf9556828, 0xb40000a8, 0x39400049, 0x3943210a}, "vignette"},
+        {0x92861e0, {0xd0026f08, 0x912c4108, 0xf9400100, 0xb4000060}, "depth fog"},
+        {0x9286460, {0xd0026f08, 0x912c4108, 0xf9400100, 0xb4000060}, "height fog"}
     };
     for (unsigned i = 0; i < 8; i++)
         if (sites[i].address < g_code_lo || sites[i].address >= g_code_hi || g_code_hi - sites[i].address < 16 ||

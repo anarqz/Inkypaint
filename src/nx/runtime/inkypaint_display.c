@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors */
-/* Splatoon 3 11.3.0: adapt agl's camera matrix/frustum copy and the final UI draws, leaving shared projection
+/* Splatoon 3 12.0.1: adapt agl's camera matrix/frustum copy and the final UI draws, leaving shared projection
    utilities and CPU UI coordinates alone. UI attachment positions (including the selector squid) are projected
    before being drawn through a UI camera; adapting both steps would apply the correction twice. */
 #include "nx/runtime/inkypaint_display.h"
@@ -17,8 +17,8 @@
 #include <string.h>
 
 #define BASE_ASPECT (16.f / 9.f)
-#define CONVERT     0xc5a46d4ull
-#define CAMERA      0xc64978cull
+#define CONVERT     0xc5b1744ull
+#define CAMERA      0xc6567fcull
 static GuestFn convert_original, camera_original;
 static int enabled;
 
@@ -106,7 +106,7 @@ void inkypaint_display_trace(uint64_t vertex_shader) {
 static int adaptive_projection(u64 object) {
     /* The world camera uses a near plane below one. The temporary UI perspective camera uses near=1 and also
        renders intermediate textures: adapting it would move its contents relative to their masks. */
-    return gr64(object) == 0xded7918 && read_float(object + 0x98) < 1 &&
+    return gr64(object) == 0xdee6b10 && read_float(object + 0x98) < 1 &&
            fabsf(read_float(object + 0xb0) - BASE_ASPECT) < .001f;
 }
 static void convert(CPU* c, u64 entry) {
