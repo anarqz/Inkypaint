@@ -14,7 +14,7 @@ The command-line equivalent is:
 /path/to/scarletnx -r /path/to/decrypted-raiders --outdir /path/to/recompiled --jobs 4 -O 2
 ```
 
-The source folder is remembered separately for each title. Executables, settings, logs and mods use `recompiled/<title ID>/`, so changing the selected game changes which settings the launcher edits. Game settings save as they are edited. The GRID0+ patch downloader currently provides Splatoon 3 patches only and refuses to install them for Raiders.
+The source folder is remembered separately for each title. Executables, settings, logs and mods use `recompiled/<title ID>/`, so changing the selected game changes which settings the launcher edits. Game settings save as they are edited. The LinkSol patch downloader currently provides Splatoon 3 patches only and refuses to install them for Raiders.
 
 Keep an untouched backup before importing an existing save. Development tests use a copy of the Eglantine save and isolated configuration/data/cache directories.
 
@@ -26,7 +26,7 @@ Keep an untouched backup before importing an existing save. Development tests us
 - The NVN driver version reader now stops at authenticated returns. Raiders previously appeared as API 4.39 because it read a constant from the following function; the corrected static scan identifies API 231.39. Synthetic version-reader regressions pass.
 - Synthetic tests execute authenticated returns/branches and signing/authentication hints through both compiled and JIT paths. The original Switch CPU profile is retained for other games.
 - NVN2 compute programs get the bank 0 layout their control section gives: their buffers from 0x10, then their texture and image handles. The title screen's 3D scene renders in a 70 s headless run.
-- The title screen's upscaler is a tensor-core network (HMMA) that the lowering refuses. A bilinear scale on the GPU stands in for it, from the texture at bank 0 + 0x90 into the image at + 0xa0, after GRID0 Eglantine. This is a stand-in and not the game's upscaler. It reconstructs and sharpens nothing. The program ends by decoding its result from sRGB to linear, so the stand-in decodes too when it finds that decode in the program, as Eglantine does. Without it the frame came out washed out.
+- The title screen's upscaler is a tensor-core network (HMMA) that the lowering refuses. A bilinear scale on the GPU stands in for it, from the texture at bank 0 + 0x90 into the image at + 0xa0, after LinkSol Eglantine. This is a stand-in and not the game's upscaler. It reconstructs and sharpens nothing. The program ends by decoding its result from sRGB to linear, so the stand-in decodes too when it finds that decode in the program, as Eglantine does. Without it the frame came out washed out.
 - The Qt launcher builds, its per-title path tests pass, and its Raiders setup screen has been rendered in an isolated configuration.
 - Swift launcher changes require a macOS build and interactive validation.
 - A refreshed diagnostic module allocates its 3200 MiB heap and reaches native graphics and display initialization. This retry uses `--memory_fit_mode=1`: automatic fitting can currently lower the advertised pool below the game's fixed graphics reservation. The native display adapter and core-5 scheduling pass their tests and live boot reaches shader loading through the new NVN2 program-builder API. NVN2 control parsing and an Ampere-to-Maxwell translation bridge are wired into the renderer, but no live shader submission or rendered frame has been verified. Gameplay remains unverified.

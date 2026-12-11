@@ -20,7 +20,7 @@ Popup {
 
     // each game's ink and one line about it; the games themselves come from AppModel::games
     readonly property var looks: [
-        { tint: Theme.lime, splat: "burst", line: QT_TR_NOOP("Turf wars, Salmon Run and the Splatfests, online on GRID0+.") },
+        { tint: Theme.lime, splat: "burst", line: QT_TR_NOOP("Turf wars, Salmon Run and the Splatfests, online on LinkSol.") },
         { tint: Theme.orange, splat: "streak", line: QT_TR_NOOP("The single-player expedition. Experimental: it needs your decrypted dump.") }
     ]
 

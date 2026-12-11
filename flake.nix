@@ -252,7 +252,7 @@
 
             meta = {
               description = "ScarletNX runtime (scarletnx) for Linux";
-              homepage = "https://git.doughston.dev/GRID0-net/Inkypaint";
+              homepage = "https://git.doughston.dev/LinkSol-Network/Inkypaint";
               license = lib.licenses.gpl3Plus;
               mainProgram = "scarletnx";
               platforms = systems;
@@ -370,7 +370,7 @@
               description = if runtime == null
                 then "inkypaint Qt 6 Quick launcher for Linux"
                 else "inkypaint Qt 6 Quick launcher for Linux, with the runtime";
-              homepage = "https://git.doughston.dev/GRID0-net/Inkypaint";
+              homepage = "https://git.doughston.dev/LinkSol-Network/Inkypaint";
               license = lib.licenses.gpl3Plus;
               mainProgram = "inkypaint";
               platforms = systems;

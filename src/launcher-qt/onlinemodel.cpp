@@ -13,20 +13,20 @@ static const QString network = "Network";
 
 OnlineModel::OnlineModel(QObject* parent) : QObject(parent) {
     QSettings s;
-    username_ = s.value("grid0User").toString();
+    username_ = s.value("linksolUser").toString();
     // Old Windows builds saved the credential but couldn't persist QSettings
     // with an empty organization. load() still checks/decrypts it below.
-    if (username_.isEmpty()) username_ = Grid0Credentials::savedAccount();
-    server_ = s.value("grid0Server", Grid0::defaultServer).toString();
+    if (username_.isEmpty()) username_ = LinkSolCredentials::savedAccount();
+    server_ = s.value("linksolServer", LinkSol::defaultServer).toString();
     if (!username_.isEmpty()) {
-        QString password = Grid0Credentials::load(username_);
+        QString password = LinkSolCredentials::load(username_);
         if (!password.isNull()) {
-            session_ = new Grid0Session(server_, username_, password, this);
+            session_ = new LinkSolSession(server_, username_, password, this);
             account_ = "signedIn";
-            s.setValue("grid0User", username_);
+            s.setValue("linksolUser", username_);
         }
     }
-    connect(&patches_, &Grid0Patches::changed, this, &OnlineModel::changed);
+    connect(&patches_, &LinkSolPatches::changed, this, &OnlineModel::changed);
 }
 
 void OnlineModel::setSettings(GameSettings* settings) {
@@ -34,65 +34,65 @@ void OnlineModel::setSettings(GameSettings* settings) {
     emit changed();
 }
 
-bool OnlineModel::playsOnline() const { return signedIn() && settings_ && settings_->raw("grid0") == "1"; }
+bool OnlineModel::playsOnline() const { return signedIn() && settings_ && settings_->raw("linksol") == "1"; }
 
 void OnlineModel::setPlaysOnline(bool on) {
     if (!settings_) return;
-    settings_->setRaw("grid0", on ? "1" : "0", network);
-    settings_->setRaw("grid0_dev", "0", network); // GRID0+ itself, never the dev server
+    settings_->setRaw("linksol", on ? "1" : "0", network);
+    settings_->setRaw("linksol_dev", "0", network); // LinkSol itself, never the dev server
     if (on) {
-        settings_->setRaw("network", "1", network); // GRID0+ needs the game online
-        settings_->setRaw("grid0_user", username_, network);
-        settings_->setRaw("grid0_server", server_, network);
+        settings_->setRaw("network", "1", network); // LinkSol needs the game online
+        settings_->setRaw("linksol_user", username_, network);
+        settings_->setRaw("linksol_server", server_, network);
     }
     emit changed();
 }
 
 QString OnlineModel::passwordForGame() const {
-    return playsOnline() && !devServer() ? Grid0Credentials::load(username_) : QString();
+    return playsOnline() && !devServer() ? LinkSolCredentials::load(username_) : QString();
 }
 
 bool OnlineModel::devServer() const {
-    return settings_ && settings_->raw("grid0") == "1" && settings_->raw("grid0_dev") == "1";
+    return settings_ && settings_->raw("linksol") == "1" && settings_->raw("linksol_dev") == "1";
 }
-QString OnlineModel::devCaFile() const { return settings_ ? settings_->raw("grid0_ca_file") : QString(); }
+QString OnlineModel::devCaFile() const { return settings_ ? settings_->raw("linksol_ca_file") : QString(); }
 
 void OnlineModel::setDevServer(bool on, const QString& caFile) {
     if (!settings_) return;
-    settings_->setRaw("grid0_dev", on ? "1" : "0", network);
-    settings_->setRaw("grid0_ca_file", caFile.trimmed(), network);
+    settings_->setRaw("linksol_dev", on ? "1" : "0", network);
+    settings_->setRaw("linksol_ca_file", caFile.trimmed(), network);
     if (on) {
-        settings_->setRaw("grid0", "1", network);
+        settings_->setRaw("linksol", "1", network);
         settings_->setRaw("network", "1", network);
-        settings_->setRaw("grid0_server", "", network); // the runtime's dev default, 127.0.0.1
-        settings_->setRaw("grid0_nat", "", network);
+        settings_->setRaw("linksol_server", "", network); // the runtime's dev default, 127.0.0.1
+        settings_->setRaw("linksol_nat", "", network);
     } else {
-        // back to GRID0+ itself while signed in to it, else offline
-        settings_->setRaw("grid0", signedIn() ? "1" : "0", network);
+        // back to LinkSol itself while signed in to it, else offline
+        settings_->setRaw("linksol", signedIn() ? "1" : "0", network);
         if (signedIn()) {
-            settings_->setRaw("grid0_user", username_, network);
-            settings_->setRaw("grid0_server", server_, network);
+            settings_->setRaw("linksol_user", username_, network);
+            settings_->setRaw("linksol_server", server_, network);
         }
     }
     emit changed();
 }
 
 void OnlineModel::signIn(const QString& user, const QString& password, const QString& serverText) {
-    QString username = user.trimmed(), server = serverText.trimmed().isEmpty() ? Grid0::defaultServer : serverText.trimmed();
+    QString username = user.trimmed(), server = serverText.trimmed().isEmpty() ? LinkSol::defaultServer : serverText.trimmed();
     if (username.isEmpty() || password.isEmpty()) {
-        error_ = tr("Enter your GRID0+ user name and password.");
+        error_ = tr("Enter your LinkSol user name and password.");
         emit changed();
         return;
     }
     account_ = "signingIn";
     error_.clear();
     emit changed();
-    auto* candidate = new Grid0Session(server, username, password, this);
+    auto* candidate = new LinkSolSession(server, username, password, this);
     candidate->call("GET", "/emulator/v1/me", nullptr,
-                    [this, candidate, username, password, server](const Grid0Response& r, const QString& why) {
+                    [this, candidate, username, password, server](const LinkSolResponse& r, const QString& why) {
                         QString problem = !why.isEmpty() ? why : !r.ok() ? r.message() : QString();
                         QString stored;
-                        if (problem.isEmpty() && !Grid0Credentials::save(username, password, &stored)) problem = stored;
+                        if (problem.isEmpty() && !LinkSolCredentials::save(username, password, &stored)) problem = stored;
                         if (!problem.isEmpty()) {
                             candidate->deleteLater();
                             account_ = session_ ? "signedIn" : "signedOut";
@@ -100,18 +100,18 @@ void OnlineModel::signIn(const QString& user, const QString& password, const QSt
                             emit changed();
                             return;
                         }
-                        if (username_ != username && !username_.isEmpty()) Grid0Credentials::remove(username_);
+                        if (username_ != username && !username_.isEmpty()) LinkSolCredentials::remove(username_);
                         username_ = username;
                         server_ = server;
                         QSettings s;
-                        s.setValue("grid0User", username);
-                        s.setValue("grid0Server", server);
+                        s.setValue("linksolUser", username);
+                        s.setValue("linksolServer", server);
                         if (session_) session_->deleteLater();
                         session_ = candidate;
                         busy_.remove("supportLogs");
                         supportLogResult_.clear();
                         refreshing_ = 0; // the old session's answers never come
-                        me_ = grid0Player(r.json());
+                        me_ = linksolPlayer(r.json());
                         account_ = "signedIn";
                         setPlaysOnline(true);
                         refresh();
@@ -120,7 +120,7 @@ void OnlineModel::signIn(const QString& user, const QString& password, const QSt
 
 void OnlineModel::signOut() {
     setPlaysOnline(false);
-    Grid0Credentials::remove(username_);
+    LinkSolCredentials::remove(username_);
     if (session_) session_->deleteLater();
     session_ = nullptr;
     busy_.remove("supportLogs");
@@ -152,15 +152,15 @@ void OnlineModel::refresh() {
         }
         emit changed();
     };
-    session_->call("GET", "/emulator/v1/me", nullptr, [this, landed](const Grid0Response& r, const QString& why) {
-        if (why.isEmpty() && r.ok()) me_ = grid0Player(r.json());
+    session_->call("GET", "/emulator/v1/me", nullptr, [this, landed](const LinkSolResponse& r, const QString& why) {
+        if (why.isEmpty() && r.ok()) me_ = linksolPlayer(r.json());
         landed(!why.isEmpty() ? why : r.ok() ? QString() : r.message());
     });
-    session_->call("GET", "/emulator/v1/friends", nullptr, [this, landed](const Grid0Response& r, const QString& why) {
+    session_->call("GET", "/emulator/v1/friends", nullptr, [this, landed](const LinkSolResponse& r, const QString& why) {
         if (why.isEmpty() && r.ok()) {
             QList<QVariantMap> list;
             for (const QJsonValue& v : r.json().value("friends").toArray()) {
-                QVariantMap p = grid0Player(v.toObject());
+                QVariantMap p = linksolPlayer(v.toObject());
                 if (!p.value("id").toString().isEmpty()) list.append(p);
             }
             std::sort(list.begin(), list.end(), [](const QVariantMap& a, const QVariantMap& b) {
@@ -173,14 +173,14 @@ void OnlineModel::refresh() {
         }
         landed(!why.isEmpty() ? why : r.ok() ? QString() : r.message());
     });
-    session_->call("GET", "/emulator/v1/friend-requests", nullptr, [this, landed](const Grid0Response& r, const QString& why) {
+    session_->call("GET", "/emulator/v1/friend-requests", nullptr, [this, landed](const LinkSolResponse& r, const QString& why) {
         if (why.isEmpty() && r.ok()) {
             auto read = [&r](const char* key) {
                 QVariantList out;
                 for (const QJsonValue& v : r.json().value(key).toArray()) {
                     QJsonObject e = v.toObject();
                     if (!e.value("id").isString()) continue;
-                    out.append(QVariantMap{{"id", e.value("id").toString()}, {"other", grid0Player(e.value("other").toObject())}});
+                    out.append(QVariantMap{{"id", e.value("id").toString()}, {"other", linksolPlayer(e.value("other").toObject())}});
                 }
                 return out;
             };
@@ -203,11 +203,11 @@ void OnlineModel::uploadSupportLogs(const QString& game, const QJsonObject& logs
     emit changed();
     const QJsonObject body{{"game", game}, {"logs", logs}};
     auto* session = session_.data();
-    session->call("POST", "/emulator/v1/support-logs", &body, [this, session](const Grid0Response& r, const QString& why) {
+    session->call("POST", "/emulator/v1/support-logs", &body, [this, session](const LinkSolResponse& r, const QString& why) {
         if (session_ != session) return;
         busy_.remove("supportLogs");
         if (why.isEmpty() && r.ok())
-            supportLogResult_ = tr("Logs sent to GRID0+ support. %1").arg(r.json().value("report").toString());
+            supportLogResult_ = tr("Logs sent to LinkSol support. %1").arg(r.json().value("report").toString());
         else
             supportLogResult_ = why.isEmpty() ? r.message() : why;
         emit changed();
@@ -219,7 +219,7 @@ void OnlineModel::act(const QString& key, const QString& method, const QString& 
     if (!session_ || busy_.contains(key)) return;
     busy_.insert(key);
     emit changed();
-    session_->call(method, path, json, [this, key, done, after](const Grid0Response& r, const QString& why) {
+    session_->call(method, path, json, [this, key, done, after](const LinkSolResponse& r, const QString& why) {
         busy_.remove(key);
         if (why.isEmpty() && r.ok()) {
             error_.clear();

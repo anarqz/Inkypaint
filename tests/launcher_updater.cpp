@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
     CHECK(!newer("v0.2.0", "0.2.0") && !newer("v0.1.9", "0.2.0") && !newer("0.2", "0.2.0"));
     CHECK(newer("v0.3.0", "0.3.0-rc1") && !newer("v0.3.0-rc2", "0.3.0"));
     // a Forgejo release
-    const char* json = R"({"tag_name":"v0.2.1","html_url":"https://git.doughston.dev/GRID0-net/Inkypaint/releases/tag/v0.2.1",
+    const char* json = R"({"tag_name":"v0.2.1","html_url":"https://git.doughston.dev/LinkSol-Network/Inkypaint/releases/tag/v0.2.1",
         "body":"Fixes","draft":false,"prerelease":false,"assets":[
         {"name":"inkypaint-v0.2.1-windows-x86_64.zip","browser_download_url":"https://h/w.zip"},
         {"name":"inkypaint-v0.2.1-windows-x86_64-setup.exe","browser_download_url":"https://h/s.exe"},

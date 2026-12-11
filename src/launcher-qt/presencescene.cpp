@@ -129,8 +129,8 @@ DiscordIpc::Activity describe(const LauncherState& s) {
             a.details = QStringLiteral("Playing ") + game;
         }
         if (s.online) { // the second line has room: its own words when empty, else added to the scene's
-            a.state = a.state.isEmpty() ? QStringLiteral("Online with GRID0+")
-                                        : a.state + QStringLiteral(" \u00b7 GRID0+");
+            a.state = a.state.isEmpty() ? QStringLiteral("Online with LinkSol")
+                                        : a.state + QStringLiteral(" \u00b7 LinkSol");
         }
         return a;
     }
@@ -144,7 +144,7 @@ DiscordIpc::Activity describe(const LauncherState& s) {
         return a;
     }
     a.details = QStringLiteral("In the launcher");
-    if (s.pane == "online") a.state = QStringLiteral("Online with GRID0+");
+    if (s.pane == "online") a.state = QStringLiteral("Online with LinkSol");
     else if (s.pane == "settings" || s.pane == "keyboardInput" || s.pane == "controllerInput")
         a.state = QStringLiteral("Changing settings");
     else if (s.pane == "files") a.state = QStringLiteral("Setting up the game");

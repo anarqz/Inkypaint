@@ -9,7 +9,7 @@ these pages are for building, troubleshooting, or digging into how it works.
 
 - [building](BUILD.md): the package scripts and the toolchains underneath them
 - [usage](USAGE.md): launcher setup, runtime commands, settings and folders
-- [multiplayer](NETWORKING.md): LAN / GRID0 ZeroTier, GRID0+, and the networking underneath them
+- [multiplayer](NETWORKING.md): LAN / LinkSol ZeroTier, LinkSol, and the networking underneath them
 - [what's next](../ROADMAP-INKYPAINT.md)
 - [contributing](../CONTRIBUTING.md)
 - [credits and licenses](CREDITS.md)

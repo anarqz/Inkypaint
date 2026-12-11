@@ -85,11 +85,11 @@ int main(int argc, char** argv) {
     s.game = g;
     l = Presence::describe(s);
     CHECK(l.details == "Playing Salmon Run" && l.largeText == "Inkypaint");
-    // online with GRID0+: the second line says so, added to the scene's or on its own when it has none
+    // online with LinkSol: the second line says so, added to the scene's or on its own when it has none
     QString offline = l.state;
     s.online = true;
     l = Presence::describe(s);
-    CHECK(l.details == "Playing Salmon Run" && l.state == offline + QString::fromUtf8(" \u00b7 GRID0+"));
+    CHECK(l.details == "Playing Salmon Run" && l.state == offline + QString::fromUtf8(" \u00b7 LinkSol"));
     CHECK(l.largeText == "Inkypaint");
     Presence::GameStatus plaza;
     plaza.known = true;
@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
     plaza.content = 0;
     s.game = plaza;
     l = Presence::describe(s);
-    CHECK(l.details == "In Splatsville" && l.state.contains("GRID0+"));
+    CHECK(l.details == "In Splatsville" && l.state.contains("LinkSol"));
     // the version is on the large image's hover text, and Splatoon Raiders has its own words and no scene
     s.version = "0.2.0";
     l = Presence::describe(s);
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     s.game = {};
     s.now = s.gameStart + 30;
     l = Presence::describe(s);
-    CHECK(l.details == "Starting Splatoon Raiders" && l.state.contains("GRID0+") && l.largeText == "Inkypaint v0.2.0");
+    CHECK(l.details == "Starting Splatoon Raiders" && l.state.contains("LinkSol") && l.largeText == "Inkypaint v0.2.0");
     s.now = s.gameStart + 600;
     s.online = false;
     l = Presence::describe(s);
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
     CHECK(Presence::describe(s).details == "Setting up Splatoon Raiders");
     CHECK(Presence::appLabel({}) == "Inkypaint" && Presence::gameName(false) == "Splatoon 3");
     s.online = false;
-    CHECK(!Presence::describe(s).state.contains("GRID0+"));
+    CHECK(!Presence::describe(s).state.contains("LinkSol"));
     qInfo("PASS launcher presence: frames, activity JSON, scenes, status freshness and launcher states");
     return 0;
 }

@@ -312,9 +312,9 @@ the agent can build and run. Only one agent at a time can build and run.
 
 ## Git
 
-- `origin` is `https://git.doughston.dev/GRID0-net/Inkypaint`. All the repositories of the GRID0-net organization
-  live under `https://git.doughston.dev/GRID0-net/`, and each one pushes there. `github` is the old GitHub copy
-  (`git@github.com:GRID0-net/Inkypaint.git`), `personal` is `git@github.com:doughston/Inkypaint.git`, and `upstream` is
+- `origin` is `https://git.doughston.dev/LinkSol-Network/Inkypaint`. All the repositories of the LinkSol-Network organization
+  live under `https://git.doughston.dev/LinkSol-Network/`, and each one pushes there. `github` is the old GitHub copy
+  (`git@github.com:LinkSol-Network/Inkypaint.git`), `personal` is `git@github.com:doughston/Inkypaint.git`, and `upstream` is
   `https://github.com/scarletnx/ScarletNX` (public). Push only when asked. Never force-push a pushed branch.
 - Releases: a pushed `v*` tag runs `.github/workflows/release.yml`. It builds Linux (`scripts/package-linux.sh`, in
   Ubuntu 22.04), Windows (`scripts/package-windows.sh`, a cross-build on Linux) and macOS (`./inkypaint.sh launcher`).

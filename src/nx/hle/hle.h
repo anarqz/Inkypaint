@@ -57,7 +57,7 @@ typedef struct {
     HleLdn ldn;
     HleNifm nifm;
     HleSsl ssl;
-    HleGrid0 grid0;
+    HleLinkSol linksol;
     HleFriends friends;
     /* the file system */
     HleFs fs;

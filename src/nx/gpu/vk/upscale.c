@@ -2,7 +2,7 @@
    Copyright 2026 the inkypaint contributors */
 /* A refused tensor-core upscaler's stand-in (vk_compute's cs_upscale_stand_in): its input frame scaled into its output
    image, bilinear, on the GPU (upscale.comp), and decoded from sRGB to linear when the program itself ends with that
-   decode, as GRID0 Eglantine's KeplerCompute::UpscaleInsteadOfNativeProgram copies it (Copyright 2026 Eden Emulator
+   decode, as LinkSol Eglantine's KeplerCompute::UpscaleInsteadOfNativeProgram copies it (Copyright 2026 Eden Emulator
    Project, GPL-3.0-or-later). It is not the game's upscaler: it reconstructs and sharpens nothing */
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/upscale_spv.h"

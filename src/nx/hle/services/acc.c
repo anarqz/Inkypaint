@@ -7,7 +7,7 @@
    account no server stands behind: an id made from the uid, and no id token */
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/hle.h"
-#include "nx/hle/services/network/grid0.h"
+#include "nx/hle/services/network/linksol.h"
 #include "gui/splash.h"
 #include "nx/hle/filesystem/fs.h"
 #include "common/platform/file.h"
@@ -239,22 +239,22 @@ static int nn_account_profile_IProfile_LoadImage(SvcObj* self, IpcBuf image, u32
 }
 
 /* ============================================================ IManagerForApplication */
-/* the id the account would have, made from the user's, or with GRID0+ the signed-in account's: the id NPLN names
+/* the id the account would have, made from the user's, or with LinkSol the signed-in account's: the id NPLN names
    this player and every friendship by */
 static int nn_account_baas_IManagerForApplication_GetAccountId(SvcObj* self, nn_account_NetworkServiceAccountId* id) {
     const AccUser* u = (const AccUser*)self->data;
-    *id = grid0_on() && grid0_account_id() ? grid0_account_id() : u->uid[0] ^ (u->uid[1] << 1 | u->uid[1] >> 63);
+    *id = linksol_on() && linksol_account_id() ? linksol_account_id() : u->uid[0] ^ (u->uid[1] << 1 | u->uid[1] >> 63);
     R_SUCCEED();
 }
 /* the birthday at the record's start: the SDK's GetBirthday reads a date there, and all zeros is none, which turns
-   Splatoon 3's plaza posts away (GRID0-citron 3c93e8e16d, after NextendoNetwork's citron d8cdcd9) */
+   Splatoon 3's plaza posts away (LinkSol-Citron 3c93e8e16d, after NextendoNetwork's citron d8cdcd9) */
 static int nn_account_baas_IManagerForApplication_GetNintendoAccountUserResourceCacheForApplication(SvcObj* self,
                                                                                                    IpcBuf base,
                                                                                                    IpcBuf extra,
                                                                                                    u64* id) {
     static const char birthday[] = "2000-01-01";
     memset(GP(base.addr), 0, (size_t)base.size);
-    if (grid0_on() && base.size >= sizeof birthday) memcpy(GP(base.addr), birthday, sizeof birthday);
+    if (linksol_on() && base.size >= sizeof birthday) memcpy(GP(base.addr), birthday, sizeof birthday);
     memset(GP(extra.addr), 0, (size_t)extra.size);
     /* the online account's id (`NintendoAccountId`), which a console keeps apart from the network service account's:
        the same one here, as there is no account behind either */
@@ -265,12 +265,12 @@ static int nn_account_baas_IManagerForApplication_GetNintendoAccountUserResource
     return nn_account_baas_IManagerForApplication_GetNintendoAccountUserResourceCacheForApplication(self, base, extra,
                                                                                                     id);
 }
-/* With GRID0+, signed in (waiting for it the first time, grid0.c): done, with the sign-in's result. Without, failed
+/* With LinkSol, signed in (waiting for it the first time, linksol.c): done, with the sign-in's result. Without, failed
    as a console without a network */
 static int nn_account_baas_IManagerForApplication_EnsureIdTokenCacheAsync(SvcObj* self, SvcObj** context) {
     (void)self;
     *context = nn_account_detail_IAsyncContext_new();
-    (*context)->u[0] = (u64)(u32)(grid0_on() && !grid0_sign_in() ? 0 : ACC_NOT_CONNECTED);
+    (*context)->u[0] = (u64)(u32)(linksol_on() && !linksol_sign_in() ? 0 : ACC_NOT_CONNECTED);
     R_SUCCEED();
 }
 static int nn_account_baas_IManagerForApplication_LoadNetworkServiceLicenseKindAsync(SvcObj* self, SvcObj** context) {
@@ -282,11 +282,11 @@ static int nn_account_baas_IManagerForApplication_LoadNetworkServiceLicenseKindA
    would run into what the buffer held before. With none, 4 answers a run of zeros of that length and 3 writes nothing
    and answers 0, as rEden keeps them apart (acc.h's IdTokenCacheBuffer: a game tells the two apart) */
 static void acc_load_token(IpcBuf buffer, int pad_when_empty, u32* size) {
-    char online[GRID0_TOKEN_MAX];
+    char online[LINKSOL_TOKEN_MAX];
     const char* source = g_hle.acc.token;
     size_t capacity = sizeof g_hle.acc.token;
-    if (grid0_on()) {
-        size_t n = grid0_id_token(online, sizeof online);
+    if (linksol_on()) {
+        size_t n = linksol_id_token(online, sizeof online);
         if (!n) { *size = 0; return; }
         source = online;
         capacity = n;
@@ -398,13 +398,13 @@ static int nn_account_detail_IAsyncNetworkServiceLicenseKindContext_HasDone(SvcO
 }
 static int nn_account_detail_IAsyncNetworkServiceLicenseKindContext_GetResult(SvcObj* self) {
     (void)self;
-    return grid0_on() ? 0 : ACC_NOT_CONNECTED;
+    return linksol_on() ? 0 : ACC_NOT_CONNECTED;
 }
-/* nn::account::NetworkServiceLicenseKind: 1, a member, with GRID0+, which has no subscription to check */
+/* nn::account::NetworkServiceLicenseKind: 1, a member, with LinkSol, which has no subscription to check */
 static int nn_account_detail_IAsyncNetworkServiceLicenseKindContext_GetNetworkServiceLicenseKind(SvcObj* self,
                                                                                                  u32* kind) {
     (void)self;
-    *kind = grid0_on() ? 1 : 0;
+    *kind = linksol_on() ? 1 : 0;
     R_SUCCEED();
 }
 

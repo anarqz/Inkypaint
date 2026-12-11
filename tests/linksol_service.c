@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors */
-/* GRID0+ (grid0.c) and the friend service on it (friends.c), against a server in a thread of the test on the host's
-   loopback that answers as GRID0+'s does (its /login, /emulator/v1/friends and /presence, and a picture). Its
+/* LinkSol (linksol.c) and the friend service on it (friends.c), against a server in a thread of the test on the host's
+   loopback that answers as LinkSol's does (its /login, /emulator/v1/friends and /presence, and a picture). Its
    certificates come from a CA made here, which stands in for the SwitchNet Local CA: the client must verify the
    server's name, present the console's host as the server name, sign in with the form escaped, read the token's
    subject and expiry, read a chunked answer, and send the presence. A server whose certificate names another host is
@@ -10,7 +10,7 @@
 #include <stdarg.h>
 #include <time.h>
 
-#include "nx/hle/services/network/grid0.c"
+#include "nx/hle/services/network/linksol.c"
 #include "nx/hle/services/network/friends.c"
 #include "nx/hle/hle.c"
 
@@ -19,7 +19,7 @@
 u8* g_mem;
 char g_exedir[1024], g_exename[256], g_datadir[1024];
 static void test_fail(const char* expression, int line) {
-    fprintf(stderr, "grid0_service.c:%d: check failed: %s\n", line, expression);
+    fprintf(stderr, "linksol_service.c:%d: check failed: %s\n", line, expression);
     exit(1);
 }
 #define CHECK(expr)                                                                                                    \
@@ -27,7 +27,7 @@ static void test_fail(const char* expression, int line) {
         if (!(expr)) test_fail(#expr, __LINE__);                                                                       \
     } while (0)
 
-/* ============================================================ the platform, for grid0.c */
+/* ============================================================ the platform, for linksol.c */
 void pm_init(PMutex* m) { CHECK(!pthread_mutex_init(&m->l, NULL)); }
 void pm_lock(PMutex* m) { CHECK(!pthread_mutex_lock(&m->l)); }
 void pm_unlock(PMutex* m) { CHECK(!pthread_mutex_unlock(&m->l)); }
@@ -313,8 +313,8 @@ static void* server(void* arg) {
 int main(void) {
     SnxSockAddr lo;
     pthread_t thread;
-    Grid0Friend list[4];
-    char token[GRID0_TOKEN_MAX], jpeg[16];
+    LinkSolFriend list[4];
+    char token[LINKSOL_TOKEN_MAX], jpeg[16];
     unsigned char* p;
     u8 ip[4];
     size_t size;
@@ -326,7 +326,7 @@ int main(void) {
     key = EVP_EC_gen("P-256");
     CHECK(key != NULL);
     ca = make_cert("Test Local CA", NULL, NULL);
-    server_cert = make_cert(GRID0_BAAS_HOST, "DNS:" GRID0_BAAS_HOST ",DNS:*.example.nintendo.net", ca);
+    server_cert = make_cert(LINKSOL_BAAS_HOST, "DNS:" LINKSOL_BAAS_HOST ",DNS:*.example.nintendo.net", ca);
 
     CHECK(snx_socket_open(&listener, SNX_AF_INET, SNX_SOCK_STREAM, 0) == 0);
     memset(&lo, 0, sizeof lo);
@@ -338,39 +338,39 @@ int main(void) {
     CHECK(snx_socket_name(listener, &lo) == 0);
     CHECK(!pthread_create(&thread, NULL, server, NULL));
 
-    /* GRID0+ on, as grid0_init leaves it, with this CA for the SwitchNet one and the loopback for the server */
-    pc_init(&g_hle.grid0.cv);
-    g_hle.grid0.on = 1;
-    memcpy(g_hle.grid0.ip, lo.addr, 4);
-    memcpy(g_hle.grid0.ip2, lo.addr, 4);
-    g_hle.grid0.ip2[3] = 2;
-    g_hle.grid0.port = (u16)(((u8*)&lo.port)[0] << 8 | ((u8*)&lo.port)[1]);
-    strcpy(g_hle.grid0.server, "127.0.0.1");
-    strcpy(g_hle.grid0.password, "p@ss word&=");
-    strcpy(g_settings.grid0_user, "tester");
-    strcpy(g_hle.grid0.user, "tester"); /* as grid0_init copies it */
-    p = g_hle.grid0.ca;
-    g_hle.grid0.ca_size = (size_t)i2d_X509(ca, &p);
+    /* LinkSol on, as linksol_init leaves it, with this CA for the SwitchNet one and the loopback for the server */
+    pc_init(&g_hle.linksol.cv);
+    g_hle.linksol.on = 1;
+    memcpy(g_hle.linksol.ip, lo.addr, 4);
+    memcpy(g_hle.linksol.ip2, lo.addr, 4);
+    g_hle.linksol.ip2[3] = 2;
+    g_hle.linksol.port = (u16)(((u8*)&lo.port)[0] << 8 | ((u8*)&lo.port)[1]);
+    strcpy(g_hle.linksol.server, "127.0.0.1");
+    strcpy(g_hle.linksol.password, "p@ss word&=");
+    strcpy(g_settings.linksol_user, "tester");
+    strcpy(g_hle.linksol.user, "tester"); /* as linksol_init copies it */
+    p = g_hle.linksol.ca;
+    g_hle.linksol.ca_size = (size_t)i2d_X509(ca, &p);
 
     /* names: the console's servers to the server, nncs2 to the second address, the rest left alone */
-    CHECK(grid0_redirect("e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com", ip) && ip[3] == 1);
-    CHECK(grid0_redirect("nncs2-lp1.n.n.srv.nintendo.net.", ip) && ip[3] == 2);
-    CHECK(!grid0_redirect("example.com", ip) && !grid0_redirect("notnintendo.com", ip));
-    CHECK(grid0_host_for(lo.addr, token, sizeof token) &&
+    CHECK(linksol_redirect("e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com", ip) && ip[3] == 1);
+    CHECK(linksol_redirect("nncs2-lp1.n.n.srv.nintendo.net.", ip) && ip[3] == 2);
+    CHECK(!linksol_redirect("example.com", ip) && !linksol_redirect("notnintendo.com", ip));
+    CHECK(linksol_host_for(lo.addr, token, sizeof token) &&
           !strcmp(token, "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"));
-    CHECK(grid0_ca(&size) == g_hle.grid0.ca && size == g_hle.grid0.ca_size);
+    CHECK(linksol_ca(&size) == g_hle.linksol.ca && size == g_hle.linksol.ca_size);
     /* the TLS name: left out for NPLN on the public server alone */
     {
-        HleGrid0* g = &g_hle.grid0;
+        HleLinkSol* g = &g_hle.linksol;
         char server[sizeof g->server];
         uint16_t port = g->port;
         const char* npln = "t-dce9377b-lp1.lp1.t.npln.srv.nintendo.net";
-        CHECK(!grid0_unnamed(npln));
+        CHECK(!linksol_unnamed(npln));
         memcpy(server, g->server, sizeof server);
         snprintf(g->server, sizeof g->server, "%s", "login.doughston.dev");
         g->port = 443;
-        CHECK(grid0_unnamed(npln) && grid0_unnamed("gamesync.npln.nintendo.net"));
-        CHECK(!grid0_unnamed("receive-lp1.dg.srv.nintendo.net") && !grid0_unnamed("example.com"));
+        CHECK(linksol_unnamed(npln) && linksol_unnamed("gamesync.npln.nintendo.net"));
+        CHECK(!linksol_unnamed("receive-lp1.dg.srv.nintendo.net") && !linksol_unnamed("example.com"));
         memcpy(g->server, server, sizeof server);
         g->port = port;
     }
@@ -380,14 +380,14 @@ int main(void) {
         const u8 fake[4] = {198, 19, 0, 7}, real[4] = {198, 20, 0, 7};
         char text[192], list[64] = "";
         Probe p;
-        CHECK(fake_ip(fake) && !fake_ip(real) && !fake_ip(g_hle.grid0.ip));
+        CHECK(fake_ip(fake) && !fake_ip(real) && !fake_ip(g_hle.linksol.ip));
         CHECK(vpn_name("utun4") && vpn_name("Wintun Userspace Tunnel") && vpn_name("sing-tun") && vpn_name("wg0"));
         CHECK(!vpn_name("eth0") && !vpn_name("wlp3s0") && !vpn_name("en0"));
         list_add(list, sizeof list, "tun0");
         list_add(list, sizeof list, "wg0");
         list_add(list, sizeof list, "tun0");
         CHECK(!strcmp(list, "tun0, wg0"));
-        CHECK(probe_class(0, 0) == PROBE_NONE && probe_class(1, 1) == PROBE_GRID0 && probe_class(1, 0) == PROBE_OTHER);
+        CHECK(probe_class(0, 0) == PROBE_NONE && probe_class(1, 1) == PROBE_LINKSOL && probe_class(1, 0) == PROBE_OTHER);
         memset(&p, 0, sizeof p);
         p.cls = PROBE_OTHER;
         snprintf(p.issuer, sizeof p.issuer, "%s", "Nintendo CA - G3");
@@ -396,10 +396,10 @@ int main(void) {
         p.cls = PROBE_NONE;
         probe_text(&p, text, sizeof text);
         CHECK(!strcmp(text, "no connection (timeout, refused or reset)"));
-        CHECK(strstr(check_advice(PROBE_GRID0, PROBE_GRID0, 0, 0), "should work") != NULL);
+        CHECK(strstr(check_advice(PROBE_LINKSOL, PROBE_LINKSOL, 0, 0), "should work") != NULL);
         /* the public server: the game leaves the name out, so a VPN that routes by the name does not matter */
-        CHECK(strstr(check_advice(PROBE_OTHER, PROBE_GRID0, 1, 0),
-                     grid0_unnamed(GRID0_PROBE_NAME) ? "leaves the name out" : "sniffing") != NULL);
+        CHECK(strstr(check_advice(PROBE_OTHER, PROBE_LINKSOL, 1, 0),
+                     linksol_unnamed(LINKSOL_PROBE_NAME) ? "leaves the name out" : "sniffing") != NULL);
         CHECK(net_tool("winws.exe") && net_tool("winws.exe")->dpi && net_tool("WinWS.EXE") && net_tool("nfqws"));
         CHECK(net_tool("v2rayN.exe") && !net_tool("v2rayN.exe")->dpi && net_tool("sing-box"));
         CHECK(!net_tool("explorer.exe") && !net_tool("xray-helper") && !net_tool(".exe") && !net_tool(""));
@@ -409,8 +409,8 @@ int main(void) {
         }
         CHECK(strstr(check_advice(PROBE_NONE, PROBE_NONE, 1, 0), "TUN mode") != NULL);
         /* the download test froze: the advice names the freeze, whatever the name probe found */
-        CHECK(strstr(check_advice(PROBE_GRID0, PROBE_GRID0, 1, 1), "add a rule") != NULL);
-        CHECK(strstr(check_advice(PROBE_OTHER, PROBE_GRID0, 0, 1), "TUN mode") != NULL);
+        CHECK(strstr(check_advice(PROBE_LINKSOL, PROBE_LINKSOL, 1, 1), "add a rule") != NULL);
+        CHECK(strstr(check_advice(PROBE_OTHER, PROBE_LINKSOL, 0, 1), "TUN mode") != NULL);
         alpn_text((const unsigned char*)"\x02h2\x08http/1.1", 12, text, sizeof text);
         CHECK(!strcmp(text, "h2,http/1.1"));
         alpn_text(NULL, 0, text, sizeof text);
@@ -418,17 +418,17 @@ int main(void) {
     }
 
     /* the sign-in: the form escaped, the console's host as the server name, the token's subject the account */
-    CHECK(grid0_sign_in() == 0);
+    CHECK(linksol_sign_in() == 0);
     CHECK(!strcmp(login_form, "username=tester&password=p%40ss%20word%26%3D"));
-    CHECK(!strcmp(sni, GRID0_BAAS_HOST));
-    CHECK(grid0_account_id() == 0xdeadbeef);
-    CHECK(grid0_id_token(token, sizeof token) > 20 && !strncmp(token, "eyJhbGciOiJIUzI1NiJ9.", 21));
-    CHECK(g_hle.grid0.expiry > (i64)time(NULL) + 3000);
-    CHECK(grid0_sign_in() == 0); /* fresh: no second request */
+    CHECK(!strcmp(sni, LINKSOL_BAAS_HOST));
+    CHECK(linksol_account_id() == 0xdeadbeef);
+    CHECK(linksol_id_token(token, sizeof token) > 20 && !strncmp(token, "eyJhbGciOiJIUzI1NiJ9.", 21));
+    CHECK(g_hle.linksol.expiry > (i64)time(NULL) + 3000);
+    CHECK(linksol_sign_in() == 0); /* fresh: no second request */
 
     /* the friend list, the session's first waited for, chunked; the bearer token the access token */
     worker_start();
-    CHECK(grid0_friends(list, 4, 5000) == 2);
+    CHECK(linksol_friends(list, 4, 5000) == 2);
     CHECK(!strcmp(friends_auth, "Authorization: Bearer acc123"));
     CHECK(list[0].nsa_id == 0xa1 && !strcmp(list[0].nickname, "Callie") && list[0].status == 2);
     CHECK(list[0].title_id == 0x0100c2500fc20000ull && list[0].favorite && list[0].field_size == 3);
@@ -467,7 +467,7 @@ int main(void) {
             CHECK(nn_friends_detail_ipc_IFriendService_UpdateUserPresence(fs, &uid, 0, pres) == 0);
         }
         /* the worker's own presence for a running title can come first (appField empty), and the server gets the
-           next one GRID0_PRESENCE_MIN_NS (3 s) after it: wait for the game's */
+           next one LINKSOL_PRESENCE_MIN_NS (3 s) after it: wait for the game's */
         for (int i = 0; i < 200 && !strstr(presence, "qw=="); i++) {
             struct timespec t = {0, 50000000};
             nanosleep(&t, NULL);
@@ -492,12 +492,12 @@ int main(void) {
         size_t n;
         CHECK(temporary != NULL);
         snprintf(g_datadir, sizeof g_datadir, "%s/", temporary);
-        CHECK(grid0_bcat_sync("News") == 0);
-        path = grid0_bcat_path("News", "test");
+        CHECK(linksol_bcat_sync("News") == 0);
+        path = linksol_bcat_path("News", "test");
         bytes = (char*)snx_read_file(path, &n);
         CHECK(bytes && n == 4 && !memcmp(bytes, "news", 4));
-        CHECK(grid0_bcat_sync("News") == 0); /* verified cached file */
-        CHECK(!grid0_bcat_path("..", "test") && !grid0_bcat_path("News", "../test"));
+        CHECK(linksol_bcat_sync("News") == 0); /* verified cached file */
+        CHECK(!linksol_bcat_path("..", "test") && !linksol_bcat_path("News", "../test"));
         CHECK(!bcat_hash("bad", 3, "0000000000000000000000000000000000000000000000000000000000000000"));
         free(bytes);
         free(path);
@@ -511,10 +511,10 @@ int main(void) {
     server_cert = make_cert("someone.else", "DNS:someone.else", ca);
     {
         Response r;
-        request(GRID0_BAAS_HOST, "GET", "/", NULL, NULL, NULL, &r, 0);
+        request(LINKSOL_BAAS_HOST, "GET", "/", NULL, NULL, NULL, &r, 0);
         CHECK(r.status == 0 && strstr(r.why, "TLS handshake"));
-        CHECK(grid0_friend_image(0xb2, jpeg, sizeof jpeg, 0) == 0); /* no URL: none */
+        CHECK(linksol_friend_image(0xb2, jpeg, sizeof jpeg, 0) == 0); /* no URL: none */
     }
-    printf("grid0_service: ok\n");
+    printf("linksol_service: ok\n");
     return 0;
 }

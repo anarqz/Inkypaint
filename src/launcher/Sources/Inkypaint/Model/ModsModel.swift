@@ -199,7 +199,7 @@ enum ModFiles {
 }
 
 /// The Mods page: the game's mods folder, each mod on or off (mods_off= in the game's .ini), and adding one from a
-/// folder or an archive. GRID0+'s own patches are left to the Online page.
+/// folder or an archive. LinkSol's own patches are left to the Online page.
 @Observable
 @MainActor
 final class ModsModel {
@@ -303,7 +303,7 @@ final class ModsModel {
         refresh(paths, settings)
     }
 
-    func folder(_ paths: GamePaths) -> URL { Grid0Patches.modsFolder(paths) }
+    func folder(_ paths: GamePaths) -> URL { LinkSolPatches.modsFolder(paths) }
 
     func refresh(_ paths: GamePaths, _ settings: GameSettings) {
         let off = settings.file.value("mods_off") ?? "", dir = folder(paths)
@@ -319,12 +319,12 @@ final class ModsModel {
         coxxNeedsPreparation = !paths.isRaiders && paths.isPrepared && fm.fileExists(atPath: files.catalog.path)
             && !(stamp?.contains("\ncoxxs-launch 1\n") ?? false)
         coxxPatches = paths.isRaiders ? [] : coxxSections(coxxLines(active ? files.active : files.catalog))
-        mods = ModFiles.list(dir).filter { !$0.hasPrefix("grid0plus-") && $0 != Self.coxxFolder }.map { name in
+        mods = ModFiles.list(dir).filter { !$0.hasPrefix("linksolplus-") && $0 != Self.coxxFolder }.map { name in
             let mod = dir.appendingPathComponent(name)
             let issue = ModFiles.normalizeInstalled(mod)
             return Mod(name: name, on: !ModFiles.isOff(off, name), romfs: ModFiles.hasRomfs(mod), code: ModFiles.hasCode(mod), sdmc: ModFiles.hasSdmc(mod), issue: issue)
         }
-        // the code the game was recompiled with, against the code mods played now (GRID0+'s included)
+        // the code the game was recompiled with, against the code mods played now (LinkSol's included)
         needsRecompile = paths.isPrepared
             && ModFiles.stamp(dir, off: off) != ModFiles.recorded(paths.gameDir.appendingPathComponent("\(paths.titleID).abi"))
     }

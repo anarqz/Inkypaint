@@ -63,7 +63,7 @@ jobs:
       - name: Make the draft release on Forgejo
         env:
           FORGEJO_URL: https://git.doughston.dev
-          FORGEJO_OWNER: GRID0-net
+          FORGEJO_OWNER: LinkSol-Network
           FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
           INKY_VERSION: ${{ env.VERSION }}
@@ -127,7 +127,7 @@ jobs:
         env:
           FORGEJO_URL: https://git.doughston.dev
           FORGEJO_UPLOAD_URL: https://upload.doughston.dev
-          FORGEJO_OWNER: GRID0-net
+          FORGEJO_OWNER: LinkSol-Network
           FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
           INKY_VERSION: ${{ env.VERSION }}
@@ -186,7 +186,7 @@ jobs:
         env:
           FORGEJO_URL: https://git.doughston.dev
           FORGEJO_UPLOAD_URL: https://upload.doughston.dev
-          FORGEJO_OWNER: GRID0-net
+          FORGEJO_OWNER: LinkSol-Network
           FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
           INKY_VERSION: ${{ env.VERSION }}
@@ -232,7 +232,7 @@ jobs:
         env:
           FORGEJO_URL: https://git.doughston.dev
           FORGEJO_UPLOAD_URL: https://upload.doughston.dev
-          FORGEJO_OWNER: GRID0-net
+          FORGEJO_OWNER: LinkSol-Network
           FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
           INKY_VERSION: ${{ env.VERSION }}
@@ -252,7 +252,7 @@ jobs:
       - name: Publish on Forgejo
         env:
           FORGEJO_URL: https://git.doughston.dev
-          FORGEJO_OWNER: GRID0-net
+          FORGEJO_OWNER: LinkSol-Network
           FORGEJO_REPO: Inkypaint
           FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
           INKY_VERSION: ${{ env.VERSION }}

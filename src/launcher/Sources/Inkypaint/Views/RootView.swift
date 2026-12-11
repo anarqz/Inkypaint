@@ -114,7 +114,7 @@ private struct ReleaseNotesView: View {
             let pageSize = 50
             var page = 1
             while !Task.isCancelled {
-                let url = URL(string: "https://git.doughston.dev/api/v1/repos/GRID0-net/Inkypaint/releases?limit=\(pageSize)&page=\(page)")!
+                let url = URL(string: "https://git.doughston.dev/api/v1/repos/LinkSol-Network/Inkypaint/releases?limit=\(pageSize)&page=\(page)")!
                 let (data, response) = try await URLSession.shared.data(from: url)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 let batch = try JSONDecoder().decode([Release].self, from: data)
@@ -134,7 +134,7 @@ private struct ReleaseNotesView: View {
 private func ink(for title: String) -> Color { title == Game.titleID ? Ink.lime : Color.orange }
 private func line(for title: String) -> String {
     title == Game.titleID
-        ? L("Turf wars, Salmon Run and the Splatfests, online on GRID0+.")
+        ? L("Turf wars, Salmon Run and the Splatfests, online on LinkSol.")
         : L("The single-player expedition. Experimental: it needs your decrypted dump.")
 }
 

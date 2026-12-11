@@ -444,7 +444,7 @@ static void test_id_token(void) {
     puts("PASS the id token: none, as 3 and 4 answer it apart, and one as far as the buffer takes");
 }
 
-/* EnsureIdTokenCacheAsync (2) with GRID0+ off: its context is done at once and its event signaled, and it failed as a
+/* EnsureIdTokenCacheAsync (2) with LinkSol off: its context is done at once and its event signaled, and it failed as a
    console with no network does, so there is no token to load after it; Cancel then changes nothing */
 static void test_ensure_id_token(void) {
     static u8 memory[0x400];

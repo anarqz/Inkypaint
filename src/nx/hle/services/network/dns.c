@@ -8,7 +8,7 @@
    addrinfo are libnx's resolver.c layout, which Eden verified against the console: big-endian fields, except the
    address and port, which the console passes through htonl once more. */
 #include "nx/hle/services/network/network.h"
-#include "nx/hle/services/network/grid0.h"
+#include "nx/hle/services/network/linksol.h"
 #include "hle/services/network/dns.swipc.inc"
 #ifndef _WIN32
 #include <strings.h>
@@ -74,8 +74,8 @@ static int lookup(const char* host, const char* service, int socktype, int proto
     uint8_t ip[4];
     char address[16];
     *out = NULL;
-    /* inkypaint: with GRID0+ on, the console's server names are its server's (grid0.c), so they aren't blocked */
-    if (grid0_redirect(host, ip)) {
+    /* inkypaint: with LinkSol on, the console's server names are its server's (linksol.c), so they aren't blocked */
+    if (linksol_redirect(host, ip)) {
         snprintf(address, sizeof address, "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
         host = address;
         flags = (flags & ~SNX_AI_CANONNAME) | SNX_AI_NUMERICHOST;

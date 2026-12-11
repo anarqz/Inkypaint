@@ -4,7 +4,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// Signing in to GRID0+: on the Online page, and in the question setting up asks before it starts
+// Signing in to LinkSol: on the Online page, and in the question setting up asks before it starts
 GlassCard {
     id: card
     readonly property var online: app.online
@@ -12,7 +12,7 @@ GlassCard {
     ColumnLayout {
         width: parent.width
         spacing: 14
-        InkText { text: qsTr("Sign in to GRID0+"); kind: "title" }
+        InkText { text: qsTr("Sign in to LinkSol"); kind: "title" }
         InkField {
             id: userField
             Layout.fillWidth: true
@@ -49,11 +49,11 @@ GlassCard {
             InkText { text: qsTr("Don't have an account?"); kind: "secondary" }
             InkButton {
                 text: qsTr("Register here!")
-                onClicked: Qt.openUrlExternally("https://discord.gg/splatfest")
+                onClicked: Qt.openUrlExternally("https://discord.doughston.dev")
             }
         }
         InkText {
-            text: qsTr("Use /register with the GRID0+ bot on the Splatfest Discord server.")
+            text: qsTr("Use /register with the LinkSol bot on the Splatfest Discord server.")
             kind: "caption"
             Layout.fillWidth: true
         }

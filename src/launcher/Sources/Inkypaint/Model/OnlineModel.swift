@@ -3,9 +3,9 @@
 import Foundation
 import Observation
 
-/// Online play on GRID0+: the account (its user name in the launcher's defaults, its password in an owner-only local file), its
-/// friends and requests, and the game's settings that turn it on ([Network] in the game's .ini: network, grid0,
-/// grid0_server, grid0_user). The game signs in itself, with the password the launcher hands it at start.
+/// Online play on LinkSol: the account (its user name in the launcher's defaults, its password in an owner-only local file), its
+/// friends and requests, and the game's settings that turn it on ([Network] in the game's .ini: network, linksol,
+/// linksol_server, linksol_user). The game signs in itself, with the password the launcher hands it at start.
 @Observable
 @MainActor
 final class OnlineModel {
@@ -16,27 +16,27 @@ final class OnlineModel {
     }
 
     private(set) var account: Account = .signedOut
-    private(set) var me: Grid0Player?
-    private(set) var friends: [Grid0Player] = []
-    private(set) var incoming: [Grid0FriendRequest] = []
-    private(set) var outgoing: [Grid0FriendRequest] = []
+    private(set) var me: LinkSolPlayer?
+    private(set) var friends: [LinkSolPlayer] = []
+    private(set) var incoming: [LinkSolFriendRequest] = []
+    private(set) var outgoing: [LinkSolFriendRequest] = []
     private(set) var error: String?
     private(set) var notice: String?
     private(set) var refreshed: Date?
     private(set) var busy: Set<String> = [] // the requests and friends an action is under way for
-    let patches = Grid0Patches()
+    let patches = LinkSolPatches()
 
     private(set) var username: String
     private(set) var server: String
-    private var session: Grid0Session?
+    private var session: LinkSolSession?
     /// The game's settings, the app model's (it changes with the data folder)
     var settings: GameSettings?
 
     init() {
-        username = UserDefaults.standard.string(forKey: "grid0User") ?? ""
-        server = UserDefaults.standard.string(forKey: "grid0Server") ?? Grid0.defaultServer
-        if !username.isEmpty, let password = Grid0Credentials.load(account: username) {
-            session = Grid0Session(server: server, username: username, password: password)
+        username = UserDefaults.standard.string(forKey: "linksolUser") ?? ""
+        server = UserDefaults.standard.string(forKey: "linksolServer") ?? LinkSol.defaultServer
+        if !username.isEmpty, let password = LinkSolCredentials.load(account: username) {
+            session = LinkSolSession(server: server, username: username, password: password)
             account = .signedIn
         }
     }
@@ -47,46 +47,46 @@ final class OnlineModel {
 
     private static let network = "Network"
     /// Online play: on in the game's settings, with an account to play as
-    var playsOnline: Bool { isSignedIn && settings?.file.value("grid0") == "1" }
+    var playsOnline: Bool { isSignedIn && settings?.file.value("linksol") == "1" }
 
     func setPlaysOnline(_ on: Bool) {
         guard let s = settings else { return }
-        s.setRaw("grid0", on ? "1" : "0", section: Self.network)
+        s.setRaw("linksol", on ? "1" : "0", section: Self.network)
         if on {
-            s.setRaw("network", "1", section: Self.network) // GRID0+ needs the game online
-            s.setRaw("grid0_user", username, section: Self.network)
-            s.setRaw("grid0_server", server, section: Self.network)
+            s.setRaw("network", "1", section: Self.network) // LinkSol needs the game online
+            s.setRaw("linksol_user", username, section: Self.network)
+            s.setRaw("linksol_server", server, section: Self.network)
         }
     }
 
     /// The password the game signs in with, when it plays online
     func passwordForGame() -> String? {
         guard playsOnline else { return nil }
-        return Grid0Credentials.load(account: username)
+        return LinkSolCredentials.load(account: username)
     }
 
     // MARK: the account
 
     func signIn(username: String, password: String, server: String) async {
         let username = username.trimmingCharacters(in: .whitespaces)
-        let server = server.trimmingCharacters(in: .whitespaces).isEmpty ? Grid0.defaultServer
+        let server = server.trimmingCharacters(in: .whitespaces).isEmpty ? LinkSol.defaultServer
             : server.trimmingCharacters(in: .whitespaces)
         guard !username.isEmpty, !password.isEmpty else {
-            error = L("Enter your GRID0+ user name and password.")
+            error = L("Enter your LinkSol user name and password.")
             return
         }
         account = .signingIn
         error = nil
-        let candidate = Grid0Session(server: server, username: username, password: password)
+        let candidate = LinkSolSession(server: server, username: username, password: password)
         do {
             try await candidate.signIn()
             let me = try await candidate.me()
-            try Grid0Credentials.save(password, account: username)
-            if self.username != username, !self.username.isEmpty { Grid0Credentials.delete(account: self.username) }
+            try LinkSolCredentials.save(password, account: username)
+            if self.username != username, !self.username.isEmpty { LinkSolCredentials.delete(account: self.username) }
             self.username = username
             self.server = server
-            UserDefaults.standard.set(username, forKey: "grid0User")
-            UserDefaults.standard.set(server, forKey: "grid0Server")
+            UserDefaults.standard.set(username, forKey: "linksolUser")
+            UserDefaults.standard.set(server, forKey: "linksolServer")
             session = candidate
             self.me = me
             account = .signedIn
@@ -100,7 +100,7 @@ final class OnlineModel {
 
     func signOut() {
         setPlaysOnline(false)
-        Grid0Credentials.delete(account: username)
+        LinkSolCredentials.delete(account: username)
         session = nil
         me = nil
         friends = []
@@ -151,26 +151,26 @@ final class OnlineModel {
         }
     }
 
-    func accept(_ r: Grid0FriendRequest) async {
+    func accept(_ r: LinkSolFriendRequest) async {
         _ = await act(r.id, done: L("You and %1 are friends now.", r.other.nickname)) { try await $0.settle(r.id, "accept") }
     }
-    func decline(_ r: Grid0FriendRequest) async {
+    func decline(_ r: LinkSolFriendRequest) async {
         _ = await act(r.id, done: nil) { try await $0.settle(r.id, "deny") }
     }
-    func cancel(_ r: Grid0FriendRequest) async {
+    func cancel(_ r: LinkSolFriendRequest) async {
         _ = await act(r.id, done: nil) { try await $0.settle(r.id, "cancel") }
     }
-    func remove(_ f: Grid0Player) async {
+    func remove(_ f: LinkSolPlayer) async {
         _ = await act(f.id, done: L("%1 was removed from your friends.", f.nickname)) { try await $0.remove(friend: f.id) }
     }
 
     func uploadSupportLogs(game: String, logs: [String: String]) async -> String {
-        guard let session else { return L("Sign in to GRID0+ to send logs.") }
+        guard let session else { return L("Sign in to LinkSol to send logs.") }
         guard !logs.isEmpty else { return L("No game logs were found.") }
         do {
             let response = try await session.call("POST", "/emulator/v1/support-logs", json: ["game": game, "logs": logs])
             guard response.ok else { return response.message }
-            return L("Logs sent to GRID0+ support.") + " " + (response.json?["report"] as? String ?? "")
+            return L("Logs sent to LinkSol support.") + " " + (response.json?["report"] as? String ?? "")
         } catch {
             return error.localizedDescription
         }
@@ -178,7 +178,7 @@ final class OnlineModel {
 
     func dismissNotice() { notice = nil }
 
-    private func act(_ key: String, done: String?, _ body: (Grid0Session) async throws -> Void) async -> Bool {
+    private func act(_ key: String, done: String?, _ body: (LinkSolSession) async throws -> Void) async -> Bool {
         guard let session, !busy.contains(key) else { return false }
         busy.insert(key)
         defer { busy.remove(key) }

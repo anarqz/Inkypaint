@@ -120,7 +120,7 @@ interface nn::account::profile::IProfileEditor {
                          buffer<nn::account::profile::UserData, 0x19> user_data, buffer<u8, 5> image);
 }
 
-# the user's network service account: with GRID0+ (inkypaint's grid0.c) the account signed in there, its id token
+# the user's network service account: with LinkSol (inkypaint's linksol.c) the account signed in there, its id token
 # the server's; without, there, but its id token never arrives
 interface nn::account::baas::IManagerForApplication {
     @stub [0] CheckAvailability();
@@ -166,14 +166,14 @@ interface nn::account::baas::IAdministrator {
 }
 
 # an operation that needs the network, done at once: its Result is the object's (u[0]), the way nifm fails here
-# without GRID0+
+# without LinkSol
 interface nn::account::detail::IAsyncContext {
     [0] GetSystemEvent() -> handle<copy, event> event;
     @stub [1] Cancel();
     [2] HasDone() -> b8 done;
     [3] GetResult();
 }
-# 6.0.0+: the online play subscription, a member's with GRID0+
+# 6.0.0+: the online play subscription, a member's with LinkSol
 interface nn::account::detail::IAsyncNetworkServiceLicenseKindContext {
     [0] GetSystemEvent() -> handle<copy, event> event;
     @stub [1] Cancel();

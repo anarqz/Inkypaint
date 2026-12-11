@@ -164,7 +164,7 @@ a machine, a log or a decision. Dated 2026-11-08, after v0.2.2.
 - **[you]** Lizzy's silent crash after the title screen: needs the Windows Event Viewer entry (faulting module) and her
   `scarletnx-error.log`. An Intel Arc A750 driver problem is the first guess.
 - **[me]** Floor ink did not work once, then worked. Add a log line for the ink render targets and watch for a repeat.
-- **[you]** Iran connectivity to GRID0+: needs the failing step from a log.
+- **[you]** Iran connectivity to LinkSol: needs the failing step from a log.
 
 ## Splatoon 3
 
@@ -183,7 +183,7 @@ a machine, a log or a decision. Dated 2026-11-08, after v0.2.2.
   in-place publish takes the old path.
 - **[me]** 15 ctest tests still fail on main, none from the v0.2.2 changes. Fixed since: `gnu_extensions` and
   `draw_state_groups` (the point size register had no group, a real stale state bug). Left: `claude_ste100` (`CLAUDE.md`
-  wording), `grid0_service` (presence JSON), `docs_check` (indexes, a missing `3DS.md`), `llvm_tuning`, `hle_flat`,
+  wording), `linksol_service` (presence JSON), `docs_check` (indexes, a missing `3DS.md`), `llvm_tuning`, `hle_flat`,
   `runtime_architecture` (undeclared `getenv` options in the Ampere and render dump code), `gui_settings` (the "Unit
   cache limit" key), `gui_sdl_events`, the two `shader_direct` tests (subnormal flush on R64) and five
   `vulkan_headless` tests (a 60 s timeout on this PC). Most come from the Raiders reconstruction (36855c18). Fix them

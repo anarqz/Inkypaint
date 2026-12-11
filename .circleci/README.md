@@ -7,7 +7,7 @@ CircleCI’s macOS 26 image and packages the app with `ditto` as GitHub Actions 
 
 ## Connect the mirror
 
-Use a GitHub App pipeline with `GRID0-net/Inkypaint` as both the configuration
+Use a GitHub App pipeline with `LinkSol-Network/Inkypaint` as both the configuration
 and checkout repository. Set the config path to `.circleci/config.yml`. Add
 one trigger for **Tag pushes** from that repository. The job filters accept
 `v*` tags and exclude branches. Wait for the Forgejo mirror to catch up
@@ -18,7 +18,7 @@ Add these variables under CircleCI Project Settings → Environment Variables.
 | Variable | Value |
 | --- | --- |
 | `FORGEJO_URL` | `https://git.doughston.dev` |
-| `FORGEJO_OWNER` | `GRID0-net` |
+| `FORGEJO_OWNER` | `LinkSol-Network` |
 | `FORGEJO_REPO` | `Inkypaint` |
 | `FORGEJO_TOKEN` | Forgejo token scoped to `write:repository` for Inkypaint |
 

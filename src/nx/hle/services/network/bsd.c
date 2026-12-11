@@ -714,10 +714,10 @@ static int nn_socket_sf_IClient_Accept(SvcObj* self, i32 fd, IpcBuf addr, i32* r
     r = fd_add(b, n, d.flags & (BSD_O_NONBLOCK | BSD_O_NONBLOCK_NX), 0);
     return reply_len(r, r < 0 ? 0 : addr_out(&peer, addr.addr, addr.size), ret, bsd_errno, addrlen);
 }
-/* Batch handlers adapted from GRID0-Citrosis: Copyright 2025 citron Emulator Project, GPL-2.0-or-later. */
+/* Batch handlers adapted from LinkSol-Citrosis: Copyright 2025 citron Emulator Project, GPL-2.0-or-later. */
 /* Horizon serializes mmsghdrs in the B buffer: one header byte, then name length/name, iov count,
    (u64 length/data) per iov, control length/control, flags and transferred length. Adapted from
-   GRID0-Citrosis's sockets/bsd.cpp (Eden/yuzu copyrights above). Validate the entire batch before I/O. */
+   LinkSol-Citrosis's sockets/bsd.cpp (Eden/yuzu copyrights above). Validate the entire batch before I/O. */
 typedef struct {
     size_t name, name_size, iovs, count, capacity, flags, length;
 } BsdMessage;

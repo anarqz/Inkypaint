@@ -2,7 +2,7 @@
 // Copyright 2026 the inkypaint contributors
 // The inkypaint launcher for Windows and Linux: Qt 6 Quick, the same panes as the Mac's SwiftUI one
 // (src/launcher). It sets the game up from the player's own files with the bundled runtime, edits its settings, signs
-// in to GRID0+ and starts the game
+// in to LinkSol and starts the game
 #include "appmodel.h"
 #include "launchersettings.h"
 #include "presencemodel.h"

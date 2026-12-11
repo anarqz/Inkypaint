@@ -28,7 +28,7 @@ workflows:
         - forgejo
       vars:
         FORGEJO_URL: https://git.doughston.dev
-        FORGEJO_OWNER: GRID0-net
+        FORGEJO_OWNER: LinkSol-Network
         FORGEJO_REPO: Inkypaint
         INKY_PACKAGES: linux,windows
         INKY_JOBS: "4"
@@ -103,7 +103,7 @@ workflows:
         - forgejo
       vars:
         FORGEJO_URL: https://git.doughston.dev
-        FORGEJO_OWNER: GRID0-net
+        FORGEJO_OWNER: LinkSol-Network
         FORGEJO_REPO: Inkypaint
         INKY_PACKAGES: macos
         INKY_APPEND: "1"

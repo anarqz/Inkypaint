@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
-#include "grid0patches.h"
-#include "grid0.h"
+#include "linksolpatches.h"
+#include "linksol.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -14,45 +14,45 @@
 #include <QSettings>
 #include <memory>
 
-static const QString releases = "https://git.doughston.dev/api/v1/repos/GRID0-net/GRID0plus-cfw/releases?limit=30";
-static const QString downloads = "https://git.doughston.dev/GRID0-net/GRID0plus-cfw/releases/download/";
-static const QString prefix = "grid0plus-";
+static const QString releases = "https://git.doughston.dev/api/v1/repos/LinkSol-Network/LinkSol-cfw/releases?limit=30";
+static const QString downloads = "https://git.doughston.dev/LinkSol-Network/LinkSol-cfw/releases/download/";
+static const QString prefix = "linksolplus-";
 
 static QString modsFolder(const GamePaths& p) { return QDir(p.gameDir()).filePath(p.titleID + "_data/mods"); }
 static QString patchFile(const GamePaths& p, const QString& category) {
-    return QDir(modsFolder(p)).filePath(prefix + category + "/exefs/" + Grid0::gameBuild + ".ips");
+    return QDir(modsFolder(p)).filePath(prefix + category + "/exefs/" + LinkSol::gameBuild + ".ips");
 }
 static QString sha256(const QByteArray& data) {
     return QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
 }
 
-Grid0Patches::Grid0Patches(QObject* parent) : QObject(parent) {}
+LinkSolPatches::LinkSolPatches(QObject* parent) : QObject(parent) {}
 
-bool Grid0Patches::installed(const GamePaths& paths) {
+bool LinkSolPatches::installed(const GamePaths& paths) {
     for (const QString& m : QDir(modsFolder(paths)).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
         if (m.startsWith(prefix)) return true;
     return false;
 }
-bool Grid0Patches::compiledIn(const GamePaths& paths) {
+bool LinkSolPatches::compiledIn(const GamePaths& paths) {
     QFile stamp(QDir(paths.gameDir()).filePath(paths.titleID + ".abi"));
     return stamp.open(QIODevice::ReadOnly) && stamp.readAll().contains(" mods ");
 }
-bool Grid0Patches::needsRecompile(const GamePaths& paths) const {
-    return installed(paths) && (QSettings().value("grid0PatchesChanged").toBool() || !compiledIn(paths));
+bool LinkSolPatches::needsRecompile(const GamePaths& paths) const {
+    return installed(paths) && (QSettings().value("linksolPatchesChanged").toBool() || !compiledIn(paths));
 }
-void Grid0Patches::setChanged(bool on) {
-    QSettings().setValue("grid0PatchesChanged", on);
+void LinkSolPatches::setChanged(bool on) {
+    QSettings().setValue("linksolPatchesChanged", on);
     emit changed();
 }
-void Grid0Patches::recompiled() { setChanged(false); }
+void LinkSolPatches::recompiled() { setChanged(false); }
 
-void Grid0Patches::fail(const QString& why) {
+void LinkSolPatches::fail(const QString& why) {
     status_ = "failed";
     failure_ = why;
     emit changed();
 }
 
-void Grid0Patches::get(const QString& url, std::function<void(const QByteArray&, const QString&)> done) {
+void LinkSolPatches::get(const QString& url, std::function<void(const QByteArray&, const QString&)> done) {
     QNetworkRequest request{QUrl(url)};
     request.setHeader(QNetworkRequest::UserAgentHeader, "inkypaint");
     request.setTransferTimeout(30000);
@@ -72,13 +72,13 @@ struct Entry {
 };
 }
 
-void Grid0Patches::update(const GamePaths& paths) {
+void LinkSolPatches::update(const GamePaths& paths) {
     if (paths.raiders()) return fail(tr("This patch release supports Splatoon 3 only."));
     if (status_ == "checking") return;
     status_ = "checking";
     emit changed();
     get(releases, [this, paths](const QByteArray& data, const QString& error) {
-        if (!error.isEmpty()) return fail(tr("Couldn't reach GRID0+'s patches: %1").arg(error));
+        if (!error.isEmpty()) return fail(tr("Couldn't reach LinkSol's patches: %1").arg(error));
         int best = -1;
         QString tag;
         for (const QJsonValue& v : QJsonDocument::fromJson(data).array()) { // the highest patches-<serial>
@@ -88,9 +88,9 @@ void Grid0Patches::update(const GamePaths& paths) {
             int serial = t.mid(8).toInt(&ok);
             if (!r.value("draft").toBool() && t.startsWith("patches-") && ok && serial > best) best = serial, tag = t;
         }
-        if (tag.isEmpty()) return fail(tr("No GRID0+ patch release was found."));
+        if (tag.isEmpty()) return fail(tr("No LinkSol patch release was found."));
         get(downloads + tag + "/manifest.json", [this, paths, tag](const QByteArray& data, const QString& error) {
-            if (!error.isEmpty()) return fail(tr("Couldn't read the GRID0+ manifest: %1").arg(error));
+            if (!error.isEmpty()) return fail(tr("Couldn't read the LinkSol manifest: %1").arg(error));
             // the patches for emulators and this build; a malformed entry rejects the whole manifest
             static const QRegularExpression safe("^exefs_patches/([A-Za-z0-9_-][A-Za-z0-9_.-]*)/([A-Fa-f0-9]+)\\.ips$");
             static const QRegularExpression hex64("^[a-f0-9]{64}$");
@@ -102,10 +102,10 @@ void Grid0Patches::update(const GamePaths& paths) {
                         asset = p.value("asset").toString();
                 QRegularExpressionMatch m = safe.match(dest);
                 if (!m.hasMatch() || !hex64.match(sha).hasMatch() || asset != sha + ".ips")
-                    return fail(tr("The GRID0+ manifest has an entry inkypaint can't trust."));
-                if (m.captured(2).toUpper() == Grid0::gameBuild) entries->append({m.captured(1), sha, asset});
+                    return fail(tr("The LinkSol manifest has an entry inkypaint can't trust."));
+                if (m.captured(2).toUpper() == LinkSol::gameBuild) entries->append({m.captured(1), sha, asset});
             }
-            if (entries->isEmpty()) return fail(tr("The newest GRID0+ release has no patches for 12.0.1."));
+            if (entries->isEmpty()) return fail(tr("The newest LinkSol release has no patches for 12.0.1."));
             // what differs is downloaded first; nothing is written until every file has checked out
             auto downloaded = std::make_shared<QList<QPair<Entry, QByteArray>>>();
             auto next = std::make_shared<std::function<void(int)>>();
@@ -124,7 +124,7 @@ void Grid0Patches::update(const GamePaths& paths) {
                     for (const QString& m : QDir(modsFolder(paths)).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
                         if (m.startsWith(prefix) && !wanted.contains(m))
                             removed = QDir(QDir(modsFolder(paths)).filePath(m)).removeRecursively() || removed;
-                    if (!downloaded->isEmpty() || removed) QSettings().setValue("grid0PatchesChanged", true);
+                    if (!downloaded->isEmpty() || removed) QSettings().setValue("linksolPatchesChanged", true);
                     status_ = "current";
                     tag_ = tag;
                     emit changed();

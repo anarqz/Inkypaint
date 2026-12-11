@@ -13,7 +13,7 @@
 #include <QUrl>
 #include <algorithm>
 
-static const QString grid0Prefix = "grid0plus-"; // the Online page's
+static const QString linksolPrefix = "linksolplus-"; // the Online page's
 static const QString section = "Game";
 
 static const QString coxxFolder = "inkypaint-coxxs";
@@ -69,7 +69,7 @@ void ModsModel::refresh() {
         coxxPatches_ = coxxSections(readCatalog(QFileInfo::exists(active) ? active : catalog.filePath(coxxCatalog)).split('\n'));
     }
     for (const QString& name : ModFiles::list(dir)) {
-        if (name.startsWith(grid0Prefix) || name == coxxFolder) continue;
+        if (name.startsWith(linksolPrefix) || name == coxxFolder) continue;
         QString mod = QDir(dir).filePath(name);
         const QString issue = ModFiles::normalizeInstalled(mod);
         mods_.append(QVariantMap{{"name", name},
@@ -79,7 +79,7 @@ void ModsModel::refresh() {
                                  {"sdmc", ModFiles::hasSdmc(mod)},
                                  {"code", ModFiles::hasCode(mod)}});
     }
-    // the code the game was recompiled with, against the code mods played now (GRID0+'s included)
+    // the code the game was recompiled with, against the code mods played now (LinkSol's included)
     needsRecompile_ = paths_->isPrepared() &&
                       ModFiles::stamp(dir, off) != ModFiles::recorded(QDir(paths_->gameDir()).filePath(paths_->titleID + ".abi"));
     emit changed();

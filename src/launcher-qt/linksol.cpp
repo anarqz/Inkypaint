@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
-#include "grid0.h"
+#include "linksol.h"
 #include "game.h"
 #include <QCryptographicHash>
 #include <QCoreApplication>
@@ -26,7 +26,7 @@ static const char switchnetCA[] =
 #include "switchnet_ca.inc"
     ;
 
-bool Grid0::endpoint(const QString& server, QString* host, quint16* port) {
+bool LinkSol::endpoint(const QString& server, QString* host, quint16* port) {
     QStringList parts = server.trimmed().split(':');
     if (parts.isEmpty() || parts.size() > 2 || parts[0].isEmpty()) return false;
     *host = parts[0];
@@ -40,8 +40,8 @@ bool Grid0::endpoint(const QString& server, QString* host, quint16* port) {
     return true;
 }
 
-QJsonObject Grid0Response::json() const { return QJsonDocument::fromJson(body).object(); }
-QString Grid0Response::message() const {
+QJsonObject LinkSolResponse::json() const { return QJsonDocument::fromJson(body).object(); }
+QString LinkSolResponse::message() const {
     QJsonObject j = json();
     for (const char* k : {"message", "error", "detail", "title"})
         if (j.value(k).isString()) return j.value(k).toString();
@@ -49,7 +49,7 @@ QString Grid0Response::message() const {
 }
 
 /// The status line, the headers and the body (a chunked one put together)
-static bool parseResponse(const QByteArray& raw, Grid0Response* out) {
+static bool parseResponse(const QByteArray& raw, LinkSolResponse* out) {
     int split = raw.indexOf("\r\n\r\n");
     if (split < 0) return false;
     QList<QByteArray> lines = raw.left(split).split('\n');
@@ -84,9 +84,9 @@ static bool parseResponse(const QByteArray& raw, Grid0Response* out) {
     return true;
 }
 
-static void grid0Connect(const QString& address, quint16 port, const QString& tlsHost, bool publicAccount,
+static void linksolConnect(const QString& address, quint16 port, const QString& tlsHost, bool publicAccount,
                          const QString& method, const QString& path, const QMap<QByteArray, QByteArray>& headers,
-                         const QByteArray& body, std::function<void(const Grid0Response&, const QString&)> done) {
+                         const QByteArray& body, std::function<void(const LinkSolResponse&, const QString&)> done) {
     // OpenSSL's backend where Qt has it (the package ships it): the same checks on every system
     static const bool backend = [] {
         if (QSslSocket::availableBackends().contains("openssl")) QSslSocket::setActiveBackend("openssl");
@@ -115,11 +115,11 @@ static void grid0Connect(const QString& address, quint16 port, const QString& tl
     auto finish = [socket, received, finished, done](const QString& error) {
         if (*finished) return;
         *finished = true;
-        Grid0Response r;
+        LinkSolResponse r;
         if (!error.isEmpty()) {
-            done({}, QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't reach GRID0+: %1")).arg(error));
+            done({}, QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't reach LinkSol: %1")).arg(error));
         } else if (!parseResponse(*received, &r)) {
-            done({}, QCoreApplication::translate("Launcher", QT_TR_NOOP("GRID0+ sent an answer inkypaint doesn't understand.")));
+            done({}, QCoreApplication::translate("Launcher", QT_TR_NOOP("LinkSol sent an answer inkypaint doesn't understand.")));
         } else {
             done(r, QString());
         }
@@ -137,7 +137,7 @@ static void grid0Connect(const QString& address, quint16 port, const QString& tl
         finish(*sent ? QString() : QString("the connection closed before TLS was ready"));
     });
     QObject::connect(socket, &QSslSocket::sslErrors, socket, [socket, finish](const QList<QSslError>& errors) {
-        QString message = errors.isEmpty() ? QString("its certificate isn't GRID0+'s") : errors.first().errorString();
+        QString message = errors.isEmpty() ? QString("its certificate isn't LinkSol's") : errors.first().errorString();
         message += QString(" (TLS backend: %1)").arg(QSslSocket::activeBackend());
         const auto certificate = socket->peerCertificate();
         if (!certificate.isNull()) {
@@ -155,23 +155,23 @@ static void grid0Connect(const QString& address, quint16 port, const QString& tl
     socket->connectToHostEncrypted(address, port, tlsHost);
 }
 
-void grid0Request(const QString& server, const QString& host, const QString& method, const QString& path,
+void linksolRequest(const QString& server, const QString& host, const QString& method, const QString& path,
                   const QMap<QByteArray, QByteArray>& headers, const QByteArray& body,
-                  std::function<void(const Grid0Response&, const QString&)> done) {
+                  std::function<void(const LinkSolResponse&, const QString&)> done) {
     QString address;
     quint16 port = 0;
-    if (!Grid0::endpoint(server, &address, &port)) {
+    if (!LinkSol::endpoint(server, &address, &port)) {
         done({}, QCoreApplication::translate("Launcher", QT_TR_NOOP("\"%1\" isn't a server address. Use host or host:port.")).arg(server));
         return;
     }
     const bool publicAccount = port == 443 &&
-        (address.compare(Grid0::defaultServer, Qt::CaseInsensitive) == 0 || address == Grid0::legacyServer);
-    if (publicAccount) address = Grid0::defaultServer;
-    grid0Connect(address, port, publicAccount ? Grid0::defaultServer : host, publicAccount,
+        (address.compare(LinkSol::defaultServer, Qt::CaseInsensitive) == 0 || address == LinkSol::legacyServer);
+    if (publicAccount) address = LinkSol::defaultServer;
+    linksolConnect(address, port, publicAccount ? LinkSol::defaultServer : host, publicAccount,
                  method, path, headers, body, done);
 }
 
-QVariantMap grid0Player(const QJsonObject& j) {
+QVariantMap linksolPlayer(const QJsonObject& j) {
     QString login = j.value("login").toString(), nick = j.value("nickname").toString();
     QString state = j.value("state").toString(), app = j.value("appId").toString();
     QString activity = state == "PLAYING"
@@ -190,38 +190,38 @@ QVariantMap grid0Player(const QJsonObject& j) {
             {"activity", activity}};
 }
 
-Grid0Session::Grid0Session(const QString& server, const QString& username, const QString& password, QObject* parent)
+LinkSolSession::LinkSolSession(const QString& server, const QString& username, const QString& password, QObject* parent)
     : QObject(parent), server_(server), username_(username), password_(password) {}
 
-void Grid0Session::signIn(std::function<void(const QString&)> done) {
+void LinkSolSession::signIn(std::function<void(const QString&)> done) {
     QByteArray form = "username=" + QUrl::toPercentEncoding(username_) + "&password=" + QUrl::toPercentEncoding(password_);
-    grid0Request(server_, Grid0::accountHost, "POST", "/login",
+    linksolRequest(server_, LinkSol::accountHost, "POST", "/login",
                  {{"Content-Type", "application/x-www-form-urlencoded"}}, form,
-                 [self = QPointer<Grid0Session>(this), done](const Grid0Response& r, const QString& error) {
+                 [self = QPointer<LinkSolSession>(this), done](const LinkSolResponse& r, const QString& error) {
                      if (!self) return; // signed out meanwhile
                      if (!error.isEmpty()) return done(error);
-                     if (!r.ok()) return done(r.status == 401 ? Grid0Session::tr("Wrong user name or password.") : r.message());
+                     if (!r.ok()) return done(r.status == 401 ? LinkSolSession::tr("Wrong user name or password.") : r.message());
                      QString token = r.json().value("accessToken").toString();
-                     if (token.isEmpty()) return done(Grid0Session::tr("GRID0+ sent an answer inkypaint doesn't understand."));
+                     if (token.isEmpty()) return done(LinkSolSession::tr("LinkSol sent an answer inkypaint doesn't understand."));
                      self->access_ = token;
                      done(QString());
                  });
 }
 
-void Grid0Session::call(const QString& method, const QString& path, const QJsonObject* json, Done done) {
+void LinkSolSession::call(const QString& method, const QString& path, const QJsonObject* json, Done done) {
     QByteArray body = json ? QJsonDocument(*json).toJson(QJsonDocument::Compact) : QByteArray();
     attempt(method, path, body, json != nullptr, 0, done);
 }
 
-void Grid0Session::attempt(const QString& method, const QString& path, const QByteArray& body, bool hasBody, int n,
+void LinkSolSession::attempt(const QString& method, const QString& path, const QByteArray& body, bool hasBody, int n,
                            Done done) {
-    QPointer<Grid0Session> self(this);
+    QPointer<LinkSolSession> self(this);
     auto send = [self, method, path, body, hasBody, n, done] {
         if (!self) return;
         QMap<QByteArray, QByteArray> headers{{"Authorization", "Bearer " + self->access_.toUtf8()}};
         if (hasBody) headers.insert("Content-Type", "application/json");
-        grid0Request(self->server_, Grid0::accountHost, method, path, headers, body,
-                     [self, method, path, body, hasBody, n, done](const Grid0Response& r, const QString& error) {
+        linksolRequest(self->server_, LinkSol::accountHost, method, path, headers, body,
+                     [self, method, path, body, hasBody, n, done](const LinkSolResponse& r, const QString& error) {
                          if (!self) return;
                          if (error.isEmpty() && r.status == 401 && n == 0) // expired: sign in again, once
                              return self->attempt(method, path, body, hasBody, 1, done);
@@ -240,16 +240,16 @@ void Grid0Session::attempt(const QString& method, const QString& path, const QBy
 
 // ---- credentials
 static QString credentialsFile() {
-    return QDir(GamePaths::appData()).filePath(QStringLiteral("Credentials/grid0.json"));
+    return QDir(GamePaths::appData()).filePath(QStringLiteral("Credentials/linksol.json"));
 }
 
-bool Grid0Credentials::save(const QString& account, const QString& password, QString* error) {
+bool LinkSolCredentials::save(const QString& account, const QString& password, QString* error) {
     QString path = credentialsFile(), dir = QFileInfo(path).absolutePath();
     QDir().mkpath(dir);
     QByteArray secret = password.toUtf8();
 #ifdef Q_OS_WIN
     DATA_BLOB in{DWORD(secret.size()), reinterpret_cast<BYTE*>(secret.data())}, out{};
-    if (!CryptProtectData(&in, L"inkypaint GRID0+", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+    if (!CryptProtectData(&in, L"inkypaint LinkSol", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
         if (error) *error = QCoreApplication::translate("Launcher", QT_TR_NOOP("Couldn't protect the password with Windows' data protection."));
         return false;
     }
@@ -279,13 +279,13 @@ bool Grid0Credentials::save(const QString& account, const QString& password, QSt
     return true;
 }
 
-QString Grid0Credentials::savedAccount() {
+QString LinkSolCredentials::savedAccount() {
     QFile f(credentialsFile());
     if (f.size() > 65536 || !f.open(QIODevice::ReadOnly)) return QString();
     return QJsonDocument::fromJson(f.readAll()).object().value("account").toString();
 }
 
-QString Grid0Credentials::load(const QString& account) {
+QString LinkSolCredentials::load(const QString& account) {
     QFile f(credentialsFile());
     if (f.size() > 65536 || !f.open(QIODevice::ReadOnly)) return QString();
 #ifndef Q_OS_WIN
@@ -306,7 +306,7 @@ QString Grid0Credentials::load(const QString& account) {
     return QString::fromUtf8(secret);
 }
 
-void Grid0Credentials::remove(const QString& account) {
+void LinkSolCredentials::remove(const QString& account) {
     QFile f(credentialsFile());
     if (f.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(f.read(65536)).object().value("account") == account) {
         f.close();

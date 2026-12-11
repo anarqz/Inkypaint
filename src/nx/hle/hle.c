@@ -35,9 +35,9 @@ void hle_init(void) {
     pm_init(&g_host.bsd.client_lk);
     pm_init(&g_host.ldn.ldns_lk);
     pm_init(&g_host.ssl.init_lk);
-    pm_init(&g_hle.grid0.lk);
-    pm_init(&g_hle.grid0.sign_lk);
-    pm_init(&g_hle.grid0.bcat_lk);
+    pm_init(&g_hle.linksol.lk);
+    pm_init(&g_hle.linksol.sign_lk);
+    pm_init(&g_hle.linksol.bcat_lk);
     pm_init(&g_host.sm.lk);
     /* the kernel: the title until the module names its own, the first thread id, the handle table's empty free list,
        and the process and resource limit objects, which live as long as the program */

@@ -82,7 +82,7 @@ ENV_SYSTEM = {
     # for the game it starts (src/launcher-qt), and the test suite the last one for its programs (tests/CMakeLists.txt).
     # A player sets none of them, so none is an option
     'INKYPAINT_LAUNCHER',
-    'INKYPAINT_GRID0_STDIN',
+    'INKYPAINT_LINKSOL_STDIN',
     'INKYPAINT_EXPECT_TITLE',
     'INKYPAINT_ANY_TITLE',
     # the Vulkan loader's, which name its driver: a Mac's vulkan_driver=auto leaves the driver they name

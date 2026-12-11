@@ -6,7 +6,7 @@ the launcher's location, the title ID and the data directory. Keep the launcher 
 recreate the shortcut after moving it. Moving or removing the data directory also requires recreating it.
 
 The shortcut invokes Inkypaint's windowless runner, using the same runtime deployment, game settings, logging and
-GRID0+ credential handoff as Play. It stays alive until the game exits so Steam can track the running game and its
+LinkSol credential handoff as Play. It stays alive until the game exits so Steam can track the running game and its
 controller layout. It creates no launcher window, game chooser or updater, and never restores the launcher. Escape
 closes the game directly. Exit codes propagate to the parent. Configure online play and sign in in the normal
 launcher first; an online configuration without saved credentials fails instead of silently launching offline.

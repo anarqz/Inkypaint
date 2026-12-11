@@ -257,7 +257,7 @@ private struct SetupSteps: View {
             if model.setupStep == .downloadingPatches {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(L("Downloading GRID0+'s patches, so the game is prepared with them…")).font(.callout)
+                    Text(L("Downloading LinkSol's patches, so the game is prepared with them…")).font(.callout)
                 }
             }
             Text(L("About 30 minutes on an M2, and 13 GB of disk. The Mac stays usable meanwhile."))
@@ -518,7 +518,7 @@ private struct ReadyCard: View {
                             .disabled(!model.paths.isExtracted || model.setupStep != .idle)
                         if model.setupStep == .downloadingPatches {
                             ProgressView().controlSize(.small)
-                            Text(L("Downloading GRID0+'s patches…")).font(.callout).foregroundStyle(.secondary)
+                            Text(L("Downloading LinkSol's patches…")).font(.callout).foregroundStyle(.secondary)
                         }
                         Button(L("Use Another Data Folder…")) { choosingData = true }.buttonStyle(.glass)
                     }
@@ -557,9 +557,9 @@ private struct ReadyCard: View {
                     if let saveLocationError {
                         Text(saveLocationError).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
                     }
-                    Button(L("Send Logs to GRID0+ Support…")) { confirmSupportLogs = true }
+                    Button(L("Send Logs to LinkSol Support…")) { confirmSupportLogs = true }
                         .disabled(!model.online.isSignedIn || model.isPlaying || sendingSupportLogs)
-                        .confirmationDialog(L("Send logs to GRID0+ support?"), isPresented: $confirmSupportLogs) {
+                        .confirmationDialog(L("Send logs to LinkSol support?"), isPresented: $confirmSupportLogs) {
                             Button(L("Send Logs")) {
                                 sendingSupportLogs = true
                                 Task {
@@ -568,9 +568,9 @@ private struct ReadyCard: View {
                                 }
                             }
                         } message: {
-                            Text(L("Send the selected game's latest diagnostic logs with your GRID0+ username. Logs may include local paths and system information."))
+                            Text(L("Send the selected game's latest diagnostic logs with your LinkSol username. Logs may include local paths and system information."))
                         }
-                    if !model.online.isSignedIn { Text(L("Sign in to GRID0+ to send logs.")).font(.caption) }
+                    if !model.online.isSignedIn { Text(L("Sign in to LinkSol to send logs.")).font(.caption) }
                     if !supportLogResult.isEmpty { Text(supportLogResult).font(.caption) }
                 }
             }
@@ -587,7 +587,7 @@ private struct ReadyCard: View {
     }
 }
 
-/// Before a preparation with no GRID0+ account: online play's patches are compiled into the game, so signing in now
+/// Before a preparation with no LinkSol account: online play's patches are compiled into the game, so signing in now
 /// puts them in this preparation, where signing in afterwards meant preparing the game a second time
 private struct OnlineFirstSheet: View {
     @Environment(AppModel.self) private var model
@@ -595,7 +595,7 @@ private struct OnlineFirstSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(L("Play online?")).font(.title2.weight(.bold))
-            Text(L("Online play goes through GRID0+, which patches the game. Sign in now and the patches go into this preparation. Signing in later means preparing the game a second time."))
+            Text(L("Online play goes through LinkSol, which patches the game. Sign in now and the patches go into this preparation. Signing in later means preparing the game a second time."))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             SignInCard()

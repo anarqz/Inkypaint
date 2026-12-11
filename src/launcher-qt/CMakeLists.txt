@@ -15,7 +15,7 @@ qt_standard_project_setup(REQUIRES 6.5)
 
 qt_add_executable(inkypaint WIN32
     main.cpp launchersettings.cpp launchersettings.h game.cpp game.h inifile.cpp inifile.h gamesettings.cpp gamesettings.h preparer.cpp preparer.h
-    grid0.cpp grid0.h grid0patches.cpp grid0patches.h onlinemodel.cpp onlinemodel.h keynames.cpp keynames.h modfiles.cpp modfiles.h modsmodel.cpp modsmodel.h
+    linksol.cpp linksol.h linksolpatches.cpp linksolpatches.h onlinemodel.cpp onlinemodel.h keynames.cpp keynames.h modfiles.cpp modfiles.h modsmodel.cpp modsmodel.h
     appmodel.cpp appmodel.h discordipc.h discordpresence.cpp discordpresence.h presencescene.cpp presencescene.h
     presencemodel.cpp presencemodel.h updater.cpp updater.h translator.cpp translator.h)
 add_library(inkypaint-shortcuts STATIC ../launcher/Shortcuts/shortcuts.cpp)
@@ -71,7 +71,7 @@ target_link_libraries(inkypaint PRIVATE Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quic
 
 if(WIN32)
     target_sources(inkypaint PRIVATE inkypaint.rc)
-    target_link_libraries(inkypaint PRIVATE crypt32) # DPAPI, the GRID0+ password
+    target_link_libraries(inkypaint PRIVATE crypt32) # DPAPI, the LinkSol password
     target_compile_definitions(inkypaint PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 endif()
 install(TARGETS inkypaint RUNTIME DESTINATION .)
@@ -153,7 +153,7 @@ endif()
 if(BUILD_TESTING)
     add_executable(inkypaint-test-games EXCLUDE_FROM_ALL ../../tests/launcher_games.cpp
         appmodel.cpp appmodel.h game.cpp gamesettings.cpp gamesettings.h inifile.cpp keynames.cpp
-        preparer.cpp preparer.h grid0.cpp grid0.h grid0patches.cpp grid0patches.h
+        preparer.cpp preparer.h linksol.cpp linksol.h linksolpatches.cpp linksolpatches.h
         onlinemodel.cpp onlinemodel.h modsmodel.cpp modsmodel.h modfiles.cpp)
     target_include_directories(inkypaint-test-games PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(inkypaint-test-games PRIVATE Qt6::Gui Qt6::Network)
@@ -164,7 +164,7 @@ if(BUILD_TESTING)
     set_tests_properties(launcher_games PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     add_executable(inkypaint-test-direct EXCLUDE_FROM_ALL ../../tests/launcher_direct.cpp
         appmodel.cpp appmodel.h game.cpp gamesettings.cpp gamesettings.h inifile.cpp keynames.cpp
-        preparer.cpp preparer.h grid0.cpp grid0.h grid0patches.cpp grid0patches.h
+        preparer.cpp preparer.h linksol.cpp linksol.h linksolpatches.cpp linksolpatches.h
         onlinemodel.cpp onlinemodel.h modsmodel.cpp modsmodel.h modfiles.cpp)
     target_include_directories(inkypaint-test-direct PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(inkypaint-test-direct PRIVATE Qt6::Gui Qt6::Network)

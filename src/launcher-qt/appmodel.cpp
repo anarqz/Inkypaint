@@ -41,7 +41,7 @@ AppModel::AppModel(QObject* parent) : QObject(parent) {
         refresh();
         mods_.refresh(); // a recompile takes the code mods in
         if (preparer_.phase() == "done") {
-            if (Grid0Patches::compiledIn(paths_)) online_.patches()->recompiled();
+            if (LinkSolPatches::compiledIn(paths_)) online_.patches()->recompiled();
             if (setupOnline_ && online_.signedIn()) online_.setPlaysOnline(true);
         }
         setupOnline_ = false;
@@ -392,7 +392,7 @@ void AppModel::prepareWithPatches() {
     if (setupStep_ == "downloadingPatches" || preparer_.running() || !online_.signedIn()) return;
     setupOnline_ = true;
     setSetupStep("downloadingPatches");
-    Grid0Patches* patches = online_.patches();
+    LinkSolPatches* patches = online_.patches();
     auto finish = [this, patches] {
         if (patches->status() == "checking") return;
         disconnect(patchesWait_);
@@ -400,7 +400,7 @@ void AppModel::prepareWithPatches() {
         startPrepare();
     };
     disconnect(patchesWait_);
-    patchesWait_ = connect(patches, &Grid0Patches::changed, this, finish);
+    patchesWait_ = connect(patches, &LinkSolPatches::changed, this, finish);
     patches->update(paths_);
     finish(); // already finished (or already checking, which it waits for)
 }
@@ -519,20 +519,20 @@ void AppModel::play() {
         emit changed();
         return;
     }
-    if (settings_.raw("grid0") == "1") {
+    if (settings_.raw("linksol") == "1") {
         if (!online_.signedIn()) {
-            lastExit_ = tr("Sign in to GRID0+ in the launcher before playing online.");
+            lastExit_ = tr("Sign in to LinkSol in the launcher before playing online.");
             launchRecord(log, lastExit_);
             emit changed();
             return;
         }
         online_.setPlaysOnline(true);
     }
-    // online, the game signs in to GRID0+ itself: the password goes on its stdin, never on its command line or in the
+    // online, the game signs in to LinkSol itself: the password goes on its stdin, never on its command line or in the
     // game's settings
     QString password = online_.passwordForGame();
-    if (settings_.raw("grid0") == "1" && password.isNull()) {
-        lastExit_ = tr("Your GRID0+ credential is unavailable. Sign in again in the launcher.");
+    if (settings_.raw("linksol") == "1" && password.isNull()) {
+        lastExit_ = tr("Your LinkSol credential is unavailable. Sign in again in the launcher.");
         launchRecord(log, lastExit_);
         emit changed();
         return;

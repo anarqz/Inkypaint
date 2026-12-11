@@ -4,7 +4,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-// Online play on GRID0+: signing in, the patches the game needs for it, and the account's friends and requests
+// Online play on LinkSol: signing in, the patches the game needs for it, and the account's friends and requests
 PageScroll {
     id: page
     readonly property var online: app.online
@@ -24,8 +24,8 @@ PageScroll {
     Timer { interval: 30000; repeat: true; running: page.showing && online.signedIn; onTriggered: online.refresh() }
 
     Hero {
-        title: online.signedIn ? qsTr("Online on GRID0+") : qsTr("Play online")
-        subtitle: qsTr("Turf War, Salmon Run and your friends, on GRID0+, the community's servers. inkypaint talks to them with its own TLS: no console firmware needed.")
+        title: online.signedIn ? qsTr("Online on LinkSol") : qsTr("Play online")
+        subtitle: qsTr("Turf War, Salmon Run and your friends, on LinkSol, the community's servers. inkypaint talks to them with its own TLS: no console firmware needed.")
         glyph: "◉"
         ink: Theme.magenta
         angle: 16
@@ -91,7 +91,7 @@ PageScroll {
                     Layout.fillWidth: true
                     spacing: 2
                     InkText { text: qsTr("Play online"); kind: "headline" }
-                    InkText { text: qsTr("The game signs in to GRID0+ as you when it starts. Off, it plays offline."); kind: "caption"; Layout.fillWidth: true }
+                    InkText { text: qsTr("The game signs in to LinkSol as you when it starts. Off, it plays offline."); kind: "caption"; Layout.fillWidth: true }
                 }
                 InkSwitch { checked: online.playsOnline; enabled: !app.playing; onToggled: online.setPlaysOnline(checked) }
                 InkButton { text: qsTr("Sign Out"); destructive: true; enabled: !app.playing; onClicked: online.signOut() }
@@ -100,7 +100,7 @@ PageScroll {
         }
     }
 
-    // ---- a GRID0+ dev server on this computer, for testing fests and saves
+    // ---- a LinkSol dev server on this computer, for testing fests and saves
     GlassCard {
         Layout.fillWidth: true
         ColumnLayout {
@@ -114,7 +114,7 @@ PageScroll {
                     spacing: 2
                     InkText { text: qsTr("Dev server"); kind: "headline" }
                     InkText {
-                        text: qsTr("Plays on a GRID0+ dev server on this computer (scripts/dev-server.sh in switchnet), not on GRID0+. The game gets an account of this computer's own there, made when it first signs in, and the dev server's saves start maxed out. The dev server's cloud save replaces the game's while it plays there.")
+                        text: qsTr("Plays on a LinkSol dev server on this computer (scripts/dev-server.sh in switchnet), not on LinkSol. The game gets an account of this computer's own there, made when it first signs in, and the dev server's saves start maxed out. The dev server's cloud save replaces the game's while it plays there.")
                         kind: "caption"; Layout.fillWidth: true
                     }
                 }
@@ -136,7 +136,7 @@ PageScroll {
         }
     }
 
-    // ---- the patches GRID0+ needs in the game's code, and the recompile that puts them there
+    // ---- the patches LinkSol needs in the game's code, and the recompile that puts them there
     GlassCard {
         id: patchCard
         visible: online.signedIn && app.prepared
@@ -160,8 +160,8 @@ PageScroll {
                     kind: "secondary"
                     Layout.fillWidth: true
                     text: app.preparer.running ? qsTr("Recompiling with the patches…")
-                        : patches.status === "unknown" ? qsTr("GRID0+ patches the game's online client. Checking for them…")
-                        : patches.status === "checking" ? qsTr("Checking GRID0+'s newest patches…")
+                        : patches.status === "unknown" ? qsTr("LinkSol patches the game's online client. Checking for them…")
+                        : patches.status === "checking" ? qsTr("Checking LinkSol's newest patches…")
                         : patches.status === "failed" ? patches.failure
                         : patchCard.recompile ? qsTr("Downloaded (%1). The game needs a recompile to use them. Only the code is redone, about as long as the first time.").arg(patches.tag)
                         : qsTr("Up to date (%1), and compiled into the game.").arg(patches.tag)

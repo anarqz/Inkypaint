@@ -1254,49 +1254,49 @@ setting Eden room
     set options_room_set
     help The Eden room ldn=room joins: host or host:port (port 24872 without one). The nickname there is the user's,
     help and a room's password is room_password in users/online.ini
-setting GRID0+
-    key grid0
+setting LinkSol
+    key linksol
     int 0 1
     default 0
     startup
     words Off|On
-    help 1 = online play on GRID0+ (inkypaint): the console's server names resolve to grid0_server, the game's TLS trusts its CA,
-    help and the account and friend services sign in as grid0_user. Needs network=1, and the password: the
-    help launcher's, or grid0_password in users/online.ini
-setting GRID0+ server
-    key grid0_server
+    help 1 = online play on LinkSol (inkypaint): the console's server names resolve to linksol_server, the game's TLS trusts its CA,
+    help and the account and friend services sign in as linksol_user. Needs network=1, and the password: the
+    help launcher's, or linksol_password in users/online.ini
+setting LinkSol server
+    key linksol_server
     text 256
     default "login.doughston.dev"
     startup
-    help The GRID0+ server: host or host:port (443 without one)
-setting GRID0+ NAT address
-    key grid0_nat
+    help The LinkSol server: host or host:port (443 without one)
+setting LinkSol NAT address
+    key linksol_nat
     text 64
     default ""
     startup
-    help The second address Pia's NAT check reaches (nncs2). Empty: GRID0+'s second address (145.241.167.178) with the
+    help The second address Pia's NAT check reaches (nncs2). Empty: LinkSol's second address (145.241.167.178) with the
     help default server, the server's own with another
-setting GRID0+ user
-    key grid0_user
+setting LinkSol user
+    key linksol_user
     text 128
     default ""
     startup
-    help The GRID0+ account's user name, the one the GRID0+ Discord bot's /register gave
-setting GRID0+ dev server
-    key grid0_dev
+    help The LinkSol account's user name, the one the LinkSol Discord bot's /register gave
+setting LinkSol dev server
+    key linksol_dev
     int 0 1
     default 0
     startup
     words Off|On
-    help 1 = GRID0+ is a dev server (switchnet's scripts/dev-server.sh), not GRID0+ itself: the game signs in with an
-    help account of this machine's own, which the dev server makes the first time (users/grid0-dev.ini holds it), and
-    help trusts grid0_ca_file instead of the SwitchNet Local CA. grid0_server is 127.0.0.1 unless set
-setting GRID0+ dev server CA
-    key grid0_ca_file
+    help 1 = LinkSol is a dev server (switchnet's scripts/dev-server.sh), not LinkSol itself: the game signs in with an
+    help account of this machine's own, which the dev server makes the first time (users/linksol-dev.ini holds it), and
+    help trusts linksol_ca_file instead of the SwitchNet Local CA. linksol_server is 127.0.0.1 unless set
+setting LinkSol dev server CA
+    key linksol_ca_file
     text 1024
     default ""
     startup
-    help With grid0_dev=1: the dev server's CA certificate, a PEM file (scripts/dev-server.sh env names it)
+    help With linksol_dev=1: the dev server's CA certificate, a PEM file (scripts/dev-server.sh env names it)
 
 table g_user_ini
 setting Offline player name
@@ -1304,7 +1304,7 @@ setting Offline player name
     text 128
     default ""
     startup
-    help Overrides the selected local profile nickname when GRID0+ is off. Empty uses the profile nickname
+    help Overrides the selected local profile nickname when LinkSol is off. Empty uses the profile nickname
 setting User uid
     key user_uid
     text 33

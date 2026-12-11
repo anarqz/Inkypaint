@@ -146,7 +146,7 @@ WANT = [
 ]
 CLEAN = {
     'docs/attribution.md': b"Splatoon belongs to Nintendo. inkypaint isn't affiliated with or endorsed by Nintendo.\n"
-    b"GRID0+ uses its own servers, not Nintendo's.\n",
+    b"LinkSol uses its own servers, not Nintendo's.\n",
     'src/pad.c': b'case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: /* FontNintendoExtended, NintendoSDK */\n',
     'src/hosts.inc': b'BLOCKED_HOST("nintendo.net") /* srv.nintendo.net, nintendo-europe.com, nintendowifi.net */\n',
     'docs/a.md': b'`source/board/nintendo/nx/kern.cpp` and https://www.nintendo.com/\n',

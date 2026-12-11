@@ -6,7 +6,7 @@ the easiest way is the launcher! open **Game Files**, select your base NSP, 12.0
 the game. once that's done, press **Play**. you only need another recompile when something changes the generated
 code, like a code mod or an incompatible runtime update.
 
-for multiplayer, see [LAN and GRID0+](NETWORKING.md). if you're using the runtime directly, the commands below
+for multiplayer, see [LAN and LinkSol](NETWORKING.md). if you're using the runtime directly, the commands below
 cover that. they're inherited from ScarletNX, so generic game and NRO examples don't expand inkypaint's supported
 games beyond Splatoon 3 12.0.1.
 

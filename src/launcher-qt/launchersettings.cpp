@@ -5,7 +5,7 @@
 #include <QCoreApplication>
 
 void initializeLauncherIdentity() {
-    QCoreApplication::setOrganizationName("GRID0");
+    QCoreApplication::setOrganizationName("LinkSol");
     QCoreApplication::setApplicationName("inkypaint");
 }
 

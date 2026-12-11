@@ -4,7 +4,7 @@
    errors.h, clocks/standard_steady_clock_core.cpp, src/core/hle/service/glue/time/manager.cpp):
    SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
    SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project (GPL-2.0-or-later) */
-/* ntc task behavior adapted from GRID0-Citrosis's core/hle/service/nim/nim.cpp:
+/* ntc task behavior adapted from LinkSol-Citrosis's core/hle/service/nim/nim.cpp:
    Copyright 2026 Eden Emulator Project (GPL-3.0-or-later)
    Copyright 2018 yuzu Emulator Project (GPL-2.0-or-later). */
 /* time:u, time:a and time:s: the steady clock (the host's monotonic time), the system clocks (the host's time, the

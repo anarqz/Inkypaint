@@ -40,7 +40,7 @@ stalls; final FPS comparisons should disable profiling and avoid concurrent buil
 
 ## Native Metal assessment
 
-The supplied GRID0-Citrosis checkout contains OpenGL, Vulkan and null renderers. Its macOS Vulkan surface uses
+The supplied LinkSol-Citrosis checkout contains OpenGL, Vulkan and null renderers. Its macOS Vulkan surface uses
 `VK_EXT_metal_surface`, with MoltenVK-specific device handling. Linking the Metal framework does not make it a
 native Metal renderer. No native Metal renderer was found to transplant.
 

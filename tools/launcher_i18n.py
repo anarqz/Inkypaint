@@ -58,7 +58,7 @@ CATALOGS = {
 }
 
 # Names that stay as they are in each language
-KEEP = ["inkypaint", "Inkypaint", "GRID0+", "GRID0", "Splatoon 3", "Splatoon", "Salmon Run", "Nintendo Switch Online",
+KEEP = ["inkypaint", "Inkypaint", "LinkSol", "LinkSol", "Splatoon 3", "Splatoon", "Salmon Run", "Nintendo Switch Online",
         "Nintendo", "Switch", "Discord", "DeepL", "Vulkan", "MoltenVK", "KosmicKrisp", "Metal", "Mesa", "LunarG",
         "Homebrew", "Raiders", "Tailscale", "WireGuard", "Liquid Glass", "macOS", "Windows", "Linux", "GitHub",
         "Forgejo", "SDL", "LLVM", "BCAT", "NSP", "XCI", "NCA", "RomFS", "ExeFS", "prod.keys", "title.keys", "F11",

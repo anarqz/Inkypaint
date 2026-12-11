@@ -6,17 +6,17 @@ import Security
 import Darwin
 import LocalAuthentication
 
-/// GRID0+, the community's replacement for the console's servers. The launcher signs in there and manages the
-/// account's friends; the game does the same through the runtime (src/nx/hle/services/network/grid0.c), with the
+/// LinkSol, the community's replacement for the console's servers. The launcher signs in there and manages the
+/// account's friends; the game does the same through the runtime (src/nx/hle/services/network/linksol.c), with the
 /// password the launcher hands it when it starts.
 ///
 /// Default account requests use public HTTPS. Custom servers use the console hostname and SwitchNet Local CA.
-enum Grid0 {
+enum LinkSol {
     static let defaultServer = "login.doughston.dev"
     static let legacyServer = "89.168.58.206"
     /// The host a console signs in on: the sign-in and the emulator API are served there
     static let accountHost = "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"
-    /// The executable of 12.0.1, whose patches GRID0+ publishes (its build ID)
+    /// The executable of 12.0.1, whose patches LinkSol publishes (its build ID)
     static let gameBuild = "90550D9101B015325E1A1C2D4195ADB462422D52"
 
     /// The SwitchNet Local CA's certificate: public, it grants nothing on its own
@@ -100,7 +100,7 @@ enum Grid0 {
     }
 }
 
-struct Grid0Response: Sendable {
+struct LinkSolResponse: Sendable {
     let status: Int
     let body: Data
 
@@ -114,7 +114,7 @@ struct Grid0Response: Sendable {
     }
 }
 
-enum Grid0Error: LocalizedError {
+enum LinkSolError: LocalizedError {
     case badServer(String)
     case unreachable(String)
     case refused(String)
@@ -123,24 +123,24 @@ enum Grid0Error: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .badServer(let s): L("\"%1\" isn't a server address. Use host or host:port.", s)
-        case .unreachable(let why): L("Couldn't reach GRID0+: %1", why)
+        case .unreachable(let why): L("Couldn't reach LinkSol: %1", why)
         case .refused(let why): why
-        case .badAnswer: L("GRID0+ sent an answer inkypaint doesn't understand.")
+        case .badAnswer: L("LinkSol sent an answer inkypaint doesn't understand.")
         }
     }
 }
 
 /// One HTTP/1.1 request on a connection of its own (Connection: close), over the Mac's TLS
-enum Grid0HTTP {
+enum LinkSolHTTP {
     static func request(server: String, host: String, method: String, path: String,
-                        headers: [String: String] = [:], body: Data? = nil) async throws -> Grid0Response {
-        guard let end = Grid0.endpoint(server), let port = NWEndpoint.Port(rawValue: end.port) else {
-            throw Grid0Error.badServer(server)
+                        headers: [String: String] = [:], body: Data? = nil) async throws -> LinkSolResponse {
+        guard let end = LinkSol.endpoint(server), let port = NWEndpoint.Port(rawValue: end.port) else {
+            throw LinkSolError.badServer(server)
         }
         let publicAccount = end.port == 443 &&
-            (end.host.lowercased() == Grid0.defaultServer || end.host == Grid0.legacyServer)
-        let tlsHost = publicAccount ? Grid0.defaultServer : host
-        let address = publicAccount ? Grid0.defaultServer : end.host
+            (end.host.lowercased() == LinkSol.defaultServer || end.host == LinkSol.legacyServer)
+        let tlsHost = publicAccount ? LinkSol.defaultServer : host
+        let address = publicAccount ? LinkSol.defaultServer : end.host
         var head = "\(method) \(path) HTTP/1.1\r\nHost: \(tlsHost)\r\nUser-Agent: inkypaint\r\n"
             + "Accept: application/json\r\nConnection: close\r\nContent-Length: \(body?.count ?? 0)\r\n"
         for (k, v) in headers { head += "\(k): \(v)\r\n" }
@@ -159,7 +159,7 @@ enum Grid0HTTP {
                 complete(SecTrustSetPolicies(trust, policy) == errSecSuccess &&
                          SecTrustEvaluateWithError(trust, nil))
             } else {
-                complete(Grid0.verify(trust, host: tlsHost))
+                complete(LinkSol.verify(trust, host: tlsHost))
             }
         }, .global(qos: .userInitiated))
         let connection = NWConnection(host: NWEndpoint.Host(address), port: port, using: NWParameters(tls: tls))
@@ -168,12 +168,12 @@ enum Grid0HTTP {
     }
 
     /// The status line, the headers and the body (a chunked one put together)
-    static func parse(_ raw: Data) throws -> Grid0Response {
+    static func parse(_ raw: Data) throws -> LinkSolResponse {
         guard let split = raw.range(of: Data("\r\n\r\n".utf8)),
-              let head = String(data: raw[..<split.lowerBound], encoding: .utf8) else { throw Grid0Error.badAnswer }
+              let head = String(data: raw[..<split.lowerBound], encoding: .utf8) else { throw LinkSolError.badAnswer }
         let lines = head.components(separatedBy: "\r\n")
         let status = lines.first?.split(separator: " ").dropFirst().first.flatMap { Int($0) }
-        guard let status else { throw Grid0Error.badAnswer }
+        guard let status else { throw LinkSolError.badAnswer }
         var body = Data(raw[split.upperBound...])
         let chunked = lines.dropFirst().contains {
             $0.lowercased().hasPrefix("transfer-encoding:") && $0.lowercased().contains("chunked")
@@ -193,7 +193,7 @@ enum Grid0HTTP {
                     .flatMap({ Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) }), length < body.count {
             body = body.prefix(length)
         }
-        return Grid0Response(status: status, body: body)
+        return LinkSolResponse(status: status, body: body)
     }
 }
 
@@ -201,7 +201,7 @@ enum Grid0HTTP {
 private final class Exchange: @unchecked Sendable {
     let connection: NWConnection
     let request: Data
-    private let queue = DispatchQueue(label: "inkypaint.grid0")
+    private let queue = DispatchQueue(label: "inkypaint.linksol")
     private var received = Data()
     private var continuation: CheckedContinuation<Data, Error>?
 
@@ -217,14 +217,14 @@ private final class Exchange: @unchecked Sendable {
                 self.connection.stateUpdateHandler = { [self] state in
                     switch state {
                     case .ready: send()
-                    case .failed(let error): finish(.failure(Grid0Error.unreachable(error.localizedDescription)))
-                    case .waiting(let error): finish(.failure(Grid0Error.unreachable(error.localizedDescription)))
+                    case .failed(let error): finish(.failure(LinkSolError.unreachable(error.localizedDescription)))
+                    case .waiting(let error): finish(.failure(LinkSolError.unreachable(error.localizedDescription)))
                     default: break
                     }
                 }
                 self.connection.start(queue: self.queue)
                 self.queue.asyncAfter(deadline: .now() + 15) { [self] in
-                    finish(.failure(Grid0Error.unreachable(L("the server didn't answer in time"))))
+                    finish(.failure(LinkSolError.unreachable(L("the server didn't answer in time"))))
                 }
             }
         }
@@ -232,7 +232,7 @@ private final class Exchange: @unchecked Sendable {
 
     private func send() {
         connection.send(content: request, completion: .contentProcessed { [self] error in
-            if let error { finish(.failure(Grid0Error.unreachable(error.localizedDescription))) } else { receive() }
+            if let error { finish(.failure(LinkSolError.unreachable(error.localizedDescription))) } else { receive() }
         })
     }
 
@@ -240,7 +240,7 @@ private final class Exchange: @unchecked Sendable {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 16) { [self] data, _, done, error in
             if let data { received.append(data) }
             if done || error != nil {
-                finish(received.isEmpty ? .failure(Grid0Error.unreachable(error?.localizedDescription
+                finish(received.isEmpty ? .failure(LinkSolError.unreachable(error?.localizedDescription
                                                                             ?? L("the server closed the connection")))
                                         : .success(received))
             } else {
@@ -257,8 +257,8 @@ private final class Exchange: @unchecked Sendable {
     }
 }
 
-/// A GRID0+ player: the account signed in, a friend, or the other side of a request
-struct Grid0Player: Identifiable, Hashable, Sendable {
+/// A LinkSol player: the account signed in, a friend, or the other side of a request
+struct LinkSolPlayer: Identifiable, Hashable, Sendable {
     var id: String // the network service account id, hex
     var nickname: String
     var login: String
@@ -291,13 +291,13 @@ struct Grid0Player: Identifiable, Hashable, Sendable {
     }
 }
 
-struct Grid0FriendRequest: Identifiable, Hashable, Sendable {
+struct LinkSolFriendRequest: Identifiable, Hashable, Sendable {
     var id: String
-    var other: Grid0Player
+    var other: LinkSolPlayer
 }
 
 /// The account's session: its sign-in and the emulator API (/emulator/v1/...) with the access token it gave
-actor Grid0Session {
+actor LinkSolSession {
     let server: String
     let username: String
     private let password: String
@@ -317,16 +317,16 @@ actor Grid0Session {
             return s.addingPercentEncoding(withAllowedCharacters: allowed) ?? s
         }
         let form = "username=\(escaped(username))&password=\(escaped(password))"
-        let r = try await Grid0HTTP.request(server: server, host: Grid0.accountHost, method: "POST", path: "/login",
+        let r = try await LinkSolHTTP.request(server: server, host: LinkSol.accountHost, method: "POST", path: "/login",
                                             headers: ["Content-Type": "application/x-www-form-urlencoded"],
                                             body: Data(form.utf8))
-        guard r.ok else { throw Grid0Error.refused(r.status == 401 ? L("Wrong user name or password.") : r.message) }
-        guard let token = r.json?["accessToken"] as? String, !token.isEmpty else { throw Grid0Error.badAnswer }
+        guard r.ok else { throw LinkSolError.refused(r.status == 401 ? L("Wrong user name or password.") : r.message) }
+        guard let token = r.json?["accessToken"] as? String, !token.isEmpty else { throw LinkSolError.badAnswer }
         access = token
     }
 
     /// A request to the API, signing in first, and again once when the token has expired
-    func call(_ method: String, _ path: String, json: [String: Any]? = nil) async throws -> Grid0Response {
+    func call(_ method: String, _ path: String, json: [String: Any]? = nil) async throws -> LinkSolResponse {
         for attempt in 0..<2 {
             if access == nil || attempt == 1 { try await signIn() }
             var headers = ["Authorization": "Bearer \(access ?? "")"]
@@ -335,32 +335,32 @@ actor Grid0Session {
                 headers["Content-Type"] = "application/json"
                 body = try JSONSerialization.data(withJSONObject: json)
             }
-            let r = try await Grid0HTTP.request(server: server, host: Grid0.accountHost, method: method, path: path,
+            let r = try await LinkSolHTTP.request(server: server, host: LinkSol.accountHost, method: method, path: path,
                                                 headers: headers, body: body)
             if r.status != 401 || attempt == 1 { return r }
         }
-        throw Grid0Error.badAnswer
+        throw LinkSolError.badAnswer
     }
 
-    func me() async throws -> Grid0Player {
+    func me() async throws -> LinkSolPlayer {
         let r = try await call("GET", "/emulator/v1/me")
-        guard r.ok, let j = r.json else { throw Grid0Error.refused(r.message) }
-        return Grid0Player(json: j)
+        guard r.ok, let j = r.json else { throw LinkSolError.refused(r.message) }
+        return LinkSolPlayer(json: j)
     }
 
-    func friends() async throws -> [Grid0Player] {
+    func friends() async throws -> [LinkSolPlayer] {
         let r = try await call("GET", "/emulator/v1/friends")
-        guard r.ok, let list = r.json?["friends"] as? [[String: Any]] else { throw Grid0Error.refused(r.message) }
-        return list.map(Grid0Player.init(json:)).filter { !$0.id.isEmpty }
+        guard r.ok, let list = r.json?["friends"] as? [[String: Any]] else { throw LinkSolError.refused(r.message) }
+        return list.map(LinkSolPlayer.init(json:)).filter { !$0.id.isEmpty }
     }
 
-    func requests() async throws -> (incoming: [Grid0FriendRequest], outgoing: [Grid0FriendRequest]) {
+    func requests() async throws -> (incoming: [LinkSolFriendRequest], outgoing: [LinkSolFriendRequest]) {
         let r = try await call("GET", "/emulator/v1/friend-requests")
-        guard r.ok, let j = r.json else { throw Grid0Error.refused(r.message) }
-        func read(_ key: String) -> [Grid0FriendRequest] {
+        guard r.ok, let j = r.json else { throw LinkSolError.refused(r.message) }
+        func read(_ key: String) -> [LinkSolFriendRequest] {
             (j[key] as? [[String: Any]] ?? []).compactMap { e in
                 guard let id = e["id"] as? String else { return nil }
-                return Grid0FriendRequest(id: id, other: Grid0Player(json: e["other"] as? [String: Any] ?? [:]))
+                return LinkSolFriendRequest(id: id, other: LinkSolPlayer(json: e["other"] as? [String: Any] ?? [:]))
             }
         }
         return (read("incoming"), read("outgoing"))
@@ -368,26 +368,26 @@ actor Grid0Session {
 
     func sendRequest(friendCode: String) async throws {
         let r = try await call("POST", "/emulator/v1/friend-requests", json: ["friendCode": friendCode])
-        guard r.ok else { throw Grid0Error.refused(r.message) }
+        guard r.ok else { throw LinkSolError.refused(r.message) }
     }
 
     /// action is accept, deny or cancel
     func settle(_ request: String, _ action: String) async throws {
         let r = try await call("POST", "/emulator/v1/friend-requests/\(request)/\(action)", json: [:])
-        guard r.ok else { throw Grid0Error.refused(r.message) }
+        guard r.ok else { throw LinkSolError.refused(r.message) }
     }
 
     func remove(friend: String) async throws {
         let r = try await call("DELETE", "/emulator/v1/friends/\(friend)")
-        guard r.ok else { throw Grid0Error.refused(r.message) }
+        guard r.ok else { throw LinkSolError.refused(r.message) }
     }
 }
 
 /// Owner-only local credentials: ad-hoc launcher rebuilds must never request login-Keychain authentication.
-enum Grid0Credentials {
-    private static let migrated = "grid0LocalCredentialsEnabled"
+enum LinkSolCredentials {
+    private static let migrated = "linksolLocalCredentialsEnabled"
     private static var directory: URL { GamePaths.appSupport.appendingPathComponent("Credentials", isDirectory: true) }
-    private static var file: URL { directory.appendingPathComponent("grid0.json") }
+    private static var file: URL { directory.appendingPathComponent("linksol.json") }
 
     static func save(_ password: String, account: String) throws {
         let fm = FileManager.default
@@ -395,19 +395,19 @@ enum Grid0Credentials {
         var st = stat()
         guard lstat(directory.path, &st) == 0, st.st_uid == getuid(),
               st.st_mode & S_IFMT == S_IFDIR, chmod(directory.path, 0o700) == 0 else {
-            throw Grid0Error.refused(L("Couldn't secure the local credentials directory."))
+            throw LinkSolError.refused(L("Couldn't secure the local credentials directory."))
         }
         let data = try JSONSerialization.data(withJSONObject: ["account": account, "password": password])
         let temporary = directory.appendingPathComponent(UUID().uuidString)
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw Grid0Error.refused(L("Couldn't create the local credentials file.")) }
+        guard fd >= 0 else { throw LinkSolError.refused(L("Couldn't create the local credentials file.")) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         do {
             try handle.write(contentsOf: data)
             try handle.synchronize()
             try handle.close()
             guard rename(temporary.path, file.path) == 0 else {
-                throw Grid0Error.refused(L("Couldn't replace the local credentials file."))
+                throw LinkSolError.refused(L("Couldn't replace the local credentials file."))
             }
         } catch {
             try? handle.close()
@@ -439,7 +439,7 @@ enum Grid0Credentials {
         let authentication = LAContext()
         authentication.interactionNotAllowed = true
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "io.github.inkypaint.grid0", kSecAttrAccount as String: account,
+            kSecAttrService as String: "io.github.inkypaint.linksol", kSecAttrAccount as String: account,
             kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne,
             kSecUseAuthenticationContext as String: authentication]
         var out: CFTypeRef?

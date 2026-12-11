@@ -3,10 +3,10 @@
 <a href="https://playported.com/ports/1199-splatoon-3/"><img src="https://playported.com/badge.svg" alt="Listed on PlayPorted" width="168" height="24"></a>
 
 a splatoon 3 pc port!! a proper one (or as proper as it can be) with [ScarletNX](https://github.com/scarletnx/ScarletNX)
-as a base, and online multiplayer via either LAN! (GRID0 ZeroTier) or a proper NSO replacement! (GRID0+)
+as a base, and online multiplayer via either LAN! (LinkSol ZeroTier) or a proper NSO replacement! (LinkSol)
 
 Windows, Linux, and Apple silicon Macs! the launcher handles extracting your game, recompiling it, settings,
-mods, and signing into GRID0+.
+mods, and signing into LinkSol.
 
 Splatoon 3 support targets **12.0.1**. **Splatoon Raiders support is experimental**: both launchers accept an already decrypted ExeFS/RomFS folder, without decryption keys. Compilation is working; gameplay is still being brought up. See [Raiders development](docs/RAIDERS.md) for the current limits.
 
@@ -16,7 +16,7 @@ you'll need your own game dump and your own console's keys, none of that comes w
 
 ## Download
 
-check [releases](https://git.doughston.dev/GRID0-net/Inkypaint/releases) for the downloads!
+check [releases](https://git.doughston.dev/LinkSol-Network/Inkypaint/releases) for the downloads!
 
 | System | Package |
 | --- | --- |
@@ -34,19 +34,19 @@ then prepare the game! extraction and recompilation need about 13 GB of disk spa
 half an hour to an hour depending on your machine, which is way too long, and something i want to improve.
 after that you can just press **Play**, you don't need to recompile every time you open it.
 
-if you're going to use GRID0+, sign in when the launcher asks about online play so its patches can be included
+if you're going to use LinkSol, sign in when the launcher asks about online play so its patches can be included
 in that first recompile.
 
 ## Multiplayer!
 
 there are two ways to play with friends:
 
-- **LAN / GRID0 ZeroTier**: use the game's LAN play, with everyone on the same LAN or ZeroTier network.
+- **LAN / LinkSol ZeroTier**: use the game's LAN play, with everyone on the same LAN or ZeroTier network.
   enable networking and pick your ZeroTier adapter in **Settings > LAN play** if you're using it.
-- **GRID0+**: the NSO replacement! sign in on the launcher's **Online** page and enable online play.
-  this uses GRID0+'s servers, not Nintendo's, and needs GRID0+'s game patches compiled in.
+- **LinkSol**: the NSO replacement! sign in on the launcher's **Online** page and enable online play.
+  this uses LinkSol's servers, not Nintendo's, and needs LinkSol's game patches compiled in.
 
-LAN and GRID0+ are separate options, you don't need a GRID0+ account just to use LAN.
+LAN and LinkSol are separate options, you don't need a LinkSol account just to use LAN.
 [networking details here](docs/platforms/nx/networking.md).
 
 ## Where it's at
@@ -112,7 +112,7 @@ compiles that into a native module for your machine. its runtime handles the Swi
 the GPU's commands and shaders to Vulkan (through MoltenVK on macOS).
 
 inkypaint builds on that for Splatoon 3 specifically, with the rendering fixes, launcher, display support, and
-GRID0+ integration. the other console and Linux ABI drivers from upstream aren't part of this fork.
+LinkSol integration. the other console and Linux ABI drivers from upstream aren't part of this fork.
 there's more on the internals in [docs/ARCHITECTURE.md](docs/dev/architecture.md).
 
 ## License

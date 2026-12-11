@@ -107,7 +107,7 @@ Those declarations were read for orientation. No code was copied from that proje
 
 ## Experiments and limits
 
-All runs were sequential, with network and GRID0+ disabled by command-line overrides, 0.5x resolution and vsync off.
+All runs were sequential, with network and LinkSol disabled by command-line overrides, 0.5x resolution and vsync off.
 The user's normal resolution, vsync, FPS and online configuration were retained. The launcher bundle was not replaced
 with an experiment.
 
@@ -154,5 +154,5 @@ execution and GPU submission. A mutable global alpha sampled later by the GPU th
 teleports, destroyed objects and topology changes must invalidate history.
 
 Verify distinct intermediate geometry and normal game speed against the 60 Hz baseline, including movement, jump
-and weapon timing, UI navigation, scene transitions and GRID0+ idle/lobby activity. The current probe has no pose
+and weapon timing, UI navigation, scene transitions and LinkSol idle/lobby activity. The current probe has no pose
 interpolation and is deliberately absent from shipped runtime settings.

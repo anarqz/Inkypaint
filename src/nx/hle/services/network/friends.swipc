@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright 2026 the inkypaint contributors
-# friend (friends.c): the friends of the GRID0+ account signed in (grid0.c), none without GRID0+. Names and layouts
-# from Switchbrew's Friend services page and GRID0-Citrosis's friend.cpp
+# friend (friends.c): the friends of the LinkSol account signed in (linksol.c), none without LinkSol. Names and layouts
+# from Switchbrew's Friend services page and LinkSol-Citrosis's friend.cpp
 
 type nn::friends::detail::ipc::SizedFriendFilter = bytes<0x10, 8>;
 type nn::friends::detail::ipc::SizedNotificationInfo = bytes<0x10, 8>;

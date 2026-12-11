@@ -26,18 +26,18 @@ def main():
         runtime = base / "runtime"
         runtime.write_text(
             '#!/bin/sh\n[ -z "$INKYPAINT_LAUNCHER" ] || exit 91\n'
-            '[ -z "$INKYPAINT_GRID0_STDIN" ] || exit 92\n'
+            '[ -z "$INKYPAINT_LINKSOL_STDIN" ] || exit 92\n'
             '[ "$(cat)" = "" ] || exit 93\nexit 37\n'
         )
         runtime.chmod(0o755)
         shutil.copy2(runtime, game / title)
-        (game / (title + ".ini")).write_text("[Network]\ngrid0=0\n")
+        (game / (title + ".ini")).write_text("[Network]\nlinksol=0\n")
         environment = os.environ.copy()
         environment.update(
             CFFIXED_USER_HOME=str(base), HOME=str(base),
             XDG_CONFIG_HOME=str(base / "config"), XDG_DATA_HOME=str(base / "share"),
             XDG_STATE_HOME=str(base / "state"),
-            INKYPAINT_RUNTIME=str(runtime), INKYPAINT_LAUNCHER="1", INKYPAINT_GRID0_STDIN="1",
+            INKYPAINT_RUNTIME=str(runtime), INKYPAINT_LAUNCHER="1", INKYPAINT_LINKSOL_STDIN="1",
             INKYPAINT_DISCORD_APP_ID="", INKYPAINT_DISCORD_APP_ID_RAIDERS="",
             # A QGuiApplication would fail with this deliberately nonexistent platform plugin.
             QT_QPA_PLATFORM="inkypaint-test-no-display",

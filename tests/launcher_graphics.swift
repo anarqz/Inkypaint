@@ -11,7 +11,7 @@ struct GraphicsPresetTest {
         defer { try? FileManager.default.removeItem(at: folder) }
         let url = folder.appendingPathComponent("game.ini")
         let settings = GameSettings(url: url)
-        settings.setRaw("grid0_user", "fixture-user", section: "Network")
+        settings.setRaw("linksol_user", "fixture-user", section: "Network")
         settings.setRaw("key_a", "K", section: "Keyboard and mouse")
         func value(_ key: String) -> String { settings.file.value(key) ?? "" }
         settings.setRaw("renderer", "1", section: "Graphics")
@@ -60,7 +60,7 @@ struct GraphicsPresetTest {
         reopened.set(renderer, GameSettings.vulkanAuto)
         precondition(reopened.file.value("renderer") == "0" && reopened.file.value("vulkan_driver") == "auto")
         precondition(reopened.value(metalCache) == "768")
-        precondition(reopened.file.value("grid0_user") == "fixture-user" && reopened.file.value("key_a") == "K")
+        precondition(reopened.file.value("linksol_user") == "fixture-user" && reopened.file.value("key_a") == "K")
         reopened.setControllerMapping("south", "A")
         reopened.setControllerMapping("lt", "ZR")
         reopened.setControllerMapping("south", "B")

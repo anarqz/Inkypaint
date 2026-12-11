@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #pragma once
-#include "grid0.h"
-#include "grid0patches.h"
+#include "linksol.h"
+#include "linksolpatches.h"
 #include <QDateTime>
 #include <QObject>
 #include <QPointer>
@@ -11,9 +11,9 @@
 
 class GameSettings;
 
-/// Online play on GRID0+: the account (its user name in the launcher's settings, its password in Grid0Credentials),
-/// its friends and requests, and the game's settings that turn it on ([Network]: network, grid0, grid0_server,
-/// grid0_user). The game signs in itself, with the password the launcher hands it at start (the Mac's OnlineModel)
+/// Online play on LinkSol: the account (its user name in the launcher's settings, its password in LinkSolCredentials),
+/// its friends and requests, and the game's settings that turn it on ([Network]: network, linksol, linksol_server,
+/// linksol_user). The game signs in itself, with the password the launcher hands it at start (the Mac's OnlineModel)
 class OnlineModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString account READ account NOTIFY changed) // signedOut, signingIn, signedIn
@@ -32,7 +32,7 @@ class OnlineModel : public QObject {
     Q_PROPERTY(bool devServer READ devServer NOTIFY changed)
     Q_PROPERTY(QString devCaFile READ devCaFile NOTIFY changed)
     Q_PROPERTY(QStringList busy READ busy NOTIFY changed)
-    Q_PROPERTY(Grid0Patches* patches READ patches CONSTANT)
+    Q_PROPERTY(LinkSolPatches* patches READ patches CONSTANT)
     Q_PROPERTY(QString defaultServer READ defaultServer CONSTANT)
 public:
     explicit OnlineModel(QObject* parent = nullptr);
@@ -51,14 +51,14 @@ public:
     QString username() const { return username_; }
     QString server() const { return server_; }
     QStringList busy() const { return busy_.values(); }
-    Grid0Patches* patches() { return &patches_; }
-    QString defaultServer() const { return Grid0::defaultServer; }
+    LinkSolPatches* patches() { return &patches_; }
+    QString defaultServer() const { return LinkSol::defaultServer; }
 
     bool playsOnline() const;
     Q_INVOKABLE void setPlaysOnline(bool on);
     QString passwordForGame() const; // when the game plays online
 
-    /// A GRID0+ dev server (switchnet's scripts/dev-server.sh) instead of GRID0+: grid0_dev. The game signs in with
+    /// A LinkSol dev server (switchnet's scripts/dev-server.sh) instead of LinkSol: linksol_dev. The game signs in with
     /// this machine's own account there, so it needs no sign-in here, only the dev server's CA file
     bool devServer() const;
     QString devCaFile() const;
@@ -90,8 +90,8 @@ private:
     QString error_, notice_, username_, server_;
     QDateTime refreshed_;
     QSet<QString> busy_;
-    QPointer<Grid0Session> session_;
+    QPointer<LinkSolSession> session_;
     QPointer<GameSettings> settings_;
-    Grid0Patches patches_;
+    LinkSolPatches patches_;
     int refreshing_ = 0;
 };

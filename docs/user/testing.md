@@ -3,7 +3,7 @@
 # testing and reporting!
 
 if something breaks, tell me what you were doing, what machine you're on, and include the log!
-for online issues, say whether it was LAN / GRID0 ZeroTier or GRID0+ too. they use different paths.
+for online issues, say whether it was LAN / LinkSol ZeroTier or LinkSol too. they use different paths.
 
 the runtime's log is `recompiled/0100C2500FC20000/0100C2500FC20000.log` in your data folder. the launcher also keeps
 one output log per launch: `%LOCALAPPDATA%\inkypaint\logs` on Windows, `~/Library/Logs/inkypaint` on macOS, or
@@ -46,7 +46,7 @@ tested with one.
 
 ## A game that does not run as it should
 
-use [inkypaint's bug report form](https://github.com/GRID0-net/Inkypaint/issues/new?template=bug-report.yml).
+use [inkypaint's bug report form](https://github.com/LinkSol-Network/Inkypaint/issues/new?template=bug-report.yml).
 a short title describing what broke is fine!
 
 | Field | What goes in it |

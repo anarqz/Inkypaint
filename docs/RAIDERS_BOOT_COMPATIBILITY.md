@@ -8,7 +8,7 @@ This audit compares the working Eglantine boot path with Inkypaint's runtime bef
 python3 tools/eglantine_boot_audit.py /path/to/eden_log.txt --seconds 60 --out /private/path/boot-audit.json
 ```
 
-The inspected log identifies Eglantine `nx2-f1f2c8bc52-nx2`. Its first 60 seconds contain 17,754 service/kernel log events and 83 distinct source-method pairs. The source comparison uses the clean local Eglantine checkout at `7e976fab25`; these are different revisions, so source-only behavior is distinguished from observed calls. Eglantine now lives at <https://github.com/GRID0-net/GRID0-eglantine>.
+The inspected log identifies Eglantine `nx2-f1f2c8bc52-nx2`. Its first 60 seconds contain 17,754 service/kernel log events and 83 distinct source-method pairs. The source comparison uses the clean local Eglantine checkout at `7e976fab25`; these are different revisions, so source-only behavior is distinguished from observed calls. Eglantine now lives at <https://github.com/LinkSol-Network/LinkSol-eglantine>.
 
 The inventory deliberately omits log payloads, credentials and full messages. Missing entries mean only that this log window did not record the operation. Normal SVC calls were not all enabled in this log, so this is not an exhaustive syscall trace.
 

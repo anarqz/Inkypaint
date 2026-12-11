@@ -241,13 +241,13 @@ final class AppModel {
     func preparationChanged() {
         refresh()
         guard case .done = preparer.phase else { return }
-        if Grid0Patches.compiledIn(paths) { online.patches.recompiled() }
+        if LinkSolPatches.compiledIn(paths) { online.patches.recompiled() }
         // online play on in the game's settings, which the preparation has just made
         if setupOnline, online.isSignedIn { online.setPlaysOnline(true) }
         setupOnline = false
     }
 
-    /// Recompiles the game, for the GRID0+ patches: the extraction is kept, so it is the recompile alone
+    /// Recompiles the game, for the LinkSol patches: the extraction is kept, so it is the recompile alone
     func recompile() {
         pane = .files
         preparer.reset()
@@ -262,7 +262,7 @@ final class AppModel {
 
     // MARK: online play before the preparation
 
-    /// GRID0+'s patches are compiled into the game, so they come before its preparation: a game prepared first and
+    /// LinkSol's patches are compiled into the game, so they come before its preparation: a game prepared first and
     /// signed in to afterwards had to be recompiled again for them
     enum SetupStep: Equatable {
         case idle
@@ -322,7 +322,7 @@ final class AppModel {
     }
 
     func uploadSupportLogs() async -> String {
-        guard !isPlaying, online.isSignedIn else { return L("Close the game and sign in to GRID0+ first.") }
+        guard !isPlaying, online.isSignedIn else { return L("Close the game and sign in to LinkSol first.") }
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
         let prefix = "game-\(paths.titleID)-"
@@ -389,24 +389,24 @@ final class AppModel {
             FileManager.default.createFile(atPath: log.path, contents: nil)
             let out = try FileHandle(forWritingTo: log)
 
-            // online, the game signs in to GRID0+ itself: the password goes on its stdin, never on its command line
+            // online, the game signs in to LinkSol itself: the password goes on its stdin, never on its command line
             // or in the game's settings; the launcher's owner-only credential store keeps it between launches
-            if settings.file.value("grid0") == "1" {
+            if settings.file.value("linksol") == "1" {
                 guard online.isSignedIn else {
-                    throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Sign in to GRID0+ in the launcher before playing online.")])
+                    throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Sign in to LinkSol in the launcher before playing online.")])
                 }
                 online.setPlaysOnline(true)
             }
             let password = online.passwordForGame()
-            if settings.file.value("grid0") == "1" && password == nil {
-                throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Your GRID0+ credential is unavailable. Sign in again in the launcher.")])
+            if settings.file.value("linksol") == "1" && password == nil {
+                throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Your LinkSol credential is unavailable. Sign in again in the launcher.")])
             }
             let input = Pipe()
             let p = Process()
             p.executableURL = paths.executable
             p.currentDirectoryURL = paths.gameDir
-            var environment = Bundled.environment(extra: password == nil ? [:] : ["INKYPAINT_GRID0_STDIN": "1"])
-            if password == nil { environment.removeValue(forKey: "INKYPAINT_GRID0_STDIN") }
+            var environment = Bundled.environment(extra: password == nil ? [:] : ["INKYPAINT_LINKSOL_STDIN": "1"])
+            if password == nil { environment.removeValue(forKey: "INKYPAINT_LINKSOL_STDIN") }
             if directLaunch { environment.removeValue(forKey: "INKYPAINT_LAUNCHER") }
             p.environment = environment
             p.standardInput = input

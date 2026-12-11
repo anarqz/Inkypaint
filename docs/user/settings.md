@@ -329,12 +329,12 @@ the key (with its modifiers held); Esc cancels, Backspace puts the default back,
 | `airplane_mode` | `0` | `1` is the console in airplane mode: offline whatever `network` says, no local wireless, as the game hears it, and in no Eden room |
 | `ldn` | `lan` | Local wireless. `lan` is over the LAN with ldn_mitm's protocol, with another ScarletNX, a Ryujinx or a console running ldn_mitm: with `network=1` the console is the computer's address, with `0` it is `127.0.0.N`, one per ScarletNX on the machine, so two of them play together through loopback. `room` is through the Eden room `room` names, with the Edens and ScarletNXs in it. `off` is local wireless disabled, as the game hears it. Another word stops the game |
 | `room` | empty | The Eden room `ldn=room` joins at start: `host` or `host:port` (`24872` without one); empty with `ldn=room`, or with a space in it, stops the game. The console is there as the user playing, by its nickname ([Users](USAGE.md#users)), at the address the room gives it (`192.168.x.y`), which nifm gives the game too, and the game's datagrams go through the room. A room with a password takes it from `users/online.ini` ([Folders](USAGE.md#folders)), a file only you may read (`chmod 600`, not checked on Windows) that holds `room_password=...` alone: another key or a section stops the game. A room that refuses stops the game and says why |
-| `grid0` | `0` | 1 = online play on GRID0+ (inkypaint): the console's server names resolve to grid0_server, the game's TLS trusts its CA, and the account and friend services sign in as grid0_user. Needs network=1, and the password: the launcher's, or grid0_password in users/online.ini |
-| `grid0_server` | `"89.168.58.206"` | The GRID0+ server: host or host:port (443 without one) |
-| `grid0_nat` | empty | The second address Pia's NAT check reaches (nncs2). Empty: GRID0+'s second address (145.241.167.178) with the default server, the server's own with another |
-| `grid0_user` | empty | The GRID0+ account's user name, the one the GRID0+ Discord bot's /register gave |
-| `grid0_dev` | `0` | 1 = GRID0+ is a dev server (switchnet's scripts/dev-server.sh), not GRID0+ itself: the game signs in with an account of this machine's own, which the dev server makes the first time (users/grid0-dev.ini holds it), and trusts grid0_ca_file instead of the SwitchNet Local CA. grid0_server is 127.0.0.1 unless set |
-| `grid0_ca_file` | empty | With grid0_dev=1: the dev server's CA certificate, a PEM file (scripts/dev-server.sh env names it) |
+| `linksol` | `0` | 1 = online play on LinkSol (inkypaint): the console's server names resolve to linksol_server, the game's TLS trusts its CA, and the account and friend services sign in as linksol_user. Needs network=1, and the password: the launcher's, or linksol_password in users/online.ini |
+| `linksol_server` | `"89.168.58.206"` | The LinkSol server: host or host:port (443 without one) |
+| `linksol_nat` | empty | The second address Pia's NAT check reaches (nncs2). Empty: LinkSol's second address (145.241.167.178) with the default server, the server's own with another |
+| `linksol_user` | empty | The LinkSol account's user name, the one the LinkSol Discord bot's /register gave |
+| `linksol_dev` | `0` | 1 = LinkSol is a dev server (switchnet's scripts/dev-server.sh), not LinkSol itself: the game signs in with an account of this machine's own, which the dev server makes the first time (users/linksol-dev.ini holds it), and trusts linksol_ca_file instead of the SwitchNet Local CA. linksol_server is 127.0.0.1 unless set |
+| `linksol_ca_file` | empty | With linksol_dev=1: the dev server's CA certificate, a PEM file (scripts/dev-server.sh env names it) |
 
 ## User
 

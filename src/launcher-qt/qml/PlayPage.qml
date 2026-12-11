@@ -30,7 +30,7 @@ Item {
         contentItem: ColumnLayout {
             spacing: 14
             InkText { text: qsTr("Direct game shortcuts"); kind: "title"; Layout.fillWidth: true }
-            InkText { text: qsTr("Start this game with your saved settings and GRID0+ sign-in, without opening the launcher."); Layout.fillWidth: true }
+            InkText { text: qsTr("Start this game with your saved settings and LinkSol sign-in, without opening the launcher."); Layout.fillWidth: true }
             InkButton { id: desktopShortcut; text: qsTr("Create desktop shortcut"); enabled: !shortcuts.busy; onClicked: shortcuts.desktop() }
             InkText { text: qsTr("Exit Steam completely before adding a game. Choose the Steam account to add it to."); kind: "secondary"; Layout.fillWidth: true }
             InkChoice {
@@ -240,7 +240,7 @@ Item {
                     { title: QT_TR_NOOP("Resolution"), value: app.settings.revision >= 0 ? app.settings.label("resolution") : "" },
                     { title: QT_TR_NOOP("Frame rate"), value: app.settings.revision >= 0 ? app.settings.label("fps_limit") : "" },
                     { title: QT_TR_NOOP("Shaders"), value: app.settings.revision >= 0 && app.settings.value("async_pipelines") !== "0" ? qsTr("In the background") : qsTr("Waited for") },
-                    { title: QT_TR_NOOP("Online"), value: app.online.playsOnline ? "GRID0+" : qsTr("Offline") }
+                    { title: QT_TR_NOOP("Online"), value: app.online.playsOnline ? "LinkSol" : qsTr("Offline") }
                 ]
                 delegate: Rectangle {
                     required property var modelData

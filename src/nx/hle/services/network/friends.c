@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the inkypaint contributors
-   The GRID0+ commands ported from GRID0-Citrosis's src/core/hle/service/friend/friend.cpp:
+   The LinkSol commands ported from LinkSol-Citrosis's src/core/hle/service/friend/friend.cpp:
      SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project (GPL-2.0-or-later)
      SPDX-FileCopyrightText: Copyright 2025 citron Emulator Project (GPL-2.0-or-later)
-   friend, the console's friend list: with GRID0+ the account's friends, which the server keeps (grid0.c), and
-   none without. A console's friends sysmodule keeps a copy of the list synced in the background: grid0.c's cache is
+   friend, the console's friend list: with LinkSol the account's friends, which the server keeps (linksol.c), and
+   none without. A console's friends sysmodule keeps a copy of the list synced in the background: linksol.c's cache is
    that copy, so a command never waits on the network, but for the first list of a session (Splatoon 3 asks once, at
    startup, and keeps what it got) and a friend's picture, which the game doesn't ask for again either.
 
@@ -12,7 +12,7 @@
    the record (FriendImpl) carries the presence, whose same-application flag and key-value storage are how the game
    finds a friend it can join */
 #include "nx/hle/services/network/network.h"
-#include "nx/hle/services/network/grid0.h"
+#include "nx/hle/services/network/linksol.h"
 #include "nx/hle/hle.h"
 #include "hle/services/network/friends.swipc.inc"
 
@@ -64,7 +64,7 @@ static int nn_friends_detail_ipc_IFriendService_GetCompletionEvent(SvcObj* self,
 /* a friend's record: its uid (the NSA id and a console's high half), the NSA id, the nickname, the presence (the uid
    again, the last time online, the status, whether it plays this game, the game's key-value storage), the favourite
    flag and whether the record is valid */
-static void record(const Grid0Friend* f, u8* r) {
+static void record(const LinkSolFriend* f, u8* r) {
     memset(r, 0, FRIEND_RECORD);
     snx_st_le64(r + 0x00, f->nsa_id);
     snx_st_le64(r + 0x08, 0x1100000000000000ull);
@@ -80,15 +80,15 @@ static void record(const Grid0Friend* f, u8* r) {
     r[0x128] = 1;
 }
 /* the list, the first of the session waited for. Returns the count, into the heap's list (the caller frees it) */
-static u32 friends_now(Grid0Friend** list, int wait_ms) {
-    *list = (Grid0Friend*)malloc(GRID0_FRIENDS_MAX * sizeof **list);
-    return *list ? grid0_friends(*list, GRID0_FRIENDS_MAX, wait_ms) : 0;
+static u32 friends_now(LinkSolFriend** list, int wait_ms) {
+    *list = (LinkSolFriend*)malloc(LINKSOL_FRIENDS_MAX * sizeof **list);
+    return *list ? linksol_friends(*list, LINKSOL_FRIENDS_MAX, wait_ms) : 0;
 }
 
 static int nn_friends_detail_ipc_IFriendService_GetFriendListIds(SvcObj* self, i32 offset, const nn_account_Uid* uid,
                                                                  const nn_friends_detail_ipc_SizedFriendFilter* filter,
                                                                  u64 pid, IpcBuf ids, i32* count) {
-    Grid0Friend* list;
+    LinkSolFriend* list;
     u32 n = friends_now(&list, FRIEND_FIRST_WAIT_MS), i, out = 0;
     (void)uid, (void)filter, (void)pid;
     for (i = offset > 0 ? (u32)offset : 0; i < n && (out + 1) * 8 <= ids.size; i++, out++)
@@ -101,7 +101,7 @@ static int nn_friends_detail_ipc_IFriendService_GetFriendListIds(SvcObj* self, i
 static int nn_friends_detail_ipc_IFriendService_GetFriendList(SvcObj* self, i32 offset, const nn_account_Uid* uid,
                                                               const nn_friends_detail_ipc_SizedFriendFilter* filter,
                                                               u64 pid, IpcBuf friends, i32* count) {
-    Grid0Friend* list;
+    LinkSolFriend* list;
     u32 n = friends_now(&list, FRIEND_FIRST_WAIT_MS), i, out = 0;
     (void)uid, (void)filter, (void)pid;
     for (i = offset > 0 ? (u32)offset : 0; i < n && (out + 1) * FRIEND_RECORD <= friends.size; i++, out++)
@@ -115,7 +115,7 @@ static int nn_friends_detail_ipc_IFriendService_GetFriendList(SvcObj* self, i32 
    stays an invalid record (all zeros) rather than being left out */
 static int nn_friends_detail_ipc_IFriendService_UpdateFriendInfo(SvcObj* self, const nn_account_Uid* uid, u64 pid,
                                                                  IpcBuf ids, IpcBuf friends) {
-    Grid0Friend* list;
+    LinkSolFriend* list;
     u32 n = friends_now(&list, 0), i, j, wanted = (u32)(ids.size / 8);
     (void)uid, (void)pid;
     for (i = 0; i < wanted && (i + 1) * FRIEND_RECORD <= friends.size; i++) {
@@ -135,13 +135,13 @@ static int nn_friends_detail_ipc_IFriendService_GetFriendProfileImage(SvcObj* se
                                                                       nn_account_NetworkServiceAccountId id,
                                                                       IpcBuf image, u32* size) {
     (void)uid;
-    *size = image.addr ? grid0_friend_image(id, GP(image.addr), (u32)image.size, FRIEND_IMAGE_WAIT_MS) : 0;
+    *size = image.addr ? linksol_friend_image(id, GP(image.addr), (u32)image.size, FRIEND_IMAGE_WAIT_MS) : 0;
     return done(self, 0);
 }
 static int nn_friends_detail_ipc_IFriendService_CheckFriendListAvailability(SvcObj* self, const nn_account_Uid* uid,
                                                                             u8* available) {
     (void)uid;
-    *available = (u8)grid0_on();
+    *available = (u8)linksol_on();
     return done(self, 0);
 }
 static int nn_friends_detail_ipc_IFriendService_EnsureFriendListAvailable(SvcObj* self, const nn_account_Uid* uid) {
@@ -162,7 +162,7 @@ static int nn_friends_detail_ipc_IFriendService_UpdateUserPresence(SvcObj* self,
     (void)uid, (void)pid;
     if (presence.addr && presence.size >= FRIEND_PRESENCE) {
         const u8* p = GP(presence.addr);
-        grid0_presence(snx_ld_le32(p + 0x18), g_hle.kernel.title_id, p + 0x20, FRIEND_PRESENCE - 0x20);
+        linksol_presence(snx_ld_le32(p + 0x18), g_hle.kernel.title_id, p + 0x20, FRIEND_PRESENCE - 0x20);
     }
     return done(self, 0);
 }
@@ -175,7 +175,7 @@ static int nn_friends_detail_ipc_IFriendService_AddPlayHistory(SvcObj* self, con
 static int nn_friends_detail_ipc_IFriendService_GetFriendCount(SvcObj* self, const nn_account_Uid* uid,
                                                                const nn_friends_detail_ipc_SizedFriendFilter* filter,
                                                                u64 pid, i32* count) {
-    Grid0Friend* list;
+    LinkSolFriend* list;
     (void)uid, (void)filter, (void)pid;
     *count = (i32)friends_now(&list, 0);
     free(list);

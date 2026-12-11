@@ -45,7 +45,7 @@ static inline void tic_decode(const u32* tic, TicFields* f) {
 
 /* Whether the textures of the headers from and to are a frame and its upscale, which a tensor-core upscaler's
    stand-in blits one into the other (vk_compute_upscale_stand_in): both one-layer 2D block linear images in memory,
-   of the same format, the second wider. The rule follows GRID0 Eglantine's KeplerCompute::UpscaleInsteadOfNativeProgram
+   of the same format, the second wider. The rule follows LinkSol Eglantine's KeplerCompute::UpscaleInsteadOfNativeProgram
    (src/video_core/engines/kepler_compute.cpp), Copyright 2026 Eden Emulator Project, GPL-3.0-or-later */
 static inline int tic_upscale_pair(const u32* from, const u32* to) {
     TicFields a, b;

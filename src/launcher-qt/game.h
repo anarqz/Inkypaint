@@ -54,7 +54,7 @@ namespace Bundled {
 QString runtimeIn(const QString& applicationDirectory);
 QString runtime();
 bool isComplete();
-QProcessEnvironment environment(bool grid0Stdin = false);
+QProcessEnvironment environment(bool linksolStdin = false);
 }
 
 /// Bytes free on the volume of path (or of its nearest existing parent), -1 when unknown

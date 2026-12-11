@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-/// Online play on GRID0+: signing in, the patches the game needs for it, and the account's friends and requests.
+/// Online play on LinkSol: signing in, the patches the game needs for it, and the account's friends and requests.
 struct OnlineView: View {
     @Environment(AppModel.self) private var model
 
@@ -59,8 +59,8 @@ struct OnlineView: View {
             SplatMark(splat: .burst, color: Ink.magenta, size: 74, angle: 16)
                 .overlay { Image(systemName: "globe").font(.title2.weight(.semibold)).foregroundStyle(.white) }
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.online.isSignedIn ? L("Online on GRID0+") : L("Play online")).font(.inkTitle(30))
-                Text(L("Turf War, Salmon Run and your friends, on GRID0+, the community's servers. inkypaint talks to them with your Mac's own TLS: no console firmware needed."))
+                Text(model.online.isSignedIn ? L("Online on LinkSol") : L("Play online")).font(.inkTitle(30))
+                Text(L("Turf War, Salmon Run and your friends, on LinkSol, the community's servers. inkypaint talks to them with your Mac's own TLS: no console firmware needed."))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -108,7 +108,7 @@ private struct Banner: View {
 
 // MARK: - signing in
 
-/// GRID0+'s sign-in, on the Online page and in the question before a preparation (FilesView's OnlineFirstSheet)
+/// LinkSol's sign-in, on the Online page and in the question before a preparation (FilesView's OnlineFirstSheet)
 struct SignInCard: View {
     @Environment(AppModel.self) private var model
     @State private var username = ""
@@ -122,7 +122,7 @@ struct SignInCard: View {
         let online = model.online
         GlassCard(tint: Ink.purple) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(L("Sign in to GRID0+")).font(.title3.weight(.bold))
+                Text(L("Sign in to LinkSol")).font(.title3.weight(.bold))
                 VStack(spacing: 10) {
                     TextField(L("User name"), text: $username)
                         .textContentType(.username)
@@ -138,7 +138,7 @@ struct SignInCard: View {
                 .disabled(online.account == .signingIn)
 
                 DisclosureGroup(L("Server"), isExpanded: $showServer) {
-                    TextField(Grid0.defaultServer, text: $server)
+                    TextField(LinkSol.defaultServer, text: $server)
                         .textFieldStyle(.roundedBorder)
                         .font(.callout.monospaced())
                         .padding(.top, 6)
@@ -147,11 +147,11 @@ struct SignInCard: View {
 
                 HStack(spacing: 10) {
                     Text(L("Don't have an account?")).foregroundStyle(.secondary)
-                    Link(L("Register here!"), destination: URL(string: "https://discord.gg/splatfest")!)
+                    Link(L("Register here!"), destination: URL(string: "https://discord.doughston.dev")!)
                         .buttonStyle(.glass)
                 }
                 .font(.callout)
-                Text(L("Use /register with the GRID0+ bot on the Splatfest Discord server."))
+                Text(L("Use /register with the LinkSol bot on the Splatfest Discord server."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -179,7 +179,7 @@ struct SignInCard: View {
         }
         .onAppear {
             username = online.username
-            server = online.server == Grid0.defaultServer ? "" : online.server
+            server = online.server == LinkSol.defaultServer ? "" : online.server
             field = username.isEmpty ? .username : .password
         }
     }
@@ -238,7 +238,7 @@ private struct AccountCard: View {
                     Toggle(isOn: Binding(get: { online.playsOnline }, set: { online.setPlaysOnline($0) })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(L("Play online")).font(.headline)
-                            Text(L("The game signs in to GRID0+ as you when it starts. Off, it plays offline."))
+                            Text(L("The game signs in to LinkSol as you when it starts. Off, it plays offline."))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -258,7 +258,7 @@ private struct AccountCard: View {
     }
 }
 
-/// The patches GRID0+ needs in the game's code, and the recompile that puts them there
+/// The patches LinkSol needs in the game's code, and the recompile that puts them there
 private struct PatchesCard: View {
     @Environment(AppModel.self) private var model
 
@@ -297,7 +297,7 @@ private struct PatchesCard: View {
         }
     }
 
-    private func icon(_ s: Grid0Patches.Status, _ recompile: Bool) -> String {
+    private func icon(_ s: LinkSolPatches.Status, _ recompile: Bool) -> String {
         if recompile { return "hammer.fill" }
         switch s {
         case .failed: return "exclamationmark.triangle.fill"
@@ -306,11 +306,11 @@ private struct PatchesCard: View {
         }
     }
 
-    private func detail(_ s: Grid0Patches.Status, _ recompile: Bool) -> String {
+    private func detail(_ s: LinkSolPatches.Status, _ recompile: Bool) -> String {
         if model.preparer.isRunning { return L("Recompiling with the patches…") }
         switch s {
-        case .unknown: return L("GRID0+ patches the game's online client. Checking for them…")
-        case .checking: return L("Checking GRID0+'s newest patches…")
+        case .unknown: return L("LinkSol patches the game's online client. Checking for them…")
+        case .checking: return L("Checking LinkSol's newest patches…")
         case .failed(let why): return why
         case .current(let tag):
             return recompile
@@ -390,7 +390,7 @@ private struct RequestsCard: View {
 
 private struct FriendsCard: View {
     @Environment(AppModel.self) private var model
-    @State private var removing: Grid0Player?
+    @State private var removing: LinkSolPlayer?
 
     var body: some View {
         let online = model.online
@@ -449,7 +449,7 @@ private struct FriendsCard: View {
 
 /// A player in a list: their picture, name, a line under it, and what goes at the end
 private struct PlayerRow<Trailing: View>: View {
-    let player: Grid0Player
+    let player: LinkSolPlayer
     let subtitle: String
     var presence = false
     @ViewBuilder var trailing: Trailing

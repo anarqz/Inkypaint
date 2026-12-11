@@ -1,18 +1,18 @@
 # the Windows and Linux launcher!
 
 **Game shortcuts…** on Play creates a desktop shortcut or adds the game to Steam with artwork. Both use a
-windowless runner with the launcher's saved settings and GRID0+ credentials. Gaming mode supports gamescope
+windowless runner with the launcher's saved settings and LinkSol credentials. Gaming mode supports gamescope
 fullscreen/handoff and SDL controller navigation. See [shortcuts and gaming mode](../../docs/dev/shortcuts-gaming-mode.md)
 for usage, Steam Input/gyro details and testing.
 
 the Qt 6 Quick launcher! same idea as the [Mac app](../launcher/README.md), just for Windows and Linux.
-it handles setup, settings, mods, and GRID0+ sign-in:
+it handles setup, settings, mods, and LinkSol sign-in:
 
 - **The game card** at the top of the sidebar names the game and opens the game chooser. With two games set up the
   chooser also opens when the launcher starts. A game that is not set up has a **Set up** button that goes to Game Files.
   Each game has its own settings file, and Raiders' Settings leave out the graphics options that only Splatoon 3 has.
 - **Play** starts the game and stops it, and shows the resolution, frame rate, shader and online settings.
-- **Online** is online play on GRID0+: sign-in, your friend code and friends, friend requests, and GRID0+'s patches
+- **Online** is online play on LinkSol: sign-in, your friend code and friends, friend requests, and LinkSol's patches
   for the game's code, which it downloads and recompiles the game with.
 - **Settings** edits the game's settings file, `recompiled\0100C2500FC20000\0100C2500FC20000.ini` in the data folder.
   It includes the LAN adapter for LAN play (ZeroTier and the like).
@@ -82,8 +82,8 @@ checkout's standard build folders. A runtime must be a file with execute permiss
 | The app (the installer's choice) | `%LOCALAPPDATA%\Programs\inkypaint`, the launcher with the runtime in `runtime\` |
 | The extraction and the recompiled game | `%LOCALAPPDATA%\inkypaint\data` (or the data folder you chose) |
 | Game output (one log per launch) | `%LOCALAPPDATA%\inkypaint\logs` |
-| The GRID0+ password | `%LOCALAPPDATA%\inkypaint\Credentials\grid0.json`, protected with Windows' data protection for your account |
-| On Linux | the folder you unpacked; `~/.local/share/inkypaint/data`, `logs` and `Credentials/grid0.json` (readable by you alone) |
+| The LinkSol password | `%LOCALAPPDATA%\inkypaint\Credentials\linksol.json`, protected with Windows' data protection for your account |
+| On Linux | the folder you unpacked; `~/.local/share/inkypaint/data`, `logs` and `Credentials/linksol.json` (readable by you alone) |
 
 uninstalling leaves your data folder alone! your prepared game and saves stay there. The runtime sits in a
 folder of its own with only the DLLs it needs. A recompile copies those DLLs beside the game's copy of the runtime, and
@@ -91,15 +91,15 @@ the launcher updates them when a newer version brings a newer runtime.
 
 ## Online play
 
-The launcher talks to GRID0+ over TLS with Qt's OpenSSL backend. It trusts the server only when its certificate
+The launcher talks to LinkSol over TLS with Qt's OpenSSL backend. It trusts the server only when its certificate
 chains to the SwitchNet Local CA and names the host it answers for. The game reads the password from its standard
 input when it starts, so the password never appears on its command line or in its settings. The game's own TLS finds
 Windows' trusted root certificates (`CertOpenSystemStore`) and the SwitchNet CA where a console has its firmware's.
 
 ## Launcher settings and file pickers
 
-launcher preferences use Qt's `GRID0` / `inkypaint` identity. that gives Windows a valid registry store for the
-chosen game folder, GRID0+ account name and other preferences. Linux uses its normal Qt config location.
+launcher preferences use Qt's `LinkSol` / `inkypaint` identity. that gives Windows a valid registry store for the
+chosen game folder, LinkSol account name and other preferences. Linux uses its normal Qt config location.
 settings from the old identity are imported once where available. credentials still live in the separate file
 listed above, with DPAPI on Windows. if an older Windows build lost the saved account name, the launcher recovers
 it from that file and checks the credential before restoring sign-in.
@@ -128,7 +128,7 @@ The launcher follows the game's language (Settings, Display). With "Separate lau
 
 ## Updates
 
-A moment after it starts, the launcher asks the project's Forgejo (`git.doughston.dev/GRID0-net/Inkypaint`) for the latest release. If its tag is newer than the launcher's version, a banner offers it. The check is silent when the network fails, and the Settings page can turn it off (`checkForUpdates`). Setting `INKYPAINT_NO_UPDATE_CHECK` skips it, and `INKYPAINT_UPDATE_URL` points it at another release API (for a test server).
+A moment after it starts, the launcher asks the project's Forgejo (`git.doughston.dev/LinkSol-Network/Inkypaint`) for the latest release. If its tag is newer than the launcher's version, a banner offers it. The check is silent when the network fails, and the Settings page can turn it off (`checkForUpdates`). Setting `INKYPAINT_NO_UPDATE_CHECK` skips it, and `INKYPAINT_UPDATE_URL` points it at another release API (for a test server).
 
 "Update and restart" appears where the install can be swapped: a portable Windows or Linux folder that the account can rename. It downloads the release's package (`inkypaint-<version>-windows-x86_64.zip` or `inkypaint-<version>-linux-x86_64.tar.gz`), checks it against the release's `SHA256SUMS` asset, unpacks it beside the install with `tar`, and starts a small script. The script waits for the launcher to end, moves the old folder to `<folder>.old`, moves the new one in, starts it and removes the old one. If the move fails, the old folder goes back. Your games, mods and settings live in the data folder and the settings file, outside the install, so an update does not touch them. Anywhere else (the macOS app, an AppImage, a build tree, a read-only folder) the banner opens the release page.
 
@@ -149,7 +149,7 @@ file off. The switch in Settings turns the whole feature off.
 
 Hovering the large image shows the version, for example Inkypaint v0.2.0. It comes from the CMake cache variable
 `INKYPAINT_VERSION`, which the launcher also shows next to its name. Splatoon Raiders has no status file, so its
-presence says Starting Splatoon Raiders while it loads, then Playing Splatoon Raiders, with the GRID0+ line when it runs
+presence says Starting Splatoon Raiders while it loads, then Playing Splatoon Raiders, with the LinkSol line when it runs
 online.
 
 Each game has its own Discord application, because Discord shows the application's name as the game. The first one,

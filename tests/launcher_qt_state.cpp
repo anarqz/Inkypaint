@@ -21,8 +21,8 @@ int main(int argc, char** argv) {
         QString data = QString(argv[2]) + "/custom game data";
         if (QString(argv[1]) == "write") {
             settings.setValue("dataFolder", data);
-            settings.setValue("grid0User", "fixture-user");
-            settings.setValue("grid0Server", "fixture.invalid");
+            settings.setValue("linksolUser", "fixture-user");
+            settings.setValue("linksolServer", "fixture.invalid");
             settings.setValue("hideWhilePlaying", false);
             settings.sync();
             GamePaths paths{data};
@@ -34,8 +34,8 @@ int main(int argc, char** argv) {
             if (!code.open(QIODevice::WriteOnly)) return 2;
         } else {
             if (settings.value("dataFolder").toString() != data ||
-                settings.value("grid0User").toString() != "fixture-user" ||
-                settings.value("grid0Server").toString() != "fixture.invalid" ||
+                settings.value("linksolUser").toString() != "fixture-user" ||
+                settings.value("linksolServer").toString() != "fixture.invalid" ||
                 settings.value("hideWhilePlaying", true).toBool()) return 3;
             if (!GamePaths{settings.value("dataFolder").toString()}.isPrepared()) return 4;
         }

@@ -7,9 +7,9 @@ this is what i'm working towards, no release dates attached.
 
 - Splatoon 3 12.0.1, recompiled with ScarletNX as the base.
 - a SwiftUI launcher on macOS and a Qt launcher on Windows and Linux.
-- game setup, settings, mods, and GRID0+ sign-in in the launcher.
-- LAN play, including choosing a ZeroTier adapter for GRID0.
-- GRID0+ as the NSO replacement, with its account, friend, certificate and game patch support.
+- game setup, settings, mods, and LinkSol sign-in in the launcher.
+- LAN play, including choosing a ZeroTier adapter for LinkSol.
+- LinkSol as the NSO replacement, with its account, friend, certificate and game patch support.
 - the game world following your display's aspect ratio, with the UI kept in 16:9.
 - rendering fixes for player limbs and HDR issues on Apple silicon.
 
@@ -25,7 +25,7 @@ Windows has started getting real PC tests, and Linux still needs more reports.
   without needing to leave and reload the plaza. some one-time resource setup still has to finish before it's used.
 - **Windows compatibility**: track down the startup hang reported on an Intel Iris Xe PC. another PC with a GTX 1080
   starts fine, but we still need the diagnostic log before calling this an Intel driver bug.
-- **online reliability**: keep testing actual matches and transitions with friends, on both LAN and GRID0+.
+- **online reliability**: keep testing actual matches and transitions with friends, on both LAN and LinkSol.
 
 ## After that
 

@@ -12,14 +12,14 @@ PageScroll {
     Dialog {
         id: confirmSupportLogs
         anchors.centerIn: parent
-        title: qsTr("Send logs to GRID0+ support?")
+        title: qsTr("Send logs to LinkSol support?")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
         onAccepted: app.uploadSupportLogs()
         contentItem: InkText {
             width: 360
             wrapMode: Text.WordWrap
-            text: qsTr("Send the selected game's latest diagnostic logs with your GRID0+ username. Logs may include local paths and system information.")
+            text: qsTr("Send the selected game's latest diagnostic logs with your LinkSol username. Logs may include local paths and system information.")
         }
     }
     readonly property var prep: app.preparer
@@ -250,7 +250,7 @@ PageScroll {
                         spacing: 2
                         InkText {
                             kind: "title"
-                            text: page.downloading ? qsTr("Getting GRID0+'s patches") : qsTr(({ idle: QT_TR_NOOP("Getting ready"), extracting: QT_TR_NOOP("Extracting the game"), recompiling: QT_TR_NOOP("Recompiling for this PC"),
+                            text: page.downloading ? qsTr("Getting LinkSol's patches") : qsTr(({ idle: QT_TR_NOOP("Getting ready"), extracting: QT_TR_NOOP("Extracting the game"), recompiling: QT_TR_NOOP("Recompiling for this PC"),
                                      installingDlc: QT_TR_NOOP("Installing optional DLC"), done: QT_TR_NOOP("All done"), failed: QT_TR_NOOP("Preparing stopped") })[prep.phase] || "")
                         }
                         InkText {
@@ -385,13 +385,13 @@ PageScroll {
                     Layout.fillWidth: true
                 }
                 InkButton {
-                    text: qsTr("Send Logs to GRID0+ Support…")
+                    text: qsTr("Send Logs to LinkSol Support…")
                     enabled: app.online.signedIn && !app.playing && !app.online.busy.includes("supportLogs")
                     onClicked: confirmSupportLogs.open()
                 }
                 InkText {
                     visible: !app.online.signedIn
-                    text: qsTr("Sign in to GRID0+ to send logs.")
+                    text: qsTr("Sign in to LinkSol to send logs.")
                     kind: "caption"
                 }
                 InkText {
@@ -460,7 +460,7 @@ PageScroll {
         }
     }
 
-    // ---- before setting up: play online? Signed in, GRID0+'s patches are downloaded first and compiled in with the
+    // ---- before setting up: play online? Signed in, LinkSol's patches are downloaded first and compiled in with the
     // game, instead of a second recompile after signing in later
     Popup {
         id: onlineFirst
@@ -488,7 +488,7 @@ PageScroll {
             spacing: 14
             InkText { text: qsTr("Play online?"); kind: "title" }
             InkText {
-                text: qsTr("Online play on GRID0+ needs patches compiled into the game. Sign in now and they're downloaded before the recompile, so it only happens once. Without them, adding online later means recompiling again.")
+                text: qsTr("Online play on LinkSol needs patches compiled into the game. Sign in now and they're downloaded before the recompile, so it only happens once. Without them, adding online later means recompiling again.")
                 kind: "secondary"
                 Layout.fillWidth: true
             }

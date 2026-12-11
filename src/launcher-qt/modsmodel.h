@@ -8,7 +8,7 @@
 
 /// The Mods page: the game's mods folder (<id>_data/mods), each mod on or off (mods_off= in the game's .ini), and
 /// adding one from a folder or an archive. A mod's romfs/ is laid over the game's files when it starts, so it needs
-/// nothing more; its exefs/ is code, which takes a recompile. GRID0+'s own patches are left to the Online page
+/// nothing more; its exefs/ is code, which takes a recompile. LinkSol's own patches are left to the Online page
 class ModsModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList mods READ mods NOTIFY changed) // {name, on, romfs, code}

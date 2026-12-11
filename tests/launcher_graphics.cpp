@@ -12,7 +12,7 @@ int main(int argc, char** argv) {
     GameSettings settings;
     const QString path = dir.filePath("game.ini");
     settings.setPath(path);
-    settings.setRaw("grid0_user", "fixture-user", "Network");
+    settings.setRaw("linksol_user", "fixture-user", "Network");
     settings.setRaw("key_a", "K", "Keyboard and mouse");
     int changes = 0;
     QObject::connect(&settings, &GameSettings::changed, [&] { changes++; });
@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
     CHECK(changes == 3);
     GameSettings reopened;
     reopened.setPath(path);
-    CHECK(reopened.value("resolution") == "1.5" && reopened.raw("grid0_user") == "fixture-user");
+    CHECK(reopened.value("resolution") == "1.5" && reopened.raw("linksol_user") == "fixture-user");
     CHECK(reopened.raw("key_a") == "K");
     reopened.setControllerMapping("south", "A");
     reopened.setControllerMapping("lt", "ZR");

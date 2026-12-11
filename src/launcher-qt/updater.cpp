@@ -19,8 +19,8 @@
 #include <QTimer>
 #include <QUrl>
 
-static const char* const releaseApi = "https://git.doughston.dev/api/v1/repos/GRID0-net/Inkypaint/releases/latest";
-static const char* const releasePage = "https://git.doughston.dev/GRID0-net/Inkypaint/releases";
+static const char* const releaseApi = "https://git.doughston.dev/api/v1/repos/LinkSol-Network/Inkypaint/releases/latest";
+static const char* const releasePage = "https://git.doughston.dev/LinkSol-Network/Inkypaint/releases";
 
 namespace UpdateLogic {
 

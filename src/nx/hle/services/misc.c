@@ -19,7 +19,7 @@
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/hle.h"
 #include "nx/hle/filesystem/fs.h"
-#include "nx/hle/services/network/grid0.h"
+#include "nx/hle/services/network/linksol.h"
 #include <openssl/evp.h>
 #include "common/utilities/mii_db.h"
 #include "common/utilities/users.h"
@@ -831,7 +831,7 @@ static int nn_nfc_detail_IUser_AttachDeactivateEvent(SvcObj* self, const nn_nfc_
     return nfc_device(self);
 }
 
-/* ============================================================ bcat: verified GRID0+ delivery cache */
+/* ============================================================ bcat: verified LinkSol delivery cache */
 #define BCAT_FAILED_OPEN_ENTITY SNX_RC_BCAT_NOT_FOUND
 #define BCAT_DONE               9 /* nn::bcat::DeliveryCacheProgressStatus */
 
@@ -853,7 +853,7 @@ static int nn_bcat_detail_ipc_IServiceCreator_CreateDeliveryCacheStorageServiceW
     R_SUCCEED();
 }
 static int bcat_progress(SvcObj** progress, const char* directory) {
-    int result = grid0_bcat_sync(directory);
+    int result = linksol_bcat_sync(directory);
     *progress = nn_bcat_detail_ipc_IDeliveryCacheProgressService_new();
     (*progress)->u[0] = result ? BCAT_FAILED_OPEN_ENTITY : 0;
     R_SUCCEED();
@@ -924,7 +924,7 @@ static int nn_bcat_detail_ipc_IDeliveryCacheFileService_Open(SvcObj* self, const
     char* path;
     R_UNLESS(memchr(directory_name->v, 0, sizeof directory_name->v) &&
              memchr(file_name->v, 0, sizeof file_name->v), BCAT_FAILED_OPEN_ENTITY);
-    path = grid0_bcat_path((const char*)directory_name->v, (const char*)file_name->v);
+    path = linksol_bcat_path((const char*)directory_name->v, (const char*)file_name->v);
     if (!path) R_THROW(BCAT_FAILED_OPEN_ENTITY);
     FILE* stream = snx_fopen(path, "rb");
     free(path);
@@ -937,7 +937,7 @@ static int nn_bcat_detail_ipc_IDeliveryCacheFileService_Open(SvcObj* self, const
 }
 static FILE* bcat_file(SvcObj* self) {
     BcatFile* f = self->data;
-    char* path = grid0_bcat_path(f->directory, f->file);
+    char* path = linksol_bcat_path(f->directory, f->file);
     FILE* stream = path ? snx_fopen(path, "rb") : NULL;
     free(path);
     return stream;

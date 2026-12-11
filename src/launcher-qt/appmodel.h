@@ -86,7 +86,7 @@ public:
     static QString catalogFor(const QString& iniLanguage); // the game ini's language value -> catalog code
     qint64 gamePid() const { return game_ ? game_->processId() : 0; }
     QDateTime gameStarted() const { return started_; }
-    bool gameOnline() const { return gameOnline_; } // this run was started with the GRID0+ sign-in
+    bool gameOnline() const { return gameOnline_; } // this run was started with the LinkSol sign-in
     // the runtime's status for the rich presence, beside its log (src/nx/runtime/inkypaint_presence.c)
     QString presenceFile() const;
     // made by the runtime when Escape is pressed in the game (src/nx/runtime/inkypaint_launcher.c), beside presenceFile()
@@ -127,12 +127,12 @@ public:
     Q_INVOKABLE void prepare();
     Q_INVOKABLE void installDlc(const QString& file);
     Q_INVOKABLE void installDlcs(const QStringList& files);
-    Q_INVOKABLE void recompile(); // for the GRID0+ patches: the extraction is kept, so it is the recompile alone
+    Q_INVOKABLE void recompile(); // for the LinkSol patches: the extraction is kept, so it is the recompile alone
     // Every Recompile button asks first, and nothing changes until the answer is yes: the old code is deleted as the
     // recompile starts. full is the Files page's, which sets the game up again as requestPrepare does
     Q_INVOKABLE void askRecompile(bool full = false);
     Q_INVOKABLE void answerRecompile(bool yes);
-    // Setting up asks about online play first: signed in, GRID0+'s patches are downloaded before the recompile, so they
+    // Setting up asks about online play first: signed in, LinkSol's patches are downloaded before the recompile, so they
     // are compiled in the first time instead of needing a second recompile after signing in
     Q_INVOKABLE void requestPrepare(); // signed in: patches, then prepare. Otherwise asks (setupStep askingOnline)
     Q_INVOKABLE void prepareOffline(); // the question answered no: prepare without the patches
@@ -189,7 +189,7 @@ private:
     QString launcherLanguage_ = QStringLiteral("en");
     QString language_ = QStringLiteral("en");
 
-    bool gameOnline_ = false; // the running game got the GRID0+ password: it plays online
+    bool gameOnline_ = false; // the running game got the LinkSol password: it plays online
     int optimization_ = 3;    // the recompile's level for the game's code, kept for the next recompile
     bool profileTiers_ = false;   // the recompile's --aot_profile_tiers
     bool branchProfiles_ = true;  // the recompile's branch weights, from the profile that matches the build

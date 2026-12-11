@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
-// The SwitchNet Local CA, GRID0+'s servers' issuer: public, it grants nothing on its own (src/launcher's Grid0.ca)
+// The SwitchNet Local CA, LinkSol's servers' issuer: public, it grants nothing on its own (src/launcher's LinkSol.ca)
 "-----BEGIN CERTIFICATE-----\n"
 "MIIFUzCCAzugAwIBAgIUKALTNIY52NJHmZslx9FR6x3uCJQwDQYJKoZIhvcNAQEL\n"
 "BQAwMTEbMBkGA1UEAwwSU3dpdGNoTmV0IExvY2FsIENBMRIwEAYDVQQKDAlTd2l0\n"

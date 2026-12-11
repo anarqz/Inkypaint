@@ -5,17 +5,17 @@
 #include <QNetworkAccessManager>
 #include <QObject>
 
-/// GRID0+'s patches to the game's code: IPS files for the 12.0.1 executable, from the newest patches-<serial> release
-/// of GRID0-net/GRID0plus-cfw (the Mac launcher's Grid0Patches.swift). inkypaint compiles the game ahead of time, so a
-/// patch is a mod (mods/grid0plus-<category>/exefs/<build ID>.ips in the game's data folder), and the game is
+/// LinkSol's patches to the game's code: IPS files for the 12.0.1 executable, from the newest patches-<serial> release
+/// of LinkSol-Network/LinkSol-cfw (the Mac launcher's LinkSolPatches.swift). inkypaint compiles the game ahead of time, so a
+/// patch is a mod (mods/linksolplus-<category>/exefs/<build ID>.ips in the game's data folder), and the game is
 /// recompiled with it. Each file is checked against the release manifest's SHA-256 before anything is written
-class Grid0Patches : public QObject {
+class LinkSolPatches : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString status READ status NOTIFY changed) // unknown, checking, current, failed
     Q_PROPERTY(QString tag READ tag NOTIFY changed)
     Q_PROPERTY(QString failure READ failure NOTIFY changed)
 public:
-    explicit Grid0Patches(QObject* parent = nullptr);
+    explicit LinkSolPatches(QObject* parent = nullptr);
     QString status() const { return status_; }
     QString tag() const { return tag_; }
     QString failure() const { return failure_; }

@@ -4,16 +4,16 @@ import CryptoKit
 import Foundation
 import Observation
 
-/// GRID0+'s patches to the game's code (the certificate pinning it skips, the small-match fix...): IPS files for the
-/// 12.0.1 executable, from the newest patches-<serial> release of GRID0-net/GRID0plus-cfw, the release the console
-/// Toolbox and the GRID0 emulators install from. inkypaint compiles the game ahead of time, so a patch is a mod
-/// (mods/grid0plus-<category>/exefs/<build ID>.ips in the game's data folder), and the game is recompiled with it.
+/// LinkSol's patches to the game's code (the certificate pinning it skips, the small-match fix...): IPS files for the
+/// 12.0.1 executable, from the newest patches-<serial> release of LinkSol-Network/LinkSol-cfw, the release the console
+/// Toolbox and the LinkSol emulators install from. inkypaint compiles the game ahead of time, so a patch is a mod
+/// (mods/linksolplus-<category>/exefs/<build ID>.ips in the game's data folder), and the game is recompiled with it.
 ///
-/// Each file is checked against the release manifest's SHA-256 before it is written. The grid0plus- mods are this
+/// Each file is checked against the release manifest's SHA-256 before it is written. The linksolplus- mods are this
 /// class's alone: one the manifest no longer lists is removed. The files are downloaded, never kept in the app.
 @Observable
 @MainActor
-final class Grid0Patches {
+final class LinkSolPatches {
     enum Status: Equatable {
         case unknown, checking
         case current(String)          // the release's tag
@@ -22,15 +22,15 @@ final class Grid0Patches {
 
     private(set) var status: Status = .unknown
     /// Files were added, replaced or removed since the last recompile (kept across launches)
-    private(set) var changed = UserDefaults.standard.bool(forKey: "grid0PatchesChanged")
+    private(set) var changed = UserDefaults.standard.bool(forKey: "linksolPatchesChanged")
     private func setChanged(_ on: Bool) {
         changed = on
-        UserDefaults.standard.set(on, forKey: "grid0PatchesChanged")
+        UserDefaults.standard.set(on, forKey: "linksolPatchesChanged")
     }
 
-    private static let releases = URL(string: "https://api.github.com/repos/GRID0-net/GRID0plus-cfw/releases?per_page=30")!
-    private static let downloads = "https://github.com/GRID0-net/GRID0plus-cfw/releases/download/"
-    private static let prefix = "grid0plus-"
+    private static let releases = URL(string: "https://api.github.com/repos/LinkSol-Network/LinkSol-cfw/releases?per_page=30")!
+    private static let downloads = "https://github.com/LinkSol-Network/LinkSol-cfw/releases/download/"
+    private static let prefix = "linksolplus-"
 
     struct Entry {
         let category: String
@@ -42,7 +42,7 @@ final class Grid0Patches {
         paths.gameDir.appendingPathComponent("\(paths.titleID)_data/mods", isDirectory: true)
     }
     static func file(_ paths: GamePaths, _ category: String) -> URL {
-        modsFolder(paths).appendingPathComponent("\(prefix)\(category)/exefs/\(Grid0.gameBuild).ips")
+        modsFolder(paths).appendingPathComponent("\(prefix)\(category)/exefs/\(LinkSol.gameBuild).ips")
     }
     /// Whether any patch is installed
     static func installed(_ paths: GamePaths) -> Bool {
@@ -71,13 +71,13 @@ final class Grid0Patches {
         do {
             let tag = try await newestTag()
             let entries = try await manifest(tag)
-            guard !entries.isEmpty else { throw Grid0Error.refused(L("The newest GRID0+ release has no patches for 12.0.1.")) }
+            guard !entries.isEmpty else { throw LinkSolError.refused(L("The newest LinkSol release has no patches for 12.0.1.")) }
             let fm = FileManager.default
             var downloaded: [(Entry, Data)] = []
             for e in entries where (try? Data(contentsOf: Self.file(paths, e.category))).map(Self.sha256) != e.sha256 {
                 let (data, response) = try await URLSession.shared.data(from: URL(string: Self.downloads + tag + "/" + e.asset)!)
                 guard (response as? HTTPURLResponse)?.statusCode == 200, Self.sha256(data) == e.sha256 else {
-                    throw Grid0Error.refused(L("%1 doesn't match the release's manifest. Nothing was changed.", e.category))
+                    throw LinkSolError.refused(L("%1 doesn't match the release's manifest. Nothing was changed.", e.category))
                 }
                 downloaded.append((e, data))
             }
@@ -110,7 +110,7 @@ final class Grid0Patches {
         request.setValue("inkypaint", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw Grid0Error.unreachable(L("GitHub answered %1", (response as? HTTPURLResponse)?.statusCode ?? 0))
+            throw LinkSolError.unreachable(L("GitHub answered %1", (response as? HTTPURLResponse)?.statusCode ?? 0))
         }
         return data
     }
@@ -123,7 +123,7 @@ final class Grid0Patches {
                   let serial = Int(tag.dropFirst(8)) else { return nil }
             return (serial, tag)
         }
-        guard let newest = tags.max(by: { $0.0 < $1.0 }) else { throw Grid0Error.refused(L("No GRID0+ patch release was found.")) }
+        guard let newest = tags.max(by: { $0.0 < $1.0 }) else { throw LinkSolError.refused(L("No LinkSol patch release was found.")) }
         return newest.1
     }
 
@@ -137,8 +137,8 @@ final class Grid0Patches {
         for p in patches where (p["targets"] as? [String])?.contains("emulator") == true {
             guard let dest = p["dest"] as? String, let sha = p["sha256"] as? String, let asset = p["asset"] as? String,
                   let match = dest.wholeMatch(of: safe), sha.wholeMatch(of: #/[a-f0-9]{64}/#) != nil, asset == sha + ".ips"
-            else { throw Grid0Error.refused(L("The GRID0+ manifest has an entry inkypaint can't trust.")) }
-            if String(match.2).uppercased() == Grid0.gameBuild { out.append(Entry(category: String(match.1), sha256: sha, asset: asset)) }
+            else { throw LinkSolError.refused(L("The LinkSol manifest has an entry inkypaint can't trust.")) }
+            if String(match.2).uppercased() == LinkSol.gameBuild { out.append(Entry(category: String(match.1), sha256: sha, asset: asset)) }
         }
         return out
     }

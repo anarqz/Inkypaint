@@ -5,15 +5,15 @@ prepare the game to verify, extract and recompile it without decryption keys. Se
 for supported packages and limits.
 
 **Game shortcuts…** on Play creates a desktop app shortcut or adds the selected game to Steam with artwork.
-Both run the game without a launcher window, retaining settings and secure GRID0+ sign-in. See
+Both run the game without a launcher window, retaining settings and secure LinkSol sign-in. See
 [shortcuts and gaming mode](../../docs/dev/shortcuts-gaming-mode.md) for usage and Steam Input/gyro details.
 
-the SwiftUI launcher for macOS 26 and later! it handles setting up Splatoon 3, starting it, and signing into GRID0+.
+the SwiftUI launcher for macOS 26 and later! it handles setting up Splatoon 3, starting it, and signing into LinkSol.
 these are the main pages:
 
 - **Play**: starts the game and stops it. It also shows the frame rate, resolution and shader settings.
-- **Online**: online play on GRID0+, the community's servers. You sign in with your GRID0+ account, see your friend
-  code and your friends, add friends by code, and answer friend requests. It also downloads GRID0+'s patches for the
+- **Online**: online play on LinkSol, the community's servers. You sign in with your LinkSol account, see your friend
+  code and your friends, add friends by code, and answer friend requests. It also downloads LinkSol's patches for the
   game's code and recompiles the game with them.
 - **Settings**: edits the game's settings file, `<data>/recompiled/0100C2500FC20000/0100C2500FC20000.ini`.
 - **Game Files**: sets the game up. You pick the base NSP, the 12.0.1 update and `prod.keys` (drag them in, or point
@@ -88,16 +88,16 @@ from the checkout.
 
 ## Online play
 
-The launcher talks to GRID0+ with the Mac's own TLS (Network.framework). It trusts the server only when its
-certificate chains to the SwitchNet Local CA and names the host it answers for. Your password stays in `~/Library/Application Support/inkypaint/Credentials/grid0.json`, with mode 0600
+The launcher talks to LinkSol with the Mac's own TLS (Network.framework). It trusts the server only when its
+certificate chains to the SwitchNet Local CA and names the host it answers for. Your password stays in `~/Library/Application Support/inkypaint/Credentials/linksol.json`, with mode 0600
 inside an owner-only directory. Rebuilds do not request login-Keychain authentication. An old Keychain entry is
-migrated only if macOS permits reading it without a prompt; otherwise sign in to GRID0+ once. When **Play online** is on, the launcher sets `network=1`, `grid0=1`, `grid0_server` and `grid0_user` in
+migrated only if macOS permits reading it without a prompt; otherwise sign in to LinkSol once. When **Play online** is on, the launcher sets `network=1`, `linksol=1`, `linksol_server` and `linksol_user` in
 the game's settings, and hands the game the password on its standard input when it starts. The game then signs in
-itself (`src/nx/hle/services/network/grid0.c`). The game's own TLS finds the Mac's trusted roots and the SwitchNet CA
+itself (`src/nx/hle/services/network/linksol.c`). The game's own TLS finds the Mac's trusted roots and the SwitchNet CA
 where a console has its firmware's, so no firmware is needed.
 
-The patches come from the newest `patches-<serial>` release of GRID0-net/GRID0plus-cfw. Each file is checked against
-the release's manifest. They go in the game's data folder as mods, `mods/grid0plus-<category>/exefs/<build ID>.ips`,
+The patches come from the newest `patches-<serial>` release of LinkSol-Network/LinkSol-cfw. Each file is checked against
+the release's manifest. They go in the game's data folder as mods, `mods/linksolplus-<category>/exefs/<build ID>.ips`,
 and only count once the game is recompiled. The Online page offers that recompile, which keeps the extraction.
 
 The Play page shows the game's logo when `local/branding/splatoon3-logo.png` exists at build time (a transparent PNG;

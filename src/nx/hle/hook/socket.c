@@ -4,7 +4,7 @@
    library with its default configuration, which asks CreateClientServiceByHipc for one bsd session. The game's gRPC
    thread then polls its wake-up descriptor with no timeout, and that call keeps the only session. Every other socket
    call of the game (the one that would wake the poll included) waits for a free session, so the game never opens a
-   connection. The handler asks for three sessions, which is the count the Eglantine patch GRID0_SOCKET_SESSIONS gives.
+   connection. The handler asks for three sessions, which is the count the Eglantine patch LINKSOL_SOCKET_SESSIONS gives.
    The function's own code then runs with that count */
 #include "nx/hle/hook/hook.h"
 #include "hle/hook/hooks.hook.h"
