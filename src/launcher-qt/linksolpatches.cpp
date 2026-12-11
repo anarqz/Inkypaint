@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "linksolpatches.h"
+#include "ed25519.h"
 #include "linksol.h"
 #include <QCryptographicHash>
 #include <QDir>
@@ -14,16 +15,28 @@
 #include <QSettings>
 #include <memory>
 
-static const QString releases = "https://git.doughston.dev/api/v1/repos/LinkSol-Network/LinkSol-cfw/releases?limit=30";
-static const QString downloads = "https://git.doughston.dev/LinkSol-Network/LinkSol-cfw/releases/download/";
+// The Ed25519 key (32 bytes, base64) every patch manifest is signed with. It is the public half of
+// `switchnetctl patches keygen` on the LinkSol server. Changing the key means a new launcher release.
+static const char* patchesPubKeyB64 = "QyKjQfUI/DrycGMdWCEmrCYc0kGRvz+1ZPOmjsZnWG0=";
+
 static const QString prefix = "linksolplus-";
 
-static QString modsFolder(const GamePaths& p) { return QDir(p.gameDir()).filePath(p.titleID + "_data/mods"); }
-static QString patchFile(const GamePaths& p, const QString& category) {
-    return QDir(modsFolder(p)).filePath(prefix + category + "/exefs/" + LinkSol::gameBuild + ".ips");
+static QString patchesBaseUrl() {
+    QString host = QSettings().value("linksolServer", LinkSol::defaultServer).toString().trimmed();
+    if (host.isEmpty()) host = LinkSol::defaultServer;
+    // The real server serves the set on its public certificate. Any other server (a dev server) uses
+    // the toolbox port, whose certificate comes from the private CA.
+    if (host == LinkSol::defaultServer) return QStringLiteral("https://linksol.doughston.dev/linksolplus/patches/");
+    return QStringLiteral("https://%1:8443/linksolplus/patches/").arg(host);
 }
+
+static QString modsFolder(const GamePaths& p) { return QDir(p.gameDir()).filePath(p.titleID + "_data/mods"); }
 static QString sha256(const QByteArray& data) {
     return QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
+}
+
+static bool verifySignature(const QByteArray& manifest, const QByteArray& sigB64) {
+    return ed25519Verify(manifest, QByteArray::fromBase64(sigB64.trimmed()), QByteArray::fromBase64(patchesPubKeyB64));
 }
 
 LinkSolPatches::LinkSolPatches(QObject* parent) : QObject(parent) {}
@@ -61,15 +74,27 @@ void LinkSolPatches::get(const QString& url, std::function<void(const QByteArray
         reply->deleteLater();
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         if (reply->error() != QNetworkReply::NoError || status != 200)
-            return done({}, status ? tr("GitHub answered %1").arg(status) : reply->errorString());
+            return done({}, status ? tr("LinkSol server answered %1").arg(status) : reply->errorString());
         done(reply->readAll(), QString());
     });
 }
 
 namespace {
-struct Entry {
-    QString category, sha, asset;
+struct WantedFile {
+    QString modDir;  // e.g. "linksolplus-s3certpin_bypass" or "linksolplus-dialogs"
+    QString relPath; // e.g. "exefs/28C4...ips" or "romfs/Mals/EUen.Product.c00.sarc.zs"
+    QString sha;
 };
+}
+
+static bool validModDest(const QString& dest) {
+    if (dest.isEmpty() || dest.size() > 240 || dest.startsWith('/') || dest.contains('\\')) return false;
+    QStringList segs = dest.split('/');
+    if (segs.size() < 2) return false;
+    if (segs[0] != "romfs" && segs[0] != "exefs" && segs[0] != "cheats") return false;
+    for (const QString& s : segs)
+        if (s.isEmpty() || s == "." || s == ".." || s.startsWith('.')) return false;
+    return true;
 }
 
 void LinkSolPatches::update(const GamePaths& paths) {
@@ -77,67 +102,93 @@ void LinkSolPatches::update(const GamePaths& paths) {
     if (status_ == "checking") return;
     status_ = "checking";
     emit changed();
-    get(releases, [this, paths](const QByteArray& data, const QString& error) {
+
+    const QString base = patchesBaseUrl();
+    get(base + "manifest.json", [this, paths, base](const QByteArray& manifestData, const QString& error) {
         if (!error.isEmpty()) return fail(tr("Couldn't reach LinkSol's patches: %1").arg(error));
-        int best = -1;
-        QString tag;
-        for (const QJsonValue& v : QJsonDocument::fromJson(data).array()) { // the highest patches-<serial>
-            QJsonObject r = v.toObject();
-            QString t = r.value("tag_name").toString();
-            bool ok = false;
-            int serial = t.mid(8).toInt(&ok);
-            if (!r.value("draft").toBool() && t.startsWith("patches-") && ok && serial > best) best = serial, tag = t;
-        }
-        if (tag.isEmpty()) return fail(tr("No LinkSol patch release was found."));
-        get(downloads + tag + "/manifest.json", [this, paths, tag](const QByteArray& data, const QString& error) {
-            if (!error.isEmpty()) return fail(tr("Couldn't read the LinkSol manifest: %1").arg(error));
-            // the patches for emulators and this build; a malformed entry rejects the whole manifest
-            static const QRegularExpression safe("^exefs_patches/([A-Za-z0-9_-][A-Za-z0-9_.-]*)/([A-Fa-f0-9]+)\\.ips$");
+        get(base + "manifest.json.sig", [this, paths, base, manifestData](const QByteArray& sigData, const QString& sigErr) {
+            if (!sigErr.isEmpty()) return fail(tr("Couldn't read the LinkSol manifest signature: %1").arg(sigErr));
+            if (!verifySignature(manifestData, sigData))
+                return fail(tr("The LinkSol manifest signature could not be verified."));
+
+            QJsonObject root = QJsonDocument::fromJson(manifestData).object();
+            int serial = root.value("serial").toInt(-1);
+            if (serial <= 0) return fail(tr("The LinkSol manifest has no valid serial."));
+            QString tag = QStringLiteral("patches-%1").arg(serial);
+
+            static const QRegularExpression safePatch("^exefs_patches/([A-Za-z0-9_-][A-Za-z0-9_.-]*)/([A-Fa-f0-9]+)\\.ips$");
             static const QRegularExpression hex64("^[a-f0-9]{64}$");
-            auto entries = std::make_shared<QList<Entry>>();
-            for (const QJsonValue& v : QJsonDocument::fromJson(data).object().value("patches").toArray()) {
+            auto entries = std::make_shared<QList<WantedFile>>();
+
+            for (const QJsonValue& v : root.value("patches").toArray()) {
                 QJsonObject p = v.toObject();
                 if (!p.value("targets").toArray().contains(QJsonValue("emulator"))) continue;
-                QString dest = p.value("dest").toString(), sha = p.value("sha256").toString(),
-                        asset = p.value("asset").toString();
-                QRegularExpressionMatch m = safe.match(dest);
-                if (!m.hasMatch() || !hex64.match(sha).hasMatch() || asset != sha + ".ips")
+                QString tid = p.value("title_id").toString().toUpper();
+                if (!tid.isEmpty() && tid != paths.titleID.toUpper()) continue;
+                QString dest = p.value("dest").toString(), sha = p.value("sha256").toString();
+                QRegularExpressionMatch m = safePatch.match(dest);
+                if (!m.hasMatch() || !hex64.match(sha).hasMatch())
                     return fail(tr("The LinkSol manifest has an entry inkypaint can't trust."));
-                if (m.captured(2).toUpper() == LinkSol::gameBuild) entries->append({m.captured(1), sha, asset});
+                if (m.captured(2).toUpper() == LinkSol::gameBuild)
+                    entries->append({prefix + m.captured(1), "exefs/" + LinkSol::gameBuild + ".ips", sha});
             }
+
+            for (const QJsonValue& v : root.value("mods").toArray()) {
+                QJsonObject mod = v.toObject();
+                if (!mod.value("targets").toArray().contains(QJsonValue("emulator"))) continue;
+                if (mod.value("title_id").toString().toUpper() != paths.titleID.toUpper()) continue;
+                QJsonArray builds = mod.value("build_ids").toArray();
+                if (!builds.isEmpty()) {
+                    bool matchBuild = false;
+                    for (const QJsonValue& b : builds)
+                        if (b.toString().toUpper() == LinkSol::gameBuild) matchBuild = true;
+                    if (!matchBuild) continue;
+                }
+                QString modId = mod.value("id").toString();
+                if (modId.isEmpty() || modId.contains('/') || modId.contains(".."))
+                    return fail(tr("The LinkSol manifest has an invalid mod id."));
+                for (const QJsonValue& fv : mod.value("files").toArray()) {
+                    QJsonObject f = fv.toObject();
+                    QString dest = f.value("dest").toString(), sha = f.value("sha256").toString();
+                    if (!validModDest(dest) || !hex64.match(sha).hasMatch())
+                        return fail(tr("The LinkSol manifest has a mod file inkypaint can't trust."));
+                    entries->append({prefix + modId, dest, sha});
+                }
+            }
+
             if (entries->isEmpty()) return fail(tr("The newest LinkSol release has no patches for 12.0.1."));
-            // what differs is downloaded first; nothing is written until every file has checked out
-            auto downloaded = std::make_shared<QList<QPair<Entry, QByteArray>>>();
+
+            auto downloaded = std::make_shared<QList<QPair<WantedFile, QByteArray>>>();
             auto next = std::make_shared<std::function<void(int)>>();
-            *next = [this, paths, tag, entries, downloaded, next](int i) {
+            *next = [this, paths, tag, base, entries, downloaded, next](int i) {
                 if (i == entries->size()) {
                     for (const auto& d : *downloaded) {
-                        QString path = patchFile(paths, d.first.category);
+                        QString path = QDir(modsFolder(paths)).filePath(d.first.modDir + "/" + d.first.relPath);
                         QDir().mkpath(QFileInfo(path).absolutePath());
                         QSaveFile f(path);
                         if (!f.open(QIODevice::WriteOnly) || f.write(d.second) < 0 || !f.commit())
-                            return fail(tr("Couldn't write the patch %1.").arg(d.first.category));
+                            return fail(tr("Couldn't write %1.").arg(d.first.relPath));
                     }
-                    QSet<QString> wanted;
-                    for (const Entry& e : *entries) wanted.insert(prefix + e.category);
+                    QSet<QString> wantedDirs;
+                    for (const WantedFile& e : *entries) wantedDirs.insert(e.modDir);
                     bool removed = false;
                     for (const QString& m : QDir(modsFolder(paths)).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
-                        if (m.startsWith(prefix) && !wanted.contains(m))
+                        if (m.startsWith(prefix) && !wantedDirs.contains(m))
                             removed = QDir(QDir(modsFolder(paths)).filePath(m)).removeRecursively() || removed;
                     if (!downloaded->isEmpty() || removed) QSettings().setValue("linksolPatchesChanged", true);
                     status_ = "current";
                     tag_ = tag;
                     emit changed();
-                    *next = nullptr; // the closure held itself
+                    *next = nullptr;
                     return;
                 }
-                const Entry e = entries->at(i);
-                QFile have(patchFile(paths, e.category));
+                const WantedFile e = entries->at(i);
+                QString path = QDir(modsFolder(paths)).filePath(e.modDir + "/" + e.relPath);
+                QFile have(path);
                 if (have.open(QIODevice::ReadOnly) && sha256(have.readAll()) == e.sha) return (*next)(i + 1);
-                get(downloads + tag + "/" + e.asset, [this, e, i, downloaded, next](const QByteArray& data, const QString& error) {
+                get(base + "files/" + e.sha, [this, e, i, downloaded, next](const QByteArray& data, const QString& error) {
                     if (!error.isEmpty() || sha256(data) != e.sha)
-                        return fail(tr("%1 doesn't match the release's manifest. Nothing was changed.").arg(e.category));
-
+                        return fail(tr("%1 doesn't match the manifest. Nothing was changed.").arg(e.relPath));
                     downloaded->append({e, data});
                     (*next)(i + 1);
                 });

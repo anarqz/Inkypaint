@@ -15,7 +15,7 @@ qt_standard_project_setup(REQUIRES 6.5)
 
 qt_add_executable(inkypaint WIN32
     main.cpp launchersettings.cpp launchersettings.h game.cpp game.h inifile.cpp inifile.h gamesettings.cpp gamesettings.h preparer.cpp preparer.h
-    linksol.cpp linksol.h linksolpatches.cpp linksolpatches.h onlinemodel.cpp onlinemodel.h keynames.cpp keynames.h modfiles.cpp modfiles.h modsmodel.cpp modsmodel.h
+    ed25519.cpp ed25519.h linksol.cpp linksol.h linksolpatches.cpp linksolpatches.h onlinemodel.cpp onlinemodel.h keynames.cpp keynames.h modfiles.cpp modfiles.h modsmodel.cpp modsmodel.h
     appmodel.cpp appmodel.h discordipc.h discordpresence.cpp discordpresence.h presencescene.cpp presencescene.h
     presencemodel.cpp presencemodel.h updater.cpp updater.h translator.cpp translator.h)
 add_library(inkypaint-shortcuts STATIC ../launcher/Shortcuts/shortcuts.cpp)
@@ -36,7 +36,7 @@ set(INKYPAINT_DISCORD_APP_ID_RAIDERS "1568601372507508756" CACHE STRING "Discord
 # for the update banner. A plain variable, not a cache entry: a cache entry keeps the value of the first configure, so
 # a bump here never reached a build folder made before it. The unset drops such an old entry
 unset(INKYPAINT_VERSION CACHE)
-set(INKYPAINT_VERSION "0.3.2")
+set(INKYPAINT_VERSION "0.3.3")
 target_compile_definitions(inkypaint PRIVATE INKYPAINT_DISCORD_APP_ID="${INKYPAINT_DISCORD_APP_ID}"
     INKYPAINT_DISCORD_APP_ID_RAIDERS="${INKYPAINT_DISCORD_APP_ID_RAIDERS}" INKYPAINT_VERSION="${INKYPAINT_VERSION}")
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
