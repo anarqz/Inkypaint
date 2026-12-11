@@ -16,7 +16,7 @@ void snx_users_init(void) {
                          why, sizeof why))
         fatal("The console's users: %s", why);
     const char* nickname = g_settings.offline_player_name;
-    if (!g_settings.linksol && nickname[0]) {
+    if (!g_settings.link_sol && nickname[0]) {
         if (snx_users_nickname_valid(nickname))
             memcpy(g_users[snx_users_selected_number() - 1].nickname, nickname, strlen(nickname) + 1);
         else

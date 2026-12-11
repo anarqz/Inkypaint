@@ -275,15 +275,15 @@ done:
 static X509* read_ca(void) {
     BIO* bio;
     X509* ca;
-    if (g_settings.linksol_dev_server) {
-        if (!g_settings.linksol_dev_server_ca[0]) {
+    if (g_settings.link_sol_dev_server) {
+        if (!g_settings.link_sol_dev_server_ca[0]) {
             WARN("LinkSol: linksol_dev=1 needs linksol_ca_file, the dev server's CA (scripts/dev-server.sh env): no "
                  "online play\n");
             return NULL;
         }
-        bio = BIO_new_file(g_settings.linksol_dev_server_ca, "r");
+        bio = BIO_new_file(g_settings.link_sol_dev_server_ca, "r");
         ca = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
-        if (!ca) WARN("LinkSol: linksol_ca_file=%s is no PEM certificate: no online play\n", g_settings.linksol_dev_server_ca);
+        if (!ca) WARN("LinkSol: linksol_ca_file=%s is no PEM certificate: no online play\n", g_settings.link_sol_dev_server_ca);
     } else {
         bio = BIO_new_mem_buf(linksol_ca_pem, (int)sizeof linksol_ca_pem - 1);
         ca = bio ? PEM_read_bio_X509(bio, NULL, NULL, NULL) : NULL;
@@ -295,17 +295,17 @@ static X509* read_ca(void) {
 
 void linksol_init(void) {
     HleLinkSol* g = &g_hle.linksol;
-    const char* nat = g_settings.linksol_nat_address;
-    const char* server = g_settings.linksol_server;
+    const char* nat = g_settings.link_sol_nat_address;
+    const char* server = g_settings.link_sol_server;
     X509* ca;
-    if (!g_settings.linksol) return;
+    if (!g_settings.link_sol) return;
     pc_init(&g->cv); /* used only while LinkSol is on */
     password_from_launcher(); /* read even for a dev server, so the launcher's stdin is never left waiting */
     if (!g_settings.network || g_settings.airplane_mode) {
         WARN("LinkSol is on, but the game is offline (network=0 or airplane mode): no online play\n");
         return;
     }
-    if (g_settings.linksol_dev_server) {
+    if (g_settings.link_sol_dev_server) {
         /* the machine's own account, never the LinkSol one the launcher holds */
         OPENSSL_cleanse(g->password, sizeof g->password);
         if (dev_account()) return;
@@ -314,7 +314,7 @@ void linksol_init(void) {
         if (!nat[0] && !strcmp(server, LINKSOL_DEV_SERVER)) nat = LINKSOL_DEV_NAT;
     } else {
         if (!g->password[0]) password_from_file();
-        snprintf(g->user, sizeof g->user, "%s", g_settings.linksol_user);
+        snprintf(g->user, sizeof g->user, "%s", g_settings.link_sol_user);
     }
     if (!g->user[0] || !g->password[0]) {
         WARN("LinkSol is on, but it has no %s: sign in from the launcher's Online page (or set linksol_user, and "
@@ -341,7 +341,7 @@ void linksol_init(void) {
     /* the CA, as DER for the ssl service's certificate list: the game's own TLS trusts it too, so a dev server's
        has to replace it here, not only in this file's requests */
     ca = read_ca();
-    if (!ca && g_settings.linksol_dev_server) return;
+    if (!ca && g_settings.link_sol_dev_server) return;
     if (ca) {
         int n = i2d_X509(ca, NULL);
         unsigned char* p = g->ca;
@@ -349,8 +349,8 @@ void linksol_init(void) {
     }
     X509_free(ca);
     ERR_clear_error();
-    if (!g->ca_size && g_settings.linksol_dev_server) {
-        WARN("LinkSol: linksol_ca_file=%s is larger than %u bytes: no online play\n", g_settings.linksol_dev_server_ca,
+    if (!g->ca_size && g_settings.link_sol_dev_server) {
+        WARN("LinkSol: linksol_ca_file=%s is larger than %u bytes: no online play\n", g_settings.link_sol_dev_server_ca,
              (unsigned)sizeof g->ca);
         return;
     }
@@ -1198,7 +1198,7 @@ static int sign_in_now(void) {
         pm_unlock(&g->lk);
         cJSON_Delete(json);
         free(r.body);
-        WARN("LinkSol: signed in as %s%s\n", g->user, g_settings.linksol_dev_server ? " on the dev server" : "");
+        WARN("LinkSol: signed in as %s%s\n", g->user, g_settings.link_sol_dev_server ? " on the dev server" : "");
         return 0;
     }
     pm_lock(&g->lk);
