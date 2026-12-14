@@ -10,6 +10,10 @@ int linksol_redirect(const char* host, uint8_t ip[4]) {
     (void)host, (void)ip;
     return 0;
 }
+int linksol_console_host(const char* name) {
+    (void)name;
+    return 0;
+}
 int linksol_host_for(const uint8_t ip[4], char* host, size_t size) {
     (void)ip, (void)host, (void)size;
     return 0;

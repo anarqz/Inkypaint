@@ -1119,6 +1119,10 @@ static int nn_ssl_sf_ISslServiceForSystem_CreateContext(SvcObj* self, nn_ssl_sf_
                                                         SvcObj** context) {
     return nn_ssl_sf_ISslService_CreateContext(self, ssl_version, pid, context);
 }
+static int nn_ssl_sf_ISslServiceForSystem_CreateContextForSystem(SvcObj* self, nn_ssl_sf_SslVersion ssl_version,
+                                                                  u64 pid, SvcObj** context) {
+    return nn_ssl_sf_ISslService_CreateContext(self, ssl_version, pid, context);
+}
 static int nn_ssl_sf_ISslServiceForSystem_GetContextCount(SvcObj* self, u32* count) {
     return nn_ssl_sf_ISslService_GetContextCount(self, count);
 }

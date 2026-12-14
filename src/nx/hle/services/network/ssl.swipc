@@ -26,8 +26,10 @@ interface nn::ssl::sf::ISslService is ssl {
     @stub [6] FlushSessionCache(u32 type, buffer<u8, 5> host) -> u32 count;
 }
 
-# ssl:s (15.0.0+), the system's: ssl's commands, on the same contexts. Its own (100 to 105, CreateContextForSystem
-# and the sslsrv thread's core mask) are not served
+# ssl:s (15.0.0+), the system's: ssl's commands, on the same contexts. CreateContextForSystem makes an ordinary
+# context: Splatoon 3's plaza drawing upload opens its TLS through it, and a stub that answered ok with no object
+# failed the upload (nnssl_connect_common 1097, then the error applet). Ryujinx does the same. The sslsrv thread's
+# core mask (101, 102) and the rest are not served
 interface nn::ssl::sf::ISslServiceForSystem is ssl:s {
     [0] CreateContext(nn::ssl::sf::SslVersion ssl_version, pid) -> object<nn::ssl::sf::ISslContext> context;
     [1] GetContextCount() -> u32 count;
@@ -35,6 +37,7 @@ interface nn::ssl::sf::ISslServiceForSystem is ssl:s {
     [3] GetCertificateBufSize(array<nn::ssl::sf::CaCertificateId, 5> ids) -> u32 size;
     @stub [5] SetInterfaceVersion(u32 version);
     @stub [6] FlushSessionCache(u32 type, buffer<u8, 5> host) -> u32 count;
+    [100] CreateContextForSystem(nn::ssl::sf::SslVersion ssl_version, pid) -> object<nn::ssl::sf::ISslContext> context;
 }
 
 interface nn::ssl::sf::ISslContext {
