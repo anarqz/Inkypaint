@@ -371,6 +371,7 @@ static int is_console_host(const char* name) {
     }
     return 0;
 }
+int linksol_console_host(const char* name) { return is_console_host(name); }
 int linksol_redirect(const char* host, uint8_t ip[4]) {
     HleLinkSol* g = &g_hle.linksol;
     int second;

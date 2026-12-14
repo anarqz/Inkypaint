@@ -19,6 +19,8 @@ int linksol_on(void);
 /* 1 and the IPv4 address a lookup of host answers with, when host is one of the console's server domains; 0
    otherwise */
 int linksol_redirect(const char* host, uint8_t ip[4]);
+/* 1 when name is one of the console's server domains, the names linksol_redirect answers */
+int linksol_console_host(const char* name);
 /* 1 and the console's server name last answered with ip, for a TLS connection the game names by its address */
 int linksol_host_for(const uint8_t ip[4], char* host, size_t size);
 /* 1 when a TLS hello to host on LinkSol leaves the server name out (NPLN on the public server) */

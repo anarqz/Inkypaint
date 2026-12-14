@@ -521,7 +521,11 @@ static void conn_prepare(SslConn* c) {
     pm_unlock(&x->lk);
     /* inkypaint: a connection to LinkSol names the console's host it stands in for, which the server routes on, even
        when the game named the address its lookup gave */
+    /* only a connection the game names by a console host, or by an address or nothing: a public name of LinkSol's
+       on the same address (Splatoon 3's drawing uploads go to the server's website) is an ordinary connection, and
+       naming it after whichever console host last answered with that address sent its TLS to the wrong name */
     if (!snx_socket_peer(c->s, &peer) && peer.family == SNX_AF_INET &&
+        (!c->host[0] || snx_net_parse_ipv4(c->host, named) || linksol_console_host(c->host)) &&
         linksol_host_for(peer.addr, console_host, sizeof console_host)) {
         redirected = 1;
         if (!c->host[0] || snx_net_parse_ipv4(c->host, named)) name = console_host;
