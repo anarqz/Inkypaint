@@ -17,6 +17,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -127,7 +128,23 @@ SharedTlsCtx &shared_tls_ctx() {
             CertCloseStore(hStore, 0);
         }
 #else
-        if (SSL_CTX_set_default_verify_paths(ctx) == 1) s.os_roots_loaded = 1;
+        if (SSL_CTX_set_default_verify_paths(ctx) == 1) {
+            s.os_roots_loaded = 1;
+        } else {
+            ERR_clear_error();
+            for (const char *bundle : {
+                     "/etc/ssl/certs/ca-certificates.crt",
+                     "/etc/pki/tls/certs/ca-bundle.crt",
+                     "/etc/ssl/ca-bundle.pem",
+                     "/etc/ssl/cert.pem",
+                 }) {
+                if (SSL_CTX_load_verify_locations(ctx, bundle, nullptr) == 1) {
+                    s.os_roots_loaded = 1;
+                    break;
+                }
+                ERR_clear_error();
+            }
+        }
         ERR_clear_error();
 #endif
 
@@ -308,7 +325,11 @@ void tls_conn_set_host(Ctx *ctx) {
     }
 
     SSL_set_hostflags(conn->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS | X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
-    if (!SSL_set1_host(conn->ssl, candidate.c_str()) || !SSL_set_tlsext_host_name(conn->ssl, candidate.c_str())) {
+    if (!SSL_set1_host(conn->ssl, candidate.c_str())) {
+        ctx->x[0] = ssl_result(999);
+        return;
+    }
+    if (!grid0_unnamed(h, candidate) && !SSL_set_tlsext_host_name(conn->ssl, candidate.c_str())) {
         ctx->x[0] = ssl_result(999);
         return;
     }
@@ -423,6 +444,24 @@ uint32_t tls_do_io(TlsConn *conn, TlsOp op, void *data, uint32_t size, size_t &d
                 conn->verify_error = ssl_result(verify == X509_V_ERR_HOSTNAME_MISMATCH ? 301u : 307u);
                 std::fprintf(stderr, "PC GRID0+ TLS: %s verify failed: %s\n",
                              conn->host.c_str(), X509_verify_cert_error_string(verify));
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+                X509 *leaf = SSL_get1_peer_certificate(conn->ssl);
+#else
+                X509 *leaf = SSL_get_peer_certificate(conn->ssl);
+#endif
+                if (leaf) {
+                    char issuer[128]{};
+                    X509_NAME_get_text_by_NID(X509_get_issuer_name(leaf), NID_commonName, issuer, sizeof(issuer));
+                    std::string low(issuer);
+                    for (char &ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (low.find("nintendo") != std::string::npos) {
+                        std::fprintf(stderr,
+                                     "GRID0+: TLS to %s reached Nintendo's server (issuer %s), not GRID0+. "
+                                     "Turn off VPN domain sniffing or route GRID0+ direct.\n",
+                                     conn->host.c_str(), issuer);
+                    }
+                    X509_free(leaf);
+                }
                 return conn->verify_error;
             }
             const unsigned long ssl_err = ERR_get_error();
@@ -629,8 +668,37 @@ struct GuestBuiltInCert {
 };
 static_assert(sizeof(GuestBuiltInCert) == 0x18);
 
+const std::vector<uint8_t> &active_builtin_ca_der() {
+    static const std::vector<uint8_t> der = [] {
+        if (const char *extra = std::getenv("DM_GRID0_CA_FILE"); extra && *extra) {
+            if (FILE *fp = std::fopen(extra, "rb")) {
+                X509 *cert = PEM_read_X509(fp, nullptr, nullptr, nullptr);
+                if (!cert) {
+                    std::rewind(fp);
+                    cert = d2i_X509_fp(fp, nullptr);
+                }
+                std::fclose(fp);
+                if (cert) {
+                    unsigned char *buf = nullptr;
+                    const int len = i2d_X509(cert, &buf);
+                    X509_free(cert);
+                    if (len > 0 && buf) {
+                        std::vector<uint8_t> out(buf, buf + len);
+                        OPENSSL_free(buf);
+                        return out;
+                    }
+                }
+                ERR_clear_error();
+            }
+        }
+        return std::vector<uint8_t>(grid0_ca_der, grid0_ca_der + sizeof(grid0_ca_der));
+    }();
+    return der;
+}
+
 uint32_t builtin_buf_size() {
-    return static_cast<uint32_t>(2 * sizeof(GuestBuiltInCert) + ((sizeof(grid0_ca_der) + 3u) & ~3u));
+    const auto &der = active_builtin_ca_der();
+    return static_cast<uint32_t>(2 * sizeof(GuestBuiltInCert) + ((der.size() + 3u) & ~3u));
 }
 
 void tls_builtin_size(Ctx *ctx) {
@@ -659,6 +727,7 @@ void tls_builtin_certs(Ctx *ctx) {
         ctx->x[0] = ResFail;
         return;
     }
+    const auto &der = active_builtin_ca_der();
     const uint32_t need = builtin_buf_size();
     if (cap < need) { ctx->x[0] = ssl_result(202); return; }
     auto dst = h.arena.writable(buf_addr, need);
@@ -666,11 +735,11 @@ void tls_builtin_certs(Ctx *ctx) {
     std::fill(dst.begin(), dst.end(), uint8_t{0});
     const uint64_t header_sz = 2 * sizeof(GuestBuiltInCert);
     const GuestBuiltInCert recs[2] = {
-        {0x7e000000, 1, sizeof(grid0_ca_der), buf_addr + header_sz},
+        {0x7e000000, 1, der.size(), buf_addr + header_sz},
         {-1, -1, 0, 0},
     };
     std::memcpy(dst.data(), recs, sizeof(recs));
-    std::memcpy(dst.data() + header_sz, grid0_ca_der, sizeof(grid0_ca_der));
+    std::memcpy(dst.data() + header_sz, der.data(), der.size());
     write_mem(h, out_addr, buf_addr);
     ctx->x[0] = ResOk;
 }

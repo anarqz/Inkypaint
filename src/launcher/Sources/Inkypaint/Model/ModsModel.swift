@@ -199,7 +199,7 @@ enum ModFiles {
 }
 
 /// The Mods page: the game's mods folder, each mod on or off (mods_off= in the game's .ini), and adding one from a
-/// folder or an archive. GRID0+'s own patches are left to the Online page.
+/// folder or an archive. LinkSol's own patches are left to the Online page.
 @Observable
 @MainActor
 final class ModsModel {
@@ -324,7 +324,7 @@ final class ModsModel {
             let issue = ModFiles.normalizeInstalled(mod)
             return Mod(name: name, on: !ModFiles.isOff(off, name), romfs: ModFiles.hasRomfs(mod), code: ModFiles.hasCode(mod), sdmc: ModFiles.hasSdmc(mod), issue: issue)
         }
-        // the code the game was recompiled with, against the code mods played now (GRID0+'s included)
+        // the code the game was recompiled with, against the code mods played now (LinkSol's included)
         needsRecompile = paths.isPrepared
             && ModFiles.stamp(dir, off: off) != ModFiles.recorded(paths.gameDir.appendingPathComponent("\(paths.titleID).abi"))
     }

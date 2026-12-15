@@ -117,16 +117,24 @@ bool NvnVirtualMemory::lookup_contiguous_run(uint64_t address, uint64_t size,
         return true;
     }
     const uint64_t gen = generation_.load(std::memory_order_acquire);
-    thread_local std::array<VmTlsEntry, 8> tls_cache{};
-    thread_local uint32_t tls_next = 0;
-    for (const auto &e : tls_cache) {
-        if (e.vm == this && e.gen == gen && address >= e.vstart && address < e.vend &&
-            size <= e.vend - address) {
-            out_vstart = e.vstart;
-            out_vend = e.vend;
-            out_phys_base = e.phys_base;
-            return true;
-        }
+    thread_local VmTlsEntry tls_hot{};
+    if (tls_hot.vm == this && tls_hot.gen == gen && address >= tls_hot.vstart &&
+        address < tls_hot.vend && size <= tls_hot.vend - address) [[likely]] {
+        out_vstart = tls_hot.vstart;
+        out_vend = tls_hot.vend;
+        out_phys_base = tls_hot.phys_base;
+        return true;
+    }
+    thread_local std::array<VmTlsEntry, 64> tls_cache{};
+    const size_t slot_idx = ((address >> 16) ^ (address >> 24)) & 63u;
+    const auto &e = tls_cache[slot_idx];
+    if (e.vm == this && e.gen == gen && address >= e.vstart && address < e.vend &&
+        size <= e.vend - address) {
+        tls_hot = e;
+        out_vstart = e.vstart;
+        out_vend = e.vend;
+        out_phys_base = e.phys_base;
+        return true;
     }
     std::lock_guard lock(mutex_);
     const auto after = pools_.upper_bound(address);
@@ -141,7 +149,9 @@ bool NvnVirtualMemory::lookup_contiguous_run(uint64_t address, uint64_t size,
     out_vend = base + run.end;
     out_phys_base = run.address;
     const uint64_t cur_gen = generation_.load(std::memory_order_relaxed);
-    tls_cache[tls_next++ & 7u] = {this, cur_gen, out_vstart, out_vend, out_phys_base};
+    const VmTlsEntry fresh{this, cur_gen, out_vstart, out_vend, out_phys_base};
+    tls_hot = fresh;
+    tls_cache[slot_idx] = fresh;
     return true;
 }
 

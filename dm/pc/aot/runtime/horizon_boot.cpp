@@ -20,6 +20,9 @@ namespace {
 constexpr uint32_t InvalidHandle = 0xe401;
 constexpr uint32_t TimedOut = 0xea01;
 constexpr uint32_t Cancelled = 0xec01;
+constexpr uint32_t InvalidEnum = 0xf001;
+constexpr uint32_t SessionClosed = 0xf601;
+constexpr uint32_t SyntheticResourceLimitHandle = 0x30001;
 constexpr auto VsyncPeriod = std::chrono::nanoseconds(1'000'000'000 / 60);
 constexpr uint64_t AliasBase = 0x1105400000;
 constexpr uint64_t AliasSize = 0x1000000000;
@@ -27,21 +30,22 @@ constexpr uint64_t HeapBase = 0x2105400000;
 constexpr uint64_t HeapSize = 0x400000000;
 constexpr uint64_t AslrBase = 0x8000000;
 constexpr uint64_t StackAreaSize = 0x80000000;
+constexpr uint64_t UserExceptionCtxBase = BootTlsBase - 0x4000;
 
-uint64_t get_info(const HorizonBoot &horizon, uint64_t type, uint64_t sub, uint64_t tls) {
+uint32_t get_info(HorizonBoot &horizon, uint64_t type, uint64_t sub, uint64_t tls, uint64_t &out_value) {
+    out_value = 0;
     switch (type) {
-    case 0: return GuestCoreMask;
-    case 1: return 0; // priority mask
-    case 2: return AliasBase;
-    case 3: return AliasSize;
-    case 4: return HeapBase;
-    case 5: return HeapSize;
-    case 6: case 21: return horizon.app_pool;
-    case 7: case 22: return horizon.initial_memory + horizon.heap_size;
-    case 8: return 0; // debugger attached
-    case 16: return horizon.system_resource;
-    case 17: return std::min<uint64_t>(horizon.system_resource, 0x400000);
-    case 18: return horizon.program_id;
+    case 0: out_value = GuestCoreMask; return 0;
+    case 1: out_value = 0; return 0; // priority mask
+    case 2: out_value = AliasBase; return 0;
+    case 3: out_value = AliasSize; return 0;
+    case 4: out_value = HeapBase; return 0;
+    case 5: out_value = HeapSize; return 0;
+    case 6: case 21: case 25: out_value = horizon.app_pool; return 0;
+    case 7: case 22: case 26: out_value = horizon.initial_memory + horizon.heap_size + horizon.alias_mapped_bytes; return 0;
+    case 8: out_value = 0; return 0; // debugger attached
+    case 9: out_value = SyntheticResourceLimitHandle; return 0; // ResourceLimit handle
+    case 10: out_value = 0; return 0; // IdleTickCount
     case 11: { // entropy values stay fixed for the process and differ by sub-ID
         static const auto entropy = [] {
             std::array<uint64_t, 4> values{};
@@ -50,19 +54,42 @@ uint64_t get_info(const HorizonBoot &horizon, uint64_t type, uint64_t sub, uint6
                 value = (static_cast<uint64_t>(random()) << 32) | random();
             return values;
         }();
-        if (sub >= entropy.size()) throw std::runtime_error("Invalid Horizon entropy sub-ID");
-        return entropy[sub];
+        if (sub >= entropy.size()) return InvalidEnum;
+        out_value = entropy[sub];
+        return 0;
     }
-    case 12: return AslrBase;
-    case 13: return (uint64_t(1) << 39) - AslrBase;
-    case 14: return BootStackBase;
-    case 15: return StackAreaSize;
-    case 20: return tls + 0x200;
-    case 23: return 1; // application process
-    case 28: return 0; // no extra alias region
-    case 29: case 30: case 31: case 32: return 0; // no remote GPU region
-    case 33: return 0x1000;
-    default: throw std::runtime_error("Unimplemented Horizon GetInfo type " + std::to_string(type));
+    case 12: out_value = AslrBase; return 0;
+    case 13: out_value = (uint64_t(1) << 39) - AslrBase; return 0;
+    case 14: out_value = BootStackBase; return 0;
+    case 15: out_value = StackAreaSize; return 0;
+    case 16: case 27: out_value = horizon.system_resource; return 0;
+    case 17: out_value = std::min<uint64_t>(horizon.system_resource, 0x400000); return 0;
+    case 18: case 65002: out_value = horizon.program_id; return 0;
+    case 19: { // UserExceptionContextAddress
+        if (!horizon.user_exception_ctx_addr) {
+            if (horizon.arena.query(UserExceptionCtxBase).state == GuestArena::State::Free) {
+                horizon.arena.commit(UserExceptionCtxBase, 0x1000, GuestArena::State::Normal);
+            }
+            horizon.user_exception_ctx_addr = UserExceptionCtxBase;
+        }
+        out_value = horizon.user_exception_ctx_addr;
+        return 0;
+    }
+    case 20: out_value = tls + 0x200; return 0;
+    case 23: out_value = 1; return 0; // application process
+    case 24: out_value = 96; return 0; // FreeThreadCount
+    case 28: out_value = 0; return 0; // no extra alias region
+    case 29: case 30: case 31: case 32: out_value = 0; return 0; // no remote GPU region
+    case 33: out_value = 0x1000; return 0;
+    case 65000: out_value = 0; return 0; // Atmosphere IsEmummc
+    case 65001: out_value = 0xFFFF8001ull; return 0; // Atmosphere MesosphereCurrentProcess (used by exlaunch)
+    default: {
+        static std::unordered_set<uint64_t> logged;
+        if (logged.insert(type).second) {
+            std::cerr << "[Horizon] GetInfo unsupported type=" << type << " sub=" << sub << " -> InvalidEnum\n";
+        }
+        return InvalidEnum;
+    }
     }
 }
 
@@ -276,14 +303,14 @@ void wait_vsync(Ctx *ctx, HorizonBoot &horizon, std::unique_lock<std::mutex> &lo
     ctx->x[0] = TimedOut;
 }
 
-void query_memory(Ctx *ctx, GuestArena &arena) {
-    // QueryMemory. The second output (page info) is returned in x1.
+void query_memory_at(Ctx *ctx, GuestArena &arena, uint64_t address) {
+    // QueryMemory / QueryProcessMemory. The second output (page info) is returned in x1.
     struct MemoryInfo {
         uint64_t address, size;
         uint32_t state, attribute, permission, ipc_count, device_count, padding;
     };
     static_assert(sizeof(MemoryInfo) == 0x28);
-    const auto region = arena.query(ctx->x[2]);
+    const auto region = arena.query(address);
     auto output = arena.writable(ctx->x[0], sizeof(MemoryInfo));
     if (output.empty()) {
         ctx->x[0] = (102u << 9) | 1u; // kernel InvalidAddress
@@ -294,6 +321,10 @@ void query_memory(Ctx *ctx, GuestArena &arena) {
     std::memcpy(output.data(), &info, sizeof info);
     ctx->x[0] = 0;
     ctx->x[1] = 0;
+}
+
+void query_memory(Ctx *ctx, GuestArena &arena) {
+    query_memory_at(ctx, arena, ctx->x[2]);
 }
 } // namespace
 
@@ -340,11 +371,15 @@ void HorizonBoot::set_nvn_api(std::string_view value) {
 }
 
 void HorizonBoot::sync_dynamic_resolution() {
+    const uint64_t display = display_buffer_addr.load(std::memory_order_acquire);
+    if (!display) return;
     constexpr float kBase16x9 = 16.0f / 9.0f;
     uint32_t target_w = 1920;
     uint32_t target_h = 1080;
     if (aspect_mode.load(std::memory_order_relaxed) == 1u && backing_render_w > 1920u && backing_render_h >= 720u) {
-        const float win_ar = std::clamp(window_aspect.load(std::memory_order_relaxed), 0.5f, 4.5f);
+        const float min_ar = 512.0f / static_cast<float>(backing_render_h);
+        const float max_ar = static_cast<float>(backing_render_w) / 360.0f;
+        const float win_ar = std::clamp(window_aspect.load(std::memory_order_relaxed), min_ar, max_ar);
         if (std::fabs(win_ar - kBase16x9) / kBase16x9 >= 0.015f) {
             const float max_ar = static_cast<float>(backing_render_w) / static_cast<float>(backing_render_h);
             if (win_ar <= max_ar) {
@@ -361,8 +396,8 @@ void HorizonBoot::sync_dynamic_resolution() {
         }
     }
     const float target_ar = static_cast<float>(target_w) / static_cast<float>(target_h);
-    const uint32_t prev_w = live_render_w.exchange(target_w, std::memory_order_relaxed);
-    const uint32_t prev_h = live_render_h.exchange(target_h, std::memory_order_relaxed);
+    const uint64_t extent = (uint64_t(target_w) << 32) | target_h;
+    const uint64_t prev_extent = live_render_extent.exchange(extent, std::memory_order_relaxed);
     render_aspect.store(target_ar, std::memory_order_relaxed);
 
     bool applied = false;
@@ -385,23 +420,21 @@ void HorizonBoot::sync_dynamic_resolution() {
             }
         }
     }
-    if (const uint64_t disp = display_buffer_addr.load(std::memory_order_acquire)) {
-        if (auto crop_mem = arena.writable(disp + 82, 18); crop_mem.size() == 18) {
-            int32_t crop[4]{};
-            std::memcpy(crop, crop_mem.data() + 2, sizeof crop);
-            if (crop[0] != 0 || crop[1] != 0 ||
-                crop[2] != static_cast<int32_t>(target_w) || crop[3] != static_cast<int32_t>(target_h)) {
-                crop_mem[0] = 1; // mCropDirty = 1
-                crop[0] = 0;
-                crop[1] = 0;
-                crop[2] = static_cast<int32_t>(target_w);
-                crop[3] = static_cast<int32_t>(target_h);
-                std::memcpy(crop_mem.data() + 2, crop, sizeof crop);
-                applied = true;
-            }
+    if (auto crop_mem = arena.writable(display + 82, 18); crop_mem.size() == 18) {
+        int32_t crop[4]{};
+        std::memcpy(crop, crop_mem.data() + 2, sizeof crop);
+        if (crop[0] != 0 || crop[1] != 0 ||
+            crop[2] != static_cast<int32_t>(target_w) || crop[3] != static_cast<int32_t>(target_h)) {
+            crop[0] = 0;
+            crop[1] = 0;
+            crop[2] = static_cast<int32_t>(target_w);
+            crop[3] = static_cast<int32_t>(target_h);
+            std::memcpy(crop_mem.data() + 2, crop, sizeof crop);
+            crop_mem[0] = 1; // mCropDirty = 1
+            applied = true;
         }
     }
-    if (applied || prev_w != target_w || prev_h != target_h) {
+    if (applied || prev_extent != extent) {
         static uint32_t logged_w = 0, logged_h = 0;
         if (logged_w != target_w || logged_h != target_h) {
             logged_w = target_w;
@@ -433,6 +466,14 @@ void HorizonBoot::read_profile(const std::filesystem::path &path, std::string_vi
         }
         if (key == "device_api") {
             set_nvn_api(value);
+            continue;
+        }
+        if (key == "pc_fragment_zero_w") {
+            unsigned location = 0;
+            if (value.size() != 16 || value.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                !(fields >> location) || location >= 32)
+                throw std::runtime_error("Invalid nxnative profile value for " + key);
+            fragment_zero_w[value] |= uint32_t{1} << location;
             continue;
         }
         if (key == "op_mode") {
@@ -530,6 +571,11 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
     case 0x06:
         query_memory(ctx, horizon.arena);
         return;
+    case 0x07: { // ExitProcess
+        lock.unlock();
+        horizon.threads.stop();
+        std::_Exit(0);
+    }
     case 0x11: { // SignalEvent
         const uint32_t h = static_cast<uint32_t>(ctx->x[0]);
         if (const auto ge = horizon.generic_events.find(h); ge != horizon.generic_events.end()) {
@@ -563,11 +609,41 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
         }
         return;
     }
+    case 0x13: // MapSharedMemory(handle=x0, addr=x1, size=x2, perm=x3)
+    case 0x14: { // UnmapSharedMemory(handle=x0, addr=x1, size=x2)
+        const auto addr = ctx->x[1], size = ctx->x[2];
+        if (addr & 0xfff) ctx->x[0] = 0xcc01;
+        else if (!size || (size & 0xfff)) ctx->x[0] = 0xca01;
+        else if (immediate == 0x13 && ctx->x[3] != 1 && ctx->x[3] != 3) ctx->x[0] = 0xd801;
+        else ctx->x[0] = InvalidHandle;
+        return;
+    }
     case 0x15:
         create_transfer_memory(ctx, horizon);
         return;
     case 0x16: { // CloseHandle
         const uint32_t h = static_cast<uint32_t>(ctx->x[0]);
+        if (h == 0xFFFF8000u || h == 0xFFFF8001u || h == SyntheticResourceLimitHandle) {
+            ctx->x[0] = 0;
+            return;
+        }
+        bool closed_local = false;
+        if (auto it = horizon.local_server_sessions.find(h); it != horizon.local_server_sessions.end()) {
+            it->second->server_closed = true;
+            horizon.local_server_sessions.erase(it);
+            horizon.event_cv.notify_all();
+            closed_local = true;
+        }
+        if (auto it = horizon.local_client_sessions.find(h); it != horizon.local_client_sessions.end()) {
+            it->second->client_closed = true;
+            horizon.local_client_sessions.erase(it);
+            horizon.event_cv.notify_all();
+            closed_local = true;
+        }
+        if (closed_local) {
+            ctx->x[0] = 0;
+            return;
+        }
         const bool closed_ev = horizon.generic_events.erase(h) != 0;
         if (closed_ev) horizon.event_cv.notify_all();
         ctx->x[0] = horizon.threads.close(h)
@@ -587,6 +663,9 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
         ctx->x[0] = ok ? 0 : InvalidHandle;
         return;
     }
+    case 0x1e: // GetSystemTick(-> x0 ticks)
+        ctx->x[0] = host_cntvct();
+        return;
     case 0x1f: { // ConnectToNamedPort
         const auto bytes = horizon.arena.readable_prefix(ctx->x[1], 12);
         const auto end = std::ranges::find(bytes, uint8_t{0});
@@ -600,10 +679,38 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
         ctx->x[0] = ctx->x[1] ? 0 : port == "sm:" ? 0xce01 : 0xf201;
         return;
     }
-    case 0x21: // SendSyncRequest
-        ctx->x[0] = horizon.ipc.send(static_cast<uint32_t>(ctx->x[0]),
-            horizon.arena.writable(ctx->tpidrro_el0, 0x100));
+    case 0x20: // SendSyncRequestLight
+    case 0x23: // SendAsyncRequestWithUserBuffer
+        ctx->x[0] = InvalidHandle;
         return;
+    case 0x21: { // SendSyncRequest
+        const uint32_t h = static_cast<uint32_t>(ctx->x[0]);
+        auto msg = horizon.arena.writable(ctx->tpidrro_el0, 0x100);
+        if (const auto it = horizon.local_client_sessions.find(h); it != horizon.local_client_sessions.end()) {
+            auto sess = it->second;
+            if (sess->server_closed || msg.size() < 0x100) {
+                ctx->x[0] = sess->server_closed ? SessionClosed : 0xcc01;
+                return;
+            }
+            std::memcpy(sess->message.data(), msg.data(), 0x100);
+            sess->request_pending = true;
+            sess->reply_pending = false;
+            horizon.event_cv.notify_all();
+            horizon.event_cv.wait(lock, [&] {
+                return sess->reply_pending || sess->server_closed || horizon.threads.is_stopping();
+            });
+            if (sess->reply_pending) {
+                std::memcpy(msg.data(), sess->message.data(), 0x100);
+                sess->reply_pending = false;
+                ctx->x[0] = sess->reply_result;
+            } else {
+                ctx->x[0] = SessionClosed;
+            }
+            return;
+        }
+        ctx->x[0] = horizon.ipc.send(h, msg);
+        return;
+    }
     case 0x22: { // SendSyncRequestWithUserBuffer
         const auto address = ctx->x[0], size = ctx->x[1];
         if (address % 0x1000) ctx->x[0] = 0xcc01;
@@ -612,6 +719,31 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
             const auto buffer = horizon.arena.writable(address, size);
             ctx->x[0] = buffer.empty() ? 0xcc01
                 : horizon.ipc.send(static_cast<uint32_t>(ctx->x[2]), buffer);
+        }
+        return;
+    }
+    case 0x24: { // GetProcessId(-> x1 pid; handle=x1)
+        const uint32_t h = static_cast<uint32_t>(ctx->x[1]);
+        if (h == 0xFFFF8001u || h == 0xFFFF8000u || h == BootThreadHandle || horizon.threads.thread_state(h) >= 0) {
+            ctx->x[0] = 0;
+            ctx->x[1] = 0x80;
+        } else {
+            ctx->x[0] = InvalidHandle;
+            ctx->x[1] = 0;
+        }
+        return;
+    }
+    case 0x25: { // GetThreadId(-> x1 tid; handle=x1)
+        const uint32_t h = static_cast<uint32_t>(ctx->x[1]);
+        if (h == 0xFFFF8000u || h == BootThreadHandle) {
+            ctx->x[0] = 0;
+            ctx->x[1] = BootThreadId;
+        } else if (horizon.threads.thread_state(h) >= 0) {
+            ctx->x[0] = 0;
+            ctx->x[1] = h;
+        } else {
+            ctx->x[0] = InvalidHandle;
+            ctx->x[1] = 0;
         }
         return;
     }
@@ -636,12 +768,220 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
             frame = next;
         }
         message << ')';
+        if (ctx->x[0] & 0x80000000ull) {
+            // Horizon BreakReason_NotificationOnlyFlag: non-fatal notification.
+            std::cerr << message.str() << " [notification-only]\n";
+            ctx->x[0] = 0;
+            return;
+        }
         throw std::runtime_error(message.str());
     }
-    case 0x29:
-        ctx->x[1] = get_info(horizon, ctx->x[1], ctx->x[3], ctx->tpidrro_el0);
+    case 0x27: { // OutputDebugString(str=x0, size=x1)
+        const size_t len = static_cast<size_t>(std::min<uint64_t>(ctx->x[1], 4096));
+        if (len) {
+            const auto text = horizon.arena.readable_prefix(ctx->x[0], len);
+            if (!text.empty()) {
+                std::cerr << "[guest dbg] "
+                          << std::string_view(reinterpret_cast<const char *>(text.data()), text.size());
+                if (text.back() != '\n') std::cerr << '\n';
+            }
+        }
         ctx->x[0] = 0;
         return;
+    }
+    case 0x28: // ReturnFromException
+        ctx->x[0] = 0;
+        return;
+    case 0x29: { // GetInfo
+        uint64_t value = 0;
+        ctx->x[0] = get_info(horizon, ctx->x[1], ctx->x[3], ctx->tpidrro_el0, value);
+        ctx->x[1] = value;
+        return;
+    }
+    case 0x2a: // FlushEntireDataCache
+    case 0x2b: // FlushDataCache(addr=x0, size=x1)
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        ctx->x[0] = 0;
+        return;
+    case 0x2c: // MapPhysicalMemory(addr=x0, size=x1)
+    case 0x2d: // UnmapPhysicalMemory(addr=x0, size=x1)
+    case 0x7c: // MapPhysicalMemoryUnsafe(addr=x0, size=x1)
+    case 0x7d: { // UnmapPhysicalMemoryUnsafe(addr=x0, size=x1)
+        const auto addr = ctx->x[0], size = ctx->x[1];
+        const bool is_map = immediate == 0x2c || immediate == 0x7c;
+        if (addr & 0xfff) ctx->x[0] = 0xcc01;
+        else if (!size || (size & 0xfff)) ctx->x[0] = 0xca01;
+        else if (addr < AliasBase || addr >= AliasBase + AliasSize || size > AliasBase + AliasSize - addr)
+            ctx->x[0] = 0xd401;
+        else {
+            int64_t delta = 0;
+            const bool ok = is_map ? horizon.arena.map_physical_memory(addr, size, &delta)
+                                   : horizon.arena.unmap_physical_memory(addr, size, &delta);
+            if (ok) {
+                if (delta >= 0) horizon.alias_mapped_bytes += static_cast<uint64_t>(delta);
+                else {
+                    const uint64_t sub = static_cast<uint64_t>(-delta);
+                    horizon.alias_mapped_bytes = horizon.alias_mapped_bytes > sub ? horizon.alias_mapped_bytes - sub : 0;
+                }
+            }
+            ctx->x[0] = ok ? 0 : 0xd401;
+        }
+        return;
+    }
+    case 0x2e: // GetDebugFutureThreadInfo
+    case 0x2f: // GetLastThreadInfo
+        ctx->x[0] = InvalidEnum;
+        return;
+    case 0x30: // GetResourceLimitLimitValue(-> x1; handle=x1, resource=x2)
+    case 0x31: { // GetResourceLimitCurrentValue(-> x1; handle=x1, resource=x2)
+        const bool is_limit = immediate == 0x30;
+        const uint32_t res = static_cast<uint32_t>(ctx->x[2]);
+        uint64_t val = 0;
+        switch (res) {
+        case 0: // PhysicalMemory
+            val = is_limit ? horizon.app_pool : (horizon.initial_memory + horizon.heap_size + horizon.alias_mapped_bytes);
+            break;
+        case 1: // ThreadCount
+            val = is_limit ? 96 : 4;
+            break;
+        case 2: // EventCount
+            val = is_limit ? 256 : horizon.generic_events.size();
+            break;
+        case 3: // TransferMemoryCount
+            val = is_limit ? 256 : horizon.transfer_memory.size();
+            break;
+        case 4: // SessionCount
+            val = is_limit ? 256 : (horizon.local_server_sessions.size() + 8);
+            break;
+        default:
+            ctx->x[0] = InvalidEnum;
+            ctx->x[1] = 0;
+            return;
+        }
+        ctx->x[0] = 0;
+        ctx->x[1] = val;
+        return;
+    }
+    case 0x32: // SetThreadActivity (used by mod crash/debug inspectors)
+        ctx->x[0] = 0;
+        return;
+    case 0x33: { // GetThreadContext3
+        auto out = horizon.arena.writable(ctx->x[0], 0x320);
+        if (!out.empty()) std::memset(out.data(), 0, out.size());
+        ctx->x[0] = out.empty() ? 0xcc01 : 0;
+        return;
+    }
+    case 0x36: // SynchronizePreemptionState
+        ctx->x[0] = 0;
+        return;
+    case 0x40: { // CreateSession(-> w1 server_handle, w2 client_handle; is_light=x2, name=x3)
+        if (horizon.local_server_sessions.size() >= 1024 || horizon.next_local_session_handle + 2 > 0x180000) {
+            ctx->x[0] = 0xce01;
+            ctx->x[1] = 0;
+            ctx->x[2] = 0;
+            return;
+        }
+        auto sess = std::make_shared<HorizonBoot::LocalSession>();
+        sess->server_handle = horizon.next_local_session_handle++;
+        sess->client_handle = horizon.next_local_session_handle++;
+        horizon.local_server_sessions.emplace(sess->server_handle, sess);
+        horizon.local_client_sessions.emplace(sess->client_handle, sess);
+        ctx->x[0] = 0;
+        ctx->x[1] = sess->server_handle;
+        ctx->x[2] = sess->client_handle;
+        return;
+    }
+    case 0x41: // AcceptSession
+        ctx->x[0] = InvalidHandle;
+        ctx->x[1] = 0;
+        return;
+    case 0x43: // ReplyAndReceive(-> x1 index; handles=x1, num_handles=x2, reply_target=x3, timeout=x4)
+    case 0x44: { // ReplyAndReceiveWithUserBuffer
+        const bool user_buf = immediate == 0x44;
+        const uint64_t buf_addr = user_buf ? ctx->x[1] : ctx->tpidrro_el0;
+        const size_t buf_size = user_buf ? static_cast<size_t>(std::min<uint64_t>(ctx->x[2], 0x100)) : 0x100u;
+        const uint64_t handles_ptr = user_buf ? ctx->x[3] : ctx->x[1];
+        const int32_t count = static_cast<int32_t>(user_buf ? ctx->x[4] : ctx->x[2]);
+        const uint32_t reply_target = static_cast<uint32_t>(user_buf ? ctx->x[5] : ctx->x[3]);
+        const int64_t timeout = static_cast<int64_t>(user_buf ? ctx->x[6] : ctx->x[4]);
+        ctx->x[1] = UINT32_MAX;
+
+        auto tls_buf = horizon.arena.writable(buf_addr, buf_size);
+        if (reply_target != 0) {
+            if (auto it = horizon.local_server_sessions.find(reply_target); it != horizon.local_server_sessions.end()) {
+                auto sess = it->second;
+                if (tls_buf.size() >= 0x100) std::memcpy(sess->message.data(), tls_buf.data(), 0x100);
+                sess->reply_result = 0;
+                sess->reply_pending = true;
+                horizon.event_cv.notify_all();
+            }
+        }
+        if (count < 0 || count > 64) {
+            ctx->x[0] = 0xee01;
+            return;
+        }
+        if (count == 0) {
+            ctx->x[0] = timeout == 0 ? TimedOut : 0;
+            return;
+        }
+        const size_t hbytes_len = static_cast<size_t>(count) * sizeof(uint32_t);
+        const auto hbytes = horizon.arena.readable_prefix(handles_ptr, hbytes_len);
+        if (hbytes.size() != hbytes_len) {
+            ctx->x[0] = 0xe601;
+            return;
+        }
+        std::array<uint32_t, 64> handles{};
+        for (int32_t i = 0; i < count; ++i)
+            std::memcpy(&handles[i], hbytes.data() + i * sizeof(uint32_t), sizeof(uint32_t));
+
+        auto find_ready = [&]() -> int32_t {
+            for (int32_t i = 0; i < count; ++i) {
+                auto it = horizon.local_server_sessions.find(handles[i]);
+                if (it != horizon.local_server_sessions.end() &&
+                    (it->second->request_pending || it->second->client_closed))
+                    return i;
+            }
+            return -1;
+        };
+        auto ready_or_stop = [&] {
+            return find_ready() >= 0 || horizon.threads.has_cancel() || horizon.threads.is_stopping();
+        };
+        if (find_ready() < 0) {
+            if (timeout == 0) {
+                ctx->x[0] = TimedOut;
+                return;
+            }
+            constexpr int64_t MaxWaitNs = int64_t(365) * 24 * 3600 * 1'000'000'000LL;
+            if (timeout > 0 && timeout < MaxWaitNs)
+                horizon.event_cv.wait_for(lock, std::chrono::nanoseconds(timeout), ready_or_stop);
+            else
+                horizon.event_cv.wait(lock, ready_or_stop);
+        }
+        const int32_t idx = find_ready();
+        if (idx >= 0) {
+            auto it = horizon.local_server_sessions.find(handles[idx]);
+            auto sess = it->second;
+            ctx->x[1] = static_cast<uint32_t>(idx);
+            if (sess->request_pending) {
+                if (tls_buf.size() >= 0x100) std::memcpy(tls_buf.data(), sess->message.data(), 0x100);
+                sess->request_pending = false;
+                ctx->x[0] = 0;
+            } else {
+                ctx->x[0] = SessionClosed;
+            }
+            return;
+        }
+        if (horizon.threads.consume_cancel()) {
+            ctx->x[0] = Cancelled;
+            return;
+        }
+        if (horizon.threads.is_stopping()) {
+            lock.unlock();
+            horizon.threads.check_interrupt(*ctx);
+        }
+        ctx->x[0] = TimedOut;
+        return;
+    }
     case 0x45: { // CreateEvent(-> w1 write_handle, w2 read_handle)
         if (horizon.generic_events.size() + 2 > 4096 || horizon.next_event_handle + 2 > 0x140000) {
             ctx->x[0] = 0xce01; // OutOfResource
@@ -659,6 +999,53 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
         ctx->x[2] = hr;
         return;
     }
+    case 0x4b: // CreateCodeMemory
+    case 0x4c: // ControlCodeMemory
+    case 0x56: // QueryPhysicalAddress
+    case 0x65: // GetProcessList
+    case 0x6f: // GetSystemInfo
+        ctx->x[0] = InvalidEnum;
+        ctx->x[1] = 0;
+        return;
+    case 0x73: { // SetProcessMemoryPermission(proc=x0, addr=x1, size=x2, perm=x3)
+        const auto addr = ctx->x[1], size = ctx->x[2];
+        const auto perm = static_cast<uint32_t>(ctx->x[3]);
+        if (addr & 0xfff) ctx->x[0] = 0xcc01;
+        else if (!size || (size & 0xfff)) ctx->x[0] = 0xca01;
+        else if (perm != 0 && perm != 1 && perm != 3 && perm != 5) ctx->x[0] = 0xd801;
+        else ctx->x[0] = horizon.arena.protect(addr, size, perm) ? 0 : 0xdc01;
+        return;
+    }
+    case 0x74: // MapProcessMemory(dst=x0, process=x1, src=x2, size=x3)
+    case 0x75: { // UnmapProcessMemory(dst=x0, process=x1, src=x2, size=x3)
+        const auto dst = ctx->x[0], src = ctx->x[2], size = ctx->x[3];
+        if ((dst | src) & 0xfff) ctx->x[0] = 0xcc01;
+        else if (!size || (size & 0xfff)) ctx->x[0] = 0xca01;
+        else {
+            const bool ok = immediate == 0x74 ? horizon.arena.map_process_memory(dst, src, size)
+                                              : horizon.arena.unmap_process_memory(dst, src, size);
+            ctx->x[0] = ok ? 0 : 0xd401;
+        }
+        return;
+    }
+    case 0x76: // QueryProcessMemory(mem_info=x0, -> x1 page_info, proc=x2, addr=x3)
+        query_memory_at(ctx, horizon.arena, ctx->x[3]);
+        return;
+    case 0x77: // MapProcessCodeMemory(proc=x0, dst=x1, src=x2, size=x3)
+    case 0x78: { // UnmapProcessCodeMemory(proc=x0, dst=x1, src=x2, size=x3)
+        const auto dst = ctx->x[1], src = ctx->x[2], size = ctx->x[3];
+        if ((dst | src) & 0xfff) ctx->x[0] = 0xcc01;
+        else if (!size || (size & 0xfff)) ctx->x[0] = 0xca01;
+        else {
+            const bool ok = immediate == 0x77 ? horizon.arena.map_process_memory(dst, src, size)
+                                              : horizon.arena.unmap_process_memory(dst, src, size);
+            ctx->x[0] = ok ? 0 : 0xd401;
+        }
+        return;
+    }
+    case 0x7e: // SetUnsafeLimit
+        ctx->x[0] = 0;
+        return;
     default: {
         std::ostringstream message;
         message << "Unimplemented Horizon SVC 0x" << std::hex << immediate << " from guest LR 0x" << ctx->x[30];

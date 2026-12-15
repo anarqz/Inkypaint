@@ -6,30 +6,49 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace nvk {
 namespace {
 
-uint32_t read_bits(const uint8_t *b, uint32_t bit_pos, uint32_t count) {
-    if (!count) return 0;
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t p = bit_pos + i;
-        if (p < 128) out |= uint32_t((b[p >> 3] >> (p & 7)) & 1u) << i;
-    }
-    return out;
+inline uint64_t bitrev64(uint64_t x) noexcept {
+    x = ((x >> 1) & 0x5555555555555555ull) | ((x & 0x5555555555555555ull) << 1);
+    x = ((x >> 2) & 0x3333333333333333ull) | ((x & 0x3333333333333333ull) << 2);
+    x = ((x >> 4) & 0x0f0f0f0f0f0f0f0full) | ((x & 0x0f0f0f0f0f0f0f0full) << 4);
+    x = ((x >> 8) & 0x00ff00ff00ff00ffull) | ((x & 0x00ff00ff00ff00ffull) << 8);
+    x = ((x >> 16) & 0x0000ffff0000ffffull) | ((x & 0x0000ffff0000ffffull) << 16);
+    return (x >> 32) | (x << 32);
 }
 
-uint32_t read_bits_rev(const uint8_t *b, uint32_t bit_pos_from_top, uint32_t count) {
-    // Weight stream is stored MSB-first from bit 127 downward.
-    uint32_t out = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t p = 127u - (bit_pos_from_top + i);
-        if (p < 128) out |= uint32_t((b[p >> 3] >> (p & 7)) & 1u) << i;
+inline uint32_t read_bits_u128(uint64_t lo, uint64_t hi, uint32_t bit_pos, uint32_t count) noexcept {
+    if (!count || bit_pos >= 128u) return 0;
+    const uint64_t mask = (count >= 32u) ? 0xffffffffull : ((1ull << count) - 1ull);
+    if (bit_pos < 64u) {
+        uint64_t v = lo >> bit_pos;
+        if (bit_pos + count > 64u) v |= hi << (64u - bit_pos);
+        return static_cast<uint32_t>(v & mask);
     }
-    return out;
+    return static_cast<uint32_t>((hi >> (bit_pos - 64u)) & mask);
+}
+
+inline uint32_t read_bits(const uint8_t *b, uint32_t bit_pos, uint32_t count) noexcept {
+    uint64_t lo = 0, hi = 0;
+    std::memcpy(&lo, b, 8);
+    std::memcpy(&hi, b + 8, 8);
+    return read_bits_u128(lo, hi, bit_pos, count);
+}
+
+inline uint32_t read_bits_rev(const uint8_t *b, uint32_t bit_pos_from_top, uint32_t count) noexcept {
+    uint64_t lo = 0, hi = 0;
+    std::memcpy(&lo, b, 8);
+    std::memcpy(&hi, b + 8, 8);
+    return read_bits_u128(bitrev64(hi), bitrev64(lo), bit_pos_from_top, count);
 }
 
 uint8_t clamp8(int v) { return static_cast<uint8_t>(std::clamp(v, 0, 255)); }
@@ -115,8 +134,17 @@ void decode_quint_block(uint32_t q, uint8_t out[3]) {
 template<bool Reversed>
 void decode_ise(const uint8_t *src, uint32_t bit_start, uint32_t count, uint32_t range_idx, uint8_t *out) {
     const auto &e = IseTable[range_idx];
+    uint64_t lo = 0, hi = 0;
+    std::memcpy(&lo, src, 8);
+    std::memcpy(&hi, src + 8, 8);
+    if constexpr (Reversed) {
+        const uint64_t rlo = bitrev64(hi);
+        const uint64_t rhi = bitrev64(lo);
+        lo = rlo;
+        hi = rhi;
+    }
     auto get = [&](uint32_t pos, uint32_t n) -> uint32_t {
-        return Reversed ? read_bits_rev(src, pos, n) : read_bits(src, pos, n);
+        return read_bits_u128(lo, hi, pos, n);
     };
     uint32_t pos = bit_start;
     if (!e.trits && !e.quints) {
@@ -571,6 +599,119 @@ void decode_astc_block_2d(const uint8_t block[16], uint32_t bw, uint32_t bh,
     }
 }
 
+namespace {
+
+void decode_astc_rows(const uint8_t *blocks, uint32_t width, uint32_t height,
+                      uint32_t bw, uint32_t bh, bool srgb, uint8_t *out_rgba,
+                      uint32_t bx_count, uint32_t by_begin, uint32_t by_end) {
+    std::array<uint8_t, 12 * 12 * 4> tile{};
+    for (uint32_t by = by_begin; by < by_end; ++by) {
+        const uint32_t copy_h = std::min(bh, height - by * bh);
+        for (uint32_t bx = 0; bx < bx_count; ++bx) {
+            const uint8_t *blk = blocks + (size_t(by) * bx_count + bx) * 16;
+            decode_astc_block_2d(blk, bw, bh, srgb, tile.data());
+            const uint32_t copy_w = std::min(bw, width - bx * bw);
+            for (uint32_t ty = 0; ty < copy_h; ++ty) {
+                const uint32_t dy = by * bh + ty;
+                const uint32_t dx = bx * bw;
+                std::memcpy(out_rgba + (size_t(dy) * width + dx) * 4,
+                            tile.data() + size_t(ty) * bw * 4,
+                            size_t(copy_w) * 4);
+            }
+        }
+    }
+}
+
+class AstcDecodePool {
+public:
+    AstcDecodePool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned n = (hw > 2) ? std::min(hw - 1u, 4u) : 0u;
+        workers_.reserve(n);
+        for (unsigned i = 0; i < n; ++i) {
+            workers_.emplace_back([this] { worker_loop(); });
+        }
+    }
+    ~AstcDecodePool() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto &t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+    void run(const uint8_t *blocks, uint32_t width, uint32_t height,
+             uint32_t bw, uint32_t bh, bool srgb, uint8_t *out_rgba,
+             uint32_t bx_count, uint32_t by_count) {
+        if (workers_.empty() || by_count < 8) {
+            decode_astc_rows(blocks, width, height, bw, bh, srgb, out_rgba, bx_count, 0, by_count);
+            return;
+        }
+        std::unique_lock call_lock(call_mutex_);
+        {
+            std::lock_guard lock(mutex_);
+            job_ = {blocks, width, height, bw, bh, srgb, out_rgba, bx_count, by_count};
+            next_row_.store(0, std::memory_order_relaxed);
+            active_workers_ = workers_.size();
+            ++generation_;
+        }
+        cv_.notify_all();
+        drain_rows();
+        std::unique_lock lock(mutex_);
+        done_cv_.wait(lock, [this] { return active_workers_ == 0; });
+    }
+
+private:
+    struct Job {
+        const uint8_t *blocks = nullptr;
+        uint32_t width = 0, height = 0, bw = 0, bh = 0;
+        bool srgb = false;
+        uint8_t *out_rgba = nullptr;
+        uint32_t bx_count = 0, by_count = 0;
+    };
+    void drain_rows() {
+        constexpr uint32_t kChunk = 4;
+        for (;;) {
+            const uint32_t r0 = next_row_.fetch_add(kChunk, std::memory_order_relaxed);
+            if (r0 >= job_.by_count) break;
+            const uint32_t r1 = std::min(r0 + kChunk, job_.by_count);
+            decode_astc_rows(job_.blocks, job_.width, job_.height, job_.bw, job_.bh,
+                             job_.srgb, job_.out_rgba, job_.bx_count, r0, r1);
+        }
+    }
+    void worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [&] { return stop_ || generation_ != seen; });
+                if (stop_) return;
+                seen = generation_;
+            }
+            drain_rows();
+            {
+                std::lock_guard lock(mutex_);
+                if (--active_workers_ == 0) done_cv_.notify_one();
+            }
+        }
+    }
+
+    std::mutex call_mutex_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::vector<std::thread> workers_;
+    Job job_{};
+    std::atomic<uint32_t> next_row_{0};
+    size_t active_workers_ = 0;
+    uint64_t generation_ = 0;
+    bool stop_ = false;
+};
+
+} // namespace
+
 bool decode_astc_image_2d(std::span<const uint8_t> blocks, uint32_t width, uint32_t height,
                           uint32_t bw, uint32_t bh, bool srgb, std::span<uint8_t> out_rgba) {
     if (!bw || !bh || !width || !height) return false;
@@ -579,21 +720,11 @@ bool decode_astc_image_2d(std::span<const uint8_t> blocks, uint32_t width, uint3
     if (blocks.size() < size_t(bx_count) * by_count * 16 || out_rgba.size() < size_t(width) * height * 4)
         return false;
 
-    std::array<uint8_t, 12 * 12 * 4> tile{};
-    for (uint32_t by = 0; by < by_count; ++by) {
-        for (uint32_t bx = 0; bx < bx_count; ++bx) {
-            const uint8_t *blk = blocks.data() + (size_t(by) * bx_count + bx) * 16;
-            decode_astc_block_2d(blk, bw, bh, srgb, tile.data());
-            const uint32_t copy_w = std::min(bw, width - bx * bw);
-            const uint32_t copy_h = std::min(bh, height - by * bh);
-            for (uint32_t ty = 0; ty < copy_h; ++ty) {
-                const uint32_t dy = by * bh + ty;
-                const uint32_t dx = bx * bw;
-                std::memcpy(out_rgba.data() + (size_t(dy) * width + dx) * 4,
-                            tile.data() + size_t(ty) * bw * 4,
-                            size_t(copy_w) * 4);
-            }
-        }
+    if (uint64_t(bx_count) * by_count >= 512) {
+        static AstcDecodePool pool;
+        pool.run(blocks.data(), width, height, bw, bh, srgb, out_rgba.data(), bx_count, by_count);
+    } else {
+        decode_astc_rows(blocks.data(), width, height, bw, bh, srgb, out_rgba.data(), bx_count, 0, by_count);
     }
     return true;
 }

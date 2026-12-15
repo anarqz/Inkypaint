@@ -50,7 +50,8 @@ int main() {
     Ctx ctx{};
     ctx.rt = &h;
 
-    // 1. GRID0+ account stdin parsing & account overrides
+    // 1. GRID0+ account stdin parsing & account overrides (Splatoon 3 12.0.1 and 11.3.0)
+    assert(is_grid0_compatible_build("90550d9101b015325e1a1c2d4195adb462422d52000000000000000000000000"));
     assert(is_grid0_compatible_build("28c4287aee36f7499da60f3e68b54c70da382d75000000000000000000000000"));
     assert(!is_grid0_compatible_build("deadbeef"));
 
@@ -227,6 +228,21 @@ int main() {
     HorizonServices::override_for("nnsocketSendTo")(&ctx);
     assert(ctx.x[0] == sizeof(msg));
 
+    struct PollFd { int32_t fd; int16_t events; int16_t revents; };
+    constexpr int16_t kPollIn = 1;
+    PollFd watched[17];
+    for (auto &entry : watched) entry = {s1, kPollIn, 0};
+    for (uint64_t count : {1, 17}) {
+        write_guest_val(h, 0x13700, watched);
+        ctx.x[0] = 0x13700;
+        ctx.x[1] = count;
+        ctx.x[2] = 200;
+        HorizonServices::override_for("nnsocketPoll")(&ctx);
+        assert(ctx.x[0] == count);
+        for (size_t i = 0; i < count; ++i)
+            assert(read_guest_val<PollFd>(h, 0x13700 + i * sizeof(PollFd)).revents == kPollIn);
+    }
+
     ctx.x[0] = static_cast<uint64_t>(s1);
     ctx.x[1] = 0x13200;
     ctx.x[2] = 64;
@@ -241,6 +257,136 @@ int main() {
     ctx.x[0] = static_cast<uint64_t>(s1);
     HorizonServices::override_for("nnsocketClose")(&ctx);
     assert(ctx.x[0] == 0);
+
+    // 6. Host TCP socket options (Horizon/BSD option translation: SO_REUSEADDR, SO_KEEPALIVE,
+    //    SO_NOSIGPIPE, SO_SNDBUF, SO_RCVBUF, SO_LINGER, SO_TYPE, SO_PROTOCOL, SO_ERROR, TCP_NODELAY, IP_TTL)
+    ctx.x[0] = 2; // AF_INET
+    ctx.x[1] = 1 | 0x20000000; // SOCK_STREAM | SOCK_NONBLOCK
+    ctx.x[2] = 6; // IPPROTO_TCP
+    HorizonServices::override_for("nnsocketSocket")(&ctx);
+    const int tcp_s = static_cast<int>(ctx.x[0]);
+    assert(tcp_s >= 0);
+
+    auto set_i32_opt = [&](int level, int opt, int32_t val) {
+        write_guest_val<int32_t>(h, 0x13400, val);
+        ctx.x[0] = static_cast<uint64_t>(tcp_s);
+        ctx.x[1] = static_cast<uint64_t>(level);
+        ctx.x[2] = static_cast<uint64_t>(opt);
+        ctx.x[3] = 0x13400;
+        ctx.x[4] = 4;
+        HorizonServices::override_for("nnsocketSetSockOpt")(&ctx);
+        assert(ctx.x[0] == 0);
+    };
+    auto get_i32_opt = [&](int level, int opt) -> int32_t {
+        write_guest_val<int32_t>(h, 0x13410, -1);
+        write_guest_val<uint32_t>(h, 0x13418, 4);
+        ctx.x[0] = static_cast<uint64_t>(tcp_s);
+        ctx.x[1] = static_cast<uint64_t>(level);
+        ctx.x[2] = static_cast<uint64_t>(opt);
+        ctx.x[3] = 0x13410;
+        ctx.x[4] = 0x13418;
+        HorizonServices::override_for("nnsocketGetSockOpt")(&ctx);
+        assert(ctx.x[0] == 0);
+        assert(read_guest_val<uint32_t>(h, 0x13418) == 4);
+        return read_guest_val<int32_t>(h, 0x13410);
+    };
+
+    set_i32_opt(0xffff, 0x0004, 1);      // SO_REUSEADDR
+    assert(get_i32_opt(0xffff, 0x0004) != 0);
+    set_i32_opt(0xffff, 0x0008, 1);      // SO_KEEPALIVE
+    assert(get_i32_opt(0xffff, 0x0008) != 0);
+    set_i32_opt(0xffff, 0x0800, 1);      // SO_NOSIGPIPE (Horizon alias)
+    set_i32_opt(0xffff, 0x1022, 1);      // SO_NOSIGPIPE (BSD)
+    assert(get_i32_opt(0xffff, 0x1022) != 0);
+    set_i32_opt(0xffff, 0x1001, 65536);  // SO_SNDBUF
+    assert(get_i32_opt(0xffff, 0x1001) > 0);
+    set_i32_opt(0xffff, 0x1002, 65536);  // SO_RCVBUF
+    assert(get_i32_opt(0xffff, 0x1002) > 0);
+    assert(get_i32_opt(0xffff, 0x1007) == 0); // SO_ERROR (critical for non-blocking TCP connect!)
+    assert(get_i32_opt(0xffff, 0x1008) == 1); // SO_TYPE == SOCK_STREAM
+    assert(get_i32_opt(0xffff, 0x1016) == 6); // SO_PROTOCOL == IPPROTO_TCP
+    set_i32_opt(6, 1, 1);                     // IPPROTO_TCP / TCP_NODELAY
+    assert(get_i32_opt(6, 1) != 0);
+    set_i32_opt(0, 4, 64);                    // IPPROTO_IP / IP_TTL
+    assert(get_i32_opt(0, 4) == 64);
+
+    // SO_LINGER (8-byte Horizon/BSD {int32_t, int32_t})
+    const int32_t linger_in[2] = {0, 0};
+    write_guest_val(h, 0x13420, linger_in);
+    ctx.x[0] = static_cast<uint64_t>(tcp_s);
+    ctx.x[1] = 0xffff;
+    ctx.x[2] = 0x0080;
+    ctx.x[3] = 0x13420;
+    ctx.x[4] = 8;
+    HorizonServices::override_for("nnsocketSetSockOpt")(&ctx);
+    assert(ctx.x[0] == 0);
+    write_guest_val<uint32_t>(h, 0x13438, 8);
+    ctx.x[0] = static_cast<uint64_t>(tcp_s);
+    ctx.x[1] = 0xffff;
+    ctx.x[2] = 0x0080;
+    ctx.x[3] = 0x13430;
+    ctx.x[4] = 0x13438;
+    HorizonServices::override_for("nnsocketGetSockOpt")(&ctx);
+    assert(ctx.x[0] == 0);
+    assert(read_guest_val<uint32_t>(h, 0x13438) == 8);
+
+    ctx.x[0] = static_cast<uint64_t>(tcp_s);
+    HorizonServices::override_for("nnsocketClose")(&ctx);
+    assert(ctx.x[0] == 0);
+
+    // 7. VPN NPLN SNI omission rule (grid0_unnamed): true for *.npln.* on default GRID0+ server, false for non-NPLN.
+    assert(grid0_unnamed(h, "a69b3a7f-001.p.npln.n.srv.nintendo.net"));
+    assert(!grid0_unnamed(h, "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"));
+    assert(!grid0_unnamed(h, "nncs2.srv.nintendo.net"));
+
+    // 8. Shoal nn::ldn local wireless state machine (Initialize -> OpenAccessPoint -> CreateNetwork ->
+    //    SetAdvertiseData -> GetNetworkInfo -> GetIpv4Address -> DestroyNetwork -> CloseAccessPoint -> Finalize).
+    auto call_ldn = [&](std::string_view sym) -> uint64_t {
+        auto fn = HorizonServices::override_for(sym);
+        assert(fn != nullptr);
+        fn(&ctx);
+        return ctx.x[0];
+    };
+    assert(call_ldn("_ZN2nn3ldn10InitializeEv") == 0);
+    assert(call_ldn("_ZN2nn3ldn8GetStateEv") == 1); // Initialized
+    assert(call_ldn("_ZN2nn3ldn15OpenAccessPointEv") == 0);
+    assert(call_ldn("_ZN2nn3ldn8GetStateEv") == 2); // AccessPointOpened
+
+    // Zero-init NetworkConfig (0x20), SecurityConfig (0x44), UserConfig (0x30) at 0x14000..0x14200
+    {
+        auto blk = arena.writable(0x14000, 0x300);
+        std::fill(blk.begin(), blk.end(), uint8_t{0});
+        write_guest_val<uint64_t>(h, 0x14000, 0x0100C2500FC20000ull); // local_communication_id
+        blk[0x12] = 8; // node_count_max
+        std::memcpy(blk.data() + 0x100, "SquidKid", 9); // UserConfig.user_name
+    }
+    ctx.x[0] = 0x14000;
+    ctx.x[1] = 0x14040;
+    ctx.x[2] = 0x14100;
+    assert(call_ldn("_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_10UserConfigE") == 0);
+    assert(call_ldn("_ZN2nn3ldn8GetStateEv") == 3); // AccessPointCreated
+
+    const char adv[] = "shoal-adv";
+    auto adv_dst = arena.writable(0x14300, sizeof(adv));
+    std::memcpy(adv_dst.data(), adv, sizeof(adv));
+    ctx.x[0] = 0x14300;
+    ctx.x[1] = sizeof(adv);
+    assert(call_ldn("_ZN2nn3ldn16SetAdvertiseDataEPKvm") == 0);
+
+    ctx.x[0] = 0x14400; // 0x480 bytes NetworkInfo
+    assert(call_ldn("_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE") == 0);
+    assert(read_guest_val<uint64_t>(h, 0x14400) == 0x0100C2500FC20000ull);
+    assert(read_guest_val<uint16_t>(h, 0x14400 + 0x26A) == sizeof(adv)); // advertise_data_size
+
+    ctx.x[0] = 0x14900;
+    ctx.x[1] = 0x14904;
+    assert(call_ldn("_ZN2nn3ldn14GetIpv4AddressEPNS0_11Ipv4AddressEPNS0_10SubnetMaskE") == 0);
+    assert(read_guest_val<uint32_t>(h, 0x14900) != 0);
+
+    assert(call_ldn("_ZN2nn3ldn14DestroyNetworkEv") == 0);
+    assert(call_ldn("_ZN2nn3ldn16CloseAccessPointEv") == 0);
+    assert(call_ldn("_ZN2nn3ldn8FinalizeEv") == 0);
+    assert(call_ldn("_ZN2nn3ldn8GetStateEv") == 0);
 
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "grid0.h"
+#include "uimessage.h"
 #include "game.h"
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -49,7 +50,7 @@ QString Grid0Response::message() const {
     QJsonObject j = json();
     for (const char* k : {"message", "error", "detail", "title"})
         if (j.value(k).isString()) return j.value(k).toString();
-    return QString("The server answered %1.").arg(status);
+    return uiMessage("The server answered %1.", QString::number(status)).text();
 }
 
 static bool parseResponse(const QByteArray& raw, Grid0Response* out) {
@@ -119,9 +120,9 @@ static void grid0Connect(const QString& address, quint16 port, const QString& tl
         *finished = true;
         Grid0Response r;
         if (!error.isEmpty()) {
-            done({}, "Couldn't reach GRID0+: " + error);
+            done({}, uiMessage("Couldn't reach LinkSol: %1", error).text());
         } else if (!parseResponse(*received, &r)) {
-            done({}, "GRID0+ sent an answer inkypaint doesn't understand.");
+            done({}, uiMessage("LinkSol sent an answer inkypaint doesn't understand.").text());
         } else {
             done(r, QString());
         }
@@ -136,16 +137,16 @@ static void grid0Connect(const QString& address, quint16 port, const QString& tl
     QObject::connect(socket, &QSslSocket::readyRead, socket, [socket, received] { *received += socket->readAll(); });
     QObject::connect(socket, &QSslSocket::disconnected, socket, [socket, received, sent, finish] {
         *received += socket->readAll();
-        finish(*sent ? QString() : QString("the connection closed before TLS was ready"));
+        finish(*sent ? QString() : uiMessage("the connection closed before TLS was ready").text());
     });
     QObject::connect(socket, &QSslSocket::sslErrors, socket, [socket, finish](const QList<QSslError>& errors) {
-        QString message = errors.isEmpty() ? QString("its certificate isn't GRID0+'s") : errors.first().errorString();
-        message += QString(" (TLS backend: %1)").arg(QSslSocket::activeBackend());
+        QString message = errors.isEmpty() ? uiMessage("its certificate isn't LinkSol's").text() : errors.first().errorString();
+        message += " " + uiMessage("(TLS backend: %1)", QSslSocket::activeBackend()).text();
         const auto certificate = socket->peerCertificate();
         if (!certificate.isNull()) {
-            message += QString("\nServer certificate issuer: %1\nSHA-256: %2")
-                           .arg(certificate.issuerInfo(QSslCertificate::CommonName).join(", "),
-                                QString::fromLatin1(certificate.digest(QCryptographicHash::Sha256).toHex()));
+            message += "\n" + uiMessage("Server certificate issuer: %1\nSHA-256: %2",
+                           certificate.issuerInfo(QSslCertificate::CommonName).join(", "),
+                           QString::fromLatin1(certificate.digest(QCryptographicHash::Sha256).toHex())).text();
         }
         finish(message);
     });
@@ -153,7 +154,7 @@ static void grid0Connect(const QString& address, quint16 port, const QString& tl
         if (e == QAbstractSocket::RemoteHostClosedError) return;
         finish(socket->errorString());
     });
-    QTimer::singleShot(15000, socket, [finish] { finish("the server didn't answer in time"); });
+    QTimer::singleShot(15000, socket, [finish] { finish(uiMessage("the server didn't answer in time").text()); });
     socket->connectToHostEncrypted(address, port, tlsHost);
 }
 
@@ -163,7 +164,7 @@ void grid0Request(const QString& server, const QString& host, const QString& met
     QString address;
     quint16 port = 0;
     if (!Grid0::endpoint(server, &address, &port)) {
-        done({}, QString("\"%1\" isn't a server address. Use host or host:port.").arg(server));
+        done({}, uiMessage("\"%1\" isn't a server address. Use host or host:port.", server).text());
         return;
     }
     const bool publicAccount = port == 443 && host == Grid0::accountHost &&
@@ -176,7 +177,7 @@ void grid0Request(const QString& server, const QString& host, const QString& met
 bool grid0BuildGameCredential(const QString& idToken, QByteArray* payloadOut, QString* errorOut) {
     static const QRegularExpression kJwtRx(QStringLiteral("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"));
     if (idToken.toUtf8().size() >= 8192 || !kJwtRx.match(idToken).hasMatch()) {
-        if (errorOut) *errorOut = QStringLiteral("GRID0+ did not return a valid ID token.");
+        if (errorOut) *errorOut = uiMessage("LinkSol did not return a valid ID token.").text();
         return false;
     }
     const QStringList parts = idToken.split('.');
@@ -190,7 +191,7 @@ bool grid0BuildGameCredential(const QString& idToken, QByteArray* payloadOut, QS
     const quint64 idVal = sub.toULongLong(&idOk, 16);
     const qint64 exp = claims.value(QStringLiteral("exp")).toInteger(0);
     if (!idOk || idVal == 0 || sub.isEmpty() || sub.size() > 16 || exp <= QDateTime::currentSecsSinceEpoch()) {
-        if (errorOut) *errorOut = QStringLiteral("GRID0+ ID token has an invalid account ID or expiry.");
+        if (errorOut) *errorOut = uiMessage("LinkSol ID token has an invalid account ID or expiry.").text();
         return false;
     }
     if (payloadOut) *payloadOut = (sub + "\n" + QString::number(exp) + "\n" + idToken + "\n").toUtf8();
@@ -200,23 +201,18 @@ bool grid0BuildGameCredential(const QString& idToken, QByteArray* payloadOut, QS
 QVariantMap grid0Player(const QJsonObject& j) {
     QString login = j.value("login").toString(), nick = j.value("nickname").toString();
     QString state = j.value("state").toString(), app = j.value("appId").toString();
-    QString activity = state == "PLAYING"
-                           ? (app.compare(Game::titleID, Qt::CaseInsensitive) == 0 ? "Playing " + Game::name : "Playing a game")
-                       : state == "ONLINE"  ? "Online"
-                       : state == "OFFLINE" ? "Offline"
-                                            : "Status hidden";
     return {{"id", j.value("id").toString()},
             {"nickname", nick.isEmpty() ? login : nick},
             {"login", login},
             {"friendCode", j.value("friendCode").toString()},
             {"state", state},
             {"appId", app},
+            {"playingThisGame", app.compare(Game::titleID, Qt::CaseInsensitive) == 0},
             {"appField", j.value("appField").toString()},
             {"imageUrl", j.value("imageUrl").toString()},
             {"playing", state == "PLAYING"},
             {"online", state == "ONLINE" || state == "PLAYING"},
-            {"favorite", j.value("isFavorite").toBool()},
-            {"activity", activity}};
+            {"favorite", j.value("isFavorite").toBool()}};
 }
 
 Grid0Session::Grid0Session(const QString& server, const QString& username, const QString& password, QObject* parent)
@@ -229,10 +225,10 @@ void Grid0Session::signIn(std::function<void(const QString&)> done) {
                  [self = QPointer<Grid0Session>(this), done](const Grid0Response& r, const QString& error) {
                      if (!self) return;
                      if (!error.isEmpty()) return done(error);
-                     if (!r.ok()) return done(r.status == 401 ? "Wrong user name or password." : r.message());
+                     if (!r.ok()) return done(r.status == 401 ? uiMessage("Wrong user name or password.").text() : r.message());
                      const QJsonObject obj = r.json();
                      const QString token = obj.value("accessToken").toString();
-                     if (token.isEmpty()) return done("GRID0+ sent an answer inkypaint doesn't understand.");
+                     if (token.isEmpty()) return done(uiMessage("LinkSol sent an answer inkypaint doesn't understand.").text());
                      self->access_ = token;
                      self->idToken_ = obj.value("idToken").toString();
                      done(QString());
@@ -259,7 +255,7 @@ void Grid0Session::setGamePresence(const QString& titleID, bool playing, std::fu
     call("POST", "/emulator/v1/presence", &body, [done](const Grid0Response& r, const QString& err) {
         if (!done) return;
         if (!err.isEmpty()) done(err);
-        else if (!r.ok()) done(QStringLiteral("GRID0+ presence was not accepted."));
+        else if (!r.ok()) done(uiMessage("LinkSol presence was not accepted.").text());
         else done({});
     });
 }
@@ -273,7 +269,7 @@ void Grid0Session::profileImage(const QString& urlStr, std::function<void(const 
         if (host == suffix || host.endsWith('.' + suffix)) { okHost = true; break; }
     }
     if (u.scheme() != QStringLiteral("https") || u.port() != -1 || !okHost || !u.path().startsWith('/')) {
-        done({}, QStringLiteral("Unsupported profile image URL."));
+        done({}, uiMessage("Unsupported profile image URL.").text());
         return;
     }
     QString path = u.path(QUrl::FullyEncoded);
@@ -281,7 +277,7 @@ void Grid0Session::profileImage(const QString& urlStr, std::function<void(const 
     grid0Request(server_, host, "GET", path, {}, {}, [done](const Grid0Response& r, const QString& err) {
         if (!err.isEmpty()) return done({}, err);
         if (r.status != 200 || r.body.size() > 0x40000 || !r.body.startsWith("\xff\xd8\xff"))
-            return done({}, QStringLiteral("Invalid profile JPEG."));
+            return done({}, uiMessage("Invalid profile JPEG.").text());
         done(r.body, {});
     });
 }
@@ -291,7 +287,7 @@ void Grid0Session::syncBcat(const QString& titleID, const QString& cacheDir, std
     call("GET", endpoint, nullptr, [self = QPointer<Grid0Session>(this), endpoint, cacheDir, done](const Grid0Response& r, const QString& err) {
         if (!self) return;
         if (!err.isEmpty() || r.status != 200) {
-            if (done) done(err.isEmpty() ? QStringLiteral("BCAT manifest unavailable.") : err);
+            if (done) done(err.isEmpty() ? uiMessage("BCAT manifest unavailable.").text() : err);
             return;
         }
         static const QRegularExpression kNameRx(QStringLiteral("^[A-Za-z0-9_.-]{1,31}$"));
@@ -301,11 +297,11 @@ void Grid0Session::syncBcat(const QString& titleID, const QString& cacheDir, std
         const QJsonValue directories = r.json().value("directories");
         const QJsonArray dirs = directories.toArray();
         if (!directories.isArray() || dirs.size() > 64) {
-            if (done) done(QStringLiteral("Invalid BCAT manifest."));
+            if (done) done(uiMessage("Invalid BCAT manifest.").text());
             return;
         }
         if (!QDir().mkpath(cacheDir)) {
-            if (done) done(QStringLiteral("Could not create the BCAT cache directory."));
+            if (done) done(uiMessage("Could not create the BCAT cache directory.").text());
             return;
         }
         for (const QJsonValue& dv : dirs) {
@@ -313,12 +309,12 @@ void Grid0Session::syncBcat(const QString& titleID, const QString& cacheDir, std
             const QString dname = dobj.value("name").toString();
             const QJsonValue manifestFiles = dobj.value("files");
             if (dname == "." || dname == ".." || !kNameRx.match(dname).hasMatch() || !manifestFiles.isArray()) {
-                if (done) done(QStringLiteral("Invalid BCAT directory record."));
+                if (done) done(uiMessage("Invalid BCAT directory record.").text());
                 return;
             }
             const QDir folder(QDir(cacheDir).filePath(dname));
             if (!QDir().mkpath(folder.path())) {
-                if (done) done(QStringLiteral("Could not create BCAT directory %1.").arg(dname));
+                if (done) done(uiMessage("Could not create BCAT directory %1.", dname).text());
                 return;
             }
             const QJsonArray files = manifestFiles.toArray();
@@ -327,7 +323,7 @@ void Grid0Session::syncBcat(const QString& titleID, const QString& cacheDir, std
                 const QString fname = fobj.value("name").toString();
                 const QString sha = fobj.value("sha256").toString();
                 if (fname == "." || fname == ".." || !kNameRx.match(fname).hasMatch() || !kShaRx.match(sha).hasMatch()) {
-                    if (done) done(QStringLiteral("Invalid BCAT file record in %1.").arg(dname));
+                    if (done) done(uiMessage("Invalid BCAT file record in %1.", dname).text());
                     return;
                 }
                 const QString dest = folder.filePath(fname);
@@ -360,7 +356,7 @@ void Grid0Session::syncBcat(const QString& titleID, const QString& cacheDir, std
                                }
                            }
                            if (!saved && failure.isEmpty())
-                               failure = QStringLiteral("Could not refresh BCAT file %1/%2.").arg(it.dir, it.file);
+                               failure = uiMessage("Could not refresh BCAT file %1/%2.", it.dir, it.file).text();
                            (*keepNext)(idx + 1, std::move(failure));
                        });
         };
@@ -402,14 +398,14 @@ static QString credentialsFile() {
     return QDir(GamePaths::appData()).filePath(QStringLiteral("Credentials/grid0.json"));
 }
 
-bool Grid0Credentials::save(const QString& account, const QString& password, QString* error) {
+bool Grid0Credentials::save(const QString& account, const QString& password, const QString& server, QString* error) {
     QString path = credentialsFile(), dir = QFileInfo(path).absolutePath();
     QDir().mkpath(dir);
     QByteArray secret = password.toUtf8();
 #ifdef Q_OS_WIN
     DATA_BLOB in{DWORD(secret.size()), reinterpret_cast<BYTE*>(secret.data())}, out{};
-    if (!CryptProtectData(&in, L"inkypaint GRID0+", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
-        if (error) *error = "Couldn't protect the password with Windows' data protection.";
+    if (!CryptProtectData(&in, L"inkypaint LinkSol", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        if (error) *error = uiMessage("Couldn't protect the password with Windows' data protection.").text();
         return false;
     }
     secret = QByteArray(reinterpret_cast<const char*>(out.pbData), int(out.cbData));
@@ -417,21 +413,21 @@ bool Grid0Credentials::save(const QString& account, const QString& password, QSt
 #else
     chmod(QFile::encodeName(dir).constData(), 0700);
 #endif
-    QJsonObject j{{"account", account}, {"password", QString::fromLatin1(secret.toBase64())}};
+    QJsonObject j{{"account", account}, {"server", server}, {"password", QString::fromLatin1(secret.toBase64())}};
 #ifdef Q_OS_WIN
     j.insert("protection", "dpapi");
 #endif
     QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
-        if (error) *error = "Couldn't create the local credentials file.";
+        if (error) *error = uiMessage("Couldn't create the local credentials file.").text();
         return false;
     }
 #ifndef Q_OS_WIN
     f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 #endif
-    f.write(QJsonDocument(j).toJson(QJsonDocument::Compact));
-    if (!f.commit()) {
-        if (error) *error = "Couldn't write the local credentials file.";
+    const QByteArray record = QJsonDocument(j).toJson(QJsonDocument::Compact);
+    if (f.write(record) != record.size() || !f.commit()) {
+        if (error) *error = uiMessage("Couldn't write the local credentials file.").text();
         return false;
     }
     return true;
@@ -443,7 +439,7 @@ QString Grid0Credentials::savedAccount() {
     return QJsonDocument::fromJson(f.readAll()).object().value("account").toString();
 }
 
-QString Grid0Credentials::load(const QString& account) {
+QString Grid0Credentials::load(const QString& account, QString* server) {
     QFile f(credentialsFile());
     if (f.size() > 65536 || !f.open(QIODevice::ReadOnly)) return QString();
 #ifndef Q_OS_WIN
@@ -461,6 +457,7 @@ QString Grid0Credentials::load(const QString& account) {
     SecureZeroMemory(out.pbData, out.cbData);
     LocalFree(out.pbData);
 #endif
+    if (server) *server = j.value("server").toString();
     return QString::fromUtf8(secret);
 }
 

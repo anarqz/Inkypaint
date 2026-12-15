@@ -2,6 +2,7 @@
 #include "horizon_services.h"
 #include "horizon_boot.h"
 #include "grid0_net.h"
+#include "ldn_service.h"
 
 #include <algorithm>
 #include <array>
@@ -1529,6 +1530,37 @@ void pdm_query_stats(Ctx *ctx) {
     ctx->x[0] = ResOk;
 }
 
+void aoc_count(Ctx *ctx) {
+    ctx->x[0] = static_cast<uint64_t>(boot(ctx).romfs.aoc_count());
+}
+
+void aoc_list(Ctx *ctx) {
+    const uint64_t out_addr = ctx->x[0];
+    const int32_t offset = static_cast<int32_t>(ctx->x[1]);
+    const int32_t count = static_cast<int32_t>(ctx->x[2]);
+    if (!out_addr || offset < 0 || count <= 0) {
+        ctx->x[0] = 0;
+        return;
+    }
+    const auto indices = boot(ctx).romfs.aoc_indices();
+    if (static_cast<size_t>(offset) >= indices.size()) {
+        ctx->x[0] = 0;
+        return;
+    }
+    const int32_t avail = static_cast<int32_t>(indices.size()) - offset;
+    const int32_t written = std::min(avail, count);
+    auto out = boot(ctx).arena.writable(out_addr, static_cast<size_t>(written) * sizeof(int32_t));
+    if (out.size() != static_cast<size_t>(written) * sizeof(int32_t)) {
+        ctx->x[0] = 0;
+        return;
+    }
+    for (int32_t i = 0; i < written; ++i) {
+        const int32_t idx = indices[static_cast<size_t>(offset + i)];
+        std::memcpy(out.data() + static_cast<size_t>(i) * sizeof(int32_t), &idx, sizeof(int32_t));
+    }
+    ctx->x[0] = static_cast<uint64_t>(written);
+}
+
 void aoc_list_changed_event(Ctx *ctx) {
     boot(ctx).services.bind_system_event(ctx, ctx->x[0], false, false);
 }
@@ -2098,8 +2130,8 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZN2nn5prepo12AddSessionIdEPNS0_10PlayReportEPKc", ret_ok},
     {"_ZN2nn5prepo27AddInternetConnectionStatusEPNS0_10PlayReportEPKcS4_S4_", ret_ok},
     {"_ZN2nn5prepo28RequestImmediateTransmissionEv", ret_ok},
-    {"_ZN2nn3aoc17CountAddOnContentEv", ret_ok},
-    {"_ZN2nn3aoc16ListAddOnContentEPiii", ret_ok},
+    {"_ZN2nn3aoc17CountAddOnContentEv", aoc_count},
+    {"_ZN2nn3aoc16ListAddOnContentEPiii", aoc_list},
     {"_ZN2nn3aoc31GetAddOnContentListChangedEventEPNS_2os11SystemEventE", aoc_list_changed_event},
     {"_ZN2nn3aoc25ShowAddOnContentLostErrorEPKii", err_show_log},
 
@@ -2146,6 +2178,7 @@ void HorizonServices::register_import(std::string_view name, uint64_t addr) {
 GuestFn HorizonServices::override_for(std::string_view name) {
     if (const auto net = grid0_net_override(name)) return net;
     if (const auto tls = grid0_tls_override(name)) return tls;
+    if (const auto ldn = ldn_service_override(name)) return ldn;
     for (const auto &entry : kOverrides) {
         if (entry.name == name) return entry.fn;
     }

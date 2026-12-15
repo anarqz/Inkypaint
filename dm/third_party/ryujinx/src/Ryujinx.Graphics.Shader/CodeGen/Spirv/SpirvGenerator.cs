@@ -365,6 +365,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.SelectionMerge(context.GetNextLabel(mergeBlock), SelectionControlMask.MaskNone);
                     context.BranchConditional(condition, context.GetNextLabel(ifTrueBlock), context.GetNextLabel(ifFalseBlock));
                 }
+                else if (e.Block.Type == AstBlockType.ElseIf)
+                {
+                    throw new InvalidOperationException("SPIR-V generator does not support flattened ElseIf blocks.");
+                }
                 else if (e.Block.Type == AstBlockType.DoWhile)
                 {
                     SpvInstruction continueTarget = context.Label();

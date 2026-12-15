@@ -1,4 +1,5 @@
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+using Ryujinx.Graphics.Shader.Translation;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -8,7 +9,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 {
     static class AstOptimizer
     {
-        public static void Optimize(StructuredProgramContext context)
+        public static void Optimize(StructuredProgramContext context, TargetLanguage targetLanguage = TargetLanguage.Glsl)
         {
             AstBlock mainBlock = context.CurrentFunction.MainBlock;
 
@@ -39,7 +40,9 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 }
             }
 
-            RemoveEmptyBlocks(mainBlock);
+            // SPIR-V structured control flow emits one OpSelectionMerge per If block and does not
+            // support flattened ElseIf siblings; keep nested Else { If ... } for SPIR-V targets.
+            RemoveEmptyBlocks(mainBlock, allowElseIf: targetLanguage != TargetLanguage.Spirv);
         }
 
         // Propagation changes evaluation time. Restrict it to value-only trees
@@ -216,7 +219,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             }
         }
 
-        private static void RemoveEmptyBlocks(AstBlock mainBlock)
+        private static void RemoveEmptyBlocks(AstBlock mainBlock, bool allowElseIf)
         {
             Queue<AstBlock> pending = new();
 
@@ -261,7 +264,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         parent.Remove(block);
                     }
                 }
-                else if (isIf && parent.Type == AstBlockType.Else && parent.Count == (hasElse ? 2 : 1))
+                else if (allowElseIf && isIf && parent.Type == AstBlockType.Else && parent.Count == (hasElse ? 2 : 1))
                 {
                     AstBlock parentOfParent = parent.Parent;
 

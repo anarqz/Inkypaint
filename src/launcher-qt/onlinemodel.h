@@ -3,6 +3,7 @@
 #pragma once
 #include "grid0.h"
 #include "grid0patches.h"
+#include "uimessage.h"
 #include <QDateTime>
 #include <QObject>
 #include <QPointer>
@@ -27,6 +28,7 @@ class OnlineModel : public QObject {
     Q_PROPERTY(QString refreshed READ refreshed NOTIFY changed)
     Q_PROPERTY(QString username READ username NOTIFY changed)
     Q_PROPERTY(QString server READ server NOTIFY changed)
+    Q_PROPERTY(QString playerName READ playerName NOTIFY changed)
     Q_PROPERTY(bool playsOnline READ playsOnline NOTIFY changed)
     Q_PROPERTY(bool devServer READ devServer NOTIFY changed)
     Q_PROPERTY(QString devCaFile READ devCaFile NOTIFY changed)
@@ -44,12 +46,14 @@ public:
     QVariantList friends() const { return friends_; }
     QVariantList incoming() const { return incoming_; }
     QVariantList outgoing() const { return outgoing_; }
-    QString error() const { return error_; }
-    QString supportLogResult() const { return supportLogResult_; }
-    QString notice() const { return notice_; }
+    QString error() const { return error_.text(); }
+    QString supportLogResult() const { return supportLogResult_.text(); }
+    QString notice() const { return notice_.text(); }
+    void notifyLanguageChanged() { patches_.notifyLanguageChanged(); emit changed(); }
     QString refreshed() const { return refreshed_.isValid() ? refreshed_.toString("HH:mm") : QString(); }
     QString username() const { return username_; }
     QString server() const { return server_; }
+    QString playerName() const;
     QStringList busy() const { return busy_.values(); }
     Grid0Patches* patches() { return &patches_; }
     QString defaultServer() const { return Grid0::defaultServer; }
@@ -85,18 +89,19 @@ public:
 signals:
     void changed();
     void requestSent();
+    void signedInSuccessfully();
 
 private:
     void writeFriendsSnapshot(const GamePaths& paths);
     void fetchFriendAvatars(const GamePaths& paths);
     void act(const QString& key, const QString& method, const QString& path, const QJsonObject* json,
-             const QString& done, std::function<void()> after = {});
+             const UiMessage& done, std::function<void()> after = {});
 
     QString account_ = "signedOut";
     QVariantMap me_;
     QVariantList friends_, incoming_, outgoing_;
-    QString supportLogResult_;
-    QString error_, notice_, username_, server_;
+    UiMessage supportLogResult_, error_, notice_;
+    QString username_, server_;
     QDateTime refreshed_;
     QSet<QString> busy_;
     QPointer<Grid0Session> session_;

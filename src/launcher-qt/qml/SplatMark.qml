@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 import QtQuick
-import QtQuick.Effects
 
-// A splat of ink: the white mask (dist/launcher) tinted where it is drawn, sized and turned
+// Tint the alpha mask in a QImage so the ink also renders with Qt Quick's software backend.
 Item {
     id: root
     property string splat: "burst" // burst, drip, streak
@@ -13,24 +12,37 @@ Item {
     width: size
     height: size
     rotation: angle
-    readonly property int texSize: size <= 96 ? 128 : (size <= 280 ? 256 : 512)
-    Image {
+    Canvas {
         id: mask
         anchors.fill: parent
-        source: "qrc:/inkypaint/assets/splat-" + root.splat + ".png"
-        sourceSize: Qt.size(root.texSize, root.texSize)
-        asynchronous: true
-        fillMode: Image.PreserveAspectFit
-        smooth: true
-        visible: false
-    }
-    MultiEffect {
-        anchors.fill: mask
-        source: mask
-        autoPaddingEnabled: false
-        colorization: 1.0
-        colorizationColor: root.color
-        brightness: 0
-        opacity: root.color.a
+        readonly property url source: "qrc:/inkypaint/assets/splat-" + root.splat + ".png"
+        onSourceChanged: requestPaint()
+        onImageLoaded: requestPaint()
+        onWidthChanged: requestPaint()
+        onHeightChanged: requestPaint()
+        Connections {
+            target: root
+            function onColorChanged() { mask.requestPaint() }
+        }
+        onPaint: {
+            const ctx = getContext("2d")
+            ctx.clearRect(0, 0, width, height)
+            if (!isImageLoaded(source)) {
+                if (!isImageLoading(source) && !isImageError(source))
+                    loadImage(source)
+                return
+            }
+            // Source dimensions of the three PNG masks in dist/launcher.
+            const aspect = root.splat === "drip" ? 302 / 384
+                : root.splat === "streak" ? 286 / 266 : 359 / 351
+            const w = Math.min(width, height * aspect)
+            const h = w / aspect
+            ctx.save()
+            ctx.drawImage(source, (width - w) / 2, (height - h) / 2, w, h)
+            ctx.globalCompositeOperation = "source-in"
+            ctx.fillStyle = root.color
+            ctx.fillRect(0, 0, width, height)
+            ctx.restore()
+        }
     }
 }

@@ -6,7 +6,7 @@ import Security
 import Darwin
 import LocalAuthentication
 
-/// GRID0+, the community's replacement for the console's servers. The launcher signs in there and manages the
+/// LinkSol, the community's replacement for the console's servers. The launcher signs in there and manages the
 /// account's friends; the game does the same through the runtime (src/nx/hle/services/network/grid0.c), with the
 /// password the launcher hands it when it starts.
 ///
@@ -16,7 +16,7 @@ enum Grid0 {
     static let legacyServer = "89.168.58.206"
     /// The host a console signs in on: the sign-in and the emulator API are served there
     static let accountHost = "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com"
-    /// The executable of 11.3.0, whose patches GRID0+ publishes (its build ID)
+    /// The executable of 11.3.0, whose patches LinkSol publishes (its build ID)
     static let gameBuild = "28C4287AEE36F7499DA60F3E68B54C70DA382D75"
 
     /// The SwitchNet Local CA's certificate: public, it grants nothing on its own
@@ -123,9 +123,9 @@ enum Grid0Error: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .badServer(let s): "\"\(s)\" isn't a server address. Use host or host:port."
-        case .unreachable(let why): "Couldn't reach GRID0+: \(why)"
+        case .unreachable(let why): "Couldn't reach LinkSol: \(why)"
         case .refused(let why): why
-        case .badAnswer: "GRID0+ sent an answer inkypaint doesn't understand."
+        case .badAnswer: "LinkSol sent an answer inkypaint doesn't understand."
         }
     }
 }
@@ -272,7 +272,7 @@ private final class Exchange: @unchecked Sendable {
     }
 }
 
-/// A GRID0+ player: the account signed in, a friend, or the other side of a request
+/// A LinkSol player: the account signed in, a friend, or the other side of a request
 struct Grid0Player: Identifiable, Hashable, Sendable {
     var id: String // the network service account id, hex
     var nickname: String

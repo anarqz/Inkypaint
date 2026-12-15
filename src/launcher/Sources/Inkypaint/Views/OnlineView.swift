@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-/// Online play on GRID0+: signing in, the patches the game needs for it, and the account's friends and requests.
+/// Online play on LinkSol: signing in, the patches the game needs for it, and the account's friends and requests.
 struct OnlineView: View {
     @Environment(AppModel.self) private var model
 
@@ -117,7 +117,7 @@ private struct Banner: View {
 
 // MARK: - signing in
 
-/// GRID0+'s sign-in, on the Online page and in the question before a preparation (FilesView's OnlineFirstSheet)
+/// LinkSol's sign-in, on the Online page and in the question before a preparation (FilesView's OnlineFirstSheet)
 struct SignInCard: View {
     @Environment(AppModel.self) private var model
     @State private var username = ""
@@ -131,7 +131,7 @@ struct SignInCard: View {
         let online = model.online
         GlassCard(tint: Ink.purple) {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Sign in to GRID0+").font(.title3.weight(.bold))
+                Text("Sign in to LinkSol").font(.title3.weight(.bold))
                 VStack(spacing: 10) {
                     TextField("User name", text: $username)
                         .textContentType(.username)
@@ -156,11 +156,11 @@ struct SignInCard: View {
 
                 HStack(spacing: 10) {
                     Text("Don't have an account?").foregroundStyle(.secondary)
-                    Link("Register here!", destination: URL(string: "https://discord.gg/splatfest")!)
+                    Link("Register here!", destination: URL(string: "https://discord.doughston.dev")!)
                         .buttonStyle(.glass)
                 }
                 .font(.callout)
-                Text("Use /register with the GRID0+ bot on the Splatfest Discord server.")
+                Text("Use /register with the LinkSol bot in the LinkSol Discord.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -247,7 +247,7 @@ private struct AccountCard: View {
                     Toggle(isOn: Binding(get: { online.playsOnline }, set: { online.setPlaysOnline($0) })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Play online").font(.headline)
-                            Text("The game signs in to GRID0+ as you when it starts. Off, it plays offline.")
+                            Text("The game signs in to LinkSol as you when it starts. Off, it plays offline.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -267,7 +267,7 @@ private struct AccountCard: View {
     }
 }
 
-/// The patches GRID0+ needs in the game's code, and the recompile that puts them there
+/// The patches LinkSol needs in the game's code, and the recompile that puts them there
 private struct PatchesCard: View {
     @Environment(AppModel.self) private var model
 
@@ -318,8 +318,8 @@ private struct PatchesCard: View {
     private func detail(_ s: Grid0Patches.Status, _ recompile: Bool) -> String {
         if model.preparer.isRunning { return "Recompiling with the patches…" }
         switch s {
-        case .unknown: return "GRID0+ patches the game's online client. Checking for them…"
-        case .checking: return "Checking GRID0+'s newest patches…"
+        case .unknown: return "LinkSol patches the game's online client. Checking for them…"
+        case .checking: return "Checking LinkSol's newest patches…"
         case .failed(let why): return why
         case .current(let tag):
             return recompile

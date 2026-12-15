@@ -4,13 +4,14 @@
 #include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 
-/// Verified Splatoon 3 11.3.0 identity for nxnative x86-64 + Vulkan.
+/// Verified Splatoon 3 identity for nxnative x86-64 + Vulkan (12.0.1 and 11.3.0).
 namespace Game {
 inline const QString name = QStringLiteral("Splatoon 3");
 inline const QString titleID = QStringLiteral("0100C2500FC20000");
 inline const QString updateID = QStringLiteral("0100C2500FC20800");
-inline const QString version = QStringLiteral("11.3.0");
+inline const QString version = QStringLiteral("12.0.1");
 }
 
 /// Manages paths for an nxnative PC work directory, supporting both a launcher-managed
@@ -23,7 +24,8 @@ struct GamePaths {
 
     bool raiders() const { return false; }
     QString name() const { return Game::name; }
-    QString version() const { return Game::version; }
+    QString detectedBuildId() const;
+    QString version() const;
 
     static QString appData();
     static QString defaultData();
@@ -36,6 +38,7 @@ struct GamePaths {
     QString extractDir() const;
     QString exefsDir() const;
     QString romfs() const;
+    QString aocDir() const;
     QString pcDir() const;
     QString linkedDir() const;
     QString executable() const;
@@ -44,6 +47,7 @@ struct GamePaths {
     QString profileFile() const;
     QString saveDir() const;
     QString modsDir() const;
+    QString modsStampFile() const;
     QString bcatDir() const;
     QString friendsFile() const;
     QString imagesDir() const;
@@ -67,6 +71,7 @@ QString prepareScript();
 QString nxExtract();
 QString dmshXlate();
 QString defaultProfile();
+QString iconPacksDir();
 bool isComplete();
 QString missingDescription();
 QProcessEnvironment environment(bool grid0Stdin = false);
@@ -75,3 +80,4 @@ QProcessEnvironment environment(bool grid0Stdin = false);
 qint64 freeSpace(const QString& path);
 QString displayPath(const QString& path);
 void revealInFileManager(const QString& path);
+void openExternalUrl(const QUrl& url);

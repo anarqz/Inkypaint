@@ -203,7 +203,7 @@ final class AppModel {
         setupOnline = false
     }
 
-    /// Recompiles the game, for the GRID0+ patches: the extraction is kept, so it is the recompile alone
+    /// Recompiles the game, for the LinkSol patches: the extraction is kept, so it is the recompile alone
     func recompile() {
         pane = .files
         preparer.reset()
@@ -214,7 +214,7 @@ final class AppModel {
 
     // MARK: online play before the preparation
 
-    /// GRID0+'s patches are compiled into the game, so they come before its preparation: a game prepared first and
+    /// LinkSol's patches are compiled into the game, so they come before its preparation: a game prepared first and
     /// signed in to afterwards had to be recompiled again for them
     enum SetupStep: Equatable {
         case idle
@@ -277,7 +277,7 @@ final class AppModel {
     }
 
     func uploadSupportLogs() async -> String {
-        guard !isPlaying, online.isSignedIn else { return "Close the game and sign in to GRID0+ first." }
+        guard !isPlaying, online.isSignedIn else { return "Close the game and sign in to LinkSol first." }
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
         let prefix = "game-\(paths.titleID)-"

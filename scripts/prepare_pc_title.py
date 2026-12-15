@@ -26,6 +26,7 @@ RUNTIME_DLL_PATTERNS = (
     "libssl-*.dll",
     "libcrypto-*.dll",
     "glfw3.dll",
+    "SDL3.dll",
     "libc++.dll",
     "libunwind.dll",
     "libwinpthread-1.dll",
@@ -114,29 +115,74 @@ def build_env(toolchain_bin: Path | None) -> dict[str, str]:
     env = os.environ.copy()
     if sys.platform != "win32":
         appdir = env.get("APPDIR", "")
+        strip_prefixes: list[str] = []
         if appdir:
-            ld = env.get("LD_LIBRARY_PATH", "")
-            if ld:
-                kept = [p for p in ld.split(":") if p and not p.startswith(appdir)]
-                if kept:
-                    env["LD_LIBRARY_PATH"] = ":".join(kept)
-                else:
-                    env.pop("LD_LIBRARY_PATH", None)
-            for var in ("PYTHONHOME", "PYTHONPATH"):
-                if env.get(var, "").startswith(appdir):
-                    env.pop(var, None)
+            strip_prefixes.append(appdir.rstrip("/"))
+            try:
+                canon = str(Path(appdir).resolve()).rstrip("/")
+                if canon and canon not in strip_prefixes:
+                    strip_prefixes.append(canon)
+            except OSError:
+                pass
+        def is_appimage_path(val: str) -> bool:
+            if not val:
+                return False
+            if "/.mount_" in val:
+                return True
+            return any(val == p or val.startswith(p + "/") for p in strip_prefixes)
+
+        ld = env.get("LD_LIBRARY_PATH", "")
+        if ld:
+            kept = [p for p in ld.split(":") if p and not is_appimage_path(p)]
+            if kept:
+                env["LD_LIBRARY_PATH"] = ":".join(kept)
+            else:
+                env.pop("LD_LIBRARY_PATH", None)
+        for var in ("PYTHONHOME", "PYTHONPATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "OPENSSL_CONF"):
+            if is_appimage_path(env.get(var, "")):
+                env.pop(var, None)
     if toolchain_bin:
         tc_root = toolchain_bin.parent
         is_system_unix = sys.platform != "win32" and tc_root in (Path("/usr"), Path("/usr/local"), Path("/"))
         if not is_system_unix:
-            env["PATH"] = str(toolchain_bin) + os.pathsep + env.get("PATH", "")
-            env.setdefault("CMAKE_PREFIX_PATH", str(tc_root))
+            is_portable_linux = sys.platform.startswith("linux") and (
+                (tc_root / "zig" / "zig").is_file() or (tc_root / "lib" / "libvulkan.so").is_file()
+            )
+            if is_portable_linux:
+                # Isolate the bundled Linux portable toolchain completely from host compiler,
+                # linker, pkg-config, OpenSSL, CMake, and AppImage environment variables.
+                for var in (
+                    "CC", "CXX", "AR", "RANLIB", "LD", "NM", "STRIP", "OBJCOPY",
+                    "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
+                    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "LIBRARY_PATH",
+                    "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR",
+                    "CMAKE_TOOLCHAIN_FILE", "CMAKE_MAKE_PROGRAM", "CMAKE_GENERATOR",
+                    "CMAKE_C_FLAGS", "CMAKE_CXX_FLAGS", "CMAKE_INCLUDE_PATH",
+                    "CMAKE_LIBRARY_PATH", "CMAKE_SYSTEM_PREFIX_PATH",
+                    "OPENSSL_CONF", "OPENSSL_ENGINES", "OPENSSL_MODULES",
+                    "SSL_CERT_FILE", "SSL_CERT_DIR",
+                    "LD_LIBRARY_PATH", "LD_PRELOAD",
+                ):
+                    env.pop(var, None)
+                env["PATH"] = f"{toolchain_bin}:/usr/bin:/bin"
+            else:
+                env["PATH"] = str(toolchain_bin) + os.pathsep + env.get("PATH", "")
+            env["CMAKE_PREFIX_PATH"] = str(tc_root)
             if (tc_root / "include").is_dir():
-                env.setdefault("OPENSSL_ROOT_DIR", str(tc_root))
+                env["OPENSSL_ROOT_DIR"] = str(tc_root)
             # Ensure bundled Python finds its stdlib cleanly on portable installs.
-            py_lib = tc_root / "lib"
-            if list(py_lib.glob("python3.*")):
-                env.setdefault("PYTHONHOME", str(tc_root))
+            # (python-build-standalone locates its own stdlib relative to tc_root/python/bin/python3.)
+            if not (tc_root / "python").is_dir():
+                py_lib = tc_root / "lib"
+                if list(py_lib.glob("python3.*")):
+                    env.setdefault("PYTHONHOME", str(tc_root))
+            # Point Zig's compiler cache at a writable location (AppImage mounts are read-only).
+            if (tc_root / "zig" / "zig").is_file():
+                xdg_cache = Path(env.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+                zig_cache = xdg_cache / "inkypaint" / "zig-cache"
+                zig_cache.mkdir(parents=True, exist_ok=True)
+                env["ZIG_GLOBAL_CACHE_DIR"] = str(zig_cache)
+                env["ZIG_LOCAL_CACHE_DIR"] = str(zig_cache)
     return env
 
 
@@ -204,15 +250,28 @@ def copy_runtime_dlls(toolchain_bin: Path | None, dest_dir: Path, rep: Reporter)
 def ensure_profile(work_dir: Path, rep: Reporter) -> Path:
     profile_dir = work_dir / "profile" / TITLE_ID
     profile_file = profile_dir / "game.tsv"
-    if profile_file.is_file():
-        return profile_file
     repo_profile = REPO_ROOT / "dm" / "games" / TITLE_ID / "game.tsv"
     if not repo_profile.is_file():
+        if profile_file.is_file():
+            return profile_file
         raise RuntimeError(f"Splatoon 3 profile missing: {repo_profile}")
+    if profile_file.is_file() and profile_file.read_bytes() == repo_profile.read_bytes():
+        return profile_file
     profile_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(repo_profile, profile_file)
     rep.log(f"Installed game profile to {profile_file}")
     return profile_file
+
+
+def read_nso_build_id(nso_path: Path) -> str:
+    try:
+        with nso_path.open("rb") as f:
+            hdr = f.read(0x60)
+        if len(hdr) >= 0x60 and hdr[:4] == b"NSO0":
+            return hdr[0x40:0x54].hex().upper()
+    except OSError:
+        pass
+    return ""
 
 
 def check_toolchain(args, rep: Reporter) -> int:
@@ -246,14 +305,120 @@ def check_toolchain(args, rep: Reporter) -> int:
     return 0 if not missing else 1
 
 
+def discover_aoc_sources(aoc_dir: Path) -> list[Path]:
+    """Return sorted list of extracted DLC RomFS images (<idx>.img) or directories (<idx>/)."""
+    if not aoc_dir.is_dir():
+        return []
+    by_idx: dict[int, Path] = {}
+    for entry in sorted(aoc_dir.iterdir(), key=lambda p: p.name):
+        name = entry.name
+        if entry.is_file() and name.endswith(".img") and name[:-4].isdigit():
+            idx = int(name[:-4])
+            if 0 < idx <= 2000:
+                by_idx[idx] = entry
+        elif entry.is_dir() and name.isdigit():
+            idx = int(name)
+            if 0 < idx <= 2000 and idx not in by_idx:
+                by_idx[idx] = entry
+    return [by_idx[k] for k in sorted(by_idx)]
+
+
+def aoc_shader_stamp(aoc_sources: list[Path]) -> str:
+    parts: list[str] = []
+    for p in aoc_sources:
+        try:
+            if p.is_file():
+                st = p.stat()
+                parts.append(f"{p.name}:{st.st_size}:{int(st.st_mtime)}")
+            else:
+                parts.append(f"{p.name}:dir")
+        except OSError:
+            parts.append(p.name)
+    return "|".join(parts)
+
+
+def extract_dlc_packages(nx_extract: Path, keys: Path, dlc_paths: list[Path],
+                         aoc_dir: Path, env: dict[str, str], rep: Reporter) -> list[Path]:
+    """Inspect DLC NSP/NSZ/XCI packages with nx_extract --contents and extract each AddOnContent
+    RomFS image into <aoc_dir>/<index>.img."""
+    valid_dlcs = [p.resolve() for p in dlc_paths if p and p.is_file()]
+    if not valid_dlcs:
+        return []
+    aoc_dir.mkdir(parents=True, exist_ok=True)
+    probe = subprocess.run(
+        [str(nx_extract), str(keys.resolve()), "--contents", *[str(p) for p in valid_dlcs]],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if probe.stdout:
+        for line in probe.stdout.splitlines():
+            if line.strip():
+                rep.log(line)
+    if probe.returncode not in (0, 5):
+        detail = (probe.stderr or probe.stdout or f"exit {probe.returncode}").strip()
+        raise RuntimeError(f"nx_extract --contents failed for DLC package(s): {detail}")
+
+    base_group = int(TITLE_ID, 16) & ~0x1FFF
+    jobs: list[tuple[Path, int, int]] = []
+    cur_pkg: Path | None = None
+    for raw in probe.stdout.splitlines():
+        parts = raw.strip().split()
+        if len(parts) >= 3 and parts[0] == "package" and parts[1].isdigit():
+            idx = int(parts[1])
+            cur_pkg = valid_dlcs[idx] if 0 <= idx < len(valid_dlcs) else None
+        elif len(parts) >= 4 and parts[0] == "content" and parts[1] == "AddOnContent" and cur_pkg is not None:
+            try:
+                tid = int(parts[2], 16)
+            except ValueError:
+                continue
+            dlc_index = tid & 0xFFF
+            if dlc_index <= 0:
+                continue
+            if (tid & ~0x1FFF) != base_group:
+                rep.log(f"Skipping unrelated DLC {tid:016x} in {cur_pkg.name}")
+                continue
+            jobs.append((cur_pkg, tid, dlc_index))
+
+    if not jobs:
+        # Fallback: single-DLC NSP whose CNMT couldn't be listed or used non-standard meta; try direct --aoc.
+        for pkg in valid_dlcs:
+            import re as _re
+            m = _re.search(r"0100[0-9a-fA-F]{12}", pkg.name)
+            tid = int(m.group(0), 16) if m else 0
+            dlc_index = (tid & 0xFFF) if tid else 1
+            jobs.append((pkg, tid, dlc_index if dlc_index > 0 else 1))
+
+    extracted: list[Path] = []
+    seen_indices: set[int] = set()
+    for pkg, tid, dlc_index in jobs:
+        if dlc_index in seen_indices:
+            continue
+        seen_indices.add(dlc_index)
+        out_img = aoc_dir / f"{dlc_index}.img"
+        cmd = [str(nx_extract), str(keys.resolve()), "--aoc", str(pkg), str(out_img)]
+        if tid:
+            cmd.append(f"{tid:016x}")
+        cmd.append("--romfs-image")
+        rep.log(f"Extracting DLC #{dlc_index} ({tid:016x}) from {pkg.name} -> {out_img.name}")
+        run_step(cmd, env, rep)
+        extracted.append(out_img)
+    return extracted
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, help="Destination work directory (holds extract/, pc/, pc-spv-light/, profile/)")
     parser.add_argument("--base", type=Path, default=None, help="Path to base Splatoon 3 NSP/XCI")
     parser.add_argument("--update", type=Path, default=None, help="Path to Splatoon 3 update NSP")
+    parser.add_argument("--dlc", type=Path, action="append", default=[], help="Optional Splatoon 3 DLC NSP/NSZ/XCI (repeatable)")
     parser.add_argument("--keys", type=Path, default=None, help="Path to prod.keys")
     parser.add_argument("--decrypted", type=Path, default=None, help="Optional pre-extracted directory containing ExeFS and RomFS.img (or RomFS/)")
     parser.add_argument("--grid0-mods", type=Path, default=None, help="Optional GRID0+ mods directory containing IPS patches")
+    parser.add_argument("--mods-dir", type=Path, default=None, help="Optional mods directory containing ExeFS modules and IPS/pchtxt patches")
+    parser.add_argument("--mods-off", default="", help="Slash-separated disabled mod names")
     parser.add_argument("--toolchain-dir", type=Path, default=None, help="Portable clang/cmake/ninja/python toolchain root")
     parser.add_argument("--nx-extract", type=Path, default=None, help="Path to nx_extract executable")
     parser.add_argument("--dmsh-xlate", type=Path, default=None, help="Path to dmsh_xlate executable")
@@ -279,6 +444,7 @@ def main() -> int:
         extract_dir = work_dir / "extract"
         exefs_dir = extract_dir / "ExeFS"
         romfs_img = extract_dir / "RomFS.img"
+        aoc_dir = work_dir / "aoc"
         pc_dir = work_dir / "pc"
         shader_pkg = work_dir / "shader-pkg"
         shader_map = work_dir / "shader-map.tsv"
@@ -326,6 +492,17 @@ def main() -> int:
                     src_romfs = src_dec / "RomFS.img"
                     if src_romfs.is_file() and src_romfs != romfs_img:
                         shutil.copy2(src_romfs, romfs_img)
+                    src_aoc = src_dec / "aoc"
+                    if src_aoc.is_dir() and src_aoc.resolve() != aoc_dir.resolve():
+                        aoc_dir.mkdir(parents=True, exist_ok=True)
+                        for item in src_aoc.iterdir():
+                            dst_item = aoc_dir / item.name
+                            if item.is_file():
+                                shutil.copy2(item, dst_item)
+                            elif item.is_dir():
+                                if dst_item.exists():
+                                    shutil.rmtree(dst_item)
+                                shutil.copytree(item, dst_item)
             elif not args.recompile_only:
                 if not args.base or not args.keys:
                     if not (exefs_dir.is_dir() and romfs_img.is_file()):
@@ -334,6 +511,8 @@ def main() -> int:
                     if not nx_extract:
                         raise RuntimeError("nx_extract executable not found")
                     extract_dir.mkdir(parents=True, exist_ok=True)
+                    if exefs_dir.exists():
+                        shutil.rmtree(exefs_dir)
                     upd_arg = str(args.update.resolve()) if args.update else "-"
                     rep.stage(1, total_stages, "Extracting game files", "Decrypting NSPs into RomFS.img and ExeFS", 0.10)
                     run_step([
@@ -344,6 +523,13 @@ def main() -> int:
                         str(extract_dir),
                         "--romfs-image",
                     ], env, rep)
+            if args.dlc:
+                if not args.keys or not args.keys.is_file():
+                    raise RuntimeError("Provide --keys to extract --dlc package(s)")
+                if not nx_extract:
+                    raise RuntimeError("nx_extract executable not found")
+                rep.stage(1, total_stages, "Extracting DLC", "Decrypting DLC add-on content RomFS image(s)", 0.22)
+                extract_dlc_packages(nx_extract, args.keys, args.dlc, aoc_dir, env, rep)
             if not (exefs_dir / "main").is_file():
                 raise RuntimeError(f"Missing extracted ExeFS/main in {exefs_dir}")
             if not romfs_img.is_file():
@@ -361,6 +547,8 @@ def main() -> int:
             "--window",
             "--jobs", str(args.jobs),
         ]
+        if tc_bin and tc_bin.parent not in (Path("/usr"), Path("/usr/local"), Path("/")):
+            build_cmd += ["--toolchain-dir", str(tc_bin.parent)]
         if args.relink_only:
             build_cmd.append("--skip-lift")
         elif args.recompile_only:
@@ -370,17 +558,43 @@ def main() -> int:
             # (lift.py uses write_if_changed, so lifter fixes only recompile affected chunks).
             # Only pass --skip-lift when upgrading an older work dir that predates lift-inputs.stamp.
             if not (images_dir / "lift-inputs.stamp").is_file():
+                want_mods_list = ["rtld", "main", "sdk"]
+                if args.mods_dir and args.mods_dir.is_dir():
+                    tools_dir = REPO_ROOT / "dm" / "tools"
+                    if str(tools_dir) not in sys.path:
+                        sys.path.insert(0, str(tools_dir))
+                    import grid0_ips
+                    for mod in grid0_ips.collect_enabled_mods(args.mods_dir.resolve(), args.mods_off):
+                        ex = mod / "exefs"
+                        if not ex.is_symlink() and ex.is_dir():
+                            for idx in range(10):
+                                sub = f"subsdk{idx}"
+                                if (ex / sub).is_file() and sub not in want_mods_list:
+                                    want_mods_list.append(sub)
                 have_lifted = all(
                     (images_dir / f"{m}.img").is_file()
                     and (images_dir / f"{m}.json").is_file()
                     and (gen_dir / f"{m}_table.cpp").is_file()
-                    for m in ("rtld", "main", "sdk")
+                    for m in want_mods_list
                 )
                 patches_match = True
-                if args.grid0_mods and args.grid0_mods.is_dir():
+                if args.mods_dir and args.mods_dir.is_dir():
+                    tools_dir = REPO_ROOT / "dm" / "tools"
+                    if str(tools_dir) not in sys.path:
+                        sys.path.insert(0, str(tools_dir))
+                    import grid0_ips
+                    want_stamp = grid0_ips.mods_exefs_stamp(args.mods_dir.resolve(), args.mods_off)
+                    ms_path = pc_dir / "linked" / "mods.stamp"
+                    if not ms_path.is_file():
+                        ms_path = images_dir / "mods.stamp"
+                    have_stamp = ms_path.read_text(encoding="utf-8", errors="replace").strip() if ms_path.is_file() else ""
+                    patches_match = (have_stamp == want_stamp)
+                elif args.grid0_mods and args.grid0_mods.is_dir():
+                    main_bid = read_nso_build_id(exefs_dir / "main")
+                    ips_pattern = f"{main_bid}.ips" if main_bid else "*.ips"
                     want_mods = sorted({
                         p.parent.parent.name
-                        for p in args.grid0_mods.resolve().rglob("*.ips")
+                        for p in args.grid0_mods.resolve().rglob(ips_pattern)
                         if p.is_file() and len(p.parents) >= 2
                     })
                     stamp_path = pc_dir / "linked" / "grid0-patches.stamp"
@@ -394,7 +608,11 @@ def main() -> int:
                     patches_match = bool(want_mods) and sorted(have_mods) == want_mods
                 if have_lifted and patches_match:
                     build_cmd.append("--skip-lift")
-        if args.grid0_mods and args.grid0_mods.is_dir():
+        if args.mods_dir and args.mods_dir.is_dir():
+            build_cmd += ["--mods-dir", str(args.mods_dir.resolve())]
+            if args.mods_off:
+                build_cmd += ["--mods-off", args.mods_off]
+        elif args.grid0_mods and args.grid0_mods.is_dir():
             build_cmd += ["--grid0-mods", str(args.grid0_mods.resolve())]
         run_step(build_cmd, env, rep)
         copy_runtime_dlls(tc_bin, runner_exe.parent, rep)
@@ -404,10 +622,17 @@ def main() -> int:
             rep.emit("done", runner=str(runner_exe), work_dir=str(work_dir))
             return 0
 
-        skip_existing_shaders = args.skip_shaders or args.recompile_only
+        aoc_sources = discover_aoc_sources(aoc_dir)
+        want_aoc_stamp = aoc_shader_stamp(aoc_sources)
+        aoc_stamp_file = shader_pkg / ".aoc-shaders.stamp"
+        have_aoc_stamp = aoc_stamp_file.read_text(encoding="utf-8").strip() if aoc_stamp_file.is_file() else ""
+        aoc_shaders_changed = bool(want_aoc_stamp) and (have_aoc_stamp != want_aoc_stamp)
+        skip_existing_shaders = (args.skip_shaders or args.recompile_only) and not aoc_shaders_changed
 
-        # Stage 3: Split NVN shaders from RomFS + ExeFS/main
-        rep.stage(3, total_stages, "Extracting shaders", "Scanning RomFS and main for NVN shaders", 0.60)
+        # Stage 3: Split NVN shaders from RomFS + ExeFS/main (+ optional DLC AOC RomFS images)
+        rep.stage(3, total_stages, "Extracting shaders",
+                  "Scanning RomFS, DLC, and main for NVN shaders" if aoc_sources else "Scanning RomFS and main for NVN shaders",
+                  0.60)
         has_pkg = shader_pkg.is_dir() and any(shader_pkg.glob("*.bin"))
         if not (skip_existing_shaders and has_pkg and shader_facts.is_file()):
             shader_pkg.mkdir(parents=True, exist_ok=True)
@@ -415,19 +640,28 @@ def main() -> int:
             split_env["DM_GAME"] = TITLE_ID
             split_env["DM_GAMES_DIR"] = str(work_dir / "profile")
             split_env["J"] = str(args.jobs)
-            run_step([
+            split_cmd = [
                 py, str(REPO_ROOT / "dm/gfx/tools/shader_split.py"),
                 str(romfs_img),
                 str(exefs_dir / "main"),
                 str(shader_pkg),
                 str(shader_map),
                 str(shader_facts),
-            ], split_env, rep)
+            ]
+            if aoc_sources:
+                split_cmd += ["", "", ",".join(str(p) for p in aoc_sources)]
+            run_step(split_cmd, split_env, rep)
+            aoc_stamp_file.write_text(want_aoc_stamp + "\n", encoding="utf-8")
 
         # Stage 4: Translate NVN shaders to Vulkan SPIR-V
         rep.stage(4, total_stages, "Translating shaders", "Exporting Vulkan SPIR-V shader pack", 0.78)
         has_spv = spv_dir.is_dir() and any(spv_dir.glob("*.spv"))
-        if not (skip_existing_shaders and has_spv):
+        spv_stamp_ok = False
+        try:
+            spv_stamp_ok = (spv_dir / ".spv-version").read_text(encoding="utf-8").strip() == "2"
+        except OSError:
+            spv_stamp_ok = False
+        if not (skip_existing_shaders and has_spv and spv_stamp_ok):
             if not dmsh_xlate:
                 raise RuntimeError("dmsh_xlate executable not found")
             export_cmd = [

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nvn_guest.h"
+#include "ui_icons.h"
 
 #include "nvn.h"
 
@@ -210,6 +211,7 @@ void nvn_window_present(Ctx *context, uint64_t queue_addr, uint64_t window_addr,
 
     if (auto *backend = horizon(context).gpu_backend)
         backend->present_texture(queue_addr, window_addr, texture, window.settings.interval, window.crop);
+    ui_icons_tick(horizon(context));
     horizon(context).sync_dynamic_resolution();
 }
 } // namespace pc_aot

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -51,14 +52,40 @@ struct ReflectedBinding {
     bool operator==(const ReflectedBinding &) const = default;
 };
 
+struct FragmentVariantKey {
+    uint32_t integer_targets = 0;
+    uint64_t missing_lo = 0;
+    uint64_t missing_hi = 0;
+    bool alpha_test = false;
+    bool operator==(const FragmentVariantKey &) const = default;
+};
+
+struct FragmentVariantKeyHash {
+    size_t operator()(const FragmentVariantKey &k) const noexcept {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+        mix(k.integer_targets);
+        mix(k.missing_lo);
+        mix(k.missing_hi);
+        mix(k.alpha_test ? 1ull : 0ull);
+        return static_cast<size_t>(h);
+    }
+};
+
 struct CompiledShader {
     std::string key;
     VkShaderModule module = VK_NULL_HANDLE;
     std::vector<uint32_t> fragment_words;
-    mutable std::unordered_map<uint32_t, VkShaderModule> integer_outputs;
+    uint32_t fragment_zero_w = 0;
+    mutable std::unordered_map<FragmentVariantKey, VkShaderModule, FragmentVariantKeyHash> fragment_variants;
     VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
+    uint32_t spirv_words = 0;
     uint32_t vertex_locations = UINT32_MAX;
+    std::array<uint8_t, 32> output_comp_mask{}; // VS/TES/GS: written components per Location 0..31 (bits 0..3 = xyzw)
+    std::array<uint8_t, 32> input_comp_mask{};  // FS: read float32 components per Location 0..31 (bits 0..3 = xyzw)
     uint32_t frag_out_map = 0; // Non-zero bitmask (4 bits/target) from .res.json
+    uint32_t local_size[3] = {1, 1, 1}; // Compute OpExecutionMode LocalSize
+    bool writes_storage = false;
     std::vector<ReflectedBinding> bindings;
     std::vector<uint8_t> c1_bytes;
     VkBuffer c1_buffer = VK_NULL_HANDLE;
@@ -74,10 +101,13 @@ union DescUpdateSlot {
 struct ProgramLayout {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
+    mutable VkPipelineLayout alpha_test_pipeline_layout = VK_NULL_HANDLE;
     VkDescriptorUpdateTemplate update_template = VK_NULL_HANDLE;
     std::vector<ReflectedBinding> bindings; // set 0 bindings sorted by binding index
+    std::vector<size_t> texture_binding_indices;
     uint16_t ubo_slot_masks[6]{};           // bitmask of NVN UBO slots read per stage (CbufGame + bindless)
     uint32_t dynamic_ubo_count = 0;
+    bool has_standalone_sampler = false;
     bool has_bindless_ubo_refs = false;
     bool uses_push_descriptor = false;
 };
@@ -85,7 +115,8 @@ struct ProgramLayout {
 // Reflect descriptor bindings directly from SPIR-V words (no external library needed).
 std::vector<ReflectedBinding> reflect_spirv_bindings(std::span<const uint32_t> words,
                                                      VkShaderStageFlagBits stage,
-                                                     uint32_t *vertex_locations = nullptr);
+                                                     uint32_t *vertex_locations = nullptr,
+                                                     uint32_t local_size[3] = nullptr);
 
 // Annotate reflected SPIR-V bindings with dmsh_xlate's <key>.res.json metadata.
 void apply_res_json(std::string_view json, VkShaderStageFlagBits stage,
@@ -102,7 +133,9 @@ public:
     void init(VkPhysicalDevice gpu, VkDevice device, const std::filesystem::path &shader_dir = {},
               const std::filesystem::path &pipeline_cache_path = {},
               bool supports_push_descriptor = false, uint32_t max_push_descriptors = 0,
-              uint32_t max_dynamic_ubos = 0);
+              uint32_t max_dynamic_ubos = 0, bool bitwise_nan_guard = false,
+              bool gather_subpixel_offset = false, bool float_controls_f32 = false,
+              const std::unordered_map<std::string, uint32_t> &fragment_zero_w = {});
     void destroy();
 
     // Register a SPIR-V shader directly in memory (with optional .res.json and c1 bytes).
@@ -114,14 +147,21 @@ public:
 
     // Resolve a shader by its 16-char lowercase hex key (memory registry or shader_dir/<key>.spv).
     const CompiledShader *find_or_load(const std::string &hex_key, VkShaderStageFlagBits stage);
-    VkShaderModule fragment_module(const CompiledShader &shader, uint32_t integer_targets) const;
+    VkShaderModule fragment_module(const CompiledShader &shader, uint32_t integer_targets,
+                                   const CompiledShader *prev_stage = nullptr,
+                                   bool alpha_test = false) const;
 
     // Build or retrieve a cached VkDescriptorSetLayout + VkPipelineLayout for a stage set.
     const ProgramLayout &layout_for(std::span<const CompiledShader *const> shaders);
+    VkPipelineLayout alpha_test_layout_for(const ProgramLayout &layout) const;
 
+    const std::filesystem::path &shader_dir() const { return shader_dir_; }
     VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
     bool pipeline_cache_loaded() const { return cache_loaded_; }
+    bool extract_pipeline_cache_data(bool device_lost, std::vector<uint8_t> &out) const;
+    bool write_pipeline_cache_data(std::span<const uint8_t> data) const;
     bool save_pipeline_cache(bool device_lost) const;
+    void discard_pipeline_cache_on_device_lost() const;
 
 private:
     uint32_t find_host_mem_type(uint32_t bits) const;
@@ -139,6 +179,10 @@ private:
     bool supports_push_descriptor_ = false;
     uint32_t max_push_descriptors_ = 0;
     uint32_t max_dynamic_ubos_ = 0;
+    bool bitwise_nan_guard_ = false;
+    bool gather_subpixel_offset_ = false;
+    bool float_controls_f32_ = false;
+    std::unordered_map<std::string, uint32_t> fragment_zero_w_;
     std::filesystem::path shader_dir_;
     std::filesystem::path cache_path_;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;

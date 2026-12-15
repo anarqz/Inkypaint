@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <iostream>
 #include <vector>
 
 namespace nvk {
@@ -189,7 +191,8 @@ static VkResult link_graphics_libraries(VkDevice device, VkPipelineCache cache, 
     dyn_lists[3] = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     if (dyn_caps.eds2_logic_op) dyn_lists[3].push_back(VK_DYNAMIC_STATE_LOGIC_OP_EXT);
 #ifdef VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME
-    if (dyn_caps.eds3_alpha_to_coverage) dyn_lists[3].push_back(VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT);
+    // Alpha-to-coverage belongs to the fragment shader subset's multisample state
+    // (VkGraphicsPipelineCreateInfo-Input-06632), and a dynamic state may name one subset only.
     if (dyn_caps.eds3_logic_op_enable) dyn_lists[3].push_back(VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT);
     if (key.color_attachments > 0) {
         if (dyn_caps.eds3_color_blend_enable) dyn_lists[3].push_back(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT);
@@ -489,7 +492,25 @@ const char *create_graphics_pipeline(
                                        : vkCreateGraphicsPipelines(device, cache, 1, &info, nullptr, out_pipeline);
     if (res == VK_PIPELINE_COMPILE_REQUIRED && (flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT))
         return nullptr;
-    if (res != VK_SUCCESS) return "vkCreateGraphicsPipelines failed";
+    if (res != VK_SUCCESS) {
+        // A failed creation names its VkResult and the state that decides compatibility, so a
+        // driver that refuses a pipeline says which one and why instead of only "failed".
+        static std::atomic<uint32_t> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+            std::cerr << "[RED] vkCreateGraphicsPipelines returned " << int(res)
+                      << " libs=" << use_libraries << " stages=" << int(stage_count)
+                      << " prim=" << key.primitive << " rp_samples=" << key.rp_samples
+                      << " color_count=" << key.color_attachments << " depth=" << key.has_depth
+                      << " discard=" << key.rasterizer_discard << " frag_out=0x" << std::hex
+                      << key.frag_out_map << " int_targets=0x" << key.integer_targets
+                      << " rp=0x" << key.render_pass_hash << std::dec;
+            for (uint32_t i = 0; i < stage_count; ++i)
+                std::cerr << " stage" << i << "=0x" << std::hex << stages[i].stage << std::dec
+                          << (stages[i].module != VK_NULL_HANDLE ? "(set)" : "(null)");
+            std::cerr << '\n';
+        }
+        return "vkCreateGraphicsPipelines failed";
+    }
     return nullptr;
 }
 

@@ -85,9 +85,6 @@ template<bool Write, bool Strided> void transfer(Ctx *context) {
         invalid_region();
 
     auto &host = horizon(context);
-    if constexpr (!Write) {
-        if (host.gpu_backend) host.gpu_backend->on_texture_read_texels(texture);
-    }
     auto &memory = host.virtual_memory;
     auto &arena = host.arena;
     const auto cpu_size = last_image + last_row + bytes;
@@ -111,6 +108,10 @@ template<bool Write, bool Strided> void transfer(Ctx *context) {
         (!volume && uint64_t(layer) + images > texture.layout.layers) ||
         (linear && (slice || layer)))
         invalid_region();
+    if constexpr (!Write) {
+        if (auto *backend = host.gpu_backend)
+            backend->on_texture_read_texels(texture, level, layer, volume ? 1u : images);
+    }
 
     if (contiguous && !linear && !x0 && !y0 && !slice && bytes == first.row_bytes && rows == first.rows &&
         (!volume || (images == first.slices && image_pitch == row_pitch * rows))) {
@@ -180,8 +181,15 @@ template<std::memory_order Order> void cache_texels(Ctx *context) {
         if (auto *b = horizon(context).gpu_backend; b && tex.address)
             b->on_texture_write_texels(tex.address);
     } else if constexpr (Order == std::memory_order_acquire) {
-        if (auto *b = horizon(context).gpu_backend; b && tex.address)
-            b->on_texture_read_texels(tex);
+        if (auto *backend = horizon(context).gpu_backend; backend && tex.address) {
+            const auto view = context->x[1] ? read_guest<view_t>(context, context->x[1]) : view_t{};
+            const auto region = context->x[2] ? read_guest<NVNcopyRegion>(context, context->x[2]) : NVNcopyRegion{};
+            if (region.zoffset < 0 || region.depth < 0) invalid_region();
+            const uint32_t level = view.set_levels ? view.base_level : 0;
+            const bool volume = tex.state.description.target == NVN_TEXTURE_TARGET_3D;
+            const uint32_t layer = volume ? 0 : (view.set_layers ? view.min_layer : 0) + uint32_t(region.zoffset);
+            backend->on_texture_read_texels(tex, level, layer, volume ? 1u : uint32_t(std::max(region.depth, 1)));
+        }
     }
 }
 } // namespace

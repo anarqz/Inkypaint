@@ -230,7 +230,7 @@ private struct SetupSteps: View {
             if model.setupStep == .downloadingPatches {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Downloading GRID0+'s patches, so the game is prepared with them…").font(.callout)
+                    Text("Downloading LinkSol's patches, so the game is prepared with them…").font(.callout)
                 }
             }
             Text("About 30 minutes on an M2, and 13 GB of disk. The Mac stays usable meanwhile.")
@@ -491,7 +491,7 @@ private struct ReadyCard: View {
                             .disabled(model.setupStep != .idle)
                         if model.setupStep == .downloadingPatches {
                             ProgressView().controlSize(.small)
-                            Text("Downloading GRID0+'s patches…").font(.callout).foregroundStyle(.secondary)
+                            Text("Downloading LinkSol's patches…").font(.callout).foregroundStyle(.secondary)
                         }
                         Button("Use Another Data Folder…") { choosingData = true }.buttonStyle(.glass)
                     }
@@ -530,9 +530,9 @@ private struct ReadyCard: View {
                     if let saveLocationError {
                         Text(saveLocationError).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
                     }
-                    Button("Send Logs to GRID0+ Support…") { confirmSupportLogs = true }
+                    Button("Send Logs to LinkSol Support…") { confirmSupportLogs = true }
                         .disabled(!model.online.isSignedIn || model.isPlaying || sendingSupportLogs)
-                        .confirmationDialog("Send logs to GRID0+ support?", isPresented: $confirmSupportLogs) {
+                        .confirmationDialog("Send logs to LinkSol support?", isPresented: $confirmSupportLogs) {
                             Button("Send Logs") {
                                 sendingSupportLogs = true
                                 Task {
@@ -541,9 +541,9 @@ private struct ReadyCard: View {
                                 }
                             }
                         } message: {
-                            Text("Send the selected game's latest diagnostic logs with your GRID0+ username. Logs may include local paths and system information.")
+                            Text("Send the selected game's latest diagnostic logs with your LinkSol username. Logs may include local paths and system information.")
                         }
-                    if !model.online.isSignedIn { Text("Sign in to GRID0+ to send logs.").font(.caption) }
+                    if !model.online.isSignedIn { Text("Sign in to LinkSol to send logs.").font(.caption) }
                     if !supportLogResult.isEmpty { Text(supportLogResult).font(.caption) }
                 }
             }
@@ -560,7 +560,7 @@ private struct ReadyCard: View {
     }
 }
 
-/// Before a preparation with no GRID0+ account: online play's patches are compiled into the game, so signing in now
+/// Before a preparation with no LinkSol account: online play's patches are compiled into the game, so signing in now
 /// puts them in this preparation, where signing in afterwards meant preparing the game a second time
 private struct OnlineFirstSheet: View {
     @Environment(AppModel.self) private var model
@@ -568,7 +568,7 @@ private struct OnlineFirstSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Play online?").font(.title2.weight(.bold))
-            Text("Online play goes through GRID0+, which patches the game. Sign in now and the patches go into this "
+            Text("Online play goes through LinkSol, which patches the game. Sign in now and the patches go into this "
                  + "preparation. Signing in later means preparing the game a second time.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

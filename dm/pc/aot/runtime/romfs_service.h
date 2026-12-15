@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace pc_aot {
@@ -20,6 +21,10 @@ public:
 
     void set_image(std::filesystem::path path);
     void set_save_dir(std::filesystem::path path);
+    void set_mods(std::filesystem::path mods_dir, std::string mods_off = {});
+    void set_aoc_dir(std::filesystem::path aoc_dir);
+    int aoc_count() const;
+    std::vector<int> aoc_indices() const;
     static GuestFn override_for(std::string_view name);
 
 private:
@@ -43,17 +48,35 @@ private:
         size_t cursor = 0;
     };
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::filesystem::path path_;
     std::filesystem::path save_dir_;
+    std::filesystem::path aoc_dir_;
+    std::vector<int> aoc_indices_;
+    std::unordered_map<int, std::filesystem::path> aoc_sources_;
+    std::unordered_map<int, std::shared_ptr<Image>> aoc_images_;
+    std::unordered_map<std::string, std::shared_ptr<Image>> aoc_image_mounts_;
+    struct AocFile {
+        std::shared_ptr<Image> image;
+        uint64_t entry = 0;
+    };
+    std::unordered_map<uint64_t, AocFile> aoc_files_;
+    std::vector<std::filesystem::path> romfs_layers_;
+    std::vector<std::filesystem::path> sdmc_layers_;
+    std::unordered_set<std::string> sdmc_mounts_;
     std::unique_ptr<Image> image_;
     std::unordered_map<std::string, HostMount> host_mounts_;
     std::unordered_map<uint64_t, HostFile> host_files_;
     std::unordered_map<uint64_t, OpenDir> open_dirs_;
     uint64_t next_host_handle_ = 0x10000010ull;
     uint64_t next_dir_handle_ = 0x20000010ull;
+    uint64_t next_aoc_handle_ = 0x30000010ull;
 
     std::filesystem::path resolve_host(std::string_view path, bool *read_only = nullptr) const;
+    std::filesystem::path resolve_romfs_mod(std::string_view path, bool *is_romfs_mount = nullptr) const;
+    std::filesystem::path resolve_sdmc_mod(std::string_view path, bool *is_sdmc_mount = nullptr,
+                                           bool *from_overlay = nullptr) const;
+    std::filesystem::path resolve_sdmc_overlay(std::string_view path, bool *is_sdmc_mount = nullptr) const;
     std::filesystem::path default_save_root() const;
 
     static RomFsService &from(Ctx *context);
@@ -63,7 +86,9 @@ private:
     static void mount_save_ro(Ctx *context);
     static void is_save_existing(Ctx *context);
     static void mount_cache(Ctx *context);
+    static void mount_image_dir(Ctx *context);
     static void mount_aoc(Ctx *context);
+    static void mount_sdmc(Ctx *context);
     static void query_aoc_cache(Ctx *context);
     static void unmount(Ctx *context);
     static void is_mounted(Ctx *context);
@@ -77,6 +102,7 @@ private:
     static void set_size(Ctx *context);
     static void create_file(Ctx *context);
     static void delete_file(Ctx *context);
+    static void rename_file(Ctx *context);
     static void create_dir(Ctx *context);
     static void delete_dir_rec(Ctx *context);
     static void open_dir(Ctx *context);

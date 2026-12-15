@@ -50,8 +50,15 @@ bool grid0_online(const HorizonBoot &horizon);
 bool grid0_host_net_enabled(const HorizonBoot &horizon);
 // Returns true if host belongs to a console Nintendo domain routed to GRID0+.
 bool grid0_is_console_hostname(std::string_view host);
+// Returns true when a TLS ClientHello to host on GRID0+ should omit SNI (NPLN on the public server),
+// so VPNs with domain sniffing / destination override keep routing to GRID0+.
+bool grid0_unnamed(const HorizonBoot &horizon, std::string_view host);
 // Resolves the target server (and optional port override) for a console hostname.
 bool grid0_route_target(std::string_view host, std::string &target_host, std::string &service);
+// Starts an asynchronous one-shot VPN/ISP diagnostic check once GRID0+ is active.
+void grid0_start_network_check(const HorizonBoot &horizon);
+// Queries the active IPv4 address and subnet mask (honoring DM_LAN_INTERFACE if set).
+bool grid0_query_lan_ipv4(uint32_t &ip_network_order, uint32_t &mask_network_order);
 
 // Socket handle helpers shared between grid0_net.cpp and grid0_tls.cpp.
 std::shared_ptr<HostSocket> grid0_dup_tls_socket(HorizonBoot &horizon, int guest_fd, uint64_t &generation_out);

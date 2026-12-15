@@ -8,8 +8,10 @@
 #endif
 
 #include "guest_memory.h"
+#include "kbm_input.h"
 #include "motion_fusion.h"
 #include "npad_state.h"
+#include "sdl3_gamepad.h"
 
 #include <algorithm>
 #include <array>
@@ -44,11 +46,18 @@ constexpr uint32_t FullKey = 1, Handheld = 2, JoyDual = 4, JoyLeft = 8, JoyRight
 constexpr uint32_t HandheldId = 0x20;
 constexpr uint32_t MaxHistory = 16;
 
+std::atomic<int> g_style_poke_samples{0};
+
 uint32_t style(const HorizonBoot &state, uint32_t id) {
     if (!state.operation_mode) return id == HandheldId ? Handheld : 0;
     if (id) return 0;
     const auto supported = state.hid_styles.load(std::memory_order_relaxed);
-    return !(supported & FullKey) && (supported & JoyDual) ? JoyDual : FullKey;
+    const uint32_t base = !(supported & FullKey) && (supported & JoyDual) ? JoyDual : FullKey;
+    if (g_style_poke_samples.load(std::memory_order_relaxed) > 0) {
+        if (base == FullKey && (supported & JoyDual)) return JoyDual;
+        if (base == JoyDual && (supported & FullKey)) return FullKey;
+    }
+    return base;
 }
 
 void get_style(Ctx *ctx) {
@@ -62,6 +71,11 @@ NpadState sample(Ctx *ctx, uint32_t id, uint32_t requested) {
     auto &state = horizon(ctx);
     NpadState result{};
     result.sampling = state.hid_sampling.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (id == 0) {
+        int cur_poke = g_style_poke_samples.load(std::memory_order_relaxed);
+        while (cur_poke > 0 && !g_style_poke_samples.compare_exchange_weak(cur_poke, cur_poke - 1, std::memory_order_relaxed)) {
+        }
+    }
     if (style(state, id) & requested) {
         result.attributes = ATTR_CONNECTED | ATTR_LEFT_CONN | ATTR_RIGHT_CONN;
         if (id == HandheldId) result.attributes |= ATTR_WIRED | ATTR_LEFT_WIRED | ATTR_RIGHT_WIRED;
@@ -159,9 +173,12 @@ struct HostImuReader {
     motion_rest rest{};
     motion_map axis_map{{0, 1, 2}, {1, 1, 1}, 1, 1};
     float motion_gain = 0.5f;
+    float gyro_wake_rad = 0.0f;
     bool motion_off = false;
     bool motion_log = false;
     uint64_t last_sample_ns = 0;
+    uint64_t last_physical_ns = 0;
+    uint64_t last_mouse_ns = 0;
     uint64_t logged_ns = 0;
     MotionSample ring[RingSize]{};
     size_t ring_head = 0;
@@ -199,10 +216,24 @@ struct HostImuReader {
         load_env_once();
         if (motion_off) return;
         if (started.exchange(true)) return;
+        // Prefer the unified SDL3 backend (covers Steam Controller, DualSense, DualShock 4,
+        // Switch Pro on both Linux and Windows) and fall back to raw HID/evdev if unavailable.
+        sdl3_gamepad().set_imu_callback([this](const float acc_sw[3], const float rot_sw[3]) {
+            push_switch_sample(acc_sw, rot_sw);
+        });
+        sdl3_gamepad().ensure_started();
 #if defined(_WIN32)
-        std::thread([this] { run_windows(); }).detach();
+        std::thread([this] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (sdl3_gamepad().is_available()) return;
+            run_windows();
+        }).detach();
 #elif defined(__linux__)
-        std::thread([this] { run_linux(); }).detach();
+        std::thread([this] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (sdl3_gamepad().is_available()) return;
+            run_linux();
+        }).detach();
 #endif
     }
 
@@ -233,6 +264,22 @@ struct HostImuReader {
         motion_rest_update(&rest, acc_sw, rot_sw, t_sec);
         motion_rest_apply(&rest, rot_sw, t_sec, rot_corr);
         motion_update(&st, &axis_map, acc_sw, rot_corr, dt, motion_gain);
+        // Detect deliberate physical controller rotation (~8 deg at >= 0.45 rad/s) so picking up
+        // the controller and aiming with gyro switches out of mouse-cam mode automatically.
+        if (dt > 0.0f && dt < 0.1f) {
+            const float rot_mag = std::sqrt(rot_corr[0] * rot_corr[0] +
+                                            rot_corr[1] * rot_corr[1] +
+                                            rot_corr[2] * rot_corr[2]);
+            if (rot_mag >= 0.45f) {
+                gyro_wake_rad = std::min(1.0f, gyro_wake_rad + rot_mag * dt);
+                if (gyro_wake_rad >= 0.14f) {
+                    global_kbm_input().note_controller_gyro_activity();
+                    gyro_wake_rad = 0.0f;
+                }
+            } else {
+                gyro_wake_rad = std::max(0.0f, gyro_wake_rad - 0.6f * dt);
+            }
+        }
         if (motion_log && (!logged_ns || t - logged_ns > 1'000'000'000ull)) {
             logged_ns = t;
             std::fprintf(stderr,
@@ -241,6 +288,41 @@ struct HostImuReader {
                          st.acc[0], st.acc[1], st.acc[2], st.gyro[0], st.gyro[1], st.gyro[2]);
         }
         last_sample_ns = t;
+        last_physical_ns = t;
+        MotionSample &slot = ring[(ring_head + ring_count) % RingSize];
+        slot.t_ns = t;
+        motion_fill(&st, slot.acc, slot.gyro, slot.angle, slot.dir);
+        if (ring_count < RingSize) ++ring_count;
+        else ring_head = (ring_head + 1) % RingSize;
+    }
+
+    // Feed synthetic mouse-aim gyro directly into the Switch SixAxis ring (exact mode:
+    // no rest bias learning and identity axis map, matching upstream hid_motion.c).
+    void maybe_push_mouse_motion(uint64_t now) {
+        if (motion_off) return;
+        std::lock_guard lock(mu);
+        if (last_physical_ns && now >= last_physical_ns && (now - last_physical_ns) < 100'000'000ull) {
+            return; // physical controller IMU is actively streaming
+        }
+        const uint64_t dt_ns = last_mouse_ns && now > last_mouse_ns ? (now - last_mouse_ns) : SixPeriodNs;
+        if (last_mouse_ns && dt_ns < 2'000'000ull) return;
+        const KbmMotionSample ms = global_kbm_input().sample_gyro_motion(dt_ns);
+        if (!ms.valid) {
+            last_mouse_ns = 0;
+            return;
+        }
+        if (!last_sample_ns || now - last_sample_ns > MotionStaleNs) {
+            motion_reset(&st);
+            ring_head = 0;
+            ring_count = 0;
+            last_sample_ns = 0;
+        }
+        const uint64_t t = (last_sample_ns && now <= last_sample_ns) ? (last_sample_ns + 1000ull) : now;
+        const float dt = last_sample_ns ? static_cast<float>(double(t - last_sample_ns) * 1e-9) : 0.005f;
+        const motion_map identity = {{0, 1, 2}, {1, 1, 1}, 1, 1};
+        motion_update(&st, &identity, ms.acc, ms.gyro_rad, dt, 1.0f);
+        last_sample_ns = t;
+        last_mouse_ns = t;
         MotionSample &slot = ring[(ring_head + ring_count) % RingSize];
         slot.t_ns = t;
         motion_fill(&st, slot.acc, slot.gyro, slot.angle, slot.dir);
@@ -291,6 +373,7 @@ struct HostImuReader {
         ensure_started();
         if (!out || count <= 0) return 0;
         const uint64_t now = monotonic_ns();
+        maybe_push_mouse_motion(now);
         MotionSample hist[RingSize];
         size_t hist_n = 0;
         int64_t tick = static_cast<int64_t>(now / SixPeriodNs);
@@ -628,77 +711,7 @@ struct HostImuReader {
         return found_fd;
     }
 
-    bool run_sdl3() {
-        void *dl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
-        if (!dl) return false;
-        using InitFn = bool (*)(uint32_t);
-        using GetPadsFn = uint32_t *(*)(int *);
-        using OpenPadFn = void *(*)(uint32_t);
-        using ClosePadFn = void (*)(void *);
-        using NameFn = const char *(*)(void *);
-        using HasSensorFn = bool (*)(void *, int);
-        using SetSensorFn = bool (*)(void *, int, bool);
-        using GetSensorFn = bool (*)(void *, int, float *, int);
-        using UpdateFn = void (*)();
-        using FreeFn = void (*)(void *);
-        auto sdl_init = reinterpret_cast<InitFn>(dlsym(dl, "SDL_InitSubSystem"));
-        auto sdl_get_pads = reinterpret_cast<GetPadsFn>(dlsym(dl, "SDL_GetGamepads"));
-        auto sdl_open = reinterpret_cast<OpenPadFn>(dlsym(dl, "SDL_OpenGamepad"));
-        auto sdl_close = reinterpret_cast<ClosePadFn>(dlsym(dl, "SDL_CloseGamepad"));
-        auto sdl_name = reinterpret_cast<NameFn>(dlsym(dl, "SDL_GetGamepadName"));
-        auto sdl_has = reinterpret_cast<HasSensorFn>(dlsym(dl, "SDL_GamepadHasSensor"));
-        auto sdl_set = reinterpret_cast<SetSensorFn>(dlsym(dl, "SDL_SetGamepadSensorEnabled"));
-        auto sdl_get = reinterpret_cast<GetSensorFn>(dlsym(dl, "SDL_GetGamepadSensorData"));
-        auto sdl_update = reinterpret_cast<UpdateFn>(dlsym(dl, "SDL_UpdateGamepads"));
-        auto sdl_free = reinterpret_cast<FreeFn>(dlsym(dl, "SDL_free"));
-        if (!sdl_init || !sdl_get_pads || !sdl_open || !sdl_has || !sdl_set || !sdl_get || !sdl_update) {
-            dlclose(dl);
-            return false;
-        }
-        if (!sdl_init(0x2000u | 0x8000u)) {
-            dlclose(dl);
-            return false;
-        }
-        void *pad = nullptr;
-        bool has_accel = false, has_gyro = false;
-        for (;;) {
-            sdl_update();
-            if (!pad) {
-                int count = 0;
-                uint32_t *ids = sdl_get_pads(&count);
-                if (ids && count > 0) {
-                    pad = sdl_open(ids[0]);
-                    if (pad) {
-                        has_accel = sdl_has(pad, 1);
-                        has_gyro = sdl_has(pad, 2);
-                        if (has_accel) sdl_set(pad, 1, true);
-                        if (has_gyro) sdl_set(pad, 2, true);
-                        const char *nm = sdl_name ? sdl_name(pad) : "Gamepad";
-                        std::fprintf(stderr, "PC HID SDL3 IMU opened: %s (accel=%d gyro=%d)\n",
-                                     nm ? nm : "Gamepad", int(has_accel), int(has_gyro));
-                    }
-                }
-                if (ids && sdl_free) sdl_free(ids);
-                if (!pad) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    continue;
-                }
-            }
-            float a[3]{0.0f, 9.80665f, 0.0f}, g[3]{0.0f, 0.0f, 0.0f};
-            if (has_accel) sdl_get(pad, 1, a, 3);
-            if (has_gyro) sdl_get(pad, 2, g, 3);
-            constexpr float InvG = 1.0f / 9.80665f;
-            const float acc_sw[3] = {-a[0] * InvG, a[2] * InvG, -a[1] * InvG};
-            const float rot_sw[3] = {g[0], -g[2], g[1]};
-            push_switch_sample(acc_sw, rot_sw);
-            std::this_thread::sleep_for(std::chrono::milliseconds(4));
-        }
-        if (pad && sdl_close) sdl_close(pad);
-        return true;
-    }
-
     void run_linux() {
-        if (run_sdl3()) return;
         float acc_scale = 1.0f / 8192.0f;
         float gyro_scale = (3.14159265359f / 180.0f) / 1024.0f;
         bool is_sony = true;
@@ -818,9 +831,145 @@ void is_six_axis_at_rest(Ctx *ctx) {
     ctx->x[0] = imu_reader().is_at_rest() ? 1u : 0u;
 }
 
+bool decode_vib_handle(const HorizonBoot &state, uint32_t handle, int &motor) {
+    const uint32_t type = handle & 0xffu;
+    const uint32_t id = (handle >> 8) & 0xffu;
+    const uint32_t dev = (handle >> 16) & 0xffu;
+    if ((handle >> 24) != 0 || dev > 1u || type < 3u || type > 7u) return false;
+    if (style(state, id) == 0) return false;
+    motor = (type == 7u) ? 1 : static_cast<int>(dev & 1u);
+    return true;
+}
+
+void get_vibration_handles(Ctx *ctx) {
+    const uint64_t out_addr = ctx->x[0];
+    const int32_t max_count = static_cast<int32_t>(ctx->x[1]);
+    const uint32_t id = ctx->x[2] ? read_guest<uint32_t>(ctx, ctx->x[2]) : 0u;
+    const uint32_t req_style = static_cast<uint32_t>(ctx->x[3]);
+    if (!out_addr || max_count <= 0) {
+        ctx->x[0] = 0;
+        return;
+    }
+    sdl3_gamepad().ensure_started();
+    const uint32_t active = style(horizon(ctx), id & 0xffu);
+    if (!(req_style & active)) {
+        ctx->x[0] = 0;
+        return;
+    }
+    const uint32_t idx = six_style_index(req_style & active);
+    if (!idx) {
+        ctx->x[0] = 0;
+        return;
+    }
+    const int32_t want = (idx == 6u || idx == 7u) ? 1 : 2;
+    const int32_t count = std::min(want, max_count);
+    for (int32_t i = 0; i < count; ++i) {
+        const uint32_t handle = idx | ((id & 0xffu) << 8) | (uint32_t(i) << 16);
+        write_guest(ctx, out_addr + uint64_t(i) * sizeof(uint32_t), handle);
+    }
+    ctx->x[0] = static_cast<uint64_t>(count);
+}
+
+void init_vibration_device(Ctx *ctx) {
+    sdl3_gamepad().ensure_started();
+    int motor = 0;
+    const uint32_t handle = ctx->x[0] ? read_guest<uint32_t>(ctx, ctx->x[0]) : 0u;
+    if (decode_vib_handle(horizon(ctx), handle, motor)) {
+        sdl3_gamepad().set_motor_vibration(motor, VibrationValue{0.0f, 160.0f, 0.0f, 320.0f});
+    }
+}
+
+void send_vibration_value(Ctx *ctx) {
+    if (!ctx->x[0] || !ctx->x[1]) return;
+    int motor = 0;
+    const uint32_t handle = read_guest<uint32_t>(ctx, ctx->x[0]);
+    if (!decode_vib_handle(horizon(ctx), handle, motor)) return;
+    const VibrationValue val = read_guest<VibrationValue>(ctx, ctx->x[1]);
+    sdl3_gamepad().set_motor_vibration(motor, val);
+}
+
+void send_vibration_values(Ctx *ctx) {
+    const uint64_t handles_addr = ctx->x[0];
+    const uint64_t values_addr = ctx->x[1];
+    const int32_t count = std::clamp(static_cast<int32_t>(ctx->x[2]), 0, 16);
+    if (handles_addr && values_addr && count > 0) {
+        VibrationValue left{}, right{};
+        bool have_left = false, have_right = false;
+        const auto &state = horizon(ctx);
+        for (int32_t i = 0; i < count; ++i) {
+            int motor = 0;
+            const uint32_t handle = read_guest<uint32_t>(ctx, handles_addr + uint64_t(i) * sizeof(uint32_t));
+            if (!decode_vib_handle(state, handle, motor)) continue;
+            const VibrationValue val = read_guest<VibrationValue>(ctx, values_addr + uint64_t(i) * sizeof(VibrationValue));
+            if (motor == 0) { left = val; have_left = true; }
+            else { right = val; have_right = true; }
+        }
+        if (have_left || have_right) {
+            sdl3_gamepad().set_motors_vibration(have_left ? &left : nullptr, have_right ? &right : nullptr);
+        }
+    }
+    ctx->x[0] = 0;
+}
+
+void get_vibration_device_info(Ctx *ctx) {
+    if (!ctx->x[0]) return;
+    int motor = 0;
+    const uint32_t handle = ctx->x[1] ? read_guest<uint32_t>(ctx, ctx->x[1]) : 0u;
+    const bool valid = decode_vib_handle(horizon(ctx), handle, motor);
+    const uint32_t info[2] = {valid ? 1u : 0u, valid ? uint32_t(1 + motor) : 0u};
+    write_guest(ctx, ctx->x[0], info[0]);
+    write_guest(ctx, ctx->x[0] + 4, info[1]);
+}
+
+void is_vibration_device_mounted(Ctx *ctx) {
+    int motor = 0;
+    const uint32_t handle = ctx->x[0] ? read_guest<uint32_t>(ctx, ctx->x[0]) : 0u;
+    ctx->x[0] = decode_vib_handle(horizon(ctx), handle, motor) ? 1u : 0u;
+}
+
+void get_actual_vibration_value(Ctx *ctx) {
+    if (!ctx->x[0]) return;
+    int motor = 0;
+    const uint32_t handle = ctx->x[1] ? read_guest<uint32_t>(ctx, ctx->x[1]) : 0u;
+    const VibrationValue val = decode_vib_handle(horizon(ctx), handle, motor)
+        ? sdl3_gamepad().actual_vibration(motor)
+        : VibrationValue{0.0f, 160.0f, 0.0f, 320.0f};
+    write_guest(ctx, ctx->x[0], val);
+}
+
+void is_vibration_permitted(Ctx *ctx) {
+    ctx->x[0] = sdl3_gamepad().rumble_enabled() ? 1u : 0u;
+}
+
 void clear_keyboard_state(Ctx *ctx) {
     auto out = horizon(ctx).arena.writable(ctx->x[0], 0x30);
     if (out.size() == 0x30) std::ranges::fill(out, uint8_t{0});
+}
+
+void clear_mouse_state(Ctx *ctx) {
+    auto out = horizon(ctx).arena.writable(ctx->x[0], 0x28);
+    if (out.size() == 0x28) std::ranges::fill(out, uint8_t{0});
+}
+
+void bind_capture_button_event(Ctx *ctx) {
+    auto &h = horizon(ctx);
+    const uint64_t ev_addr = ctx->x[0];
+    const bool auto_clear = (ctx->x[1] == 1);
+    if (ev_addr && h.attach_readable_event) {
+        const uint32_t handle = h.create_event(false, auto_clear);
+        if (handle) {
+            Ctx sub{};
+            sub.rt = ctx->rt;
+            sub.sp = ctx->sp;
+            sub.tpidrro_el0 = ctx->tpidrro_el0;
+            sub.x[0] = ev_addr;
+            sub.x[1] = handle;
+            sub.x[2] = 1; // SDK owns readable handle
+            sub.x[3] = auto_clear ? 1u : 0u;
+            call_indirect(&sub, h.attach_readable_event);
+        }
+    }
+    ctx->x[0] = 0;
 }
 } // namespace
 
@@ -837,19 +986,38 @@ GuestFn hid_override(std::string_view name) {
         return is_six_axis_at_rest;
     if (name == "_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE")
         return start_six_axis_sensor;
-    if (name == "_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE" ||
-        name == "_ZN2nn3hid29IsUsbFullKeyControllerEnabledEv")
+    if (name == "_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE")
+        return get_vibration_handles;
+    if (name == "_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE")
+        return init_vibration_device;
+    if (name == "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE")
+        return send_vibration_value;
+    if (name == "_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi")
+        return send_vibration_values;
+    if (name == "_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE")
+        return get_vibration_device_info;
+    if (name == "_ZN2nn3hid24IsVibrationDeviceMountedERKNS0_21VibrationDeviceHandleE" ||
+        name == "_ZN2nn3hid29IsOunceVibrationDeviceMountedERKNS0_21VibrationDeviceHandleE")
+        return is_vibration_device_mounted;
+    if (name == "_ZN2nn3hid23GetActualVibrationValueEPNS0_14VibrationValueERKNS0_21VibrationDeviceHandleE")
+        return get_actual_vibration_value;
+    if (name == "_ZN2nn3hid20IsVibrationPermittedEv")
+        return is_vibration_permitted;
+    if (name == "_ZN2nn3hid29IsUsbFullKeyControllerEnabledEv")
         return no_states;
     if (name == "_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE" ||
-        name == "_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE" ||
-        name == "_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE" ||
+        name == "_ZN2nn3hid32SetSixAxisSensorFusionParametersERKNS0_19SixAxisSensorHandleEff" ||
         name == "_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE" ||
         name == "_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE" ||
         name == "_ZN2nn3hid14DisconnectNpadERKj" ||
-        name == "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE" ||
+        name == "_ZN2nn3hid27BeginForcedVibrationSessionEv" ||
+        name == "_ZN2nn3hid25EndForcedVibrationSessionEv" ||
         name == "_ZN2nn3hid26EnableUsbFullKeyControllerEb")
         return hid_noop;
     if (name == "_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE") return clear_keyboard_state;
+    if (name == "_ZN2nn3hid13GetMouseStateEPNS0_10MouseStateE") return clear_mouse_state;
+    if (name == "_ZN2nn3hid6system22BindCaptureButtonEventEPNS_2os15SystemEventTypeENS2_14EventClearModeE")
+        return bind_capture_button_event;
     if (name == "_ZN2nn3hid14InitializeNpadEv" ||
         name == "_ZN2nn3hid21InitializeTouchScreenEv" ||
         name == "_ZN2nn3hid21InitializeTouchScreenEii" ||
@@ -863,8 +1031,7 @@ GuestFn hid_override(std::string_view name) {
     if (name == "_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE") return set_styles;
     if (name == "_ZN2nn3hid24GetSupportedNpadStyleSetEv") return get_styles;
     if (name == "_ZN2nn3hid16GetGestureStatesEPNS0_12GestureStateEi" ||
-        name == "_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi" ||
-        name == "_ZN2nn3hid20IsVibrationPermittedEv")
+        name == "_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi")
         return no_states;
     if (name == "_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj") return get_npad<FullKey, false>;
     if (name == "_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj") return get_npad<Handheld, false>;
@@ -894,5 +1061,9 @@ GuestFn hid_override(std::string_view name) {
         if (name == "_ZN2nn3hid20GetTouchScreenStatesILm" + points + "EEEiPNS0_16TouchScreenStateIXT_EEEi") return history[i];
     }
     return nullptr;
+}
+
+void hid_poke_style() {
+    g_style_poke_samples.store(30, std::memory_order_relaxed);
 }
 } // namespace pc_aot

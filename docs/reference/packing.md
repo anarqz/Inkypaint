@@ -71,6 +71,20 @@
 
 ## Build tools
 
+### AppImage shader extraction cannot import LZ4
+
+- **Symptom:** Linux game preparation stops in the shader splitter with `ModuleNotFoundError: No module named 'lz4'` after the AOT lifter has already read the same compressed executable.
+- **Cause:** the AppImage bundled standalone Python without the compression modules used by the shader splitter. The AOT lifter has its own LZ4 fallback, while the splitter uses the shared NSO loader and reads Zstandard-compressed assets from the RomFS.
+- **Fix:** the Linux packager installs pinned x86-64 wheels for `lz4` and `backports.zstd` into bundled Python and verifies that they load in isolated mode. The portable toolchain stamp refreshes cached Python installations.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.1 on Fedora.
+
+### The AppImage launcher fails to create a Wayland OpenGL context
+
+- **Symptom:** on Wayland the launcher reports `Failed to load client buffer integration: "wayland-egl"` and exits. The offscreen software-rendering check passes.
+- **Cause:** linuxdeploy included Qt's Wayland platform plugins but omitted the EGL client integration plugin that Qt discovers at runtime.
+- **Fix:** stage `libqt-plugin-wayland-egl.so` from the same Qt installation and verify its shared libraries resolve against the bundle.
+- **Found on:** the Qt 6.8.3 launcher on Fedora KDE Wayland.
+
 ### Stopping a build left its tools running
 
 - **Symptom:** after the NSP script was stopped in Spyder (its interrupt), or by a front end's SIGTERM, the tool it was running went on: a shader build or `build_ipa.sh`'s `xcodebuild` kept the CPU busy and wrote into the build folder that the next build reads, and the script could wait for it with no end. A regression run (`regress.py`) stopped during a shader build whose direct child ignored SIGTERM for 10 s left the build's workers running. A tool's child still writing after the tool's own exit was taken for a finished step.
@@ -215,6 +229,14 @@
 - **Fix:** `dm/tools/vol_space.py` `free_bytes` returns macOS's `kCFURLVolumeAvailableCapacityForImportantUsageKey` for the path's volume (the capacity for writes a user asked for, queried through CoreFoundation), never less than `statvfs`'s figure, and `statvfs` alone where macOS gives none. It asks the nearest existing folder of a path not made yet. The NSP script's `free_gb`, `pack_app.py`'s copy check and `pso_offline.py`'s checks before `metal-tt` and before the merge use it. Two reads keep `statvfs`: `tree_tar.pack_quiet`, housekeeping nobody asked for, which should make macOS purge nothing, and `pso_offline.py`'s diagnosis of a failed `metal-tt`, which reports what was really left. Tests: `dm/tools/tests/test_vol_space.py`.
 - **Found on:** a user's APFS volume with a local Time Machine snapshot holding over 50 GB of deleted files ([PR #2257](https://github.com/seedds/nxnative/pull/2257)): `statvfs` showed 18.84 GiB free and the capacity for important usage 68.02 GiB. With the capacity, an [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) v131072 `--platform mac-app` build wrote 57 GB of work and a 35.2 GB app there, with 24 GiB still unallocated at the end. Applies to every game built on a Mac.
 
+### Every AppImage recompile rebuilt all 542 lifted chunks
+
+- **Symptom:** a Recompile in the portable Linux launcher recompiles the game's whole lifted output (about 540 files, 25 minutes or more) although nothing about the game changed; an older four-core laptop took an hour. Editing the runtime or the Vulkan engine alone does it too.
+- **Cause:** the build's compiler is the toolchain inside the AppImage, and an AppImage mounts at a fresh `/tmp/.mount_*` path on every launch. Compilers write every header they open into their depfiles, including the toolchain's own C++ library, which `zig cc` opens through the toolchain's real location. Ninja's dep database held 267,532 dependencies spelled `/tmp/.mount_InkypaCffACB/usr/bin/toolchain/zig/lib/...`; a new launch spelled them `/tmp/.mount_XXXX/...`, every one of them was missing, so every object file was out of date. The same new mount path also rewrote CMake's own command lines, so the build system was regenerated too. The stable `<work>/.tc` symlink the launcher already had did not help: the *spelling* of the toolchain's headers comes from the toolchain, not from the command line.
+- **Fix:** the bundled toolchain is mirrored once into the user cache (`<XDG_CACHE_HOME>/inkypaint-linux-portable/toolchain-<content key>`, about 550 MB, newest two kept) and the build points at that path; a toolchain already at a stable path is used as it is. The key is a digest of the toolchain's **contents**, never its timestamps: the packager rewrites the clang wrapper on every AppImage build, so a timestamp key moved the mirror for every new AppImage and threw the dependency spellings away again — the exact rebuild the mirror prevents. Mirrors are also no longer deleted out from under a build — that deletion is what turned a mirror move into a full rebuild in the first place — and the mirror the build already uses is kept whenever its contents still match, and an older mirror that already holds the same toolchain is adopted instead of copied.
+- **Found on:** the Inkypaint portable Linux AppImage on the Splatoon 3 build machine, by reading `ninja -t deps` in the game work folder's build directory.
+- **Check:** after one full rebuild (which replaces the dead dependency spellings), a Recompile with no changes runs only the configure step; changing one runtime file rebuilds that file's target and relinks. A compile through the mirrored toolchain records 724 stable toolchain paths and no `/tmp/.mount_*` ones.
+
 ## Diagnostic reports
 
 ### A large log can retain key material after redaction
@@ -318,6 +340,13 @@
 - **Cause:** the compile cache (`shader/cache/cas`) keeps a few files per shader, and Xcode's derived data (`ipa/build/ios/pkg/dd`) over a thousand. Both are needed to make the next build fast, and only while a build runs. The cache has since become [one file read in place](#the-compile-cache-was-unpacked-for-each-build), and the tar remains for the derived data.
 - **Fix:** `dm/tools/tree_tar.py` keeps each as one uncompressed tar beside where the folder was. `build_shaders` unpacks the cache only when `dmsh_build.py` will run, and packs it after pruning; the NSP script does the same for the derived data around `build_ipa.sh`. Keeping real folders during the build leaves `dmsh_build.py`, its chain version and Xcode unchanged. A build folder from before this converts by itself. Restored files keep their times, and Xcode's incremental build holds across the round trip (1 file compiled, against 262 for a full build). A build that stops leaves the folder, and a damaged tar costs only the cache it held. `regress.py`'s chain builds share the cache under the same lock. The cost is time on each build that runs the step, and a cache that no longer shares its libraries' blocks through APFS clones. The shader libraries (`b-<chain>`) stay folders: the host reads them one by one.
 - **Found on:** [ANIMAL WELL](../../dm/games/010020D01AD24000/README.md#found-on-this-game) (the round trip) and [Metroid Dread](../../dm/games/010093801237C000/README.md#found-on-this-game) (84,541 cache files: 51 s to pack, 22 s to restore on a T7).
+
+### PC recompiles lifted unchanged game modules
+
+- **Symptom:** changing one code mod repeated function discovery and C++ generation for the main executable, SDK and loader.
+- **Cause:** one stamp covered all selected modules. The parallel lifter also retained completed batches of generated C++ until the whole module finished.
+- **Fix:** the PC build driver records the patched image, metadata, discovery hints, selection and lifter inputs per module, along with generated source names and sizes. A missing or incomplete module is rebuilt. The lifter consumes batches in address order with up to two batches per worker outstanding. The native build uses separate content fingerprints for the renderer, Vulkan support, host runtime and runner so an implementation change rebuilds the affected target. Timing validation is open.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md).
 
 ### The compile cache was unpacked for each build
 

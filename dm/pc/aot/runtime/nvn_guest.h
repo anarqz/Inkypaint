@@ -61,7 +61,8 @@ GuestFn nvn_event_override(std::string_view name);
 std::pair<uint32_t, uint32_t> nvn_texture_extent(const Ctx *context, uint64_t texture);
 // Linearize an array of guest NVNcommandHandle pointers into a contiguous canonical record stream ending in OP_END.
 size_t nvn_linearize_command_handles(Ctx *context, uint64_t handles_addr, int32_t count,
-                                     std::vector<uint8_t> &out_stream, size_t &out_ctl_bytes);
+                                     std::vector<uint8_t> &out_stream, size_t &out_ctl_bytes,
+                                     std::vector<uint64_t> *fenced_syncs = nullptr);
 // Release acquired swapchain image and forward presentation to the active GPU backend.
 void nvn_window_present(Ctx *context, uint64_t queue_addr, uint64_t window_addr, int32_t texture_index);
 }

@@ -1,0 +1,14 @@
+glyph A glyph-A.rgba
+glyph B glyph-B.rgba
+glyph L glyph-L.rgba
+glyph MINUS glyph-MINUS.rgba
+glyph PLUS glyph-PLUS.rgba
+glyph R glyph-R.rgba
+glyph X glyph-X.rgba
+glyph Y glyph-Y.rgba
+glyph ZL glyph-ZL.rgba
+glyph ZR glyph-ZR.rgba
+widget 100 90 widget-100x90.astc
+label X 1
+label L 2
+label PLUS 3

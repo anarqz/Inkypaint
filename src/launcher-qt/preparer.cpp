@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
 #include <QRegularExpression>
 #include <QThread>
 #include <QUrl>
@@ -20,6 +21,18 @@ static QString localPath(const QString& file) {
     return u.isLocalFile() ? u.toLocalFile() : file;
 }
 
+static qint64 nspUpdateVersion(const QString& path) {
+    static const QRegularExpression kVerRx(QStringLiteral("\\[v(\\d+)\\]"), QRegularExpression::CaseInsensitiveOption);
+    const QRegularExpressionMatch m = kVerRx.match(QFileInfo(path).fileName());
+    return m.hasMatch() ? m.captured(1).toLongLong() : -1;
+}
+
+QString GameSources::dlcSummary() const {
+    if (dlcs_.isEmpty()) return {};
+    if (dlcs_.size() == 1) return dlcs_.first();
+    return QStringLiteral("%1 (%2 files)").arg(QFileInfo(dlcs_.first()).fileName()).arg(dlcs_.size());
+}
+
 void GameSources::take(const QString& file) {
     const QString path = localPath(file);
     const QFileInfo f(path);
@@ -30,9 +43,24 @@ void GameSources::take(const QString& file) {
     }
     if (name == "prod.keys") prodKeys_ = path;
     else if (name == "title.keys") titleKeys_ = path;
-    else if (f.suffix().toLower() == "nsp" || f.suffix().toLower() == "xci") {
-        if (name.contains(Game::updateID.toLower()) || name.contains("[upd]")) update_ = path;
-        else if (name.contains(Game::titleID.toLower()) || name.contains("[base]")) base_ = path;
+    else if (f.suffix().toLower() == "nsp" || f.suffix().toLower() == "xci" || f.suffix().toLower() == "nsz") {
+        const bool isDlc = name.contains(QStringLiteral("0100c2500fc21"))
+                        || name.contains(QStringLiteral("[dlc]"))
+                        || name.contains(QStringLiteral("expansion"))
+                        || name.contains(QStringLiteral("side order"))
+                        || name.contains(QStringLiteral("inkopolis"));
+        const bool isUpdate = name.contains(Game::updateID.toLower())
+                           || name.contains("[upd]")
+                           || name.contains("[up ");
+        if (isDlc) {
+            if (!dlcs_.contains(path)) dlcs_ << path;
+        } else if (isUpdate) {
+            if (update_.isEmpty() || nspUpdateVersion(path) >= nspUpdateVersion(update_)) {
+                update_ = path;
+            }
+        } else if (name.contains(Game::titleID.toLower()) || name.contains("[base]")) {
+            base_ = path;
+        }
     } else return;
     emit changed();
 }
@@ -52,14 +80,28 @@ void GameSources::setSlot(const QString& slot, const QString& file) {
     const QString path = localPath(file);
     if (slot == "base") base_ = path;
     else if (slot == "update") update_ = path;
+    else if (slot == "dlc") { addDlc(path); return; }
     else if (slot == "prodKeys") prodKeys_ = path;
     else if (slot == "titleKeys") titleKeys_ = path;
     emit changed();
 }
 
+void GameSources::addDlc(const QString& file) {
+    const QString path = localPath(file);
+    if (path.isEmpty() || dlcs_.contains(path)) return;
+    dlcs_ << path;
+    emit changed();
+}
+
+void GameSources::clearDlcs() {
+    if (dlcs_.isEmpty()) return;
+    dlcs_.clear();
+    emit changed();
+}
+
 Preparer::Preparer(QObject* parent) : QObject(parent) {}
 
-QString Preparer::started() const { return started_.isValid() ? started_.toString("HH:mm") : QString(); }
+QString Preparer::started() const { return started_.isValid() ? QLocale().toString(started_.time(), QLocale::ShortFormat) : QString(); }
 
 int Preparer::jobs() {
     const int threads = qMax(2, QThread::idealThreadCount());
@@ -99,14 +141,13 @@ int Preparer::jobs() {
     return threads;
 }
 
-void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly, bool applyGrid0Mods) {
+void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly, bool applyGrid0Mods, const QString& modsOff) {
     if (running()) return;
     if (!Bundled::isComplete()) {
 #ifdef Q_OS_WIN
-        fail("Bundled build toolchain is incomplete (missing: " + Bundled::missingDescription() +
-             "). Make sure you extracted the entire Inkypaint-win64 zip folder and ran inkypaint.exe from inside it.");
+        fail(uiMessage("Bundled build toolchain is incomplete (missing: %1). Make sure you extracted the entire Inkypaint-win64 zip folder and ran inkypaint.exe from inside it.", Bundled::missingDescription()));
 #else
-        fail("Build toolchain is incomplete (missing: " + Bundled::missingDescription() + ").");
+        fail(uiMessage("Build toolchain is incomplete (missing: %1).", Bundled::missingDescription()));
 #endif
         return;
     }
@@ -128,27 +169,56 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
     if (!Bundled::nxExtract().isEmpty()) args << "--nx-extract" << Bundled::nxExtract();
     if (!Bundled::dmshXlate().isEmpty()) args << "--dmsh-xlate" << Bundled::dmshXlate();
 
-    if (recompileOnly || paths_.isExtracted()) {
+    bool keysPassed = false;
+    if (recompileOnly) {
         args << "--recompile-only";
         if (paths_.isPrepared()) args << "--skip-shaders";
         phase_ = "recompiling";
-        detail_ = "Recompiling x86-64 AOT + Vulkan build";
-    } else if (!paths_.sourceFolder.isEmpty()) {
-        args << "--decrypted" << paths_.sourceFolder;
-        phase_ = "extracting";
-        detail_ = "Preparing from decrypted folder";
+        detail_ = uiMessage("Recompiling x86-64 AOT + Vulkan build");
     } else if (sources && sources->complete()) {
         args << "--base" << sources->base_
              << "--update" << sources->update_
              << "--keys" << sources->prodKeys_;
+        keysPassed = true;
         phase_ = "extracting";
-        detail_ = "Extracting NSP packages";
+        detail_ = uiMessage("Extracting NSP packages");
+    } else if (!paths_.sourceFolder.isEmpty()) {
+        args << "--decrypted" << paths_.sourceFolder;
+        phase_ = "extracting";
+        detail_ = uiMessage("Preparing from decrypted folder");
+    } else if (paths_.isExtracted()) {
+        args << "--recompile-only";
+        if (paths_.isPrepared()) args << "--skip-shaders";
+        phase_ = "recompiling";
+        detail_ = uiMessage("Recompiling x86-64 AOT + Vulkan build");
     } else {
-        fail("Choose the base game NSP, update 11.3.0 NSP, and prod.keys (or an already-prepared folder) first.");
+        fail(uiMessage("Choose the base game NSP, update 12.0.1 (or 11.3.0) NSP, and prod.keys (or an already-prepared folder) first."));
         return;
     }
 
-    if (applyGrid0Mods && Grid0Patches::installed(paths_)) {
+    if (sources && !sources->dlcs_.isEmpty()) {
+        if (!keysPassed && !sources->prodKeys_.isEmpty()) {
+            args << "--keys" << sources->prodKeys_;
+        }
+        for (const QString& dlcPath : sources->dlcs_) {
+            if (!dlcPath.isEmpty()) args << "--dlc" << dlcPath;
+        }
+    }
+
+    if (QFileInfo(paths_.modsDir()).isDir()) {
+        QString effectiveOff = modsOff;
+        if (!applyGrid0Mods) {
+            QStringList offList = effectiveOff.split('/', Qt::SkipEmptyParts);
+            for (const QString& entry : QDir(paths_.modsDir()).entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                if (entry.startsWith(QStringLiteral("grid0plus-")) && !offList.contains(entry)) {
+                    offList << entry;
+                }
+            }
+            effectiveOff = offList.join('/');
+        }
+        args << "--mods-dir" << paths_.modsDir();
+        if (!effectiveOff.isEmpty()) args << "--mods-off" << effectiveOff;
+    } else if (applyGrid0Mods && Grid0Patches::installed(paths_)) {
         args << "--grid0-mods" << paths_.modsDir();
     }
 
@@ -163,7 +233,7 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
 
     connect(process_, &QProcess::readyReadStandardOutput, this, [this] { consume(process_->readAllStandardOutput()); });
     connect(process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) fail("The bundled compiler toolchain couldn't start: " + process_->errorString());
+        if (e == QProcess::FailedToStart) fail(uiMessage("The bundled compiler toolchain couldn't start: %1", process_->errorString()));
     });
     connect(process_, &QProcess::finished, this, [this](int status, QProcess::ExitStatus how) {
         consume(process_->readAllStandardOutput());
@@ -179,7 +249,7 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
         process_->deleteLater();
         process_ = nullptr;
         if (cancelled_) {
-            fail("Stopped. Preparing again picks up where it stopped.");
+            fail(uiMessage("Stopped. Preparing again picks up where it stopped."));
             return;
         }
         if (status != 0 || how != QProcess::NormalExit) {
@@ -188,18 +258,19 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
                 for (int i = log_.size() - 1; i >= 0 && last.isEmpty(); --i)
                     if (log_[i].contains("error", Qt::CaseInsensitive) || log_[i].contains("failed", Qt::CaseInsensitive))
                         last = log_[i];
-                fail(last.isEmpty() ? QString("Preparation exited with status %1.").arg(status) : last);
+                if (last.isEmpty()) fail(uiMessage("Preparation exited with status %1.", QString::number(status)));
+                else fail(uiMessage("Preparation failed. Check Details for the compiler output."));
             }
             return;
         }
         if (paths_.isPrepared()) {
             fraction_ = 1.0;
             phase_ = "done";
-            detail_ = "Ready to play";
+            detail_ = uiMessage("Ready to play");
             emit changed();
             emit finished();
         } else {
-            fail("Preparation finished without producing a playable build. Check Details.");
+            fail(uiMessage("Preparation finished without producing a playable build. Check Details."));
         }
     });
     process_->start();
@@ -218,7 +289,7 @@ void Preparer::reset() {
     emit changed();
 }
 
-void Preparer::fail(const QString& why) {
+void Preparer::fail(const UiMessage& why) {
     phase_ = "failed";
     failure_ = why;
     emit changed();
@@ -248,17 +319,17 @@ void Preparer::parse(const QString& row) {
             const QString ev = o.value("ev").toString();
             if (ev == "stage") {
                 const QString name = o.value("name").toString();
-                detail_ = o.value("detail").toString();
+                detail_ = UiMessage::source(o.value("detail").toString());
                 if (name.contains("Extract", Qt::CaseInsensitive) && o.value("k").toInt() == 1) phase_ = "extracting";
                 else phase_ = "recompiling";
                 if (o.contains("frac") && !o.value("frac").isNull()) fraction_ = o.value("frac").toDouble();
-                append("[" + QString::number(o.value("k").toInt()) + "/" + QString::number(o.value("n").toInt()) + "] " + name + ": " + detail_, false);
+                append("[" + QString::number(o.value("k").toInt()) + "/" + QString::number(o.value("n").toInt()) + "] " + name + ": " + o.value("detail").toString(), false);
                 emit changed();
                 return;
             }
             if (ev == "progress") {
                 if (o.contains("frac")) fraction_ = o.value("frac").toDouble();
-                if (!o.value("detail").toString().isEmpty()) detail_ = o.value("detail").toString();
+                if (!o.value("detail").toString().isEmpty()) detail_ = UiMessage::source(o.value("detail").toString());
                 emit changed();
                 return;
             }
@@ -273,7 +344,7 @@ void Preparer::parse(const QString& row) {
                     const double total = m.captured(2).toDouble();
                     if (total > 0) {
                         fraction_ = 0.25 + 0.40 * qBound(0.0, done / total, 1.0);
-                        detail_ = QString("Compiling game modules (%1/%2)").arg(m.captured(1), m.captured(2));
+                        detail_ = uiMessage("Compiling game modules (%1/%2)", m.captured(1), m.captured(2));
                         emit changed();
                     }
                 } else {
@@ -283,7 +354,7 @@ void Preparer::parse(const QString& row) {
                         const double total = QString(lm.captured(2)).remove(',').toDouble();
                         if (total >= 1000) {
                             fraction_ = 0.15 + 0.10 * qBound(0.0, done / total, 1.0);
-                            detail_ = QString("Lifting AArch64 functions (%1/%2)").arg(lm.captured(1), lm.captured(2));
+                            detail_ = uiMessage("Lifting AArch64 functions (%1/%2)", lm.captured(1), lm.captured(2));
                             emit changed();
                         }
                     }
@@ -292,12 +363,13 @@ void Preparer::parse(const QString& row) {
                 return;
             }
             if (ev == "error") {
-                fail(o.value("msg").toString());
+                append(o.value("msg").toString(), false);
+                fail(uiMessage("Preparation failed. Check Details for the compiler output."));
                 return;
             }
             if (ev == "done") {
                 fraction_ = 1.0;
-                detail_ = "Ready to play";
+                detail_ = uiMessage("Ready to play");
                 emit changed();
                 return;
             }

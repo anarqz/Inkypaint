@@ -14,6 +14,7 @@
 #include "romfs_service.h"
 #include "shared_font.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -37,6 +38,8 @@ struct HorizonBoot {
     uint64_t system_resource = 0;
     uint64_t program_id = 0;
     uint64_t heap_size = 0;
+    uint64_t alias_mapped_bytes = 0;
+    uint64_t user_exception_ctx_addr = 0;
     uint32_t operation_mode = 1;
     int32_t focus_mode = -1;
     bool performance_boost = false;
@@ -46,6 +49,13 @@ struct HorizonBoot {
     std::optional<GraphicsPool> graphics_pool;
     SamplerDescriptors sampler_descriptors;
     TextureDescriptors texture_descriptors;
+    struct DirtyPoolSlot { uint64_t pool; uint32_t index; };
+    std::vector<DirtyPoolSlot> dirty_sampler_slots;
+    std::vector<DirtyPoolSlot> dirty_texture_slots;
+    uint64_t sampler_pool_reset_gen = 1;
+    uint64_t texture_pool_reset_gen = 1;
+    uint64_t sampler_pool_dirty_gen = 1;
+    uint64_t texture_pool_dirty_gen = 1;
     std::atomic_uint64_t sampler_pool_gen{1};
     std::atomic_uint64_t texture_pool_gen{1};
     std::unordered_map<uint64_t, NvnProgramInfo> programs;
@@ -73,17 +83,20 @@ struct HorizonBoot {
     uint32_t nvn_api_major = 55;
     uint32_t nvn_api_minor = 15;
     std::atomic_uint32_t nvn_depth_mode{0}; // NVN_DEPTH_MODE_NEAR_IS_MINUS_W default
+    std::unordered_map<std::string, uint32_t> fragment_zero_w;
     // Aspect ratio mode: 0 = 16:9 letterbox/pillarbox, 1 = Dynamic (native-aspect render, UI kept 16:9), 2 = Stretch.
     std::atomic_uint32_t aspect_mode{1};
     std::atomic<float> window_aspect{16.0f / 9.0f};
     std::atomic<float> render_aspect{16.0f / 9.0f};
     uint32_t backing_render_w = 1920;
     uint32_t backing_render_h = 1080;
-    std::atomic_uint32_t live_render_w{1920};
-    std::atomic_uint32_t live_render_h{1080};
+    std::atomic_uint64_t live_render_extent{(1920ull << 32) | 1080ull};
     uint64_t game_framework_bss = 0;
     uint64_t gfxmgr_instance_bss = 0;
     std::atomic_uint64_t display_buffer_addr{0};
+    bool has_dynamic_backing() const {
+        return display_buffer_addr.load(std::memory_order_acquire) != 0;
+    }
     void sync_dynamic_resolution();
     uint64_t cmd_overflow_cursor = 0;
     uint64_t cmd_overflow_committed = 0;
@@ -102,6 +115,19 @@ struct HorizonBoot {
     struct GenericEvent { bool signaled = false; bool auto_clear = false; };
     std::unordered_map<uint32_t, std::shared_ptr<GenericEvent>> generic_events;
     uint32_t next_event_handle = 0x110000;
+    struct LocalSession {
+        uint32_t server_handle = 0;
+        uint32_t client_handle = 0;
+        bool server_closed = false;
+        bool client_closed = false;
+        bool request_pending = false;
+        bool reply_pending = false;
+        uint32_t reply_result = 0;
+        std::array<uint8_t, 0x100> message{};
+    };
+    std::unordered_map<uint32_t, std::shared_ptr<LocalSession>> local_server_sessions;
+    std::unordered_map<uint32_t, std::shared_ptr<LocalSession>> local_client_sessions;
+    uint32_t next_local_session_handle = 0x150000;
     std::condition_variable event_cv;
     uint64_t attach_readable_event = 0;
     uint32_t create_vsync_event();
@@ -119,6 +145,7 @@ struct HorizonBoot {
     static void yield(Ctx *ctx);
 };
 GuestFn hid_override(std::string_view name);
+void hid_poke_style();
 GuestFn account_override(std::string_view name);
 bool is_grid0_compatible_build(std::string_view main_build_id);
 bool init_grid0_account_from_stream(HorizonBoot &horizon, std::istream &input, bool compatible_build);

@@ -4,6 +4,7 @@
 #include "guest_arena.h"
 #include "guest_runtime.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <map>
@@ -46,7 +47,7 @@ private:
         bool exited = false;
         bool sync_canceled = false;
         Ctx context{};
-        Ctx *active_context = nullptr;
+        std::atomic<Ctx *> active_context{nullptr};
         std::thread host{};
     };
 
@@ -64,6 +65,7 @@ private:
         uint32_t tag = 0;
         uint64_t order = 0;
         bool signaled = false;
+        std::condition_variable cv{};
     };
 
     uint32_t block(Waiter &waiter, int64_t timeout, std::unique_lock<std::mutex> &lock);
@@ -89,6 +91,7 @@ private:
     uint64_t next_id_ = 0;
     uint32_t next_handle_ = FirstWorkerHandle;
     bool stopping_ = false;
+    std::atomic_bool halt_all_{false};
     std::exception_ptr failure_;
 };
 

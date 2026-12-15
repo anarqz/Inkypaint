@@ -38,7 +38,7 @@ struct PlayView: View {
         .sheet(isPresented: $showsShortcuts) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Direct game shortcuts").font(.title2.bold())
-                Text("Start this game with your saved settings and GRID0+ sign-in, without opening the launcher.")
+                Text("Start this game with your saved settings and LinkSol sign-in, without opening the launcher.")
                 Button("Create desktop shortcut") { shortcuts.desktop(model.paths) }
                 Text("Exit Steam completely before adding a game.").foregroundStyle(.secondary)
                 Picker("Steam account", selection: $steamAccount) {
@@ -189,7 +189,7 @@ struct PlayView: View {
                 Tile(title: "Shaders", value: model.settings.toggle(
                     SettingsCatalog.all.first { $0.key == "async_pipelines" }!) ? "In the background" : "Waited for",
                      symbol: "sparkles")
-                Tile(title: "Online", value: model.online.playsOnline ? "GRID0+" : "Offline", symbol: "globe")
+                Tile(title: "Online", value: model.online.playsOnline ? "LinkSol" : "Offline", symbol: "globe")
             }
         }
     }

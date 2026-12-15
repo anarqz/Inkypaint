@@ -11,16 +11,31 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
+import zipfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DLL_RE = re.compile(r"DLL Name:\s+(\S+)", re.IGNORECASE)
 
 
-def run(cmd: list[str], cwd: Path | None = None):
+def run_windows(exe: Path, *args: str | Path, wine: Path | None, clang64: Path):
+    env = os.environ.copy()
+    bin_dir = clang64 / "bin"
+    if wine:
+        # Wine exposes the Unix filesystem through its default Z: drive.
+        def win_path(path: Path) -> str:
+            return "Z:" + str(path.resolve()).replace("/", "\\")
+
+        wine_paths = [win_path(bin_dir), win_path(clang64 / "share" / "qt6" / "bin")]
+        if env.get("WINEPATH"):
+            wine_paths.append(env["WINEPATH"])
+        env["WINEPATH"] = ";".join(wine_paths)
+        cmd = [str(wine), win_path(exe), *(win_path(a) if isinstance(a, Path) else a for a in args)]
+    else:
+        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+        cmd = [str(exe), *(str(a) for a in args)]
     print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=cwd, check=True)
+    subprocess.run(cmd, env=env, check=True)
 
 
 def collect_mingw_dlls(binaries: list[Path], search_dir: Path, objdump: Path) -> set[Path]:
@@ -36,9 +51,8 @@ def collect_mingw_dlls(binaries: list[Path], search_dir: Path, objdump: Path) ->
         if key in visited:
             continue
         visited.add(key)
-        res = subprocess.run([str(objdump), "-p", str(cur)], capture_output=True, text=True, errors="replace")
-        if res.returncode != 0:
-            continue
+        res = subprocess.run([str(objdump), "-p", str(cur)], capture_output=True, text=True,
+                             errors="replace", check=True)
         for m in DLL_RE.finditer(res.stdout):
             dll_name = m.group(1).lower()
             src = lookup.get(dll_name)
@@ -68,8 +82,6 @@ def copy_tree_filtered(src: Path, dst: Path, ignore_dirs: set[str] | None = None
 
 
 SHIM_C_SOURCE = r'''
-#define UNICODE
-#define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wchar.h>
@@ -140,29 +152,32 @@ def find_dotnet_runtime(explicit: Path | None) -> Path:
     raise RuntimeError("No .NET runtime found (pass --dotnet)")
 
 
-def package_managed_tools(out_dir: Path, clang64: Path, dotnet_root: Path):
+def package_managed_tools(out_dir: Path, clang64: Path, dotnet_root: Path, managed_dir: Path,
+                          wine: Path | None):
     tools_dir = out_dir / "tools"
     tools_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Bundle portable .NET runtime (dotnet.exe + host/ + newest shared/Microsoft.NETCore.App).
+    # 1. Bundle portable .NET 10 runtime and its redistribution notices.
     rt_dst = tools_dir / "dotnet"
     copy_if_newer(dotnet_root / "dotnet.exe", rt_dst / "dotnet.exe")
+    for name in ("LICENSE.txt", "ThirdPartyNotices.txt"):
+        if (dotnet_root / name).is_file():
+            copy_if_newer(dotnet_root / name, rt_dst / name)
     if (dotnet_root / "host").is_dir():
         copy_tree_filtered(dotnet_root / "host", rt_dst / "host")
     app_rt_root = dotnet_root / "shared" / "Microsoft.NETCore.App"
-    versions = sorted([d for d in app_rt_root.iterdir() if d.is_dir()], key=lambda p: p.name)
+    versions = [d for d in app_rt_root.glob("10.*") if d.is_dir()]
     if not versions:
-        raise RuntimeError(f"No Microsoft.NETCore.App runtime under {app_rt_root}")
+        raise RuntimeError(f"No .NET 10 runtime under {app_rt_root}")
     for ver in versions:
-        if ver.name.startswith("10.") or ver == versions[-1]:
-            copy_tree_filtered(ver, rt_dst / "shared" / "Microsoft.NETCore.App" / ver.name)
+        copy_tree_filtered(ver, rt_dst / "shared" / "Microsoft.NETCore.App" / ver.name)
 
     # 2. Copy prebuilt nx_extract & dmsh_xlate assemblies.
-    scratch = REPO_ROOT.parent / "nxnative-scratch"
     for src_name, dst_name in (("nx-extract", "nx_extract"), ("dmsh-xlate", "dmsh_xlate")):
-        src_dir = scratch / src_name
-        if not src_dir.is_dir():
-            raise RuntimeError(f"Missing prebuilt tool directory: {src_dir}")
+        src_dir = managed_dir / src_name
+        for suffix in (".dll", ".deps.json", ".runtimeconfig.json"):
+            if not (src_dir / (dst_name + suffix)).is_file():
+                raise RuntimeError(f"Incomplete managed publish for {dst_name}: {src_dir}")
         dst_dir = tools_dir / dst_name
         # Copy top-level assemblies/json only (skip localized satellite subdirs to keep bundle clean).
         dst_dir.mkdir(parents=True, exist_ok=True)
@@ -179,17 +194,14 @@ def package_managed_tools(out_dir: Path, clang64: Path, dotnet_root: Path):
             ("nx_extract.exe", r"nx_extract\\nx_extract.dll"),
             ("dmsh_xlate.exe", r"dmsh_xlate\\dmsh_xlate.dll"),
         ):
-            run([
-                str(clang), "-O2", "-municode",
-                f'-DTARGET_REL_DLL=L"{rel_dll}"',
-                str(shim_c),
-                "-o", str(tools_dir / exe_name),
-            ])
+            run_windows(clang, "-O2", "-municode", f'-DTARGET_REL_DLL=L"{rel_dll}"',
+                        shim_c, "-o", tools_dir / exe_name, wine=wine, clang64=clang64)
     finally:
         shim_c.unlink(missing_ok=True)
 
 
-def package_qt_app(launcher_exe: Path, out_dir: Path, clang64: Path, objdump: Path):
+def package_qt_app(launcher_exe: Path, out_dir: Path, clang64: Path, objdump: Path,
+                   wine: Path | None):
     copy_if_newer(launcher_exe, out_dir / "inkypaint.exe")
 
     windeployqt = clang64 / "bin" / "windeployqt6.exe"
@@ -198,24 +210,25 @@ def package_qt_app(launcher_exe: Path, out_dir: Path, clang64: Path, objdump: Pa
     if not windeployqt.is_file():
         raise RuntimeError(f"windeployqt6.exe not found in {clang64 / 'bin'}")
 
-    env = os.environ.copy()
-    env["PATH"] = str(clang64 / "bin") + os.pathsep + env.get("PATH", "")
     qml_dir = REPO_ROOT / "src" / "launcher-qt" / "qml"
-    cmd = [
-        str(windeployqt),
-        "--qmldir", str(qml_dir),
+    run_windows(
+        windeployqt, "--qmldir", qml_dir,
         "--no-translations",
         "--no-opengl-sw",
         "--no-compiler-runtime",
-        str(out_dir / "inkypaint.exe"),
-    ]
-    print("+", " ".join(cmd), flush=True)
-    subprocess.run(cmd, env=env, check=True)
+        out_dir / "inkypaint.exe",
+        wine=wine, clang64=clang64,
+    )
 
     # Ensure Qt TLS OpenSSL backend plugin is deployed for GRID0+ HTTPS.
     qt_tls_src = clang64 / "share" / "qt6" / "plugins" / "tls"
     if qt_tls_src.is_dir():
         copy_tree_filtered(qt_tls_src, out_dir / "tls", include_globs=("*.dll",))
+
+    translations = clang64 / "share" / "qt6" / "translations"
+    if translations.is_dir():
+        copy_tree_filtered(translations, out_dir / "translations",
+                           include_globs=("qtbase_*.qm", "qtdeclarative_*.qm"))
 
     # Copy all transitive Clang64 DLLs for inkypaint.exe and every deployed Qt plugin/QML module.
     # Skip toolchain/, tools/, and nxnative/ so re-packaging into an existing dir never duplicates
@@ -237,7 +250,7 @@ def package_qt_app(launcher_exe: Path, out_dir: Path, clang64: Path, objdump: Pa
 
     # MSYS2 Qt6 defaults to share/qt6/{plugins,qml}; point Qt to the deployed bundle layout.
     (out_dir / "qt.conf").write_text(
-        "[Paths]\nPrefix = .\nPlugins = .\nQmlImports = qml\n",
+        "[Paths]\nPrefix = .\nPlugins = .\nQmlImports = qml\nTranslations = translations\n",
         encoding="utf-8",
     )
 
@@ -261,12 +274,17 @@ def package_toolchain(out_dir: Path, clang64: Path, objdump: Path):
             copied_bins.append(dst)
 
     # Extra runtime DLLs copied beside prepared inkypaint-aot-run.exe.
-    extra_dll_patterns = ("libssl-*.dll", "libcrypto-*.dll", "glfw3.dll", "libc++.dll", "libunwind.dll")
+    extra_dll_patterns = ("libssl-*.dll", "libcrypto-*.dll", "glfw3.dll", "SDL3.dll", "libc++.dll", "libunwind.dll")
     for pat in extra_dll_patterns:
         for src in clang64.glob(f"bin/{pat}"):
             dst = tc_bin / src.name
             copy_if_newer(src, dst)
             copied_bins.append(dst)
+    # The launcher and prepared runner load SDL at runtime, so it is absent from their PE imports.
+    sdl3_src = clang64 / "bin" / "SDL3.dll"
+    if not sdl3_src.is_file():
+        raise RuntimeError(f"Missing SDL3.dll in {clang64 / 'bin'}")
+    copy_if_newer(sdl3_src, out_dir / sdl3_src.name)
 
     # Transitive DLL closure for all toolchain binaries + Python extensions.
     py_dirs = sorted((clang64 / "lib").glob("python3.*"))
@@ -281,6 +299,8 @@ def package_toolchain(out_dir: Path, clang64: Path, objdump: Path):
 
     for dll in sorted(collect_mingw_dlls(copied_bins, clang64 / "bin", objdump)):
         copy_if_newer(dll, tc_bin / dll.name)
+    for dll in sorted(collect_mingw_dlls([sdl3_src], clang64 / "bin", objdump)):
+        copy_if_newer(dll, out_dir / dll.name)
 
     # CMake modules
     if (clang64 / "share" / "cmake").is_dir():
@@ -341,6 +361,24 @@ def package_nxnative_sources(out_dir: Path):
                   dst / "dm" / "games" / "0100C2500FC20000" / "game.tsv")
     for s in ("prepare_pc_title.py", "export_pc_shader_pack.py"):
         copy_if_newer(REPO_ROOT / "scripts" / s, dst / "scripts" / s)
+    icon_packs_src = REPO_ROOT / "dist" / "launcher" / "icon-packs"
+    if icon_packs_src.is_dir():
+        copy_tree_filtered(icon_packs_src, out_dir / "icon-packs")
+
+
+def package_notices(out_dir: Path, clang64: Path):
+    for name in ("LICENSE", "LICENSE-INKYPAINT"):
+        copy_if_newer(REPO_ROOT / name, out_dir / name)
+    copy_if_newer(REPO_ROOT / "dist" / "launcher" / "ARTWORK.md", out_dir / "ARTWORK.md")
+    licenses = clang64 / "share" / "licenses"
+    if licenses.is_dir():
+        copy_tree_filtered(licenses, out_dir / "licenses" / "msys2")
+
+
+def package_font(out_dir: Path, archive: Path):
+    member = "Project Paintball/Project Paintball Display/Project Paintball Display.ttf"
+    with zipfile.ZipFile(archive) as font_zip:
+        (out_dir / "project-paintball.ttf").write_bytes(font_zip.read(member))
 
 
 def main():
@@ -348,27 +386,44 @@ def main():
     parser.add_argument("--launcher-exe", type=Path, required=True, help="Path to built inkypaint.exe")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output standalone package directory")
     parser.add_argument("--clang64", type=Path, default=Path(r"C:\msys64\clang64"), help="MSYS2 clang64 prefix")
-    parser.add_argument("--dotnet", type=Path, default=None, help="Path to dotnet SDK executable")
+    parser.add_argument("--dotnet", type=Path, default=None, help="Directory or executable for the Windows .NET runtime")
+    parser.add_argument("--managed-dir", type=Path, default=REPO_ROOT.parent / "nxnative-scratch",
+                        help="Directory containing framework-dependent nx-extract and dmsh-xlate publishes")
+    parser.add_argument("--wine", type=Path, help="Wine executable for packaging on Linux")
+    parser.add_argument("--objdump", type=Path, help="PE-capable objdump executable (host binary under Wine)")
+    parser.add_argument("--paintball-zip", type=Path,
+                        help="Bundle Project Paintball Display from the supplied font archive")
     args = parser.parse_args()
 
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    objdump = args.clang64 / "bin" / "llvm-objdump.exe"
+    objdump = args.objdump
+    if objdump is None:
+        if args.wine:
+            host_objdump = shutil.which("objdump") or shutil.which("llvm-objdump")
+            if host_objdump is None:
+                parser.error("--wine requires a host objdump or --objdump")
+            objdump = Path(host_objdump)
+        else:
+            objdump = args.clang64 / "bin" / "llvm-objdump.exe"
     if not objdump.is_file():
-        raise RuntimeError(f"llvm-objdump.exe not found in {args.clang64 / 'bin'}")
+        raise RuntimeError(f"objdump not found: {objdump}")
 
     print("[1/4] Deploying Qt 6 launcher & OpenSSL/MinGW DLLs...", flush=True)
-    package_qt_app(args.launcher_exe.resolve(), out_dir, args.clang64, objdump)
+    package_qt_app(args.launcher_exe.resolve(), out_dir, args.clang64, objdump, args.wine)
 
     print("[2/4] Bundling standalone nx_extract.exe and dmsh_xlate.exe...", flush=True)
     dotnet_root = find_dotnet_runtime(args.dotnet)
-    package_managed_tools(out_dir, args.clang64, dotnet_root)
+    package_managed_tools(out_dir, args.clang64, dotnet_root, args.managed_dir, args.wine)
 
     print("[3/4] Bundling portable Clang/CMake/Ninja/Python toolchain...", flush=True)
     package_toolchain(out_dir, args.clang64, objdump)
 
     print("[4/4] Bundling nxnative runtime sources & preparation scripts...", flush=True)
     package_nxnative_sources(out_dir)
+    package_notices(out_dir, args.clang64)
+    if args.paintball_zip:
+        package_font(out_dir, args.paintball_zip)
 
     print(f"\nPackaged standalone Inkypaint launcher to: {out_dir}")
 

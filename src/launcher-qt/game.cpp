@@ -5,6 +5,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QDirIterator>
+#include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QStandardPaths>
@@ -29,7 +30,7 @@ QString GamePaths::appData() {
     const QString base = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
     return QDir(base).filePath(QStringLiteral("inkypaint"));
 }
-QString GamePaths::defaultData() { return QDir(appData()).filePath(QStringLiteral("data")); }
+QString GamePaths::defaultData() { return QDir(appData()).filePath(QStringLiteral("nxnative")); }
 QString GamePaths::logs() { return QDir(appData()).filePath(QStringLiteral("logs")); }
 
 QString GamePaths::discoverExistingPrepared() {
@@ -67,6 +68,7 @@ QString GamePaths::workDir() const {
 QString GamePaths::extractDir() const { return QDir(workDir()).filePath(QStringLiteral("extract")); }
 QString GamePaths::exefsDir() const { return QDir(extractDir()).filePath(QStringLiteral("ExeFS")); }
 QString GamePaths::romfs() const { return QDir(extractDir()).filePath(QStringLiteral("RomFS.img")); }
+QString GamePaths::aocDir() const { return QDir(workDir()).filePath(QStringLiteral("aoc")); }
 QString GamePaths::pcDir() const { return QDir(workDir()).filePath(QStringLiteral("pc")); }
 QString GamePaths::linkedDir() const { return QDir(pcDir()).filePath(QStringLiteral("linked")); }
 QString GamePaths::executable() const { return QDir(pcDir()).filePath(QStringLiteral("build/aot/inkypaint-aot-run") + kExe); }
@@ -90,12 +92,40 @@ QString GamePaths::profileFile() const {
 
 QString GamePaths::saveDir() const { return QDir(workDir()).filePath(QStringLiteral("pc-save")); }
 QString GamePaths::modsDir() const { return QDir(workDir()).filePath(QStringLiteral("grid0-mods")); }
+QString GamePaths::modsStampFile() const { return QDir(linkedDir()).filePath(QStringLiteral("mods.stamp")); }
 QString GamePaths::bcatDir() const { return QDir(workDir()).filePath(QStringLiteral("grid0-bcat")); }
 QString GamePaths::friendsFile() const { return QDir(workDir()).filePath(QStringLiteral("grid0-friends.bin")); }
 QString GamePaths::imagesDir() const { return QDir(workDir()).filePath(QStringLiteral("grid0-images")); }
 QString GamePaths::settings() const { return QDir(workDir()).filePath(titleID + QStringLiteral(".ini")); }
 QString GamePaths::gameLog() const { return QDir(workDir()).filePath(titleID + QStringLiteral(".log")); }
 QStringList GamePaths::saveDirectories(const QString&) const { return {saveDir()}; }
+
+QString GamePaths::detectedBuildId() const {
+    QFile mainNso(QDir(exefsDir()).filePath(QStringLiteral("main")));
+    if (mainNso.open(QIODevice::ReadOnly)) {
+        const QByteArray hdr = mainNso.read(0x60);
+        if (hdr.size() >= 0x60 && hdr.startsWith("NSO0")) {
+            return QString::fromLatin1(hdr.mid(0x40, 20).toHex()).toUpper();
+        }
+    }
+    QFile mods(QDir(linkedDir()).filePath(QStringLiteral("modules.tsv")));
+    if (mods.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        while (!mods.atEnd()) {
+            const QList<QByteArray> cols = mods.readLine().trimmed().split('\t');
+            if (cols.size() >= 4 && cols[0] == "main" && cols[3].size() >= 40) {
+                return QString::fromLatin1(cols[3].left(40)).toUpper();
+            }
+        }
+    }
+    return {};
+}
+
+QString GamePaths::version() const {
+    const QString bid = detectedBuildId();
+    if (bid == QStringLiteral("90550D9101B015325E1A1C2D4195ADB462422D52")) return QStringLiteral("12.0.1");
+    if (bid == QStringLiteral("28C4287AEE36F7499DA60F3E68B54C70DA382D75")) return QStringLiteral("11.3.0");
+    return Game::version;
+}
 
 bool GamePaths::isExtracted() const {
     const QDir w(workDir());
@@ -238,6 +268,22 @@ QString Bundled::defaultProfile() {
     return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("dm/games/") + Game::titleID + QStringLiteral("/game.tsv"));
 }
 
+QString Bundled::iconPacksDir() {
+    const QString env = qEnvironmentVariable("INKYPAINT_ICON_PACKS_DIR");
+    if (!env.isEmpty() && QFileInfo(env).isDir()) return QDir::cleanPath(env);
+    const QString appDir = QCoreApplication::applicationDirPath();
+    if (!appDir.isEmpty()) {
+        const QString beside = QDir(appDir).filePath(QStringLiteral("icon-packs"));
+        if (QFileInfo(beside).isDir()) return QDir::cleanPath(beside);
+    }
+    const QString root = nxnativeRoot();
+    if (!root.isEmpty()) {
+        const QString distPacks = QDir(root).filePath(QStringLiteral("dist/launcher/icon-packs"));
+        if (QFileInfo(distPacks).isDir()) return QDir::cleanPath(distPacks);
+    }
+    return {};
+}
+
 bool Bundled::isComplete() {
     return QFileInfo(python()).isFile() &&
            QFileInfo(prepareScript()).isFile() &&
@@ -256,21 +302,36 @@ QProcessEnvironment Bundled::environment(bool grid0Stdin) {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
 #ifndef Q_OS_WIN
     // When running inside a Linux AppImage, strip the AppImage mount from LD_LIBRARY_PATH
-    // and Python env vars so system tools (python3, cmake, clang++, ninja) link against the
-    // host distro's libraries instead of the AppImage's bundled Qt/OpenSSL/libstdc++ libs.
+    // and Python/OpenSSL env vars so tools and the compiled game never pick up the AppImage's
+    // bundled Qt/OpenSSL/libstdc++ libraries.
     const QString appDir = env.value(QStringLiteral("APPDIR"));
+    QStringList appPrefixes;
     if (!appDir.isEmpty()) {
-        const QString ld = env.value(QStringLiteral("LD_LIBRARY_PATH"));
-        if (!ld.isEmpty()) {
-            QStringList kept;
-            for (const QString& part : ld.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
-                if (!part.startsWith(appDir)) kept << part;
-            }
-            if (kept.isEmpty()) env.remove(QStringLiteral("LD_LIBRARY_PATH"));
-            else env.insert(QStringLiteral("LD_LIBRARY_PATH"), kept.join(QLatin1Char(':')));
+        appPrefixes << QDir::cleanPath(appDir);
+        const QString canon = QFileInfo(appDir).canonicalFilePath();
+        if (!canon.isEmpty() && !appPrefixes.contains(canon)) appPrefixes << canon;
+    }
+    auto isAppImagePath = [&](const QString& p) -> bool {
+        if (p.isEmpty()) return false;
+        if (p.contains(QStringLiteral("/.mount_"))) return true;
+        for (const QString& pref : appPrefixes) {
+            if (p == pref || p.startsWith(pref + QLatin1Char('/'))) return true;
         }
-        if (env.value(QStringLiteral("PYTHONHOME")).startsWith(appDir)) env.remove(QStringLiteral("PYTHONHOME"));
-        if (env.value(QStringLiteral("PYTHONPATH")).startsWith(appDir)) env.remove(QStringLiteral("PYTHONPATH"));
+        return false;
+    };
+    const QString ld = env.value(QStringLiteral("LD_LIBRARY_PATH"));
+    if (!ld.isEmpty()) {
+        QStringList kept;
+        for (const QString& part : ld.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
+            if (!isAppImagePath(part)) kept << part;
+        }
+        if (kept.isEmpty()) env.remove(QStringLiteral("LD_LIBRARY_PATH"));
+        else env.insert(QStringLiteral("LD_LIBRARY_PATH"), kept.join(QLatin1Char(':')));
+    }
+    for (const QString& var : {QStringLiteral("PYTHONHOME"), QStringLiteral("PYTHONPATH"),
+                               QStringLiteral("SSL_CERT_FILE"), QStringLiteral("SSL_CERT_DIR"),
+                               QStringLiteral("OPENSSL_CONF")}) {
+        if (isAppImagePath(env.value(var))) env.remove(var);
     }
 #endif
     const QString bin = toolchainBin();
@@ -309,6 +370,82 @@ QString displayPath(const QString& path) {
     return p;
 }
 
+#ifndef Q_OS_WIN
+static QProcessEnvironment cleanHostEnvironment() {
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    const QString appDir = env.value(QStringLiteral("APPDIR"));
+    QStringList appPrefixes;
+    if (!appDir.isEmpty()) {
+        appPrefixes << QDir::cleanPath(appDir);
+        const QString canon = QFileInfo(appDir).canonicalFilePath();
+        if (!canon.isEmpty() && !appPrefixes.contains(canon)) appPrefixes << canon;
+    }
+    auto isAppImagePath = [&](const QString& p) -> bool {
+        if (p.isEmpty()) return false;
+        if (p.contains(QStringLiteral("/.mount_"))) return true;
+        for (const QString& pref : appPrefixes) {
+            if (p == pref || p.startsWith(pref + QLatin1Char('/'))) return true;
+        }
+        return false;
+    };
+    for (const QString& listVar : {QStringLiteral("LD_LIBRARY_PATH"), QStringLiteral("PATH")}) {
+        const QString val = env.value(listVar);
+        if (val.isEmpty()) continue;
+        QStringList kept;
+        for (const QString& part : val.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
+            if (!isAppImagePath(part)) kept << part;
+        }
+        if (kept.isEmpty()) env.remove(listVar);
+        else env.insert(listVar, kept.join(QLatin1Char(':')));
+    }
+    for (const QString& var : {
+             QStringLiteral("QT_PLUGIN_PATH"),
+             QStringLiteral("QML_IMPORT_PATH"),
+             QStringLiteral("QML2_IMPORT_PATH"),
+             QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"),
+             QStringLiteral("PYTHONHOME"),
+             QStringLiteral("PYTHONPATH"),
+             QStringLiteral("SSL_CERT_FILE"),
+             QStringLiteral("SSL_CERT_DIR"),
+             QStringLiteral("OPENSSL_CONF"),
+             QStringLiteral("APPDIR"),
+             QStringLiteral("APPIMAGE"),
+             QStringLiteral("ARGV0"),
+             QStringLiteral("OWD"),
+         }) {
+        env.remove(var);
+    }
+    if (env.contains(QStringLiteral("INKYPAINT_ORIG_QT_QPA_PLATFORMTHEME"))) {
+        const QString orig = env.value(QStringLiteral("INKYPAINT_ORIG_QT_QPA_PLATFORMTHEME"));
+        env.remove(QStringLiteral("INKYPAINT_ORIG_QT_QPA_PLATFORMTHEME"));
+        if (orig.isEmpty()) env.remove(QStringLiteral("QT_QPA_PLATFORMTHEME"));
+        else env.insert(QStringLiteral("QT_QPA_PLATFORMTHEME"), orig);
+    }
+    return env;
+}
+
+static bool launchDetachedClean(const QString& program, const QStringList& args) {
+    const QString exe = QStandardPaths::findExecutable(program);
+    if (exe.isEmpty()) return false;
+    QProcess proc;
+    proc.setProgram(exe);
+    proc.setArguments(args);
+    proc.setProcessEnvironment(cleanHostEnvironment());
+    return proc.startDetached();
+}
+#endif
+
+void openExternalUrl(const QUrl& url) {
+    if (!url.isValid()) return;
+#if defined(Q_OS_LINUX)
+    const QString target = url.isLocalFile() ? url.toLocalFile() : url.toString();
+    if (launchDetachedClean(QStringLiteral("xdg-open"), {target})) return;
+    if (launchDetachedClean(QStringLiteral("gio"), {QStringLiteral("open"), target})) return;
+    if (launchDetachedClean(QStringLiteral("kde-open"), {target})) return;
+#endif
+    QDesktopServices::openUrl(url);
+}
+
 void revealInFileManager(const QString& path) {
 #ifdef Q_OS_WIN
     if (QFileInfo::exists(path)) {
@@ -318,6 +455,22 @@ void revealInFileManager(const QString& path) {
         else
             QProcess::startDetached(QStringLiteral("explorer.exe"),
                                     {QStringLiteral("/select,") + QDir::toNativeSeparators(path)});
+        return;
+    }
+#elif defined(Q_OS_LINUX)
+    QString target = path;
+    const QFileInfo tf(target);
+    if (tf.exists() && !tf.isDir()) {
+        target = tf.absolutePath();
+    } else {
+        while (!target.isEmpty() && !QFileInfo::exists(target)) {
+            const QString up = QFileInfo(target).absolutePath();
+            if (up == target) break;
+            target = up;
+        }
+    }
+    if (!target.isEmpty()) {
+        openExternalUrl(QUrl::fromLocalFile(target));
         return;
     }
 #endif

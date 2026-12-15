@@ -4,11 +4,13 @@
 
 #ifdef _WIN32
 #include <iphlpapi.h>
+#include <tlhelp32.h>
 #include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
+#include <dirent.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -19,6 +21,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include "grid0_ca.h"
 
 #include <algorithm>
 #include <array>
@@ -30,7 +36,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <mutex>
+#include <span>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -181,6 +190,9 @@ void ensure_winsock() {
 int32_t posix_to_guest_errno(int err) {
     switch (err) {
     case 0: return 0;
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK: return SkEagain;
+#endif
 #if ENOTSUP != EOPNOTSUPP
     case ENOTSUP: return SkEopnotsupp;
 #endif
@@ -370,10 +382,48 @@ struct HostIpConfig {
     uint32_t dns2 = 0;
 };
 
-HostIpConfig query_host_ip_config(const HorizonBoot &h) {
+std::string configured_lan_interface() {
+    const char *v = std::getenv("DM_LAN_INTERFACE");
+    if (!v || !*v) v = std::getenv("INKYPAINT_LAN_INTERFACE");
+    if (!v || !*v) return {};
+    std::string s(v);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (s == "auto" || s == "Auto") return {};
+    return s;
+}
+
+bool is_virtual_lan_name(std::string_view name) {
+    auto low = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    std::string s;
+    s.reserve(name.size());
+    for (char c : name) s.push_back(low(c));
+    return s.find("zerotier") != std::string::npos || s.find("hamachi") != std::string::npos ||
+           s.find("radmin") != std::string::npos || s.starts_with("zt") ||
+           s.starts_with("feth") || s.starts_with("ham");
+}
+
+bool matches_lan_filter(std::string_view filter, std::string_view name, std::string_view desc, uint32_t ip_net) {
+    if (filter.empty() || filter == "all") return false;
+    if (filter == "virtual") return is_virtual_lan_name(name) || (!desc.empty() && is_virtual_lan_name(desc));
+    auto eq_ci = [](std::string_view a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+                return false;
+        return true;
+    };
+    if (eq_ci(filter, name) || (!desc.empty() && eq_ci(filter, desc))) return true;
+    char ip_buf[32]{};
+    const uint8_t *b = reinterpret_cast<const uint8_t *>(&ip_net);
+    std::snprintf(ip_buf, sizeof(ip_buf), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return filter == ip_buf;
+}
+
+HostIpConfig query_host_ip_config_raw(bool allow_lan_filter) {
     HostIpConfig cfg{};
-    if (!grid0_host_net_enabled(h)) return cfg;
     ensure_winsock();
+    const std::string lan_filter = allow_lan_filter ? configured_lan_interface() : std::string{};
 #ifdef _WIN32
     ULONG buf_len = 16384;
     std::vector<uint8_t> buf(buf_len);
@@ -420,32 +470,98 @@ HostIpConfig query_host_ip_config(const HorizonBoot &h) {
         return c;
     };
 
+    HostIpConfig preferred{};
     HostIpConfig fallback{};
     for (const auto *a = reinterpret_cast<const IP_ADAPTER_ADDRESSES *>(buf.data()); a; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
         HostIpConfig cand = extract(a);
         if (!cand.ip) continue;
-        if (cand.gateway) return cand;
+        if (!lan_filter.empty()) {
+            char friendly[256]{}, desc[256]{};
+            if (a->FriendlyName)
+                WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, friendly, sizeof(friendly), nullptr, nullptr);
+            if (a->Description)
+                WideCharToMultiByte(CP_UTF8, 0, a->Description, -1, desc, sizeof(desc), nullptr, nullptr);
+            const std::string_view aname = a->AdapterName ? std::string_view(a->AdapterName) : std::string_view{};
+            if (matches_lan_filter(lan_filter, friendly, desc, cand.ip) ||
+                matches_lan_filter(lan_filter, aname, {}, cand.ip)) {
+                return cand;
+            }
+        }
+        if (cand.gateway && !preferred.ip) preferred = cand;
         if (!fallback.ip) fallback = cand;
     }
-    return fallback;
+    return preferred.ip ? preferred : fallback;
 #else
+    std::string default_iface;
+    {
+        std::ifstream route("/proc/net/route");
+        std::string line;
+        std::getline(route, line); // header
+        while (std::getline(route, line)) {
+            std::istringstream ss(line);
+            std::string iface, dest_hex, gw_hex, flags_hex;
+            if (!(ss >> iface >> dest_hex >> gw_hex >> flags_hex)) continue;
+            const unsigned long dest = std::strtoul(dest_hex.c_str(), nullptr, 16);
+            const unsigned long flags = std::strtoul(flags_hex.c_str(), nullptr, 16);
+            if (dest == 0 && (flags & 1ul)) {
+                default_iface = iface;
+                cfg.gateway = static_cast<uint32_t>(std::strtoul(gw_hex.c_str(), nullptr, 16));
+                break;
+            }
+        }
+    }
+    {
+        std::ifstream resolv("/etc/resolv.conf");
+        std::string line;
+        int dns_n = 0;
+        while (dns_n < 2 && std::getline(resolv, line)) {
+            std::istringstream ss(line);
+            std::string key, addr;
+            if (!(ss >> key >> addr) || key != "nameserver") continue;
+            in_addr in{};
+            if (inet_pton(AF_INET, addr.c_str(), &in) == 1 && in.s_addr != 0) {
+                if (dns_n == 0) cfg.dns1 = in.s_addr;
+                else cfg.dns2 = in.s_addr;
+                ++dns_n;
+            }
+        }
+    }
     struct ifaddrs *ifas = nullptr;
     if (getifaddrs(&ifas) != 0 || !ifas) return cfg;
+    HostIpConfig fallback = cfg;
     for (const auto *it = ifas; it; it = it->ifa_next) {
         if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
         if ((it->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) != (IFF_UP | IFF_RUNNING)) continue;
         const auto *sin = reinterpret_cast<const sockaddr_in *>(it->ifa_addr);
-        if (sin->sin_addr.s_addr != 0) {
-            cfg.ip = sin->sin_addr.s_addr;
-            if (it->ifa_netmask && it->ifa_netmask->sa_family == AF_INET)
-                cfg.mask = reinterpret_cast<const sockaddr_in *>(it->ifa_netmask)->sin_addr.s_addr;
-            break;
+        if (sin->sin_addr.s_addr == 0) continue;
+        const uint32_t ip = sin->sin_addr.s_addr;
+        const uint32_t mask = (it->ifa_netmask && it->ifa_netmask->sa_family == AF_INET)
+            ? reinterpret_cast<const sockaddr_in *>(it->ifa_netmask)->sin_addr.s_addr
+            : 0u;
+        if (!lan_filter.empty() && it->ifa_name && matches_lan_filter(lan_filter, it->ifa_name, {}, ip)) {
+            cfg.ip = ip;
+            cfg.mask = mask;
+            freeifaddrs(ifas);
+            return cfg;
+        }
+        if (!default_iface.empty() && it->ifa_name && default_iface == it->ifa_name) {
+            cfg.ip = ip;
+            cfg.mask = mask;
+        }
+        if (!fallback.ip) {
+            fallback.ip = ip;
+            fallback.mask = mask;
         }
     }
     freeifaddrs(ifas);
-    return cfg;
+    return cfg.ip ? cfg : fallback;
 #endif
+}
+
+HostIpConfig query_host_ip_config(const HorizonBoot &h) {
+    if (!grid0_host_net_enabled(h)) return HostIpConfig{};
+    return query_host_ip_config_raw(true);
 }
 
 // ============================================================================
@@ -591,7 +707,108 @@ int16_t wsa_poll_to_guest(short rev, int16_t asked) {
     if (rev & POLLNVAL) out |= SkPollNval;
     return out;
 }
+#else
+short guest_poll_to_posix(int16_t ev) {
+    short out = 0;
+    if (ev & SkPollIn) out |= POLLIN;
+    if (ev & SkPollRdNorm) out |= POLLRDNORM;
+    if (ev & SkPollPri) out |= POLLPRI;
+    if (ev & (SkPollOut | SkPollWrNorm)) out |= POLLOUT;
+    return out;
+}
+
+int16_t posix_poll_to_guest(short rev, int16_t asked) {
+    int16_t out = 0;
+    if (rev & (POLLIN | POLLRDNORM)) {
+        if (asked & SkPollIn) out |= SkPollIn;
+        if (asked & SkPollRdNorm) out |= SkPollRdNorm;
+        if (!(out & (SkPollIn | SkPollRdNorm))) out |= SkPollIn;
+    }
+    if (rev & POLLPRI) out |= SkPollPri;
+    if (rev & POLLOUT) out |= SkPollOut;
+    if (rev & POLLERR) out |= SkPollErr;
+    if (rev & POLLHUP) out |= SkPollHup;
+    if (rev & POLLNVAL) out |= SkPollNval;
+    return out;
+}
 #endif
+
+// Horizon BSD (nn::socket) uses FreeBSD/Darwin socket option numbers, which differ completely
+// from Linux SOL_SOCKET / IPPROTO_IP / IPPROTO_TCP values (e.g. BSD SO_ERROR=0x1007 vs Linux 4,
+// BSD SO_KEEPALIVE=0x0008 vs Linux SO_RCVBUF=8). Always translate explicitly.
+bool translate_guest_sockopt(int level, int opt, int &host_level, int &host_opt) {
+    if (level == 0xffff) {
+        host_level = SOL_SOCKET;
+        switch (opt) {
+        case 0x0001: host_opt = SO_DEBUG; return true;
+        case 0x0002: host_opt = SO_ACCEPTCONN; return true;
+        case 0x0004: host_opt = SO_REUSEADDR; return true;
+        case 0x0008: host_opt = SO_KEEPALIVE; return true;
+        case 0x0010: host_opt = SO_DONTROUTE; return true;
+        case 0x0020: host_opt = SO_BROADCAST; return true;
+        case 0x0080: host_opt = SO_LINGER; return true;
+        case 0x0100: host_opt = SO_OOBINLINE; return true;
+        case 0x0200:
+#if defined(_WIN32) || !defined(SO_REUSEPORT)
+            host_opt = SO_REUSEADDR;
+#else
+            host_opt = SO_REUSEPORT;
+#endif
+            return true;
+        case 0x1001: host_opt = SO_SNDBUF; return true;
+        case 0x1002: host_opt = SO_RCVBUF; return true;
+        case 0x1003: host_opt = SO_SNDLOWAT; return true;
+        case 0x1004: host_opt = SO_RCVLOWAT; return true;
+        case 0x1005: host_opt = SO_SNDTIMEO; return true;
+        case 0x1006: host_opt = SO_RCVTIMEO; return true;
+        case 0x1007: host_opt = SO_ERROR; return true;
+        case 0x1008: host_opt = SO_TYPE; return true;
+        default: return false;
+        }
+    }
+    if (level == 0) {
+        host_level = IPPROTO_IP;
+        switch (opt) {
+        case 1: host_opt = IP_OPTIONS; return true;
+        case 2: host_opt = IP_HDRINCL; return true;
+        case 3: host_opt = IP_TOS; return true;
+        case 4: host_opt = IP_TTL; return true;
+        case 9: host_opt = IP_MULTICAST_IF; return true;
+        case 10: host_opt = IP_MULTICAST_TTL; return true;
+        case 11: host_opt = IP_MULTICAST_LOOP; return true;
+        case 12: host_opt = IP_ADD_MEMBERSHIP; return true;
+        case 13: host_opt = IP_DROP_MEMBERSHIP; return true;
+#ifdef IP_PKTINFO
+        case 26: host_opt = IP_PKTINFO; return true;
+#endif
+        default: return false;
+        }
+    }
+    if (level == 6) {
+        host_level = IPPROTO_TCP;
+        switch (opt) {
+        case 1: host_opt = TCP_NODELAY; return true;
+#ifdef TCP_MAXSEG
+        case 2: host_opt = TCP_MAXSEG; return true;
+#endif
+#if defined(TCP_KEEPIDLE)
+        case 0x10:
+        case 0x100: host_opt = TCP_KEEPIDLE; return true;
+#elif defined(TCP_KEEPALIVE)
+        case 0x10:
+        case 0x100: host_opt = TCP_KEEPALIVE; return true;
+#endif
+#ifdef TCP_KEEPINTVL
+        case 0x200: host_opt = TCP_KEEPINTVL; return true;
+#endif
+#ifdef TCP_KEEPCNT
+        case 0x400: host_opt = TCP_KEEPCNT; return true;
+#endif
+        default: return false;
+        }
+    }
+    return false;
+}
 
 // ============================================================================
 // NIFM overrides
@@ -630,7 +847,7 @@ void nifm_get_ip_config(Ctx *ctx) {
 }
 void nifm_get_proxy(Ctx *ctx) {
     auto &h = boot(ctx);
-    if (!grid0_online(h) || !ctx->x[0]) { ctx->x[0] = ResFail; return; }
+    if (!grid0_host_net_enabled(h) || !ctx->x[0]) { ctx->x[0] = ResFail; return; }
     auto dst = h.arena.writable(ctx->x[0], 0xaa);
     if (dst.size() != 0xaa) { ctx->x[0] = ResFail; return; }
     std::fill(dst.begin(), dst.end(), uint8_t{0});
@@ -1024,12 +1241,17 @@ void sk_setopt_fn(Ctx *ctx) {
             ctx->x[0] = r != 0 ? static_cast<uint64_t>(fail_errno(ctx, last_host_errno())) : 0;
             return;
         }
-#ifdef _WIN32
         if (level == 0xffff && (opt == 0x0800 || opt == 0x1022)) {
-            // SO_NOSIGPIPE is a no-op on Winsock2 (no SIGPIPE on Windows).
+            // SO_NOSIGPIPE: no-op on Windows (no SIGPIPE) and Linux (SIGPIPE ignored + MSG_NOSIGNAL).
+#if defined(SO_NOSIGPIPE) && !defined(_WIN32)
+            const int r = ::setsockopt(hs->fd, SOL_SOCKET, SO_NOSIGPIPE, bytes.data(), size);
+            ctx->x[0] = r != 0 ? static_cast<uint64_t>(fail_errno(ctx, last_host_errno())) : 0;
+#else
             ctx->x[0] = 0;
+#endif
             return;
         }
+#ifdef _WIN32
         if (level == 0xffff && opt == 0x0080) {
             // Horizon/BSD struct linger is {int32_t, int32_t} (8 bytes); Winsock2 is {u_short, u_short} (4 bytes).
             if (size < 8) { ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, SkEinval)); return; }
@@ -1042,13 +1264,16 @@ void sk_setopt_fn(Ctx *ctx) {
             ctx->x[0] = r != 0 ? static_cast<uint64_t>(fail_errno(ctx, last_host_errno())) : 0;
             return;
         }
-        int nlevel = (level == 0xffff) ? SOL_SOCKET : level;
-        int nopt = opt;
-        if (level == 0xffff && opt == 0x200) nopt = SO_REUSEADDR; // SO_REUSEPORT -> SO_REUSEADDR on Windows
+#endif
+        int nlevel = 0, nopt = 0;
+        if (!translate_guest_sockopt(level, opt, nlevel, nopt)) {
+            ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, SkEnoprotoopt));
+            return;
+        }
+#ifdef _WIN32
         const int r = ::setsockopt(hs->fd, nlevel, nopt, reinterpret_cast<const char *>(bytes.data()), static_cast<int>(size));
 #else
-        int nlevel = (level == 0xffff) ? SOL_SOCKET : level;
-        const int r = ::setsockopt(hs->fd, nlevel, opt, bytes.data(), size);
+        const int r = ::setsockopt(hs->fd, nlevel, nopt, bytes.data(), size);
 #endif
         ctx->x[0] = r != 0 ? static_cast<uint64_t>(fail_errno(ctx, last_host_errno())) : 0;
         return;
@@ -1136,14 +1361,24 @@ void sk_getopt_fn(Ctx *ctx) {
             ctx->x[0] = 0;
             return;
         }
-#ifdef _WIN32
         if (level == 0xffff && (opt == 0x0800 || opt == 0x1022)) {
             if (size < 4) { ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, SkEinval)); return; }
+#if defined(SO_NOSIGPIPE) && !defined(_WIN32)
+            int32_t v = 0;
+            socklen_t vlen = sizeof(v);
+            if (::getsockopt(hs->fd, SOL_SOCKET, SO_NOSIGPIPE, &v, &vlen) != 0) {
+                ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, last_host_errno()));
+                return;
+            }
+            write_mem(h, val_addr, v);
+#else
             write_mem(h, val_addr, int32_t{1});
+#endif
             write_mem(h, size_addr, uint32_t{4});
             ctx->x[0] = 0;
             return;
         }
+#ifdef _WIN32
         if (level == 0xffff && opt == 0x0080) {
             if (size < 8) { ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, SkEinval)); return; }
             struct linger wl{};
@@ -1159,14 +1394,17 @@ void sk_getopt_fn(Ctx *ctx) {
             return;
         }
 #endif
+        int nlevel = 0, nopt = 0;
+        if (!translate_guest_sockopt(level, opt, nlevel, nopt)) {
+            ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, SkEnoprotoopt));
+            return;
+        }
         std::vector<uint8_t> tmp(size);
         socklen_t slen = size;
-        const int nlevel = (level == 0xffff) ? SOL_SOCKET : level;
 #ifdef _WIN32
-        const int nopt = (level == 0xffff && opt == 0x200) ? SO_REUSEADDR : opt;
         const int r = ::getsockopt(hs->fd, nlevel, nopt, reinterpret_cast<char *>(tmp.data()), &slen);
 #else
-        const int r = ::getsockopt(hs->fd, nlevel, opt, tmp.data(), &slen);
+        const int r = ::getsockopt(hs->fd, nlevel, nopt, tmp.data(), &slen);
 #endif
         if (r != 0) {
             ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, last_host_errno()));
@@ -1577,7 +1815,9 @@ void sk_msg_fn(Ctx *ctx) {
 
 struct GuestPollFd { int32_t fd; int16_t events; int16_t revents; };
 
-int poll_impl(Ctx *ctx, std::vector<GuestPollFd> &pfds, int32_t timeout_ms) {
+constexpr size_t kInlinePollFds = 16;
+
+int poll_impl(Ctx *ctx, std::span<GuestPollFd> pfds, int32_t timeout_ms) {
     auto &h = boot(ctx);
     auto &ns = net_state(h);
     std::array<uint64_t, kMaxFds> gens{};
@@ -1609,9 +1849,36 @@ int poll_impl(Ctx *ctx, std::vector<GuestPollFd> &pfds, int32_t timeout_ms) {
     const int64_t limit_ms = timeout_ms < 0 ? 100 : timeout_ms;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
 
+    // Match threads commonly poll a small set of peer sockets repeatedly. Use inline
+    // storage there and reuse the larger buffers across all readiness checks in this call.
+#ifdef _WIN32
+    using NativePollFd = WSAPOLLFD;
+    const auto to_native_events = guest_poll_to_wsa;
+    const auto to_guest_events = wsa_poll_to_guest;
+#else
+    using NativePollFd = struct pollfd;
+    const auto to_native_events = guest_poll_to_posix;
+    const auto to_guest_events = posix_poll_to_guest;
+#endif
+    struct HostCheck {
+        size_t guest_index;
+        std::shared_ptr<HostSocket> socket;
+    };
+    std::array<HostCheck, kInlinePollFds> inline_checks;
+    std::array<NativePollFd, kInlinePollFds> inline_native;
+    std::vector<HostCheck> large_checks;
+    std::vector<NativePollFd> large_native;
+    auto *checks = inline_checks.data();
+    auto *native = inline_native.data();
+    if (any_host && pfds.size() > kInlinePollFds) {
+        large_checks.resize(pfds.size());
+        large_native.resize(pfds.size());
+        checks = large_checks.data();
+        native = large_native.data();
+    }
     for (;;) {
         int ready = 0;
-        std::vector<std::pair<size_t, std::shared_ptr<HostSocket>>> host_checks;
+        size_t host_count = 0;
         {
             std::lock_guard lock(ns.mutex);
             for (size_t i = 0; i < pfds.size(); ++i) {
@@ -1625,7 +1892,8 @@ int poll_impl(Ctx *ctx, std::vector<GuestPollFd> &pfds, int32_t timeout_ms) {
                 }
                 const auto &s = ns.fds[p.fd];
                 if (s.kind == FdSlot::Kind::Host && s.host && s.host->valid()) {
-                    host_checks.emplace_back(i, s.host);
+                    checks[host_count] = {i, s.host};
+                    native[host_count++] = {s.host->fd, to_native_events(p.events), 0};
                 } else if (s.kind == FdSlot::Kind::EventFd) {
                     if (s.count > 0) p.revents |= static_cast<int16_t>(p.events & (SkPollIn | SkPollRdNorm));
                     p.revents |= static_cast<int16_t>(p.events & (SkPollOut | SkPollWrNorm));
@@ -1638,41 +1906,21 @@ int poll_impl(Ctx *ctx, std::vector<GuestPollFd> &pfds, int32_t timeout_ms) {
             }
         }
 
-        if (!host_checks.empty()) {
+        if (host_count) {
 #ifdef _WIN32
-            std::vector<WSAPOLLFD> wpfds(host_checks.size());
-            for (size_t i = 0; i < host_checks.size(); ++i) {
-                wpfds[i].fd = host_checks[i].second->fd;
-                wpfds[i].events = guest_poll_to_wsa(pfds[host_checks[i].first].events);
-                wpfds[i].revents = 0;
-            }
-            const int wr = ::WSAPoll(wpfds.data(), static_cast<ULONG>(wpfds.size()), 0);
-            if (wr > 0) {
-                for (size_t i = 0; i < host_checks.size(); ++i) {
-                    if (wpfds[i].revents) {
-                        auto &gp = pfds[host_checks[i].first];
-                        gp.revents = wsa_poll_to_guest(wpfds[i].revents, gp.events);
-                        if (gp.revents) ++ready;
-                    }
-                }
-            }
+            const int native_ready = ::WSAPoll(native, static_cast<ULONG>(host_count), 0);
 #else
-            std::vector<struct pollfd> ppfds(host_checks.size());
-            for (size_t i = 0; i < host_checks.size(); ++i) {
-                ppfds[i].fd = host_checks[i].second->fd;
-                ppfds[i].events = pfds[host_checks[i].first].events;
-                ppfds[i].revents = 0;
-            }
-            const int pr = ::poll(ppfds.data(), ppfds.size(), 0);
-            if (pr > 0) {
-                for (size_t i = 0; i < host_checks.size(); ++i) {
-                    if (ppfds[i].revents) {
-                        pfds[host_checks[i].first].revents = ppfds[i].revents;
-                        ++ready;
-                    }
+            const int native_ready = ::poll(native, host_count, 0);
+#endif
+            if (native_ready > 0) {
+                for (size_t i = 0; i < host_count; ++i) {
+                    if (!native[i].revents) continue;
+                    auto &guest = pfds[checks[i].guest_index];
+                    guest.revents = to_guest_events(native[i].revents, guest.events);
+                    if (guest.revents) ++ready;
                 }
             }
-#endif
+            for (size_t i = 0; i < host_count; ++i) checks[i].socket.reset();
         }
 
         if (ready > 0 || timeout_ms == 0) return ready;
@@ -1694,7 +1942,14 @@ void sk_poll_fn(Ctx *ctx) {
         ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, SkEinval));
         return;
     }
-    std::vector<GuestPollFd> pfds(static_cast<size_t>(nfds));
+    std::array<GuestPollFd, kInlinePollFds> inline_fds;
+    std::vector<GuestPollFd> large_fds;
+    auto *fds = inline_fds.data();
+    if (nfds > inline_fds.size()) {
+        large_fds.resize(static_cast<size_t>(nfds));
+        fds = large_fds.data();
+    }
+    std::span pfds(fds, static_cast<size_t>(nfds));
     for (size_t i = 0; i < pfds.size(); ++i) {
         if (!read_mem(h, pfds_addr + i * sizeof(GuestPollFd), pfds[i])) {
             ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, SkEfault));
@@ -1733,7 +1988,8 @@ void sk_select_fn(Ctx *ctx) {
     }
 
     static constexpr int16_t kAsk[3] = {SkPollIn, SkPollOut, 0};
-    std::vector<GuestPollFd> pfds;
+    std::array<GuestPollFd, kMaxFds> selected_fds;
+    size_t selected_count = 0;
     for (int fd = 0; fd < nfds && fd < static_cast<int>(kMaxFds); ++fd) {
         bool in = false;
         int16_t ev = 0;
@@ -1743,8 +1999,9 @@ void sk_select_fn(Ctx *ctx) {
                 ev |= kAsk[k];
             }
         }
-        if (in) pfds.push_back({fd, ev, 0});
+        if (in) selected_fds[selected_count++] = {fd, ev, 0};
     }
+    std::span pfds(selected_fds.data(), selected_count);
 
     int32_t ms = -1;
     if (has_tv) {
@@ -1785,9 +2042,21 @@ int resolve_host_ipv4(const HorizonBoot &h, const std::string &host, const std::
     if (family != AF_UNSPEC && family != AF_INET) return SkEaiFamily;
     ensure_winsock();
 
+    // Horizon/BSD AI_* flag values differ from Linux (e.g. BSD AI_NUMERICSERV=0x8 vs Linux 0x400,
+    // which collides with BSD AI_ADDRCONFIG=0x400). Translate guest bits explicitly.
+    constexpr int GuestAiPassive = 0x1;
+    constexpr int GuestAiCanonname = 0x2;
+    constexpr int GuestAiNumerichost = 0x4;
+    constexpr int GuestAiNumericserv = 0x8;
+    int host_flags = 0;
+    if (flags & GuestAiPassive) host_flags |= AI_PASSIVE;
+    if (flags & GuestAiCanonname) host_flags |= AI_CANONNAME;
+    if (flags & GuestAiNumerichost) host_flags |= AI_NUMERICHOST;
+    if (flags & GuestAiNumericserv) host_flags |= AI_NUMERICSERV;
+
     addrinfo hint{};
     hint.ai_family = AF_INET;
-    hint.ai_flags = flags & (AI_PASSIVE | AI_CANONNAME | AI_NUMERICHOST | AI_NUMERICSERV);
+    hint.ai_flags = host_flags;
     hint.ai_socktype = socktype;
     hint.ai_protocol = protocol;
 
@@ -2152,7 +2421,11 @@ bool grid0_online(const HorizonBoot &horizon) {
 bool grid0_host_net_enabled(const HorizonBoot &horizon) {
     if (grid0_online(horizon)) return true;
     const char *mode = std::getenv("DM_GRID0_GUEST_NETWORK");
-    return mode && std::strcmp(mode, "1") == 0;
+    if (mode && std::strcmp(mode, "1") == 0) return true;
+    const char *net = std::getenv("DM_NETWORK");
+    if (net && std::strcmp(net, "1") == 0) return true;
+    const char *lan = std::getenv("DM_LAN_MODE");
+    return lan && std::strcmp(lan, "1") == 0;
 }
 
 bool grid0_is_console_hostname(std::string_view host) {
@@ -2173,9 +2446,32 @@ bool grid0_is_console_hostname(std::string_view host) {
     return false;
 }
 
-bool grid0_route_target(std::string_view host, std::string &target_host, std::string &service) {
+bool grid0_unnamed(const HorizonBoot &horizon, std::string_view host) {
+    if (!grid0_online(horizon)) return false;
+    const char *dev = std::getenv("DM_GRID0_DEV");
+    if (dev && std::strcmp(dev, "1") == 0) return false;
     const char *configured = std::getenv("DM_GRID0_SERVER");
     std::string_view cfg = (configured && *configured) ? configured : kGrid0DefaultServer;
+    const size_t colon = cfg.find(':');
+    const std::string_view host_part = (colon == std::string_view::npos) ? cfg : cfg.substr(0, colon);
+    const std::string_view port_part = (colon == std::string_view::npos) ? std::string_view("443") : cfg.substr(colon + 1);
+    const bool is_default = (iequals(host_part, kGrid0DefaultServer) || host_part == "89.168.58.206") && port_part == "443";
+    if (!is_default) return false;
+    // Case-insensitive search for ".npln."
+    static constexpr std::string_view kNeedle = ".npln.";
+    if (host.size() < kNeedle.size()) return false;
+    for (size_t i = 0; i + kNeedle.size() <= host.size(); ++i) {
+        if (iequals(host.substr(i, kNeedle.size()), kNeedle)) return true;
+    }
+    return false;
+}
+
+bool grid0_route_target(std::string_view host, std::string &target_host, std::string &service) {
+    const char *dev = std::getenv("DM_GRID0_DEV");
+    const char *configured = std::getenv("DM_GRID0_SERVER");
+    std::string_view cfg = (configured && *configured)
+        ? std::string_view(configured)
+        : ((dev && std::strcmp(dev, "1") == 0) ? std::string_view("127.0.0.1") : std::string_view(kGrid0DefaultServer));
     const size_t colon = cfg.find(':');
     const std::string_view host_part = (colon == std::string_view::npos) ? cfg : cfg.substr(0, colon);
     if (host_part.empty() || host_part.size() >= 256) return false;
@@ -2223,6 +2519,283 @@ void grid0_close_tls_socket(HorizonBoot &horizon, int guest_fd, uint64_t generat
         }
     }
     if (to_close) to_close->shutdown_and_close();
+}
+
+bool grid0_query_lan_ipv4(uint32_t &ip_network_order, uint32_t &mask_network_order) {
+    const HostIpConfig cfg = query_host_ip_config_raw(true);
+    ip_network_order = cfg.ip;
+    mask_network_order = cfg.mask ? cfg.mask : htonl(0xffffff00u);
+    return cfg.ip != 0;
+}
+
+namespace {
+
+bool contains_ci_sv(std::string_view hay, std::string_view needle) {
+    if (needle.empty() || hay.size() < needle.size()) return false;
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (std::tolower(static_cast<unsigned char>(hay[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+bool is_vpn_iface_name(std::string_view name) {
+    static constexpr std::string_view kWords[] = {
+        "tun", "utun", "wintun", "wg", "tap", "sing", "xray",
+        "v2ray", "clash", "hiddify", "nekoray", "outline", "amnezia",
+    };
+    for (const auto w : kWords) {
+        if (contains_ci_sv(name, w)) return true;
+    }
+    return false;
+}
+
+std::string detect_vpn_interfaces(int &count) {
+    count = 0;
+    std::string out;
+    auto add = [&](std::string_view item) {
+        if (item.empty() || out.find(item) != std::string::npos) return;
+        if (!out.empty()) out += ", ";
+        out += item;
+        ++count;
+    };
+#ifdef _WIN32
+    ULONG bytes = 16384;
+    std::vector<uint8_t> buf(bytes);
+    ULONG r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                   nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &bytes);
+    if (r == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(bytes);
+        r = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                 nullptr, reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &bytes);
+    }
+    if (r == NO_ERROR) {
+        for (const auto *a = reinterpret_cast<const IP_ADAPTER_ADDRESSES *>(buf.data()); a; a = a->Next) {
+            if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || !a->FirstUnicastAddress)
+                continue;
+            char name[128]{}, desc[128]{};
+            if (a->FriendlyName)
+                WideCharToMultiByte(CP_UTF8, 0, a->FriendlyName, -1, name, sizeof(name), nullptr, nullptr);
+            if (a->Description)
+                WideCharToMultiByte(CP_UTF8, 0, a->Description, -1, desc, sizeof(desc), nullptr, nullptr);
+            if (a->IfType == IF_TYPE_PPP || a->IfType == IF_TYPE_TUNNEL ||
+                is_vpn_iface_name(name) || is_vpn_iface_name(desc)) {
+                add(std::string(name) + " (" + desc + ")");
+            }
+        }
+    }
+#else
+    struct ifaddrs *all = nullptr;
+    if (getifaddrs(&all) == 0 && all) {
+        for (const auto *a = all; a; a = a->ifa_next) {
+            if (!a->ifa_addr || a->ifa_addr->sa_family != AF_INET || !(a->ifa_flags & IFF_UP) ||
+                (a->ifa_flags & IFF_LOOPBACK) || !a->ifa_name)
+                continue;
+            if ((a->ifa_flags & IFF_POINTOPOINT) || is_vpn_iface_name(a->ifa_name))
+                add(a->ifa_name);
+        }
+        freeifaddrs(all);
+    }
+#endif
+    return out;
+}
+
+std::string detect_net_tools() {
+    static constexpr std::string_view kTools[] = {
+        "zapret", "winws", "goodbyedpi", "byedpi", "v2ray", "xray",
+        "sing-box", "hiddify", "nekoray", "nekobox", "amnezia", "clash", "mihomo",
+    };
+    std::string out;
+    auto check_name = [&](std::string_view pname) {
+        for (const auto t : kTools) {
+            if (contains_ci_sv(pname, t)) {
+                if (out.find(pname) == std::string::npos) {
+                    if (!out.empty()) out += ", ";
+                    out += pname;
+                }
+                break;
+            }
+        }
+    };
+#ifdef _WIN32
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                char buf[260]{};
+                WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, buf, sizeof(buf), nullptr, nullptr);
+                check_name(buf);
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+#else
+    if (DIR *d = opendir("/proc")) {
+        while (const dirent *e = readdir(d)) {
+            if (!std::isdigit(static_cast<unsigned char>(e->d_name[0]))) continue;
+            std::ifstream f(std::string("/proc/") + e->d_name + "/comm");
+            std::string comm;
+            if (std::getline(f, comm) && !comm.empty()) check_name(comm);
+        }
+        closedir(d);
+    }
+#endif
+    return out;
+}
+
+enum class ProbeClass { None, Grid0, Other };
+struct TlsProbeResult {
+    ProbeClass cls = ProbeClass::None;
+    std::string issuer;
+    long ms = 0;
+};
+
+TlsProbeResult run_tls_probe(const sockaddr_in &target, const char *sni, X509 *ca_cert) {
+    TlsProbeResult res{};
+    const auto t0 = std::chrono::steady_clock::now();
+    auto close_fd = [](auto fd) {
+#ifdef _WIN32
+        closesocket(fd);
+#else
+        close(fd);
+#endif
+    };
+#ifdef _WIN32
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET) return res;
+    DWORD tv_ms = 4000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv_ms), sizeof(tv_ms));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv_ms), sizeof(tv_ms));
+#else
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) return res;
+    timeval tv{4, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    if (connect(fd, reinterpret_cast<const sockaddr *>(&target), sizeof(target)) == 0) {
+        SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+        if (ctx) {
+            SSL *ssl = SSL_new(ctx);
+            if (ssl) {
+                SSL_set_fd(ssl, static_cast<int>(fd));
+                if (sni && *sni) SSL_set_tlsext_host_name(ssl, sni);
+                SSL_connect(ssl);
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+                X509 *leaf = SSL_get1_peer_certificate(ssl);
+#else
+                X509 *leaf = SSL_get_peer_certificate(ssl);
+#endif
+                if (leaf) {
+                    char cn[128]{};
+                    X509_NAME_get_text_by_NID(X509_get_issuer_name(leaf), NID_commonName, cn, sizeof(cn));
+                    res.issuer = cn;
+                    bool ours = false;
+                    if (ca_cert) {
+                        EVP_PKEY *pub = X509_get0_pubkey(ca_cert);
+                        ours = pub && X509_verify(leaf, pub) == 1;
+                    }
+                    res.cls = ours ? ProbeClass::Grid0 : ProbeClass::Other;
+                    X509_free(leaf);
+                }
+                SSL_free(ssl);
+            }
+            SSL_CTX_free(ctx);
+        }
+    }
+    close_fd(fd);
+    ERR_clear_error();
+    res.ms = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count());
+    return res;
+}
+
+} // namespace
+
+void grid0_start_network_check(const HorizonBoot &horizon) {
+    if (!grid0_online(horizon)) return;
+    static std::atomic_flag started = ATOMIC_FLAG_INIT;
+    if (started.test_and_set(std::memory_order_relaxed)) return;
+
+    const bool unnamed_enabled = grid0_unnamed(horizon, "a69b3a7f-001.p.npln.n.srv.nintendo.net");
+    std::string target_host;
+    std::string service = "443";
+    if (!grid0_route_target("a69b3a7f-001.p.npln.n.srv.nintendo.net", target_host, service)) return;
+
+    std::thread([target_host, service, unnamed_enabled] {
+        ensure_winsock();
+        int vpn_cnt = 0;
+        const std::string vpn_list = detect_vpn_interfaces(vpn_cnt);
+        const std::string tools = detect_net_tools();
+        if (!vpn_list.empty())
+            std::fprintf(stderr, "GRID0+: network check: VPN interfaces: %s\n", vpn_list.c_str());
+        if (!tools.empty())
+            std::fprintf(stderr, "GRID0+: network check: network tools detected: %s\n", tools.c_str());
+        for (const char *env : {"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"}) {
+            if (const char *v = std::getenv(env); v && *v)
+                std::fprintf(stderr, "GRID0+: network check: proxy %s=%s\n", env, v);
+        }
+
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo *res = nullptr;
+        if (getaddrinfo(target_host.c_str(), service.c_str(), &hints, &res) != 0 || !res) {
+            std::fprintf(stderr, "GRID0+: network check: could not resolve %s\n", target_host.c_str());
+            return;
+        }
+        sockaddr_in target = *reinterpret_cast<const sockaddr_in *>(res->ai_addr);
+        freeaddrinfo(res);
+
+        const uint8_t *ip = reinterpret_cast<const uint8_t *>(&target.sin_addr.s_addr);
+        const bool fake_ip = (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19));
+        std::fprintf(stderr, "GRID0+: network check: %s -> %u.%u.%u.%u:%u%s\n",
+                     target_host.c_str(), ip[0], ip[1], ip[2], ip[3], ntohs(target.sin_port),
+                     fake_ip ? " (fake-IP range)" : "");
+
+        const unsigned char *der = grid0_ca_der;
+        X509 *ca = d2i_X509(nullptr, &der, static_cast<long>(sizeof(grid0_ca_der)));
+        const auto named = run_tls_probe(target, "a69b3a7f-001.p.npln.n.srv.nintendo.net", ca);
+        const auto unnamed = run_tls_probe(target, nullptr, ca);
+        X509_free(ca);
+
+        auto desc = [](const TlsProbeResult &p) -> std::string {
+            if (p.cls == ProbeClass::Grid0) return "reaches GRID0+ (" + std::to_string(p.ms) + " ms)";
+            if (p.cls == ProbeClass::Other) return "reaches another server (issuer " + (p.issuer.empty() ? "unknown" : p.issuer) + ")";
+            return "no connection";
+        };
+        std::fprintf(stderr, "GRID0+: network check: TLS with Nintendo SNI: %s; without SNI: %s\n",
+                     desc(named).c_str(), desc(unnamed).c_str());
+
+        const char *advice = nullptr;
+        if (named.cls == ProbeClass::Grid0 && unnamed.cls == ProbeClass::Grid0) {
+            advice = "GRID0+ can be reached. Online play should work";
+        } else if (unnamed.cls == ProbeClass::Grid0 && unnamed_enabled) {
+            advice = (named.cls == ProbeClass::Other)
+                ? "a VPN or proxy sends connections that name Nintendo's servers to Nintendo. Inkypaint leaves the name out of NPLN, so online play should work"
+                : "this network blocks connections that name Nintendo's servers. Inkypaint leaves the name out of NPLN, so online play should work";
+        } else if (unnamed.cls == ProbeClass::Grid0) {
+            advice = (named.cls == ProbeClass::Other)
+                ? "a VPN or proxy sends connections that name Nintendo's servers to Nintendo. Turn off VPN domain sniffing, or send the GRID0+ server direct"
+                : "this network blocks connections that name Nintendo's servers. A VPN in TUN mode can help";
+        } else if (unnamed.cls == ProbeClass::Other) {
+            advice = "the GRID0+ address goes to another server. Check DNS and VPN routing rules";
+        } else {
+            advice = (vpn_cnt > 0)
+                ? "the GRID0+ server can't be reached. Run the VPN in TUN mode or route 89.168.58.206 and 145.241.167.178 through the VPN"
+                : "the GRID0+ server can't be reached from this network. A firewall or ISP blocks it; a VPN in TUN mode can help";
+        }
+        std::fprintf(stderr, "GRID0+: network check summary: %s (GRID0+ addresses: 89.168.58.206, 145.241.167.178)\n", advice);
+    }).detach();
 }
 
 GuestFn grid0_net_override(std::string_view name) {

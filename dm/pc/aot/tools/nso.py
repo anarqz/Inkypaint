@@ -63,7 +63,18 @@ def lz4_block_decompress(src: bytes, size: int) -> bytes:
     return bytes(out)
 
 
-MODULE_ORDER = ["rtld", "main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "sdk"]
+MODULE_ORDER = ["rtld", "main", *(f"subsdk{i}" for i in range(10)), "sdk"]
+
+
+def _write_if_changed_bytes(path: Path, data: bytes) -> bool:
+    if path.is_file() and path.stat().st_size == len(data) and path.read_bytes() == data:
+        return False
+    path.write_bytes(data)
+    return True
+
+
+def _write_if_changed_text(path: Path, text: str) -> bool:
+    return _write_if_changed_bytes(path, text.encode("utf-8"))
 
 DT = {
     0: "NULL", 1: "NEEDED", 2: "PLTRELSZ", 3: "PLTGOT", 4: "HASH", 5: "STRTAB", 6: "SYMTAB",
@@ -282,9 +293,8 @@ def apply_grid0_mods(nso: Nso, mods_dir: Path) -> list[str]:
         sys.path.insert(0, str(tools_dir))
     import grid0_ips
 
-    if nso.module_id[:40].upper() != grid0_ips.BUILD_ID or any(c != "0" for c in nso.module_id[40:]):
-        raise ValueError("Grid0+ patches require Splatoon 3 11.3.0")
-    paths = grid0_ips.from_mods(mods_dir)
+    bid = grid0_ips.match_build_id(nso.module_id)
+    paths = grid0_ips.from_mods(mods_dir, bid)
     text_seg = nso.segments[0]
     text_end = text_seg["addr"] + text_seg["size"]
     img = bytearray(nso.img)
@@ -315,39 +325,121 @@ def apply_grid0_mods(nso: Nso, mods_dir: Path) -> list[str]:
     return patch_names
 
 
+def apply_mod_patches(nso: Nso, mods_dir: Path, mods_off: str = "") -> tuple[list[str], list[str]]:
+    import sys
+
+    tools_dir = Path(__file__).resolve().parents[3] / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    import grid0_ips
+
+    mod_bid = nso.module_id.strip().upper()
+    mod_bid_short = mod_bid[:40]
+    img = bytearray(nso.img)
+    applied_grid0: list[str] = []
+    applied_all: list[str] = []
+
+    for mod in grid0_ips.collect_enabled_mods(mods_dir, mods_off):
+        exefs = mod / "exefs"
+        if exefs.is_symlink() or not exefs.is_dir():
+            continue
+        files = sorted(exefs.iterdir(), key=lambda p: p.name.encode("utf-8"))
+        for path in files:
+            if not path.is_file() or not grid0_ips.is_patch_file(path.name):
+                continue
+            low = path.name.lower()
+            recs = []
+            if low.endswith(".ips"):
+                stem = path.stem.strip().upper()
+                if stem != mod_bid and stem != mod_bid_short:
+                    continue
+                recs = list(grid0_ips.records(path.read_bytes()))
+            elif low.endswith(".pchtxt"):
+                recs = list(grid0_ips.pchtxt_records(path.read_text(encoding="utf-8", errors="replace"), mod_bid))
+            if not recs:
+                continue
+            for offset, replacement in recs:
+                end = offset + len(replacement)
+                if offset < 0 or end > len(img):
+                    raise ValueError(f"{path}: invalid patch range {offset:#x}..{end:#x} (image size {len(img):#x})")
+                img[offset:end] = replacement
+            applied_all.append(f"{mod.name}/{path.name}")
+            if mod.name.startswith("grid0plus-"):
+                applied_grid0.append(mod.name)
+
+    if applied_all:
+        nso.img = bytes(img)
+        for seg in nso.segments:
+            seg["data"] = nso.img[seg["addr"]:seg["addr"] + seg["size"]]
+    return applied_grid0, applied_all
+
+
 def main():
     parser = argparse.ArgumentParser(description="Unpack local ExeFS NSO modules")
     parser.add_argument("exefs", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--no-elf", action="store_true", help="Skip the ELF copies for disassemblers")
     parser.add_argument("--grid0-mods", type=Path, default=None, help="Apply Grid0+ IPS patches from mods directory to main")
+    parser.add_argument("--mods-dir", type=Path, default=None, help="Apply enabled ExeFS modules and IPS/pchtxt patches from mods directory")
+    parser.add_argument("--mods-off", default="", help="Slash-separated disabled mod names")
     args = parser.parse_args()
     exefs, out = args.exefs, args.out
     out.mkdir(parents=True, exist_ok=True)
     stamp_path = out / "grid0-patches.stamp"
-    if stamp_path.exists():
-        stamp_path.unlink()
+    mods_stamp_path = out / "mods.stamp"
+    grid0_stamp_text: str | None = None
+
+    mods_dir = args.mods_dir or args.grid0_mods
+    mod_exefs_overrides: dict[str, Path] = {}
+    mods_stamp = ""
+    if mods_dir is not None and mods_dir.is_dir():
+        import sys
+        tools_dir = Path(__file__).resolve().parents[3] / "tools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        import grid0_ips
+
+        for mod in grid0_ips.collect_enabled_mods(mods_dir, args.mods_off):
+            mod_exefs = mod / "exefs"
+            if mod_exefs.is_symlink() or not mod_exefs.is_dir():
+                continue
+            for entry in mod_exefs.iterdir():
+                if entry.is_file() and entry.name in MODULE_ORDER:
+                    mod_exefs_overrides[entry.name] = entry
+        mods_stamp = grid0_ips.mods_exefs_stamp(mods_dir, args.mods_off)
 
     # Lay modules out back to back the way rtld does, so cross-module addresses are stable.
     base = 0x8000000
     layout = []
+    emitted_names: set[str] = set()
     for name in MODULE_ORDER:
-        path = exefs / name
+        path = mod_exefs_overrides.get(name, exefs / name)
         if not path.exists():
             continue
+        emitted_names.add(name)
+        if name in mod_exefs_overrides:
+            print(f"{name:8} overridden by mod {path.parent.parent.name}")
         nso = Nso(path)
         applied_patches: list[str] = []
-        if name == "main" and args.grid0_mods is not None:
-            applied_patches = apply_grid0_mods(nso, args.grid0_mods)
-            stamp_path.write_text("\n".join(applied_patches) + "\n", encoding="utf-8")
-            print(f"main     applied Grid0+ IPS patches: {', '.join(applied_patches)}")
-        (out / f"{name}.img").write_bytes(nso.img)
+        if mods_dir is not None and mods_dir.is_dir():
+            if args.mods_dir is not None:
+                grid0_applied, all_applied = apply_mod_patches(nso, mods_dir, args.mods_off)
+                applied_patches = grid0_applied
+                if all_applied:
+                    print(f"{name:8} applied ExeFS mod patches: {', '.join(all_applied)}")
+                if name == "main" and grid0_applied:
+                    grid0_stamp_text = "\n".join(grid0_applied) + "\n"
+            elif name == "main":
+                applied_patches = apply_grid0_mods(nso, mods_dir)
+                grid0_stamp_text = "\n".join(applied_patches) + "\n"
+                print(f"main     applied Grid0+ IPS patches: {', '.join(applied_patches)}")
+        _write_if_changed_bytes(out / f"{name}.img", nso.img)
         if not args.no_elf:
-            (out / f"{name}.elf").write_bytes(nso.to_elf())
+            _write_if_changed_bytes(out / f"{name}.elf", nso.to_elf())
         info = nso.summary(base)
         if applied_patches:
             info["grid0_patches"] = applied_patches
-        (out / f"{name}.json").write_text(json.dumps(info, indent=1))
+        _write_if_changed_text(out / f"{name}.json", json.dumps(info, indent=1))
         c = info["counts"]
         text = nso.segments[0]["size"]
         print(f"{name:8} base={base:#011x} size={nso.image_size:#010x} text={text / 2**20:6.1f} MiB "
@@ -355,7 +447,20 @@ def main():
               f"imports={c['imports']:6} relocs={c['relocations']:7} init={len(nso.init_array)}")
         layout.append({"name": name, "base": base, "size": nso.image_size})
         base += (nso.image_size + 0x1FFFFF) & ~0x1FFFFF
-    (out / "layout.json").write_text(json.dumps(layout, indent=1))
+    # Remove stale subsdk* images left behind when a code mod is disabled.
+    for name in MODULE_ORDER:
+        if name.startswith("subsdk") and name not in emitted_names:
+            for ext in (".img", ".json", ".funcs.json", ".elf"):
+                (out / f"{name}{ext}").unlink(missing_ok=True)
+    if grid0_stamp_text is not None:
+        _write_if_changed_text(stamp_path, grid0_stamp_text)
+    else:
+        stamp_path.unlink(missing_ok=True)
+    if mods_stamp:
+        _write_if_changed_text(mods_stamp_path, mods_stamp + "\n")
+    else:
+        mods_stamp_path.unlink(missing_ok=True)
+    _write_if_changed_text(out / "layout.json", json.dumps(layout, indent=1))
 
 
 if __name__ == "__main__":

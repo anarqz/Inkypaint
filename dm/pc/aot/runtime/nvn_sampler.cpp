@@ -102,8 +102,20 @@ template<typename Object> void register_sampler(Ctx *context) {
     const auto descriptors = pools.find(address);
     if (descriptors == pools.end() || index >= pool.count)
         throw std::runtime_error("NVN sampler descriptor index is outside its initialized pool");
-    descriptors->second.insert_or_assign(index, get_state<Object>(context, context->x[2]));
-    state.sampler_pool_gen.fetch_add(1, std::memory_order_release);
+    const auto next_state = get_state<Object>(context, context->x[2]);
+    if (const auto existing = descriptors->second.find(index);
+        existing != descriptors->second.end() &&
+        std::memcmp(&existing->second, &next_state, sizeof next_state) == 0) {
+        return;
+    }
+    descriptors->second.insert_or_assign(index, next_state);
+    if (state.dirty_sampler_slots.size() < 2048) {
+        state.dirty_sampler_slots.push_back({address, index});
+    } else {
+        state.dirty_sampler_slots.clear();
+        ++state.sampler_pool_reset_gen;
+    }
+    state.sampler_pool_dirty_gen = state.sampler_pool_gen.fetch_add(1, std::memory_order_release) + 1;
 }
 
 void set_debug_label(Ctx *) {

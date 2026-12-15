@@ -66,4 +66,6 @@ void call_original(Ctx *ctx, uint64_t target);
 
 namespace pc_aot {
 void notify_guest_fiber_waiters();
+// The NVN entry points the faulting thread called, oldest first (at most cap).
+size_t last_nvn_calls(uint64_t *out, size_t cap);
 }

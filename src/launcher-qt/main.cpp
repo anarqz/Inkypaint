@@ -4,10 +4,15 @@
 #include "launchersettings.h"
 #include "presencemodel.h"
 #include "shortcutsmodel.h"
+#include "translator.h"
 #include "updater.h"
 #include <QCommandLineParser>
+#include <QDir>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QLibraryInfo>
+#include <QLocale>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -61,6 +66,27 @@ int main(int argc, char** argv) {
     migrateLauncherSettings();
 
     AppModel model;
+    LauncherTranslator translator;
+    QTranslator qtBase, qtQuick;
+    auto loadLanguage = [&] {
+        const QLocale locale(model.language());
+        QLocale::setDefault(locale);
+        for (QTranslator* installed : {static_cast<QTranslator*>(&translator), &qtBase, &qtQuick})
+            QCoreApplication::removeTranslator(installed);
+        if (model.language() != "en") {
+            const auto loadQt = [&](QTranslator& qt, const QString& prefix) {
+                if (qt.load(locale, prefix, "_", QLibraryInfo::path(QLibraryInfo::TranslationsPath)) ||
+                    qt.load(locale, prefix, "_", QDir(QCoreApplication::applicationDirPath()).filePath("../translations")))
+                    QCoreApplication::installTranslator(&qt);
+            };
+            loadQt(qtBase, "qtbase");
+            loadQt(qtQuick, "qtdeclarative");
+        }
+        if (translator.loadCatalog(model.language()) && !translator.isEmpty())
+            QCoreApplication::installTranslator(&translator);
+        model.notifyLanguageChanged();
+    };
+    loadLanguage();
     PresenceModel presence(&model);
     ShortcutsModel shortcuts(&model);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &presence, [&presence] { presence.shutdown(); });
@@ -69,9 +95,22 @@ int main(int argc, char** argv) {
     QTimer::singleShot(1500, &updater, [&updater] { updater.check(); });
 
     QQmlApplicationEngine engine;
+    QString displayFont;
+    const auto fontPath = QCoreApplication::applicationDirPath() + QStringLiteral("/project-paintball.ttf");
+    if (const int fontId = QFontDatabase::addApplicationFont(fontPath); fontId >= 0)
+        displayFont = QFontDatabase::applicationFontFamilies(fontId).value(0);
+    engine.rootContext()->setContextProperty("paintballFamily", displayFont);
     engine.rootContext()->setContextProperty("app", &model);
     engine.rootContext()->setContextProperty("updater", &updater);
     engine.rootContext()->setContextProperty("shortcuts", &shortcuts);
+    QObject::connect(&model, &AppModel::languageChanged, &engine, [&] {
+        loadLanguage();
+        shortcuts.refreshAccounts();
+        updater.notifyLanguageChanged();
+        engine.setUiLanguage(model.language());
+        engine.retranslate();
+    });
+    engine.setUiLanguage(model.language());
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(1); },
                      Qt::QueuedConnection);
     engine.loadFromModule("Inkypaint", "Main");

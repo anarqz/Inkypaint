@@ -10,7 +10,7 @@ and <gen dir>/<module>_stats.json (coverage and the most common unsupported enco
 import argparse
 import array
 import collections
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 import json
 import mmap
 import os
@@ -382,6 +382,9 @@ def lift_function(mod, start, size, with_asm, stats, entries=None):
     end = start + size
     insns = []
     unsupported = []
+    labels = set(entries or ())
+    callees = set()
+    ijumps = []
     for pc in range(start, end, 4):
         w = mod.word(pc)
         try:
@@ -391,10 +394,6 @@ def lift_function(mod, start, size, with_asm, stats, entries=None):
             unsupported.append(str(e))
         insns.append((pc, w, ins))
 
-    labels = set(entries or ())
-    callees = set()
-    ijumps = []
-    for i, (pc, w, ins) in enumerate(insns):
         if ins is None:
             continue
         if ins.kind in ("b", "bcond") and start <= ins.target < end:
@@ -402,7 +401,7 @@ def lift_function(mod, start, size, with_asm, stats, entries=None):
         elif ins.kind in ("b", "bcond", "call"):
             callees.add(ins.target)
         elif ins.kind == "ijump" and ins.info.get("rn") is not None:
-            ijumps.append(i)
+            ijumps.append(len(insns) - 1)
 
     # Resolve switch tables to a fixpoint: an exactly resolved table adds CFG edges that can
     # make the table register of a nested switch (reached only through those edges) resolvable.
@@ -435,7 +434,6 @@ def lift_function(mod, start, size, with_asm, stats, entries=None):
         labels.update(targets)
 
     # One unit per instruction: its label, its line and the instructions it may continue at (for --regcache)
-    index = {pc: i for i, (pc, w, ins) in enumerate(insns)}
     units = []
     for i, (pc, w, ins) in enumerate(insns):
         unit = {"label": f"L_{pc:x}:" if pc in labels else None, "text": None, "succ": []}
@@ -475,13 +473,15 @@ def lift_function(mod, start, size, with_asm, stats, entries=None):
         elif k == "ret":
             lines.append("return;")
         unit["text"] = "    " + " ".join(lines) + comment if lines else f"   {comment}" if comment else None
+        if not REGCACHE:
+            continue
         internal = start <= getattr(ins, "target", -1) < end
         if k == "b":
-            unit["succ"] = [index[ins.target]] if internal else []
+            unit["succ"] = [(ins.target - start) // 4] if internal else []
         elif k == "bcond":
-            unit["succ"] = ([index[ins.target]] if internal else []) + [i + 1]
+            unit["succ"] = ([(ins.target - start) // 4] if internal else []) + [i + 1]
         elif k == "ijump":
-            unit["succ"] = sorted({index[t] for t in jt[pc]}) if pc in jt else []
+            unit["succ"] = sorted({(t - start) // 4 for t in jt[pc]}) if pc in jt else []
         elif k not in ("ret", "trap"):
             unit["succ"] = [i + 1]
 
@@ -492,11 +492,11 @@ def lift_function(mod, start, size, with_asm, stats, entries=None):
             units.append({"label": None, "text": f"    {call}  // falls through into the next function", "succ": []})
         else:
             units.append({"label": None, "text": f"    guest_trap(c, {a64.guest_addr(end)}, 0xFFFE);  // fell off the end", "succ": []})
-    for u in units:   # (an instruction at the end continues at the line past it, if any)
-        u["succ"] = [j for j in u["succ"] if j < len(units)]
     decls = []
     if REGCACHE:
-        decls = regcache(units, [index[e] for e in entries] if entries else [0])
+        if units and len(units) in units[-1]["succ"]:
+            units[-1]["succ"].remove(len(units))
+        decls = regcache(units, [(e - start) // 4 for e in entries] if entries else [0])
     body = []
     for u in units:
         if u["label"]:
@@ -825,6 +825,27 @@ def main():
         mod.base + symbol["value"] for symbol in mod.info.get("symbols", [])
         if symbol["defined"] and symbol["name"] in HOST_BOOT_OVERRIDES
     }
+    # Force indirect dispatch for runtime-hookable Splatoon 3 camera & UI functions
+    # (build-ID + 4-word prologue verified so unrelated builds stay untouched).
+    mod_id = (mod.info.get("module_id") or "").lower()
+    if a.module == "main":
+        hook_sites = []
+        if mod_id.startswith("90550d9101b015325e1a1c2d4195adb4"):  # Splatoon 3 12.0.1
+            hook_sites = [
+                (0x28f5520, (0xd104c3ff, 0x6d093bef, 0x6d0a33ed, 0x6d0b2beb)),  # PlayerCamera update
+                (0x28faf64, (0xd101c3ff, 0xa9047bfd, 0xa90557f6, 0xa9064ff4)),  # PlayerCamera compose
+                (0x0aa5b90, (0x39416008, 0x52801029, 0x6a28013f, 0x540005c1)),  # nn::ui2d::Pane::Draw
+            ]
+        elif mod_id.startswith("28c4287aee36f7499da60f3e68b54c70"):  # Splatoon 3 11.3.0
+            hook_sites = [
+                (0x28f4e20, (0xd104c3ff, 0x6d093bef, 0x6d0a33ed, 0x6d0b2beb)),
+                (0x28fa864, (0xd101c3ff, 0xa9047bfd, 0xa90557f6, 0xa9064ff4)),
+                (0x0aa5880, (0x39416008, 0x52801029, 0x6a28013f, 0x540005c1)),
+            ]
+        for off, pro in hook_sites:
+            addr = mod.base + off
+            if addr in mod.direct_starts and all(mod.word(addr + 4 * k) == pro[k] for k in range(4)):
+                overrides.add(addr)
     # A call still writes LR before arriving at RET x30. A direct call can
     # omit the host call, while the indirect table uses one shared function.
     return_candidates = mod.funcs if a.include_leaf_returns else funcs
@@ -895,11 +916,12 @@ def main():
     work_items = []
     for f in funcs:
         start = mod.base + f["addr"]
-        is_hot = f["addr"] in hot or any(m["addr"] in hot for m in region_members.get(f.get("region"), []))
+        is_hot = f["addr"] in hot
         if "region" in f:
             if f["region"] != f["addr"]:
                 continue  # lifted together with the region's first entry
             members = region_members[f["region"]]
+            is_hot = bool(hot) and any(m["addr"] in hot for m in members)
             entries = sorted({mod.base + addr for m in members for addr in (m["addr"], *m.get("extra_entries", ()))})
             clean_addrs = tuple(m["addr"] for m in members)
             work_items.append((start, sum(m["size"] for m in members), entries, clean_addrs, is_hot))
@@ -938,28 +960,29 @@ def main():
         )
         done_items = 0
         next_report = 20000
-        ready = {}
-        next_batch = 0
         with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init, initargs=initargs) as pool:
-            futs = {pool.submit(_lift_batch, b): bi for bi, b in enumerate(batches)}
-            for fut in as_completed(futs):
-                bi = futs[fut]
-                batch_res, local_stats = fut.result()
-                ready[bi] = (batch_res, local_stats)
+            # Emit in address order and release each batch's generated C++ immediately.
+            # Retaining completed futures until the last batch kept an entire module in RAM.
+            remaining = iter(batches)
+            pending = collections.deque()
+            for _ in range(min(len(batches), 2 * workers)):
+                pending.append(pool.submit(_lift_batch, next(remaining)))
+            while pending:
+                batch_res, local_stats = pending.popleft().result()
+                batch = next(remaining, None)
+                if batch is not None:
+                    pending.append(pool.submit(_lift_batch, batch))
+                for k in ("functions", "instructions", "functions_with_unsupported",
+                          "jump_tables", "jump_tables_superset", "indirect_tail_calls"):
+                    stats[k] += local_stats[k]
+                stats["blocked_by"].update(local_stats["blocked_by"])
+                stats["unsupported_insns"].update(local_stats["unsupported_insns"])
+                for item in batch_res:
+                    emit_item(*item)
                 done_items += len(batch_res)
                 while done_items >= next_report and next_report < total_items:
                     print(f"  {done_items:,}/{total_items:,}", flush=True)
                     next_report += 20000
-                while next_batch in ready:
-                    b_res, b_stats = ready.pop(next_batch)
-                    for k in ("functions", "instructions", "functions_with_unsupported",
-                              "jump_tables", "jump_tables_superset", "indirect_tail_calls"):
-                        stats[k] += b_stats[k]
-                    stats["blocked_by"].update(b_stats["blocked_by"])
-                    stats["unsupported_insns"].update(b_stats["unsupported_insns"])
-                    for item in b_res:
-                        emit_item(*item)
-                    next_batch += 1
     else:
         direct_starts = mod.direct_starts
         for idx, (start, size, entries, clean_addrs, is_hot) in enumerate(work_items):

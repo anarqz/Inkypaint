@@ -3,9 +3,12 @@
 #pragma once
 #include "game.h"
 #include "gamesettings.h"
+#include "modsmodel.h"
 #include "onlinemodel.h"
 #include "preparer.h"
+#include "scarlet_migration.h"
 #include <QDateTime>
+#include <QColor>
 #include <QElapsedTimer>
 #include <QObject>
 #include <QProcess>
@@ -26,6 +29,11 @@ class AppModel : public QObject {
     Q_PROPERTY(QString spaceLine READ spaceLine NOTIFY changed)
     Q_PROPERTY(bool hideWhilePlaying READ hideWhilePlaying WRITE setHideWhilePlaying NOTIFY changed)
     Q_PROPERTY(bool discordPresence READ discordPresence WRITE setDiscordPresence NOTIFY changed)
+    Q_PROPERTY(bool customLanguages READ customLanguages WRITE setCustomLanguages NOTIFY languageSettingsChanged)
+    Q_PROPERTY(QVariantMap appearanceColors READ appearanceColors NOTIFY appearanceChanged)
+    Q_PROPERTY(QString launcherLanguage READ launcherLanguage WRITE setLauncherLanguage NOTIFY languageSettingsChanged)
+    Q_PROPERTY(QString language READ language NOTIFY languageChanged)
+    Q_PROPERTY(QVariantList launcherLanguages READ launcherLanguages CONSTANT)
     Q_PROPERTY(QUrl logo READ logo NOTIFY changed)
     Q_PROPERTY(QString version READ version CONSTANT)
     Q_PROPERTY(QString gameName READ gameName NOTIFY changed)
@@ -38,9 +46,15 @@ class AppModel : public QObject {
     Q_PROPERTY(Preparer* preparer READ preparer CONSTANT)
     Q_PROPERTY(GameSources* sources READ sources CONSTANT)
     Q_PROPERTY(OnlineModel* online READ online CONSTANT)
+    Q_PROPERTY(ModsModel* mods READ mods CONSTANT)
     Q_PROPERTY(QString setupStep READ setupStep NOTIFY changed)
     Q_PROPERTY(QString recompileAsk READ recompileAsk NOTIFY changed)
     Q_PROPERTY(bool patchesNeedRecompile READ patchesNeedRecompile NOTIFY changed)
+    Q_PROPERTY(bool scarletMigrationPrompt READ scarletMigrationPrompt NOTIFY scarletMigrationChanged)
+    Q_PROPERTY(QString scarletMigrationSource READ scarletMigrationSource NOTIFY scarletMigrationChanged)
+    Q_PROPERTY(QString scarletMigrationTarget READ scarletMigrationTarget NOTIFY scarletMigrationChanged)
+    Q_PROPERTY(QString scarletMigrationSummary READ scarletMigrationSummary NOTIFY scarletMigrationChanged)
+    Q_PROPERTY(QString scarletMigrationError READ scarletMigrationError NOTIFY scarletMigrationChanged)
 public:
     explicit AppModel(QObject* parent = nullptr);
     QString pane() const { return pane_; }
@@ -51,8 +65,8 @@ public:
     bool playing() const { return game_ != nullptr; }
     bool launching() const { return launching_; }
     QString statusLine() const;
-    QString lastExit() const { return lastExit_; }
-    QString saveNote() const { return saveNote_; }
+    QString lastExit() const { return lastExit_.text(); }
+    QString saveNote() const { return saveNote_.text(); }
     QString dataFolder() const { return cachedDataFolder_; }
     QString launchDataFolder() const { return cachedWorkDir_; }
     QString spaceLine() const { return cachedSpaceLine_; }
@@ -60,6 +74,17 @@ public:
     void setHideWhilePlaying(bool on);
     bool discordPresence() const { return discord_; }
     void setDiscordPresence(bool on);
+    bool customLanguages() const { return customLanguages_; }
+    void setCustomLanguages(bool on);
+    QVariantMap appearanceColors() const { return appearanceColors_; }
+    Q_INVOKABLE void setAppearanceColor(const QString& name, QColor color);
+    Q_INVOKABLE void resetAppearance();
+    QString launcherLanguage() const { return launcherLanguage_; }
+    void setLauncherLanguage(const QString& code);
+    void notifyLanguageChanged();
+    QString language() const { return language_; }
+    static QVariantList launcherLanguages();
+    static QString catalogFor(const QString& iniLanguage);
     qint64 gamePid() const { return game_ ? game_->processId() : 0; }
     QDateTime gameStarted() const { return started_; }
     bool gameOnline() const { return gameOnline_; }
@@ -68,7 +93,7 @@ public:
     int gameIndex() const { return 0; }
     bool raiders() const { return false; }
     bool toolchainReady() const { return cachedToolchainReady_; }
-    QString toolchainStatus() const { return cachedToolchainStatus_; }
+    QString toolchainStatus() const { return cachedToolchainStatus_.text(); }
     static QString version();
     QString gameName() const { return paths_.name(); }
     QString gameVersion() const { return paths_.version(); }
@@ -76,6 +101,7 @@ public:
     Preparer* preparer() { return &preparer_; }
     GameSources* sources() { return &sources_; }
     OnlineModel* online() { return &online_; }
+    ModsModel* mods() { return &mods_; }
     QString setupStep() const { return setupStep_; }
     QString recompileAsk() const { return recompileAsk_; }
 
@@ -101,14 +127,25 @@ public:
     Q_INVOKABLE void uploadSupportLogs();
     Q_INVOKABLE void updatePatches() { online_.patches()->update(paths_); }
     Q_INVOKABLE bool patchesNeedRecompile() const { return cachedPatchesNeedRecompile_; }
+    bool scarletMigrationPrompt() const { return scarletMigrationPrompt_; }
+    QString scarletMigrationSource() const { return displayPath(scarletCandidate_.sourceRoot); }
+    QString scarletMigrationTarget() const { return displayPath(scarletCandidate_.targetDataDir); }
+    QString scarletMigrationSummary() const { return scarletCandidate_.summary(); }
+    QString scarletMigrationError() const { return scarletMigrationError_; }
+    Q_INVOKABLE void acceptScarletMigration();
+    Q_INVOKABLE void dismissScarletMigration();
 
 signals:
     void paneChanged();
     void changed();
+    void scarletMigrationChanged();
     void minimizeRequested();
     void restoreRequested();
     void quitRequested();
     void directLaunchFinished(int status);
+    void languageChanged();
+    void languageSettingsChanged();
+    void appearanceChanged();
 
 private:
     bool refreshCachedState(bool includeSpace = false);
@@ -116,6 +153,7 @@ private:
     void ended(int status, QProcess::ExitStatus how);
     void setSetupStep(const QString& step);
     void startPrepare();
+    void updateLanguage();
 
     QString pane_ = "play";
     QString setupStep_ = "idle";
@@ -126,7 +164,7 @@ private:
     QString cachedWorkDir_;
     QString cachedDataFolder_;
     QString cachedSpaceLine_;
-    QString cachedToolchainStatus_;
+    UiMessage cachedToolchainStatus_;
     QUrl cachedLogo_;
     QDateTime cachedLastPlayed_;
     bool cachedPrepared_ = false;
@@ -138,15 +176,22 @@ private:
     Preparer preparer_;
     GameSources sources_;
     OnlineModel online_;
+    ModsModel mods_;
     QProcess* game_ = nullptr;
     QDateTime started_;
     QString launchLog_;
-    QString lastExit_;
-    QString saveNote_;
+    UiMessage lastExit_, saveNote_;
     bool hide_ = true;
     bool direct_ = false;
     bool discord_ = true;
+    bool customLanguages_ = false;
+    QVariantMap appearanceColors_;
+    QString launcherLanguage_ = QStringLiteral("en");
+    QString language_ = QStringLiteral("en");
     bool gameOnline_ = false;
     bool launching_ = false;
     bool stopping_ = false;
+    ScarletMigrationCandidate scarletCandidate_;
+    bool scarletMigrationPrompt_ = false;
+    QString scarletMigrationError_;
 };

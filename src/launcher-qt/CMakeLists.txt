@@ -14,17 +14,22 @@ qt_add_executable(inkypaint WIN32
     launchersettings.cpp launchersettings.h
     game.cpp game.h
     inifile.cpp inifile.h
+    keynames.cpp keynames.h
     gamesettings.cpp gamesettings.h
     preparer.cpp preparer.h
     grid0.cpp grid0.h
-    grid0patches.cpp grid0patches.h
+    grid0patches.cpp grid0patches.h ed25519.cpp ed25519.h
+    modfiles.cpp modfiles.h
+    modsmodel.cpp modsmodel.h
     onlinemodel.cpp onlinemodel.h
     appmodel.cpp appmodel.h
     discordipc.h discordpresence.cpp discordpresence.h
     presencescene.cpp presencescene.h
     presencemodel.cpp presencemodel.h
     updater.cpp updater.h
-    shortcutsmodel.cpp shortcutsmodel.h)
+    shortcutsmodel.cpp shortcutsmodel.h
+    scarlet_migration.cpp scarlet_migration.h
+    translator.cpp translator.h)
 
 add_library(inkypaint-shortcuts STATIC ../launcher/Shortcuts/shortcuts.cpp)
 target_include_directories(inkypaint-shortcuts PUBLIC ../launcher/Shortcuts/include)
@@ -36,7 +41,7 @@ endif()
 set(INKYPAINT_DISCORD_APP_ID "1566012059571982356" CACHE STRING "Discord application ID")
 set(INKYPAINT_DISCORD_APP_ID_RAIDERS "" CACHE STRING "Discord Raiders application ID")
 unset(INKYPAINT_VERSION CACHE)
-set(INKYPAINT_VERSION "0.4.0-nxnative")
+set(INKYPAINT_VERSION "0.4.0")
 target_compile_definitions(inkypaint PRIVATE
     INKYPAINT_DISCORD_APP_ID="${INKYPAINT_DISCORD_APP_ID}"
     INKYPAINT_DISCORD_APP_ID_RAIDERS="${INKYPAINT_DISCORD_APP_ID_RAIDERS}"
@@ -54,16 +59,25 @@ qt_add_qml_module(inkypaint
     VERSION 1.0
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/qml/Inkypaint"
     QML_FILES
-        qml/Main.qml qml/Theme.qml qml/PageScroll.qml qml/Hero.qml qml/PlayPage.qml qml/FilesPage.qml
-        qml/SettingsPage.qml qml/OnlinePage.qml qml/SplatMark.qml qml/GlassCard.qml qml/InkButton.qml
+        qml/Main.qml qml/Theme.qml qml/PageScroll.qml qml/SmoothWheel.qml qml/Hero.qml qml/PlayPage.qml
+        qml/FilesPage.qml qml/RecompileLog.qml
+        qml/SettingsPage.qml qml/ControlsPage.qml qml/KeyboardMouseMap.qml qml/OnlinePage.qml qml/ModsPage.qml qml/SplatMark.qml qml/HudCard.qml qml/InkButton.qml
         qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/InkSlider.qml
         qml/StepBadge.qml qml/Banner.qml qml/Avatar.qml qml/InkBackdrop.qml qml/FileRow.qml
-        qml/PlayerRow.qml qml/SignInCard.qml)
+        qml/PlayerRow.qml qml/SignInCard.qml qml/PixelIcon.qml qml/HudPlate.qml)
 
 set(dist "${CMAKE_CURRENT_SOURCE_DIR}/../../dist/launcher")
 set_source_files_properties("${dist}/AppIcon-1024.png" PROPERTIES QT_RESOURCE_ALIAS AppIcon.png)
 qt_add_resources(inkypaint assets PREFIX /inkypaint/assets BASE "${dist}"
-    FILES "${dist}/splat-burst.png" "${dist}/splat-drip.png" "${dist}/splat-streak.png" "${dist}/AppIcon-1024.png")
+    FILES "${dist}/splat-burst.png" "${dist}/splat-drip.png" "${dist}/splat-streak.png" "${dist}/AppIcon-1024.png"
+          "${dist}/splatoon3-fan-logo.png"
+          "${dist}/pixel-icons/play.png" "${dist}/pixel-icons/online.png"
+          "${dist}/pixel-icons/settings.png" "${dist}/pixel-icons/files.png")
+
+file(GLOB launcher_catalogs CONFIGURE_DEPENDS "${dist}/i18n/*.json")
+if(launcher_catalogs)
+    qt_add_resources(inkypaint i18n PREFIX /inkypaint/i18n BASE "${dist}/i18n" FILES ${launcher_catalogs})
+endif()
 
 target_link_libraries(inkypaint PRIVATE Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2)
 if(WIN32)
@@ -77,12 +91,17 @@ install(TARGETS inkypaint RUNTIME DESTINATION .)
 include(CTest)
 if(BUILD_TESTING)
     add_executable(inkypaint-launcher-test tests/launcher_nxnative_test.cpp
-        game.cpp game.h inifile.cpp inifile.h gamesettings.cpp gamesettings.h
-        grid0.cpp grid0.h grid0patches.cpp grid0patches.h)
+        game.cpp game.h inifile.cpp inifile.h keynames.cpp keynames.h gamesettings.cpp gamesettings.h
+        grid0.cpp grid0.h grid0patches.cpp grid0patches.h ed25519.cpp ed25519.h modfiles.cpp modfiles.h preparer.cpp preparer.h
+        scarlet_migration.cpp scarlet_migration.h
+        translator.cpp translator.h)
     target_include_directories(inkypaint-launcher-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(inkypaint-launcher-test PRIVATE Qt6::Gui Qt6::Network inkypaint-shortcuts)
     if(WIN32)
         target_link_libraries(inkypaint-launcher-test PRIVATE crypt32)
+    endif()
+    if(launcher_catalogs)
+        qt_add_resources(inkypaint-launcher-test test_i18n PREFIX /inkypaint/i18n BASE "${dist}/i18n" FILES ${launcher_catalogs})
     endif()
     add_test(NAME launcher_nxnative COMMAND inkypaint-launcher-test)
 endif()

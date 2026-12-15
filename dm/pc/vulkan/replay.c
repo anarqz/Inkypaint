@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: MIT
 #include "replay.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 #include "../nvn_state.h"
 
 const char PC_NVN_SKIP_DRAW[] = "skip-draw";
 
 typedef struct {
+    uint64_t vb_addr[16];
+    uint64_t vb_size[16];
     VkBuffer vb_buf[16];
     VkDeviceSize vb_off[16];
+    uint32_t vb_pending_mask;
+    uint32_t vb_bound_mask;
+    uint32_t vb_rebind_mask;
     VkBuffer ib_buf;
     VkDeviceSize ib_off;
     VkIndexType ib_type;
@@ -15,19 +26,68 @@ typedef struct {
 
 static const char *bind_vertices(VkCommandBuffer commands, const pc_nvn_replay_state *state,
                                  replay_bind_shadow *shadow, uint32_t slot, uint64_t address, uint64_t size) {
+    (void)commands;
     if (slot >= state->vertex_bindings || !state->resolve)
         return "Unsupported NVN vertex buffer binding";
     if (!size && !address) return NULL;
     if (!size) return "Unsupported NVN vertex buffer binding";
+    if (slot < 16) {
+        const uint32_t bit = 1u << slot;
+        if ((shadow->vb_bound_mask & bit) && !(shadow->vb_pending_mask & bit) &&
+            shadow->vb_addr[slot] == address && shadow->vb_size[slot] == size)
+            return NULL;
+        shadow->vb_addr[slot] = address;
+        shadow->vb_size[slot] = size;
+        shadow->vb_pending_mask |= bit;
+        shadow->vb_bound_mask |= bit;
+        return NULL;
+    }
     pc_nvn_buffer resolved = {0};
     state->resolve(state->context, address, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &resolved);
     if (!resolved.buffer || size > resolved.available) return "Unmapped NVN vertex buffer range";
-    if (slot < 16 && shadow->vb_buf[slot] == resolved.buffer && shadow->vb_off[slot] == resolved.offset)
-        return NULL;
     vkCmdBindVertexBuffers(commands, slot, 1, &resolved.buffer, &resolved.offset);
-    if (slot < 16) {
-        shadow->vb_buf[slot] = resolved.buffer;
-        shadow->vb_off[slot] = resolved.offset;
+    return NULL;
+}
+
+static inline uint32_t replay_ctz32(uint32_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, v);
+    return (uint32_t)idx;
+#else
+    return (uint32_t)__builtin_ctz(v);
+#endif
+}
+
+static const char *flush_vertices(VkCommandBuffer commands, const pc_nvn_replay_state *state,
+                                  replay_bind_shadow *shadow) {
+    uint32_t dirty = shadow->vb_pending_mask | shadow->vb_rebind_mask;
+    if (!dirty) return NULL;
+    uint32_t emit_mask = shadow->vb_rebind_mask;
+    uint32_t pending = shadow->vb_pending_mask;
+    while (pending) {
+        const uint32_t slot = replay_ctz32(pending);
+        pending &= pending - 1u;
+        pc_nvn_buffer resolved = {0};
+        state->resolve(state->context, shadow->vb_addr[slot], VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &resolved);
+        if (!resolved.buffer || shadow->vb_size[slot] > resolved.available)
+            return "Unmapped NVN vertex buffer range";
+        if (shadow->vb_buf[slot] != resolved.buffer || shadow->vb_off[slot] != resolved.offset) {
+            shadow->vb_buf[slot] = resolved.buffer;
+            shadow->vb_off[slot] = resolved.offset;
+            emit_mask |= 1u << slot;
+        }
+    }
+    shadow->vb_pending_mask = 0;
+    shadow->vb_rebind_mask = 0;
+    while (emit_mask) {
+        const uint32_t first = replay_ctz32(emit_mask);
+        uint32_t count = 1;
+        while (first + count < 16 && (emit_mask & (1u << (first + count))) && shadow->vb_buf[first + count])
+            ++count;
+        if (shadow->vb_buf[first])
+            vkCmdBindVertexBuffers(commands, first, count, &shadow->vb_buf[first], &shadow->vb_off[first]);
+        emit_mask &= ~(((1u << count) - 1u) << first);
     }
     return NULL;
 }
@@ -51,10 +111,11 @@ static pc_nvn_buffer resolve_indirect(const pc_nvn_replay_state *state, uint64_t
     return buffer;
 }
 
-static const char *record_vertex_state(pc_nvn_vertex_state *vertex, uint32_t op,
+static const char *record_vertex_state(pc_nvn_pipeline_state *pipeline, uint32_t op,
                                        const uint8_t *payload, size_t length) {
     int32_t first, count;
-    if (!vertex || length < 8) return "Missing NVN vertex layout";
+    if (!pipeline || length < 8) return "Missing NVN vertex layout";
+    pc_nvn_vertex_state *vertex = &pipeline->vertex;
     memcpy(&first, payload, sizeof first);
     memcpy(&count, payload + 4, sizeof count);
     const int attributes = op == OP_BIND_VATTR;
@@ -64,17 +125,29 @@ static const char *record_vertex_state(pc_nvn_vertex_state *vertex, uint32_t op,
         length != ((8 + stride * count + 7) & ~(size_t)7))
         return "Invalid NVN vertex layout bounds";
     payload += 8;
+    int changed = 0;
     for (int32_t i = 0; i < count; ++i, payload += stride) {
         if (attributes) {
             va_st entry;
             memcpy(&entry, payload, sizeof entry);
-            vertex->attributes[first + i] = (pc_nvn_vertex_attribute){entry.fmt, entry.stream, entry.offset};
+            pc_nvn_vertex_attribute next = {entry.fmt, entry.stream, entry.offset};
+            pc_nvn_vertex_attribute *dst = &vertex->attributes[first + i];
+            if (dst->format != next.format || dst->stream != next.stream || dst->offset != next.offset) {
+                *dst = next;
+                changed = 1;
+            }
         } else {
             vs_st entry;
             memcpy(&entry, payload, sizeof entry);
-            vertex->streams[first + i] = (pc_nvn_vertex_stream){entry.stride, entry.divisor};
+            pc_nvn_vertex_stream next = {entry.stride, entry.divisor};
+            pc_nvn_vertex_stream *dst = &vertex->streams[first + i];
+            if (dst->stride != next.stride || dst->divisor != next.divisor) {
+                *dst = next;
+                changed = 1;
+            }
         }
     }
+    if (changed) ++pipeline->vertex_gen;
     return NULL;
 }
 
@@ -92,6 +165,8 @@ void pc_nvn_pipeline_defaults(pc_nvn_pipeline_state *pipeline) {
     pipeline->patch_size = 3;
     pipeline->stencil_compare_mask[0] = pipeline->stencil_compare_mask[1] = 0xffu;
     pipeline->stencil_write_mask[0] = pipeline->stencil_write_mask[1] = 0xffu;
+    pipeline->vertex_gen = 1;
+    pipeline->state_gen = 1;
 }
 
 static const char *record_pipeline_state(pc_nvn_pipeline_state *pipeline, const void *payload, size_t length) {
@@ -119,8 +194,32 @@ static const char *record_pipeline_state(pc_nvn_pipeline_state *pipeline, const 
     }
     if (length != ((prefix + bytes + 7) & ~(size_t)7) && length != ((sizeof bind + 7) & ~(size_t)7))
         return "Invalid NVN pipeline state length";
-    memcpy(destination, bind.bytes, bytes);
+    if (memcmp(destination, bind.bytes, bytes) != 0) {
+        memcpy(destination, bind.bytes, bytes);
+        ++pipeline->state_gen;
+    }
     return NULL;
+}
+
+static uint64_t emit_clock_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER counter, frequency;
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    const uint64_t ticks = (uint64_t)counter.QuadPart;
+    const uint64_t hz = (uint64_t)frequency.QuadPart;
+    return ticks / hz * 1000000000ull + ticks % hz * 1000000000ull / hz;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static void emit_account(const pc_nvn_replay_state *state, uint64_t t0) {
+    if (!state->draw_emit_ns) return;
+    *state->draw_emit_ns += emit_clock_ns() - t0;
+    if (state->draw_emit_count) ++*state->draw_emit_count;
 }
 
 static const char *prepare_draw(VkCommandBuffer commands, const pc_nvn_replay_state *state,
@@ -140,10 +239,7 @@ static VkCommandBuffer maybe_split_cmd(VkCommandBuffer commands, const pc_nvn_re
     VkCommandBuffer next = state->maybe_split(state->context, commands, &rebind);
     if (rebind && next) {
         commands = next;
-        for (uint32_t i = 0; i < 16; ++i) {
-            if (shadow->vb_buf[i])
-                vkCmdBindVertexBuffers(commands, i, 1, &shadow->vb_buf[i], &shadow->vb_off[i]);
-        }
+        shadow->vb_rebind_mask = shadow->vb_bound_mask;
         if (shadow->ib_valid && shadow->ib_buf)
             vkCmdBindIndexBuffer(commands, shadow->ib_buf, shadow->ib_off, shadow->ib_type);
     }
@@ -162,6 +258,9 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
         if (header.size < sizeof header || header.size > size || header.size % 8)
             return "Invalid NVN record size";
 
+        // Name the record before it is replayed: the crash breadcrumb reads these, and the engine's
+        // recorder profile attributes its own time by opcode from the same hook.
+        if (state->trace_op) state->trace_op(state->context, header.op, header.size);
         const uint8_t *payload = bytes + sizeof header;
         size_t length = header.size - sizeof header;
         switch (header.op) {
@@ -252,7 +351,13 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_depth_clamp dc;
             if (length < sizeof dc) return "Invalid NVN depth clamp record";
             memcpy(&dc, payload, sizeof dc);
-            if (state->pipeline) state->pipeline->depth_clamp_enable = dc.on ? 1u : 0u;
+            if (state->pipeline) {
+                const uint32_t next = dc.on ? 1u : 0u;
+                if (state->pipeline->depth_clamp_enable != next) {
+                    state->pipeline->depth_clamp_enable = next;
+                    ++state->pipeline->state_gen;
+                }
+            }
             break;
         }
         case OP_STENCIL: {
@@ -265,20 +370,29 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             if (face) {
                 if (st.which == 0) {
                     if (state->pipeline) {
-                        if (st.face & NVN_FACE_FRONT) state->pipeline->stencil_compare_mask[0] = (uint32_t)st.value_mask;
-                        if (st.face & NVN_FACE_BACK) state->pipeline->stencil_compare_mask[1] = (uint32_t)st.value_mask;
+                        const uint32_t v = (uint32_t)st.value_mask;
+                        int ch = 0;
+                        if ((st.face & NVN_FACE_FRONT) && state->pipeline->stencil_compare_mask[0] != v) { state->pipeline->stencil_compare_mask[0] = v; ch = 1; }
+                        if ((st.face & NVN_FACE_BACK) && state->pipeline->stencil_compare_mask[1] != v) { state->pipeline->stencil_compare_mask[1] = v; ch = 1; }
+                        if (ch) ++state->pipeline->state_gen;
                     }
                     if (commands && !state->prepare_draw) vkCmdSetStencilCompareMask(commands, face, (uint32_t)st.value_mask);
                 } else if (st.which == 1) {
                     if (state->pipeline) {
-                        if (st.face & NVN_FACE_FRONT) state->pipeline->stencil_write_mask[0] = (uint32_t)st.mask;
-                        if (st.face & NVN_FACE_BACK) state->pipeline->stencil_write_mask[1] = (uint32_t)st.mask;
+                        const uint32_t v = (uint32_t)st.mask;
+                        int ch = 0;
+                        if ((st.face & NVN_FACE_FRONT) && state->pipeline->stencil_write_mask[0] != v) { state->pipeline->stencil_write_mask[0] = v; ch = 1; }
+                        if ((st.face & NVN_FACE_BACK) && state->pipeline->stencil_write_mask[1] != v) { state->pipeline->stencil_write_mask[1] = v; ch = 1; }
+                        if (ch) ++state->pipeline->state_gen;
                     }
                     if (commands && !state->prepare_draw) vkCmdSetStencilWriteMask(commands, face, (uint32_t)st.mask);
                 } else if (st.which == 2) {
                     if (state->pipeline) {
-                        if (st.face & NVN_FACE_FRONT) state->pipeline->stencil_ref[0] = (uint32_t)st.ref;
-                        if (st.face & NVN_FACE_BACK) state->pipeline->stencil_ref[1] = (uint32_t)st.ref;
+                        const uint32_t v = (uint32_t)st.ref;
+                        int ch = 0;
+                        if ((st.face & NVN_FACE_FRONT) && state->pipeline->stencil_ref[0] != v) { state->pipeline->stencil_ref[0] = v; ch = 1; }
+                        if ((st.face & NVN_FACE_BACK) && state->pipeline->stencil_ref[1] != v) { state->pipeline->stencil_ref[1] = v; ch = 1; }
+                        if (ch) ++state->pipeline->state_gen;
                     }
                     if (commands && !state->prepare_draw) vkCmdSetStencilReference(commands, face, (uint32_t)st.ref);
                 }
@@ -292,9 +406,14 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             /* Maxwell's constant depth bias register uses twice the units passed to NVN. */
             const float units = po.units * 2.0f;
             if (state->pipeline) {
-                state->pipeline->depth_bias_factor = po.factor;
-                state->pipeline->depth_bias_units = units;
-                state->pipeline->depth_bias_clamp = po.clamp;
+                if (state->pipeline->depth_bias_factor != po.factor ||
+                    state->pipeline->depth_bias_units != units ||
+                    state->pipeline->depth_bias_clamp != po.clamp) {
+                    state->pipeline->depth_bias_factor = po.factor;
+                    state->pipeline->depth_bias_units = units;
+                    state->pipeline->depth_bias_clamp = po.clamp;
+                    ++state->pipeline->state_gen;
+                }
             }
             if (commands && !state->set_render_targets) vkCmdSetDepthBias(commands, units, po.clamp, po.factor);
             break;
@@ -303,7 +422,10 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_blend_color bc;
             if (length < sizeof bc) return "Invalid NVN blend color record";
             memcpy(&bc, payload, sizeof bc);
-            if (state->pipeline) memcpy(state->pipeline->blend_color, bc.rgba, sizeof bc.rgba);
+            if (state->pipeline && memcmp(state->pipeline->blend_color, bc.rgba, sizeof bc.rgba) != 0) {
+                memcpy(state->pipeline->blend_color, bc.rgba, sizeof bc.rgba);
+                ++state->pipeline->state_gen;
+            }
             if (commands && !state->set_render_targets) vkCmdSetBlendConstants(commands, bc.rgba);
             break;
         }
@@ -311,14 +433,20 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_alpha_ref ar;
             if (length < sizeof ar) return "Invalid NVN alpha ref record";
             memcpy(&ar, payload, sizeof ar);
-            if (state->pipeline) state->pipeline->alpha_ref = ar.ref;
+            if (state->pipeline && state->pipeline->alpha_ref != ar.ref) {
+                state->pipeline->alpha_ref = ar.ref;
+                ++state->pipeline->state_gen;
+            }
             break;
         }
         case OP_LINE_WIDTH: {
             p_line_width lw;
             if (length < sizeof lw) return "Invalid NVN line width record";
             memcpy(&lw, payload, sizeof lw);
-            if (state->pipeline) state->pipeline->line_width = lw.w;
+            if (state->pipeline && state->pipeline->line_width != lw.w) {
+                state->pipeline->line_width = lw.w;
+                ++state->pipeline->state_gen;
+            }
             if (commands && !state->prepare_draw) vkCmdSetLineWidth(commands, lw.w);
             break;
         }
@@ -326,14 +454,20 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_patch_size ps;
             if (length < sizeof ps) return "Invalid NVN patch size record";
             memcpy(&ps, payload, sizeof ps);
-            if (state->pipeline) state->pipeline->patch_size = ps.n;
+            if (state->pipeline && state->pipeline->patch_size != ps.n) {
+                state->pipeline->patch_size = ps.n;
+                ++state->pipeline->state_gen;
+            }
             break;
         }
         case OP_POINT_SIZE: {
             p_point_size point;
             if (length < sizeof point) return "Invalid NVN point size record";
             memcpy(&point, payload, sizeof point);
-            if (state->pipeline) state->pipeline->point_size = point.size;
+            if (state->pipeline && state->pipeline->point_size != point.size) {
+                state->pipeline->point_size = point.size;
+                ++state->pipeline->state_gen;
+            }
             break;
         }
         case OP_PRIM_RESTART: {
@@ -341,8 +475,12 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             if (length < sizeof pr) return "Invalid NVN primitive restart record";
             memcpy(&pr, payload, sizeof pr);
             if (state->pipeline) {
-                state->pipeline->prim_restart_enable = pr.on ? 1u : 0u;
-                state->pipeline->prim_restart_index = pr.index;
+                const uint32_t on = pr.on ? 1u : 0u;
+                if (state->pipeline->prim_restart_enable != on || state->pipeline->prim_restart_index != pr.index) {
+                    state->pipeline->prim_restart_enable = on;
+                    state->pipeline->prim_restart_index = pr.index;
+                    ++state->pipeline->state_gen;
+                }
             }
             break;
         }
@@ -350,7 +488,13 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             p_rast_discard rd;
             if (length < sizeof rd) return "Invalid NVN rasterizer discard record";
             memcpy(&rd, payload, sizeof rd);
-            if (state->pipeline) state->pipeline->rasterizer_discard = rd.on ? 1u : 0u;
+            if (state->pipeline) {
+                const uint32_t on = rd.on ? 1u : 0u;
+                if (state->pipeline->rasterizer_discard != on) {
+                    state->pipeline->rasterizer_discard = on;
+                    ++state->pipeline->state_gen;
+                }
+            }
             break;
         }
         case OP_RENDER_COND: {
@@ -415,7 +559,7 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
         }
         case OP_BIND_VATTR:
         case OP_BIND_VSTREAM: {
-            const char *error = record_vertex_state(state->pipeline ? &state->pipeline->vertex : NULL, header.op, payload, length);
+            const char *error = record_vertex_state(state->pipeline, header.op, payload, length);
             if (error) return error;
             break;
         }
@@ -665,6 +809,8 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             }
             if (state->pipeline && !state->pipeline->render_enable) break;
             commands = maybe_split_cmd(commands, state, &shadow);
+            const char *verr = flush_vertices(commands, state, &shadow);
+            if (verr) return verr;
             const char *error = prepare_draw(commands, state, (uint32_t)draw.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
             if (error) return error;
@@ -690,8 +836,10 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                     vkCmdDrawIndexed(commands, out_cnt, draw.instances ? (uint32_t)draw.instances : 1,
                                      0, 0, (uint32_t)draw.base_instance);
                 } else {
+                    const uint64_t t0 = state->draw_emit_ns ? emit_clock_ns() : 0;
                     vkCmdDraw(commands, (uint32_t)draw.count, draw.instances ? (uint32_t)draw.instances : 1,
                               (uint32_t)draw.first, (uint32_t)draw.base_instance);
+                    if (t0) emit_account(state, t0);
                 }
             }
             break;
@@ -708,6 +856,8 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
             }
             if (state->pipeline && !state->pipeline->render_enable) break;
             commands = maybe_split_cmd(commands, state, &shadow);
+            const char *verr = flush_vertices(commands, state, &shadow);
+            if (verr) return verr;
             const char *error = prepare_draw(commands, state, (uint32_t)draw.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
             if (error) return error;
@@ -768,8 +918,10 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 if (!args.buffer) return "Unmapped or misaligned NVN indexed draw arguments";
                 vkCmdDrawIndexedIndirect(commands, args.buffer, args.offset, 1, sz);
             } else {
+                const uint64_t t0 = state->draw_emit_ns ? emit_clock_ns() : 0;
                 vkCmdDrawIndexed(commands, (uint32_t)draw.count, draw.instances ? (uint32_t)draw.instances : 1,
                                  0, draw.base_vertex, (uint32_t)draw.base_instance);
+                if (t0) emit_account(state, t0);
             }
             break;
         }
@@ -786,6 +938,8 @@ const char *pc_nvn_replay(VkCommandBuffer commands, const void *records, size_t 
                 if (!draw_cnt) break;
             }
             commands = maybe_split_cmd(commands, state, &shadow);
+            const char *verr = flush_vertices(commands, state, &shadow);
+            if (verr) return verr;
             const char *error = prepare_draw(commands, state, (uint32_t)md.prim);
             if (error == PC_NVN_SKIP_DRAW) break;
             if (error) return error;

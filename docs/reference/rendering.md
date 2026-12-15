@@ -27,12 +27,41 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - A sampled depth attachment that the draw leaves unchanged uses a read-only layout with `STORE_OP_NONE` when supported. An ordinary attachment store can write the image even when the draw disables depth and stencil writes. Particle vertex shaders in the Splatoon 3 tutorial sample the active depth image before rasterization, so the depth transition covers vertex shader reads as well as fragment shader reads and depth tests. Drivers without the no-store operation use the existing snapshot for sampled 2D depth attachments.
 - **Found on:** Splatoon 3's Vulkan tutorial uses sampled color and depth attachments during its geometry and effects passes.
 
+### Vulkan descriptor reuse can keep a depth attachment read-only
+
+- **Symptom:** a draw that enables depth or stencil writes can inherit the read-only attachment from an earlier draw.
+- **Cause:** a draw without an attachment texture binding can keep a read-only pass open. The next draw can reuse its descriptors, but their equality says nothing about the new depth and stencil state.
+- **Fix:** require the normal attachment preparation while the pass has read-only depth. It can preserve the pass for another read-only draw or reopen it for writes.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#radv-ink-re-entry-and-decals-current) uses read-only depth in its effects passes.
+
+### Vulkan presentation can block recording on a shared queue
+
+- **Symptom:** recording spends several milliseconds in mid-frame queue submission on a windowed RADV run.
+- **Cause:** recording shares a Vulkan queue handle with the window-present thread. Queue access is externally synchronized, so even split submissions have to wait for a blocking present call on that handle.
+- **Fix:** use a separate presentation queue when the device exposes another queue that supports the surface. Submit the blit on the graphics queue and let presentation wait on the existing image semaphore. When the queues use different families, share swapchain images between those families. A device with one eligible queue keeps the shared path. Use `DM_PC_SHARED_PRESENT_QUEUE=1` for comparison.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#radv-ink-re-entry-and-decals-current) on an RX 5600 XT. The plaza run's median recording time across four reporting windows fell from 21.48 ms to 18.23 ms, while average frame time stayed near 33.3 ms.
+
 ### Unused vertex distances exceed the Vulkan interface limit
 
 - **Symptom:** Vulkan reports `VUID-RuntimeSpirv-maxCombinedClipAndCullDistances-00710` for an NVN vertex shader on a device that supports eight combined distances.
 - **Cause:** the translated per-vertex block declares eight clip distances and one cull distance even when the shader uses neither. Vulkan checks the declared interface sizes.
 - **Fix:** at shader-module creation, remove the unused trailing cull-distance member from the translated block. Preserve all eight clip distances and keep the original interface for modules that declare the cull-distance capability.
 - **Check:** the Windows `vulkan-nvn-engine` test loads a Splatoon 3 shader fixture with the same interface. On the Arc A750, the Vulkan validation error appeared before the fix. The shader produces the expected output with the error gone after trimming.
+
+### A missing fragment input can need a zero W
+
+- **Symptom:** some wall and floor decals are rendered nearly black while the surrounding materials and the decals' opacity are correct.
+- **Cause:** Vulkan leaves an unwritten varying undefined. The host substitutes `(0, 0, 0, 1)`, which the submerged ink gauge relies on for its alpha. Maxwell's `SET_ATTRIBUTE_DEFAULT` allows both zero and unit W. The decal shader reads an unwritten W as a lighting weight. Substituting one suppresses its lighting and leaves only a near-black contribution.
+- **Fix:** the Vulkan game profile can select zero for an unwritten W by the fragment shader's content key and input location. If the previous stage writes the component, the fragment shader still gets that value. The profile entry only covers the observed decal shader because the gauge disappeared when tested with a global zero default.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#radv-ink-re-entry-and-decals-current), where the Hoian vertex shader `ba8949591d40a6ab` leaves location 8 W unwritten and fragment shader `26622d5acdb0c888` reads it. The before/after readback showed intact base color and lightmap samples.
+
+### Vulkan uniform shadows can survive the submission that built them
+
+- **Symptom:** a draw uses the previous submission's uniforms when consecutive submissions update the same buffer range.
+- **Cause:** the cached buffer slice had a submission stamp, but the CPU shadow reassembled only after a pool flush or a different binding. The shadow also kept its cursor into the previous submission's inline update list, which restarts at index zero.
+- **Fix:** refresh the CPU shadow when the submission advances. Refresh on a CPU flush even when the previous staging slice is still available. Within a submission, append inline writes to the shadow as before.
+- **Check:** the Vulkan engine's optional Splatoon 3 blit fixture uses the same uniform range in consecutive submissions, once with a transform that moves the quad out of view and once with the transform restored. Set `DM_PC_TEST_S3_SHADER_DIR` to the prepared shader directory.
+- **Found on:** reviewed while tracing [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#radv-ink-re-entry-and-decals-current).
 
 ### Deferred uniform updates keep Vulkan buffer write order
 
@@ -47,6 +76,19 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** Intel's Windows Vulkan driver (observed on Arc A750 `101.9175`) advertises `graphicsPipelineLibraryFastLinking`, but fast-linked `VK_EXT_graphics_pipeline_library` VS/FS libraries miscompile opaque PBR shader interfaces/uniforms, producing negative HDR RGB values that clamp per channel to zero. In addition, skipping asynchronous draws for square/layered/depth-only targets `>= 480x270` can drop one-shot lighting bakes on a cold pipeline cache.
 - **Fix:** disable `VK_EXT_graphics_pipeline_library` on Intel GPUs (`vendorID == 0x8086`, overridable via `DM_PC_FORCE_PIPELINE_LIBRARIES=1`), relying on monolithic pipelines with EDS1/2/3, `VkPipelineCache`, and async workers. Restrict `can_skip_async` to single-layer widescreen color render targets (`width > height`, `>= 640x360`) so one-shot square/cubemap/depth bakes always complete synchronously on cold caches.
 - **Check:** isolated Splatoon 3 Vulkan tutorial captures through frame 7000 on Intel Arc A750 (including cold-cache default settings) render with zero chromatic blobs or black patches and full scene brightness.
+
+### Shader modules declare NaN and infinity kept
+
+- **Symptom:** on RADV most of the world draws black while the characters, the HUD and the sky are right when the pipelines are monolithic, and turning graphics pipeline libraries on brings the world back but leaves green splotches in parts of the scene and black flickers on distant objects. NVIDIA's driver renders the same modules correctly.
+- **Cause:** Vulkan lets a driver assume a shader never meets NaN or an infinity unless the module declares `SignedZeroInfNanPreserve` (`SPV_KHR_float_controls`). Maxwell programs do meet them: the reciprocal of zero, `LG2` of zero and `0 * Inf` all occur in a game's lighting. The PC shader library already patches NaN and infinity handling into every module (`FMin`/`FMax`/`FClamp` become their non-NaN forms, NaN sources in a fragment shader are guarded, and fragment outputs are sanitized so an HDR target never carries a NaN), but those guards only survive a driver that must keep the values: a driver free to assume there is none folds `x != x` to false and the guards vanish, which one compiler does when it compiles a whole pipeline at once and another when it compiles the stages apart.
+- **Fix:** enable `VK_KHR_shader_float_controls` on drivers that advertise float32 preservation. For shaders using float32, add the SPIR-V capability and extension and issue `OpExecutionMode %entry SignedZeroInfNanPreserve 32`. The width operand limits the mode to float32 even if the module uses other widths. The loader's Linux Vulkan fixture rejected the initial rewrite because it used the opcode for `OpKill` and omitted the width operand. `DM_PC_NO_FLOAT_CONTROLS=1` turns the patch off for a comparison run. [Khronos SPIR-V float-controls specification](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_float_controls.html)
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md), the RX 6600 RADV report. Gameplay confirmation is pending.
+
+### Graphics pipeline libraries need independent interpolation
+
+- **Cause:** `graphicsPipelineLibraryIndependentInterpolationDecoration` says a linked fragment stage may carry its own interpolation decorations. Without it the two linked stages must agree on the decoration of every varying, and the dmsh translator promises none, so a linked pipeline can interpolate a varying with the wrong function. vkd3d-proton keeps the extension off for the same reason.
+- **Fix:** the PC engine takes `VK_EXT_graphics_pipeline_library` only when the device also advertises that property, along with `graphicsPipelineLibraryFastLinking`.
+- **Found on:** ported from the ScarletNX pipeline-parts rule; the Radv RX 6600 report made the check worth keeping.
 
 ### Pitch-linear color targets written back before a Vulkan fence
 
@@ -69,12 +111,111 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** the single-subpass render pass declares a framebuffer-local external dependency from color and depth/stencil stores to attachment loads and writes, including when replay resumes after a command-buffer split.
 - **Found on:** code review of the [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) RADV report. The rendering result still needs confirmation on RADV.
 
+### Dynamic aspect backing exceeds the guest graphics heap budget
+
+- **Symptom:** a docked boot with Dynamic aspect ratio allocates a 3840×1080 display backing and ends at `AbortImpl (LR 0xc7227ac)`, even with a 1280×720 window.
+- **Cause:** the guest heap initializer subtracts each allocation from its configured heap budget and aborts on a negative balance. The widened dynamic texture allocator alone grew from 96 MiB to 192 MiB, above the original 169.5 MiB graphics heap budget.
+- **Fix:** scale both positive budgets in the loaded HeapDef before widening the display buffer. Apply the live crop after the widened buffer initializes. Preserve the original 16:9 framing when the required hooks or budgets are unavailable.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 11.3.0 on Windows. A subsequent run reached the news scene with Dynamic enabled.
+
+### Ultrawide presentation stretches layout draws
+
+- **Symptom:** in the Splatoon 3 news scene, captions stretch along the width of the window and the TV image glitches when resizing to ultrawide.
+- **Cause:** the final blit stretched the frame when the window exceeded the render aspect cap. The guest's orthographic workaround scaled any matching 16:9 projection, including ones used to draw layouts into offscreen textures. The specific TV pass has yet to be captured.
+- **Fix:** use the extracted shader map to fit layout and font draws to a centered 16:9 viewport and map their scissors with them. Limit the adjustment to full-frame targets. Leave guest orthographic projections and shared source matrices intact. Fit the presented crop to the swapchain using its actual aspect.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 11.3.0 on Windows. Viewport calculations and Vulkan fixtures pass. The news scene still needs a visual check.
+
 ### Vulkan allocation pressure during startup
 
 - **Symptom:** the RX 5700 XT tester reported a VRAM spike and driver reset as the Splatoon 3 startup log stopped. The last present preceded any compute dispatch or substantial mirror allocation.
 - **Cause:** the reported reset has no Vulkan result in the log. The allocator review found that an NVN pool created at an existing backing address leaked a second allocation. Mirrors also used a fixed budget derived from heap size, and replay could keep accepting work after a failed submission.
 - **Fix:** shared backing buffers remain live until their last pool owner releases them. Optional mirrors respect current Vulkan heap usage and budget. An image allocation can reclaim only feedback snapshots whose last use has completed. Fatal replay failures reject later submissions and stop queued pipeline compilation.
 - **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) on RX 5700 XT. The new memory diagnostics help identify the source of a repeated spike. [Windows report](../../HANDOFF.md#fedora-build-and-rx-5700-xt-startup-report)
+
+### Vulkan host memory imports and texture transfer ranges
+
+- **Symptom:** a repeat RX 5700 XT driver reset during startup. The last heap sample is well below budget and the log ends without a Vulkan error.
+- **Cause:** the log does not identify the resetting command. Code review found overlapping host pool ranges could be imported twice, which Vulkan does not guarantee to support. Buffer-to-image replay could also read past the end of a guest pool or submit a copy outside the image subresource.
+- **Fix:** check external-buffer import capability for the pool's actual usage. Overlapping imports use the existing mapped buffer fallback and device loss during import reaches the fault handler. Uploads and readbacks share bounds, pitch and alignment validation for the selected mip and layers. A rejected copy reports a replay error before the driver records it.
+- **Found on:** code review after the [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) Windows report. The synthetic test round-trips a padded two-row copy whose last pixel ends at the pool boundary, then checks that truncating the source by four bytes stops replay. AMD gameplay confirmation is pending.
+
+### AMD Windows depth/stencil clear fault
+
+- **Symptom:** `0xc0000005` reading `0x8` inside `amdvlk64.dll` during startup on RX 5700 XT. The Windows crash stack resolves to depth/stencil clear recording on the Vulkan replay thread.
+- **Cause:** the matching Release disassembly puts the caller immediately after `vkCmdClearAttachments` in `cb_clear_ds`. The log identifies the failing API call. The driver-internal cause and any connection to the reported VRAM spike remain open. The render-target setup also let the framebuffer use the first color attachment's extent even if a later attachment view was smaller.
+- **Fix:** use the smallest bound view extent for framebuffers. In AMD Windows safe mode, whole-aspect depth/stencil clears use a depth-only render pass with `VK_ATTACHMENT_LOAD_OP_CLEAR` and the NVN scissor as its render area. Partial stencil masks still use the masked draw. Set `DM_PC_DEPTH_LOAD_CLEAR=1` to exercise the load-op path on other Vulkan drivers or keep it on while bisecting with `DM_PC_AMD_FULL=1`.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md). The Vulkan fixture checks stencil output in and out of the scissor with a smaller depth attachment. A later AMD run faulted at the same driver address during `vkCmdBeginRenderPass` on the load-op path, with OBS's Vulkan layer in the stack. An OBS-disabled comparison is pending. [RX 5700 XT stacks](../../HANDOFF.md#rx-5700-xt-depthstencil-clear-crash)
+
+### AMD Windows clears depth and stencil with a draw
+
+- **Symptom:** the RX 5700 XT still faults at `amdvlk64.dll+0x3852d3` reading `0x8` after both the `vkCmdClearAttachments` path and the load-op pass, at the same driver address, with OBS's Vulkan layer calling the driver.
+- **Cause:** both ways the engine records a whole-aspect depth or stencil clear reach the driver's attachment-clearing recording path, and that path faults. The third way the engine records the same clear, the masked draw that a partial stencil mask takes, records ordinary draw state, and every other command of the same submission uses it without faulting. A later fault, the first run with the float-controls declaration, landed earlier and elsewhere: before the first present, right after the game registered its shader-code pools, at `amdvlk64.dll+0x21c4501` reading `0x0`, called through the Vulkan loader without OBS's layer in the stack, where the first shader module and pipeline are created. That driver is the one Longshot's bitwise NaN workaround targets, so the declaration reached the compiler whose NaN handling is already known to be broken.
+- **Fix:** in AMD Windows safe mode, the whole-aspect depth or stencil clear takes the draw path as well: the clear pipeline writes the depth value and replaces stencil bits under the NVN stencil mask, over the clamped scissor, inside the pass the game opened. A driver whose compiler needs the bitwise NaN tests does not get the float-controls declaration, so its modules stay as the translator wrote them; every other driver keeps `SignedZeroInfNanPreserve`. The load-op pass and `vkCmdClearAttachments` stay for every other driver. `DM_PC_DEPTH_LOAD_CLEAR=1` keeps the load-op pass on AMD Windows and `DM_PC_NO_CLEAR_DRAW=1` restores `vkCmdClearAttachments`, each for a comparison run. The startup log names the decision. The Windows crash handler names the last NVN records the replay reached and the last NVN entry points the faulting thread called, and it resolves each stack frame that falls inside a module's exported functions, which names the Vulkan call the loader dispatched.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md), the RX 5700 XT reports of 2026-11-30 and 2026-12-01 with the handler's own stacks, and the AMD notes of SPR Recomp, whose renderer comes from the same family of recompilers. Gameplay confirmation is pending.
+
+### Scissor larger than the render target
+
+- **Symptom:** a title can leave a full-screen scissor (e.g. `1920x1080`) bound while rendering into a smaller target (e.g. `256x256` or a `48x48` depth target paired with a `64x64` color target).
+- **Cause:** clipping only the scissor to `active_rt_extent_` keeps rasterization strictly inside the framebuffer without distorting projected coordinates. Clamping the viewport itself shrinks and shifts the NDC-to-framebuffer transform, which breaks draws whose viewport is intentionally larger than the smaller attachment (caught by the `64x64` color + `48x48` depth partial stencil clear test in `vulkan_engine_test.cpp`).
+- **Fix:** `apply_viewport_and_scissor` flips lower-left scissors first and then clamps only the scissor rectangle to `active_rt_extent_`, leaving the viewport transform intact.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) on an RX 5600 XT and `vulkan_engine_test.cpp`.
+
+### Rendering to compressed BC mips through block-texel views on AMD Windows
+
+- **Symptom:** on AMD's proprietary Windows driver (`amdvlk64.dll` 26.11.2, RX 5600 XT / RX 5700 XT, `0x1002:0x731f`), Splatoon 3 dies during loading (around submit 88–92) with `VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT` and `VK_ERROR_DEVICE_LOST`. Without per-pass synchronization, the reported fault address lands in the first unmapped virtual-address gap several megabytes past the culprit image (often right after a later `1140x1325` RGBA8 or `120x415` BC3 texture), and `VK_AMD_buffer_marker` breadcrumbs advance past the faulting draw while the page fault propagates.
+- **Cause:** Splatoon 3 GPU-encodes atlas mip chains into compressed BC textures (`VK_FORMAT_BC3_SRGB_BLOCK`, e.g. `1230x1790`, 10 mips, allocated `0x350000` bytes) by binding each mip as an uncompressed `VK_FORMAT_R32G32B32A32_UINT` color attachment via `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`. Isolating each pass with `vkQueueWaitIdle` pinned the exact fault to mip 1 (`154x224` blocks): AMD's proprietary Windows driver miscomputes the color-attachment mip offset for `BLOCK_TEXEL_VIEW_COMPATIBLE` compressed images and writes ~9–12 MiB past the allocation (`base + 0xc5e000` on a `0x350000`-byte image).
+- **Fix:** on AMD's proprietary Windows driver (`amd_staged_block_rt_`, overridable via `DM_PC_STAGED_BLOCK_RT=0/1`), compressed BC images are created without `VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT`, `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`, or `VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT`. When `cb_set_rt` binds a BC mip through a same-block-size integer view (`RG32UI`/`RGBA32UI`), replay routes the render pass into a cached uncompressed integer color attachment of the block dimensions (`ceil(mip_w/4) x ceil(mip_h/4)`), pre-loading existing blocks via a device-local transfer buffer when the target already has data (`load_staged_block_rt`), and copying the rendered blocks back to the target BC mip and layers via `vkCmdCopyImageToBuffer` + `vkCmdCopyBufferToImage` on `end_render_pass` (`publish_staged_block_rt`). Also fixed `gpu_markers_` buffer capacity (`262144` bytes for `65536` markers) and extended `log_fault_bindings` to resolve `feedback_snapshots_`.
+- **Check:** `vulkan_engine_test.cpp` renders into mips 0, 1, and 2 of a non-multiple-of-4 mipmapped `30x46` BC3 texture via `RGBA32UI` color attachments (including a partial-scissor reload pass on mip 1) and verifies every read-back block bit-for-bit; passes 15/15 `ctest` tests with zero `VK_LAYER_KHRONOS_validation` errors on the RX 5600 XT.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md), verified live on AMD Radeon RX 5600 XT (`amdvlk64.dll` 26.11.2) through 1,050+ frames from boot into Splatsville with clean 1920×1080 rendering and zero device losses.
+
+### The validation layer and an elevated loader
+
+- **Symptom:** `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` changes nothing and the loader logs `Layer "VK_LAYER_KHRONOS_validation" was not found`.
+- **Cause:** two things. MSYS2's `vulkan-validation-layers` package installs the DLL but no layer manifest, and the Windows loader does not search the MSYS2 prefix anyway. An elevated process also makes the loader ignore `VK_LAYER_PATH` on purpose, so the only supported route there is the registry.
+- **Fix:** write a manifest with an absolute `library_path` to the DLL, and register its path as a value of `HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers`. `VK_INSTANCE_LAYERS` then enables it. The development machine keeps the manifest in `nxnative-scratch/vklayers` and the registry value that names it; remove that value to unregister.
+- **Found on:** the RX 5600 XT development machine. With the layer loaded the run reports no VUID and stops at the first ink-map target instead of faulting, so the layer is a tool for API misuse only, not for this fault.
+
+### A copy region outside its image
+
+- **Symptom:** the same AMD Windows GPU fault, a write into memory no allocation owns, with no Vulkan error before it.
+- **Cause:** texture-copy replay built `vkCmdCopyImage`, `vkCmdBlitImage`, `vkCmdResolveImage` and the draw-texture blit from the guest's rectangles without clamping them to the mip level they name. A region that reaches past the image is an out-of-bounds GPU write, which NVIDIA's hardware absorbs and AMD's driver performs.
+- **Fix:** `cb_copy_t2t` clamps the source and destination rectangles to their mip extents and drops a copy that becomes empty, the resolve and copy extents are the intersection of the two, and `cb_draw_tex` clamps both sides to the two images and names the rectangles it clamped. A resolve is also only recorded when its source is multisampled, its destination is not, and the extents and formats match; a downsample of a single-sample image becomes a scaled blit, which is what it means.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md), the RX 5600 XT run.
+
+### Vulkan clears through compressed texture views
+
+- **Symptom:** after the AMD depth/stencil change, RX 5700 XT playback advanced to a later submit and hit an invalid GPU write between two reported compressed-texture allocations.
+- **Cause:** the fault address does not identify a resource or command. Review found that texture clear replay used `vkCmdClearColorImage` on compressed storage. Vulkan forbids that command for a compressed image, including when the NVN clear names a compatible integer view.
+- **Fix:** pack a whole-block unsigned integer clear into staging and copy the named blocks to the named mip and slices. Keep edge blocks within the image extent. Reject unsupported compressed clear views and masks before recording an invalid command. `DM_PC_PASSDUMP_SUBMIT` selects a guest submit for pass and draw logs. The device-loss line includes the part number and the last render targets when available.
+- **Found on:** code review after the [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) RX 5700 XT report. A Vulkan fixture reads back the raw BC1 blocks after a whole image clear and an edge-block overwrite. The AMD device-loss repro still needs testing.
+
+### AMD driver workarounds from Longshot
+
+- **Symptom:** Longshot reported black edges on compressed texture arrays, speckles on older Radeon GPUs, black or white shader output, and hangs during concurrent pipeline creation.
+- **Cause:** AMD's Windows driver can drop partial BC blocks in multi-layer uploads and apply dynamic alpha-to-coverage when disabled on Polaris and Vega. AMD's legacy proprietary compiler can miscompile floating-point NaN checks. Concurrent pipeline compilation can hang the proprietary driver.
+- **Fix:** submit separate array-layer regions for BC uploads with partial edge blocks. Set alpha-to-coverage in the pipeline on affected GPUs. Use integer NaN tests for the legacy compiler, including scalar and vector `OpIsNan` in shaders that use only 32-bit floats. Serialize proprietary AMD pipeline creation while keeping async jobs and cache prewarming enabled. Startup logs show the driver and active workarounds. `DM_PC_AMD_FULL=1` disables them for comparison.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) is the port target. See Longshot's [BC copy reproducer](https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/2228), [Polaris report](https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/2821), and [AMD driver policy](https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/1309). The Splatoon 3 AMD boot and rendering repros still need gameplay testing.
+
+### AMD gather rounding at texel edges
+
+- **Symptom:** Longshot reported dashed shadow edges where a texture gather crosses a texel boundary.
+- **Cause:** the gather unit can round a normalized coordinate to a different texel than Maxwell.
+- **Fix:** apply the Longshot and Eden offset of 1/512 texel to X and Y before 2D and 2D-array gathers. Use the base mip dimensions from the sampled image and retain gather operands such as constant offsets and comparison depth. Enable the rewrite on AMD proprietary, AMDVLK, and RADV drivers. `DM_PC_AMD_FULL=1` gives a comparison run.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) uses both gather types. Patched shaders from the game pack passed SPIR-V validation. See [Longshot's AMD policy](https://git.magicbean.dev/MagicBeanDev/Longshot/issues/2601) and [Eden's gather offset](https://github.com/eden-emulator/mirror/blob/master/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp).
+
+### UBO address changes forced identical Vulkan descriptor writes
+
+- **Symptom:** Vulkan replay writes hundreds of descriptor sets per frame even when draws reuse the same set of buffer sizes.
+- **Cause:** the shader ABI's rounded UBO sizes are stored in a staging buffer. Changing a UBO address advanced the binding generation, allocated the same table at a new offset, and made that offset part of a new descriptor cache key.
+- **Fix:** reuse the staging allocation for identical size tables within a fenced render slot. The per-stage binding generation skips rebuilding the table on draws with unchanged bindings. Slot reset releases the lookup together with the staging allocations it references.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) on RADV.
+
+### Radeon attachment feedback and cold-cache draws
+
+- **Symptom:** attachment contents can be stale on AMD's Windows driver. A cold pipeline cache can also lose GPU writes needed by later passes when it skips the first draw that produces them.
+- **Cause:** Radeon can miss attachment synchronization when the producer is specified through a broad stage mask. The async skip heuristic looked at the render target size and shape without considering memory writes from the draw or an active guest query.
+- **Fix:** explicitly name color output and both fragment test stages in the feedback barrier. Draws that write storage, run with rasterization disabled, or contribute to a guest occlusion query wait for their pipeline. Ordinary eligible draws still compile using the async path.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) is the port target. These changes adapt Eden's [Radeon attachment synchronization fix](https://git.eden-emu.dev/eden-emu/eden/pulls/3071) and [cold-cache side-effect handling](https://git.eden-emu.dev/eden-emu/eden/pulls/4639). Gameplay verification is pending.
 
 ### Null textures in diagnostic logs
 
@@ -448,6 +589,20 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** the read mark is the ID's, not its texture's: it stays while the ID holds a texture and is cleared only when the ID is emptied, so the next walk makes a replacement under the read budget. A render target no pass has written stays the dummy all the same (`pool_unwritten_target`), which is what kept transient targets from being made ahead. A texture streamed into an ID no shader has read yet is not covered by this: its first read finds the ID's stand-in ([next entry](#a-streamed-textures-first-read-drew-its-surface-dark-for-one-frame)).
 - **Check:** a replay of a route past the castle town wall, counting single-frame dips of a per-frame luminance grid, each checked by picture: 4-5 flagged per run before (2-4 at the wall's streaming steps), 0 after (PR #2022); `t_pool_chunks` checks which registrations keep the mark, `t_pool_seen_replace` the replacement's pixels in the first table with the walk's room at 0 (a live replacement, one after Finalize, one for an ID whose texture waited for the read budget).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (a player's recording, M4 Pro, macOS 27.0.1).
+
+### A dynamic state named by two pipeline library subsets
+
+- **Symptom:** pipelines built from graphics pipeline libraries can behave differently across drivers, and the validation layer reports a dynamic state that two libraries name.
+- **Cause:** alpha-to-coverage was named in both the fragment-shader and the fragment-output subsets of a linked pipeline. A dynamic state may name one subset, and alpha-to-coverage belongs to the multisample state that the fragment shader subset carries (`VkGraphicsPipelineCreateInfo-flags-06631` names it there).
+- **Fix:** the fragment-output subset no longer names alpha-to-coverage; the monolithic pipeline keeps naming it once.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md), the RX 6600 RADV report.
+
+### A depth or stencil copy that a driver does not blit
+
+- **Symptom:** a scaled or mirrored depth or stencil copy leaves the destination's bytes undefined on a driver that blits no depth or stencil format (RADV blits no `D32_SFLOAT_S8_UINT`), which reads back as a black or wrong depth target.
+- **Cause:** texture-copy replay used `vkCmdBlitImage` for a depth or stencil aspect without checking the format's blit support. A copy of the same size and format already takes `vkCmdCopyImage`, which every depth and stencil format supports.
+- **Fix:** the copy is refused and named once when either the source format lacks `VK_FORMAT_FEATURE_BLIT_SRC_BIT` or the destination lacks `VK_FORMAT_FEATURE_BLIT_DST_BIT`. A driver that blits the format is unaffected.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md), the RX 6600 RADV report. Ported from the ScarletNX surface rule.
 
 ## Render targets, passes and clears
 
@@ -2558,3 +2713,9 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** the present reports the shape of the frame it draws ([the layer's](#a-crop-only-picks-texels-the-picture-has-the-layers-shape)) whenever its width / height changes (`nvn_mtl.m` `present_now` → `front.h` `front_picture_shape`; every graphics API presents there). The iOS front end lays the game's view out in that shape (`DmLayout.h` takes it as a parameter: the overlay, the split, Fill and the TV alike), so a 1.43:1 picture fills a 1.43:1 screen in Fit and touches are normalized on the picture as drawn; the Mac maps the mouse on the picture's own rectangle. A 16:9 game reports 16:9 and keeps its layout, and a size change of the same shape (1280x720 handheld, 1920x1080 docked) is not reported.
 - **Check:** the [Duo harness](../../dm/ios/tests/duo/README.md) tests the taller picture in Fit, in Fill and on a wider screen, and the production root view following a reported shape and returning to 16:9. Not yet run on a device.
 - **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#screen-shape-dm_screen_aspect-current) and [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md#screen-shape-dm_screen_aspect-current) with `DM_SCREEN_ASPECT=1.43`.
+### The first linear texture refresh reuploaded the atlas
+
+- **Symptom:** The first refresh of a CPU-written linear texture such as the 20 MiB font atlas uploads the same data a second time.
+- **Cause:** The initial upload left the dirty-band hashes empty. The first refresh treated every band as changed.
+- **Fix:** Seed the band hashes from the guest bytes captured for the initial upload. On refresh, record the hash of a changed band only after it reaches staging.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#found-on-this-game).

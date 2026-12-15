@@ -7,11 +7,13 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace pc_aot {
 
 struct NvnShaderStageInfo {
     uint32_t stage = 0;         // NVNshaderStage (0=VS,1=FS,2=GS,3=TCS,4=TES,5=CS)
+    uint64_t control_address = 0; // Guest CPU address of the control section
     uint64_t code_address = 0;  // Guest GPU address of shader code area
     uint32_t code_size = 0;
     std::array<uint8_t, 8> key{};
@@ -62,7 +64,7 @@ public:
     // (e.g. font glyph atlases via nvnTextureWriteTexels / nvnTextureFlushTexels).
     virtual void on_texture_write_texels(uint64_t texture_address) { (void)texture_address; }
     // Ensure GPU-rendered texture contents are copied back to guest memory before CPU ReadTexels.
-    virtual void on_texture_read_texels(const NvnTexture &texture) { (void)texture; }
+    virtual void on_texture_read_texels(const NvnTexture &, uint32_t, uint32_t, uint32_t) {}
 
     virtual void on_program_set_shaders(const NvnProgramInfo &program) { (void)program; }
     virtual void on_program_finalize(uint64_t serial) { (void)serial; }
@@ -74,6 +76,8 @@ public:
     virtual void flush_queue(uint64_t queue_addr) { (void)queue_addr; }
     virtual void finish_queue(uint64_t queue_addr) { (void)queue_addr; }
     virtual void poll_host_events() {}
+    // Drain pending OS window/mouse input events on the window thread right before camera sampling.
+    virtual void pump_window_events() {}
 
     // Wait for a previously issued submission fence ticket.
     // Returns an NVNsyncWaitResult value.
@@ -93,6 +97,13 @@ public:
     virtual bool poll_input(NpadLiveState &out) {
         (void)out;
         return false;
+    }
+
+    // An asynchronous backend may take this stream and return a recycled buffer
+    // in its place. The caller keeps ownership of the resulting scratch buffer.
+    virtual uint64_t submit_owned_commands(uint64_t queue_addr, uint32_t origin_mode,
+                                           std::vector<uint8_t> &stream) {
+        return submit_commands(queue_addr, origin_mode, stream);
     }
 };
 

@@ -14,7 +14,7 @@ command -v clang++ cmake ninja python gdb
 Those tools should come from `/clang64/bin`. You'll also need your GPU's Windows driver. Keep the terminal open when building and running so the CLANG64 DLLs stay on `PATH`.
 
 ```sh
-git clone --branch nxnative https://git.doughston.dev/GRID0-net/Inkypaint.git
+git clone --branch nxnative https://git.doughston.dev/LinkSol-Network/Inkypaint.git
 cd Inkypaint
 ```
 
@@ -113,25 +113,47 @@ set logging enabled off
 
 If Windows resets the driver before the breakpoint hits, send the runner's console output and any display driver event at that time. If you get a stack, send `amd-gdb.txt` too, along with the commit from `git rev-parse --short HEAD`, AMD driver version, and where it crashed. The last few `[PC Vulkan] memory` lines are worth keeping in the log.
 
+The RX 5700 XT startup crash hit while the replay thread was recording a depth/stencil clear. The updated AMD Windows runner logs `depth_load_clear=1` at startup. Leave its defaults on for the first run. If you're testing host imports and mirrors with `DM_PC_AMD_FULL=1`, set `DM_PC_DEPTH_LOAD_CLEAR=1` too so both runs use the same clear path.
+
+For a repeat device loss, use the submit number from the `DEVICE LOST` line. In CLANG64, run `export DM_PC_PASSDUMP_SUBMIT=231` before starting the runner to log that submit's render targets, draws and copies. Swap in the new number if the crash moves.
+
+### Isolate the OBS Vulkan hook
+
+If the AMD crash stack includes `graphics-hook64.dll`, close Inkypaint and open PowerShell in the folder with `inkypaint.exe`. Start the same build with OBS Vulkan capture disabled for this launch.
+
+```powershell
+$env:DISABLE_VULKAN_OBS_CAPTURE = '1'
+$env:VK_LOADER_DEBUG = 'layer,warn'
+.\inkypaint.exe
+```
+
+Hit **Play** and send the game log. The loader diagnostics show whether it loaded `VK_LAYER_OBS_HOOK`. Use the same save and settings so we can compare the two runs. [OBS Vulkan layer manifest](https://github.com/obsproject/obs-studio/blob/master/plugins/win-capture/graphics-hook/obs-vulkan64.json)
+
 ## Build the Qt launcher
 
 You can skip this if you're debugging the game runner. If you need the launcher too, use the Qt packages from the same CLANG64 shell.
 
 ```sh
-pacman -S --needed mingw-w64-clang-x86_64-{qt6-base,qt6-declarative,qt6-shadertools,llvm-tools}
+pacman -S --needed mingw-w64-clang-x86_64-{qt6-base,qt6-declarative,qt6-shadertools,qt6-translations,llvm-tools,sdl3,zstd}
 cmake -S src/launcher-qt -B ../launcher-qt-build -G Ninja \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release
 cmake --build ../launcher-qt-build --parallel 6
 ctest --test-dir ../launcher-qt-build --output-on-failure
 ```
 
-To make a standalone launcher folder with its toolchain and game preparation scripts, install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), then run this from the checkout. Set `--dotnet` to your SDK's `dotnet.exe` if you installed it somewhere else.
+To make a standalone launcher folder, install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) on the build machine. Publish the two managed helpers and package them with the Windows runtime, Qt plugins, and the compiler toolchain.
 
 ```sh
+dotnet publish dm/tools/nx_extract/nx_extract.csproj -c Release --self-contained false \
+  -p:PublishAot=false -p:UseAppHost=false -o ../nxnative-scratch/nx-extract
+dotnet publish dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj -c Release --self-contained false \
+  -p:PublishAot=false -p:UseAppHost=false -o ../nxnative-scratch/dmsh-xlate
 python scripts/package_windows_launcher.py \
   --launcher-exe ../launcher-qt-build/inkypaint.exe \
-  --out-dir ../Inkypaint-win64 --clang64 "$(cygpath -am /clang64)" \
+  --out-dir release/Inkypaint-win64 --clang64 "$(cygpath -am /clang64)" \
   --dotnet "C:/Program Files/dotnet/dotnet.exe"
 ```
 
-Open `Inkypaint-win64/inkypaint.exe` from the packaged folder. The packager writes a directory you can zip up for a tester.
+Use a fresh output folder for each release. Pass `--paintball-zip` with the Project Paintball archive to include the display font in the app bundle. On Linux, `--wine` runs the Windows deployment tools from a prepared CLANG64 prefix. Pass `--dotnet` the extracted win-x64 .NET runtime and set `WINEPREFIX` to an isolated prefix.
+
+Zip the entire output folder. Players can extract it and run `inkypaint.exe` with their current Vulkan-capable graphics driver. The archive includes the compiler, Python, and .NET runtime.

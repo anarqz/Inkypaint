@@ -1,0 +1,11 @@
+art A art-A.astc 46
+art B art-B.astc 46
+art L art-L.astc 72
+art MINUS art-MINUS.astc 46
+art PLUS art-PLUS.astc 46
+art R art-R.astc 72
+art X art-X.astc 46
+art Y art-Y.astc 46
+art ZL art-ZL.astc 38
+art ZR art-ZR.astc 38
+buttons pad

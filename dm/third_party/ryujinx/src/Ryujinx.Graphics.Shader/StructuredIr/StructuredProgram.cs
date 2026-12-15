@@ -75,7 +75,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
                 LoopExitCohort.Apply(context.CurrentFunction.MainBlock, callee => callee >= 0 && callee < subgroupFunctions.Length && subgroupFunctions[callee]);
 
-                AstOptimizer.Optimize(context);
+                AstOptimizer.Optimize(context, targetLanguage);
 
                 context.LeaveFunction();
             }

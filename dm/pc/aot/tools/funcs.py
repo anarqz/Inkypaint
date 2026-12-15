@@ -141,28 +141,66 @@ def code_targets(info, img, t0, t1):
         if r["type"] == "RELATIVE" and t0 <= r["addend"] < t1 and not r["addend"] & 3:
             out.add(r["addend"])
     with memoryview(img) as image, image[t0:t1] as text:
+        pages = {}  # reg -> (page_addr, adrp_pc) for interleaved adrp ... add pairs
         for i, (w,) in enumerate(struct.iter_unpack("<I", text)):
             pc = t0 + i * 4
-            if w >> 26 in (0b000101, 0b100101):
+            top6 = w >> 26
+            if top6 in (0b000101, 0b100101):
                 target, _ = branch_target(w, pc)
                 if t0 <= target < t1:
                     branches.add(target)
+                pages.clear()
+                continue
+            if (w & 0xFE000000) == 0xD6000000:  # br / blr / ret
+                pages.clear()
                 continue
             if w & 0x9F000000 == 0x10000000:  # adr
                 imm = ((w >> 5) & 0x7FFFF) << 2 | (w >> 29) & 3
                 v = pc + (imm - (1 << 21) if imm & (1 << 20) else imm)
-            elif w & 0x9F000000 == 0x90000000 and pc + 4 < t1:  # adrp + add rd, rd, #imm
-                rd = w & 0x1F
-                nxt = struct.unpack_from("<I", img, pc + 4)[0]
-                if nxt & 0xFFC00000 != 0x91000000 or nxt & 0x1F != rd or (nxt >> 5) & 0x1F != rd:
-                    continue
-                imm = ((w >> 5) & 0x7FFFF) << 2 | (w >> 29) & 3
-                page = (pc & ~0xFFF) + ((imm - (1 << 21) if imm & (1 << 20) else imm) << 12)
-                v = page + ((nxt >> 10) & 0xFFF)
-            else:
+                if t0 <= v < t1 and not v & 3:
+                    # Skip PC-relative switch jump-table bases (`adr rd, L_cases; ...; br xn; L_cases:`),
+                    # which belong to the current function rather than starting a new entry point.
+                    is_jt_base = False
+                    if pc < v <= pc + 32:
+                        for probe in range(pc + 4, v, 4):
+                            pw = struct.unpack_from("<I", img, probe)[0]
+                            if (pw & 0xFFFFFC1F) == 0xD61F0000:  # br xn
+                                is_jt_base = True
+                                break
+                            if pw == 0xD65F03C0 or (pw >> 26) in (0b000101, 0b100101):
+                                break
+                    if not is_jt_base:
+                        out.add(v)
+                pages.pop(w & 0x1F, None)
                 continue
-            if t0 <= v < t1 and not v & 3:
-                out.add(v)
+            if w & 0x9F000000 == 0x90000000:  # adrp rd, page
+                rd = w & 0x1F
+                if rd != 31:
+                    imm = ((w >> 5) & 0x7FFFF) << 2 | (w >> 29) & 3
+                    page = (pc & ~0xFFF) + ((imm - (1 << 21) if imm & (1 << 20) else imm) << 12)
+                    pages[rd] = (page, pc)
+                continue
+            if w & 0xFFC00000 == 0x91000000:  # add xd, xn, #imm12 (sh=0)
+                rd = w & 0x1F
+                rn = (w >> 5) & 0x1F
+                entry = pages.get(rn)
+                if entry is not None:
+                    page, apc = entry
+                    if pc - apc <= 64:
+                        v = page + ((w >> 10) & 0xFFF)
+                        if t0 <= v < t1 and not v & 3:
+                            out.add(v)
+                    else:
+                        pages.pop(rn, None)
+                pages.pop(rd, None)
+                continue
+            if pages:
+                # Stores (str/stp/stur) do not clobber Rt (w & 0x1F); load-pair clobbers Rt & Rt2.
+                if (w & 0x3A400000) == 0x28400000:  # ldp / ldnp
+                    pages.pop(w & 0x1F, None)
+                    pages.pop((w >> 10) & 0x1F, None)
+                elif (w & 0x0A400000) != 0x08000000:
+                    pages.pop(w & 0x1F, None)
     return out, branches
 
 
@@ -197,6 +235,10 @@ def assign_regions(img, funcs):
         j = i
         while j + 1 < len(funcs) and not funcs[j + 1]["eh"] and funcs[j]["addr"] + funcs[j]["size"] == funcs[j + 1]["addr"]:
             j += 1
+        if j == i:
+            # No boundary between entries exists in a singleton run.
+            i += 1
+            continue
         run = funcs[i:j + 1]
         lo, hi = run[0]["addr"], run[-1]["addr"] + run[-1]["size"]
         entries = [f["addr"] for f in run]
@@ -267,16 +309,81 @@ def collect_extra_entries(img, funcs, t0, t1):
         print(f"  {total:,} cross-function interior branch entries across {len(extra_map):,} functions")
 
 
+def parse_raw_eh_frame(img, start, limit, t0, t1):
+    """Walk sequential DWARF CIE/FDE records when .eh_frame_hdr is empty or absent (e.g. exlaunch)."""
+    r = Reader(img)
+    cies = {}
+    funcs = {}
+    pos = start
+    while pos + 8 <= limit:
+        length = struct.unpack_from("<I", img, pos)[0]
+        if length == 0 or length == 0xFFFFFFFF:
+            break
+        rec_end = pos + 4 + length
+        if rec_end > limit:
+            break
+        cie_id = struct.unpack_from("<I", img, pos + 4)[0]
+        if cie_id == 0:
+            if img[pos + 8] not in (1, 3):
+                break
+            try:
+                cies[pos] = parse_cie(r, img, pos)
+            except (ValueError, IndexError, struct.error):
+                break
+        else:
+            cie_pos = (pos + 4) - cie_id
+            if cie_pos < start or cie_pos >= pos:
+                break
+            if cie_pos not in cies:
+                try:
+                    cies[cie_pos] = parse_cie(r, img, cie_pos)
+                except (ValueError, IndexError, struct.error):
+                    break
+            enc = cies[cie_pos]
+            try:
+                fn_start, p = r.encoded(pos + 8, enc)
+                fn_size, _ = r.encoded(p, enc & 0x0F)
+            except (ValueError, IndexError, struct.error):
+                break
+            if not (t0 <= fn_start < t1) or fn_size == 0 or fn_start + fn_size > t1 or (fn_start & 3):
+                # Reached past .eh_frame into the following .rodata section (e.g. .note.gnu.build-id).
+                break
+            funcs[fn_start] = fn_size
+        pos = rec_end
+    return funcs
+
+
+def parse_eh_frame_any(img, info, t0, t1):
+    mod0 = info.get("mod0") or {}
+    eh_start = mod0.get("eh_frame_hdr_start", 0)
+    eh_end = mod0.get("eh_frame_hdr_end", 0)
+    if eh_start and eh_end > eh_start and eh_start + 4 <= len(img) and img[eh_start] == 1:
+        eh_frame, funcs = parse_eh_frame(img, eh_start)
+        funcs = {a: s for a, s in funcs.items() if t0 <= a < t1 and s > 0 and a + s <= t1 and not (a & 3)}
+        return eh_frame, funcs
+    ro = next((s for s in info.get("segments", ()) if s["name"] == "ro"), None)
+    ro_end = (ro["addr"] + ro["size"]) if ro else len(img)
+    raw_start = eh_end or eh_start
+    if raw_start and raw_start + 12 <= ro_end:
+        funcs = parse_raw_eh_frame(img, raw_start, ro_end, t0, t1)
+        if funcs:
+            return raw_start, funcs
+    return 0, {}
+
+
 def discover(out, name, img):
     info = json.loads((out / f"{name}.json").read_text())
     text = next(s for s in info["segments"] if s["name"] == "text")
     t0, t1 = text["addr"], text["addr"] + text["size"]
 
-    _, fde_funcs = parse_eh_frame(img, info["mod0"]["eh_frame_hdr_start"])
+    _, fde_funcs = parse_eh_frame_any(img, info, t0, t1)
     pointers, candidates = code_targets(info, img, t0, t1)
     candidates.update(s["value"] for s in info["symbols"] if s["defined"] and s["type"] == "FUNC")
     candidates.update(info["init_array"])
     candidates.update(info["fini_array"])
+    init_fn = (info.get("dynamic") or {}).get("INIT")
+    if init_fn:
+        candidates.add(init_fn)
     hints = out / f"{name}.functions.json"
     if hints.exists():
         candidates.update(int(x, 16) for x in json.loads(hints.read_text()))
@@ -322,7 +429,8 @@ def discover(out, name, img):
     print(f"{name}: {len(fde_funcs):,} functions from unwind info, {len(extra):,} extra from call targets/exports")
     print(f"  total {len(funcs):,} functions covering {covered / (t1 - t0):.1%} of text")
     sizes = sorted(f["size"] for f in funcs)
-    print(f"  size: median {sizes[len(sizes) // 2]} B, p99 {sizes[len(sizes) * 99 // 100]} B, max {sizes[-1]:,} B")
+    if sizes:
+        print(f"  size: median {sizes[len(sizes) // 2]} B, p99 {sizes[len(sizes) * 99 // 100]} B, max {sizes[-1]:,} B")
 
 
 def main():

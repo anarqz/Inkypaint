@@ -4,6 +4,9 @@
 #include "include/nvn.h"
 
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace pc_aot {
@@ -99,6 +102,14 @@ void get_error(Ctx *context) {
     context->x[0] = NVN_QUEUE_GET_ERROR_RESULT_GPU_NO_ERROR;
 }
 
+void publish_sync(Ctx *context, uint64_t sync_addr, uint64_t fence) {
+    auto sync = read_guest<Sync>(context, sync_addr);
+    if (sync.magic != SyncMagic) throw std::runtime_error("Invalid NVN sync for FenceSync");
+    sync.fenced = 1;
+    sync.fence = fence;
+    write_guest(context, sync_addr, sync);
+}
+
 void submit_commands(Ctx *context) {
     const auto queue_addr = context->x[0];
     auto queue = load_queue(context, queue_addr);
@@ -108,18 +119,34 @@ void submit_commands(Ctx *context) {
 
     // Thread-local scratch buffer avoids per-submission heap churn at 60 fps.
     thread_local std::vector<uint8_t> stream;
+    thread_local std::vector<uint64_t> fenced_syncs;
     stream.clear();
+    fenced_syncs.clear();
     size_t ctl_bytes = 0;
-    const size_t cmd_bytes = nvn_linearize_command_handles(context, handles_addr, count, stream, ctl_bytes);
+    const size_t cmd_bytes = nvn_linearize_command_handles(context, handles_addr, count, stream, ctl_bytes, &fenced_syncs);
     queue.total_cmd_bytes += cmd_bytes;
     queue.total_ctl_bytes += ctl_bytes;
     ++queue.submits;
 
     auto &host = horizon(context);
     if (auto *backend = host.gpu_backend) {
-        queue.last_fence = backend->submit_commands(queue_addr, queue.origin, stream);
+        queue.last_fence = backend->submit_owned_commands(queue_addr, queue.origin, stream);
     } else {
         queue.last_fence = host.next_fence_ticket.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Publish on the calling thread. A guest wait can arrive before the async worker starts replay.
+    // The submission fence also covers any staged readbacks and counters completed on the CPU.
+    for (uint64_t sync_addr : fenced_syncs)
+        publish_sync(context, sync_addr, queue.last_fence);
+    if (!fenced_syncs.empty()) {
+        static const bool trace = [] {
+            const char *value = std::getenv("DM_PC_LOG_READBACK");
+            return value && std::strtoull(value, nullptr, 10) != 0;
+        }();
+        static std::atomic<uint32_t> traced{0};
+        if (trace && traced.fetch_add(1, std::memory_order_relaxed) < 16)
+            std::fprintf(stderr, "[NVN] recorded fences ticket=%llu count=%zu\n",
+                         static_cast<unsigned long long>(queue.last_fence), fenced_syncs.size());
     }
     write_guest(context, queue_addr, queue);
 }
@@ -138,12 +165,7 @@ void finish(Ctx *context) {
 
 void fence_sync(Ctx *context) {
     const auto queue = load_queue(context, context->x[0]);
-    const auto sync_addr = context->x[1];
-    auto sync = read_guest<Sync>(context, sync_addr);
-    if (sync.magic != SyncMagic) throw std::runtime_error("Invalid NVN sync for FenceSync");
-    sync.fenced = 1;
-    sync.fence = queue.last_fence;
-    write_guest(context, sync_addr, sync);
+    publish_sync(context, context->x[1], queue.last_fence);
 }
 
 void queue_wait_sync(Ctx *context) {

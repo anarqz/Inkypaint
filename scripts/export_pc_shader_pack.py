@@ -22,6 +22,9 @@ CS_HEADER = bytes.fromhex("79563412")
 DEFAULT_TRANSLATOR = Path(__file__).resolve().parents[1] / "dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate"
 STAGE_PREFIXES = ("vs", "ps", "cs", "gs", "hs", "ds")
 VK_PIPELINE_CACHE_HEADER_SIZE = struct.calcsize("<4I16s")
+# Bump whenever dmsh_xlate SPIR-V translation fixes require re-exporting existing shader packs.
+# v2: keep nested Else { If } in AstOptimizer for SPIR-V so ElseIf branches are not orphaned.
+SPV_EXPORT_VERSION = "2"
 
 
 def load_facts(path: Path | None) -> dict[str, dict]:
@@ -231,6 +234,17 @@ def main():
                 want_keys.add(k)
 
     facts = load_facts(args.facts)
+    version_file = args.out_dir / ".spv-version"
+    full_export = want_keys is None and not args.limit
+    stamp_current = False
+    try:
+        stamp_current = version_file.read_text(encoding="utf-8").strip() == SPV_EXPORT_VERSION
+    except OSError:
+        stamp_current = False
+    force_export = args.force or (full_export and not stamp_current)
+    if force_export and not args.force and full_export:
+        print(f"Shader export format updated to v{SPV_EXPORT_VERSION}; refreshing existing SPIR-V files...", flush=True)
+
     pending: list[tuple[str, str, bytes, bytes, bool, dict | None]] = []
     seen: set[str] = set()
     skipped = 0
@@ -239,7 +253,7 @@ def main():
         if stage not in STAGE_PREFIXES:
             continue
         for key, st, raw_code, constants, early_z in iter_records(pkg, stage, want_keys, seen):
-            if not args.force and (args.out_dir / f"{key}.spv").is_file():
+            if not force_export and (args.out_dir / f"{key}.spv").is_file():
                 skipped += 1
                 continue
             pending.append((key, st, raw_code, constants, early_z, facts.get(key)))
@@ -267,6 +281,12 @@ def main():
         print(f"Exported {exported} SPIR-V shaders to {args.out_dir} (skipped {skipped}, failed {failed})", flush=True)
     else:
         print(f"Nothing to export ({skipped} already present in {args.out_dir})")
+
+    if full_export and failed == 0 and (pending or skipped):
+        try:
+            version_file.write_text(SPV_EXPORT_VERSION + "\n", encoding="utf-8")
+        except OSError:
+            pass
 
     if args.prewarm_runner:
         if failed or not (pending or skipped):

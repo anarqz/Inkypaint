@@ -16,10 +16,13 @@ dm/games/*/cb_extent.tsv
 /.venv/
 /src/launcher/.build/
 /Inkypaint-nxnative-launcher.app/
+/.linux-build/
+/aqtinstall.log
 
 # Local Switch game data and console keys
 /the game files/
 /keys/
+/keys ig/
 *.keys
 *.nsp
 *.nsz
@@ -32,3 +35,4 @@ dm/games/*/cb_extent.tsv
 *.ipa
 CMakeCache.txt
 CMakeFiles/
+/release/

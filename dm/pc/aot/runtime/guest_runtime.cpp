@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "guest_runtime.h"
 
+#include "nvn_boot.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -13,12 +15,20 @@
 #include <string>
 #include <utility>
 
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
 #include "horizon_boot.h"
+#define INKYPAINT_NATIVE_FIBERS
+#endif
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#define INKYPAINT_FIBER_ENTRY WINAPI
+#elif defined(INKYPAINT_NATIVE_FIBERS)
+#include <sys/mman.h>
+#include <unistd.h>
+#define INKYPAINT_FIBER_ENTRY
 #endif
 
 uintptr_t g_membase = 0;
@@ -27,12 +37,169 @@ namespace {
 pc_aot::GuestRuntime *active_runtime = nullptr;
 uint64_t runtime_generation = 0;
 
+struct NvnCallTrace {
+    std::array<uint64_t, 16> entries{};
+    uint32_t count = 0, next = 0;
+};
+thread_local NvnCallTrace nvn_call_trace;
+
 const pc_aot::GuestRuntime &active() {
     if (!active_runtime) throw std::logic_error("No active AOT guest");
     return *active_runtime;
 }
 
+#ifdef INKYPAINT_NATIVE_FIBERS
+#ifndef _WIN32
+struct alignas(16) LinuxFiberContext {
+    uint64_t rbx;
+    uint64_t rbp;
+    uint64_t r12;
+    uint64_t r13;
+    uint64_t r14;
+    uint64_t r15;
+    uint64_t rsp;
+    uint32_t mxcsr;
+    uint16_t fcw;
+    uint16_t pad;
+};
+static_assert(offsetof(LinuxFiberContext, rsp) == 48);
+static_assert(offsetof(LinuxFiberContext, mxcsr) == 56);
+static_assert(offsetof(LinuxFiberContext, fcw) == 60);
+
+extern "C" void inkypaint_fiber_switch(LinuxFiberContext *from, const LinuxFiberContext *to) noexcept;
+extern "C" void inkypaint_fiber_entry() noexcept;
+extern "C" [[noreturn]] void inkypaint_fiber_trampoline(void *fiber) noexcept;
+
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl inkypaint_fiber_switch\n"
+    ".type inkypaint_fiber_switch, @function\n"
+    "inkypaint_fiber_switch:\n"
+    "  movq %rbx, 0(%rdi)\n"
+    "  movq %rbp, 8(%rdi)\n"
+    "  movq %r12, 16(%rdi)\n"
+    "  movq %r13, 24(%rdi)\n"
+    "  movq %r14, 32(%rdi)\n"
+    "  movq %r15, 40(%rdi)\n"
+    "  movq %rsp, 48(%rdi)\n"
+    "  stmxcsr 56(%rdi)\n"
+    "  fnstcw 60(%rdi)\n"
+    "  movq 0(%rsi), %rbx\n"
+    "  movq 8(%rsi), %rbp\n"
+    "  movq 16(%rsi), %r12\n"
+    "  movq 24(%rsi), %r13\n"
+    "  movq 32(%rsi), %r14\n"
+    "  movq 40(%rsi), %r15\n"
+    "  movq 48(%rsi), %rsp\n"
+    "  ldmxcsr 56(%rsi)\n"
+    "  fldcw 60(%rsi)\n"
+    "  ret\n"
+    ".size inkypaint_fiber_switch, .-inkypaint_fiber_switch\n"
+    ".p2align 4\n"
+    ".globl inkypaint_fiber_entry\n"
+    ".type inkypaint_fiber_entry, @function\n"
+    "inkypaint_fiber_entry:\n"
+    "  movq %r12, %rdi\n"
+    "  jmp inkypaint_fiber_trampoline\n"
+    ".size inkypaint_fiber_entry, .-inkypaint_fiber_entry\n"
+);
+#endif
+
+class NativeFiber {
+public:
+    using Entry = void (INKYPAINT_FIBER_ENTRY *)(void *);
+
+    ~NativeFiber() {
 #ifdef _WIN32
+        if (converted_) ConvertFiberToThread();
+        else if (stack_owned_) DeleteFiber(handle_);
+#else
+        if (mapping_) munmap(mapping_, mapping_size_);
+#endif
+    }
+
+    void attach_root() {
+#ifdef _WIN32
+        handle_ = IsThreadAFiber() ? GetCurrentFiber() : nullptr;
+        if (!handle_) {
+            handle_ = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
+            if (!handle_) throw std::runtime_error("Could not convert AOT guest thread to a Windows fiber");
+            converted_ = true;
+        }
+#endif
+    }
+
+    void create(Entry entry, void *argument) {
+#ifdef _WIN32
+        handle_ = CreateFiberEx(0, 0, FIBER_FLAG_FLOAT_SWITCH, entry, argument);
+        if (!handle_) throw std::runtime_error("Could not allocate a Windows AOT fiber stack");
+        stack_owned_ = true;
+#else
+        const long page_size = sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) throw std::runtime_error("Could not determine the Linux page size");
+        constexpr size_t stack_size = 2 * 1024 * 1024;
+        const auto guard_size = static_cast<size_t>(page_size);
+        mapping_size_ = ((stack_size + guard_size - 1) / guard_size + 2) * guard_size;
+        void *base = mmap(nullptr, mapping_size_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) throw std::runtime_error("Could not reserve a Linux AOT fiber stack");
+        mapping_ = static_cast<char *>(base);
+        auto *stack = mapping_ + guard_size;
+        const size_t usable = mapping_size_ - 2 * guard_size;
+        if (mprotect(stack, usable, PROT_READ | PROT_WRITE) != 0)
+            throw std::runtime_error("Could not initialize a Linux AOT fiber stack");
+        entry_ = entry;
+        argument_ = argument;
+        const uintptr_t top = reinterpret_cast<uintptr_t>(stack + usable) & ~uintptr_t(15);
+        auto *sp = reinterpret_cast<uint64_t *>(top - 16);
+        sp[0] = reinterpret_cast<uint64_t>(&inkypaint_fiber_entry);
+        sp[1] = 0;
+        context_ = {};
+        context_.rsp = reinterpret_cast<uint64_t>(sp);
+        context_.r12 = reinterpret_cast<uint64_t>(this);
+        uint32_t mxcsr = 0x1f80;
+        uint16_t fcw = 0x037f;
+        __asm__ volatile("stmxcsr %0; fnstcw %1" : "=m"(mxcsr), "=m"(fcw));
+        context_.mxcsr = mxcsr;
+        context_.fcw = fcw;
+#endif
+    }
+
+    void switch_to(NativeFiber &next) {
+#ifdef _WIN32
+        ::SwitchToFiber(next.handle_);
+#else
+        inkypaint_fiber_switch(&context_, &next.context_);
+#endif
+    }
+
+#ifndef _WIN32
+    [[noreturn]] void run_entry() noexcept {
+        entry_(argument_);
+        std::terminate();
+    }
+#endif
+
+private:
+#ifdef _WIN32
+    void *handle_ = nullptr;
+    bool stack_owned_ = false;
+    bool converted_ = false;
+#else
+    LinuxFiberContext context_{};
+    char *mapping_ = nullptr;
+    size_t mapping_size_ = 0;
+    Entry entry_ = nullptr;
+    void *argument_ = nullptr;
+#endif
+};
+
+#ifndef _WIN32
+extern "C" [[noreturn]] void inkypaint_fiber_trampoline(void *fiber) noexcept {
+    static_cast<NativeFiber *>(fiber)->run_entry();
+}
+#endif
+
 // Register frame used by the SDK's DispatchFiberContext. Saving and restoring
 // are separate so two workers can both publish a suspension before resuming.
 struct alignas(16) SdkFiberFrame {
@@ -47,19 +214,20 @@ static_assert(sizeof(SdkFiberFrame) == 0xf0 && offsetof(SdkFiberFrame, lr) == 0x
 struct GuestFiber {
     Ctx registers{};
     Ctx *context = &registers;
-    void *native = nullptr;
+    NativeFiber native;
     bool root = false;
-    ~GuestFiber() { if (native && !root) DeleteFiber(native); }
 };
 
 struct GuestFiberRegistry {
     std::mutex mutex;
     std::condition_variable changed;
+    uint32_t waiters = 0;
     std::unordered_map<uint64_t, std::unique_ptr<GuestFiber>> owned;
     std::unordered_map<uint64_t, GuestFiber *> suspended;
 
     void finalize(uint64_t slot) {
         std::unique_ptr<GuestFiber> retired;
+        bool wake = false;
         {
             std::lock_guard lock(mutex);
             const auto fiber = owned.find(slot);
@@ -68,8 +236,9 @@ struct GuestFiberRegistry {
                 throw std::runtime_error("Cannot finalize a running guest fiber");
             retired = std::move(fiber->second);
             owned.erase(fiber);
+            wake = waiters > 0;
         }
-        changed.notify_all();
+        if (wake) changed.notify_all();
     }
 };
 
@@ -100,13 +269,8 @@ void activate_context(Ctx &context) {
 
 class GuestFiberThread {
 public:
-    ~GuestFiberThread() {
-        if (scheduler_) DeleteFiber(scheduler_);
-        if (converted_) ConvertFiberToThread();
-    }
-
     void dispatch(Ctx &context) {
-        if (!root_.native) initialize(context);
+        if (!root_.root) initialize(context);
         if (current_->context != &context)
             throw std::runtime_error("Guest fiber switched with a different register context");
         outgoing_ = context.x[0];
@@ -125,28 +289,22 @@ public:
         // Only a root can read this thread's state after returning here. A
         // guest fiber can be resumed on a different worker.
         const bool from_root = current_->root;
-        ::SwitchToFiber(scheduler_);
+        current_->native.switch_to(scheduler_);
         if (from_root && failure_) std::rethrow_exception(std::exchange(failure_, {}));
     }
 
     [[noreturn]] void fail(std::exception_ptr failure) {
         failure_ = std::move(failure);
-        ::SwitchToFiber(scheduler_);
+        current_->native.switch_to(scheduler_);
         std::terminate();
     }
 
 private:
     void initialize(Ctx &context) {
+        root_.native.attach_root();
+        scheduler_.create(schedule, this);
         root_.root = true;
         root_.context = &context;
-        root_.native = IsThreadAFiber() ? GetCurrentFiber() : nullptr;
-        if (!root_.native) {
-            root_.native = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
-            if (!root_.native) throw std::runtime_error("Could not convert AOT guest thread to a Windows fiber");
-            converted_ = true;
-        }
-        scheduler_ = CreateFiberEx(0, 0, FIBER_FLAG_FLOAT_SWITCH, schedule, this);
-        if (!scheduler_) throw std::runtime_error("Could not allocate the AOT fiber scheduler");
     }
 
     GuestFiber *select_next() {
@@ -161,11 +319,16 @@ private:
         // is now fully suspended and can safely be claimed by any worker.
         if (!registry.suspended.emplace(outgoing_, current_).second)
             throw std::runtime_error("Guest fiber context is already suspended");
-        registry.changed.notify_all();
-        registry.changed.wait(lock, [&] {
-            return root_.context->halt.load(std::memory_order_relaxed) ||
-                   registry.suspended.contains(incoming_) || !registry.owned.contains(incoming_);
-        });
+        if (registry.waiters > 0) registry.changed.notify_all();
+        if (!root_.context->halt.load(std::memory_order_relaxed) &&
+            !registry.suspended.contains(incoming_) && registry.owned.contains(incoming_)) {
+            ++registry.waiters;
+            registry.changed.wait(lock, [&] {
+                return root_.context->halt.load(std::memory_order_relaxed) ||
+                       registry.suspended.contains(incoming_) || !registry.owned.contains(incoming_);
+            });
+            --registry.waiters;
+        }
         if (root_.context->halt.load(std::memory_order_relaxed)) {
             lock.unlock();
             active().yield(*root_.context);
@@ -181,8 +344,7 @@ private:
             // A suspended frame contains zero and must have a native stack.
             if (!frame.x0) throw std::runtime_error("Saved guest fiber has no suspended native stack");
             auto created = std::make_unique<GuestFiber>();
-            created->native = CreateFiberEx(0, 0, FIBER_FLAG_FLOAT_SWITCH, enter, created.get());
-            if (!created->native) throw std::runtime_error("Could not allocate an AOT guest fiber");
+            created->native.create(enter, created.get());
             fiber = registry.owned.emplace(incoming_, std::move(created)).first->second.get();
         } else {
             fiber = next->second;
@@ -203,15 +365,15 @@ private:
         return fiber;
     }
 
-    static void WINAPI enter(void *argument);
+    static void INKYPAINT_FIBER_ENTRY enter(void *argument);
 
-    static void WINAPI schedule(void *argument) {
+    static void INKYPAINT_FIBER_ENTRY schedule(void *argument) {
         auto &thread = *static_cast<GuestFiberThread *>(argument);
         try {
             while (!thread.failure_) {
                 thread.current_ = thread.select_next();
                 activate_context(*thread.current_->context);
-                ::SwitchToFiber(thread.current_->native);
+                thread.scheduler_.switch_to(thread.current_->native);
             }
         } catch (...) {
             thread.failure_ = std::current_exception();
@@ -221,14 +383,13 @@ private:
             std::erase_if(fiber_registry.suspended, [&](const auto &entry) { return entry.second == &thread.root_; });
         }
         activate_context(*thread.root_.context);
-        ::SwitchToFiber(thread.root_.native);
+        thread.scheduler_.switch_to(thread.root_.native);
         std::terminate();
     }
 
     GuestFiber root_;
     GuestFiber *current_ = &root_;
-    void *scheduler_ = nullptr;
-    bool converted_ = false;
+    NativeFiber scheduler_;
     uint64_t outgoing_ = 0;
     uint64_t incoming_ = 0;
     std::exception_ptr failure_;
@@ -236,13 +397,13 @@ private:
 
 thread_local std::unique_ptr<GuestFiberThread> guest_fibers;
 
-// Windows may resume a native fiber on a different worker. Reload the OS
+// A native fiber may resume on a different worker. Reload the OS
 // thread's scheduler in a separate function when reporting an exception there.
 [[gnu::noinline, noreturn]] void fail_current_fiber(std::exception_ptr failure) {
     guest_fibers->fail(std::move(failure));
 }
 
-void WINAPI GuestFiberThread::enter(void *argument) {
+void INKYPAINT_FIBER_ENTRY GuestFiberThread::enter(void *argument) {
     auto &fiber = *static_cast<GuestFiber *>(argument);
     try {
         active().call(*fiber.context, fiber.context->x[30]);
@@ -256,7 +417,7 @@ void WINAPI GuestFiberThread::enter(void *argument) {
 
 namespace pc_aot {
 void notify_guest_fiber_waiters() {
-#ifdef _WIN32
+#ifdef INKYPAINT_NATIVE_FIBERS
     std::lock_guard lock(fiber_registry.mutex);
     fiber_registry.changed.notify_all();
 #endif
@@ -270,7 +431,7 @@ GuestRuntime::GuestRuntime(std::span<uint8_t> arena, Service service, Yield yiel
 }
 
 GuestRuntime::~GuestRuntime() {
-#ifdef _WIN32
+#ifdef INKYPAINT_NATIVE_FIBERS
     guest_fibers.reset();
     fiber_registry.suspended.clear();
     fiber_registry.owned.clear();
@@ -317,7 +478,7 @@ void GuestRuntime::register_override(uint64_t address, GuestFn function) {
 bool GuestRuntime::register_fiber_override(std::string_view name, uint64_t address) {
     if (name == "_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_") {
         dispatch_fiber_address_ = address;
-#ifdef _WIN32
+#ifdef INKYPAINT_NATIVE_FIBERS
         // Match the SDK's position-independent save/restore routine before
         // interpreting its suspended register frames on the scheduler stack.
         constexpr size_t dispatcher_size = 120;
@@ -331,21 +492,24 @@ bool GuestRuntime::register_fiber_override(std::string_view name, uint64_t addre
         }
 #endif
         register_override(address, [](Ctx *context) {
+#ifdef INKYPAINT_NATIVE_FIBERS
+            if (active().dispatch_fiber_layout_matches_) {
+                if (!guest_fibers) guest_fibers = std::make_unique<GuestFiberThread>();
+                guest_fibers->dispatch(*context);
+                return;
+            }
 #ifdef _WIN32
-            if (!active().dispatch_fiber_layout_matches_)
-                throw std::runtime_error("Unsupported SDK fiber register frame");
-            if (!guest_fibers) guest_fibers = std::make_unique<GuestFiberThread>();
-            guest_fibers->dispatch(*context);
-#else
-            active().call_original(*context, active().dispatch_fiber_address_);
+            throw std::runtime_error("Unsupported SDK fiber register frame");
 #endif
+#endif
+            active().call_original(*context, active().dispatch_fiber_address_);
         });
         return true;
     }
     if (name == "_ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE") {
         finalize_fiber_address_ = address;
         register_override(address, [](Ctx *context) {
-#ifdef _WIN32
+#ifdef INKYPAINT_NATIVE_FIBERS
             // FiberType holds the FiberContextForHorizon pointer at offset 0x50.
             if (active().dispatch_fiber_layout_matches_) fiber_registry.finalize(context->x[0] + 0x50);
 #endif
@@ -382,22 +546,52 @@ void GuestRuntime::call_original(Ctx &context, uint64_t address) const {
 }
 
 // A translated guest repeatedly visits the same indirect call targets.
+// 2-way set-associative 2048-set (64 KiB) cache keeps L2 pressure 8x lower than a 512 KiB
+// 1-way table while eliminating ping-pong conflict misses between hot virtual methods.
 void GuestRuntime::call(Ctx &context, uint64_t address) const {
-    struct Entry { uint64_t address; GuestFn fn; };
-    static constexpr size_t count = 32768;
+    struct Set {
+        uint64_t a0;
+        GuestFn f0;
+        uint64_t a1;
+        GuestFn f1;
+    };
+    static constexpr size_t kSets = 2048;
     struct Cache {
         uint64_t generation{};
-        std::array<Entry, count> entries{};
+        std::array<Set, kSets> sets{};
     };
     thread_local Cache cache;
     if (cache.generation != generation_) [[unlikely]] {
-        cache.entries.fill({});
+        cache.sets.fill({});
         cache.generation = generation_;
     }
-    const size_t idx = ((address >> 2) ^ (address >> 17)) & (count - 1);
-    auto &entry = cache.entries[idx];
-    if (entry.address != address || !entry.fn) [[unlikely]] entry = {address, find(address, context.x[30])};
-    entry.fn(&context);
+    // NVN calls are rare next to guest-internal ones and reach host code that talks to the
+    // graphics driver, so record them: a driver fault on this thread names the call it was in.
+    if (address >= pc_aot::NvnEntryBase) [[unlikely]] {
+        auto &trace = nvn_call_trace;
+        trace.entries[trace.next] = address;
+        trace.next = (trace.next + 1u) % static_cast<uint32_t>(trace.entries.size());
+        trace.count = std::min<uint32_t>(trace.count + 1u, static_cast<uint32_t>(trace.entries.size()));
+    }
+    const size_t idx = ((address >> 2) ^ (address >> 13)) & (kSets - 1);
+    auto &set = cache.sets[idx];
+    if (set.a0 == address && set.f0) [[likely]] {
+        set.f0(&context);
+        return;
+    }
+    if (set.a1 == address && set.f1) [[likely]] {
+        const GuestFn fn = set.f1;
+        std::swap(set.a0, set.a1);
+        std::swap(set.f0, set.f1);
+        fn(&context);
+        return;
+    }
+    const GuestFn fn = find(address, context.x[30]);
+    set.a1 = set.a0;
+    set.f1 = set.f0;
+    set.a0 = address;
+    set.f0 = fn;
+    fn(&context);
 }
 
 void GuestRuntime::syscall(Ctx &context, uint32_t immediate) const {
@@ -408,6 +602,17 @@ void GuestRuntime::syscall(Ctx &context, uint32_t immediate) const {
 void GuestRuntime::yield(Ctx &context) const {
     if (!yield_) throw std::runtime_error("AOT guest yielded without a scheduler");
     yield_(&context);
+}
+
+// The NVN entry-point addresses the faulting thread called, oldest first (at most cap).
+size_t last_nvn_calls(uint64_t *out, size_t cap) {
+    const auto &trace = nvn_call_trace;
+    const auto n = std::min(cap, static_cast<size_t>(trace.count));
+    for (size_t i = 0; i < n; ++i) {
+        const auto idx = (trace.next + trace.entries.size() - n + i) % trace.entries.size();
+        out[i] = trace.entries[idx];
+    }
+    return n;
 }
 } // namespace pc_aot
 

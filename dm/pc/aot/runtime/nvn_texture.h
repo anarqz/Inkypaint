@@ -19,6 +19,7 @@ struct NvnTextureState {
     uint64_t pool, offset;
     uint16_t swizzle;
     uint8_t stencil;
+    uint8_t has_packaged_data;
 };
 
 struct NvnTexture {

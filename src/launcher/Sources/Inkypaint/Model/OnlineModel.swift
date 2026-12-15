@@ -4,7 +4,7 @@ import CryptoKit
 import Foundation
 import Observation
 
-/// Online play on GRID0+: the account (its user name in the launcher's defaults, its password in an owner-only local file), its
+/// Online play on LinkSol: the account (its user name in the launcher's defaults, its password in an owner-only local file), its
 /// friends and requests, and the game's settings that turn it on ([Network] in the game's .ini: network, grid0,
 /// grid0_server, grid0_user). The game signs in itself, with the password the launcher hands it at start.
 @Observable
@@ -55,7 +55,7 @@ final class OnlineModel {
         guard let s = settings else { return }
         s.setRaw("grid0", on ? "1" : "0", section: Self.network)
         if on {
-            s.setRaw("network", "1", section: Self.network) // GRID0+ needs the game online
+            s.setRaw("network", "1", section: Self.network) // LinkSol needs the game online
             s.setRaw("grid0_user", username, section: Self.network)
             s.setRaw("grid0_server", server, section: Self.network)
         }
@@ -64,7 +64,7 @@ final class OnlineModel {
     func gameCredential() async throws -> Data? {
         guard settings?.file.value("grid0") == "1" else { return nil }
         guard let session, isSignedIn else {
-            throw Grid0Error.refused("Sign in to GRID0+ before launching with online services enabled.")
+            throw Grid0Error.refused("Sign in to LinkSol before launching with online services enabled.")
         }
         return try await session.gameCredential()
     }
@@ -150,7 +150,7 @@ final class OnlineModel {
         let server = server.trimmingCharacters(in: .whitespaces).isEmpty ? Grid0.defaultServer
             : server.trimmingCharacters(in: .whitespaces)
         guard !username.isEmpty, !password.isEmpty else {
-            error = "Enter your GRID0+ user name and password."
+            error = "Enter your LinkSol user name and password."
             return
         }
         account = .signingIn
@@ -243,12 +243,12 @@ final class OnlineModel {
     }
 
     func uploadSupportLogs(game: String, logs: [String: String]) async -> String {
-        guard let session else { return "Sign in to GRID0+ to send logs." }
+        guard let session else { return "Sign in to LinkSol to send logs." }
         guard !logs.isEmpty else { return "No game logs were found." }
         do {
             let response = try await session.call("POST", "/emulator/v1/support-logs", json: ["game": game, "logs": logs])
             guard response.ok else { return response.message }
-            return "Logs sent to GRID0+ support. " + (response.json?["report"] as? String ?? "")
+            return "Logs sent to LinkSol support. " + (response.json?["report"] as? String ?? "")
         } catch {
             return error.localizedDescription
         }

@@ -2,6 +2,7 @@
 #include "../vulkan/astc.h"
 #include "../vulkan/engine.h"
 #include "../aot/runtime/nvn_boot.h"
+#include "../aot/runtime/nvn_guest.h"
 #include "../aot/runtime/nvn_program.h"
 #include "../aot/runtime/startup.h"
 
@@ -373,17 +374,78 @@ int main(int argc, char **argv) {
                     std::to_string(st.draws) + " pipes=" + std::to_string(st.pipelines_compiled));
             }
 
-            const auto st = engine.stats();
-            if (st.submissions != 6 || st.presents != 6 || st.draws != (test_feedback ? 12u : 6u) ||
-                st.pipelines_compiled != 1)
+            const auto stats = engine.stats();
+            if (stats.submissions != 6 || stats.presents != 6 || stats.draws != (test_feedback ? 12u : 6u) ||
+                stats.pipelines_compiled != 1)
                 throw std::runtime_error("Async Vulkan pipeline creation did not preserve every draw and reuse the pipeline");
-            if (st.feedback_copies != (test_feedback ? 9u : 0u))
+            if (stats.feedback_copies != (test_feedback ? 9u : 0u))
                 throw std::runtime_error("Attachment feedback copies did not follow NVN barriers and submissions");
-            std::cout << "Session OK on " << engine.device_name() << ": " << st.presents
-                      << " frames, " << st.pipelines_compiled << " pipeline compiled (cache_exists="
+            std::cout << "Session OK on " << engine.device_name() << ": " << stats.presents
+                      << " frames, " << stats.pipelines_compiled << " pipeline compiled (cache_exists="
                       << expect_cache_file << ")\n";
-            if (test_feedback && !std::getenv("DM_PC_NO_ASYNC_SUBMIT")) {
-                const std::array<uint8_t, 8> invalid_stream{};
+            if (test_feedback) {
+                const uint64_t region_addr = pool_mem + 0x3800;
+                const uint64_t src = pool_mem + 0x800000 - 20;
+                const uint64_t dst = pool_mem + 0x3900;
+                constexpr uint32_t first_pixel = 0xff204080, second_row = 0xff802040, padding = 0x12345678;
+                st(region_addr, NVNcopyRegion{0, 0, 0, 2, 2, 1});
+                st(src, first_pixel);
+                st(src + 12, second_row);
+                st(dst + 8, padding);
+                auto record_copy = [&](uint64_t source, bool readback) {
+                    ctx.x[0] = cmd; ctx.x[1] = pool; ctx.x[2] = 0x40000; ctx.x[3] = 0x10000;
+                    runtime.call(ctx, lookup("nvnCommandBufferAddCommandMemory"));
+                    ctx.x[0] = cmd; ctx.x[1] = pool_mem + 0x50000; ctx.x[2] = 0x4000;
+                    runtime.call(ctx, lookup("nvnCommandBufferAddControlMemory"));
+                    ctx.x[0] = cmd; runtime.call(ctx, lookup("nvnCommandBufferBeginRecording"));
+                    ctx.x[0] = cmd; ctx.x[1] = 12;
+                    runtime.call(ctx, lookup("nvnCommandBufferSetCopyRowStride"));
+                    ctx.x[0] = cmd; ctx.x[1] = source; ctx.x[2] = tex0; ctx.x[3] = 0;
+                    ctx.x[4] = region_addr; ctx.x[5] = 0;
+                    runtime.call(ctx, lookup("nvnCommandBufferCopyBufferToTexture"));
+                    if (readback) {
+                        ctx.x[0] = cmd; ctx.x[1] = tex0; ctx.x[2] = 0; ctx.x[3] = region_addr;
+                        ctx.x[4] = dst; ctx.x[5] = 0;
+                        runtime.call(ctx, lookup("nvnCommandBufferCopyTextureToBuffer"));
+                    }
+                    ctx.x[0] = cmd; runtime.call(ctx, lookup("nvnCommandBufferEndRecording"));
+                    st(handle_arr, ctx.x[0]);
+                    std::vector<uint8_t> stream;
+                    size_t control_bytes = 0;
+                    pc_aot::nvn_linearize_command_handles(&ctx, handle_arr, 1, stream, control_bytes);
+                    return stream;
+                };
+                auto check_copy = [&](uint64_t source, uint32_t expected_first, uint32_t expected_second) {
+                    auto stream = record_copy(source, true);
+                    const auto ticket = engine.submit_owned_commands(queue, NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, stream);
+                    const auto result = engine.wait_fence(ticket, 2'000'000'000ull);
+                    if ((result != NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED &&
+                         result != NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED) ||
+                        ld<uint32_t>(dst) != expected_first || ld<uint32_t>(dst + 12) != expected_second ||
+                        ld<uint32_t>(dst + 8) != padding)
+                        throw std::runtime_error("Pitched Vulkan texture copy did not preserve the mapped data");
+                };
+                check_copy(src, first_pixel, second_row);
+
+                constexpr uint64_t page_size = 0x1000;
+                const uint64_t virtual_pool = obj + 0x7900;
+                const uint64_t virtual_base = horizon.virtual_memory.reserve(virtual_pool, page_size);
+                const uint64_t virtual_source = virtual_base + page_size - 20;
+                pc_aot::NvnVirtualMemory::Mapping mapping{0, page_size, pool, src + 20 - page_size};
+                if (!virtual_base || !horizon.virtual_memory.map(virtual_base, {&mapping, 1}))
+                    throw std::runtime_error("Could not map the virtual texture copy source");
+                check_copy(virtual_source, first_pixel, second_row);
+                check_copy(virtual_source, first_pixel, second_row);
+                st(src - page_size, second_row);
+                st(src - page_size + 12, first_pixel);
+                mapping.address -= page_size;
+                if (!horizon.virtual_memory.map(virtual_base, {&mapping, 1}))
+                    throw std::runtime_error("Could not remap the virtual texture copy source");
+                check_copy(virtual_source, second_row, first_pixel);
+                horizon.virtual_memory.release(virtual_pool);
+
+                if (std::getenv("DM_PC_NO_ASYNC_SUBMIT")) return;
+                const auto invalid_stream = record_copy(src + 4, false);
                 const auto ticket = engine.submit_commands(queue, NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, invalid_stream);
                 if (engine.wait_fence(ticket, 2'000'000'000ull) != NVN_SYNC_WAIT_RESULT_FAILED)
                     throw std::runtime_error("Failed Vulkan replay appeared to have a valid fence");
@@ -392,7 +454,7 @@ int main(int argc, char **argv) {
                     try {
                         engine.submit_commands(queue, NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, invalid_stream);
                     } catch (const std::runtime_error &e) {
-                        rejected = std::string_view(e.what()).find("Invalid NVN record size") != std::string_view::npos;
+                        rejected = std::string_view(e.what()).find("NVN buffer-image copy exceeds the buffer range") != std::string_view::npos;
                     }
                     if (!rejected) throw std::runtime_error("Vulkan replay accepted work after its fatal error");
                 }
@@ -511,7 +573,7 @@ int main(int argc, char **argv) {
             ctx.x[0] = tex_bld; runtime.call(ctx, lookup("nvnTextureBuilderSetDefaults"));
             ctx.x[0] = tex_bld; ctx.x[1] = NVN_TEXTURE_TARGET_2D; runtime.call(ctx, lookup("nvnTextureBuilderSetTarget"));
             ctx.x[0] = tex_bld; ctx.x[1] = NVN_FORMAT_DEPTH32F_STENCIL8; runtime.call(ctx, lookup("nvnTextureBuilderSetFormat"));
-            ctx.x[0] = tex_bld; ctx.x[1] = 64; ctx.x[2] = 64; runtime.call(ctx, lookup("nvnTextureBuilderSetSize2D"));
+            ctx.x[0] = tex_bld; ctx.x[1] = 48; ctx.x[2] = 48; runtime.call(ctx, lookup("nvnTextureBuilderSetSize2D"));
             ctx.x[0] = tex_bld; ctx.x[1] = pool; ctx.x[2] = 0x300000; runtime.call(ctx, lookup("nvnTextureBuilderSetStorage"));
             ctx.x[0] = ds_tex; ctx.x[1] = tex_bld; runtime.call(ctx, lookup("nvnTextureInitialize"));
 
@@ -622,9 +684,15 @@ int main(int argc, char **argv) {
             begin_cmd();
             ctx.x[0] = cmd; ctx.x[1] = 0; ctx.x[2] = clear_black; ctx.x[3] = 0xf;
             runtime.call(ctx, lookup("nvnCommandBufferClearColor"));
-            // Full depth=1.0, stencil=0xff (mask 0xff)
+            // Initialize stencil to zero, then clear a band to 0xff.
+            ctx.x[0] = cmd; ctx.v[0].d[0] = 1.0; ctx.x[1] = 1; ctx.x[2] = 0; ctx.x[3] = 0xff;
+            runtime.call(ctx, lookup("nvnCommandBufferClearDepthStencil"));
+            ctx.x[0] = cmd; ctx.x[1] = 24; ctx.x[2] = 0; ctx.x[3] = 16; ctx.x[4] = 48;
+            runtime.call(ctx, lookup("nvnCommandBufferSetScissor"));
             ctx.x[0] = cmd; ctx.v[0].d[0] = 1.0; ctx.x[1] = 1; ctx.x[2] = 0xff; ctx.x[3] = 0xff;
             runtime.call(ctx, lookup("nvnCommandBufferClearDepthStencil"));
+            ctx.x[0] = cmd; ctx.x[1] = 0; ctx.x[2] = 0; ctx.x[3] = 48; ctx.x[4] = 48;
+            runtime.call(ctx, lookup("nvnCommandBufferSetScissor"));
             // Partial stencil clear: write 0x00 with mask 0x0f => leaves 0xf0
             ctx.x[0] = cmd; ctx.v[0].d[0] = 1.0; ctx.x[1] = 0; ctx.x[2] = 0x00; ctx.x[3] = 0x0f;
             runtime.call(ctx, lookup("nvnCommandBufferClearDepthStencil"));
@@ -658,6 +726,9 @@ int main(int argc, char **argv) {
             p0 = px.data() + (32 * 64 + 32) * 4;
             if (p0[0] < 80 || p0[1] < 80)
                 throw std::runtime_error("Partial stencil clear mask did not preserve upper nibble 0xf0");
+            const uint8_t *outside_band = px.data() + (32 * 64 + 22) * 4;
+            if (outside_band[0] || outside_band[1] || outside_band[2])
+                throw std::runtime_error("Depth/stencil clear wrote outside the scissor");
             const uint64_t occ_samples = ld<uint64_t>(counter_addr);
             const uint64_t occ_zero = ld<uint64_t>(counter_addr + 16);
             if (occ_samples < 100 || occ_zero != 0)
@@ -690,6 +761,276 @@ int main(int argc, char **argv) {
             test_cond(NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_NOT_EQUAL, counter_addr, true, "not_equal(samples!=0)");
             test_cond(NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_EQUAL, counter_addr, false, "equal(samples==0)");
             test_cond(NVN_CONDITIONAL_RENDER_MODE_RENDER_IF_NOT_EQUAL, dev_pool_mem + 0x100, true, "unknown_device_local");
+
+            // 3d. DEPTH24_STENCIL8 fallback + stencil occlusion queries (Splatoon 3 ink-map classification).
+            // AMD GPUs (Windows AMDVLK and Linux RADV) do not support VK_FORMAT_D24_UNORM_S8_UINT, so the
+            // engine must fall back to VK_FORMAT_D32_SFLOAT_S8_UINT; otherwise stencil tests silently pass
+            // for every team and own/clean ground reports enemy-ink samples.
+            {
+                const uint64_t ds24_tex = obj + 0x6c00;
+                const uint64_t occ_own = pool_mem + 0x3540;
+                const uint64_t occ_enemy = pool_mem + 0x3560;
+                ctx.x[0] = tex_bld; runtime.call(ctx, lookup("nvnTextureBuilderSetDefaults"));
+                ctx.x[0] = tex_bld; ctx.x[1] = NVN_TEXTURE_TARGET_2D; runtime.call(ctx, lookup("nvnTextureBuilderSetTarget"));
+                ctx.x[0] = tex_bld; ctx.x[1] = NVN_FORMAT_DEPTH24_STENCIL8; runtime.call(ctx, lookup("nvnTextureBuilderSetFormat"));
+                ctx.x[0] = tex_bld; ctx.x[1] = 64; ctx.x[2] = 64; runtime.call(ctx, lookup("nvnTextureBuilderSetSize2D"));
+                ctx.x[0] = tex_bld; ctx.x[1] = pool; ctx.x[2] = 0x380000; runtime.call(ctx, lookup("nvnTextureBuilderSetStorage"));
+                ctx.x[0] = ds24_tex; ctx.x[1] = tex_bld; runtime.call(ctx, lookup("nvnTextureInitialize"));
+                if (!ctx.x[0]) throw std::runtime_error("Could not initialize DEPTH24_STENCIL8 test texture");
+
+                begin_cmd();
+                ctx.x[0] = cmd; ctx.x[1] = 1; ctx.x[2] = rt_slot; ctx.x[3] = 0; ctx.x[4] = ds24_tex; ctx.x[5] = 0;
+                runtime.call(ctx, lookup("nvnCommandBufferSetRenderTargets"));
+                ctx.x[0] = cmd; ctx.v[0].d[0] = 1.0; ctx.x[1] = 1; ctx.x[2] = 1; ctx.x[3] = 0xff; // stencil = 1 (own ink)
+                runtime.call(ctx, lookup("nvnCommandBufferClearDepthStencil"));
+                ctx.x[0] = ds_state; runtime.call(ctx, lookup("nvnDepthStencilStateSetDefaults"));
+                ctx.x[0] = ds_state; ctx.x[1] = 1; runtime.call(ctx, lookup("nvnDepthStencilStateSetStencilTestEnable"));
+                ctx.x[0] = ds_state; ctx.x[1] = NVN_FACE_FRONT_AND_BACK; ctx.x[2] = NVN_STENCIL_FUNC_EQUAL;
+                runtime.call(ctx, lookup("nvnDepthStencilStateSetStencilFunc"));
+                ctx.x[0] = cmd; ctx.x[1] = ds_state; runtime.call(ctx, lookup("nvnCommandBufferBindDepthStencilState"));
+                ctx.x[0] = cmd; ctx.x[1] = NVN_FACE_FRONT_AND_BACK; ctx.x[2] = 3;
+                runtime.call(ctx, lookup("nvnCommandBufferSetStencilValueMask"));
+                bind_tri();
+
+                // Enemy ink test (ref=2): must report 0 samples on stencil==1.
+                ctx.x[0] = cmd; ctx.x[1] = NVN_FACE_FRONT_AND_BACK; ctx.x[2] = 2;
+                runtime.call(ctx, lookup("nvnCommandBufferSetStencilRef"));
+                ctx.x[0] = cmd; ctx.x[1] = NVN_COUNTER_TYPE_SAMPLES_PASSED;
+                runtime.call(ctx, lookup("nvnCommandBufferResetCounter"));
+                ctx.x[0] = cmd; ctx.x[1] = NVN_DRAW_PRIMITIVE_TRIANGLES; ctx.x[2] = NVN_INDEX_TYPE_UNSIGNED_SHORT;
+                ctx.x[3] = 3; ctx.x[4] = ibuf_addr;
+                runtime.call(ctx, lookup("nvnCommandBufferDrawElements"));
+                ctx.x[0] = cmd; ctx.x[1] = NVN_COUNTER_TYPE_SAMPLES_PASSED; ctx.x[2] = occ_enemy;
+                runtime.call(ctx, lookup("nvnCommandBufferReportCounter"));
+
+                // Own ink test (ref=1): must report > 0 samples on stencil==1.
+                ctx.x[0] = cmd; ctx.x[1] = NVN_FACE_FRONT_AND_BACK; ctx.x[2] = 1;
+                runtime.call(ctx, lookup("nvnCommandBufferSetStencilRef"));
+                ctx.x[0] = cmd; ctx.x[1] = NVN_COUNTER_TYPE_SAMPLES_PASSED;
+                runtime.call(ctx, lookup("nvnCommandBufferResetCounter"));
+                ctx.x[0] = cmd; ctx.x[1] = NVN_DRAW_PRIMITIVE_TRIANGLES; ctx.x[2] = NVN_INDEX_TYPE_UNSIGNED_SHORT;
+                ctx.x[3] = 3; ctx.x[4] = ibuf_addr;
+                runtime.call(ctx, lookup("nvnCommandBufferDrawElements"));
+                ctx.x[0] = cmd; ctx.x[1] = NVN_COUNTER_TYPE_SAMPLES_PASSED; ctx.x[2] = occ_own;
+                runtime.call(ctx, lookup("nvnCommandBufferReportCounter"));
+                submit_and_present();
+
+                const uint64_t enemy_samples = ld<uint64_t>(occ_enemy);
+                const uint64_t own_samples = ld<uint64_t>(occ_own);
+                if (enemy_samples != 0 || own_samples == 0) {
+                    throw std::runtime_error(
+                        "DEPTH24_STENCIL8 stencil occlusion test failed: enemy_samples=" +
+                        std::to_string(enemy_samples) + " own_samples=" + std::to_string(own_samples));
+                }
+            }
+
+            // 3e. NVN fixed-function alpha test (nvnColorStateSetAlphaTest + nvnCommandBufferSetAlphaRef).
+            // Matches Splatoon 3's LobbyBtn_00 W_FrameBtn_01C (alpha=0 magenta gradient with blend off and
+            // alpha test GREATER 0.5): failing fragments must be discarded before writing color.
+            {
+                constexpr Vertex AlphaZeroVerts[3] = {
+                    {{-0.78f, 0.72f}, {1.0f, 0.0f, 1.0f, 0.0f}},
+                    {{0.78f, 0.72f}, {1.0f, 0.0f, 1.0f, 0.0f}},
+                    {{0.0f, -0.8f}, {1.0f, 0.0f, 1.0f, 0.0f}},
+                };
+                const uint64_t vbuf_a0 = pool_mem + 0x1400;
+                std::memcpy(arena.writable(vbuf_a0, sizeof AlphaZeroVerts).data(), AlphaZeroVerts, sizeof AlphaZeroVerts);
+                ctx.x[0] = pool; ctx.x[1] = 0x1400; ctx.x[2] = sizeof AlphaZeroVerts;
+                runtime.call(ctx, lookup("nvnMemoryPoolFlushMappedRange"));
+
+                const uint64_t col_st = obj + 0x6e00;
+                auto run_alpha = [&](uint64_t vb, uint32_t func, float ref, bool expect_drawn, const char *label) {
+                    begin_cmd();
+                    ctx.x[0] = cmd; ctx.x[1] = 0; ctx.x[2] = clear_black; ctx.x[3] = 0xf;
+                    runtime.call(ctx, lookup("nvnCommandBufferClearColor"));
+                    ctx.x[0] = ds_state; runtime.call(ctx, lookup("nvnDepthStencilStateSetDefaults"));
+                    ctx.x[0] = cmd; ctx.x[1] = ds_state; runtime.call(ctx, lookup("nvnCommandBufferBindDepthStencilState"));
+                    ctx.x[0] = col_st; runtime.call(ctx, lookup("nvnColorStateSetDefaults"));
+                    ctx.x[0] = col_st; ctx.x[1] = func; runtime.call(ctx, lookup("nvnColorStateSetAlphaTest"));
+                    ctx.x[0] = cmd; ctx.x[1] = col_st; runtime.call(ctx, lookup("nvnCommandBufferBindColorState"));
+                    ctx.x[0] = cmd; ctx.v[0].f[0] = ref; runtime.call(ctx, lookup("nvnCommandBufferSetAlphaRef"));
+                    bind_tri();
+                    ctx.x[0] = cmd; ctx.x[1] = 0; ctx.x[2] = vb; ctx.x[3] = sizeof TriangleVerts;
+                    runtime.call(ctx, lookup("nvnCommandBufferBindVertexBuffer"));
+                    ctx.x[0] = cmd; ctx.x[1] = NVN_DRAW_PRIMITIVE_TRIANGLES; ctx.x[2] = NVN_INDEX_TYPE_UNSIGNED_SHORT;
+                    ctx.x[3] = 3; ctx.x[4] = ibuf_addr;
+                    runtime.call(ctx, lookup("nvnCommandBufferDrawElements"));
+                    // Restore ALWAYS so later tests are unaffected.
+                    ctx.x[0] = col_st; runtime.call(ctx, lookup("nvnColorStateSetDefaults"));
+                    ctx.x[0] = cmd; ctx.x[1] = col_st; runtime.call(ctx, lookup("nvnCommandBufferBindColorState"));
+                    submit_and_present();
+                    engine.readback_last_frame(px, rw, rh);
+                    const uint8_t *c = px.data() + (32 * 64 + 32) * 4;
+                    const bool drawn = (c[0] > 80 || c[1] > 80 || c[2] > 80);
+                    if (drawn != expect_drawn) {
+                        throw std::runtime_error(std::string("Alpha test mismatch for ") + label +
+                                                 " got=(" + std::to_string(c[0]) + "," + std::to_string(c[1]) +
+                                                 "," + std::to_string(c[2]) + "," + std::to_string(c[3]) + ")");
+                    }
+                };
+                run_alpha(vbuf_a0,   NVN_ALPHA_FUNC_GREATER,  0.5f, false, "a=0 GREATER 0.5 (discard)");
+                run_alpha(vbuf_a0,   NVN_ALPHA_FUNC_GEQUAL,   0.5f, false, "a=0 GEQUAL 0.5 (discard)");
+                run_alpha(vbuf_a0,   NVN_ALPHA_FUNC_LESS,     0.5f, true,  "a=0 LESS 0.5 (pass)");
+                run_alpha(vbuf_a0,   NVN_ALPHA_FUNC_ALWAYS,   0.5f, true,  "a=0 ALWAYS (pass)");
+                run_alpha(vbuf_addr, NVN_ALPHA_FUNC_GREATER,  0.5f, true,  "a=1 GREATER 0.5 (pass)");
+                run_alpha(vbuf_addr, NVN_ALPHA_FUNC_EQUAL,    1.0f, true,  "a=1 EQUAL 1.0 (pass)");
+                run_alpha(vbuf_addr, NVN_ALPHA_FUNC_NOTEQUAL, 1.0f, false, "a=1 NOTEQUAL 1.0 (discard)");
+                run_alpha(vbuf_addr, NVN_ALPHA_FUNC_NEVER,    0.0f, false, "a=1 NEVER (discard)");
+            }
+
+            // The CPU must read the same mip and array layers that the GPU filled.
+            {
+                const uint64_t tex = obj + 0x8400, view = obj + 0x8500;
+                const uint64_t region = pool_mem + 0x4200, source = pool_mem + 0x4240, dest = pool_mem + 0x4300;
+                ctx.x[0] = tex_bld; runtime.call(ctx, lookup("nvnTextureBuilderSetDefaults"));
+                ctx.x[0] = tex_bld; ctx.x[1] = NVN_TEXTURE_TARGET_2D_ARRAY;
+                runtime.call(ctx, lookup("nvnTextureBuilderSetTarget"));
+                ctx.x[0] = tex_bld; ctx.x[1] = NVN_FORMAT_RGBA8;
+                runtime.call(ctx, lookup("nvnTextureBuilderSetFormat"));
+                ctx.x[0] = tex_bld; ctx.x[1] = 8; ctx.x[2] = 8; ctx.x[3] = 3;
+                runtime.call(ctx, lookup("nvnTextureBuilderSetSize3D"));
+                ctx.x[0] = tex_bld; ctx.x[1] = 2; runtime.call(ctx, lookup("nvnTextureBuilderSetLevels"));
+                ctx.x[0] = tex_bld; ctx.x[1] = pool; ctx.x[2] = 0x420000;
+                runtime.call(ctx, lookup("nvnTextureBuilderSetStorage"));
+                ctx.x[0] = tex; ctx.x[1] = tex_bld; runtime.call(ctx, lookup("nvnTextureInitialize"));
+                if (!ctx.x[0]) throw std::runtime_error("Could not initialize array readback fixture");
+                ctx.x[0] = view; runtime.call(ctx, lookup("nvnTextureViewSetDefaults"));
+                ctx.x[0] = view; ctx.x[1] = 1; ctx.x[2] = 1;
+                runtime.call(ctx, lookup("nvnTextureViewSetLevels"));
+                ctx.x[0] = view; ctx.x[1] = 1; ctx.x[2] = 2;
+                runtime.call(ctx, lookup("nvnTextureViewSetLayers"));
+                st(region, NVNcopyRegion{0, 0, 0, 4, 4, 2});
+                for (uint32_t i = 0; i < 32; ++i) st(source + 4 * i, 0xff000000u | i);
+
+                begin_cmd();
+                ctx.x[0] = cmd; ctx.x[1] = source; ctx.x[2] = tex; ctx.x[3] = view;
+                ctx.x[4] = region; ctx.x[5] = 0;
+                runtime.call(ctx, lookup("nvnCommandBufferCopyBufferToTexture"));
+                submit_and_present();
+                ctx.x[0] = tex; ctx.x[1] = view; ctx.x[2] = region; ctx.x[3] = dest;
+                runtime.call(ctx, lookup("nvnTextureReadTexels"));
+                for (uint32_t i = 0; i < 32; ++i)
+                    if (ld<uint32_t>(dest + 4 * i) != (0xff000000u | i))
+                        throw std::runtime_error("ReadTexels returned the wrong mip or layer");
+            }
+
+            // A BC1 clear through an RG32UI view writes the requested encoded blocks.
+            const uint64_t bc_tex = obj + 0x8000, bc_view = obj + 0x8100;
+            const uint64_t bc_region = pool_mem + 0x3700, bc_colors = pool_mem + 0x3740;
+            const uint64_t bc_readback = pool_mem + 0x3780;
+            ctx.x[0] = tex_bld; runtime.call(ctx, lookup("nvnTextureBuilderSetDefaults"));
+            ctx.x[0] = tex_bld; ctx.x[1] = NVN_TEXTURE_TARGET_2D; runtime.call(ctx, lookup("nvnTextureBuilderSetTarget"));
+            ctx.x[0] = tex_bld; ctx.x[1] = NVN_FORMAT_RGBA_DXT1; runtime.call(ctx, lookup("nvnTextureBuilderSetFormat"));
+            ctx.x[0] = tex_bld; ctx.x[1] = 9; ctx.x[2] = 8; runtime.call(ctx, lookup("nvnTextureBuilderSetSize2D"));
+            ctx.x[0] = tex_bld; ctx.x[1] = pool; ctx.x[2] = 0x400000; runtime.call(ctx, lookup("nvnTextureBuilderSetStorage"));
+            ctx.x[0] = bc_tex; ctx.x[1] = tex_bld; runtime.call(ctx, lookup("nvnTextureInitialize"));
+            if (!ctx.x[0]) throw std::runtime_error("Could not initialize the compressed clear fixture");
+            ctx.x[0] = bc_view; runtime.call(ctx, lookup("nvnTextureViewSetDefaults"));
+            ctx.x[0] = bc_view; ctx.x[1] = NVN_FORMAT_RG32UI; runtime.call(ctx, lookup("nvnTextureViewSetFormat"));
+
+            auto clear_bc_blocks = [&](NVNcopyRegion region, const std::array<uint32_t, 4> &words) {
+                st(bc_region, region);
+                st(bc_colors, words);
+                ctx.x[0] = cmd; ctx.x[1] = bc_tex; ctx.x[2] = bc_view; ctx.x[3] = bc_region;
+                ctx.x[4] = bc_colors; ctx.x[5] = 3;
+                runtime.call(ctx, lookup("nvnCommandBufferClearTextureui"));
+            };
+            constexpr std::array<uint32_t, 4> base_block{0xf800f800, 0x00000000, 0, 0};
+            constexpr std::array<uint32_t, 4> edge_block{0x07e007e0, 0x55555555, 0, 0};
+            begin_cmd();
+            clear_bc_blocks({0, 0, 0, 3, 2, 1}, base_block);
+            clear_bc_blocks({2, 1, 0, 1, 1, 1}, edge_block);
+            st(bc_region, NVNcopyRegion{0, 0, 0, 9, 8, 1});
+            ctx.x[0] = cmd; ctx.x[1] = bc_tex; ctx.x[2] = 0; ctx.x[3] = bc_region;
+            ctx.x[4] = bc_readback; ctx.x[5] = 0;
+            runtime.call(ctx, lookup("nvnCommandBufferCopyTextureToBuffer"));
+            submit_and_present();
+            for (uint32_t i = 0; i < 6; ++i) {
+                const auto &block = i == 5 ? edge_block : base_block;
+                if (ld<uint32_t>(bc_readback + i * 8) != block[0] ||
+                    ld<uint32_t>(bc_readback + i * 8 + 4) != block[1])
+                    throw std::runtime_error("Compressed texture clear changed the wrong BC1 blocks");
+            }
+
+            // A mipmapped non-multiple-of-4 BC3 texture rendered through RGBA32UI color attachment views
+            // (both full-mip and partial-scissor reload passes) must land in the exact target mips without
+            // faulting or corrupting adjacent mips (AMD proprietary Windows driver staged block RT path).
+            {
+                const uint64_t bc3_tex = obj + 0x8200;
+                const uint64_t bc3_v0 = obj + 0x8300, bc3_v1 = obj + 0x8380, bc3_v2 = obj + 0x8400;
+                const uint64_t bc3_rt_slot = pool_mem + 0x3800, bc3_rt_view = pool_mem + 0x3808;
+                const uint64_t bc3_clr = pool_mem + 0x3820;
+                const uint64_t bc3_rb0 = pool_mem + 0x3900;  // 8*12*16 = 1536 bytes (0x600)
+                const uint64_t bc3_rb1 = pool_mem + 0x3f00;  // 4*6*16  = 384 bytes (0x180)
+                const uint64_t bc3_rb2 = pool_mem + 0x4100;  // 2*3*16  = 96 bytes (0x60)
+                ctx.x[0] = tex_bld; runtime.call(ctx, lookup("nvnTextureBuilderSetDefaults"));
+                ctx.x[0] = tex_bld; ctx.x[1] = NVN_TEXTURE_TARGET_2D; runtime.call(ctx, lookup("nvnTextureBuilderSetTarget"));
+                ctx.x[0] = tex_bld; ctx.x[1] = NVN_FORMAT_RGBA_DXT5; runtime.call(ctx, lookup("nvnTextureBuilderSetFormat"));
+                ctx.x[0] = tex_bld; ctx.x[1] = 30; ctx.x[2] = 46; runtime.call(ctx, lookup("nvnTextureBuilderSetSize2D"));
+                ctx.x[0] = tex_bld; ctx.x[1] = 4; runtime.call(ctx, lookup("nvnTextureBuilderSetLevels"));
+                ctx.x[0] = tex_bld; ctx.x[1] = pool; ctx.x[2] = 0x410000; runtime.call(ctx, lookup("nvnTextureBuilderSetStorage"));
+                ctx.x[0] = bc3_tex; ctx.x[1] = tex_bld; runtime.call(ctx, lookup("nvnTextureInitialize"));
+                if (!ctx.x[0]) throw std::runtime_error("Could not initialize the BC3 mip RT fixture");
+                auto init_bc3_view = [&](uint64_t vaddr, uint32_t mip) {
+                    ctx.x[0] = vaddr; runtime.call(ctx, lookup("nvnTextureViewSetDefaults"));
+                    ctx.x[0] = vaddr; ctx.x[1] = NVN_FORMAT_RGBA32UI; runtime.call(ctx, lookup("nvnTextureViewSetFormat"));
+                    ctx.x[0] = vaddr; ctx.x[1] = mip; ctx.x[2] = 1; runtime.call(ctx, lookup("nvnTextureViewSetLevels"));
+                };
+                init_bc3_view(bc3_v0, 0);
+                init_bc3_view(bc3_v1, 1);
+                init_bc3_view(bc3_v2, 2);
+                constexpr std::array<uint32_t, 4> m0_blk{0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u};
+                constexpr std::array<uint32_t, 4> m1_blk{0xa1b2c3d4u, 0xe5f60718u, 0x293a4b5cu, 0x6d7e8f90u};
+                constexpr std::array<uint32_t, 4> m1_patch{0xdeadbeefu, 0xcafebabeu, 0x13579bdfu, 0x2468ace0u};
+                constexpr std::array<uint32_t, 4> m2_blk{0x01020304u, 0x05060708u, 0x090a0b0cu, 0x0d0e0f10u};
+                auto bind_and_clear_mip = [&](uint64_t vaddr, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
+                                              const std::array<uint32_t, 4> &val) {
+                    st(bc3_rt_slot, bc3_tex);
+                    st(bc3_rt_view, vaddr);
+                    st(bc3_clr, val);
+                    ctx.x[0] = cmd; ctx.x[1] = 1; ctx.x[2] = bc3_rt_slot; ctx.x[3] = bc3_rt_view;
+                    ctx.x[4] = 0; ctx.x[5] = 0; runtime.call(ctx, lookup("nvnCommandBufferSetRenderTargets"));
+                    ctx.x[0] = cmd; ctx.x[1] = sx; ctx.x[2] = sy; ctx.x[3] = sw; ctx.x[4] = sh;
+                    runtime.call(ctx, lookup("nvnCommandBufferSetScissor"));
+                    ctx.x[0] = cmd; ctx.x[1] = 0; ctx.x[2] = bc3_clr; ctx.x[3] = 0xf;
+                    runtime.call(ctx, lookup("nvnCommandBufferClearColorui"));
+                };
+                begin_cmd();
+                bind_and_clear_mip(bc3_v0, 0, 0, 8, 12, m0_blk);
+                bind_and_clear_mip(bc3_v1, 0, 0, 4, 6, m1_blk);
+                bind_and_clear_mip(bc3_v2, 0, 0, 2, 3, m2_blk);
+                // Rebind mip 1 and overwrite only block (1, 1) (upper-left origin in this session)
+                // to verify load_staged_block_rt preserves untouched blocks across separate passes.
+                bind_and_clear_mip(bc3_v1, 1, 1, 1, 1, m1_patch);
+                auto read_mip = [&](uint32_t mip, uint32_t mw, uint32_t mh, uint64_t dst) {
+                    ctx.x[0] = bc_view; runtime.call(ctx, lookup("nvnTextureViewSetDefaults"));
+                    ctx.x[0] = bc_view; ctx.x[1] = mip; ctx.x[2] = 1; runtime.call(ctx, lookup("nvnTextureViewSetLevels"));
+                    st(bc_region, NVNcopyRegion{0, 0, 0, static_cast<int>(mw), static_cast<int>(mh), 1});
+                    ctx.x[0] = cmd; ctx.x[1] = bc3_tex; ctx.x[2] = bc_view; ctx.x[3] = bc_region;
+                    ctx.x[4] = dst; ctx.x[5] = 0; runtime.call(ctx, lookup("nvnCommandBufferCopyTextureToBuffer"));
+                };
+                read_mip(0, 30, 46, bc3_rb0);
+                read_mip(1, 15, 23, bc3_rb1);
+                read_mip(2, 7, 11, bc3_rb2);
+                submit_and_present();
+                auto verify_block = [&](uint64_t addr, const std::array<uint32_t, 4> &exp, const char *what, uint32_t idx) {
+                    for (uint32_t w = 0; w < 4; ++w) {
+                        const uint32_t got = ld<uint32_t>(addr + w * 4);
+                        if (got != exp[w])
+                            throw std::runtime_error(std::string("BC3 mip RT block mismatch: ") + what +
+                                                     " idx=" + std::to_string(idx) + " w=" + std::to_string(w) +
+                                                     " got=" + std::to_string(got) + " exp=" + std::to_string(exp[w]));
+                    }
+                };
+                for (uint32_t i = 0; i < 8 * 12; ++i) verify_block(bc3_rb0 + i * 16, m0_blk, "mip0", i);
+                for (uint32_t y = 0; y < 6; ++y) {
+                    for (uint32_t x = 0; x < 4; ++x) {
+                        const bool is_patch = (x == 1 && y == 1);
+                        verify_block(bc3_rb1 + (y * 4 + x) * 16, is_patch ? m1_patch : m1_blk, "mip1", y * 4 + x);
+                    }
+                }
+                for (uint32_t i = 0; i < 2 * 3; ++i) verify_block(bc3_rb2 + i * 16, m2_blk, "mip2", i);
+            }
 
             const auto reg_st = engine.stats();
             std::cout << "Rendering regression tests OK (partial color/stencil clears, occ=" << occ_samples
@@ -980,7 +1321,8 @@ int main(int argc, char **argv) {
                     throw std::runtime_error("Diag mismatch for async_640x360_fr7");
 
                 // Case 6: Test REAL Splatoon 3 swapchain blit shaders (48c18ae612b2a45b VS + dd3d1e0ebf732428 FS)
-                const std::filesystem::path spv_dir =
+                const char *fixture_dir = std::getenv("DM_PC_TEST_S3_SHADER_DIR");
+                const std::filesystem::path spv_dir = fixture_dir && *fixture_dir ? fixture_dir :
                     "C:/Users/lizzy/Inkypaint/the game files/0100C2500FC20000-work/pc-spv-light";
                 if (std::filesystem::exists(spv_dir / "48c18ae612b2a45b.spv") &&
                     std::filesystem::exists(spv_dir / "dd3d1e0ebf732428.spv")) {
@@ -1060,7 +1402,7 @@ int main(int argc, char **argv) {
                     x2.x[0] = vs3; rt2.call(x2, lk2("nvnVertexStreamStateSetDefaults"));
                     x2.x[0] = vs3; x2.x[1] = 16; rt2.call(x2, lk2("nvnVertexStreamStateSetStride"));
 
-                    for (int fr = 0; fr < 5; ++fr) {
+                    for (int fr = 0; fr < 7; ++fr) {
                         x2.x[0] = cb2; x2.x[1] = p2; x2.x[2] = 0x40000; x2.x[3] = 0x10000; rt2.call(x2, lk2("nvnCommandBufferAddCommandMemory"));
                         x2.x[0] = cb2; x2.x[1] = pm2 + 0x50000; x2.x[2] = 0x4000; rt2.call(x2, lk2("nvnCommandBufferAddControlMemory"));
                         x2.x[0] = cb2; rt2.call(x2, lk2("nvnCommandBufferBeginRecording"));
@@ -1080,6 +1422,13 @@ int main(int argc, char **argv) {
                         x2.x[0] = cb2; x2.x[1] = 1; x2.x[2] = va3; rt2.call(x2, lk2("nvnCommandBufferBindVertexAttribState"));
                         x2.x[0] = cb2; x2.x[1] = 1; x2.x[2] = vs3; rt2.call(x2, lk2("nvnCommandBufferBindVertexStreamState"));
                         x2.x[0] = cb2; x2.x[1] = 0; x2.x[2] = pm2 + 0x29000; x2.x[3] = sizeof qv; rt2.call(x2, lk2("nvnCommandBufferBindVertexBuffer"));
+                        if (fr >= 5) {
+                            // The inline update list starts at zero each submission, even for the same UBO.
+                            x2.x[0] = cb2; x2.x[1] = pm2 + 0x2a000; x2.x[2] = 256;
+                            x2.x[3] = 7 * sizeof(float); x2.x[4] = sizeof(float);
+                            x2.x[5] = update_data + (fr - 5) * sizeof(float);
+                            rt2.call(x2, lk2("nvnCommandBufferUpdateUniformBuffer"));
+                        }
                         x2.x[0] = cb2; x2.x[1] = NVN_DRAW_PRIMITIVE_TRIANGLES; x2.x[2] = 0; x2.x[3] = 6; rt2.call(x2, lk2("nvnCommandBufferDrawArrays"));
                         if (fr == 4) {
                             // The earlier draw must see the original transform. The overlapping
@@ -1098,6 +1447,12 @@ int main(int argc, char **argv) {
                         x2.x[0] = s2; x2.x[1] = UINT64_MAX; rt2.call(x2, lk2("nvnSyncWait"));
                         x2.x[0] = q2; x2.x[1] = w2; x2.x[2] = 0; rt2.call(x2, lk2("nvnQueuePresentTexture"));
                         std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                        if (fr >= 4) {
+                            e2.readback_last_frame(px, rw, rh);
+                            const uint8_t *center = px.data() + ((rh / 2) * rw + (rw / 2)) * 4;
+                            if ((center[1] >= 200) != (fr != 5))
+                                throw std::runtime_error("Inline uniform update used the wrong submission's transform");
+                        }
                     }
                     e2.readback_last_frame(px, rw, rh);
                     const uint8_t *sc = px.data() + ((rh / 2) * rw + (rw / 2)) * 4;
@@ -1273,6 +1628,80 @@ int main(int argc, char **argv) {
                     if (p_gmask[0] != 0 || p_gmask[1] < 200 || p_gmask[2] != 0) throw std::runtime_error("EDS3 colorWriteMask(0x2) broken: " + fmt_rgba(p_gmask));
                     if (p_restore[0] < 30 || p_restore[1] < 200 || p_restore[2] < 60) throw std::runtime_error("EDS3 restore broken: " + fmt_rgba(p_restore));
                 }
+        }
+        if (const char *vs_ctl_p = std::getenv("DM_PC_TEST_XLATE_VS_CTL"),
+            *vs_code_p = std::getenv("DM_PC_TEST_XLATE_VS_CODE"),
+            *fs_ctl_p = std::getenv("DM_PC_TEST_XLATE_FS_CTL"),
+            *fs_code_p = std::getenv("DM_PC_TEST_XLATE_FS_CODE");
+            vs_ctl_p && *vs_ctl_p && vs_code_p && *vs_code_p && fs_ctl_p && *fs_ctl_p && fs_code_p && *fs_code_p) {
+            auto load_blob = [](const char *p) {
+                std::ifstream f(p, std::ios::binary | std::ios::ate);
+                if (!f) throw std::runtime_error(std::string("missing test shader blob: ") + p);
+                const auto n = f.tellg();
+                std::vector<uint8_t> out(static_cast<size_t>(n));
+                f.seekg(0);
+                f.read(reinterpret_cast<char *>(out.data()), n);
+                return out;
+            };
+            const auto vs_ctl = load_blob(vs_ctl_p), vs_code = load_blob(vs_code_p);
+            const auto fs_ctl = load_blob(fs_ctl_p), fs_code = load_blob(fs_code_p);
+            const auto tmp_dir = std::filesystem::temp_directory_path() / "inkypaint_vulkan_rt_xlate_test";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_dir, ec);
+            std::filesystem::create_directories(tmp_dir, ec);
+
+            pc_aot::GuestArena rt_arena(1ull << 39);
+            pc_aot::HorizonBoot rt_host{rt_arena};
+            const uint64_t rt_heap = 0x20000000ull;
+            rt_arena.resize_heap(rt_heap, 0, 0x400000ull);
+            auto put_mem = [&](uint64_t addr, const std::vector<uint8_t> &b) {
+                auto dst = rt_arena.writable(addr, b.size());
+                if (dst.size() != b.size()) throw std::runtime_error("put_mem failed");
+                std::memcpy(dst.data(), b.data(), b.size());
+            };
+            put_mem(rt_heap + 0x10000ull, vs_ctl);
+            put_mem(rt_heap + 0x20000ull, vs_code);
+            put_mem(rt_heap + 0x40000ull, fs_ctl);
+            put_mem(rt_heap + 0x50000ull, fs_code);
+
+            nvk::EngineConfig rt_cfg{};
+            rt_cfg.shader_dir = tmp_dir;
+            rt_cfg.windowed = false;
+            rt_cfg.async_pipelines = false;
+            nvk::VulkanNvnEngine rt_engine(rt_host, rt_cfg);
+
+            pc_aot::NvnProgramInfo prog{};
+            prog.serial = 99;
+            prog.stage_count = 2;
+            auto fill_st = [&](pc_aot::NvnShaderStageInfo &st, uint64_t ctl_a, uint64_t code_g,
+                               const std::vector<uint8_t> &ctl, const std::vector<uint8_t> &code) {
+                uint32_t nctl = 0, ncode = 0;
+                bool nvn2 = false;
+                if (!pc_aot::nvn_shader_control_lengths(ctl, nctl, ncode, nvn2) || nvn2 || ncode > code.size())
+                    throw std::runtime_error("invalid test NVN shader control/code");
+                st.control_address = ctl_a;
+                st.code_address = code_g;
+                st.code_size = ncode;
+                st.stage = pc_aot::nvn_detect_shader_stage(std::span<const uint8_t>(ctl).first(nctl),
+                                                           std::span<const uint8_t>(code).first(ncode));
+                st.has_key = pc_aot::nvn_compute_shader_key(std::span<const uint8_t>(ctl).first(nctl),
+                                                            std::span<const uint8_t>(code).first(ncode), st.key);
+                if (!st.has_key) throw std::runtime_error("shader key computation failed");
+            };
+            fill_st(prog.stages[0], rt_heap + 0x10000ull, rt_heap + 0x20000ull, vs_ctl, vs_code);
+            fill_st(prog.stages[1], rt_heap + 0x40000ull, rt_heap + 0x50000ull, fs_ctl, fs_code);
+            rt_engine.on_program_set_shaders(prog);
+
+            const std::string vs_key = prog.stages[0].hex_key();
+            const std::string fs_key = prog.stages[1].hex_key();
+            if (!std::filesystem::is_regular_file(tmp_dir / (vs_key + ".spv")) ||
+                !std::filesystem::is_regular_file(tmp_dir / (vs_key + ".res.json")) ||
+                !std::filesystem::is_regular_file(tmp_dir / (fs_key + ".spv")) ||
+                !std::filesystem::is_regular_file(tmp_dir / (fs_key + ".res.json"))) {
+                throw std::runtime_error("Runtime dmsh_xlate did not cache translated SPIR-V shaders");
+            }
+            std::cout << "  [runtime-xlate] OK vs=" << vs_key << " fs=" << fs_key << "\n";
+            std::filesystem::remove_all(tmp_dir, ec);
         }
         return 0;
     } catch (const std::exception &err) {

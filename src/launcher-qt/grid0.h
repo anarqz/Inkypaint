@@ -6,16 +6,21 @@
 #include <QMap>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <functional>
 
-/// GRID0+ client for the nxnative Windows Qt launcher.
+/// LinkSol client for the nxnative Windows Qt launcher.
 /// Launcher requests for the default server use the public account endpoint.
 /// Custom servers use the console hostname and the SwitchNet Local CA.
 namespace Grid0 {
 inline const QString defaultServer = QStringLiteral("login.doughston.dev");
 inline const QString legacyServer = QStringLiteral("89.168.58.206");
 inline const QString accountHost = QStringLiteral("e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com");
-inline const QString gameBuild = QStringLiteral("28C4287AEE36F7499DA60F3E68B54C70DA382D75");
+inline const QString gameBuild = QStringLiteral("90550D9101B015325E1A1C2D4195ADB462422D52");
+inline const QStringList supportedBuilds = {
+    QStringLiteral("90550D9101B015325E1A1C2D4195ADB462422D52"), // Splatoon 3 12.0.1 (v2883584)
+    QStringLiteral("28C4287AEE36F7499DA60F3E68B54C70DA382D75"), // Splatoon 3 11.3.0 (v2752512)
+};
 bool endpoint(const QString& server, QString* host, quint16* port);
 }
 
@@ -46,7 +51,7 @@ public:
     void call(const QString& method, const QString& path, const QJsonObject* json, Done done);
     /// Refreshes sign-in and produces the 3-line nxnative stdin credential payload.
     void gameCredential(std::function<void(const QByteArray& payload, const QString& error)> done);
-    /// Publishes PLAYING / ONLINE presence to GRID0+.
+    /// Publishes PLAYING / ONLINE presence to LinkSol.
     void setGamePresence(const QString& titleID, bool playing, std::function<void(const QString& error)> done = {});
     /// Downloads a friend's JPEG avatar from the SwitchNet/Nintendo image host.
     void profileImage(const QString& url, std::function<void(const QByteArray& jpeg, const QString& error)> done);
@@ -63,7 +68,7 @@ private:
 
 namespace Grid0Credentials {
 QString savedAccount();
-bool save(const QString& account, const QString& password, QString* error);
-QString load(const QString& account);
+bool save(const QString& account, const QString& password, const QString& server, QString* error);
+QString load(const QString& account, QString* server = nullptr);
 void remove(const QString& account);
 }

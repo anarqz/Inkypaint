@@ -2,6 +2,7 @@
 // Copyright 2026 the inkypaint contributors
 #pragma once
 #include "game.h"
+#include "uimessage.h"
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <functional>
@@ -15,7 +16,8 @@ public:
     explicit Grid0Patches(QObject* parent = nullptr);
     QString status() const { return status_; }
     QString tag() const { return tag_; }
-    QString failure() const { return failure_; }
+    QString failure() const { return failure_.text(); }
+    void notifyLanguageChanged() { emit changed(); }
 
     static bool installed(const GamePaths& paths);
     static bool compiledIn(const GamePaths& paths);
@@ -28,8 +30,9 @@ signals:
 
 private:
     void get(const QString& url, std::function<void(const QByteArray&, const QString& error)> done);
-    void fail(const QString& why);
+    void fail(const UiMessage& why);
     void setChanged(bool on);
     QNetworkAccessManager net_;
-    QString status_ = "unknown", tag_, failure_;
+    QString status_ = "unknown", tag_;
+    UiMessage failure_;
 };

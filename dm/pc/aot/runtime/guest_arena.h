@@ -13,7 +13,7 @@ namespace pc_aot {
 
 class GuestArena {
 public:
-    enum class State : uint32_t { Free = 0, CodeData = 4, Normal = 5, Stack = 11, ThreadLocal = 12 };
+    enum class State : uint32_t { Free = 0, Code = 3, CodeData = 4, Normal = 5, Stack = 11, ThreadLocal = 12, AliasCode = 14 };
     struct Region {
         uint64_t address, size;
         State state;
@@ -30,9 +30,15 @@ public:
     void resize_heap(uint64_t address, size_t current, size_t size);
     bool map_stack(uint64_t destination, uint64_t source, size_t size);
     bool unmap_stack(uint64_t destination, uint64_t source, size_t size);
+    bool map_process_memory(uint64_t destination, uint64_t source, size_t size);
+    bool unmap_process_memory(uint64_t destination, uint64_t source, size_t size);
+    bool map_physical_memory(uint64_t address, size_t size, int64_t *delta_bytes = nullptr);
+    bool unmap_physical_memory(uint64_t address, size_t size, int64_t *delta_bytes = nullptr);
     bool protect(uint64_t address, size_t size, uint32_t permission);
     bool set_attribute(uint64_t address, size_t size, uint32_t mask, uint32_t value);
     void map_image(uint64_t address, size_t size, const std::filesystem::path &path);
+    void map_image(uint64_t address, size_t size, const std::filesystem::path &path,
+                   uint64_t ro_offset, uint64_t data_offset);
     Region query(uint64_t address) const;
     std::span<const uint8_t> readable_prefix(uint64_t address, size_t limit) const;
     std::span<uint8_t> writable(uint64_t address, size_t size) const;
@@ -49,6 +55,8 @@ private:
     size_t rounded(size_t size) const;
 
     struct StackMapping { uint64_t destination, source, size; };
+    struct AliasMapping { uint64_t destination, source, size; bool shared; };
+    struct ImageBacking { uint64_t address, size; int fd; };
     struct Snapshot {
         std::vector<Region> regions;
         std::vector<StackMapping> stack_mappings;
@@ -63,6 +71,8 @@ private:
     mutable std::mutex mutex_;
     std::vector<Region> regions_;
     std::vector<StackMapping> stack_mappings_;
+    std::vector<AliasMapping> alias_mappings_;
+    std::vector<ImageBacking> image_backings_;
     std::atomic<const Snapshot *> snapshot_{nullptr};
     std::vector<std::unique_ptr<Snapshot>> snapshots_;
 };

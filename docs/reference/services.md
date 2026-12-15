@@ -1217,6 +1217,12 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** hooked (`hle_net.c`, `hle_offline.c`): the `nifm` IP queries with SDK 10's `socket::InAddr` / `in_addr` mangling; `prepo::AddSessionId` / `AddInternetConnectionStatus`; `ldn::GetNetworkConfig`; SDK 11's socket overloads with plain `sockaddr` / `int` arguments (`Connect`, `Accept`, `GetSockName`, `Get` / `SetSockOpt`, `Fcntl`, `Recv`, `Send`).
 - **Found on:** [Super Mario 3D World + Bowser's Fury](../../dm/games/010028600EBDA000/README.md) (SDK 10: `nifm`, `prepo`); [Big Brain Academy: Brain vs. Brain](../../dm/games/0100620012D6E000/README.md) (SDK 11.4.3: LDN, sockets).
 
+### Polling PC peer sockets allocated during every readiness check
+
+- **Cause:** PC `nn::socket` recreated both its host-descriptor array and socket references every time it checked for readiness. The guest transport often polls the same peer sockets repeatedly.
+- **Fix:** allocate the guest and host descriptor lists inline for small polls and reuse storage for larger lists until the call returns. Retain the host sockets across the kernel poll so a concurrent guest close cannot invalidate their file descriptors during the call.
+- **Check:** `aot-grid0` polls a ready UDP loopback socket through the guest API with one entry and 17 entries.
+
 ### SDK 21 socket initialization and overloads
 
 - **Symptom:** `[RED] sf: the game connects to service bsd:u itself, which the host does not serve` (and bsd:s, bsd:a) at the game's first socket call, then the game's own abort: Star Fox's `vsocket.nintendo.cpp:148` logs `socket: 4` and stops. With only the connection cut, the game's HTTP thread aborted a few seconds in: its event loop's `poll` returned -1 with errno 14 (EFAULT), and the loop tolerates only EINTR (`main+0xbe2efc4`).
@@ -1719,3 +1725,9 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** an NRR with 1 in the byte at +5 (the Switch 2's) has a header 0x180 bytes longer. The same fields follow it: program ID +0x4b0, size +0x4b8, hash table +0x4c0, its count +0x4c4.
 - **Fix:** `hle_ro.c` and `nro_collect.py` read the table by that byte.
 - **Found on:** [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md).
+### Linux RomFS reads shared a single stream cursor
+
+- **Symptom:** Loading a scene can make several guest loader threads read different ranges of the same RomFS image. Linux serialized these reads, while the Windows runner reads from a mapped image.
+- **Cause:** The Linux host used a single buffered stream and held a mutex across each seek and read.
+- **Fix:** Linux opens regular RomFS images once and uses positional reads into guest memory. Each reader uses its own offset and retries interrupted reads. Short reads still report failure. The AOT RomFS test reads distinct offsets concurrently through the same guest handle.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#found-on-this-game).

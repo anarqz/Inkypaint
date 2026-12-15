@@ -3,31 +3,42 @@
 import QtQuick
 import QtQuick.Layouts
 
-RowLayout {
+HudPlate {
+    id: root
     property string title
     property string hint
     property string path
     signal choose()
     Layout.fillWidth: true
-    spacing: 12
-    Text {
-        text: path === "" ? "＋" : "✔"
-        color: path === "" ? Theme.secondary : Theme.lime
-        font.pixelSize: 18
-        Layout.preferredWidth: 26
-        horizontalAlignment: Text.AlignHCenter
-    }
-    ColumnLayout {
-        spacing: 2
-        Layout.fillWidth: true
-        InkText { text: title; font.weight: Font.DemiBold; Layout.fillWidth: true }
-        InkText {
-            text: path === "" ? hint : path.split(/[\\/]/).pop()
-            kind: "caption"
-            elide: Text.ElideMiddle
-            wrapMode: Text.NoWrap
+    implicitHeight: row.implicitHeight + 16
+    cut: 7
+    fill: Theme.night
+    RowLayout {
+        id: row
+        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 9 }
+        spacing: 9
+        Rectangle {
+            implicitWidth: 6
+            implicitHeight: 6
+            radius: 3
+            color: root.path === "" ? Theme.tertiary : Theme.lime
+        }
+        ColumnLayout {
+            spacing: 2
             Layout.fillWidth: true
+            InkText { text: root.title; font.weight: Font.DemiBold; Layout.fillWidth: true }
+            InkText {
+                text: root.path === "" ? root.hint : root.path.split(/[\\/]/).pop()
+                kind: "caption"
+                elide: Text.ElideMiddle
+                wrapMode: Text.NoWrap
+                Layout.fillWidth: true
+            }
+        }
+        InkButton {
+            text: root.path === "" ? qsTr("Choose…") : qsTr("Change…")
+            Accessible.name: (root.path === "" ? qsTr("Choose %1") : qsTr("Change %1")).arg(root.title)
+            onClicked: root.choose()
         }
     }
-    InkButton { text: path === "" ? "Choose…" : "Change…"; onClicked: parent.choose() }
 }

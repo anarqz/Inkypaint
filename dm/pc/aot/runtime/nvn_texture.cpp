@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nvn_guest.h"
+#include "ui_icons.h"
 
 #include <array>
 #include <limits>
@@ -187,6 +188,7 @@ void initialize(Ctx *context) {
         }
         texture.address = pool.storage + state.offset;
     }
+    const uint8_t *packaged_ptr = nullptr;
     if (builder.packaged_data) {
         const auto source = arena.readable_prefix(builder.packaged_data, size);
         if (source.size() != size || !texture.address ||
@@ -194,13 +196,21 @@ void initialize(Ctx *context) {
             context->x[0] = 0;
             return;
         }
+        packaged_ptr = source.data();
+        texture.state.has_packaged_data = true;
+        if (auto *backend = host.gpu_backend)
+            backend->on_texture_write_texels(texture.address);
     }
     texture.serial = host.next_texture_serial.fetch_add(1, std::memory_order_relaxed);
     write_guest(context, context->x[0], texture);
+    ui_icons_on_texture_init(host, context->x[0], texture, packaged_ptr, size);
     context->x[0] = 1;
 }
 
-void finalize(Ctx *context) { write_guest(context, context->x[0], NvnTexture{}); }
+void finalize(Ctx *context) {
+    ui_icons_on_texture_finalize(context->x[0]);
+    write_guest(context, context->x[0], NvnTexture{});
+}
 
 void get_address(Ctx *context) {
     context->x[0] = read_guest<NvnTexture>(context, context->x[0]).address;
@@ -332,9 +342,17 @@ template<bool Image> void register_texture(Ctx *context) {
     if (pool_entry == host.texture_descriptors.end() || index >= pool.count)
         throw std::runtime_error("NVN texture descriptor index is outside its initialized pool");
     auto &descriptors = pool_entry->second;
+    auto mark_dirty = [&] {
+        if (host.dirty_texture_slots.size() < 2048) {
+            host.dirty_texture_slots.push_back({pool_address, index});
+        } else {
+            host.dirty_texture_slots.clear();
+            ++host.texture_pool_reset_gen;
+        }
+        host.texture_pool_dirty_gen = host.texture_pool_gen.fetch_add(1, std::memory_order_release) + 1;
+    };
     if (!context->x[2]) {
-        descriptors.erase(index);
-        host.texture_pool_gen.fetch_add(1, std::memory_order_release);
+        if (descriptors.erase(index)) mark_dirty();
         return;
     }
 
@@ -343,9 +361,16 @@ template<bool Image> void register_texture(Ctx *context) {
     auto texture = read_guest<NvnTexture>(context, context->x[2]);
     if (texture.magic != TextureMagic) throw std::runtime_error("Invalid NVN texture descriptor");
     if constexpr (Image) texture.state.description.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    else ui_icons_on_texture_registered(context->x[2], texture, index);
     const auto view = context->x[3] ? read_guest<view_t>(context, context->x[3]) : view_t{};
-    descriptors.insert_or_assign(index, TextureDescriptor{texture, view});
-    host.texture_pool_gen.fetch_add(1, std::memory_order_release);
+    const TextureDescriptor td{texture, view};
+    if (const auto existing = descriptors.find(index);
+        existing != descriptors.end() &&
+        std::memcmp(&existing->second, &td, sizeof td) == 0) {
+        return;
+    }
+    descriptors.insert_or_assign(index, td);
+    mark_dirty();
 }
 
 void debug_label(Ctx *) {

@@ -53,6 +53,23 @@ static class Program
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(5), outputSnapshot);
         main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(6), output);
         main.AtomicAdd(StorageKind.StorageBuffer, 1, Const(0), Const(7), Const(5)); // Unused atomic result.
+
+        // Nested else { if (...) { ... } else { ... } } chain: for SPIR-V targets,
+        // AstOptimizer must not flatten the inner If into an ElseIf sibling that
+        // SpirvGenerator would leave unreachable.
+        Operand sel = main.Load(StorageKind.StorageBuffer, 1, Const(0), Const(8));
+        Operand lblElseOuter = Label(), lblElseInner = Label(), lblJoin = Label();
+        main.BranchIfFalse(lblElseOuter, main.ICompareEqual(sel, Const(1)));
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(9), Const(111));
+        main.Branch(lblJoin);
+        main.MarkLabel(lblElseOuter);
+        main.BranchIfFalse(lblElseInner, main.ICompareEqual(sel, Const(2)));
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(9), Const(222));
+        main.Branch(lblJoin);
+        main.MarkLabel(lblElseInner);
+        main.Store(StorageKind.StorageBuffer, 1, Const(0), Const(9), Const(333));
+        main.MarkLabel(lblJoin);
+
         main.Return();
 
         // Forward formal input values through another by-reference call. Its

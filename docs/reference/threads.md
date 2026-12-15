@@ -15,9 +15,10 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 
 - **Symptom:** Windows reports `0xc0000005` in the lifted SDK's `SwitchToFiber` during boot, shortly after the first Vulkan presents.
 - **Symptom:** A thread-local fiber implementation then reported `Cannot resume a guest fiber without its original host stack` when another worker resumed the fiber.
+- **Symptom:** A Linux x86-64 Grid0+ run exits after the first frames and the guest network availability message. The log ends without a signal or stack trace.
 - **Cause:** `DispatchFiberContext` saves the old AArch64 stack and restores the next fiber's stack and link register. A lifted return used the previous native C++ continuation. Keeping that native stack in a worker-local table preserved the continuation only while the fiber stayed on that worker.
-- **Fix:** verify the SDK's register-frame implementation by its code fingerprint. Save the guest frame and suspend the corresponding Windows fiber. A scheduler publishes the native continuation after switching away from its stack. Any worker can then claim that continuation, restore the guest frame, and supply the current thread's TLS and interruption state. The worker's root stack stays on its own OS thread. Finalizing a suspended guest fiber releases its native stack.
-- **Found on:** [Splatoon 3 on Windows](../../HANDOFF.md#qt-launcher-and-grid0-boot). Gameplay verification is pending.
+- **Fix:** verify the SDK's register-frame implementation by its code fingerprint. Save the guest frame and suspend the corresponding native fiber. Windows uses Windows fibers and Linux x86-64 uses `swapcontext` with guarded native stacks. A scheduler publishes the native continuation after switching away from its stack. Any worker can then claim that continuation, restore the guest frame, and supply the current thread's TLS and interruption state. The worker's root stack stays on its own OS thread. Finalizing a suspended guest fiber releases its native stack.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md). Windows provided the original crash stack. Code review found Linux still used the lifted dispatcher. Confirming that it caused the Linux report requires a gameplay run.
 
 ### Publishing a new thread's scheduler fields
 

@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "kbm_input.h"
+#include "ui_icons.h"
+
+#include <cassert>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <vector>
+
+int main() {
+    using namespace pc_aot;
+
+    // 1. Key name mapping (letters, modifiers, mouse buttons, scroll wheel).
+    assert(KbmInput::code_from_name("W") == 87);
+    assert(KbmInput::code_from_name("Left Shift") == 340);
+    assert(KbmInput::code_from_name("Mouse Left") == kKbmMouseBase + 0);
+    assert(KbmInput::code_from_name("Mouse Right") == kKbmMouseBase + 1);
+    assert(KbmInput::code_from_name("Mouse Middle") == kKbmMouseBase + 2);
+    assert(KbmInput::code_from_name("Mouse X1") == kKbmMouseBase + 3);
+    assert(KbmInput::code_from_name("Mouse X2") == kKbmMouseBase + 4);
+    assert(KbmInput::code_from_name("Wheel Up") == kKbmWheelUp);
+    assert(KbmInput::code_from_name("Wheel Down") == kKbmWheelDown);
+    assert(KbmInput::code_from_name("None") < 0);
+
+    // 2. Circular stick clamping & radial deadzone.
+    int32_t sx = 32767, sy = 32767;
+    KbmInput::clamp_stick(sx, sy);
+    const double mag = std::hypot(double(sx), double(sy));
+    assert(mag <= 32768.0 && mag >= 32760.0);
+
+    int32_t dx = 0, dy = 0;
+    KbmInput::apply_radial_deadzone(0.10f, 0.05f, 0.20f, dx, dy);
+    assert(dx == 0 && dy == 0);
+    KbmInput::apply_radial_deadzone(1.0f, 0.0f, 0.20f, dx, dy);
+    assert(dx == 32767 && dy == 0);
+
+    // 3. KbmInput gameplay vs menu layer, wheel hold, native look delta, gyro motion, and controller handoff.
+    KbmInput kbm;
+    kbm.apply_ini_entry("Keyboard and mouse", "keyboard_mouse_enabled", "1");
+    kbm.apply_ini_entry("Keyboard and mouse", "native_mouse_camera", "1");
+    kbm.apply_ini_entry("Keyboard and mouse", "key_r", "Wheel Up");
+    kbm.on_key(87, true); // W -> LS up
+    kbm.on_mouse_button(0, true); // Mouse Left -> ZR
+    kbm.on_wheel(1.0f); // Wheel Up -> R
+    uint64_t btns = 0;
+    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    kbm.sample_pad(btns, lx, ly, rx, ry);
+    assert((btns & KbmInput::control_bit(KBM_ZR)) != 0);
+    assert((btns & KbmInput::control_bit(KBM_R)) != 0);
+    assert(ly == 32767 && lx == 0);
+
+    // Native mouse camera delta accumulation
+    kbm.on_mouse_moved(12.5f, -4.0f);
+    float ldx = 0.0f, ldy = 0.0f;
+    assert(kbm.take_look_delta(ldx, ldy));
+    assert(std::fabs(ldx - 12.5f) < 1e-4f && std::fabs(ldy + 4.0f) < 1e-4f);
+    assert(kbm.take_look_delta(ldx, ldy));
+    assert(ldx == 0.0f && ldy == 0.0f);
+
+    // Gyro mouse aim mode when native_mouse_camera is off
+    kbm.apply_ini_entry("Keyboard and mouse", "native_mouse_camera", "0");
+    kbm.apply_ini_entry("Keyboard and mouse", "mouse_aim", "1");
+    kbm.on_mouse_moved(100.0f, -50.0f);
+    const auto mot = kbm.sample_gyro_motion(5000000ull);
+    assert(mot.valid);
+    assert(std::fabs(mot.gyro_rad[2]) > 0.0f);
+
+    // Controller handoff suppresses KBM for 1.5s, keeps PS5 icons sticky, and disables
+    // native mouse camera so controller gyro works uninterrupted until KBM is used again.
+    kbm.apply_ini_entry("Keyboard and mouse", "native_mouse_camera", "1");
+    assert(kbm.native_mouse_camera_active());
+    assert(!kbm.using_controller());
+
+    kbm.note_controller_activity(true, ICON_PS5, 1000000000ull);
+    assert(!kbm.kbm_active());
+    assert(kbm.using_controller());
+    assert(!kbm.native_mouse_camera_active());
+    assert(kbm.active_icon_style() == ICON_PS5);
+
+    kbm.note_controller_activity(false, ICON_PS5, 3000000000ull); // +2.0s > 1.5s
+    assert(kbm.kbm_active());
+    assert(kbm.using_controller());             // stays on controller while aiming with gyro!
+    assert(!kbm.native_mouse_camera_active());  // native mouse cam stays off for controller gyro!
+    assert(!kbm.take_look_delta(ldx, ldy));
+    assert(kbm.active_icon_style() == ICON_PS5); // stays PS5 while idle!
+
+    kbm.on_key(87, true);
+    assert(!kbm.using_controller());
+    assert(kbm.native_mouse_camera_active());
+    assert(kbm.active_icon_style() == ICON_KEYBOARD); // switches back on real KBM input!
+
+    // Deliberate physical controller gyro motion wakes controller mode after KBM cooldown
+    kbm.note_controller_gyro_activity(UINT64_MAX);
+    assert(kbm.using_controller());
+    assert(!kbm.native_mouse_camera_active());
+    assert(kbm.active_icon_style() == ICON_PS5);
+
+    // Explicit window-click capture reactivates KBM + native mouse camera immediately
+    kbm.activate_kbm();
+    assert(!kbm.using_controller());
+    assert(kbm.native_mouse_camera_active());
+    assert(kbm.active_icon_style() == ICON_KEYBOARD);
+
+    // Controller name / VID detection
+    assert(KbmInput::detect_gamepad_icon_style("DualSense Wireless Controller", "") == ICON_PS5);
+    assert(KbmInput::detect_gamepad_icon_style("Nintendo Switch Pro Controller", "") == ICON_SWITCH);
+    assert(KbmInput::detect_gamepad_icon_style("Xbox Series X Controller", "") == ICON_XBOX);
+
+    // 4. Short key names, Gameplay vs Menu primary binding selection, & dynamic icon pack parser
+    assert(ui_icons_short_key_name("Left Shift,Mouse Right") == "LSHFT");
+    assert(ui_icons_short_key_name("Return,F") == "ENT");
+    assert(ui_icons_short_key_name("-") == "MINUS");
+    assert(ui_icons_short_key_name("=") == "PLUS");
+    assert(ui_icons_short_key_name("Mouse Left") == "M1");
+    assert(ui_icons_short_key_name("Wheel Up") == "WUP");
+    assert(ui_icons_short_key_name("Space") == "SPC");
+    assert(ui_icons_short_key_name("None") == "----");
+
+    {
+        KbmInput layer_kbm;
+        // Gameplay layer: picks first mapping from play bindings
+        assert(layer_kbm.primary_binding_name(KBM_R) == "Mouse Right");
+        assert(layer_kbm.primary_binding_name(KBM_L) == "L");
+        assert(layer_kbm.primary_binding_name(KBM_B) == "Space");
+        assert(layer_kbm.primary_binding_name(KBM_A) == "Return");
+        // Menu layer: switches to first mapping from menu bindings (never alt mappings)
+        layer_kbm.set_menu_active(true, 1000000000ull);
+        assert(layer_kbm.primary_binding_name(KBM_R) == "E");
+        assert(layer_kbm.primary_binding_name(KBM_L) == "Q");
+        assert(layer_kbm.primary_binding_name(KBM_B) == "Backspace");
+        assert(layer_kbm.primary_binding_name(KBM_A) == "Return");
+        layer_kbm.apply_ini_entry("Keyboard and mouse", "menu_key_b", "Escape,Mouse Right");
+        assert(layer_kbm.primary_binding_name(KBM_B) == "Escape");
+        // Returning to gameplay restores gameplay bindings after menu hysteresis
+        layer_kbm.set_menu_active(false, 2000000000ull);
+        assert(layer_kbm.primary_binding_name(KBM_R) == "Mouse Right");
+        assert(layer_kbm.primary_binding_name(KBM_B) == "Space");
+
+        // Cumulative small mouse movements (e.g. 1000 Hz mouse) wake KBM from controller mode
+        layer_kbm.note_controller_activity(true, ICON_PS5, 1000000000ull);
+        layer_kbm.note_controller_activity(false, ICON_PS5, 3000000000ull);
+        assert(layer_kbm.using_controller());
+        for (int i = 0; i < 3; ++i) layer_kbm.on_mouse_moved(1.5f, 0.0f);
+        assert(layer_kbm.using_controller());
+        layer_kbm.on_mouse_moved(2.0f, 0.0f);
+        assert(!layer_kbm.using_controller());
+        assert(layer_kbm.native_mouse_camera_active());
+    }
+
+    const auto pack_dir = std::filesystem::temp_directory_path() / "inkypaint_icon_pack_test";
+    std::error_code ec;
+    std::filesystem::remove_all(pack_dir, ec);
+    std::filesystem::create_directories(pack_dir, ec);
+
+    // Write valid 100x90 ASTC 4x4 header + 9200 block bytes
+    {
+        std::vector<uint8_t> astc(16 + 25 * 23 * 16, 0);
+        astc[0] = 0x13; astc[1] = 0xab; astc[2] = 0xa1; astc[3] = 0x5c;
+        astc[4] = 4; astc[5] = 4; astc[6] = 1;
+        astc[7] = 100; astc[10] = 90; astc[13] = 1;
+        std::ofstream f(pack_dir / "key-M1.astc", std::ios::binary);
+        f.write(reinterpret_cast<const char *>(astc.data()), static_cast<std::streamsize>(astc.size()));
+    }
+    // Write valid 100x100 RGBA glyph
+    {
+        std::vector<uint8_t> rgba(100 * 100 * 4, 255);
+        std::ofstream f(pack_dir / "glyph-A.rgba", std::ios::binary);
+        f.write(reinterpret_cast<const char *>(rgba.data()), static_cast<std::streamsize>(rgba.size()));
+    }
+    {
+        std::ofstream f(pack_dir / "pack.txt");
+        f << "labels keyboard\n"
+          << "glyph A glyph-A.rgba\n"
+          << "art M1 key-M1.astc 54\n"
+          << "label A Enter\n";
+    }
+    const auto summary = ui_icons_inspect_pack(pack_dir);
+    assert(summary.loaded);
+    assert(summary.glyphs == 1);
+    assert(summary.arts == 1);
+    assert(summary.labels == 1);
+    assert(summary.labels_keyboard);
+    assert(!summary.buttons_pad);
+    std::filesystem::remove_all(pack_dir, ec);
+
+    std::cout << "aot-kbm-icons passed\n";
+    return 0;
+}

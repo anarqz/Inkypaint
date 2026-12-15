@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nvn_guest.h"
 #include "nvn_obj.h"
+#include "ui_icons.h"
 
 #include <algorithm>
 #include <array>
@@ -48,6 +49,15 @@ struct GuestEventHeader {
 CommandBuffer load(const Ctx *context, uint64_t address) {
     auto buffer = read_guest<CommandBuffer>(context, address);
     if (buffer.magic != CommandMagic) throw std::runtime_error("Invalid NVN command buffer");
+    return buffer;
+}
+
+CommandBuffer *map_command_buffer(const Ctx *context, uint64_t address) {
+    auto span = horizon(context).arena.writable(address, sizeof(CommandBuffer));
+    if (span.size() != sizeof(CommandBuffer))
+        throw std::runtime_error("Invalid NVN command buffer");
+    auto *buffer = reinterpret_cast<CommandBuffer *>(span.data());
+    if (buffer->magic != CommandMagic) throw std::runtime_error("Invalid NVN command buffer");
     return buffer;
 }
 
@@ -233,10 +243,11 @@ void end(Ctx *context) {
 
 void record_bytes(Ctx *context, uint32_t opcode, const void *payload, size_t payload_size) {
     const auto address = context->x[0];
-    auto buffer = load(context, address);
-    if (!buffer.recording) throw std::runtime_error("NVN command buffer is not recording");
+    auto *buf_ptr = map_command_buffer(context, address);
+    if (!buf_ptr->recording) throw std::runtime_error("NVN command buffer is not recording");
     const auto length = (sizeof(op_hdr) + payload_size + 7) & ~size_t(7);
-    if (buffer.command_end - buffer.command_cursor < length) {
+    if (buf_ptr->command_end - buf_ptr->command_cursor < length) [[unlikely]] {
+        CommandBuffer buffer = *buf_ptr;
         if (buffer.callback && buffer.command_callback_enabled)
             request_memory(context, address, buffer, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, length);
         if (buffer.command_end - buffer.command_cursor < length) {
@@ -247,62 +258,92 @@ void record_bytes(Ctx *context, uint32_t opcode, const void *payload, size_t pay
             buffer.command_cursor = buffer.command_begin = aligned;
             buffer.command_end = aligned + grant;
         }
+        buf_ptr = map_command_buffer(context, address);
+        *buf_ptr = buffer;
     }
-    const bool oversize = length > CTL_CHUNK_MAX;
-    if (oversize || (buffer.chunk && buffer.command_cursor - buffer.chunk + length > CTL_CHUNK_MAX))
-        close_chunk(buffer);
-    flush_chunk(context, address, buffer);
+    // Keep recorded fences individually addressable when the queue gathers a submission.
+    const bool standalone = length > CTL_CHUNK_MAX || opcode == OP_FENCE_SYNC;
+    if (standalone || (buf_ptr->chunk && buf_ptr->command_cursor - buf_ptr->chunk + length > CTL_CHUNK_MAX))
+        close_chunk(*buf_ptr);
+    if (buf_ptr->pending) {
+        CommandBuffer buffer = *buf_ptr;
+        flush_chunk(context, address, buffer);
+        buf_ptr = map_command_buffer(context, address);
+        *buf_ptr = buffer;
+    }
     const op_hdr header{opcode, static_cast<uint32_t>(length)};
-    const auto output = horizon(context).arena.writable(buffer.command_cursor, length);
+    const auto output = horizon(context).arena.writable(buf_ptr->command_cursor, length);
     if (output.size() != length) throw std::runtime_error("Invalid NVN command memory for record");
     std::memcpy(output.data(), &header, sizeof header);
     if (payload_size) std::memcpy(output.data() + sizeof header, payload, payload_size);
-    std::ranges::fill(output.subspan(sizeof header + payload_size), uint8_t{0});
-    if (oversize) {
-        buffer.pending = ctl_e(CTL_CHUNK, reinterpret_cast<const void *>(buffer.command_cursor), CTL_ONE);
-    } else if (!buffer.chunk) {
-        buffer.chunk = buffer.command_cursor;
+    const size_t pad = length - (sizeof header + payload_size);
+    if (pad) std::memset(output.data() + sizeof header + payload_size, 0, pad);
+    if (standalone) {
+        buf_ptr->pending = ctl_e(CTL_CHUNK, reinterpret_cast<const void *>(buf_ptr->command_cursor), CTL_ONE);
+    } else if (!buf_ptr->chunk) {
+        buf_ptr->chunk = buf_ptr->command_cursor;
     }
-    buffer.command_cursor += length;
-    write_guest(context, address, buffer);
+    buf_ptr->command_cursor += length;
 }
 
 template<typename Payload> void record(Ctx *context, uint32_t opcode, const Payload &payload) {
     record_bytes(context, opcode, &payload, sizeof payload);
 }
 
-template<typename Visit> void visit_pieces(Ctx *context, uint64_t cursor, Visit visit, size_t *ctl_bytes = nullptr) {
-    std::unordered_set<uint64_t> links;
+template<bool ReadChunkBytes = true, typename Visit>
+void visit_pieces(Ctx *context, uint64_t cursor, Visit visit, size_t *ctl_bytes = nullptr) {
+    std::array<uint64_t, 8> small_links{};
+    size_t small_link_count = 0;
+    std::unordered_set<uint64_t> extra_links;
+    auto &arena = horizon(context).arena;
     for (;;) {
         if (!cursor || (cursor & 7)) throw std::runtime_error("Invalid NVN command handle");
         const auto entry = read_guest<uint64_t>(context, cursor);
         if (ctl_bytes) *ctl_bytes += sizeof(uint64_t);
         const auto address = reinterpret_cast<uintptr_t>(ctl_addr(entry));
         if (ctl_kind(entry) == CTL_LINK) {
-            if (entry & CTL_LAST || ctl_len(entry) || !links.insert(address).second)
+            bool dup = false;
+            for (size_t i = 0; i < small_link_count; ++i) {
+                if (small_links[i] == address) { dup = true; break; }
+            }
+            if (!dup) {
+                if (small_link_count < small_links.size()) {
+                    small_links[small_link_count++] = address;
+                } else {
+                    dup = !extra_links.insert(address).second;
+                }
+            }
+            if (entry & CTL_LAST || ctl_len(entry) || dup)
                 throw std::runtime_error("Invalid link in NVN command list");
             cursor = address;
             continue;
         }
         if (ctl_kind(entry) != CTL_CHUNK) throw std::runtime_error("Invalid NVN command list entry");
         size_t length = ctl_len(entry);
-        if (length == CTL_ONE) {
-            length = read_guest<op_hdr>(context, address).size;
-            if (length < sizeof(op_hdr) || (length & 7))
-                throw std::runtime_error("Invalid NVN record size");
-        }
-        if (length) {
-            const auto bytes = horizon(context).arena.readable_prefix(address, length);
-            if (bytes.size() != length) throw std::runtime_error("Unmapped NVN command chunk");
-            visit(entry & ~CTL_LAST, bytes);
+        if constexpr (ReadChunkBytes) {
+            if (length == CTL_ONE) {
+                length = read_guest<op_hdr>(context, address).size;
+                if (length < sizeof(op_hdr) || (length & 7))
+                    throw std::runtime_error("Invalid NVN record size");
+            }
+            if (length) {
+                const auto bytes = arena.readable_prefix(address, length);
+                if (bytes.size() != length) throw std::runtime_error("Unmapped NVN command chunk");
+                visit(entry & ~CTL_LAST, bytes);
+            }
+        } else {
+            if (length) {
+                visit(entry & ~CTL_LAST, std::span<const uint8_t>{});
+            }
         }
         if (entry & CTL_LAST) return;
         cursor += sizeof(uint64_t);
     }
 }
 
-template<typename Visit> void visit_handles(Ctx *context, uint64_t handles_addr, int32_t count,
-                                            Visit visit, size_t *ctl_bytes = nullptr) {
+template<bool ReadChunkBytes = true, typename Visit>
+void visit_handles(Ctx *context, uint64_t handles_addr, int32_t count,
+                   Visit visit, size_t *ctl_bytes = nullptr) {
     if (count < 0) throw std::runtime_error("Invalid NVN command handle count");
     if (!count) return;
     const auto length = sizeof(uint64_t) * size_t(count);
@@ -311,24 +352,26 @@ template<typename Visit> void visit_handles(Ctx *context, uint64_t handles_addr,
     for (int32_t i = 0; i < count; ++i) {
         uint64_t handle;
         std::memcpy(&handle, handles.data() + sizeof(handle) * size_t(i), sizeof(handle));
-        visit_pieces(context, handle, visit, ctl_bytes);
+        visit_pieces<ReadChunkBytes>(context, handle, visit, ctl_bytes);
     }
 }
 
 void call_commands(Ctx *context) {
     const auto address = context->x[0];
-    auto buffer = load(context, address);
-    if (!buffer.recording) throw std::runtime_error("NVN command buffer is not recording");
-    std::vector<uint64_t> pieces;
-    visit_handles(context, context->x[2], static_cast<int32_t>(context->x[1]),
-                  [&](uint64_t entry, auto) { pieces.push_back(entry); });
+    auto *buf_ptr = map_command_buffer(context, address);
+    if (!buf_ptr->recording) throw std::runtime_error("NVN command buffer is not recording");
+    thread_local std::vector<uint64_t> pieces;
+    pieces.clear();
+    visit_handles<false>(context, context->x[2], static_cast<int32_t>(context->x[1]),
+                         [&](uint64_t entry, auto) { pieces.push_back(entry); });
     if (pieces.empty()) return;
+    CommandBuffer buffer = *buf_ptr;
     close_chunk(buffer);
     for (const auto entry : pieces) {
         flush_chunk(context, address, buffer);
         buffer.pending = entry;
     }
-    write_guest(context, address, buffer);
+    *map_command_buffer(context, address) = buffer;
 }
 
 void copy_commands(Ctx *context) {
@@ -685,9 +728,10 @@ void bind_storage_buffer(Ctx *context) {
 }
 
 void bind_texture(Ctx *context) {
+    const uint64_t handle = ui_icons_bind_handle(context->x[3]);
     record(context, OP_BIND_TEX1, p_bind_tex1{static_cast<int32_t>(context->x[1]),
                                               static_cast<int32_t>(context->x[2]),
-                                              context->x[3]});
+                                              handle});
 }
 
 template<uint32_t Opcode, int32_t SlotBias, bool Deferred> void bind_handle_array(Ctx *context) {
@@ -697,16 +741,21 @@ template<uint32_t Opcode, int32_t SlotBias, bool Deferred> void bind_handle_arra
     const auto src = context->x[4];
     if (count <= 0) return;
     if (count > 32) throw std::runtime_error("Invalid NVN handle binding count");
+    const bool keep_copied_prompt = (Opcode == OP_BIND_TEX && Deferred && ui_icons_prompt_active());
     p_bind_handles payload{};
     payload.stage = stage;
     payload.first = first;
     payload.n = count;
-    payload.defer = Deferred ? 1 : 0;
-    payload.src = Deferred ? src : 0;
+    payload.defer = (Deferred && !keep_copied_prompt) ? 1 : 0;
+    payload.src = (Deferred && !keep_copied_prompt) ? src : 0;
     const size_t bytes = size_t(count) * sizeof(uint64_t);
     const auto input = horizon(context).arena.readable_prefix(src, bytes);
-    if (input.size() == bytes) std::memcpy(payload.h, input.data(), bytes);
-    else if (!Deferred) throw std::runtime_error("Invalid NVN handle array");
+    if (input.size() == bytes) {
+        std::memcpy(payload.h, input.data(), bytes);
+        if constexpr (Opcode == OP_BIND_TEX) ui_icons_bind_handles(payload.h, count);
+    } else if (!Deferred) {
+        throw std::runtime_error("Invalid NVN handle array");
+    }
     record_bytes(context, Opcode, &payload, offsetof(p_bind_handles, h) + bytes);
 }
 
@@ -715,7 +764,9 @@ template<uint32_t Opcode, int32_t SlotBias> void bind_single_handle(Ctx *context
     payload.stage = static_cast<int32_t>(context->x[1]);
     payload.first = static_cast<int32_t>(context->x[2]) + SlotBias;
     payload.n = 1;
-    payload.h[0] = context->x[3];
+    uint64_t h = context->x[3];
+    if constexpr (Opcode == OP_BIND_TEX) h = ui_icons_bind_handle(h);
+    payload.h[0] = h;
     record_bytes(context, Opcode, &payload, offsetof(p_bind_handles, h) + sizeof(uint64_t));
 }
 
@@ -1220,19 +1271,30 @@ constexpr Entry Entries[] = {
 } // namespace
 
 size_t nvn_linearize_command_handles(Ctx *context, uint64_t handles_addr, int32_t count,
-                                     std::vector<uint8_t> &out_stream, size_t &out_ctl_bytes) {
+                                     std::vector<uint8_t> &out_stream, size_t &out_ctl_bytes,
+                                     std::vector<uint64_t> *fenced_syncs) {
     out_ctl_bytes = 0;
     size_t cmd_bytes = 0;
-    visit_handles(context, handles_addr, count, [&](uint64_t, std::span<const uint8_t> bytes) {
-        const size_t start = out_stream.size();
-        out_stream.resize(start + bytes.size());
-        std::memcpy(out_stream.data() + start, bytes.data(), bytes.size());
+    if (out_stream.capacity() < 256 * 1024) out_stream.reserve(256 * 1024);
+    visit_handles<true>(context, handles_addr, count, [&](uint64_t entry, std::span<const uint8_t> bytes) {
+        if (fenced_syncs && ctl_len(entry) == CTL_ONE && bytes.size() == sizeof(op_hdr) + sizeof(uint64_t)) {
+            op_hdr header;
+            std::memcpy(&header, bytes.data(), sizeof header);
+            if (header.op == OP_FENCE_SYNC) {
+                uint64_t sync_addr;
+                std::memcpy(&sync_addr, bytes.data() + sizeof header, sizeof sync_addr);
+                fenced_syncs->push_back(sync_addr);
+            }
+        }
+        const size_t pos = out_stream.size();
+        out_stream.resize(pos + bytes.size());
+        std::memcpy(out_stream.data() + pos, bytes.data(), bytes.size());
         cmd_bytes += bytes.size();
     }, &out_ctl_bytes);
     const op_hdr end_hdr{OP_END, sizeof(op_hdr)};
-    const size_t end_pos = out_stream.size();
-    out_stream.resize(end_pos + sizeof end_hdr);
-    std::memcpy(out_stream.data() + end_pos, &end_hdr, sizeof end_hdr);
+    const size_t pos = out_stream.size();
+    out_stream.resize(pos + sizeof end_hdr);
+    std::memcpy(out_stream.data() + pos, &end_hdr, sizeof end_hdr);
     return cmd_bytes;
 }
 

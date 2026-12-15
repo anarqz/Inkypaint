@@ -97,11 +97,59 @@ void pl_end_vr(Ctx *) {}
 
 void font_load_font(Ctx *ctx) {
     auto &sf = horizon(ctx).shared_fonts;
+    std::lock_guard lock(sf.engine_lock(ctx->x[0]));
     const uint64_t orig_ptr = ctx->x[2];
     if (sf.is_bfttf_base(orig_ptr)) ctx->x[2] += 8;
     if (sf.orig_load_font) call_original(ctx, sf.orig_load_font);
     else ctx->x[0] = 0;
 }
+
+constexpr std::array<std::string_view, SharedFontService::EngineMethodCount> kEngineMethods = {
+    "_ZN2nn6fontll18ScalableFontEngine10InitializeEPvj",
+    "_ZN2nn6fontll18ScalableFontEngine8FinalizeEv",
+    "_ZN2nn6fontll18ScalableFontEngine7SetFontEPc",
+    "_ZN2nn6fontll18ScalableFontEngine8SetScaleEiiii",
+    "_ZN2nn6fontll18ScalableFontEngine8SetFlagsENS1_5FlagsE",
+    "_ZN2nn6fontll18ScalableFontEngine13SetBoldWeightEi",
+    "_ZN2nn6fontll18ScalableFontEngine15SetOutlineWidthEt",
+    "_ZN2nn6fontll18ScalableFontEngine11SetAutoHintEb",
+    "_ZN2nn6fontll18ScalableFontEngine8GetErrorEv",
+    "_ZN2nn6fontll18ScalableFontEngine14GetFontMetricsEPNS0_7MetricsE",
+    "_ZN2nn6fontll18ScalableFontEngine15CheckGlyphExistEj",
+    "_ZN2nn6fontll18ScalableFontEngine15AcquireGlyphmapEjt",
+    "_ZN2nn6fontll18ScalableFontEngine13ReleasesGlyphEPv",
+    "_ZN2nn6fontll18ScalableFontEngine10GetAdvanceEPsS2_PiS3_jt",
+    "_ZN2nn6fontll18ScalableFontEngine10GetKerningEPiS2_jj",
+    "_ZN2nn6fontll18ScalableFontEngine22CheckTtfKernTableExistEv",
+    "_ZN2nn6fontll18ScalableFontEngine22GetPointerToWorkBufferEv",
+    "_ZN2nn6fontll18ScalableFontEngine17AcquireOtfKerningEPKNS0_15OtfKerningTableEjjj",
+    "_ZN2nn6fontll18ScalableFontEngine20AcquireRawOtfKerningEPKNS0_15OtfKerningTableEjj",
+    "_ZN2nn6fontll18ScalableFontEngine22AcquireOtfKerningFirstEPKNS0_15OtfKerningTableEjj",
+    "_ZN2nn6fontll18ScalableFontEngine25AcquireRawOtfKerningFirstEPKNS0_15OtfKerningTableEj",
+    "_ZN2nn6fontll18ScalableFontEngine21AcquireOtfKerningLastEPKNS0_15OtfKerningTableEjj",
+    "_ZN2nn6fontll18ScalableFontEngine24AcquireRawOtfKerningLastEPKNS0_15OtfKerningTableEj",
+};
+
+template <size_t Index>
+void font_engine_locked(Ctx *ctx) {
+    auto &sf = horizon(ctx).shared_fonts;
+    const uint64_t orig = sf.engine_orig(Index);
+    if (!orig) {
+        ctx->x[0] = 0;
+        return;
+    }
+    std::lock_guard lock(sf.engine_lock(ctx->x[0]));
+    call_original(ctx, orig);
+}
+
+constexpr std::array<GuestFn, SharedFontService::EngineMethodCount> kEngineWrappers = {
+    font_engine_locked<0>,  font_engine_locked<1>,  font_engine_locked<2>,  font_engine_locked<3>,
+    font_engine_locked<4>,  font_engine_locked<5>,  font_engine_locked<6>,  font_engine_locked<7>,
+    font_engine_locked<8>,  font_engine_locked<9>,  font_engine_locked<10>, font_engine_locked<11>,
+    font_engine_locked<12>, font_engine_locked<13>, font_engine_locked<14>, font_engine_locked<15>,
+    font_engine_locked<16>, font_engine_locked<17>, font_engine_locked<18>, font_engine_locked<19>,
+    font_engine_locked<20>, font_engine_locked<21>, font_engine_locked<22>,
+};
 
 } // namespace
 
@@ -196,6 +244,20 @@ bool SharedFontService::is_bfttf_base(uint64_t addr) {
     return false;
 }
 
+bool SharedFontService::register_engine_orig(std::string_view name, uint64_t addr) {
+    if (name == "_ZN2nn6fontll18ScalableFontEngine8LoadFontEPcPKvjj") {
+        orig_load_font = addr;
+        return true;
+    }
+    for (size_t i = 0; i < EngineMethodCount; ++i) {
+        if (kEngineMethods[i] == name) {
+            engine_origs_[i] = addr;
+            return true;
+        }
+    }
+    return false;
+}
+
 GuestFn SharedFontService::override_for(std::string_view name) {
     struct Entry { std::string_view name; GuestFn fn; };
     static constexpr Entry Entries[] = {
@@ -213,6 +275,9 @@ GuestFn SharedFontService::override_for(std::string_view name) {
     };
     for (const auto &e : Entries) {
         if (e.name == name) return e.fn;
+    }
+    for (size_t i = 0; i < EngineMethodCount; ++i) {
+        if (kEngineMethods[i] == name) return kEngineWrappers[i];
     }
     return nullptr;
 }

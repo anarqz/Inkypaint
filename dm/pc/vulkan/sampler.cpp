@@ -53,11 +53,15 @@ VkBorderColor border_color(const std::array<float, 4> &b) {
 
 SamplerCache::~SamplerCache() { destroy(); }
 
-void SamplerCache::init(VkDevice device, float max_anisotropy, bool enable_anisotropy) {
+void SamplerCache::init(VkDevice device, float max_anisotropy, bool enable_anisotropy,
+                        float anisotropy_override, float lod_bias_offset, float max_lod_bias) {
     destroy();
     device_ = device;
     max_anisotropy_ = std::max(1.0f, max_anisotropy);
     enable_anisotropy_ = enable_anisotropy;
+    anisotropy_override_ = anisotropy_override;
+    lod_bias_offset_ = lod_bias_offset;
+    max_lod_bias_ = std::max(1.0f, max_lod_bias);
 }
 
 void SamplerCache::destroy() {
@@ -66,11 +70,17 @@ void SamplerCache::destroy() {
             if (sampler) vkDestroySampler(device_, sampler, nullptr);
     }
     cache_.clear();
+    default_sampler_ = VK_NULL_HANDLE;
     device_ = VK_NULL_HANDLE;
 }
 
-VkSampler SamplerCache::get(const pc_aot::SamplerState &state) {
-    const Key key{state};
+VkSampler SamplerCache::get(const pc_aot::SamplerState &state, bool allow_3d_overrides) {
+    const bool is_compare = state.compare_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE;
+    const bool trilinear = state.mag_filter == NVN_MAG_FILTER_LINEAR &&
+                           state.min_filter == NVN_MIN_FILTER_LINEAR_MIPMAP_LINEAR;
+    const bool apply_3d = allow_3d_overrides && trilinear && !is_compare &&
+                          (anisotropy_override_ > 0.0f || lod_bias_offset_ != 0.0f);
+    const Key key{state, apply_3d ? uint8_t(1) : uint8_t(0)};
     if (const auto it = cache_.find(key); it != cache_.end()) return it->second;
 
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -80,13 +90,17 @@ VkSampler SamplerCache::get(const pc_aot::SamplerState &state) {
     info.addressModeU = wrap_mode(state.wrap_s);
     info.addressModeV = wrap_mode(state.wrap_t);
     info.addressModeW = wrap_mode(state.wrap_r);
-    info.mipLodBias = state.lod_bias;
-    const float aniso = std::clamp(state.anisotropy, 1.0f, max_anisotropy_);
-    info.anisotropyEnable = (enable_anisotropy_ && aniso > 1.0f) ? VK_TRUE : VK_FALSE;
-    info.maxAnisotropy = info.anisotropyEnable ? aniso : 1.0f;
-    info.compareEnable = state.compare_mode == NVN_COMPARE_MODE_COMPARE_R_TO_TEXTURE ? VK_TRUE : VK_FALSE;
-    info.compareOp = compare_op(state.compare_func);
     const bool no_mips = (state.min_filter == NVN_MIN_FILTER_NEAREST || state.min_filter == NVN_MIN_FILTER_LINEAR);
+    const float raw_bias = apply_3d ? (state.lod_bias + lod_bias_offset_) : state.lod_bias;
+    info.mipLodBias = std::clamp(raw_bias, -max_lod_bias_, max_lod_bias_);
+    const float wanted_aniso = (apply_3d && anisotropy_override_ > 0.0f)
+        ? (anisotropy_override_ <= 1.0f ? 1.0f : std::max(state.anisotropy, anisotropy_override_))
+        : state.anisotropy;
+    const float aniso = std::clamp(wanted_aniso, 1.0f, max_anisotropy_);
+    info.anisotropyEnable = (enable_anisotropy_ && aniso > 1.0f && !no_mips && !is_compare) ? VK_TRUE : VK_FALSE;
+    info.maxAnisotropy = info.anisotropyEnable ? aniso : 1.0f;
+    info.compareEnable = is_compare ? VK_TRUE : VK_FALSE;
+    info.compareOp = compare_op(state.compare_func);
     info.minLod = no_mips ? 0.0f : state.min_lod;
     info.maxLod = no_mips ? 0.0f : std::max(state.min_lod, state.max_lod);
     info.borderColor = border_color(state.border);
@@ -99,13 +113,15 @@ VkSampler SamplerCache::get(const pc_aot::SamplerState &state) {
 }
 
 VkSampler SamplerCache::default_sampler() {
+    if (default_sampler_ != VK_NULL_HANDLE) return default_sampler_;
     constexpr pc_aot::SamplerState def{
         NVN_MIN_FILTER_LINEAR, NVN_MAG_FILTER_LINEAR,
         NVN_WRAP_MODE_REPEAT, NVN_WRAP_MODE_REPEAT, NVN_WRAP_MODE_REPEAT,
         NVN_COMPARE_MODE_NONE, NVN_COMPARE_FUNC_LESS, 0,
         0.0f, 1000.0f, 0.0f, 1.0f, {}
     };
-    return get(def);
+    default_sampler_ = get(def);
+    return default_sampler_;
 }
 
 } // namespace nvk

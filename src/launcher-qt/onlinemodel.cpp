@@ -31,15 +31,18 @@ static_assert(sizeof(Grid0FriendBin) == 248);
 
 OnlineModel::OnlineModel(QObject* parent) : QObject(parent) {
     QSettings s;
-    username_ = s.value("grid0User").toString();
-    if (username_.isEmpty()) username_ = Grid0Credentials::savedAccount();
+    username_ = Grid0Credentials::savedAccount();
+    if (username_.isEmpty()) username_ = s.value("grid0User").toString();
     server_ = s.value("grid0Server", Grid0::defaultServer).toString();
     if (!username_.isEmpty()) {
-        const QString password = Grid0Credentials::load(username_);
+        QString storedServer;
+        const QString password = Grid0Credentials::load(username_, &storedServer);
         if (!password.isNull()) {
+            if (!storedServer.isEmpty()) server_ = storedServer;
             session_ = new Grid0Session(server_, username_, password, this);
             account_ = "signedIn";
             s.setValue("grid0User", username_);
+            s.setValue("grid0Server", server_);
         }
     }
     connect(&patches_, &Grid0Patches::changed, this, &OnlineModel::changed);
@@ -65,6 +68,11 @@ void OnlineModel::setGamePaths(const GamePaths& paths) {
 }
 
 bool OnlineModel::playsOnline() const { return signedIn() && settings_ && settings_->raw("grid0") == "1"; }
+
+QString OnlineModel::playerName() const {
+    const QString nickname = me_.value("nickname").toString().trimmed();
+    return nickname.isEmpty() ? username_ : nickname;
+}
 
 void OnlineModel::setPlaysOnline(bool on) {
     if (!settings_) return;
@@ -154,7 +162,7 @@ void OnlineModel::fetchFriendAvatars(const GamePaths& paths) {
 void OnlineModel::prepareOnlineLaunch(const GamePaths& paths,
                                       std::function<void(const QByteArray&, const QString&, const QString&)> done) {
     if (!session_) {
-        done({}, QStringLiteral("Sign in to GRID0+ before playing online."), {});
+        done({}, tr("Sign in to LinkSol before playing online."), {});
         return;
     }
     activePaths_ = paths;
@@ -164,11 +172,15 @@ void OnlineModel::prepareOnlineLaunch(const GamePaths& paths,
             return;
         }
         // Best-effort refresh of friends snapshot and BCAT before launching the game.
-        auto pending = std::make_shared<int>(2);
+        auto pending = std::make_shared<int>(3);
         auto deliveryError = std::make_shared<QString>();
         auto complete = [pending, payload, done, deliveryError] {
             if (--(*pending) == 0) done(payload, {}, *deliveryError);
         };
+        session_->call("GET", "/emulator/v1/me", nullptr, [this, complete](const Grid0Response& r, const QString& why) {
+            if (why.isEmpty() && r.ok()) me_ = grid0Player(r.json());
+            complete();
+        });
         session_->call("GET", "/emulator/v1/friends", nullptr, [this, paths, complete](const Grid0Response& r, const QString& ferr) {
             if (ferr.isEmpty() && r.ok()) {
                 QList<QVariantMap> list;
@@ -208,9 +220,10 @@ void OnlineModel::setGameRunning(bool running, const GamePaths& paths) {
 }
 
 void OnlineModel::signIn(const QString& user, const QString& password, const QString& serverText) {
+    if (account_ == "signingIn" || gameRunning_) return;
     QString username = user.trimmed(), server = serverText.trimmed().isEmpty() ? Grid0::defaultServer : serverText.trimmed();
     if (username.isEmpty() || password.isEmpty()) {
-        error_ = "Enter your GRID0+ user name and password.";
+        error_ = uiMessage("Enter your LinkSol user name and password.");
         emit changed();
         return;
     }
@@ -222,7 +235,7 @@ void OnlineModel::signIn(const QString& user, const QString& password, const QSt
                     [this, candidate, username, password, server](const Grid0Response& r, const QString& why) {
                         QString problem = !why.isEmpty() ? why : !r.ok() ? r.message() : QString();
                         QString stored;
-                        if (problem.isEmpty() && !Grid0Credentials::save(username, password, &stored)) problem = stored;
+                        if (problem.isEmpty() && !Grid0Credentials::save(username, password, server, &stored)) problem = stored;
                         if (!problem.isEmpty()) {
                             candidate->deleteLater();
                             account_ = session_ ? "signedIn" : "signedOut";
@@ -230,7 +243,6 @@ void OnlineModel::signIn(const QString& user, const QString& password, const QSt
                             emit changed();
                             return;
                         }
-                        if (username_ != username && !username_.isEmpty()) Grid0Credentials::remove(username_);
                         username_ = username;
                         server_ = server;
                         QSettings s;
@@ -238,24 +250,31 @@ void OnlineModel::signIn(const QString& user, const QString& password, const QSt
                         s.setValue("grid0Server", server);
                         if (session_) session_->deleteLater();
                         session_ = candidate;
-                        busy_.remove("supportLogs");
+                        busy_.clear();
                         supportLogResult_.clear();
                         refreshing_ = 0;
                         me_ = grid0Player(r.json());
+                        friends_.clear();
+                        incoming_.clear();
+                        outgoing_.clear();
+                        refreshed_ = {};
+                        notice_.clear();
                         account_ = "signedIn";
                         setPlaysOnline(true);
+                        emit signedInSuccessfully();
                         refresh();
                     });
 }
 
 void OnlineModel::signOut() {
+    if (account_ == "signingIn" || gameRunning_) return;
     setPlaysOnline(false);
     Grid0Credentials::remove(username_);
     if (session_) session_->deleteLater();
     session_ = nullptr;
     friendsTimer_.stop();
     presenceTimer_.stop();
-    busy_.remove("supportLogs");
+    busy_.clear();
     supportLogResult_.clear();
     refreshing_ = 0;
     me_.clear();
@@ -275,8 +294,9 @@ void OnlineModel::refreshIfStale(int maxAgeSecs) {
 }
 
 void OnlineModel::refresh() {
-    if (!session_ || refreshing_) return;
+    if (!signedIn() || !session_ || refreshing_) return;
     refreshing_ = 3;
+    const QPointer<Grid0Session> source = session_;
     auto failure = std::make_shared<QString>();
     auto landed = [this, failure](const QString& why) {
         if (!why.isEmpty() && failure->isEmpty()) *failure = why;
@@ -293,11 +313,13 @@ void OnlineModel::refresh() {
         }
         emit changed();
     };
-    session_->call("GET", "/emulator/v1/me", nullptr, [this, landed](const Grid0Response& r, const QString& why) {
+    session_->call("GET", "/emulator/v1/me", nullptr, [this, source, landed](const Grid0Response& r, const QString& why) {
+        if (!source || source != session_) return;
         if (why.isEmpty() && r.ok()) me_ = grid0Player(r.json());
         landed(!why.isEmpty() ? why : r.ok() ? QString() : r.message());
     });
-    session_->call("GET", "/emulator/v1/friends", nullptr, [this, landed](const Grid0Response& r, const QString& why) {
+    session_->call("GET", "/emulator/v1/friends", nullptr, [this, source, landed](const Grid0Response& r, const QString& why) {
+        if (!source || source != session_) return;
         if (why.isEmpty() && r.ok()) {
             QList<QVariantMap> list;
             for (const QJsonValue& v : r.json().value("friends").toArray()) {
@@ -314,7 +336,8 @@ void OnlineModel::refresh() {
         }
         landed(!why.isEmpty() ? why : r.ok() ? QString() : r.message());
     });
-    session_->call("GET", "/emulator/v1/friend-requests", nullptr, [this, landed](const Grid0Response& r, const QString& why) {
+    session_->call("GET", "/emulator/v1/friend-requests", nullptr, [this, source, landed](const Grid0Response& r, const QString& why) {
+        if (!source || source != session_) return;
         if (why.isEmpty() && r.ok()) {
             auto read = [&r](const char* key) {
                 QVariantList out;
@@ -336,7 +359,7 @@ void OnlineModel::uploadSupportLogs(const QString& game, const QJsonObject& logs
     if (!session_ || busy_.contains("supportLogs")) return;
     supportLogResult_.clear();
     if (logs.isEmpty()) {
-        supportLogResult_ = "No game logs were found.";
+        supportLogResult_ = uiMessage("No game logs were found.");
         emit changed();
         return;
     }
@@ -348,7 +371,7 @@ void OnlineModel::uploadSupportLogs(const QString& game, const QJsonObject& logs
         if (session_ != session) return;
         busy_.remove("supportLogs");
         if (why.isEmpty() && r.ok())
-            supportLogResult_ = "Logs sent to GRID0+ support. " + r.json().value("report").toString();
+            supportLogResult_ = uiMessage("Logs sent to LinkSol support. %1", r.json().value("report").toString());
         else
             supportLogResult_ = why.isEmpty() ? r.message() : why;
         emit changed();
@@ -356,11 +379,13 @@ void OnlineModel::uploadSupportLogs(const QString& game, const QJsonObject& logs
 }
 
 void OnlineModel::act(const QString& key, const QString& method, const QString& path, const QJsonObject* json,
-                      const QString& done, std::function<void()> after) {
+                      const UiMessage& done, std::function<void()> after) {
     if (!session_ || busy_.contains(key)) return;
     busy_.insert(key);
     emit changed();
-    session_->call(method, path, json, [this, key, done, after](const Grid0Response& r, const QString& why) {
+    const QPointer<Grid0Session> source = session_;
+    session_->call(method, path, json, [this, source, key, done, after](const Grid0Response& r, const QString& why) {
+        if (!source || source != session_) return;
         busy_.remove(key);
         if (why.isEmpty() && r.ok()) {
             error_.clear();
@@ -379,18 +404,18 @@ void OnlineModel::sendRequest(const QString& code) {
     for (QChar c : code)
         if (c.isDigit()) digits += c;
     if (digits.size() != 12) {
-        error_ = "A friend code has twelve digits: SW-1234-5678-9012.";
+        error_ = uiMessage("A friend code has twelve digits: SW-1234-5678-9012.");
         emit changed();
         return;
     }
     QString formatted = "SW-" + digits.mid(0, 4) + "-" + digits.mid(4, 4) + "-" + digits.mid(8, 4);
     QJsonObject json{{"friendCode", formatted}};
-    act(formatted, "POST", "/emulator/v1/friend-requests", &json, "Friend request sent to " + formatted + ".",
+    act(formatted, "POST", "/emulator/v1/friend-requests", &json, uiMessage("Friend request sent to %1.", formatted),
         [this] { emit requestSent(); });
 }
 void OnlineModel::accept(const QString& id, const QString& nickname) {
     QJsonObject json;
-    act(id, "POST", "/emulator/v1/friend-requests/" + id + "/accept", &json, "You and " + nickname + " are friends now.");
+    act(id, "POST", "/emulator/v1/friend-requests/" + id + "/accept", &json, uiMessage("You and %1 are friends now.", nickname));
 }
 void OnlineModel::decline(const QString& id) {
     QJsonObject json;
@@ -401,7 +426,7 @@ void OnlineModel::cancel(const QString& id) {
     act(id, "POST", "/emulator/v1/friend-requests/" + id + "/cancel", &json, QString());
 }
 void OnlineModel::remove(const QString& id, const QString& nickname) {
-    act(id, "DELETE", "/emulator/v1/friends/" + id, nullptr, nickname + " was removed from your friends.");
+    act(id, "DELETE", "/emulator/v1/friends/" + id, nullptr, uiMessage("%1 was removed from your friends.", nickname));
 }
 void OnlineModel::dismissNotice() {
     notice_.clear();

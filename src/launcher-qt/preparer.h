@@ -2,6 +2,7 @@
 // Copyright 2026 the inkypaint contributors
 #pragma once
 #include "game.h"
+#include "uimessage.h"
 #include <QDateTime>
 #include <QObject>
 #include <QProcess>
@@ -11,16 +12,22 @@ class GameSources : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString base MEMBER base_ NOTIFY changed)
     Q_PROPERTY(QString update MEMBER update_ NOTIFY changed)
+    Q_PROPERTY(QStringList dlcs MEMBER dlcs_ NOTIFY changed)
+    Q_PROPERTY(QString dlcSummary READ dlcSummary NOTIFY changed)
     Q_PROPERTY(QString prodKeys MEMBER prodKeys_ NOTIFY changed)
     Q_PROPERTY(QString titleKeys MEMBER titleKeys_ NOTIFY changed)
     Q_PROPERTY(bool complete READ complete NOTIFY changed)
 public:
     using QObject::QObject;
     QString base_, update_, prodKeys_, titleKeys_;
+    QStringList dlcs_;
     bool complete() const { return !base_.isEmpty() && !update_.isEmpty() && !prodKeys_.isEmpty(); }
+    QString dlcSummary() const;
     Q_INVOKABLE void scan(const QString& folder);
     Q_INVOKABLE void take(const QString& file);
     Q_INVOKABLE void setSlot(const QString& slot, const QString& file);
+    Q_INVOKABLE void addDlc(const QString& file);
+    Q_INVOKABLE void clearDlcs();
 signals:
     void changed();
 };
@@ -39,15 +46,16 @@ class Preparer : public QObject {
 public:
     explicit Preparer(QObject* parent = nullptr);
     QString phase() const { return phase_; }
-    QString failure() const { return failure_; }
+    QString failure() const { return failure_.text(); }
     double fraction() const { return fraction_; }
-    QString detail() const { return detail_; }
+    QString detail() const { return detail_.text(); }
+    void notifyLanguageChanged() { emit changed(); }
     QStringList log() const { return log_; }
     bool running() const { return phase_ == "extracting" || phase_ == "recompiling"; }
     QString started() const;
     static int jobs();
 
-    void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false, bool applyGrid0Mods = false);
+    void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false, bool applyGrid0Mods = false, const QString& modsOff = {});
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void reset();
 
@@ -60,9 +68,10 @@ private:
     void consume(const QByteArray& bytes);
     void parse(const QString& row);
     void append(const QString& row, bool emitSignal = true);
-    void fail(const QString& why);
+    void fail(const UiMessage& why);
 
-    QString phase_ = "idle", failure_, detail_;
+    QString phase_ = "idle";
+    UiMessage failure_, detail_;
     double fraction_ = 0.0;
     QStringList log_;
     bool logDirty_ = false;

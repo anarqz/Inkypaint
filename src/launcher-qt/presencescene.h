@@ -34,7 +34,7 @@ struct LauncherState {
     QString phase;             // the Preparer's: idle, extracting, recompiling, installingDlc, done, failed
     double fraction = 0;       // the preparation's, 0 to 1
     bool playing = false;      // the game's process is running
-    bool online = false;       // it runs with the GRID0+ sign-in
+    bool online = false;       // it runs with the LinkSol sign-in
     bool raiders = false;      // the game is Splatoon Raiders, else Splatoon 3
     QString version;           // inkypaint's (0.2.0), on the large image's hover text; empty for none
     GameStatus game;

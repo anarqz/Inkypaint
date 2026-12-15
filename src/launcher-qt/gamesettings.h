@@ -5,11 +5,11 @@
 #include <QObject>
 #include <QVariantList>
 
-/// Minimal settings catalog for the nxnative Windows x86-64 + Vulkan launcher
-/// (player nickname, language, docked/handheld mode, frame rate cap, and online keys).
+/// Settings catalog for the nxnative Qt launcher (profile, display, controls & keybinds,
+/// dynamic button icon packs, graphics quality, LAN/ZeroTier adapter selection, shaders).
 class GameSettings : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QVariantList groups READ groups CONSTANT)
+    Q_PROPERTY(QVariantList groups READ groups NOTIFY changed)
     Q_PROPERTY(bool exists READ exists NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(int revision READ revision NOTIFY changed)
@@ -25,16 +25,26 @@ public:
     Q_INVOKABLE QString value(const QString& key) const;
     Q_INVOKABLE void set(const QString& key, const QString& value);
     Q_INVOKABLE QString label(const QString& key) const;
+    Q_INVOKABLE QVariantList adapters() const;
+    Q_INVOKABLE QVariantList iconPacks() const;
+    Q_INVOKABLE QVariantList kbmControls() const;
+    Q_INVOKABLE QString kbmBinding(const QString& controlId, bool menuLayer) const;
+    Q_INVOKABLE void setKbmBinding(const QString& controlId, bool menuLayer, const QString& value);
+    Q_INVOKABLE void resetKbmBindings(bool menuLayer);
+    Q_INVOKABLE QString sdlKeyNameForEvent(int key, quint32 nativeScanCode, int modifiers) const;
+    Q_INVOKABLE void applyGraphicsPreset(const QString& name);
     Q_INVOKABLE void reload();
     Q_INVOKABLE void resetAll();
     void setRaw(const QString& key, const QString& value, const QString& section);
     QString raw(const QString& key, bool* found = nullptr) const { return file_.value(key, found); }
+    void notifyLanguageChanged() { ++revision_; emit changed(); }
 
 signals:
     void changed();
 
 private:
     QVariantMap def(const QString& key) const;
+    void writeIconPackRequest(const QString& request) const;
     void save();
     QString path_;
     IniFile file_;

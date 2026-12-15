@@ -41,6 +41,8 @@ typedef struct {
     uint32_t stencil_compare_mask[2];
     uint32_t stencil_write_mask[2];
     uint32_t stencil_ref[2];
+    uint32_t vertex_gen;
+    uint32_t state_gen;
 } pc_nvn_pipeline_state;
 
 void pc_nvn_pipeline_defaults(pc_nvn_pipeline_state *pipeline);
@@ -94,6 +96,13 @@ typedef struct {
     const char *(*fence_sync)(void *context, VkCommandBuffer commands, uint64_t sync_addr);
     const char *(*wait_sync)(void *context, VkCommandBuffer commands, uint64_t sync_addr);
     const char *(*draw_texture)(void *context, VkCommandBuffer commands, const p_draw_tex *draw_tex);
+    // Names every replayed record, so a fault inside a driver's recording path names the NVN
+    // operation that reached it (optional; NULL keeps the probe path quiet).
+    void (*trace_op)(void *context, uint32_t op, uint32_t size);
+    // Optional: accumulates the time the driver spends inside the draw calls themselves (ns), so the
+    // recorder profile can separate a driver's draw cost from the host's own preparation.
+    uint64_t *draw_emit_ns;
+    uint64_t *draw_emit_count;
     const char *(*ensure_draw_pass)(void *context, VkCommandBuffer commands);
     const char *(*prepare_indices)(void *context, int32_t prim, int32_t itype, uint64_t ibuf,
                                    int32_t count, int32_t first,

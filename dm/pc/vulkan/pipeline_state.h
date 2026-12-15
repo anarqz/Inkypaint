@@ -47,17 +47,21 @@ struct PipelineKey {
 
 struct PipelineKeyHash {
     size_t operator()(const PipelineKey &key) const noexcept {
+        return hash_bytes(key, sizeof key);
+    }
+
+    static size_t hash_bytes(const PipelineKey &key, size_t length) noexcept {
         const auto *bytes = reinterpret_cast<const uint8_t *>(&key);
         uint64_t h = 14695981039346656037ull;
         size_t i = 0;
-        for (; i + 8 <= sizeof key; i += 8) {
+        for (; i + 8 <= length; i += 8) {
             uint64_t w = 0;
             std::memcpy(&w, bytes + i, 8);
             h ^= w;
             h *= 0x9e3779b97f4a7c15ull;
             h ^= (h >> 30);
         }
-        for (; i < sizeof key; ++i) {
+        for (; i < length; ++i) {
             h ^= bytes[i];
             h *= 1099511628211ull;
         }

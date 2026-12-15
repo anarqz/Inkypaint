@@ -8,7 +8,6 @@
 #include <array>
 #include <cstring>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace pc_aot {
@@ -200,6 +199,7 @@ void apply_shaders(Ctx *context, uint64_t program_addr, std::span<const GuestSha
 
     for (size_t i = 0; i < stages.size(); ++i) {
         auto &out_stage = info.stages[i];
+        out_stage.control_address = stages[i].control;
         out_stage.code_address = stages[i].data;
         if (!stages[i].control) continue;
 
@@ -226,51 +226,8 @@ void apply_shaders(Ctx *context, uint64_t program_addr, std::span<const GuestSha
             }
         }
         out_stage.stage = nvn_detect_shader_stage(header_prefix.subspan(0, nctl), code_span);
-        // Cache SHA-256 shader keys by (control_addr, code_addr, lengths, head/tail signatures)
-        // so repeated nvnProgramSetShaders calls on the same binaries skip Sha256::compress.
-        struct ShaderKeyCacheKey {
-            uint64_t ctl_addr, code_addr, ctl_head, ctl_tail, code_head, code_tail;
-            uint32_t nctl, ncode;
-            bool operator==(const ShaderKeyCacheKey &) const = default;
-        };
-        struct ShaderKeyCacheHash {
-            size_t operator()(const ShaderKeyCacheKey &k) const noexcept {
-                uint64_t h = k.ctl_addr ^ (k.code_addr * 0x9e3779b97f4a7c15ull);
-                h ^= k.ctl_head * 0xbf58476d1ce4e5b9ull;
-                h ^= k.ctl_tail * 0x94d049bb133111ebull;
-                h ^= k.code_head ^ (k.code_tail << 1) ^ (uint64_t(k.nctl) << 32) ^ k.ncode;
-                return static_cast<size_t>(h ^ (h >> 33));
-            }
-        };
-        auto read_u64 = [](std::span<const uint8_t> s, size_t off) -> uint64_t {
-            uint64_t v = 0;
-            if (off + 8 <= s.size()) std::memcpy(&v, s.data() + off, 8);
-            return v;
-        };
-        const auto ctl_sub = header_prefix.subspan(0, nctl);
-        const ShaderKeyCacheKey ck{
-            stages[i].control, stages[i].data,
-            read_u64(ctl_sub, 0), read_u64(ctl_sub, nctl >= 8 ? nctl - 8 : 0),
-            read_u64(code_span, 0), read_u64(code_span, code_span.size() >= 8 ? code_span.size() - 8 : 0),
-            nctl, ncode};
-        static std::mutex s_key_cache_mu;
-        static std::unordered_map<ShaderKeyCacheKey, std::array<uint8_t, 8>, ShaderKeyCacheHash> s_key_cache;
-        bool cache_hit = false;
-        {
-            std::lock_guard lock(s_key_cache_mu);
-            if (const auto it = s_key_cache.find(ck); it != s_key_cache.end()) {
-                out_stage.key = it->second;
-                out_stage.has_key = true;
-                cache_hit = true;
-            }
-        }
-        if (!cache_hit) {
-            out_stage.has_key = nvn_compute_shader_key(ctl_sub, code_span, out_stage.key);
-            if (out_stage.has_key) {
-                std::lock_guard lock(s_key_cache_mu);
-                s_key_cache.emplace(ck, out_stage.key);
-            }
-        }
+        // Games reuse shader storage for variants with identical headers and trailers.
+        out_stage.has_key = nvn_compute_shader_key(header_prefix.first(nctl), code_span, out_stage.key);
     }
 
     NvnGpuBackend *backend = nullptr;
@@ -395,6 +352,7 @@ bool nvn_compute_shader_key(std::span<const uint8_t> control, std::span<const ui
     bool is_nvn2 = false;
     if (!nvn_shader_control_lengths(control, nctl, ncode, is_nvn2) || control.size() < nctl)
         return false;
+    if (ncode > code.size()) return false;
     Sha256 sha;
     if (is_nvn2) {
         std::array<uint8_t, Nvn2KeyCtl> ctl{};
@@ -404,8 +362,7 @@ bool nvn_compute_shader_key(std::span<const uint8_t> control, std::span<const ui
     } else {
         sha.update(control.subspan(0, nctl));
     }
-    if (!code.empty() && ncode && ncode < (1u << 24) && code.size() >= ncode)
-        sha.update(code.subspan(0, ncode));
+    if (ncode) sha.update(code.first(ncode));
     const auto digest = sha.finish();
     std::memcpy(out_key.data(), digest.data(), out_key.size());
     return true;

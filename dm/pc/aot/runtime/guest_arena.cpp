@@ -59,6 +59,9 @@ GuestArena::~GuestArena() {
 #ifdef _WIN32
     VirtualFree(memory_, 0, MEM_RELEASE);
 #else
+    for (const auto &backing : image_backings_) {
+        if (backing.fd >= 0) ::close(backing.fd);
+    }
     munmap(memory_, size_);
 #endif
 }
@@ -145,8 +148,10 @@ bool GuestArena::map_stack(uint64_t destination, uint64_t source, size_t size) {
     std::unique_lock lock(mutex_);
     const auto open = query_locked(destination);
     const auto backing = query_locked(source);
+    // Horizon KMemoryState_FlagCanAlias permits svcMapMemory (thread alias stacks)
+    // from both Normal heap/alias memory and RW CodeData (.data/.bss, matching dm/host/hle_svc.c).
     if (open.state != State::Free || size > open.size - (destination - open.address) ||
-        backing.state != State::Normal || backing.permission != 3 ||
+        (backing.state != State::Normal && backing.state != State::CodeData) || backing.permission != 3 ||
         size > backing.size - (source - backing.address))
         return false;
 
@@ -204,6 +209,252 @@ bool GuestArena::unmap_stack(uint64_t destination, uint64_t source, size_t size)
         (void)mmap(memory_ + first, last - first, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 #endif
     }
+    return true;
+}
+
+bool GuestArena::map_process_memory(uint64_t destination, uint64_t source, size_t size) {
+    if (!size || ((destination | source | size) & 0xfff) ||
+        destination >= size_ || size > size_ - destination ||
+        source >= size_ || size > size_ - source)
+        return false;
+    std::unique_lock lock(mutex_);
+    const auto open = query_locked(destination);
+    if (open.state != State::Free || size > open.size - (destination - open.address))
+        return false;
+    // Verify the entire source range is mapped and readable.
+    uint64_t cursor = source;
+    const uint64_t src_end = source + size;
+    while (cursor < src_end) {
+        const auto reg = query_locked(cursor);
+        if (reg.state == State::Free || !(reg.permission & 1) || reg.size == 0) return false;
+        cursor = std::min(src_end, reg.address + reg.size);
+    }
+
+    const auto first = destination & ~uint64_t(page_ - 1);
+    const auto last = rounded(destination + size);
+    for (const auto &region : regions_) {
+        if (region.address >= last) break;
+        if (region.address + region.size > first) return false;
+    }
+
+    bool shared = false;
+#ifndef _WIN32
+    // When the source lies inside a memfd-backed module image, map the exact same
+    // physical pages read/write at destination (authentic Horizon svcMapProcessMemory).
+    if ((destination % page_) == 0 && (source % page_) == 0 && (size % page_) == 0) {
+        for (const auto &backing : image_backings_) {
+            if (backing.fd >= 0 && source >= backing.address &&
+                (source - backing.address) < backing.size &&
+                size <= backing.size - (source - backing.address)) {
+                const off_t off = static_cast<off_t>(source - backing.address);
+                void *mapped = mmap(memory_ + destination, size, PROT_READ | PROT_WRITE,
+                                    MAP_FIXED | MAP_SHARED, backing.fd, off);
+                if (mapped != MAP_FAILED) {
+                    shared = true;
+                }
+                break;
+            }
+        }
+    }
+#endif
+    if (!shared) {
+#ifdef _WIN32
+        if (!VirtualAlloc(memory_ + first, last - first, MEM_COMMIT, PAGE_READWRITE)) return false;
+#else
+        if (mprotect(memory_ + first, last - first, PROT_READ | PROT_WRITE) != 0) return false;
+#endif
+        std::memcpy(memory_ + destination, memory_ + source, size);
+    }
+
+    regions_.reserve(regions_.size() + 1);
+    alias_mappings_.reserve(alias_mappings_.size() + 1);
+    const auto position = std::lower_bound(regions_.begin(), regions_.end(), destination,
+        [](const Region &region, uint64_t address) { return region.address < address; });
+    regions_.insert(position, Region{destination, size, State::AliasCode, 3, 0});
+    alias_mappings_.push_back({destination, source, size, shared});
+    publish_snapshot_locked();
+    return true;
+}
+
+bool GuestArena::unmap_process_memory(uint64_t destination, uint64_t source, size_t size) {
+    if (!size || ((destination | source | size) & 0xfff)) return false;
+    std::unique_lock lock(mutex_);
+    const auto mapping = std::find_if(alias_mappings_.begin(), alias_mappings_.end(),
+        [&](const AliasMapping &cand) {
+            return cand.destination == destination && cand.source == source && cand.size == size;
+        });
+    if (mapping == alias_mappings_.end()) return false;
+    const auto region = std::lower_bound(regions_.begin(), regions_.end(), destination,
+        [](const Region &entry, uint64_t address) { return entry.address < address; });
+    if (region == regions_.end() || region->address != destination || region->size != size ||
+        region->state != State::AliasCode)
+        return false;
+
+    if (!mapping->shared) {
+        // Sync any writes made through the non-shared alias back into the source pages.
+        const auto sfirst = source & ~uint64_t(page_ - 1);
+        const auto slast = rounded(source + size);
+#ifdef _WIN32
+        DWORD old_prot = 0;
+        VirtualProtect(memory_ + sfirst, slast - sfirst, PAGE_READWRITE, &old_prot);
+        std::memcpy(memory_ + source, memory_ + destination, size);
+        VirtualProtect(memory_ + sfirst, slast - sfirst, old_prot, &old_prot);
+#else
+        mprotect(memory_ + sfirst, slast - sfirst, PROT_READ | PROT_WRITE);
+        std::memcpy(memory_ + source, memory_ + destination, size);
+#endif
+    }
+
+    regions_.erase(region);
+    alias_mappings_.erase(mapping);
+    publish_snapshot_locked();
+
+    const auto first = rounded(destination);
+    const auto last = (destination + size) & ~uint64_t(page_ - 1);
+    if (first < last) {
+#ifdef _WIN32
+        VirtualFree(memory_ + first, last - first, MEM_DECOMMIT);
+#else
+        (void)mmap(memory_ + first, last - first, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+    }
+    return true;
+}
+
+bool GuestArena::map_physical_memory(uint64_t address, size_t size, int64_t *delta_bytes) {
+    if (delta_bytes) *delta_bytes = 0;
+    if (!size || ((address | size) & 0xfff) || address >= size_ || size > size_ - address)
+        return false;
+    std::unique_lock lock(mutex_);
+    const uint64_t end = address + size;
+    // Refuse if any overlapping region is not Normal (cannot clobber Code/Stack/AliasCode/etc.).
+    for (const auto &reg : regions_) {
+        if (reg.address >= end) break;
+        if (reg.address + reg.size <= address) continue;
+        if (reg.state != State::Normal) return false;
+    }
+
+    // Collect newly mapped subranges [s, e) that are currently Free inside [address, end).
+    std::vector<std::pair<uint64_t, uint64_t>> gaps;
+    uint64_t cursor = address;
+    for (const auto &reg : regions_) {
+        if (reg.address >= end) break;
+        const uint64_t rend = reg.address + reg.size;
+        if (rend <= cursor) continue;
+        if (reg.address > cursor) gaps.emplace_back(cursor, std::min(end, reg.address));
+        cursor = std::max(cursor, std::min(end, rend));
+    }
+    if (cursor < end) gaps.emplace_back(cursor, end);
+
+    const auto first = address & ~uint64_t(page_ - 1);
+    const auto last = rounded(end);
+#ifdef _WIN32
+    if (!VirtualAlloc(memory_ + first, last - first, MEM_COMMIT, PAGE_READWRITE)) return false;
+#else
+    if (mprotect(memory_ + first, last - first, PROT_READ | PROT_WRITE) != 0) return false;
+#endif
+    int64_t added = 0;
+    for (const auto &[gs, ge] : gaps) {
+        std::memset(memory_ + gs, 0, static_cast<size_t>(ge - gs));
+        added += static_cast<int64_t>(ge - gs);
+    }
+
+    // Merge [address, end) into regions_ (coalescing adjacent/overlapping State::Normal regions with perm==3, attr==0).
+    std::vector<Region> updated;
+    updated.reserve(regions_.size() + 2);
+    bool inserted = false;
+    for (const auto &reg : regions_) {
+        const uint64_t rend = reg.address + reg.size;
+        if (rend <= address) {
+            updated.push_back(reg);
+            continue;
+        }
+        if (reg.address >= end) {
+            if (!inserted) {
+                updated.push_back(Region{address, size, State::Normal, 3, 0});
+                inserted = true;
+            }
+            updated.push_back(reg);
+            continue;
+        }
+        // Overlapping Normal region: keep any part before address or after end.
+        if (reg.address < address) {
+            updated.push_back(Region{reg.address, address - reg.address, reg.state, reg.permission, reg.attribute});
+        }
+        if (!inserted) {
+            updated.push_back(Region{address, size, State::Normal, 3, 0});
+            inserted = true;
+        }
+        if (rend > end) {
+            updated.push_back(Region{end, rend - end, reg.state, reg.permission, reg.attribute});
+        }
+    }
+    if (!inserted) updated.push_back(Region{address, size, State::Normal, 3, 0});
+
+    // Coalesce adjacent identical Normal regions.
+    std::vector<Region> merged;
+    merged.reserve(updated.size());
+    for (const auto &reg : updated) {
+        if (!merged.empty() && merged.back().state == reg.state &&
+            merged.back().permission == reg.permission && merged.back().attribute == reg.attribute &&
+            merged.back().address + merged.back().size == reg.address) {
+            merged.back().size += reg.size;
+        } else {
+            merged.push_back(reg);
+        }
+    }
+    regions_.swap(merged);
+    publish_snapshot_locked();
+    if (delta_bytes) *delta_bytes = added;
+    return true;
+}
+
+bool GuestArena::unmap_physical_memory(uint64_t address, size_t size, int64_t *delta_bytes) {
+    if (delta_bytes) *delta_bytes = 0;
+    if (!size || ((address | size) & 0xfff) || address >= size_ || size > size_ - address)
+        return false;
+    std::unique_lock lock(mutex_);
+    const uint64_t end = address + size;
+    for (const auto &reg : regions_) {
+        if (reg.address >= end) break;
+        if (reg.address + reg.size <= address) continue;
+        if (reg.state != State::Normal) return false;
+    }
+    for (const auto &sm : stack_mappings_) {
+        if (sm.source < end && sm.source + sm.size > address) return false;
+    }
+
+    int64_t removed = 0;
+    std::vector<Region> updated;
+    updated.reserve(regions_.size() + 1);
+    for (const auto &reg : regions_) {
+        const uint64_t rend = reg.address + reg.size;
+        if (rend <= address || reg.address >= end) {
+            updated.push_back(reg);
+            continue;
+        }
+        const uint64_t cut_start = std::max(reg.address, address);
+        const uint64_t cut_end = std::min(rend, end);
+        removed += static_cast<int64_t>(cut_end - cut_start);
+        if (reg.address < address)
+            updated.push_back(Region{reg.address, address - reg.address, reg.state, reg.permission, reg.attribute});
+        if (rend > end)
+            updated.push_back(Region{end, rend - end, reg.state, reg.permission, reg.attribute});
+    }
+    regions_.swap(updated);
+    publish_snapshot_locked();
+
+    // Reclaim host pages wholly inside [address, end) that have no remaining region overlapping them.
+    const uint64_t first = rounded(address);
+    const uint64_t last = end & ~uint64_t(page_ - 1);
+    if (first < last && removed > 0) {
+#ifdef _WIN32
+        VirtualFree(memory_ + first, last - first, MEM_DECOMMIT);
+#else
+        (void)mmap(memory_ + first, last - first, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+    }
+    if (delta_bytes) *delta_bytes = -removed;
     return true;
 }
 
@@ -307,8 +558,16 @@ bool GuestArena::update_mapping(Region old, uint64_t address, size_t size, uint3
 }
 
 void GuestArena::map_image(uint64_t address, size_t size, const std::filesystem::path &path) {
+    map_image(address, size, path, 0, 0);
+}
+
+void GuestArena::map_image(uint64_t address, size_t size, const std::filesystem::path &path,
+                           uint64_t ro_offset, uint64_t data_offset) {
     std::unique_lock lock(mutex_);
-    regions_.reserve(regions_.size() + 1);
+    const bool split_segments =
+        ro_offset > 0 && ro_offset <= data_offset && data_offset <= size &&
+        (ro_offset % 0x1000) == 0 && (data_offset % 0x1000) == 0;
+    regions_.reserve(regions_.size() + (split_segments ? 3 : 1));
     const auto next = validate(address, size);
 #ifdef _WIN32
     std::ifstream file(path, std::ios::binary | std::ios::ate);
@@ -327,13 +586,56 @@ void GuestArena::map_image(uint64_t address, size_t size, const std::filesystem:
     struct stat info{};
     const bool sized = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
                        info.st_size == static_cast<off_t>(size);
-    // Replace only the reserved subrange we own. Modifications stay private.
-    void *base = sized ? mmap(memory_ + address, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, 0)
-                      : MAP_FAILED;
+    int backing_fd = -1;
+    void *base = MAP_FAILED;
+#if defined(__linux__) && defined(MFD_CLOEXEC)
+    if (sized && split_segments) {
+        // Back segmented module images with an anonymous shared memfd so
+        // svcMapProcessMemory (used by exlaunch/code mods) can create a true
+        // shared-page RW alias while keeping guest code/rodata permissions accurate.
+        const int mfd = memfd_create("inkypaint-nso", MFD_CLOEXEC);
+        if (mfd >= 0) {
+            if (ftruncate(mfd, static_cast<off_t>(size)) == 0) {
+                void *src_view = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+                void *dst_view = mmap(memory_ + address, size, PROT_READ | PROT_WRITE,
+                                      MAP_FIXED | MAP_SHARED, mfd, 0);
+                if (src_view != MAP_FAILED && dst_view != MAP_FAILED) {
+                    std::memcpy(dst_view, src_view, size);
+                    munmap(src_view, size);
+                    base = dst_view;
+                    backing_fd = mfd;
+                } else {
+                    if (src_view != MAP_FAILED) munmap(src_view, size);
+                    ::close(mfd);
+                }
+            } else {
+                ::close(mfd);
+            }
+        }
+    }
+#endif
+    if (base == MAP_FAILED) {
+        // Replace only the reserved subrange we own. Modifications stay private.
+        base = sized ? mmap(memory_ + address, size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, 0)
+                     : MAP_FAILED;
+    }
     close(fd);
     if (base == MAP_FAILED) throw std::runtime_error("Could not map the linked AOT image");
+    if (backing_fd >= 0) {
+        image_backings_.push_back({address, size, backing_fd});
+    }
 #endif
-    regions_.insert(next, Region{address, size, State::CodeData});
+    if (split_segments) {
+        std::vector<Region> segs;
+        segs.push_back(Region{address, ro_offset, State::Code, 5, 0});
+        if (data_offset > ro_offset)
+            segs.push_back(Region{address + ro_offset, data_offset - ro_offset, State::Code, 1, 0});
+        if (size > data_offset)
+            segs.push_back(Region{address + data_offset, size - data_offset, State::CodeData, 3, 0});
+        regions_.insert(next, segs.begin(), segs.end());
+    } else {
+        regions_.insert(next, Region{address, size, State::CodeData});
+    }
     publish_snapshot_locked();
 }
 
@@ -346,15 +648,24 @@ GuestArena::Region GuestArena::query(uint64_t address) const {
         uint64_t end = 0;
         Region region{};
     };
+    thread_local TlsEntry tls_hot{};
+    if (tls_hot.arena == this && tls_hot.snap == snap &&
+        address >= tls_hot.start && address < tls_hot.end) [[likely]] {
+        return tls_hot.region;
+    }
     thread_local std::array<TlsEntry, 4> tls_cache{};
     thread_local uint32_t tls_next = 0;
     for (const auto &e : tls_cache) {
-        if (e.arena == this && e.snap == snap && address >= e.start && address < e.end)
+        if (e.arena == this && e.snap == snap && address >= e.start && address < e.end) {
+            tls_hot = e;
             return e.region;
+        }
     }
     const Region r = query_snapshot(*snap, address);
     if (r.size > 0 && r.address <= UINT64_MAX - r.size) {
-        tls_cache[tls_next++ & 3u] = {this, snap, r.address, r.address + r.size, r};
+        const TlsEntry entry{this, snap, r.address, r.address + r.size, r};
+        tls_hot = entry;
+        tls_cache[tls_next++ & 3u] = entry;
     }
     return r;
 }
@@ -417,9 +728,18 @@ GuestArena::Region GuestArena::query_locked(uint64_t address) const {
 }
 
 std::span<const uint8_t> GuestArena::readable_prefix(uint64_t address, size_t limit) const {
-    const auto region = query(address);
-    if (region.state == State::Free || !(region.permission & 1)) return {};
-    return {memory_ + address, std::min<uint64_t>(limit, region.size - (address - region.address))};
+    if (!limit) return {};
+    const auto first = query(address);
+    if (first.state == State::Free || !(first.permission & 1)) return {};
+    uint64_t avail = std::min<uint64_t>(limit, first.size - (address - first.address));
+    while (avail < limit) {
+        const auto next = query(address + avail);
+        if (next.state == State::Free || !(next.permission & 1) || next.size == 0) break;
+        const uint64_t step = std::min<uint64_t>(limit - avail, next.size - ((address + avail) - next.address));
+        if (!step) break;
+        avail += step;
+    }
+    return {memory_ + address, static_cast<size_t>(avail)};
 }
 
 std::span<uint8_t> GuestArena::writable(uint64_t address, size_t size) const {

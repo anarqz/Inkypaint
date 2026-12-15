@@ -139,9 +139,16 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 ### Texture readbacks published before CPU-visible events
 
 - **Symptom:** the player stays in the enemy-ink state in areas that allow firing ink, including on clean ground.
-- **Cause:** Vulkan replay could signal a guest event before the host had published its corresponding texture readback. A copy into a separate Vulkan pool also left guest RAM stale until an explicit invalidate.
-- **Fix:** readbacks honor row and image strides and stage bytes for CPU-visible non-imported pools. The fence completion path publishes the staged rows before releasing CPU-visible events. Event polling can retire completed work even while no new submissions are queued.
+- **Cause:** Vulkan replay could signal a guest event before the host had published its corresponding texture readback. Buffer-to-buffer copies into separate Vulkan allocations also left guest RAM stale until an explicit invalidate. Clearing such a buffer on the CPU during replay could race the fence publication of an earlier copy. Transfer barriers omitted visibility for subsequent index and indirect argument reads.
+- **Fix:** readbacks honor row and image strides and stage bytes for CPU-visible non-imported pools. Buffer copies and clears use the same fence publication queue as texture copies, in replay order, before releasing CPU-visible events. Transfer barriers include index, vertex and indirect consumers. `DM_PC_LOG_READBACK=1` logs the first 128 CPU-visible transfers, and a higher value starts the trace at that submit.
 - **Found on:** code review of the [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) enemy-ink report. Gameplay validation is pending.
+
+### Command-buffer fences must reach guest sync objects
+
+- **Symptom:** a CPU wait on a sync fenced inside a command buffer can return immediately while its query report or readback is still in flight.
+- **Cause:** PC command buffers recorded `OP_FENCE_SYNC`, but Vulkan replay had no handler for it and the queue never updated the sync.
+- **Fix:** collect recorded fences while flattening the command handles and attach them to the submission's completion ticket before returning to the guest. This works even if async replay has not started. The PC runtime uses the end of the submission, including host publication of counters and staged readbacks, as the completion point for these fences.
+- **Found on:** code review of the [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) enemy-ink report. `DM_PC_LOG_READBACK=1` also logs the first submissions with recorded fences. `DM_PC_LOG_OCC=800` starts sampling occlusion results at fence ticket 800. Whether the game uses these fences for its ink results still needs a gameplay check.
 
 ### Virtual pools of one texture each, mapped before and after the texture
 
@@ -1024,6 +1031,22 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** hold the pool-slot mutex across protect's lookup, page-state transitions and final `mprotect`. Pool creation and retirement already hold that mutex. The page-fault and host pre-write paths still take no slot mutex, so they can finish a BUSY transition while protect waits.
 - **Found on:** code review of the shared tracker, from a fork's compatibility commit `587d5206` ported through [PR #686](https://github.com/seedds/nxnative/pull/686). No game is known to hit it: a game normally finalizes a pool only after the GPU is done with it.
 - **Check:** `t_dirty_retire_race` retires the pool between protect's lookup and its first page-state exchange, then reads 16 bytes into the pool with `read()`. Without the fix, retirement completes first and the read fails with `EFAULT`; with it, retirement waits for protection, unregisters the pool and the read returns 16. `t_dirty_race` and `t_dirty_slots` cover page-state publication and shared / reused pool slots.
+
+### A pool created again forgets which textures it filled
+
+- **Symptom:** surfaces keep showing their first upload for the rest of a run: floor decals and stickers draw black or not at all, and a UI card whose illustration is streamed in stays a flat placeholder colour, while every other texture of the same atlas is right.
+- **Cause:** the Vulkan engine only re-read a cached image from guest memory when the texture's descriptor changed or one of its own write paths ran, and a memory-pool flush (the CPU's "these bytes are mine" signal) invalidated images through a per-pool flag that recorded whether that pool had ever uploaded a texture. A pool that is finalized and initialized again starts with the flag clear, while the images made before it stay cached and still marked current, so every later rewrite of theirs was never read.
+- **Fix:** a flush invalidates every cached image whose texels the flushed range covers, whatever pool entry the upload passed through; the per-pool flag is gone. It also has to leave images the GPU wrote alone: a cached texture remembers whether its contents came from guest memory (`guest_sourced`) or from a render pass, a copy into it, a clear or a compute write, and only the first kind is replaced. Without that, the flush that follows a frame's uniform and vertex writes re-uploaded stale guest bytes over Splatoon 3's ink map, which the game reads back for the player's swim state, so entering ink after a spell out of it left the state wrong. A texture whose guest data cannot be read at all is named once (`texture 0x… has no readable guest data`), since a surface that samples its cleared image looks exactly like a stale one. The 1x1 fallback texture for an unresolvable slot is now cleared to zero, as the Mac host's dummy textures are.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#open) 12.0.1 on RADV: 946 pools and their flushes in one run, decals black on the floor and missing on the lockers.
+- **Check:** `ctest --test-dir <pc build>` (`vulkan-nvn-engine` drives textures through the guest NVN API). A run with `DM_PC_TEXMISS_LOG=1` names any slot that still falls back to the zero texture.
+
+### GPU texel reads follow the texture view
+
+- **Symptom:** a CPU texel read after a GPU write returns stale bytes from a nonzero mip or array layer. A volume read can access past the single-slice staging allocation.
+- **Cause:** Vulkan synchronized only mip 0, array layer 0 and one slice before the guest unpacked its requested subresource. This also reused a fence that could still have a guest frame waiter.
+- **Fix:** pass the NVN view's mip and layer range to the backend. Copy those subresources into staging and swizzle them into guest storage. A volume copy includes the mip's depth. Use the synchronous transfer fence and publish earlier staged buffer reads before the CPU reads the result.
+- **Check:** `vulkan-nvn-engine` writes two layers of mip 1 through a GPU copy and reads both through `nvnTextureReadTexels`.
+- **Found on:** reviewed while tracing [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#radv-ink-re-entry-and-decals-current). The regression fixture establishes the readback defect.
 
 ## NVN entry points
 

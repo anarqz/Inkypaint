@@ -30,16 +30,30 @@ bool HorizonBoot::Grid0Account::ready() const {
 bool is_grid0_compatible_build(std::string_view main_build_id) {
     if (const char *any = std::getenv("DM_GRID0_ALLOW_ANY_BUILD"); any && std::strcmp(any, "1") == 0)
         return true;
-    constexpr std::string_view kSplatoon3BuildId = "28c4287aee36f7499da60f3e68b54c70da382d75";
-    if (main_build_id.size() < kSplatoon3BuildId.size()) return false;
-    for (size_t i = 0; i < kSplatoon3BuildId.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(main_build_id[i])) != kSplatoon3BuildId[i])
-            return false;
+    constexpr std::array<std::string_view, 2> kSplatoon3BuildIds = {
+        "90550d9101b015325e1a1c2d4195adb462422d52", // Splatoon 3 12.0.1 (v2883584)
+        "28c4287aee36f7499da60f3e68b54c70da382d75", // Splatoon 3 11.3.0 (v2752512)
+    };
+    for (const std::string_view expected : kSplatoon3BuildIds) {
+        if (main_build_id.size() < expected.size()) continue;
+        bool match = true;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(main_build_id[i])) != expected[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+        bool trailing_zero = true;
+        for (size_t i = expected.size(); i < main_build_id.size(); ++i) {
+            if (main_build_id[i] != '0') {
+                trailing_zero = false;
+                break;
+            }
+        }
+        if (trailing_zero) return true;
     }
-    for (size_t i = kSplatoon3BuildId.size(); i < main_build_id.size(); ++i) {
-        if (main_build_id[i] != '0') return false;
-    }
-    return true;
+    return false;
 }
 
 namespace {

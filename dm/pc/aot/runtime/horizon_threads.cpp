@@ -25,6 +25,8 @@ constexpr uint32_t WorkerLimit = FirstWorker + 128;
 constexpr uint64_t WorkerTlsBase = BootTlsBase + 0x10000;
 constexpr uint64_t WorkerTlsStride = 0x4000; // Also aligned on Apple silicon.
 thread_local uint32_t current_handle = BootThreadHandle;
+thread_local HorizonThreads *current_owner = nullptr;
+thread_local void *current_thread_ptr = nullptr;
 
 struct ExitThread {};
 } // namespace
@@ -37,16 +39,23 @@ HorizonThreads::HorizonThreads(GuestArena &arena, std::condition_variable *extra
 
 HorizonThreads::~HorizonThreads() {
     stop();
+    if (current_owner == this) {
+        current_owner = nullptr;
+        current_thread_ptr = nullptr;
+    }
 }
 
 void HorizonThreads::stop() {
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
+        halt_all_.store(true, std::memory_order_release);
         for (auto &[handle, thread] : workers_) {
             thread.context.halt.store(1, std::memory_order_relaxed);
-            if (thread.active_context) thread.active_context->halt.store(1, std::memory_order_relaxed);
+            if (auto *ac = thread.active_context.load(std::memory_order_acquire))
+                ac->halt.store(1, std::memory_order_relaxed);
         }
+        for (auto *w : waits_) w->cv.notify_one();
     }
     changed_.notify_all();
     notify_guest_fiber_waiters();
@@ -57,14 +66,24 @@ void HorizonThreads::stop() {
 
 void HorizonThreads::attach_main(Ctx &context) {
     main_context_ = &context;
+    current_handle = BootThreadHandle;
+    current_owner = this;
+    current_thread_ptr = &main_;
 }
 
 void HorizonThreads::activate_fiber_context(Ctx &context) {
+    if (current_owner == this && current_thread_ptr) {
+        auto *thread = static_cast<Thread *>(current_thread_ptr);
+        thread->active_context.store(&context, std::memory_order_release);
+        context.halt.store(halt_all_.load(std::memory_order_acquire) ? 1u : 0u, std::memory_order_relaxed);
+        return;
+    }
     std::lock_guard lock(mutex_);
     if (auto *thread = find(CurrentThread)) {
-        thread->active_context = &context;
-        if (stopping_ || failure_) context.halt.store(1, std::memory_order_relaxed);
-        else context.halt.store(0, std::memory_order_relaxed);
+        current_owner = this;
+        current_thread_ptr = thread;
+        thread->active_context.store(&context, std::memory_order_release);
+        context.halt.store((stopping_ || failure_) ? 1u : 0u, std::memory_order_relaxed);
     }
 }
 
@@ -99,7 +118,9 @@ void HorizonThreads::create(Ctx &context) {
         context.x[0] = 0xe001;
         return;
     }
-    if (ideal < -2 || ideal >= 3) {
+    // Tegra X1 has 4 CPU cores (0..3); Atmosphere/exlaunch code mods (e.g. Flexlion)
+    // can spawn background threads on core 3 while games still see GuestCoreMask (0..2).
+    if (ideal < -2 || ideal >= 4) {
         context.x[0] = 0xe201;
         return;
     }
@@ -147,7 +168,11 @@ void HorizonThreads::start(Ctx &context) {
     try {
         thread->host = std::thread([this, thread, handle] {
             current_handle = handle;
+            current_owner = this;
+            current_thread_ptr = thread;
             run(*thread);
+            current_owner = nullptr;
+            current_thread_ptr = nullptr;
         });
     } catch (const std::system_error &) {
         context.x[0] = 0xce01;
@@ -179,15 +204,19 @@ void HorizonThreads::run(Thread &thread) {
     {
         std::lock_guard lock(mutex_);
         thread.exited = true;
-        thread.active_context = nullptr;
+        thread.active_context.store(nullptr, std::memory_order_release);
         if (failure && !failure_ && !stopping_) {
             failure_ = failure;
+            halt_all_.store(true, std::memory_order_release);
             main_context_->halt.store(1, std::memory_order_relaxed);
-            if (main_.active_context) main_.active_context->halt.store(1, std::memory_order_relaxed);
+            if (auto *ac = main_.active_context.load(std::memory_order_acquire))
+                ac->halt.store(1, std::memory_order_relaxed);
             for (auto &[handle, worker] : workers_) {
                 worker.context.halt.store(1, std::memory_order_relaxed);
-                if (worker.active_context) worker.active_context->halt.store(1, std::memory_order_relaxed);
+                if (auto *ac = worker.active_context.load(std::memory_order_acquire))
+                    ac->halt.store(1, std::memory_order_relaxed);
             }
+            for (auto *w : waits_) w->cv.notify_one();
         }
     }
     changed_.notify_all();
@@ -316,8 +345,8 @@ uint32_t HorizonThreads::block(Waiter &waiter, int64_t timeout, std::unique_lock
     waiter.order = ++wait_order_;
     waits_.push_back(&waiter);
     const auto ready = [&] { return waiter.signaled || stopping_ || failure_; };
-    if (timeout < 0) changed_.wait(lock, ready);
-    else changed_.wait_for(lock, std::chrono::nanoseconds(timeout), ready);
+    if (timeout < 0) waiter.cv.wait(lock, ready);
+    else waiter.cv.wait_for(lock, std::chrono::nanoseconds(timeout), ready);
     std::erase(waits_, &waiter);
     if (stopping_) throw ExitThread{};
     if (failure_) std::rethrow_exception(failure_);
@@ -349,7 +378,7 @@ void HorizonThreads::release_mutex(uint64_t address) {
     const auto more = next_waiter(WaitKind::Mutex, address, next);
     aref<uint32_t>(address).store(next->tag | (more ? WaitersBit : 0));
     next->signaled = true;
-    changed_.notify_all();
+    next->cv.notify_one();
 }
 
 uint32_t HorizonThreads::arbitrate_lock(const Ctx &context, std::unique_lock<std::mutex> &lock) {
@@ -380,7 +409,6 @@ uint32_t HorizonThreads::wait_condition(const Ctx &context, std::unique_lock<std
 
 uint32_t HorizonThreads::signal_condition(uint64_t key, int32_t count) {
     if (!writable_word(key)) return InvalidAddress;
-    bool woke = false;
     for (int i = 0; count <= 0 || i < count; ++i) {
         auto *waiter = next_waiter(WaitKind::Condition, key);
         if (!waiter) break;
@@ -392,14 +420,13 @@ uint32_t HorizonThreads::signal_condition(uint64_t key, int32_t count) {
         }
         if (!observed) {
             waiter->signaled = true;
-            woke = true;
+            waiter->cv.notify_one();
         } else {
             waiter->kind = WaitKind::Mutex;
             waiter->order = ++wait_order_;
         }
     }
     if (!next_waiter(WaitKind::Condition, key)) aref<uint32_t>(key).store(0);
-    if (woke) changed_.notify_all();
     return 0;
 }
 
@@ -460,9 +487,9 @@ uint32_t HorizonThreads::signal_address(const Ctx &context) {
         auto *best = next_waiter(WaitKind::Address, address);
         if (!best) break;
         best->signaled = true;
+        best->cv.notify_one();
         ++signaled;
     }
-    if (signaled) changed_.notify_all();
     return 0;
 }
 
@@ -533,7 +560,7 @@ bool HorizonThreads::service(Ctx *context, uint32_t immediate) {
         const auto ideal = static_cast<int32_t>(context->x[1]);
         const auto requested = context->x[2];
         if (!thread) context->x[0] = InvalidHandle;
-        else if (ideal < -3 || ideal >= 3 || (requested & ~GuestCoreMask)) context->x[0] = 0xe201;
+        else if (ideal < -3 || ideal >= 4 || (requested & ~uint64_t(0xF))) context->x[0] = 0xe201;
         else {
             // Match nxnative's Horizon affinity bookkeeping. Keep the ideal
             // core when valid or move it to the first core in the new mask.

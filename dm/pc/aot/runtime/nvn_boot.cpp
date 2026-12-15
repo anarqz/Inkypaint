@@ -2,6 +2,7 @@
 #include "nvn_boot.h"
 
 #include "nvn_guest.h"
+#include "ui_icons.h"
 #include "nvn.h"
 
 #include <algorithm>
@@ -18,7 +19,6 @@ namespace {
 // The last 64 KiB of the guest address space holds synthetic call targets.
 // Lifted indirect calls dispatch through GuestRuntime without reading code
 // bytes from these addresses or passing host pointers through guest memory.
-constexpr uint64_t EntryBase = 0x7fffff0000;
 constexpr std::string_view NvnNames[] = {
 #include "pc_nvn_names.inc"
 };
@@ -42,7 +42,7 @@ void lookup_entry(Ctx *context, uint64_t address) {
         context->x[0] = 0;
         return;
     }
-    context->x[0] = EntryBase + 4 * (slot - std::begin(NvnNames));
+    context->x[0] = NvnEntryBase + 4 * (slot - std::begin(NvnNames));
 }
 
 void get_proc_address(Ctx *context) { lookup_entry(context, context->x[1]); }
@@ -148,6 +148,7 @@ void initialize_pool(Ctx *context) {
 
 void finalize_pool(Ctx *context) {
     auto &state = horizon(context);
+    ui_icons_on_pool_finalize(context->x[0]);
     if (auto *backend = state.gpu_backend) backend->on_memory_pool_finalize(context->x[0]);
     state.virtual_memory.release(context->x[0]);
     write_guest(context, context->x[0], Pool{});
@@ -211,10 +212,14 @@ template<size_t DescriptorSize, bool Samplers = false> void initialize_descripto
     std::lock_guard lock(state.mutex);
     if constexpr (Samplers) {
         state.sampler_descriptors[context->x[0]].clear();
-        state.sampler_pool_gen.fetch_add(1, std::memory_order_relaxed);
+        state.dirty_sampler_slots.clear();
+        ++state.sampler_pool_reset_gen;
+        state.sampler_pool_dirty_gen = state.sampler_pool_gen.fetch_add(1, std::memory_order_release) + 1;
     } else {
         state.texture_descriptors[context->x[0]].clear();
-        state.texture_pool_gen.fetch_add(1, std::memory_order_relaxed);
+        state.dirty_texture_slots.clear();
+        ++state.texture_pool_reset_gen;
+        state.texture_pool_dirty_gen = state.texture_pool_gen.fetch_add(1, std::memory_order_release) + 1;
     }
     context->x[0] = 1;
 }
@@ -225,10 +230,14 @@ template<bool Samplers> void finalize_descriptor_pool(Ctx *context) {
     std::lock_guard lock(state.mutex);
     if constexpr (Samplers) {
         state.sampler_descriptors.erase(context->x[0]);
-        state.sampler_pool_gen.fetch_add(1, std::memory_order_relaxed);
+        state.dirty_sampler_slots.clear();
+        ++state.sampler_pool_reset_gen;
+        state.sampler_pool_dirty_gen = state.sampler_pool_gen.fetch_add(1, std::memory_order_release) + 1;
     } else {
         state.texture_descriptors.erase(context->x[0]);
-        state.texture_pool_gen.fetch_add(1, std::memory_order_relaxed);
+        state.dirty_texture_slots.clear();
+        ++state.texture_pool_reset_gen;
+        state.texture_pool_dirty_gen = state.texture_pool_gen.fetch_add(1, std::memory_order_release) + 1;
     }
 }
 
@@ -355,7 +364,10 @@ template<size_t Index> GuestFn entry_point() {
 }
 
 template<size_t... Index> void register_entries(GuestRuntime &runtime, std::index_sequence<Index...>) {
-    (runtime.register_override(EntryBase + 4 * Index, entry_point<Index>()), ...);
+    const GuestFn entries[] = {entry_point<Index>()...};
+    for (size_t i = 0; i < sizeof...(Index); ++i) {
+        runtime.register_override(NvnEntryBase + 4 * i, entries[i]);
+    }
 }
 } // namespace
 
@@ -364,5 +376,13 @@ void install_nvn_entry_points(GuestRuntime &runtime) {
 }
 
 void nvn_bootstrap(Ctx *context) { lookup_entry(context, context->x[0]); }
+
+const char *nvn_name_for_entry(uint64_t address) {
+    if (address < NvnEntryBase) return nullptr;
+    const size_t index = static_cast<size_t>((address - NvnEntryBase) / 4);
+    if (index >= std::size(NvnNames)) return nullptr;
+    // The table holds string literals, so the view's characters are NUL terminated.
+    return NvnNames[index].data();
+}
 
 } // namespace pc_aot

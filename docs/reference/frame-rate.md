@@ -564,6 +564,77 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 
 ## CPU cost and pacing
 
+### The Windows Vulkan replay timer fails to link
+
+- **Symptom:** the portable Windows compiler reports an undefined `clock_gettime64` symbol in `pc_nvn_replay` and `emit_account`.
+- **Cause:** the draw recording profiler used a POSIX clock that requires an additional runtime library on MSYS2 CLANG64.
+- **Fix:** `replay.c` measures Windows draw recording with the monotonic performance counter and converts its ticks to nanoseconds.
+- **Found on:** the Windows release build for [Splatoon 3](../../dm/games/0100C2500FC20000/README.md). The Vulkan fixture and PC runtime tests build and run with the packaged compiler under Wine.
+
+### Vulkan replay repeated buffer lookup and vertex setup
+
+- **Symptom:** on Linux, replay takes a substantial part of the 16.67 ms frame budget even with a warm pipeline cache.
+- **Cause:** repeated buffer addresses searched the range cache before they could reach the pool. Dynamic vertex input was rebuilt every draw, and the graphics pipeline fast cache hashed a static vertex key that is always empty on those devices. Asynchronous replay also copied a command snapshot the guest submission thread had already made.
+- **Fix:** reuse buffer ranges in a page-indexed cache and invalidate them on pool lifetime or sparse mapping changes. Compare NVN vertex state before translating it, and compare Vulkan state by field when translation is needed. Skip the static vertex suffix in the dynamic graphics pipeline fast cache. Move the validated command snapshot into the Vulkan queue and return its recycled scratch storage to the caller.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) on RADV. The replay sample put about 11% of its instruction pointers in buffer-pool lookup. Per-thread pool caching and change-triggered state emission are also used by the [upstream Metal host](https://github.com/seedds/nxnative/blob/main/docs/development.md#power).
+- **Check:** the Vulkan engine fixture submits commands and reads back pixels after remapping a cached sparse address to different backing bytes.
+
+- **Heavy-map recording follow-up:** descriptor preparation and binding queried the same inline UBO ranges, and multi-page snapshots gathered and sorted the same update indices on each rebuild. Replay now memoizes exact address/size queries for the current submission and shadow generation. Snapshot copies use disjoint page slices and preserve write order within each slice. A single-page snapshot fully supplied by the newest write can copy it directly. Shader layouts also retain texture binding indices, and draw preparation initializes only the UBO views it reads. Heavy-map frame timing and rendering validation are open.
+
+### A pool switch replaced the whole texture resolution cache
+
+- **Symptom:** on Linux RADV the recording time of a frame follows the descriptor sets bound rather than the draws recorded. Two Splatoon 3 scenes with the same draw count (about 680 a frame) recorded at 5.0 ms in a 55-pass plaza and 14.3 ms in a 106-pass battle, which is about 11 µs for every descriptor set bound, while the GPU took 3.6 and 5.9 ms. Frame pacing sat at about 52 fps with the GPU more than half idle (`rec_ms` well above `gpu_ms` in every `present #` line).
+- **Cause:** the engine kept a single texture resolution table and a single sampler table for the device, indexed by the NVN descriptor slot. Both were discarded whenever the game bound a different descriptor pool — and Splatoon 3 binds one per view and per pass, 100 to 180 times a frame. Each switch bumped the table's epoch, cleared the pending dirty list (losing the invalidation of the pool that was still cached) and invalidated the descriptor fast path, so every texture and sampler the following draws bound was resolved again from the guest descriptor: the engine mutex, a guest descriptor copy, a texture-map lookup and an upload check per binding. A texture whose guest upload cannot succeed then paid that on every binding of every frame.
+- **Fix:** one table per pool address (`TexPoolTable`, `SampPoolTable`, eight remembered with LRU by address), each with its own generation, epoch and entries, so a pool switch selects a table and leaves the others warm. Dirty slots are applied to every remembered pool before the shared list is cleared, and only a changed slot that the last prepared draw binds drops the descriptor fast path. A failed guest upload is retried once per submission instead of once per binding. The present line now reports the churn as `res=tex/samp` (resolutions that missed the cache), `pools=` (pool switches) and `syncs=tex/samp` per window, next to `desc=`.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#open) on RADV with a Ryzen 5 5600X and an RX 5600 XT, 12.0.1 at 1920x1080: frames 43,000-100,000 of a battle and plaza log, `rec_ms` 14.3 against `gpu_ms` 5.9 in battle and 5.0 against 3.6 in the plaza.
+- **Check:** `ctest --test-dir <pc build>` (`vulkan-nvn-engine` drives two descriptor pools through the guest NVN API). The `present #` line also carries the recording phases as `prof(avg/sampled 1/8)=[tex desc pipe state ub pass]`: one submission in eight is timed, the sums are scaled to the window, and `DM_PC_REC_PROF=0` turns it off or `=1` times every submission.
+
+### A model missing with no line saying why
+
+- **Symptom:** a RomFS model mod's hair is not drawn while its shadow is: the model's depth draws reach the screen, its colour draws do not, and the log has no `[RED]`, no `draw skipped` and no missing shader.
+- **Cause:** a skipped draw had several silent exits. `can_skip_async` (a pass that may drop draws while its pipeline compiles) returned without counting anything, the `shadows=0` depth-pass skip and the `DM_PC_NO_MIP_RT`/`DM_PC_SKIP_PROGRAM` gates did too, and a binding that fell back to the zero texture was only visible with `DM_PC_TEXMISS_LOG` set. Nothing distinguished "never drew" from "drew and produced nothing".
+- **Fix:** every drop path counts (`skips=program/async/shadow/env` and `texmiss=` in the `present #` window), and `DM_PC_DRAW_SUMMARY=1` lists the programs that drew with their colour/depth draw counts and their missing stages, flagging a program that only ever drew into depth (`<- depth only`). A model that is submitted but invisible shows colour draws; one that never got there shows zero.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#open) 12.0.1 on RADV with a hair model mod, after the compile-freeze fix: the run held 60 fps with `async_skips=0` and no diagnostics at all about the missing model.
+
+### A draw waited for a pipeline behind the whole compile queue
+
+- **Symptom:** with a model or dialog mod installed the game freezes for many seconds on a shader compile and then the process is killed for memory: one frame measured 11.55 s (`max_frame_ms`), with `pipeline_ms` 11.6 s, `async_wait_ms` 11.6 s, `pipelines` 323 and `async_jobs` 5 in that window. Without the mod the same scene compiles a few pipelines and holds 60.
+- **Cause:** the mod changes materials, so hundreds of pipeline states are new at once. They queue for the background compilers; a draw whose pipeline was still pending blocked in `future::get()` until its job reached the front, which is behind every job queued before it. While the frame is blocked the game's own loader thread keeps streaming assets into guest memory with no present to retire them (the log's pool count climbs from 946 to 1,583 and the device heap to 1.9 GiB of 4.7 GiB), so the process grows until the kernel ends it. The freeze was also made worse by `shader_spilling_rate=2`, which the engine set for *every* non-Windows driver as an Intel ANV workaround; on RADV a low rate makes a register-hungry shader compile for seconds and makes the compiler's own allocations balloon.
+- **Fix:** a draw (and a dispatch) waits at most `DM_PC_PIPELINE_WAIT_MS` (default 100 ms) for its pipeline, then skips that draw for the frames still waiting, exactly as a warm-up cache miss does; the pipeline keeps compiling and the draw comes back when it lands. The present line reports the skips as `async_skips=`. The spilling override stays on for every driver, because turning it off for RADV was measured to break swimming in ink in Splatoon 3 (`DM_PC_NO_SPILLING_RATE=1` asks for the driver default), and the memory line now also names the other caches (`pipelines`, `passes`, `framebuffers`, `programs`, `pending`) so a run that grows shows which one grew.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#open) 12.0.1 on RADV with a RomFS model mod; not revisited with the fix in the game.
+- **Check:** `ctest --test-dir <pc build>`. In a run, the `[PC Vulkan] draw skipped: pipeline still compiling after …` line appears once per program at most and the frame time stays bounded.
+
+### What the recorder's own profile measures, and the split submit's wait
+
+- **Measured (Splatoon 3, weapons range, RADV RX 5600 XT, 1280x720, 302-854 draws a frame):** a frame's recording was 5.1-8.8 ms. By phase: `desc` 1.2-1.4 ms, `tex` 0.4-1.4 ms, everything else in the draw path 0.3 ms. By record opcode (`ops=`, one submission in eight timed): `draw_idx` 4.9-5.0 ms for ~277 draws, every bind and state record together under 0.3 ms. Timed inside a draw, the driver's `vkCmdDrawIndexed` is **0.5 µs** (0.12 ms a frame); the rest of the 17 µs that `draw_idx` averages is `cb_maybe_split` — **3.1 ms a frame** of the record thread blocked in a split part's `vkQueueSubmit`, which calls `wait_window_present()` and waits for the previous frame's `vkQueuePresentKHR` to finish.
+- **Second finding:** disabling splits (`DM_PC_NO_SPLIT_SUBMIT=1`) drops recording from 7.0 to 3.5 ms, but the frame time in the same scene did not improve (19.4 vs 18.4 ms mean in one run each): the record thread had the slack, and the split part is what lets the GPU start early. Push descriptors (`DM_PC_PUSH_DESC=1`) were worse for both recording and texture preparation (8.9 ms).
+- **Open:** the record thread should not wait for a *present to complete* only to satisfy Vulkan's external synchronization of the queue. A second queue for present, or a mutex around `vkQueueSubmit`/`vkQueuePresentKHR` alone, would remove the coupling; neither is measured in the game yet.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#open) on RADV, driven by the `shoot-refill` route in the local perf harness.
+
+### Every draw re-read its uniforms from guest memory
+
+- **Symptom:** on RADV, recording time in a full eight-player match reaches 10-15 ms a frame with the GPU at 4-5 ms, and frames drop below 60; the `present #` line's `prof` shows the descriptor phase at about 2 ms a frame and most of the rest in the draw prologue.
+- **Cause:** three separate lookups sat in the per-draw path. The uniform-range query that decides whether a draw's descriptor set is still valid walked every page of every bound range through an `unordered_map`, and its page bitset folded page numbers modulo 4096, so unrelated pages looked dirty and forced the exact check. The query was then repeated for the same layout on every draw. And an inline uniform update (376 a frame in a match) rebuilt that uniform range's snapshot by re-reading the whole range from guest memory and re-walking its pages, even when only one 4-byte handle had changed.
+- **Fix:** a flat open-addressed page table keyed by the exact page (two cache lines at worst, no aliasing); the per-layout range answer memoized on the layout and the two uniform generations, so repeated draws of one material do not ask again; and a per-range CPU shadow that is assembled once per submission (or again after any CPU flush, which is when guest memory can change behind the recorder) and only patched with the writes that arrived since. The `prof` field now splits the remainder into `front`, `tex`, `pipe`, `desc`, `state`, `tail`, `pass`, `ub` and `rest` per submission.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#open) 12.0.1 on RADV: 868 draws and 91 passes a frame, `rec_ms` 10.9 against `gpu_ms` 4.2.
+- **Check:** `ctest --test-dir <pc build>` (`vulkan-nvn-engine` submits inline uniform updates and reads them back through the replay).
+
+### A program whose stage is missing drew with the stages that loaded
+
+- **Symptom:** decals and other effect surfaces come out flat black, or keep whatever the attachment held, on RADV; the log lists `[RED] Missing PC SPIR-V shader <key> (stage 1)` for the fragment stage of some programs.
+- **Cause:** a program registered by `nvnProgramSetShaders` kept every stage whose SPIR-V was found and dropped those that were missing, and draw preparation only required a vertex stage and a layout. Such a program then drew with no fragment stage, which Vulkan does not define output for, so what reaches the attachment is whatever the driver leaves there — the old content or the clear value.
+- **Fix:** a program that lost a declared stage is marked incomplete (`BoundProgram::stages_complete`) and its draws are skipped with one `[RED] Skipping draws for NVN program …: a declared stage has no translated SPIR-V` line, like a program with no translated SPIR-V at all. `DM_PC_SKIP_MISSING_SHADERS=0` turns the skip into a replay error instead.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md#open) 12.0.1 on RADV: four runs logged 12 to 26 keys whose SPIR-V the pack does not hold, 13 of them fragment stages. The same keys are absent from a fresh `shader_split.py` scan of the same RomFS (27,287 shaders both times), so the pack is not stale — those programs' shaders come from data the split does not read.
+- **Check:** the Vulkan engine fixture (a program with a translated vertex stage and no fragment stage must draw nothing and log once).
+
+### Vulkan presentation competed with rendering for frame slots
+
+- **Symptom:** on Vulkan the next frame's replay can queue behind a present that is waiting for a render slot fence.
+- **Cause:** async presentation borrowed command buffers and fences from the render ring. A present consumed a render slot and could block the submission worker while waiting to reset it.
+- **Fix:** async presentation has two dedicated command buffers and acquire semaphores, with a fence for reuse of each. The image barriers order the blit after rendering on the same queue. Render fences continue tracking guest-visible completion and are polled after present. [Vulkan pipeline barrier semantics](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdPipelineBarrier.html)
+- **Follow-up:** with `DM_PC_ASYNC_PRESENT=1`, a presentation worker also takes the Vulkan submit and WSI call. Replay starts recording the next frame while the worker runs and waits for it before the next queue operation. On RX 5600 XT RADV, the render thread's median present work fell from 2.84 to 0.07 ms in 120-frame Equip windows with the same draw and pass counts. This timing excludes work on the presentation worker.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) on RADV.
+
 ### Arena buffer ownership on allocation
 
 - **Symptom:** autorelease work takes a measurable share of replay time, with temporary arena-buffer ownership traffic a few times per draw.
