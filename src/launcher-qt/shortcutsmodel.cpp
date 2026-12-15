@@ -86,16 +86,16 @@ void ShortcutsModel::desktop() {
     int result = inky_desktop_shortcut(qUtf8Printable(QCoreApplication::applicationFilePath()), qUtf8Printable(app_->gameName()),
         app_->raiders() ? "0400380020056000" : "0100C2500FC20000", qUtf8Printable(app_->launchDataFolder()),
         qUtf8Printable(art + "/portrait.png"), qUtf8Printable(destination), error, sizeof error);
-    status_ = result ? QString::fromUtf8(error) : tr("Created %1").arg(destination);
+    status_ = result ? UiMessage(QString::fromUtf8(error)) : uiMessage("Created %1", destination);
     emit changed();
 }
 
 void ShortcutsModel::chooseArtwork(const QUrl& image) {
     if (busy_) return;
     QImage source(image.toLocalFile());
-    if (source.isNull()) { status_ = tr("Choose a readable game artwork image."); emit changed(); return; }
+    if (source.isNull()) { status_ = uiMessage("Choose a readable game artwork image."); emit changed(); return; }
     auto folder = artwork();
-    status_ = !folder.isEmpty() && source.save(folder + "/source.png") ? tr("Artwork selected. Add to Steam to apply it.") : tr("Could not save artwork.");
+    status_ = !folder.isEmpty() && source.save(folder + "/source.png") ? uiMessage("Artwork selected. Add to Steam to apply it.") : uiMessage("Could not save artwork.");
     emit changed();
 }
 
@@ -106,17 +106,17 @@ void ShortcutsModel::exportSteam(const QString& account) {
         app_->raiders() ? "0400380020056000" : "0100C2500FC20000", qUtf8Printable(app_->launchDataFolder()),
         qUtf8Printable(art + "/portrait.png"), qUtf8Printable(QUrl(account).isLocalFile() ? QUrl(account).toLocalFile() : account),
         qUtf8Printable(art), error, sizeof error);
-    status_ = result ? (art.isEmpty() ? tr("Could not save artwork.") : QString::fromUtf8(error)) : tr("Added to Steam with artwork. Start Steam to play.");
+    status_ = result ? (art.isEmpty() ? uiMessage("Could not save artwork.") : UiMessage(QString::fromUtf8(error))) : uiMessage("Added to Steam with artwork. Start Steam to play.");
     busy_ = false;
     emit changed();
 }
 
 void ShortcutsModel::steam(const QString& account) {
     if (!app_->prepared() || busy_) return;
-    if (account.isEmpty()) { status_ = tr("Select a Steam account or choose its userdata folder."); emit changed(); return; }
-    if (inky_steam_running()) { status_ = tr("Exit Steam completely, then add the game again."); emit changed(); return; }
+    if (account.isEmpty()) { status_ = uiMessage("Select a Steam account or choose its userdata folder."); emit changed(); return; }
+    if (inky_steam_running()) { status_ = uiMessage("Exit Steam completely, then add the game again."); emit changed(); return; }
     busy_ = true;
-    status_ = tr("Finding game artwork…");
+    status_ = uiMessage("Finding game artwork…");
     emit changed();
     const QString title = app_->raiders() ? "Splatoon_Raiders" : "Splatoon_3";
     const int game = app_->gameIndex();
@@ -126,8 +126,7 @@ void ShortcutsModel::steam(const QString& account) {
     request.setTransferTimeout(10000);
     auto* reply = network->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply, network, account, game] {
-        if (app_->gameIndex() != game) { busy_ = false; status_ = tr("Game changed. Add it again.");
- network->deleteLater(); emit changed(); return; }
+        if (app_->gameIndex() != game) { busy_ = false; status_ = uiMessage("Game changed. Add it again."); network->deleteLater(); emit changed(); return; }
         const auto pages = QJsonDocument::fromJson(reply->readAll()).object().value("query").toObject().value("pages").toObject();
         QString url;
         for (auto it = pages.begin(); it != pages.end(); ++it) url = it.value().toObject().value("thumbnail").toObject().value("source").toString();
@@ -139,8 +138,7 @@ void ShortcutsModel::steam(const QString& account) {
         QNetworkRequest imageRequest{QUrl(url)}; imageRequest.setTransferTimeout(10000);
         auto* image = network->get(imageRequest);
         connect(image, &QNetworkReply::finished, this, [this, image, network, account, game] {
-            if (app_->gameIndex() != game) { busy_ = false; status_ = tr("Game changed. Add it again.");
- network->deleteLater(); emit changed(); return; }
+            if (app_->gameIndex() != game) { busy_ = false; status_ = uiMessage("Game changed. Add it again."); network->deleteLater(); emit changed(); return; }
             QImage cover;
             if (image->error() == QNetworkReply::NoError && image->bytesAvailable() <= 16 * 1024 * 1024 && cover.loadFromData(image->readAll()))
                 cover.save(artwork() + "/source.png");

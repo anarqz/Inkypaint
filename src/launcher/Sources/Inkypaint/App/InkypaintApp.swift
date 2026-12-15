@@ -7,6 +7,35 @@ import SwiftUI
 enum LauncherMain {
     @MainActor static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
+        if args.first == "--prepare-dump" {
+            guard args.count == 4, args[2] == "--data-dir" else {
+                fputs("Usage: Inkypaint --prepare-dump DUMP --data-dir DATA\n", stderr)
+                exit(2)
+            }
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let model = AppModel(directTitle: Game.titleID, directData: URL(fileURLWithPath: args[3]))
+            guard model.useDecryptedFolder(URL(fileURLWithPath: args[1]), remember: false) else {
+                fputs("Choose a dump containing exefs/main and romfs.\n", stderr)
+                exit(2)
+            }
+            model.prepare()
+            Task { @MainActor in
+                var last = ""
+                while model.preparer.isRunning {
+                    if model.preparer.detail != last {
+                        last = model.preparer.detail
+                        print(last)
+                        fflush(stdout)
+                    }
+                    try? await Task.sleep(for: .seconds(1))
+                }
+                if case .done = model.preparer.phase { print(model.paths.managedApp.path); exit(0) }
+                if case let .failed(message) = model.preparer.phase { fputs(message + "\n", stderr) }
+                exit(1)
+            }
+            withExtendedLifetime(model) { RunLoop.main.run() }
+            return
+        }
         guard args.contains("--launch-game") else { InkypaintApp.main(); return }
         var values: [String: String] = [:]
         var i = 0
@@ -31,8 +60,6 @@ enum LauncherMain {
 struct InkypaintApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
-    /// The menus follow the launcher's language too
-    @ObservedObject private var localizer = Localizer.shared
 
     var body: some Scene {
         Window("inkypaint", id: "main") {
@@ -44,17 +71,17 @@ struct InkypaintApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {}
-            CommandMenu(L("Game")) {
-                Button(L("Play")) { model.play() }
+            CommandMenu("Game") {
+                Button("Play") { model.play() }
                     .keyboardShortcut("r")
                     .disabled(!model.isPrepared || model.isPlaying)
-                Button(L("Quit Game")) { model.stop() }
+                Button("Quit Game") { model.stop() }
                     .keyboardShortcut(".")
                     .disabled(!model.isPlaying)
                 Divider()
-                Button(L("Show Game Folder")) { model.paths.gameDir.revealInFinder() }
+                Button("Show Game Folder") { model.paths.gameDir.revealInFinder() }
                     .disabled(!model.isPrepared)
-                Button(L("Show Launcher Logs")) { GamePaths.logs.revealInFinder() }
+                Button("Show Launcher Logs") { GamePaths.logs.revealInFinder() }
             }
             CommandGroup(after: .sidebar) {
                 ForEach(Array(Pane.allCases.enumerated()), id: \.element) { i, pane in

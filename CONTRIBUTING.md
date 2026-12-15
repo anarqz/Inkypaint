@@ -1,86 +1,47 @@
-<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-<!-- Copyright 2026 the ScarletNX contributors -->
-# contributing!
+# Contributing
 
-want to help out? rendering fixes, performance work, launcher improvements, and useful bug reports are all welcome!
-this fork is specifically for Splatoon 3 12.0.1.
+Issues and pull requests are welcome. This page says how a change gets in; what the code does and where things are is in [AGENTS.md](AGENTS.md) and [docs/development.md](docs/development.md).
 
-[build instructions](docs/dev/build.md) · [development](docs/dev/development.md) · [architecture](docs/dev/architecture.md) ·
-[agent rules](CLAUDE.md)
+## Reporting a problem
 
-## Game data stays out
+Open an issue with the bug report form. It asks for what a problem is traced with: the nxnative commit, the shader chain version, the game's title ID and version, the device and OS, how the game was built and run, environment overrides, and the whole log of the run. [Playing](docs/playing.md) says where the iPhone app's log is; a Mac app writes `~/Library/Logs/nxnative/<title ID>.log`.
 
-please keep game data out of git and reports! no keys, game dumps, extracted files, generated game code, or shader
-and texture dumps. use your own local files for testing. [CLAUDE.md](CLAUDE.md) has the full rule.
+`python3 scripts/bug_report.py <title ID | path to the .app | NSP folder>` collects most of this into one zip to attach: `report.md` with the game, commit, chain version, device, settings and the list of files, plus the Mac app's logs, the NSP script's logs under `<title ID>_build/logs` and recent crash reports. Add `--ios-log log.txt` for an iPhone log. It reads only text logs and settings, never game files or keys; it writes your home folder as `~` and drops lines that look like key material. Look at the zip before you attach it.
 
-## Build and check
+## Never game files or keys
 
-[Build](docs/dev/build.md) covers the toolchains. Before a pull request, from the checkout root:
+Never commit or attach game files, keys, title keys or anything extracted from a game: RomFS, code modules, shaders, dumps. Game files and their extractions stay in the game's NSP folder ([AGENTS.md](AGENTS.md)). Logs, screenshots, title IDs, build IDs and offsets are fine.
 
-```sh
-cmake -DCMAKE_BUILD_TYPE=Release -Bbuild -S.
-cmake --build build
-ctest --test-dir build --output-on-failure
-python3 tests/run_filesystem_tree.py --cc clang --sanitize
-```
+## Before you start
 
-Nothing checks formatting. `.clang-format` (clang-format 23) has the style, and `git clang-format` formats only the
-lines a change touches. Configuring with `-DSNX_TEST_SANITIZERS=ON` builds the native
-regression tests, and the programs and libraries they run or link, with ASan and UBSan. That build is for tests only and
-is not deployed.
+- Read [AGENTS.md](AGENTS.md): it lists where to start for each kind of task, and the rules for profiles, per-build knowledge and the shader translation chain.
+- A crash, a hang or a wrong picture: search the [symptom index](docs/agents/symptoms.md) for the text in the log first.
+- Another game: run `scripts/build_ipa_from_nsp.py` on its NSP folder and follow [Port another game](docs/development.md#port-another-game).
+- Prefer a fix that holds for every game to a game-specific rule, and fix a bug at its cause ([AGENTS.md](AGENTS.md)).
 
-if a change builds, that's a start, but please test the scene it actually affects too! say what you ran and what
-happened. if you can't test on the affected platform, say that instead of calling it fixed. [DEVELOPMENT.md](docs/dev/development.md) has the run and diagnose commands, and
-[TESTING.md](docs/user/testing.md) the form a test report takes: the build, the machine, the scene, the runs and the result.
+## A pull request
 
-## Commits
+- **One change per PR, off `main`.** Rebase on `main` rather than merging it in.
+- **Commits.** Each commit message says what changed and why, in plain English sentences, as the history does: the symptom, the cause, the fix, and what was measured or checked.
+- **Front ends.** A change a front end has to act on takes a `Front-ends:` line in the commit message and the PR text, unless git already shows it ([Following main](docs/frontends.md#following-main)). A change that makes the host read saves or other kept data differently also carries the old form forward.
+- **Where findings go.** A fact about one game goes in its note (`dm/games/<id>/README.md`). A general mechanism gets an entry in `docs/reference/<subsystem>.md` (Symptom, Cause, Fix, Found on), followed by `python3 dm/tools/docs_symptoms.py`. A new game takes its profile, its note and its row in the games table ([dm/games/README.md](dm/games/README.md)).
+- **The README games list.** Keep README text-only. After Mac gameplay testing, add a Switch 2 game to its list with a link to the game's note. Every supported game, including original Switch games, belongs in the [full games table](dm/games/README.md#games). Record tested builds, devices, IPA sizes and remaining limitations in the game's note.
+- **The shader chain.** After changing one of its tools, run `python3 dm/gfx/tools/dmsh_chain.py --header` and commit `dm/gfx/nvn/dmsh_chain.h` with the change. Every game's shaders are then rebuilt, so say which games you checked.
+- **Tests.** CI runs the host tests, the CPU-only graphics tests, the tool tests and the builds ([Continuous integration](docs/development.md#continuous-integration)). GitHub's runners have no Metal 4, so run the GPU tests on an Apple-silicon Mac: `make -C dm/gfx/tests GAME=<id> run`.
+- **The PR text.** Fill in the template: what and why, what was checked (tests, games, devices), and which docs changed.
 
-The subject is a bracketed area followed by a lowercase imperative sentence. The body says why, and how it was
-verified. A `Signed-off-by` line (`git commit -s`) is encouraged but not required. For example:
+## Large changes and other platforms
 
-```
-[tests] avoid the Windows near macro in the motion test
+- **Agree on the scope first.** Open an issue before writing a change that adds a platform or device class, adds a second implementation of an existing path (for example a rendering path for GPUs without Metal 4), or runs to more than about 1,000 lines. A large PR built on an older `main` can rarely be reviewed or merged, however well it was tested.
+- **One concern per PR.** A new front end, a platform baseline and one game's fixes are separate PRs, each on current `main`.
+- **Supported devices** are the ones [README.md](README.md) names: iOS / iPadOS 26 or later on an iPhone with an A17 Pro chip or later or an iPad with an M1 chip or later, and Macs with Apple silicon. Supporting older devices or Intel Macs is the maintainer's decision, so ask in an issue first: it would add code paths that every later change has to keep working and that few contributors can test.
 
-Rename the local float comparison helper so the Windows header macro does not corrupt its
-declaration and calls. Verified with x86_64-w64-mingw32-clang using the CI compile flags and
-the hid_motion CTest.
+## Graphical front ends
 
-Signed-off-by: Your Name <you@example.org>
-```
+An app that packs games, lists them or starts them (a build window, a game library) is a separate project that builds on nxnative, not a part of this repository. [NX2Apple](https://github.com/LNPANDY/NX2Apple) is one, and [README.md](README.md) points players to it. Such an app needs no changes here to work: the NSP script reports its stages as JSON lines (`--progress json`), a built Mac app or IPA carries the list of its game's settings (`dm/launcher.json`, from `dm/games/settings.tsv`), and the app takes those settings as environment switches or as saved choices in its preferences, which every start reads ([Front ends](docs/frontends.md)). When a front end needs more from nxnative (a new event, a field in the settings list), open an issue or a small PR for that piece.
 
-Common areas, from the history: `[gui]`, `[shader]`, `[ci]`, `[runtime]`, `[gpu]`, `[audio]`, `[cmake]`, `[docs]`,
-`[cpu]`, `[hid]`, `[hle]`, `[test]`, `[build]`, `[kernel]`, `[driver]`, `[cli]`, `[android]`, `[vk]`, `[dist]`,
-`[agents]`. Two areas share one bracket, as in `[gui, android]`.
+The settings screen inside the iPhone and iPad app and the settings window inside a Mac app are part of nxnative ([Settings](docs/settings.md)): they draw the same list and keep the same saved choices as any front end.
 
-Commit messages and user-facing docs read as plain prose: no em-dash splicing clauses, no semicolons joining
-sentences, no spaced hyphen as a dash.
+## How changes get in
 
-## Pull requests
-
-keep the PR focused on what changed, why, and what you tested. a rendering fix should say which scene you checked,
-and a performance change should include measurements from comparable runs. no need to claim a speedup you haven't
-measured!
-
-the workflows in `.github/workflows/` check the tree and build packages. local game testing still matters,
-especially for online battles and hardware-specific bugs.
-
-## C code
-
-New C follows the rules of [RFC #142](https://github.com/scarletnx/ScarletNX/issues/142): strict ISO C99, no state
-another value already says, indices instead of pointer chains, one allocation per owner. The
-`.claude/skills/snx-code-quality/SKILL.md` skill is the reference, with the exceptions to each rule.
-
-## License
-
-ScarletNX is GPL-3.0-or-later (`LICENSE`). A new file starts with the SPDX line and the project's copyright line,
-in the file's comment syntax:
-
-```c
-/* SPDX-License-Identifier: GPL-3.0-or-later
-   Copyright 2026 the ScarletNX contributors */
-```
-
-Code ported from another project keeps its copyright lines, names where it came from and gets a row in
-[docs/CREDITS.md](docs/CREDITS.md). Code under GPL-3.0, GPL-2.0-or-later (yuzu, suyu, sudachi, Citron, Eden), LGPL,
-MIT (Ryujinx, LibHac), BSD, ISC, zlib or Apache 2.0 can be ported. GPL-2.0-only code can't be. Atmosphère is
-GPL-2.0-only, so it is read as a reference for how Horizon behaves and never ported.
+The maintainer reviews every PR. A PR is often taken in as a squashed or reworked commit on `main` that credits its author (`Co-authored-by`), and the PR is then closed rather than merged; that is expected. The maintainer may rebase or rework a PR that conflicts with `main` while taking it in.

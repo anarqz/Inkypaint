@@ -1,122 +1,155 @@
-# inkypaint
+# nxnative
 
-<a href="https://playported.com/ports/1199-splatoon-3/"><img src="https://playported.com/badge.svg" alt="Listed on PlayPorted" width="168" height="24"></a>
+[Inkypaint private experiment](INKYPAINT.md)
 
-a splatoon 3 pc port!! a proper one (or as proper as it can be) with [ScarletNX](https://github.com/scarletnx/ScarletNX)
-as a base, and online multiplayer via either LAN! (LinkSol ZeroTier) or a proper NSO replacement! (LinkSol)
+Play your own Nintendo Switch and Switch 2 games natively on Apple silicon Macs, iPhone and iPad. One script packs your game into a Mac app or an unsigned IPA that you sideload.
 
-Windows, Linux, and Apple silicon Macs! the launcher handles extracting your game, recompiling it, settings,
-mods, and signing into LinkSol.
+It is not an emulator: the game's own code runs directly on the Apple chip, with Switch graphics rebuilt on Metal. Nothing from any game is in this repository, and the project is not affiliated with Nintendo or any game publisher.
 
-Splatoon 3 support targets **12.0.1**. **Splatoon Raiders support is experimental**: both launchers accept an already decrypted ExeFS/RomFS folder, without decryption keys. Compilation is working; gameplay is still being brought up. See [Raiders development](docs/RAIDERS.md) for the current limits.
+[Games](#games) · [Community front ends](#community-front-ends) · [Requirements](#requirements) · [How to play](#how-to-play) · [Discussions](#discussions) · [For developers](#for-developers)
 
-dlc is optional! once the game is prepared, go to **Game Files → DLC (optional)** and install your own
-Expansion Pass packages, one at a time. no extra recompile needed. dlc gameplay hasn't been tested yet.
-you'll need your own game dump and your own console's keys, none of that comes with inkypaint.
+## Games
 
-## Download
+The full [tested games table](dm/games/README.md#games) includes original Switch games, tested builds, engines and graphics APIs. Each game's note records its tested platforms, progress and known issues.
 
-check [releases](https://git.doughston.dev/LinkSol-Network/Inkypaint/releases) for the downloads!
+These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup` file or a dump folder](#switch-2-games):
 
-| System | Package |
-| --- | --- |
-| Windows 10/11 x86_64 | the installer (`-setup.exe`), or the portable `.zip` |
-| macOS 26 on Apple silicon | `inkypaint.app`, zipped |
-| Linux x86_64 (glibc 2.35 or newer) | a portable `.tar.gz`: unpack it and run `./inkypaint` |
+- [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [Fast Fusion](dm/games/040041E0212AE000/README.md)
+- [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
+- [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
+- [Kirby Air Riders](dm/games/040077201BE50000/README.md)
+- [Mario Kart World](dm/games/0400C3F00006E000/README.md)
+- [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
+- [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
+- [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
+- [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
+- [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
+- [PRAGMATA](dm/games/0400C76024710000/README.md)
+- [Splatoon Raiders](dm/games/0400380020056000/README.md)
+- [Star Fox](dm/games/0400E88025B1A000/README.md)
+- [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
+- [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
+- [Yoshi and the Mysterious Book](dm/games/0400245021D2C000/README.md)
 
-open the launcher and head to **Game Files**. you'll need:
+## Community front ends
 
-- the base game NSP (`0100C2500FC20000`)
-- the **12.0.1** update NSP (`0100C2500FC20800`, `v2883584`)
-- your `prod.keys`
+Community projects build on nxnative with tools to turn your games into apps for your iPhone, iPad or Mac without the command line, and libraries to organize and launch them. They are separate projects: questions and bugs about them go to their own pages.
 
-then prepare the game! extraction and recompilation need about 13 GB of disk space. the first recompile can take
-half an hour to an hour depending on your machine, which is way too long, and something i want to improve.
-after that you can just press **Play**, you don't need to recompile every time you open it.
+- [NX2Apple](https://github.com/LNPANDY/NX2Apple) — Mac builder with a shared iPhone/iPad game library.
+- [NX Play](https://github.com/varyform/nx-native-wrapper) — Mac library with device installs and save sync.
+- [NxNative Launcher](https://github.com/rennan101/nxnative_Launcher) — Mac launcher with guided builds and controller mapping.
+- [LumaNX](https://github.com/Xc1Ym/LumaNX) — Mac game builder with IPA export.
+- [GameCase](https://github.com/Tiaoge-tou/GameCase) — iOS game library based on LiveContainer.
 
-if you're going to use LinkSol, sign in when the launcher asks about online play so its patches can be included
-in that first recompile.
+## Requirements
 
-## Multiplayer!
+- **Mac:** Apple silicon, macOS 26.6 or later. Building games requires Xcode 27.2.
+- **iPhone:** A17 Pro chip or later, with iOS 26 or later.
+- **iPad:** M1 chip or later, with iPadOS 26 or later.
 
-there are two ways to play with friends:
+The games' textures are BC-compressed, which older iPhones cannot read. Switch 2 builds are tested on the Mac; check each game's note for device-specific validation.
 
-- **LAN / LinkSol ZeroTier**: use the game's LAN play, with everyone on the same LAN or ZeroTier network.
-  enable networking and pick your ZeroTier adapter in **Settings > LAN play** if you're using it.
-- **LinkSol**: the NSO replacement! sign in on the launcher's **Online** page and enable online play.
-  this uses LinkSol's servers, not Nintendo's, and needs LinkSol's game patches compiled in.
+For a game without a profile, the script writes a survey and tries a provisional build with guessed settings. That build may not start; see [Port another game](docs/development.md#port-another-game).
 
-LAN and LinkSol are separate options, you don't need a LinkSol account just to use LAN.
-[networking details here](docs/platforms/nx/networking.md).
+## How to play
 
-## Where it's at
+Switch 2 games are built from one `.nup` file or a folder of their files, not from NSPs, and are tested on the Mac only: see [Switch 2 games](#switch-2-games).
 
-it's playable, but there's still work to do! performance varies by machine and scene, and intense matches can
-struggle on lower end devices (i need to apply more optimization runs for other devices)
+### Build from the command line
 
-higher framerates are still experimental. 
-(as in you can enable it, but theres a flickering bug that happens which im not sure how to fix yet, regardless the game should work fine provided ur device can hold the framerates.)
+You need a Mac with macOS 26.6 or later, [Xcode](https://developer.apple.com/download/all/?q=Xcode%2027.2) 27.2, [Homebrew](https://brew.sh) and Python 3.12 or newer (an arm64 one, not an Intel Homebrew's). An iPhone build also needs Xcode's iOS platform (Xcode → Settings → Components).
 
-see the [roadmap](ROADMAP-INKYPAINT.md) for what i'm working on.
+The shaders are built with Xcode 27.2's Metal compiler. Select it before step 1: `sudo xcode-select -s /Applications/Xcode.app`. With several Xcode versions installed, name this one `Xcode-27.2.app` and select it with `sudo xcode-select -s /Applications/Xcode-27.2.app`.
 
-## Building
-
-want to build it yourself? these are the package scripts. `.github/workflows/release.yml` uses them too.
-
-| Package | Command | Builds on |
-| --- | --- | --- |
-| macOS app | `./inkypaint.sh setup`, then `./inkypaint.sh launcher` (into `build/launcher`) | macOS 26 with Xcode 26 and Homebrew |
-| Windows | `./inkypaint.sh windows`, or `scripts/package-windows.sh` | macOS or Linux: LLVM 22+ with lld, CMake, Ninja, NASM (`makensis` for the installer) |
-| Linux | `scripts/package-linux.sh` (`scripts/linux-build-deps.sh` installs what it needs on Ubuntu 22.04) | Linux x86_64 |
-
-Windows and Linux use the [Qt launcher](src/launcher-qt/README.md), macOS uses the
-[SwiftUI launcher](src/launcher/README.md). more build details are in [docs/BUILD.md](docs/dev/build.md).
-
-## Playing from the checkout on a Mac
-
-if you're working from the checkout on a Mac, `inkypaint.sh` handles the steps below.
-put your own dumps and keys in these folders:
+**1. Install the tools** (only once), in Terminal:
 
 ```
-inkypaint/
-  the rom/            Splatoon 3 [0100C2500FC20000][v65536][BASE].nsp
-                      Splatoon 3 12.0.1 [0100C2500FC20800][v2883584][UPD].nsp
-  decryption keys/    prod.keys, title.keys
+xcodebuild -downloadComponent MetalToolchain
+git clone https://github.com/seedds/nxnative.git && cd nxnative
+brew install xcodegen zstd glslang
+python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic "backports.zstd; python_version < '3.14'"
 ```
 
-then, in Terminal:
+**2. Put your game in a folder**: the game, plus its update and DLC if you have them (`.nsp`, `.xci`, `.nsz` or `.xcz`):
 
-```sh
-./inkypaint.sh doctor     # what your Mac has; tells you what is missing
-./inkypaint.sh setup      # Homebrew packages (cmake, ninja, pkg-config, llvm) and Ryujinx's MoltenVK
-./inkypaint.sh build      # the runtime and the driver, into build/macos
-./inkypaint.sh prepare    # extract the game with the update (about 10 GB) and recompile it
-./inkypaint.sh run 120    # play for 120 seconds (no number: until you close the window)
+```
+~/Games/MarioWonder/
+  Super Mario Bros. Wonder [010015100B514000][v0].nsp
+  Super Mario Bros. Wonder [010015100B514800][v327680].nsp
 ```
 
-each step writes to `logs/<step>-<time>.log`, so if something goes wrong there's a log to check!
-you'll need Apple's command line tools (`xcode-select --install`) and [Homebrew](https://brew.sh).
-recompiling uses a lot of memory, so an 8 GB Mac runs two compiles at a time. use
-`INKY_JOBS=1 ./inkypaint.sh prepare` if it's swapping too much. an interrupted `prepare` picks up where it stopped.
+**3. Build**, with your game folder and your `prod.keys`:
 
-the game world fills your window, including taller MacBook screens and ultrawide monitors! the UI stays centered
-in 16:9 so it doesn't get stretched. F11 or Alt+Enter toggles fullscreen. the `resolution` scale still controls
-rendering quality, changing the aspect ratio doesn't automatically increase the pixel count.
-Use `--adapt_aspect=0` to restore the original 16:9 presentation, or `--aspect_ratio=2.333333` to force 21:9.
-`--window_width=1280 --window_height=800` sets the initial window size; resizing it updates the aspect while playing.
+```
+python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys
+```
 
-## How it works
+The IPA appears in the game's folder. The first build takes 30–60 minutes and needs free disk space of about twice the game's size plus 10 GB; building again is much faster.
 
-ScarletNX does the heavy lifting here! it translates the game's ARM64 code into LLVM IR ahead of time, then
-compiles that into a native module for your machine. its runtime handles the Switch OS services and translates
-the GPU's commands and shaders to Vulkan (through MoltenVK on macOS).
+To play on the Mac instead, add `--platform mac-app`: you get a Mac app of the game to open from Finder. All options: [The packing script in detail](docs/development.md#the-packing-script-in-detail).
 
-inkypaint builds on that for Splatoon 3 specifically, with the rendering fixes, launcher, display support, and
-LinkSol integration. the other console and Linux ABI drivers from upstream aren't part of this fork.
-there's more on the internals in [docs/ARCHITECTURE.md](docs/dev/architecture.md).
+### Install
+
+Install the IPA on your iPhone or iPad with a sideloading tool such as AltStore, Sideloadly or LiveContainer. If your tool offers **Increased Memory Limit**, turn it on: the bigger games need it.
+
+Game too big to install? Build again with `--romfs separate`, and run the command the script prints once to copy the game files to your phone ([Quick reinstalls](docs/development.md#quick-reinstalls)). With AltServer, also add `--shader-files`: it cannot install a file of 2 GiB or more.
+
+Controls, saves and settings: [Playing](docs/playing.md).
+
+### Switch 2 games
+
+A Switch 2 game is built from one [NUP](https://github.com/a55uka/nup) container (a `.nup` file) or a folder of its files, not from NSPs. Neither needs `prod.keys`. A game this project has no profile for is surveyed and gets a provisional profile, as NSPs do ([Port another game](docs/development.md#port-another-game)), which may not boot. You get a Mac app; iPhone and iPad are untested.
+
+**From a `.nup` file**, which holds the base game, its updates and DLC in one file. Give the file, or a folder that holds it:
+
+```
+python3 scripts/build_ipa_from_nsp.py ~/Games/DonkeyKongBananza.nup --platform mac-app
+```
+
+[Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md) is played this way: its 47 GB NUP unpacks in under five minutes. A NUP that carries the game's control data (its NACP) and icon gives the app the game's name and icon; otherwise the name comes from the game's profile and the app has no icon unless you give it one with `--icon <image>` (`ICON` in Spyder; a JPEG or PNG of any size).
+
+A Nintendo Switch 2 Edition of a Switch 1 game can hold both of its programs in one NUP: the Switch 1 program with the game data, and the Switch 2 program, which reads that data from the Switch 1 program and its Switch 2 files from the upgrade add-on. The script packs the Switch 2 program, with the Switch 1 program's game files beside its own and the add-on as DLC; `--program 0` packs the Switch 1 program instead.
+
+A NUP without the base game also works, when its base package is empty or it has none and its updates are marked `standalone_update`: the update is taken as the whole game, and the script says so. If the game then stops on missing files, that update holds only what changed: pack a NUP with the base game. The newest update is selected by default; `--package v<N>` selects another version in the container. Such a container has no `v0` (base game) to select.
+
+**From a folder of files**. The script expects this layout (`updates` and `dlc` are optional):
+
+```
+~/Games/DonkeyKongBananza/
+  base/exefs/                     main, main.npdm, sdk, rtld
+  base/romfs/
+  updates/458752/exefs/           the update's version, as a decimal number
+  updates/458752/romfs/           the patched RomFS, not a patch
+  dlc/040074a01bf13001/0/romfs/   the DLC's title ID
+```
+
+```
+python3 scripts/build_ipa_from_nsp.py ~/Games/DonkeyKongBananza --platform mac-app
+```
+
+An update's folder alone will do (no `base/`), and so will `exefs/` and `romfs/` directly in the folder, as `nup extract` writes them, which count as `base/`. The app has no icon, because the folder holds none; `--icon <image>` (`ICON` in Spyder) gives it one. To turn such a folder into a NUP: `nup pack ~/Games/DonkeyKongBananza game.nup`.
+
+## Discussions
+
+Questions, how a game runs on your Mac or iPhone, and ideas go in [Discussions](https://github.com/seedds/nxnative/discussions); [Issues](https://github.com/seedds/nxnative/issues) are for bugs, with the log. Ocarina of Time's performance (frame rate, resolution, which Macs hold 60 fps) is followed in [Ocarina of Time: state on main](https://github.com/seedds/nxnative/discussions/1789).
+
+## For developers
+
+[How it works](docs/development.md) · [Game notes](dm/games/README.md#games) · [Bring-up and debugging](docs/agents/README.md) · [Front ends](docs/frontends.md) · [Contributing](CONTRIBUTING.md)
+
+## Acknowledgements
+
+This project is built on other people's work ([licenses](dm/third_party/README.md)):
+
+- **[d2r-mobile](https://github.com/jhaizhou-ops/d2r-mobile)** (MIT) developed this native-execution approach, for Diablo II: Resurrected. nxnative started as a copy of its generic parts: the NSO rewriter, the host that stands in for Horizon, the NVN-on-Metal layer and the iOS app shell. Fixes go both ways.
+- **Ryujinx** (MIT): its shader translator (`Ryujinx.Graphics.Shader`, `Ryujinx.Common` and `Spv.Generator` 1.3.2, in `dm/third_party/ryujinx` with a few fixes listed in [its README](dm/third_party/ryujinx/README.md)) turns the games' shaders into SPIR-V. Its emulation of the kernel and system services is also a reference when the host's behaviour is in doubt.
+- **[Atmosphère](https://github.com/Atmosphere-NX/Atmosphere)**: its kernel, mesosphère, is the reference for Horizon's synchronization semantics (address arbiter, condition variables).
+- **[LibHac](https://github.com/Thealexbarney/LibHac)**: reads NSPs and layers updates over the base game in `dm/tools/nx_extract`.
+- **[SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross)**: SPIR-V to Metal Shading Language.
+- **[glslang](https://github.com/KhronosGroup/glslang)** compiles the GLSL of OpenGL games to SPIR-V for it.
+- **[MacNativeGames](https://github.com/ly05010419/MacNativeGames)** (MIT): the GPU widening of 8-bit indices and in-pass clears in `dm/gfx/nvn/nvn_mtl.m`, and the visibility-counter lowering in the shader translator.
 
 ## License
 
-GPL-3.0-or-later, same as ScarletNX! see [LICENSE](LICENSE) and [credits](docs/CREDITS.md).
-
-Splatoon belongs to Nintendo. inkypaint isn't affiliated with or endorsed by Nintendo.
+MIT ([LICENSE](LICENSE)). Third-party code keeps its own license ([dm/third_party](dm/third_party/README.md)).

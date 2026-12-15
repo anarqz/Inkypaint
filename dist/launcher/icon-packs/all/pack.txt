@@ -1,0 +1,10 @@
+key A key-A.astc
+key B key-B.astc
+key L key-L.astc
+key MINUS key-MINUS.astc
+key PLUS key-PLUS.astc
+key R key-R.astc
+key X key-X.astc
+key Y key-Y.astc
+key ZL key-ZL.astc
+key ZR key-ZR.astc

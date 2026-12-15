@@ -1,2 +1,0 @@
-family f
-@version(>= 12.x) hook f() = h

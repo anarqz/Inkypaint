@@ -5,17 +5,18 @@ import Foundation
 import Observation
 
 enum Pane: String, Hashable, CaseIterable, Identifiable {
+    static let allCases: [Pane] = [.play, .online, .settings, .files]
     case play, online, settings, mods, files, keyboardInput, controllerInput
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .play: L("Play")
-        case .online: L("Online")
-        case .keyboardInput: L("Keyboard input")
-        case .controllerInput: L("Controller input")
-        case .settings: L("Settings")
-        case .mods: L("Mods")
-        case .files: L("Game Files")
+        case .play: "Play"
+        case .online: "Online"
+        case .keyboardInput: "Keyboard input"
+        case .controllerInput: "Controller input"
+        case .settings: "Settings"
+        case .mods: "Mods"
+        case .files: "Game Files"
         }
     }
     var symbol: String {
@@ -47,62 +48,12 @@ final class AppModel {
     private(set) var playStarted: Date?
     private(set) var lastExit: String?
     private(set) var hideWhilePlaying: Bool
-    /// LLVM's optimization of the game's code when it is recompiled, which the recompile passes as -O: 0 is the
-    /// fastest recompile and the slowest game, 3 the opposite. It applies at the next recompile.
-    private(set) var recompileOptimization: Int
-    func setRecompileOptimization(_ level: Int) {
-        let level = min(3, max(0, level))
-        guard level != recompileOptimization else { return }
-        recompileOptimization = level
-        UserDefaults.standard.set(level, forKey: "recompileOptimization")
-    }
-    /// With -O2 and a layout profile, the functions the profile ranks first compile at O2 and the rest at O1. It
-    /// applies at the next recompile.
-    private(set) var recompileProfileTiers: Bool
-    func setRecompileProfileTiers(_ on: Bool) {
-        guard on != recompileProfileTiers else { return }
-        recompileProfileTiers = on
-        UserDefaults.standard.set(on, forKey: "recompileProfileTiers")
-        // the tiers take the O2 level, so the slider shows it without a choice while they are on
-        if on { setRecompileOptimization(2) }
-    }
-    /// Uses the measured branch profile that matches the game's build when it recompiles. Off compiles without the
-    /// weights.
-    private(set) var recompileBranchProfiles: Bool
-    func setRecompileBranchProfiles(_ on: Bool) {
-        guard on != recompileBranchProfiles else { return }
-        recompileBranchProfiles = on
-        UserDefaults.standard.set(on, forKey: "recompileBranchProfiles")
-    }
     let directLaunch: Bool
     var onDirectExit: ((Int32) -> Void)?
 
     func setHideWhilePlaying(_ on: Bool) {
         hideWhilePlaying = on
         UserDefaults.standard.set(on, forKey: "hideWhilePlaying")
-    }
-
-    /// The launcher's own language (Localizer): its catalog code, which a picker sets apart from the game's only when
-    /// customLanguages is on. Off, the launcher follows the game ini's language. Both apply at once
-    private(set) var customLanguages: Bool
-    private(set) var launcherLanguage: String
-    var launcherLanguageCode: String { customLanguages ? launcherLanguage : gameLanguageCode }
-    /// The catalog of the game ini's language value (SettingsCatalog.languageCatalogs)
-    var gameLanguageCode: String {
-        let value = Int(settings.file.value("language") ?? "1") ?? 1
-        return SettingsCatalog.languageCatalogs.indices.contains(value) ? SettingsCatalog.languageCatalogs[value] : "en"
-    }
-    func setCustomLanguages(_ on: Bool) {
-        guard on != customLanguages else { return }
-        // on: the launcher keeps the language it shows now, so nothing changes on screen
-        if on { setLauncherLanguage(launcherLanguageCode) }
-        customLanguages = on
-        UserDefaults.standard.set(on, forKey: "custom_languages")
-    }
-    func setLauncherLanguage(_ code: String) {
-        guard SettingsCatalog.launcherLanguages.contains(where: { $0.code == code }), code != launcherLanguage else { return }
-        launcherLanguage = code
-        UserDefaults.standard.set(code, forKey: "launcher_language")
     }
 
     var lastPlayed: Date? {
@@ -127,17 +78,8 @@ final class AppModel {
         paths = p
         settings = GameSettings(url: p.settings, isRaiders: p.isRaiders)
         hideWhilePlaying = UserDefaults.standard.object(forKey: "hideWhilePlaying") as? Bool ?? true
-        recompileOptimization = min(3, max(0, UserDefaults.standard.object(forKey: "recompileOptimization") as? Int ?? 3))
-        recompileProfileTiers = UserDefaults.standard.object(forKey: "recompileProfileTiers") as? Bool ?? false
-        recompileBranchProfiles = UserDefaults.standard.object(forKey: "recompileBranchProfiles") as? Bool ?? true
-        customLanguages = UserDefaults.standard.bool(forKey: "custom_languages")
-        let code = UserDefaults.standard.string(forKey: "launcher_language") ?? "en"
-        launcherLanguage = SettingsCatalog.launcherLanguages.contains(where: { $0.code == code }) ? code : "en"
-        // the tiers take the O2 level: a level kept from before they were turned on would apply them to nothing
-        if recompileProfileTiers && recompileOptimization != 2 { recompileOptimization = 2 }
         online.settings = settings
         if !p.isPrepared { pane = .files }
-        Localizer.shared.use(launcherLanguageCode)
     }
 
     var isPrepared: Bool { paths.isPrepared }
@@ -162,7 +104,9 @@ final class AppModel {
     var installedCount: Int { games.filter(\.installed).count }
     /// The game chooser: shown at the start when two games are set up, and from the sidebar's game card
     var showsGameChooser = false
-    var isPlaying: Bool { running != nil }
+    private(set) var launching = false
+    private var launchTask: Task<Void, Never>?
+    var isPlaying: Bool { launching || running != nil }
 
     /// Uses another data folder: one `inkypaint.sh prepare` filled (the repository's local/data), or a new place for
     /// this app's own preparation.
@@ -197,8 +141,8 @@ final class AppModel {
     }
 
     @discardableResult
-    func useDecryptedFolder(_ url: URL) -> Bool {
-        guard paths.isRaiders, !isPlaying, !preparer.isRunning else { return false }
+    func useDecryptedFolder(_ url: URL, remember: Bool = true) -> Bool {
+        guard !isPlaying, !preparer.isRunning else { return false }
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
         guard (try? url.appendingPathComponent("exefs/main").resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true,
@@ -206,8 +150,10 @@ final class AppModel {
               isDirectory.boolValue else { return false }
         paths.sourceFolder = url
         paths.sourcePackage = nil
-        UserDefaults.standard.removeObject(forKey: "sourcePackage/\(paths.titleID)")
-        UserDefaults.standard.set(url.path, forKey: "sourceFolder/\(paths.titleID)")
+        if remember {
+            UserDefaults.standard.removeObject(forKey: "sourcePackage/\(paths.titleID)")
+            UserDefaults.standard.set(url.path, forKey: "sourceFolder/\(paths.titleID)")
+        }
         return true
     }
 
@@ -222,6 +168,16 @@ final class AppModel {
         UserDefaults.standard.removeObject(forKey: "sourceFolder/\(paths.titleID)")
         UserDefaults.standard.set(paths.sourcePackage!.path, forKey: "sourcePackage/\(paths.titleID)")
         preparer.reset()
+        return true
+    }
+
+    func useGameApp(_ url: URL) -> Bool {
+        guard !isPlaying, !preparer.isRunning,
+              (try? GamePaths.titleInApp(url)) == paths.titleID else { return false }
+        UserDefaults.standard.set(url.path, forKey: "nxnativeApp/\(paths.titleID)")
+        paths = GamePaths(data: paths.data, titleID: paths.titleID, sourceFolder: paths.sourceFolder,
+                          sourcePackage: paths.sourcePackage, importedApp: url)
+        pane = .play
         return true
     }
 
@@ -241,9 +197,9 @@ final class AppModel {
     func preparationChanged() {
         refresh()
         guard case .done = preparer.phase else { return }
-        if LinkSolPatches.compiledIn(paths) { online.patches.recompiled() }
+        if Grid0Patches.compiledIn(paths) { online.patches.recompiled() }
         // online play on in the game's settings, which the preparation has just made
-        if setupOnline, online.isSignedIn { online.setPlaysOnline(true) }
+        if setupOnline, online.isSignedIn { online.setPlaysOnline(Grid0Patches.compiledIn(paths)) }
         setupOnline = false
     }
 
@@ -251,14 +207,10 @@ final class AppModel {
     func recompile() {
         pane = .files
         preparer.reset()
-        preparer.start(sources: sources, paths: paths, recompileOnly: true, optimization: recompileOptimization,
-                       profileTiers: recompileProfileTiers, branchProfiles: recompileBranchProfiles)
+        prepare()
     }
 
-    func prepare() {
-        preparer.start(sources: sources, paths: paths, optimization: recompileOptimization,
-                       profileTiers: recompileProfileTiers, branchProfiles: recompileBranchProfiles)
-    }
+    func prepare() { preparer.start(sources: sources, paths: paths) }
 
     // MARK: online play before the preparation
 
@@ -306,6 +258,9 @@ final class AppModel {
 
     // MARK: playing
 
+    private var onlineRefresh: Task<Void, Never>?
+    private var onlineImages: Task<Void, Never>?
+    private var onlinePresenceTitle: String?
     private var launchLog: URL?
     private var stopRequested = false
 
@@ -322,7 +277,7 @@ final class AppModel {
     }
 
     func uploadSupportLogs() async -> String {
-        guard !isPlaying, online.isSignedIn else { return L("Close the game and sign in to LinkSol first.") }
+        guard !isPlaying, online.isSignedIn else { return "Close the game and sign in to LinkSol first." }
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
         let prefix = "game-\(paths.titleID)-"
@@ -376,7 +331,13 @@ final class AppModel {
     }
 
     func play() {
-        guard running == nil, isPrepared, !preparer.isRunning else { return }
+        guard !isPlaying, isPrepared, !preparer.isRunning else { return }
+        launching = true
+        launchTask = Task { await launchGame() }
+    }
+
+    private func launchGame() async {
+        defer { launching = false; launchTask = nil }
         lastExit = nil
         launchLog = nil
         stopRequested = false
@@ -385,31 +346,53 @@ final class AppModel {
             let log = GamePaths.logs.appendingPathComponent("game-\(paths.titleID)-\(Self.stamp())-\(UUID().uuidString.prefix(8)).log")
             launchLog = log
             launchRecord(log, "Starting game")
-            try deployRuntime()
             FileManager.default.createFile(atPath: log.path, contents: nil)
             let out = try FileHandle(forWritingTo: log)
 
-            // online, the game signs in to LinkSol itself: the password goes on its stdin, never on its command line
-            // or in the game's settings; the launcher's owner-only credential store keeps it between launches
-            if settings.file.value("linksol") == "1" {
-                guard online.isSignedIn else {
-                    throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Sign in to LinkSol in the launcher before playing online.")])
-                }
-                online.setPlaysOnline(true)
+            let onlineRequested = settings.file.value("grid0") == "1"
+            if onlineRequested && !Grid0Patches.compiledIn(paths) {
+                throw Grid0Error.refused("Prepare the game with the Grid0+ patches before playing with online services enabled.")
             }
-            let password = online.passwordForGame()
-            if settings.file.value("linksol") == "1" && password == nil {
-                throw NSError(domain: "Inkypaint", code: 1, userInfo: [NSLocalizedDescriptionKey: L("Your LinkSol credential is unavailable. Sign in again in the launcher.")])
+            let credential = try await online.gameCredential()
+            let accountCache = online.friendCache(paths)
+            let friends = accountCache.appendingPathComponent("friends.bin")
+            if credential != nil {
+                do {
+                    try await online.publishFriendSnapshot(to: friends)
+                } catch { launchRecord(log, "Grid0+ friends could not be refreshed.") }
+                do { try await online.syncDelivery(paths) }
+                catch { launchRecord(log, "Grid0+ delivery refresh failed; using the local cache.") }
             }
+            try Task.checkCancellation()
             let input = Pipe()
             let p = Process()
             p.executableURL = paths.executable
+            p.arguments = ["--no-launcher"]
+            try FileManager.default.createDirectory(at: paths.gameDir, withIntermediateDirectories: true)
             p.currentDirectoryURL = paths.gameDir
-            var environment = Bundled.environment(extra: password == nil ? [:] : ["INKYPAINT_LINKSOL_STDIN": "1"])
-            if password == nil { environment.removeValue(forKey: "INKYPAINT_LINKSOL_STDIN") }
-            if directLaunch { environment.removeValue(forKey: "INKYPAINT_LAUNCHER") }
-            p.environment = environment
+            var environment = Bundled.environment(extra: credential == nil ? [:] : ["INKYPAINT_GRID0_STDIN": "1"])
+            environment["DM_GRID0_SERVER"] = credential == nil ? nil : online.server
+            environment["DM_GRID0_IMAGES"] = credential == nil ? nil : accountCache.appendingPathComponent("images").path
+            environment["DM_GRID0_FRIENDS"] = credential == nil ? nil : friends.path
+            environment["DM_GRID0_BCAT"] = paths.bcat.path
+            environment["DM_GRID0_BCAT_SYNC"] = credential == nil ? nil : "1"
+            environment["DM_SAVE"] = paths.runtimeSave.path
+            environment["DM_ROOT"] = paths.gameDir.path
+            environment["DM_TEMP"] = paths.gameDir.appendingPathComponent("temp").path
+            try FileManager.default.createDirectory(at: paths.runtimeSave, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: paths.gameDir.appendingPathComponent("temp"), withIntermediateDirectories: true)
             p.standardInput = input
+            for (key, variable) in [("fullscreen", "DM_FULLSCREEN"), ("docked", "DM_OPMODE"),
+                                    ("offline_player_name", "DM_NICK")] {
+                if let value = settings.file.value(key), !value.isEmpty { environment[variable] = value }
+            }
+            let languages = ["ja", "en-US", "fr", "de", "it", "es", "zh-Hans", "ko", "nl", "pt",
+                             "ru", "zh-Hant", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"]
+            if let n = settings.file.value("language").flatMap(Int.init), languages.indices.contains(n) {
+                environment["DM_LANG"] = languages[n]
+            }
+            environment["DM_LOG_PATH"] = log.path
+            p.environment = environment
             p.standardOutput = out
             p.standardError = out
             p.terminationHandler = { [weak self] proc in
@@ -419,9 +402,25 @@ final class AppModel {
             }
             try p.run()
             launchRecord(log, "Started PID \(p.processIdentifier)")
-            if let password { input.fileHandleForWriting.write(Data((password + "\n").utf8)) }
+            if let credential { try? input.fileHandleForWriting.write(contentsOf: credential) }
             try? input.fileHandleForWriting.close()
             running = p
+            if credential != nil {
+                let gamePaths = paths
+                onlinePresenceTitle = gamePaths.titleID
+                onlineImages = Task { await online.syncFriendImages(gamePaths) }
+                onlineRefresh = Task { [weak self] in
+                    var beats = 0
+                    while !Task.isCancelled {
+                        guard let self, self.running === p, self.online.playsOnline else { return }
+                        if beats.isMultiple(of: 2) { await self.online.gamePresence(gamePaths.titleID, playing: true) }
+                        do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                        guard self.running === p else { return }
+                        try? await self.online.publishFriendSnapshot(to: friends)
+                        beats += 1
+                    }
+                }
+            }
             playStarted = Date()
             lastPlayed = Date()
             if hideWhilePlaying && !directLaunch {
@@ -429,14 +428,17 @@ final class AppModel {
                     if self?.running != nil { NSApp.hide(nil) }
                 }
             }
+        } catch is CancellationError {
+            return
         } catch {
             if let launchLog { launchRecord(launchLog, "Launch failed: \(error.localizedDescription)") }
-            lastExit = L("The game couldn't start: %1", error.localizedDescription)
+            lastExit = "The game couldn't start: \(error.localizedDescription)"
+            if directLaunch { onDirectExit?(1) }
         }
     }
 
     func stop() {
-        guard let running else { return }
+        guard let running else { launchTask?.cancel(); return }
         stopRequested = true
         if let launchLog { launchRecord(launchLog, "Launcher requested termination") }
         running.terminate()
@@ -446,6 +448,18 @@ final class AppModel {
         let ran = playStarted.map { Date().timeIntervalSince($0) } ?? 0
         let result = reason == .uncaughtSignal ? "Terminating signal \(status)" : "Process exit status \(status)"
         launchRecord(log, "\(result), elapsed \(Int(ran)) s, launcher stop requested: \(stopRequested)")
+        let refresh = onlineRefresh
+        refresh?.cancel()
+        onlineRefresh = nil
+        onlineImages?.cancel()
+        onlineImages = nil
+        if let title = onlinePresenceTitle {
+            onlinePresenceTitle = nil
+            Task {
+                await refresh?.value
+                if !isPlaying { await online.gamePresence(title, playing: false) }
+            }
+        }
         running = nil
         playStarted = nil
         settings.reload()
@@ -457,24 +471,8 @@ final class AppModel {
         NSApp.activate()
         // a game that stops by itself within seconds didn't start: say so, with where to look
         if !stopRequested && (reason == .uncaughtSignal || (status != 0 && ran < 20)) {
-            lastExit = L("The game stopped unexpectedly (status %1). Its log is in %2.", status, log.abbreviatedPath)
+            lastExit = "The game stopped unexpectedly (status \(status)). Its log is in \(log.abbreviatedPath)."
         }
-    }
-
-    /// The game runs a copy of the runtime named after it (ScarletNX finds the game's code by that name). A newer app
-    /// brings a newer runtime: it is copied over the old one before the game starts.
-    private func deployRuntime() throws {
-        guard let runtime = Bundled.runtime else { return }
-        let fm = FileManager.default
-        let a = try? fm.attributesOfItem(atPath: runtime.path), b = try? fm.attributesOfItem(atPath: paths.executable.path)
-        let same = (a?[.size] as? Int) == (b?[.size] as? Int)
-            && ((a?[.modificationDate] as? Date) ?? .distantPast) <= ((b?[.modificationDate] as? Date) ?? .distantPast)
-        guard !same else { return }
-        let tmp = paths.executable.appendingPathExtension("new")
-        try? fm.removeItem(at: tmp)
-        try fm.copyItem(at: runtime, to: tmp)
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp.path)
-        _ = try fm.replaceItemAt(paths.executable, withItemAt: tmp)
     }
 
     private static func stamp() -> String {

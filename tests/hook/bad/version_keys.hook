@@ -1,3 +1,0 @@
-family f
-@version(sdk >= 1.0.0) hook f() = h
-@version(nvn >= 2.0) hook f() = g

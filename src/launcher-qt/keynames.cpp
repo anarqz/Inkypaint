@@ -6,9 +6,8 @@
 
 // SDL's scancodes are places on the keyboard, named as a US layout has them: the W a French player presses for
 // forward is their Z key. So a key that has a place of its own (the letters, the digit row, the punctuation, the
-// modifiers' left and right) is named by where it is, from the system's own scancode; the others by what they are
+// modifiers' left and right) is named by where it is, from the system's own scancode; the others by what they are.
 namespace {
-// Windows: the scan code set 1 code Qt gives, 0x100 on an extended key
 const QHash<quint32, QString>& windowsCodes() {
     static const QHash<quint32, QString> m = {
         {0x02, "1"}, {0x03, "2"}, {0x04, "3"}, {0x05, "4"}, {0x06, "5"}, {0x07, "6"}, {0x08, "7"}, {0x09, "8"},
@@ -21,7 +20,6 @@ const QHash<quint32, QString>& windowsCodes() {
         {0x138, "Right Alt"}, {0x15B, "Left GUI"}, {0x15C, "Right GUI"}};
     return m;
 }
-// X11 and Wayland: the XKB keycode, Linux's evdev code + 8
 const QHash<quint32, QString>& xkbCodes() {
     static const QHash<quint32, QString> m = {
         {10, "1"}, {11, "2"}, {12, "3"}, {13, "4"}, {14, "5"}, {15, "6"}, {16, "7"}, {17, "8"}, {18, "9"},
@@ -80,7 +78,6 @@ QString byKey(int key, Qt::KeyboardModifiers mods) {
     case Qt::Key_Alt: return "Left Alt";
     case Qt::Key_Meta: return "Left GUI";
     case Qt::Key_AltGr: return "Right Alt";
-    // the punctuation and what Shift makes of it, by the US key it is on
     case Qt::Key_Minus: case Qt::Key_Underscore: return "-";
     case Qt::Key_Equal: case Qt::Key_Plus: return "=";
     case Qt::Key_BracketLeft: case Qt::Key_BraceLeft: return "[";

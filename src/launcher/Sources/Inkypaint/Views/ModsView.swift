@@ -32,19 +32,19 @@ struct ModsView: View {
             .frame(maxWidth: 760)
             .frame(maxWidth: .infinity)
         }
-        .navigationTitle(L("Mods"))
+        .navigationTitle("Mods")
         .onAppear { model.refreshMods() }
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder, .zip, .archive], allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
             add(urls)
         }
-        .confirmationDialog(L("Remove %1?", removing ?? ""), isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button(L("Remove"), role: .destructive) {
+        .confirmationDialog("Remove \(removing ?? "")?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
+            Button("Remove", role: .destructive) {
                 if let name = removing { mods.remove(name, model.paths, model.settings) }
                 removing = nil
             }
         } message: {
-            Text(L("Its files are deleted from the mods folder."))
+            Text("Its files are deleted from the mods folder.")
         }
     }
 
@@ -63,8 +63,9 @@ struct ModsView: View {
             SplatMark(splat: .burst, color: Ink.lime, size: 74, angle: -12)
                 .overlay { Image(systemName: "puzzlepiece.extension.fill").font(.title2.weight(.semibold)).foregroundStyle(.black) }
             VStack(alignment: .leading, spacing: 4) {
-                Text(L("Mods")).font(.inkTitle(30))
-                Text(L("Files that change the game's models, textures, text or sounds work right away: no recompile. Mods that change the game's code need one."))
+                Text("Mods").font(.inkTitle(30))
+                Text("Files that change the game's models, textures, text or sounds work right away: no recompile. "
+                     + "Mods that change the game's code need one.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -77,14 +78,14 @@ struct ModsView: View {
             HStack(spacing: 14) {
                 Image(systemName: "hammer.fill").font(.title2).foregroundStyle(Ink.lime).frame(width: 32)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(L("Recompile for the code mods")).font(.headline)
-                    Text(model.preparer.isRunning ? L("Recompiling…")
-                         : L("Recompile to apply your code mod changes. Until then, the game uses the previously compiled code."))
+                    Text("Recompile for the code mods").font(.headline)
+                    Text(model.preparer.isRunning ? "Recompiling…"
+                         : "Recompile to apply your code mod changes. Until then, the game uses the previously compiled code.")
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 12)
-                RecompileButton(L("Recompile Now"))
+                RecompileButton("Recompile Now")
                     .buttonStyle(.glassProminent)
                     .tint(Ink.lime)
                     .foregroundStyle(.black)
@@ -97,24 +98,26 @@ struct ModsView: View {
         GlassCard(tint: dropping ? Ink.lime : nil) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
-                    Button(L("Add Mod…"), systemImage: "plus") { choosing = true }
+                    Button("Add Mod…", systemImage: "plus") { choosing = true }
                         .buttonStyle(.glassProminent)
                         .disabled(model.mods.busy || model.isPlaying)
                     Spacer()
                     if model.mods.busy { ProgressView().controlSize(.small) }
-                    Button(L("Show in Finder")) {
+                    Button("Show in Finder") {
                         let folder = model.mods.folder(model.paths)
                         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                         folder.revealInFinder()
                     }
                     .buttonStyle(.glass)
                 }
-                Text(model.mods.busy ? L("Adding the mod…")
-                     : L("A folder or an archive (.zip, .7z, .rar), or drop one here. inkypaint finds its romfs and exefs folders inside, including atmosphere/contents/0100C2500FC20000. Add the whole SD bundle to keep companion folders such as flexlion3. Mods load in name order: where two change the same file, the later one wins.")
+                Text(model.mods.busy ? "Adding the mod…"
+                     : "A folder or an archive (.zip, .7z, .rar), or drop one here. inkypaint finds its romfs and exefs folders "
+                     + "inside, including atmosphere/contents/0100C2500FC20000. Add the whole SD bundle to keep companion folders such as flexlion3. Mods load in name order: where two "
+                     + "change the same file, the later one wins.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if model.isPlaying {
-                    Text(L("Changes apply the next time the game starts.")).font(.caption).foregroundStyle(.secondary)
+                    Text("Changes apply the next time the game starts.").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -132,14 +135,14 @@ struct ModsView: View {
     private var coxxCard: some View {
         GlassCard {
             VStack(alignment: .leading, spacing: 10) {
-                Text(L("Coxxs’ Patches")).font(.headline)
-                Text(L("For Splatoon 3 12.0.1. Patches may cause issues online. Recompile once to prepare the game. After that, restart the game to apply any changes. If selected patches write to the same location, the later patch takes priority."))
+                Text("Coxxs’ Patches").font(.headline)
+                Text("For Splatoon 3 11.3.0. Patches may cause issues online. Recompile once to prepare the game. After that, restart the game to apply any changes. If selected patches write to the same location, the later patch takes priority.")
                     .foregroundStyle(.secondary)
                 HStack {
-                    if let url = URL(string: "https://github.com/Coxxs/public-pchtxt/blob/main/SPL3_PUBLIC_12.0.1.pchtxt") {
-                        Link(L("Get Patch File…"), destination: url)
+                    if let url = URL(string: "https://github.com/Coxxs/public-pchtxt/blob/main/SPL3_PUBLIC_11.3.0.pchtxt") {
+                        Link("Get Patch File…", destination: url)
                     }
-                    Button(L("Import Patch File…")) { choosingCoxx = true }
+                    Button("Import Patch File…") { choosingCoxx = true }
                         .disabled(model.isPlaying || model.preparer.isRunning)
                         .fileImporter(isPresented: $choosingCoxx, allowedContentTypes: [UTType(filenameExtension: "pchtxt") ?? .plainText]) { result in
                             guard case .success(let url) = result, !model.isPlaying, !model.preparer.isRunning else { return }
@@ -147,7 +150,7 @@ struct ModsView: View {
                             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                             model.mods.importCoxxPatches(url, model.paths, model.settings)
                         }
-                    RecompileButton(L("Prepare Patch Support"))
+                    RecompileButton("Prepare Patch Support")
                         .disabled(!model.mods.coxxNeedsPreparation || model.isPlaying || model.preparer.isRunning || model.setupStep != .idle)
                 }
                 ForEach(model.mods.coxxPatches) { patch in
@@ -163,11 +166,11 @@ struct ModsView: View {
     private var listCard: some View {
         GlassCard {
             VStack(alignment: .leading, spacing: 12) {
-                Text(L("Installed")).font(.headline)
+                Text("Installed").font(.headline)
                 if model.mods.mods.isEmpty {
                     VStack(spacing: 4) {
-                        Text(L("No mods yet")).font(.headline)
-                        Text(L("Add a folder or an archive above.")).foregroundStyle(.secondary)
+                        Text("No mods yet").font(.headline)
+                        Text("Add a folder or an archive above.").foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
@@ -179,11 +182,11 @@ struct ModsView: View {
                             Text(kind(mod)).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 12)
-                        Toggle(L("On"), isOn: Binding(get: { mod.on }, set: { model.mods.setOn(mod.name, $0, model.paths, model.settings) }))
+                        Toggle("On", isOn: Binding(get: { mod.on }, set: { model.mods.setOn(mod.name, $0, model.paths, model.settings) }))
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .disabled(model.isPlaying)
-                        Button(L("Remove"), role: .destructive) { removing = mod.name }
+                        Button("Remove", role: .destructive) { removing = mod.name }
                             .buttonStyle(.glass)
                             .disabled(model.isPlaying || model.mods.busy)
                     }
@@ -194,11 +197,11 @@ struct ModsView: View {
 
     private func kind(_ mod: ModsModel.Mod) -> String {
         if let issue = mod.issue { return issue }
-        if mod.sdmc { return mod.code ? L("Code and SD-card data: the code takes a recompile") : L("SD-card data: no recompile needed") }
-        if mod.code && mod.romfs { return L("Files and code: the code takes a recompile") }
-        if mod.code { return L("Code: takes a recompile") }
-        if mod.romfs { return L("Files: no recompile needed") }
-        return L("Nothing inkypaint can use (no romfs or exefs)")
+        if mod.sdmc { return mod.code ? "Code and SD-card data: the code takes a recompile" : "SD-card data: no recompile needed" }
+        if mod.code && mod.romfs { return "Files and code: the code takes a recompile" }
+        if mod.code { return "Code: takes a recompile" }
+        if mod.romfs { return "Files: no recompile needed" }
+        return "Nothing inkypaint can use (no romfs or exefs)"
     }
 }
 
@@ -216,7 +219,7 @@ private struct ModsBanner: View {
             Button(action: dismiss) { Image(systemName: "xmark") }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .accessibilityLabel(L("Dismiss"))
+                .accessibilityLabel("Dismiss")
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
         .glassEffect(.regular.tint(tint.opacity(0.18)), in: .rect(cornerRadius: 16))

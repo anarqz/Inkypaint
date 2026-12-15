@@ -1,0 +1,4 @@
+widget 100 90 widget-100x90.astc
+label X TAB
+label L Q
+label PLUS P

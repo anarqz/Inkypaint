@@ -11,6 +11,9 @@ struct OnlineView: View {
         let online = model.online
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                Text("Grid0+ accounts and BCAT delivery are available in this preview. In-game matchmaking is under development.")
+                    .font(.callout).foregroundStyle(.secondary)
+
                 hero
                 if let error = online.error { Banner(text: error, symbol: "exclamationmark.triangle.fill", tint: .orange) }
                 if let notice = online.notice {
@@ -18,7 +21,13 @@ struct OnlineView: View {
                 }
                 if online.isSignedIn {
                     AccountCard()
-                    if model.isPrepared { PatchesCard() }
+                    if model.isPrepared {
+                        PatchesCard()
+                        Button("Refresh BCAT Delivery") {
+                            Task { await online.refreshDelivery(model.paths) }
+                        }
+                        .disabled(model.isPlaying || online.refreshingDelivery)
+                    }
                     AddFriendCard()
                     if !online.incoming.isEmpty || !online.outgoing.isEmpty { RequestsCard() }
                     FriendsCard()
@@ -31,13 +40,13 @@ struct OnlineView: View {
             .frame(maxWidth: .infinity)
         }
         .background { OnlineBackdrop() }
-        .navigationTitle(L("Online"))
+        .navigationTitle("Online")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     Task { await online.refresh() }
                 } label: {
-                    Label(L("Refresh"), systemImage: "arrow.clockwise")
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(!online.isSignedIn)
@@ -59,8 +68,8 @@ struct OnlineView: View {
             SplatMark(splat: .burst, color: Ink.magenta, size: 74, angle: 16)
                 .overlay { Image(systemName: "globe").font(.title2.weight(.semibold)).foregroundStyle(.white) }
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.online.isSignedIn ? L("Online on LinkSol") : L("Play online")).font(.inkTitle(30))
-                Text(L("Turf War, Salmon Run and your friends, on LinkSol, the community's servers. inkypaint talks to them with your Mac's own TLS: no console firmware needed."))
+                Text("Grid0+").font(.inkTitle(30))
+                Text("Sign in to manage your friends and refresh the delivery cache.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -98,7 +107,7 @@ private struct Banner: View {
                 Button(action: dismiss) { Image(systemName: "xmark") }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
-                    .accessibilityLabel(L("Dismiss"))
+                    .accessibilityLabel("Dismiss")
             }
         }
         .padding(.horizontal, 16).padding(.vertical, 12)
@@ -122,13 +131,13 @@ struct SignInCard: View {
         let online = model.online
         GlassCard(tint: Ink.purple) {
             VStack(alignment: .leading, spacing: 14) {
-                Text(L("Sign in to LinkSol")).font(.title3.weight(.bold))
+                Text("Sign in to LinkSol").font(.title3.weight(.bold))
                 VStack(spacing: 10) {
-                    TextField(L("User name"), text: $username)
+                    TextField("User name", text: $username)
                         .textContentType(.username)
                         .focused($field, equals: .username)
                         .onSubmit { field = .password }
-                    SecureField(L("Password"), text: $password)
+                    SecureField("Password", text: $password)
                         .textContentType(.password)
                         .focused($field, equals: .password)
                         .onSubmit(signIn)
@@ -137,8 +146,8 @@ struct SignInCard: View {
                 .controlSize(.large)
                 .disabled(online.account == .signingIn)
 
-                DisclosureGroup(L("Server"), isExpanded: $showServer) {
-                    TextField(LinkSol.defaultServer, text: $server)
+                DisclosureGroup("Server", isExpanded: $showServer) {
+                    TextField(Grid0.defaultServer, text: $server)
                         .textFieldStyle(.roundedBorder)
                         .font(.callout.monospaced())
                         .padding(.top, 6)
@@ -146,17 +155,17 @@ struct SignInCard: View {
                 .font(.callout)
 
                 HStack(spacing: 10) {
-                    Text(L("Don't have an account?")).foregroundStyle(.secondary)
-                    Link(L("Register here!"), destination: URL(string: "https://discord.doughston.dev")!)
+                    Text("Don't have an account?").foregroundStyle(.secondary)
+                    Link("Register here!", destination: URL(string: "https://discord.doughston.dev")!)
                         .buttonStyle(.glass)
                 }
                 .font(.callout)
-                Text(L("Use /register with the LinkSol bot on the Splatfest Discord server."))
+                Text("Use /register with the LinkSol bot in the LinkSol Discord.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 HStack {
-                    Text(L("Your password stays on this Mac."))
+                    Text("Your password stays on this Mac.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -164,7 +173,7 @@ struct SignInCard: View {
                     Button(action: signIn) {
                         HStack(spacing: 8) {
                             if online.account == .signingIn { ProgressView().controlSize(.small) }
-                            Text(L("Sign In")).font(.headline)
+                            Text("Sign In").font(.headline)
                         }
                         .padding(.horizontal, 8)
                     }
@@ -179,7 +188,7 @@ struct SignInCard: View {
         }
         .onAppear {
             username = online.username
-            server = online.server == LinkSol.defaultServer ? "" : online.server
+            server = online.server == Grid0.defaultServer ? "" : online.server
             field = username.isEmpty ? .username : .password
         }
     }
@@ -222,7 +231,7 @@ private struct AccountCard: View {
                             }
                         } label: {
                             VStack(alignment: .trailing, spacing: 2) {
-                                Text(L("FRIEND CODE")).font(.caption2.weight(.heavy)).foregroundStyle(.secondary)
+                                Text("FRIEND CODE").font(.caption2.weight(.heavy)).foregroundStyle(.secondary)
                                 Label(copied ? "Copied" : code, systemImage: copied ? "checkmark" : "doc.on.doc")
                                     .font(.callout.monospaced().weight(.semibold))
                                     .contentTransition(.symbolEffect(.replace))
@@ -230,15 +239,15 @@ private struct AccountCard: View {
                             .padding(.horizontal, 6).padding(.vertical, 2)
                         }
                         .buttonStyle(.glass)
-                        .help(L("Copy your friend code"))
+                        .help("Copy your friend code")
                     }
                 }
                 Divider()
                 HStack {
                     Toggle(isOn: Binding(get: { online.playsOnline }, set: { online.setPlaysOnline($0) })) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L("Play online")).font(.headline)
-                            Text(L("The game signs in to LinkSol as you when it starts. Off, it plays offline."))
+                            Text("Play online").font(.headline)
+                            Text("The game signs in to LinkSol as you when it starts. Off, it plays offline.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -246,12 +255,12 @@ private struct AccountCard: View {
                     .tint(Ink.lime)
                     .disabled(model.isPlaying)
                     Spacer(minLength: 16)
-                    Button(L("Sign Out"), role: .destructive) { online.signOut() }
+                    Button("Sign Out", role: .destructive) { online.signOut() }
                         .buttonStyle(.glass)
                         .disabled(model.isPlaying)
                 }
                 if model.isPlaying {
-                    Text(L("Changes here apply the next time the game starts.")).font(.caption).foregroundStyle(.secondary)
+                    Text("Changes here apply the next time the game starts.").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -272,7 +281,7 @@ private struct PatchesCard: View {
                     .foregroundStyle(recompile ? Ink.lime : Ink.purple)
                     .frame(width: 32)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(L("Game patches")).font(.headline)
+                    Text("Game patches").font(.headline)
                     Text(detail(patches.status, recompile)).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -281,23 +290,23 @@ private struct PatchesCard: View {
                 case .checking:
                     ProgressView().controlSize(.small)
                 case .failed:
-                    Button(L("Try Again")) { Task { await patches.update(model.paths) } }.buttonStyle(.glass)
+                    Button("Try Again") { Task { await patches.update(model.paths) } }.buttonStyle(.glass)
                 default:
                     if recompile {
-                        RecompileButton(L("Recompile Now"))
+                        RecompileButton("Recompile Now")
                             .buttonStyle(.glassProminent)
                             .tint(Ink.lime)
                             .foregroundStyle(.black)
                             .disabled(model.preparer.isRunning || model.isPlaying)
                     } else {
-                        Button(L("Check for Updates")) { Task { await patches.update(model.paths) } }.buttonStyle(.glass)
+                        Button("Check for Updates") { Task { await patches.update(model.paths) } }.buttonStyle(.glass)
                     }
                 }
             }
         }
     }
 
-    private func icon(_ s: LinkSolPatches.Status, _ recompile: Bool) -> String {
+    private func icon(_ s: Grid0Patches.Status, _ recompile: Bool) -> String {
         if recompile { return "hammer.fill" }
         switch s {
         case .failed: return "exclamationmark.triangle.fill"
@@ -306,16 +315,16 @@ private struct PatchesCard: View {
         }
     }
 
-    private func detail(_ s: LinkSolPatches.Status, _ recompile: Bool) -> String {
-        if model.preparer.isRunning { return L("Recompiling with the patches…") }
+    private func detail(_ s: Grid0Patches.Status, _ recompile: Bool) -> String {
+        if model.preparer.isRunning { return "Recompiling with the patches…" }
         switch s {
-        case .unknown: return L("LinkSol patches the game's online client. Checking for them…")
-        case .checking: return L("Checking LinkSol's newest patches…")
+        case .unknown: return "LinkSol patches the game's online client. Checking for them…"
+        case .checking: return "Checking LinkSol's newest patches…"
         case .failed(let why): return why
         case .current(let tag):
             return recompile
-                ? L("Downloaded (%1). The game needs a recompile to use them. Only the code is redone, about as long as the first time.", tag)
-                : L("Up to date (%1), and compiled into the game.", tag)
+                ? "Downloaded (\(tag)). The game needs a recompile to use them. Only the code is redone, about as long as the first time."
+                : "Up to date (\(tag)), and compiled into the game."
         }
     }
 }
@@ -330,11 +339,11 @@ private struct AddFriendCard: View {
         GlassCard {
             HStack(spacing: 12) {
                 Image(systemName: "person.badge.plus").font(.title3).foregroundStyle(Ink.purple)
-                TextField(L("Friend code, SW-1234-5678-9012"), text: $code)
+                TextField("Friend code, SW-1234-5678-9012", text: $code)
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospaced())
                     .onSubmit(send)
-                Button(L("Send Request"), action: send)
+                Button("Send Request", action: send)
                     .buttonStyle(.glass)
                     .disabled(code.filter(\.isNumber).count != 12 || model.online.busy.contains(code))
             }
@@ -355,16 +364,16 @@ private struct RequestsCard: View {
         GlassCard {
             VStack(alignment: .leading, spacing: 12) {
                 if !online.incoming.isEmpty {
-                    Text(L("Friend requests")).font(.headline)
+                    Text("Friend requests").font(.headline)
                     ForEach(online.incoming) { r in
                         PlayerRow(player: r.other, subtitle: r.other.friendCode) {
                             GlassEffectContainer(spacing: 8) {
                                 HStack(spacing: 8) {
-                                    Button(L("Accept")) { Task { await online.accept(r) } }
+                                    Button("Accept") { Task { await online.accept(r) } }
                                         .buttonStyle(.glassProminent)
                                         .tint(Ink.lime)
                                         .foregroundStyle(.black)
-                                    Button(L("Decline")) { Task { await online.decline(r) } }
+                                    Button("Decline") { Task { await online.decline(r) } }
                                         .buttonStyle(.glass)
                                 }
                             }
@@ -374,10 +383,10 @@ private struct RequestsCard: View {
                 }
                 if !online.outgoing.isEmpty {
                     if !online.incoming.isEmpty { Divider() }
-                    Text(L("Sent")).font(.headline)
+                    Text("Sent").font(.headline)
                     ForEach(online.outgoing) { r in
-                        PlayerRow(player: r.other, subtitle: L("Waiting for an answer")) {
-                            Button(L("Cancel")) { Task { await online.cancel(r) } }
+                        PlayerRow(player: r.other, subtitle: "Waiting for an answer") {
+                            Button("Cancel") { Task { await online.cancel(r) } }
                                 .buttonStyle(.glass)
                                 .disabled(online.busy.contains(r.id))
                         }
@@ -390,66 +399,66 @@ private struct RequestsCard: View {
 
 private struct FriendsCard: View {
     @Environment(AppModel.self) private var model
-    @State private var removing: LinkSolPlayer?
+    @State private var removing: Grid0Player?
 
     var body: some View {
         let online = model.online
         GlassCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text(L("Friends")).font(.headline)
+                    Text("Friends").font(.headline)
                     if !online.friends.isEmpty {
-                        Text(L("%1 online of %2", online.friends.filter(\.isOnline).count, online.friends.count))
+                        Text("\(online.friends.filter(\.isOnline).count) online of \(online.friends.count)")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if let refreshed = online.refreshed {
-                        Text(L("Updated %1", refreshed.formatted(date: .omitted, time: .shortened)))
+                        Text("Updated \(refreshed.formatted(date: .omitted, time: .shortened))")
                             .font(.caption).foregroundStyle(.tertiary)
                     }
                 }
                 if online.friends.isEmpty {
                     ContentUnavailableView {
-                        Label(L("No friends yet"), systemImage: "person.2")
+                        Label("No friends yet", systemImage: "person.2")
                     } description: {
-                        Text(L("Share your friend code, or send a request with someone else's."))
+                        Text("Share your friend code, or send a request with someone else's.")
                     }
                     .frame(maxWidth: .infinity)
                 } else {
                     ForEach(online.friends) { f in
                         PlayerRow(player: f, subtitle: f.activity, presence: true) {
                             if f.favorite {
-                                Image(systemName: "star.fill").foregroundStyle(.yellow).help(L("Favourite"))
+                                Image(systemName: "star.fill").foregroundStyle(.yellow).help("Favourite")
                             }
                         }
                         .contextMenu {
-                            Button(L("Copy Friend Code")) {
+                            Button("Copy Friend Code") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(f.friendCode, forType: .string)
                             }
                             .disabled(f.friendCode.isEmpty)
                             Divider()
-                            Button(L("Remove Friend…"), role: .destructive) { removing = f }
+                            Button("Remove Friend…", role: .destructive) { removing = f }
                         }
                     }
                 }
             }
         }
-        .confirmationDialog(L("Remove %1 from your friends?", removing?.nickname ?? ""),
+        .confirmationDialog("Remove \(removing?.nickname ?? "") from your friends?",
                             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
-            Button(L("Remove"), role: .destructive) {
+            Button("Remove", role: .destructive) {
                 if let f = removing { Task { await online.remove(f) } }
                 removing = nil
             }
         } message: {
-            Text(L("You can send them a request again later."))
+            Text("You can send them a request again later.")
         }
     }
 }
 
 /// A player in a list: their picture, name, a line under it, and what goes at the end
 private struct PlayerRow<Trailing: View>: View {
-    let player: LinkSolPlayer
+    let player: Grid0Player
     let subtitle: String
     var presence = false
     @ViewBuilder var trailing: Trailing

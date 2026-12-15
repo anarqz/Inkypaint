@@ -1,2 +1,0 @@
-family f
-hook f() = h uses T

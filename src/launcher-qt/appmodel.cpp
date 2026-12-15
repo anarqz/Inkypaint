@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "appmodel.h"
-#include "inifile.h"
-#include "../common/utilities/codegen_rev.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -11,47 +9,131 @@
 #include <QSettings>
 #include <QTimer>
 
-AppModel::AppModel(QObject* parent) : QObject(parent) {
+static const QVariantMap defaultAppearance{
+    {"primaryInk", QColor("#c42e85")}, {"secondaryInk", QColor("#9154fa")},
+    {"highlight", QColor("#ff963e")}, {"background", QColor("#110f18")},
+};
+
+AppModel::AppModel(QObject* parent) : QObject(parent), mods_(&paths_, &settings_, this) {
     QSettings s;
-    paths_.data = s.value("dataFolder", GamePaths::defaultData()).toString();
-    if (s.value("selectedGame").toString() == QStringLiteral("0400380020056000"))
-        paths_.titleID = QStringLiteral("0400380020056000");
-    paths_.sourceFolder = s.value("sourceFolder/" + paths_.titleID).toString();
-    paths_.sourcePackage = s.value("sourcePackage/" + paths_.titleID).toString();
+    appearanceColors_ = defaultAppearance;
+    s.beginGroup("Appearance");
+    for (auto it = appearanceColors_.begin(); it != appearanceColors_.end(); ++it) {
+        const QColor color(s.value(it.key()).toString());
+        if (color.isValid() && color.alpha() == 255) it.value() = color;
+    }
+    s.endGroup();
+    paths_.data = s.value("dataFolder").toString();
+    if (paths_.data.isEmpty()) {
+        const QString found = GamePaths::discoverExistingPrepared();
+        paths_.data = found.isEmpty() ? GamePaths::defaultData() : found;
+    }
     hide_ = s.value("hideWhilePlaying", true).toBool();
     discord_ = s.value("discordPresence", true).toBool();
     customLanguages_ = s.value("custom_languages", false).toBool();
     launcherLanguage_ = s.value("launcher_language", QStringLiteral("en")).toString();
-    optimization_ = qBound(0, s.value("recompileOptimization", 3).toInt(), 3);
-    profileTiers_ = s.value("recompileProfileTiers", false).toBool();
-    branchProfiles_ = s.value("recompileBranchProfiles", true).toBool();
-    /* the tiers take the O2 level: a level kept from before they were turned on would apply them to nothing */
-    if (profileTiers_ && optimization_ != 2) optimization_ = 2;
-    preparer_.setOptimization(optimization_);
-    preparer_.setProfileTiers(profileTiers_);
-    preparer_.setBranchProfiles(branchProfiles_);
-    settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
+    cachedLastPlayed_ = s.value("lastPlayed").toDateTime();
+
+    cachedToolchainReady_ = Bundled::isComplete();
+#ifdef Q_OS_WIN
+    cachedToolchainStatus_ = cachedToolchainReady_
+        ? uiMessage("Bundled compiler & tools ready (no MSYS2 required).")
+        : uiMessage("Bundled tools missing: %1", Bundled::missingDescription());
+#else
+    const QString tcRoot = Bundled::toolchainRoot();
+    const bool bundledLinuxTc = !tcRoot.isEmpty() && tcRoot != QStringLiteral("/usr") && tcRoot != QStringLiteral("/usr/local");
+    cachedToolchainStatus_ = cachedToolchainReady_
+        ? (bundledLinuxTc ? uiMessage("Bundled portable Linux compiler & tools ready (no system packages required).")
+                          : uiMessage("Compiler & tools ready."))
+        : uiMessage("Missing build tools: %1", Bundled::missingDescription());
+#endif
+
+    {
+        QString logoPath = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("splatoon3-logo.png"));
+        if (!QFileInfo::exists(logoPath)) logoPath = qEnvironmentVariable("INKYPAINT_LOGO");
+        if (!logoPath.isEmpty() && QFileInfo::exists(logoPath)) cachedLogo_ = QUrl::fromLocalFile(logoPath);
+    }
+
     settings_.setPath(paths_.settings());
     online_.setSettings(&settings_);
+    online_.setGamePaths(paths_);
+    mods_.refresh();
     updateLanguage();
-    // the game ini's language: a pick in Settings, another game or another data folder (each reloads the file)
     connect(&settings_, &GameSettings::changed, this, &AppModel::updateLanguage);
-    if (!paths_.isPrepared()) pane_ = "files";
+    refreshCachedState(true);
+    if (!cachedPrepared_) pane_ = "files";
+
+    // Scan for legacy ScarletNX Inkypaint directories once per install and offer safe migration
+    // into a separate nxnative folder so users never accidentally launch old ScarletNX binaries.
+    if (!s.value("scarletnx_migration_handled", false).toBool()) {
+        scarletCandidate_ = ScarletMigration::detect({}, GamePaths::defaultData());
+        if (scarletCandidate_.valid()) {
+            scarletMigrationPrompt_ = true;
+        }
+    }
+
     connect(&preparer_, &Preparer::finished, this, [this] {
-        refresh();
-        mods_.refresh(); // a recompile takes the code mods in
         if (preparer_.phase() == "done") {
-            if (LinkSolPatches::compiledIn(paths_)) online_.patches()->recompiled();
+            if (Grid0Patches::compiledIn(paths_)) online_.patches()->recompiled();
             if (setupOnline_ && online_.signedIn()) online_.setPlaysOnline(true);
         }
         setupOnline_ = false;
+        refresh();
     });
-    // signing in from the question goes straight on to the patches and the setup
     connect(&online_, &OnlineModel::changed, this, [this] {
         if (setupStep_ == "askingOnline" && online_.signedIn()) prepareWithPatches();
     });
-    connect(&preparer_, &Preparer::changed, this, &AppModel::changed);
-    connect(&online_, &OnlineModel::changed, this, &AppModel::changed);
+    connect(online_.patches(), &Grid0Patches::changed, this, [this] {
+        mods_.refresh();
+        const bool need = online_.patches()->needsRecompile(paths_);
+        if (need != cachedPatchesNeedRecompile_) {
+            cachedPatchesNeedRecompile_ = need;
+            emit changed();
+        }
+    });
+}
+
+bool AppModel::refreshCachedState(bool includeSpace) {
+    const QString work = paths_.workDir();
+    const QString disp = displayPath(work);
+    const bool prep = paths_.isPrepared();
+    const bool ext = paths_.isExtracted();
+    const bool needRecompile = prep && online_.patches()->needsRecompile(paths_);
+
+    QString space = cachedSpaceLine_;
+    if (includeSpace || !prep || space.isEmpty()) {
+        const qint64 free = freeSpace(work);
+        space = (free < 0)
+            ? tr("Needs about 15 GB.")
+            : tr("Needs about 15 GB, %1 free.").arg(QLocale().formattedDataSize(free, 1, QLocale::DataSizeTraditionalFormat));
+    }
+
+    const bool dirty = (work != cachedWorkDir_) || (disp != cachedDataFolder_) ||
+                       (prep != cachedPrepared_) || (ext != cachedExtracted_) ||
+                       (needRecompile != cachedPatchesNeedRecompile_) || (space != cachedSpaceLine_);
+    cachedWorkDir_ = work;
+    cachedDataFolder_ = disp;
+    cachedPrepared_ = prep;
+    cachedExtracted_ = ext;
+    cachedPatchesNeedRecompile_ = needRecompile;
+    cachedSpaceLine_ = space;
+    lastRefresh_.restart();
+    return dirty;
+}
+
+void AppModel::setAppearanceColor(const QString& name, QColor color) {
+    if (!defaultAppearance.contains(name) || !color.isValid()) return;
+    color.setAlpha(255);
+    if (appearanceColors_.value(name).value<QColor>() == color) return;
+    appearanceColors_[name] = color;
+    QSettings().setValue("Appearance/" + name, color.name());
+    emit appearanceChanged();
+}
+
+void AppModel::resetAppearance() {
+    QSettings().remove("Appearance");
+    appearanceColors_ = defaultAppearance;
+    emit appearanceChanged();
 }
 
 void AppModel::setPane(const QString& pane) {
@@ -62,143 +144,113 @@ void AppModel::setPane(const QString& pane) {
 
 bool AppModel::gamingMode() const {
     return QCoreApplication::arguments().contains("--gaming-mode")
-        || !qEnvironmentVariableIsEmpty("GAMESCOPE_WAYLAND_DISPLAY")
-        || qEnvironmentVariable("XDG_CURRENT_DESKTOP").contains("gamescope", Qt::CaseInsensitive)
         || qEnvironmentVariable("STEAM_GAMEPADUI") == "1";
 }
 
 QString AppModel::statusLine() const {
+    if (launching_) return tr("Signing in to LinkSol…");
     if (playing()) return tr("Playing since %1").arg(QLocale().toString(started_.time(), QLocale::ShortFormat));
-    if (!prepared()) return tr("Not set up yet");
-    QDateTime last = QSettings().value("lastPlayed").toDateTime();
-    if (!last.isValid()) return tr("Ready to play");
-    qint64 days = last.date().daysTo(QDate::currentDate());
+    if (!cachedPrepared_) return tr("Not set up yet");
+    if (!cachedLastPlayed_.isValid()) return tr("Ready to play");
+    const qint64 days = cachedLastPlayed_.date().daysTo(QDate::currentDate());
     return days == 0 ? tr("Last played today") : days == 1 ? tr("Last played yesterday") : tr("Last played %1 days ago").arg(days);
 }
 
-QString AppModel::spaceLine() const {
-    qint64 free = freeSpace(paths_.data);
-    if (free < 0) return tr("Needs about 13 GB.");
-    return tr("Needs about 13 GB, %1 free.").arg(QLocale().formattedDataSize(free, 1, QLocale::DataSizeTraditionalFormat));
-}
-
-void AppModel::setRecompileOptimization(int level) {
-    level = qBound(0, level, 3);
-    if (level == optimization_) return;
-    optimization_ = level;
-    QSettings().setValue("recompileOptimization", level);
-    preparer_.setOptimization(level);
+void AppModel::setDiscordPresence(bool on) {
+    discord_ = on;
+    QSettings().setValue("discordPresence", on);
     emit changed();
-}
-
-void AppModel::setRecompileProfileTiers(bool on) {
-    if (on == profileTiers_) return;
-    profileTiers_ = on;
-    QSettings().setValue("recompileProfileTiers", on);
-    preparer_.setProfileTiers(on);
-    // the tiers take the O2 level, so the slider shows it without a choice while they are on
-    if (on) setRecompileOptimization(2);
-    emit changed();
-}
-
-void AppModel::setRecompileBranchProfiles(bool on) {
-    if (on == branchProfiles_) return;
-    branchProfiles_ = on;
-    QSettings().setValue("recompileBranchProfiles", on);
-    preparer_.setBranchProfiles(on);
-    emit changed();
-}
-
-QVariantList AppModel::launcherLanguages() {
-    // each by its own name, never translated
-    static const char* const table[][2] = {
-        {"en", "English"}, {"ja", "日本語"}, {"fr", "Français"}, {"fr-CA", "Français (Canada)"}, {"de", "Deutsch"},
-        {"it", "Italiano"}, {"es", "Español"}, {"es-419", "Español (Latinoamérica)"}, {"nl", "Nederlands"},
-        {"pt", "Português"}, {"pt-BR", "Português (Brasil)"}, {"ru", "Русский"}, {"ko", "한국어"},
-        {"zh-Hans", "简体中文"}, {"zh-Hant", "繁體中文"}};
-    QVariantList out;
-    for (const auto& row : table)
-        out.append(QVariantMap{{"value", QString::fromLatin1(row[0])}, {"label", QString::fromUtf8(row[1])}});
-    return out;
-}
-
-QString AppModel::catalogFor(const QString& iniLanguage) {
-    // the runtime's 18 language values (src/nx/runtime/settings.txt), in order
-    static const char* const codes[] = {"ja", "en", "fr", "de", "it", "es", "zh-Hans", "ko", "nl", "pt", "ru",
-                                        "zh-Hant", "en", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"};
-    bool ok = false;
-    int i = iniLanguage.toInt(&ok);
-    return ok && i >= 0 && i < int(sizeof codes / sizeof *codes) ? QString::fromLatin1(codes[i]) : QStringLiteral("en");
-}
-
-void AppModel::updateLanguage() {
-    QString code = customLanguages_ ? launcherLanguage_ : catalogFor(settings_.value(QStringLiteral("language")));
-    if (code == language_) return;
-    language_ = code;
-    emit languageChanged();
-    emit changed(); // the text that C++ makes (the status line) is made again in the new language
 }
 
 void AppModel::setCustomLanguages(bool on) {
-    if (on == customLanguages_) return;
-    QSettings s;
-    if (on) { // the launcher keeps the language it shows now: nothing changes on screen
-        launcherLanguage_ = language_;
-        s.setValue("launcher_language", launcherLanguage_);
-    }
+    if (customLanguages_ == on) return;
     customLanguages_ = on;
-    s.setValue("custom_languages", on);
+    QSettings().setValue("custom_languages", on);
     emit languageSettingsChanged();
     updateLanguage();
 }
 
 void AppModel::setLauncherLanguage(const QString& code) {
-    if (code == launcherLanguage_) return;
+    if (launcherLanguage_ == code) return;
     launcherLanguage_ = code;
     QSettings().setValue("launcher_language", code);
     emit languageSettingsChanged();
     updateLanguage();
 }
 
-void AppModel::setDiscordPresence(bool on) {
+QVariantList AppModel::launcherLanguages() {
+    auto opt = [](const char* code, const char* label) {
+        return QVariantMap{{"value", QString::fromLatin1(code)}, {"label", QString::fromUtf8(label)}};
+    };
+    return {
+        opt("en", "English"),
+        opt("ja", "日本語"),
+        opt("fr", "Français"),
+        opt("fr-CA", "Français (Canada)"),
+        opt("de", "Deutsch"),
+        opt("es", "Español"),
+        opt("es-419", "Español (Latinoamérica)"),
+        opt("it", "Italiano"),
+        opt("nl", "Nederlands"),
+        opt("ru", "Русский"),
+        opt("ko", "한국어"),
+        opt("zh-Hans", "简体中文"),
+        opt("zh-Hant", "繁體中文"),
+        opt("pt-BR", "Português (Brasil)"),
+        opt("pt", "Português"),
+    };
+}
 
-    discord_ = on;
-    QSettings().setValue("discordPresence", on);
+QString AppModel::catalogFor(const QString& iniLanguage) {
+    const QString v = iniLanguage.trimmed();
+    if (v.isEmpty() || v.startsWith(QStringLiteral("en"), Qt::CaseInsensitive)) return QStringLiteral("en");
+    if (v == "ja" || v == "0") return QStringLiteral("ja");
+    if (v == "fr-CA" || v == "12") return QStringLiteral("fr-CA");
+    if (v.startsWith("fr") || v == "2") return QStringLiteral("fr");
+    if (v.startsWith("de") || v == "3") return QStringLiteral("de");
+    if (v.startsWith("it") || v == "4") return QStringLiteral("it");
+    if (v == "es-419" || v == "13") return QStringLiteral("es-419");
+    if (v.startsWith("es") || v == "5") return QStringLiteral("es");
+    if (v == "zh-Hant" || v == "zh-TW" || v == "11" || v == "16") return QStringLiteral("zh-Hant");
+    if (v.startsWith("zh") || v == "6" || v == "15") return QStringLiteral("zh-Hans");
+    if (v.startsWith("ko") || v == "7") return QStringLiteral("ko");
+    if (v.startsWith("nl") || v == "8") return QStringLiteral("nl");
+    if (v == "pt-BR" || v == "17") return QStringLiteral("pt-BR");
+    if (v.startsWith("pt") || v == "9") return QStringLiteral("pt");
+    if (v.startsWith("ru") || v == "10") return QStringLiteral("ru");
+    return QStringLiteral("en");
+}
+
+void AppModel::notifyLanguageChanged() {
+    settings_.notifyLanguageChanged();
+    preparer_.notifyLanguageChanged();
+    online_.notifyLanguageChanged();
+    mods_.notifyLanguageChanged();
+    refreshCachedState(true);
     emit changed();
 }
 
+void AppModel::updateLanguage() {
+    const QString next = customLanguages_ ? launcherLanguage_ : catalogFor(settings_.value("language"));
+    if (next == language_) return;
+    language_ = next;
+    emit languageChanged();
+}
+
 #ifndef INKYPAINT_VERSION
-#define INKYPAINT_VERSION "0.0.0"
+#define INKYPAINT_VERSION "0.4.0-nxnative"
 #endif
 
 QString AppModel::version() { return QStringLiteral(INKYPAINT_VERSION); }
 
 QString AppModel::presenceFile() const {
-    QString log = paths_.gameLog();
-    return log.left(log.size() - int(qstrlen(".log"))) + QStringLiteral(".presence.json");
-}
-
-QString AppModel::quitRequestFile() const {
-    QString log = paths_.gameLog();
-    return log.left(log.size() - int(qstrlen(".log"))) + QStringLiteral(".quit-request");
-}
-
-void AppModel::pollQuitRequest() {
-    if (!game_ || !QFile::exists(quitRequestFile())) return;
-    QFile::remove(quitRequestFile());
-    if (askingQuit_) return; // the popup is already open
-    askingQuit_ = true;
-    if (hide_) emit restoreRequested(); // hidden while playing: the player has to see the question
-    emit quitRequested();
+    const QString w = cachedWorkDir_.isEmpty() ? paths_.workDir() : cachedWorkDir_;
+    return QDir(w).filePath(paths_.titleID + QStringLiteral(".presence.json"));
 }
 
 void AppModel::answerQuit(bool close) {
-    askingQuit_ = false;
-    if (close) {
-        stop();
-        return;
-    }
-    if (hide_ && game_) emit minimizeRequested();
+    if (close) stop();
+    else if (hide_ && game_) emit minimizeRequested();
 }
 
 void AppModel::setHideWhilePlaying(bool on) {
@@ -207,151 +259,68 @@ void AppModel::setHideWhilePlaying(bool on) {
     emit changed();
 }
 
-/// The game's own logo, when the launcher was packaged with one (scripts/package-windows.sh copies
-/// local/branding/splatoon3-logo.png beside it): nothing of the game's goes into git, so a build without it shows the
-/// title in type instead
-void AppModel::setGameIndex(int index) {
-    if ((index != 0 && index != 1) || index == gameIndex() || playing() || preparer_.running()) return;
-    paths_.titleID = index ? QStringLiteral("0400380020056000") : Game::titleID;
-    paths_.sourceFolder = QSettings().value("sourceFolder/" + paths_.titleID).toString();
-    paths_.sourcePackage = QSettings().value("sourcePackage/" + paths_.titleID).toString();
-    QSettings().setValue("selectedGame", paths_.titleID);
-    settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
-    settings_.setPath(paths_.settings());
-    preparer_.reset();
-    setSetupStep("idle");
-    setupOnline_ = false;
-    mods_.refresh();
-    lastExit_.clear();
-    setPane(prepared() ? "play" : "files");
-    emit changed();
-}
-
-/// The games the launcher can run, each with whether it is set up (recompiled) in the data folder. The game chooser
-/// lists them all: a set-up game is played from there, the others are added from it
-QVariantList AppModel::games() const {
-    QVariantList out;
-    for (int i = 0; i < 2; i++) {
-        GamePaths p = paths_;
-        p.titleID = i ? QStringLiteral("0400380020056000") : Game::titleID;
-        out.append(QVariantMap{{"index", i}, {"name", p.name()}, {"version", p.version()},
-                               {"installed", p.isPrepared()}, {"selected", i == gameIndex()}});
-    }
-    return out;
-}
-
-int AppModel::installedCount() const {
-    int n = 0;
-    for (const QVariant& g : games()) n += g.toMap().value("installed").toBool();
-    return n;
-}
-
-bool AppModel::useDecryptedFolder(const QString& folder) {
-    if (!paths_.raiders() || playing() || preparer_.running()) return false;
-    const QUrl url(folder);
-    const QString path = QDir::cleanPath(url.isLocalFile() ? url.toLocalFile() : folder);
-    if (!QFileInfo(QDir(path).filePath("exefs/main")).isFile() ||
-        !QFileInfo(QDir(path).filePath("romfs")).isDir()) return false;
-    paths_.sourceFolder = path;
-    paths_.sourcePackage.clear();
-    QSettings().remove("sourcePackage/" + paths_.titleID);
-    QSettings().setValue("sourceFolder/" + paths_.titleID, path);
-    emit changed();
-    return true;
-}
-
-bool AppModel::useNupFile(const QString& file) {
-    if (!paths_.raiders() || playing() || preparer_.running()) return false;
-    QUrl url(file);
-    QString path = QFileInfo(url.isLocalFile() ? url.toLocalFile() : file).absoluteFilePath();
-    QFile input(path);
-    if (QFileInfo(path).suffix().compare("nup", Qt::CaseInsensitive) != 0 || !input.open(QIODevice::ReadOnly)
-        || input.read(4) != QByteArray("NUP\1", 4)) return false;
-    paths_.sourceFolder.clear();
-    paths_.sourcePackage = path;
-    QSettings().remove("sourceFolder/" + paths_.titleID);
-    QSettings().setValue("sourcePackage/" + paths_.titleID, path);
-    preparer_.reset();
-    emit changed();
-    return true;
-}
-
-QUrl AppModel::logo() const {
-    if (paths_.raiders()) return {};
-    QString path = QDir(QCoreApplication::applicationDirPath()).filePath("splatoon3-logo.png");
-    if (!QFileInfo::exists(path)) path = qEnvironmentVariable("INKYPAINT_LOGO");
-    return path.isEmpty() || !QFileInfo::exists(path) ? QUrl() : QUrl::fromLocalFile(path);
-}
-
 void AppModel::useDataFolder(const QString& folder) {
-    QUrl u(folder);
-    QString path = u.isLocalFile() ? u.toLocalFile() : folder;
+    const QUrl u(folder);
+    const QString path = u.isLocalFile() ? u.toLocalFile() : folder;
     paths_.data = QDir::cleanPath(path);
-    settings_.setGame(paths_.raiders() ? QStringLiteral("raiders") : QStringLiteral("splatoon3"));
     settings_.setPath(paths_.settings());
-    if (paths_.data == QDir::cleanPath(GamePaths::defaultData())) QSettings().remove("dataFolder");
-    else QSettings().setValue("dataFolder", paths_.data);
+    online_.setGamePaths(paths_);
+    mods_.refresh();
+    QSettings().setValue("dataFolder", paths_.data);
+    refreshCachedState(true);
     emit changed();
+}
+
+void AppModel::autoFindLocalGame() {
+    const QString found = GamePaths::discoverExistingPrepared();
+    if (!found.isEmpty()) useDataFolder(found);
 }
 
 void AppModel::refresh() {
     settings_.reload();
+    online_.setGamePaths(paths_);
     mods_.refresh();
-    emit changed();
+    if (refreshCachedState(false)) emit changed();
 }
 
-void AppModel::prepare() { preparer_.start(&sources_, paths_); }
+void AppModel::refreshOnFocus() {
+    if (lastRefresh_.isValid() && lastRefresh_.elapsed() < 5000) return;
+    refresh();
+}
 
-void AppModel::installDlc(const QString& file) {
-    if (playing() || setupStep_ != "idle") return;
-    preparer_.installDlc(file, &sources_, paths_);
-}
-void AppModel::installDlcs(const QStringList& files) {
-    if (playing() || setupStep_ != "idle") return;
-    preparer_.installDlcs(files, &sources_, paths_);
-}
-QString AppModel::recompileReason() const {
-#ifdef Q_OS_WIN
-    if (prepared()) {
-        QFile stamp(QDir(paths_.gameDir()).filePath(paths_.titleID + ".abi"));
-        const QByteArray contents = stamp.open(QIODevice::ReadOnly) ? stamp.readAll() : QByteArray();
-        if (const char* reason = snx_codegen_recompile_reason(snx_codegen_revision(contents.constData()), 1))
-            return QString::fromUtf8(reason);
-    }
-#endif
-    return {};
+void AppModel::prepare() {
+    preparer_.start(&sources_, paths_, false, online_.signedIn() || Grid0Patches::installed(paths_), settings_.value("mods_off"));
 }
 
 void AppModel::recompile() {
     if (playing() || preparer_.running() || setupStep_ != "idle") return;
     setPane("files");
     preparer_.reset();
-    preparer_.start(&sources_, paths_, true);
+    preparer_.start(&sources_, paths_, true, online_.signedIn() || Grid0Patches::installed(paths_), settings_.value("mods_off"));
+}
+
+void AppModel::revealGameLog() {
+    if (!launchLog_.isEmpty() && QFileInfo::exists(launchLog_)) revealInFileManager(launchLog_);
+    else revealInFileManager(GamePaths::logs());
 }
 
 void AppModel::revealSaveLocation() {
-    const QString layout = IniFile::load(paths_.settings()).value(QStringLiteral("save_layout"));
     saveNote_.clear();
-    for (QString folder : paths_.saveDirectories(layout.isEmpty() ? QStringLiteral("global") : layout)) {
-        if (!QFileInfo(folder).isDir()) {
-            saveNote_ = tr("No save yet. The game will keep its saves in %1.").arg(displayPath(folder));
-            break;
-        }
-        // the shared folder holds every game's: this game's own save in it, when one user has one
-        QStringList own;
-        for (const QString& user : QDir(folder).entryList({QStringLiteral("user.*")}, QDir::Dirs | QDir::NoDotAndDotDot))
-            if (QFileInfo(QDir(folder).filePath(user + '/' + paths_.titleID)).isDir())
-                own << QDir(folder).filePath(user + '/' + paths_.titleID);
-        if (own.size() == 1) folder = own.first();
-        revealInFileManager(folder);
+    const QString saveDir = paths_.saveDir();
+    if (!QFileInfo(saveDir).isDir()) {
+        saveNote_ = uiMessage("No save yet. The game will keep its saves in %1.", displayPath(saveDir));
+    } else {
+        revealInFileManager(saveDir);
     }
     emit changed();
 }
+
 void AppModel::askRecompile(bool full) {
     if (playing() || preparer_.running() || setupStep_ != "idle" || !recompileAsk_.isEmpty()) return;
     recompileAsk_ = full ? QStringLiteral("full") : QStringLiteral("code");
     emit changed();
 }
+
 void AppModel::answerRecompile(bool yes) {
     const QString asked = recompileAsk_;
     if (asked.isEmpty()) return;
@@ -367,32 +336,34 @@ void AppModel::setSetupStep(const QString& step) {
     setupStep_ = step;
     emit changed();
 }
+
 void AppModel::startPrepare() {
     if (preparer_.phase() == "done" || preparer_.phase() == "failed") preparer_.reset();
     prepare();
 }
+
 void AppModel::requestPrepare() {
     if (setupStep_ != "idle" || preparer_.running()) return;
-    if (paths_.raiders()) startPrepare();
-    else if (online_.signedIn()) prepareWithPatches();
+    if (online_.signedIn()) prepareWithPatches();
     else setSetupStep("askingOnline");
 }
+
 void AppModel::prepareOffline() {
     if (setupStep_ != "askingOnline") return;
     setSetupStep("idle");
     setupOnline_ = false;
     startPrepare();
 }
+
 void AppModel::cancelSetup() {
     if (setupStep_ == "askingOnline") setSetupStep("idle");
 }
-/// The patches go where the recompile reads mods from (it never clears them), so they are there before the game is.
-/// A failed download doesn't stop the setup: the Online page offers them again, at the cost of a recompile
+
 void AppModel::prepareWithPatches() {
     if (setupStep_ == "downloadingPatches" || preparer_.running() || !online_.signedIn()) return;
     setupOnline_ = true;
     setSetupStep("downloadingPatches");
-    LinkSolPatches* patches = online_.patches();
+    Grid0Patches* patches = online_.patches();
     auto finish = [this, patches] {
         if (patches->status() == "checking") return;
         disconnect(patchesWait_);
@@ -400,227 +371,253 @@ void AppModel::prepareWithPatches() {
         startPrepare();
     };
     disconnect(patchesWait_);
-    patchesWait_ = connect(patches, &LinkSolPatches::changed, this, finish);
+    patchesWait_ = connect(patches, &Grid0Patches::changed, this, finish);
     patches->update(paths_);
-    finish(); // already finished (or already checking, which it waits for)
+    finish();
 }
 
-/// The game runs a copy of the runtime named after it (ScarletNX finds the game's code by that name). A newer launcher
-/// brings a newer runtime: it is copied over the old one before the game starts
-bool AppModel::deployRuntime(QString* error) {
-    QString runtime = Bundled::runtime(), target = paths_.executable();
-    QFileInfo a(runtime), b(target);
-    if (!a.exists()) return true; // a development run without one: the game's own copy
-#ifdef Q_OS_WIN
-    // its DLLs too (a newer launcher's LLVM), which Windows finds beside the game's copy
-    for (const QFileInfo& dll : QDir(a.absolutePath()).entryInfoList({"*.dll"}, QDir::Files)) {
-        QString to = QDir(paths_.gameDir()).filePath(dll.fileName());
-        QFileInfo have(to);
-        if (have.exists() && have.size() == dll.size() && dll.lastModified() <= have.lastModified()) continue;
-        QFile::remove(to);
-        if (!QFile::copy(dll.filePath(), to)) {
-            *error = tr("Couldn't copy %1 into the game's folder. Is the game still running?").arg(dll.fileName());
-            return false;
-        }
-    }
-#endif
-    if (a.size() == b.size() && a.lastModified() <= b.lastModified()) return true;
-    QString tmp = target + ".new";
-    QFile::remove(tmp);
-    if (!QFile::copy(runtime, tmp)) {
-        *error = tr("Couldn't copy the runtime into the game's folder.");
-        return false;
-    }
-    QFile(tmp).setPermissions(QFile(tmp).permissions() | QFileDevice::ExeOwner | QFileDevice::ExeUser);
-    QFile::remove(target);
-    if (!QFile::rename(tmp, target)) {
-        *error = tr("Couldn't replace the game's copy of the runtime. Is the game still running?");
-        return false;
-    }
+bool AppModel::configureDirectLaunch(const QString& title, const QString& data) {
+    if (title != Game::titleID) return false;
+    direct_ = true;
+    if (!data.isEmpty()) paths_.data = QDir::cleanPath(data);
+    settings_.setPath(paths_.settings());
+    online_.setGamePaths(paths_);
+    refreshCachedState(false);
     return true;
-}
-
-static void launchRecord(const QString& log, const QString& message) {
-    QFile file(log + ".exit.log");
-    if (file.open(QIODevice::WriteOnly | QIODevice::Append))
-        file.write((QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs) + " " + message + "\n").toUtf8());
 }
 
 void AppModel::uploadSupportLogs() {
     if (playing() || !online_.signedIn()) return;
-    const QDir dir(GamePaths::logs());
-    const QStringList records = dir.entryList({"game-" + paths_.titleID + "-*.log.exit.log"},
-        QDir::Files | QDir::NoSymLinks, QDir::Time);
-    QString launcher;
-    QDateTime start, end;
-    if (!records.isEmpty()) {
-        const QString record = dir.filePath(records.first());
-        launcher = record.chopped(QString(".exit.log").size());
-        QFile file(record);
-        if (file.open(QIODevice::ReadOnly))
-            start = QDateTime::fromString(QString::fromUtf8(file.readLine(128)).section(' ', 0, 0), Qt::ISODateWithMs);
-        end = QFileInfo(record).lastModified();
-    }
-    const QString runtime = paths_.gameLog();
-    const QString threads = QFileInfo(runtime).dir().filePath("threads.txt");
     QJsonObject logs;
-    const auto add = [&logs](const QString& kind, const QString& path) {
-        const QFileInfo info(path);
-        if (!info.isFile() || info.isSymLink()) return;
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly)) return;
-        constexpr qint64 limit = 128 * 1024, header = 16 * 1024;
-        QByteArray data = file.read(file.size() > limit ? header : limit);
-        if (file.size() > limit) {
-            const QByteArray marker = "\n[Middle of log omitted]\n";
-            const auto tail = limit - data.size() - marker.size();
-            if (file.seek(file.size() - tail)) data += marker + file.read(tail);
-        }
-        if (!data.isEmpty()) logs.insert(kind, QString::fromLatin1(data.toBase64()));
-    };
-    const auto sameRun = [&](const QString& path) {
-        const auto modified = QFileInfo(path).lastModified();
-        return start.isValid() && modified >= start.addSecs(-1) && modified <= end.addSecs(1);
-    };
-    if (!launcher.isEmpty()) {
-        add("launcher", launcher);
-        add("exit", launcher + ".exit.log");
+    if (!launchLog_.isEmpty() && QFileInfo(launchLog_).isFile()) {
+        QFile f(launchLog_);
+        if (f.open(QIODevice::ReadOnly)) logs.insert("launcher", QString::fromLatin1(f.read(128 * 1024).toBase64()));
     }
-    if (launcher.isEmpty() || sameRun(runtime)) add("runtime", runtime);
-    if (sameRun(threads)) add("threads", threads);
     online_.uploadSupportLogs(paths_.titleID, logs);
 }
 
-bool AppModel::configureDirectLaunch(const QString& title, const QString& data) {
-    if (title != "0100C2500FC20000" && title != "0400380020056000") return false;
-    direct_ = true;
-    paths_.titleID = title;
-    if (!data.isEmpty()) paths_.data = data;
-    paths_.sourceFolder = QSettings().value("sourceFolder/" + title).toString();
-    paths_.sourcePackage = QSettings().value("sourcePackage/" + title).toString();
-    settings_.setGame(paths_.raiders() ? "raiders" : "splatoon3");
-    settings_.setPath(paths_.settings());
-    return true;
+void AppModel::play() {
+    if (game_ || launching_ || !prepared() || preparer_.running()) return;
+    lastExit_.clear();
+
+    const bool wantOnline = online_.playsOnline() && !online_.devServer();
+    if (settings_.raw("grid0") == "1" && !online_.devServer() && !online_.signedIn()) {
+        lastExit_ = uiMessage("Sign in to LinkSol in the Online tab before playing online.");
+        emit changed();
+        if (direct_) emit directLaunchFinished(1);
+        return;
+    }
+
+    if (wantOnline) {
+        launching_ = true;
+        emit changed();
+        online_.prepareOnlineLaunch(paths_, [this](const QByteArray& stdinPayload, const QString& err,
+                                                    const QString& deliveryError) {
+            launching_ = false;
+            if (!err.isEmpty() || stdinPayload.isEmpty()) {
+                lastExit_ = err.isEmpty() ? uiMessage("LinkSol login failed.") : UiMessage(err);
+                emit changed();
+                if (direct_) emit directLaunchFinished(1);
+                return;
+            }
+            const QString note = deliveryError.isEmpty() ? QStringLiteral("BCAT cache verified.")
+                : QStringLiteral("BCAT refresh failed. Reusing available cached files. %1").arg(deliveryError);
+            launchGameProcess(stdinPayload, true, note);
+        });
+        return;
+    }
+
+    launchGameProcess({}, online_.devServer());
 }
 
-void AppModel::play() {
-    if (game_ || !prepared() || preparer_.running()) return;
-    lastExit_.clear();
+void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlineRun, const QString& deliveryNote) {
     QDir().mkpath(GamePaths::logs());
+    QDir().mkpath(paths_.saveDir());
     const QString log = QDir(GamePaths::logs()).filePath(
         "game-" + paths_.titleID + "-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz") + ".log");
     launchLog_ = log;
     started_ = {};
-    launchRecord(log, "Starting game " + paths_.titleID);
-    QString why;
-    if (!deployRuntime(&why)) {
-        launchRecord(log, "Runtime deployment failed: " + why);
-        lastExit_ = tr("The game couldn't start: %1").arg(why);
-        emit changed();
-        return;
-    }
-    if (settings_.raw("linksol") == "1") {
-        if (!online_.signedIn()) {
-            lastExit_ = tr("Sign in to LinkSol in the launcher before playing online.");
-            launchRecord(log, lastExit_);
-            emit changed();
-            return;
-        }
-        online_.setPlaysOnline(true);
-    }
-    // online, the game signs in to LinkSol itself: the password goes on its stdin, never on its command line or in the
-    // game's settings
-    QString password = online_.passwordForGame();
-    if (settings_.raw("linksol") == "1" && password.isNull()) {
-        lastExit_ = tr("Your LinkSol credential is unavailable. Sign in again in the launcher.");
-        launchRecord(log, lastExit_);
-        emit changed();
-        return;
-    }
-    gameOnline_ = !password.isNull();
-    QFile::remove(quitRequestFile()); // a request left by an earlier run is not this one's
-    askingQuit_ = false;
+    gameOnline_ = onlineRun;
+
     game_ = new QProcess(this);
     game_->setProgram(paths_.executable());
-    // the launch setting the runtime documents as "GDB stub": -S opens it on port 1234 without stopping the game
-    if (settings_.raw("gdbstub") == "on") game_->setArguments({QStringLiteral("-S")});
-    game_->setWorkingDirectory(paths_.gameDir());
-    auto environment = Bundled::environment(!password.isNull());
-    if (direct_ || gamingMode()) environment.remove("INKYPAINT_LAUNCHER");
-    game_->setProcessEnvironment(environment);
+    QStringList args;
+    args << paths_.linkedDir() << QStringLiteral("--boot");
+    if (QFileInfo(paths_.profileFile()).isFile()) args << paths_.profileFile();
+    game_->setArguments(args);
+    game_->setWorkingDirectory(paths_.workDir());
+
+    QProcessEnvironment env = Bundled::environment(!grid0StdinPayload.isEmpty());
+    env.insert(QStringLiteral("DM_ROMFS"), paths_.romfs());
+    if (QFileInfo(paths_.aocDir()).isDir()) {
+        env.insert(QStringLiteral("DM_AOC_DIR"), paths_.aocDir());
+    }
+    if (const QString iconDir = Bundled::iconPacksDir(); !iconDir.isEmpty()) {
+        env.insert(QStringLiteral("DM_ICON_PACKS_DIR"), iconDir);
+    }
+    env.insert(QStringLiteral("DM_PC_SHADER_DIR"), paths_.shaderDir());
+    if (const QString xlate = Bundled::dmshXlate(); !xlate.isEmpty()) {
+        env.insert(QStringLiteral("DM_PC_DMSH_XLATE"), xlate);
+    }
+    env.insert(QStringLiteral("DM_PC_PIPELINE_CACHE"), paths_.pipelineCache());
+    env.insert(QStringLiteral("DM_PC_ASYNC_PIPELINES"), settings_.value("async_pipelines") == "0" ? "0" : "1");
+    env.insert(QStringLiteral("DM_SAVE"), paths_.saveDir());
+    if (QFileInfo(paths_.modsDir()).isDir()) {
+        env.insert(QStringLiteral("DM_MODS_DIR"), paths_.modsDir());
+        QStringList modsOff = settings_.value("mods_off").split('/', Qt::SkipEmptyParts);
+        if (!onlineRun) {
+            const auto managed = QDir(paths_.modsDir()).entryList({"grid0plus-*"}, QDir::Dirs);
+            modsOff.append(managed);
+        }
+        if (!modsOff.isEmpty()) env.insert(QStringLiteral("DM_MODS_OFF"), modsOff.join('/'));
+    }
+    env.insert(QStringLiteral("DM_PC_WINDOW"), QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_FULLSCREEN"), settings_.value("fullscreen") == "1" ? QStringLiteral("1") : QStringLiteral("0"));
+    env.insert(QStringLiteral("DM_PC_ASPECT_MODE"), settings_.value("aspect_mode").isEmpty() ? QStringLiteral("dynamic") : settings_.value("aspect_mode"));
+    env.insert(QStringLiteral("DM_PC_FPS"), settings_.value("fps_limit").isEmpty() ? QStringLiteral("60") : settings_.value("fps_limit"));
+    env.insert(QStringLiteral("DM_PC_PERF_HUD"), settings_.value("perf_overlay") == "1" ? QStringLiteral("1") : QStringLiteral("0"));
+    env.insert(QStringLiteral("DM_PC_VSYNC"), settings_.value("vsync") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_PRESENT_FILTER"), settings_.value("presentation_filter") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_TV_RESOLUTION"), settings_.value("tv_resolution").isEmpty() ? QStringLiteral("1080p") : settings_.value("tv_resolution"));
+    env.insert(QStringLiteral("DM_PC_SHADOWS"), settings_.value("shadows") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_SHADOW_MAP_SCALE"), settings_.value("shadow_map_scale").isEmpty() ? QStringLiteral("1") : settings_.value("shadow_map_scale"));
+    env.insert(QStringLiteral("DM_PC_SHADOW_CASCADES"), settings_.value("shadow_cascades").isEmpty() ? QStringLiteral("0") : settings_.value("shadow_cascades"));
+    env.insert(QStringLiteral("DM_PC_BLOOM"), settings_.value("bloom") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_ANTI_ALIASING"), settings_.value("anti_aliasing") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_DOF"), settings_.value("depth_of_field") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_LENS_FLARES"), settings_.value("lens_flares") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_ENV_FX"), settings_.value("field_env_effects") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_VIGNETTE"), settings_.value("vignette") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_FOG"), settings_.value("fog") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+    env.insert(QStringLiteral("DM_PC_LOD_SCALE"), settings_.value("lod_scale").isEmpty() ? QStringLiteral("1") : settings_.value("lod_scale"));
+    env.insert(QStringLiteral("DM_PC_ANISOTROPY"), settings_.value("anisotropy").isEmpty() ? QStringLiteral("0") : settings_.value("anisotropy"));
+    env.insert(QStringLiteral("DM_PC_TEX_LOD_BIAS"), settings_.value("texture_lod_bias").isEmpty() ? QStringLiteral("0") : settings_.value("texture_lod_bias"));
+    const QString gpl = settings_.value("pipeline_libraries");
+    if (gpl == "1") env.insert(QStringLiteral("DM_PC_FORCE_PIPELINE_LIBRARIES"), QStringLiteral("1"));
+    else if (gpl == "0") env.insert(QStringLiteral("DM_PC_NO_PIPELINE_LIBRARIES"), QStringLiteral("1"));
+    const QString pthreads = settings_.value("pipeline_threads");
+    if (!pthreads.isEmpty() && pthreads != "0") env.insert(QStringLiteral("DM_PC_PIPE_WORKERS"), pthreads);
+    env.insert(QStringLiteral("DM_OPMODE"), settings_.value("operation_mode").isEmpty() ? QStringLiteral("1") : settings_.value("operation_mode"));
+    env.insert(QStringLiteral("DM_LANG"), settings_.value("language").isEmpty() ? QStringLiteral("en-US") : settings_.value("language"));
+    env.insert(QStringLiteral("DM_WORK_DIR"), paths_.workDir());
+    env.insert(QStringLiteral("DM_TITLE_ID"), paths_.titleID);
+    env.insert(QStringLiteral("DM_PC_SETTINGS_INI"), paths_.settings());
+    env.insert(QStringLiteral("DM_ICON_PACK"), settings_.value("icon_pack").isEmpty() ? QStringLiteral("0") : settings_.value("icon_pack"));
+    env.insert(QStringLiteral("DM_ICON_PACK_CUSTOM"), settings_.value("icon_pack_custom"));
+    env.insert(QStringLiteral("DM_ICON_PACK_FOLLOW"), settings_.value("icon_pack_follow") == "0" ? QStringLiteral("0") : QStringLiteral("1"));
+
+    // LAN / ZeroTier adapter and network toggle (for The Shoal LAN mode and online play).
+    if (settings_.value("network") == "1" || onlineRun) {
+        env.insert(QStringLiteral("DM_NETWORK"), QStringLiteral("1"));
+    }
+    const QString lanAdapter = settings_.value("lan_adapter").trimmed();
+    if (!lanAdapter.isEmpty()) {
+        env.insert(QStringLiteral("DM_LAN_INTERFACE"), lanAdapter);
+    }
+
+    QString nick = settings_.value("nickname").trimmed();
+    if (!grid0StdinPayload.isEmpty()) nick = online_.playerName();
+    env.insert(QStringLiteral("DM_NICK"), nick.isEmpty() ? QStringLiteral("Player") : nick);
+
+    if (onlineRun) {
+        env.insert(QStringLiteral("DM_GRID0_SERVER"),
+                   online_.devServer() ? QStringLiteral("127.0.0.1")
+                                       : (online_.server().isEmpty() ? Grid0::defaultServer : online_.server()));
+        if (!online_.devCaFile().isEmpty()) env.insert(QStringLiteral("DM_GRID0_CA_FILE"), online_.devCaFile());
+        env.insert(QStringLiteral("DM_GRID0_FRIENDS"), paths_.friendsFile());
+        env.insert(QStringLiteral("DM_GRID0_IMAGES"), paths_.imagesDir());
+        env.insert(QStringLiteral("DM_GRID0_BCAT"), paths_.bcatDir());
+        env.insert(QStringLiteral("DM_GRID0_BCAT_SYNC"), QStringLiteral("1"));
+        if (online_.devServer()) {
+            env.insert(QStringLiteral("DM_GRID0_DEV"), QStringLiteral("1"));
+            env.insert(QStringLiteral("DM_GRID0_GUEST_NETWORK"), QStringLiteral("1"));
+        }
+    }
+
+    game_->setProcessEnvironment(env);
     game_->setProcessChannelMode(QProcess::MergedChannels);
-    game_->setStandardOutputFile(log);
+    if (!deliveryNote.isEmpty()) {
+        QFile launchLog(log);
+        if (launchLog.open(QIODevice::WriteOnly))
+            launchLog.write("[Launcher LinkSol] " + deliveryNote.toUtf8() + '\n');
+    }
+    game_->setStandardOutputFile(log, QIODevice::Append);
+
     connect(game_, &QProcess::finished, this, &AppModel::ended);
     connect(game_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
         if (e != QProcess::FailedToStart) return;
-        launchRecord(launchLog_, "Process start failed: " + game_->errorString());
-        lastExit_ = tr("The game couldn't start: %1").arg(game_->errorString());
+        lastExit_ = uiMessage("The game couldn't start: %1", game_->errorString());
         game_->deleteLater();
         game_ = nullptr;
+        gameOnline_ = false;
         emit changed();
         if (direct_) emit directLaunchFinished(1);
     });
     connect(game_, &QProcess::started, this, [this] {
         started_ = QDateTime::currentDateTimeUtc();
-        launchRecord(launchLog_, QString("Started PID %1").arg(game_->processId()));
     });
+
     game_->start();
     if (!game_ || !game_->waitForStarted(10000)) return;
-    if (!password.isNull()) game_->write((password + "\n").toUtf8());
+    if (!grid0StdinPayload.isEmpty()) game_->write(grid0StdinPayload);
     game_->closeWriteChannel();
-    QSettings().setValue("lastPlayed", started_);
-    if (!direct_ && !gamingMode() && !quitPoll_) {
-        quitPoll_ = new QTimer(this);
-        quitPoll_->setInterval(250);
-        connect(quitPoll_, &QTimer::timeout, this, &AppModel::pollQuitRequest);
-    }
-    if (quitPoll_) quitPoll_->start();
-    if (hide_ && !direct_)
+
+    cachedLastPlayed_ = started_.isValid() ? started_ : QDateTime::currentDateTimeUtc();
+    QSettings().setValue("lastPlayed", cachedLastPlayed_);
+    online_.setGameRunning(true, paths_);
+    if (hide_ && !direct_) {
         QTimer::singleShot(1500, this, [this] {
             if (game_) emit minimizeRequested();
         });
+    }
     emit changed();
 }
 
 void AppModel::stop() {
     stopping_ = game_ != nullptr;
-    if (game_) launchRecord(launchLog_, "Launcher requested termination");
-    if (game_) game_->terminate(); // Windows: WM_CLOSE to its window, which the runtime takes as quitting
+    if (game_) game_->terminate();
     QProcess* p = game_;
     QTimer::singleShot(5000, this, [this, p] {
-        if (game_ == p && game_) {
-            launchRecord(launchLog_, "Launcher forced termination after timeout");
-            game_->kill();
-        }
+        if (game_ == p && game_) game_->kill();
     });
 }
 
 void AppModel::ended(int status, QProcess::ExitStatus how) {
+    online_.setGameRunning(false, paths_);
     gameOnline_ = false;
-    qint64 ran = started_.isValid() ? started_.secsTo(QDateTime::currentDateTime()) : 0;
-    QString result = how == QProcess::CrashExit ? "Abnormal process exit" : "Normal process exit";
-#ifdef Q_OS_WIN
-    result += QString(", status 0x%1").arg(quint32(status), 8, 16, QLatin1Char('0'));
-    if (quint32(status) == 0xc0000005u) result += " (access violation)";
-#else
-    if (how == QProcess::NormalExit) result += QString(", status %1").arg(status);
-    else result += " (signal number unavailable through Qt)";
-#endif
-    launchRecord(launchLog_, result + QString(", elapsed %1 s, launcher stop requested: %2")
-        .arg(ran).arg(stopping_ ? "yes" : "no"));
+    const qint64 ran = started_.isValid() ? started_.secsTo(QDateTime::currentDateTimeUtc()) : 0;
     game_->deleteLater();
     game_ = nullptr;
-    if (quitPoll_) quitPoll_->stop();
-    QFile::remove(quitRequestFile());
-    askingQuit_ = false;
     settings_.reload();
     if (!direct_) emit restoreRequested();
-    // a game that stops by itself within seconds didn't start: say so, with where to look
-    bool asked = stopping_;
+    const bool asked = stopping_;
     stopping_ = false;
-    if (!asked && (how == QProcess::CrashExit || (status != 0 && ran < 20)))
-        lastExit_ = tr("The game stopped unexpectedly (status %1). Its log is in %2.")
-.arg(status).arg(displayPath(launchLog_));
+    if (!asked && (how == QProcess::CrashExit || (status != 0 && ran < 20))) {
+        lastExit_ = uiMessage("The game stopped unexpectedly (status %1). Log: %2", QString::number(status), displayPath(launchLog_));
+    }
     emit changed();
     if (direct_) emit directLaunchFinished(how == QProcess::CrashExit ? 1 : status);
+}
+
+void AppModel::acceptScarletMigration() {
+    if (!scarletMigrationPrompt_ || !scarletCandidate_.valid()) return;
+    scarletMigrationError_.clear();
+    QString err;
+    if (!ScarletMigration::migrate(scarletCandidate_, &err)) {
+        scarletMigrationError_ = err;
+        emit scarletMigrationChanged();
+        return;
+    }
+    QSettings s;
+    s.setValue("scarletnx_migration_handled", true);
+    scarletMigrationPrompt_ = false;
+    useDataFolder(scarletCandidate_.targetDataDir);
+    emit scarletMigrationChanged();
+}
+
+void AppModel::dismissScarletMigration() {
+    QSettings().setValue("scarletnx_migration_handled", true);
+    scarletMigrationPrompt_ = false;
+    scarletMigrationError_.clear();
+    emit scarletMigrationChanged();
 }

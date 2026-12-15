@@ -20,7 +20,7 @@ struct PlayView: View {
                 header
                 actions
                 if model.isPrepared {
-                    Button(L("Game shortcuts…")) { showsShortcuts = true }
+                    Button("Game shortcuts…") { showsShortcuts = true }
                         .buttonStyle(.glass)
                 }
                 if model.isPrepared { summary }
@@ -37,25 +37,25 @@ struct PlayView: View {
         .navigationTitle("")
         .sheet(isPresented: $showsShortcuts) {
             VStack(alignment: .leading, spacing: 16) {
-                Text(L("Direct game shortcuts")).font(.title2.bold())
-                Text(L("Start this game with your saved settings and LinkSol sign-in, without opening the launcher."))
-                Button(L("Create desktop shortcut")) { shortcuts.desktop(model.paths) }
-                Text(L("Exit Steam completely before adding a game.")).foregroundStyle(.secondary)
-                Picker(L("Steam account"), selection: $steamAccount) {
-                    Text(L("Choose an account")).tag("")
+                Text("Direct game shortcuts").font(.title2.bold())
+                Text("Start this game with your saved settings and LinkSol sign-in, without opening the launcher.")
+                Button("Create desktop shortcut") { shortcuts.desktop(model.paths) }
+                Text("Exit Steam completely before adding a game.").foregroundStyle(.secondary)
+                Picker("Steam account", selection: $steamAccount) {
+                    Text("Choose an account").tag("")
                     ForEach(shortcuts.accounts) { Text($0.label).tag($0.path) }
                     if !steamAccount.isEmpty && !shortcuts.accounts.contains(where: { $0.path == steamAccount }) {
                         Text(steamAccount).tag(steamAccount)
                     }
                 }
                 HStack {
-                    Button(L("Choose account folder…")) { if let path = shortcuts.chooseAccount() { steamAccount = path } }
-                    Button(L("Add to Steam")) { Task { await shortcuts.steam(model.paths, account: steamAccount) } }
+                    Button("Choose account folder…") { if let path = shortcuts.chooseAccount() { steamAccount = path } }
+                    Button("Add to Steam") { Task { await shortcuts.steam(model.paths, account: steamAccount) } }
                 }
-                Text(L("Artwork comes from Wikipedia/Wikimedia, bundled branding, or an image you choose.")).font(.callout).foregroundStyle(.secondary)
-                Button(L("Choose artwork…")) { shortcuts.chooseArtwork(model.paths) }
+                Text("Artwork comes from Wikipedia/Wikimedia, bundled branding, or an image you choose.").font(.callout).foregroundStyle(.secondary)
+                Button("Choose artwork…") { shortcuts.chooseArtwork(model.paths) }
                 if !shortcuts.status.isEmpty { Text(shortcuts.status).font(.callout) }
-                HStack { Spacer(); Button(L("Done")) { showsShortcuts = false }.keyboardShortcut(.cancelAction) }
+                HStack { Spacer(); Button("Done") { showsShortcuts = false }.keyboardShortcut(.cancelAction) }
             }
             .disabled(shortcuts.busy)
             .padding(28)
@@ -67,7 +67,7 @@ struct PlayView: View {
                 Button {
                     model.paths.gameDir.revealInFinder()
                 } label: {
-                    Label(L("Show Game Folder"), systemImage: "folder")
+                    Label("Show Game Folder", systemImage: "folder")
                 }
                 .disabled(!model.isPrepared)
             }
@@ -77,7 +77,7 @@ struct PlayView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(L("VERSION %1", model.paths.version))
+                Text("VERSION \(model.paths.version)")
                     .font(.caption.weight(.heavy).monospaced())
                 Text("·")
                 Text(statusLine)
@@ -111,11 +111,11 @@ struct PlayView: View {
 
     private var statusLine: String {
         if model.isPlaying, let started = model.playStarted {
-            return L("Playing since %1", started.formatted(date: .omitted, time: .shortened))
+            return "Playing since \(started.formatted(date: .omitted, time: .shortened))"
         }
-        if !model.isPrepared { return L("Not set up yet") }
-        if let last = model.lastPlayed { return L("Last played %1", last.formatted(.relative(presentation: .named))) }
-        return L("Ready to play")
+        if !model.isPrepared { return "Not set up yet" }
+        if let last = model.lastPlayed { return "Last played \(last.formatted(.relative(presentation: .named)))" }
+        return "Ready to play"
     }
 
     @ViewBuilder private var actions: some View {
@@ -125,7 +125,7 @@ struct PlayView: View {
                     Button {
                         model.pane = .files
                     } label: {
-                        Label(L("Set Up Splatoon 3"), systemImage: "arrow.down.circle.fill")
+                        Label("Set Up Splatoon 3", systemImage: "arrow.down.circle.fill")
                             .font(.title3.weight(.bold))
                             .padding(.horizontal, 10).padding(.vertical, 4)
                     }
@@ -133,7 +133,7 @@ struct PlayView: View {
                     .tint(Ink.purple)
                     .controlSize(.extraLarge)
                 } else if model.isPlaying {
-                    Label(L("Playing"), systemImage: "gamecontroller.fill")
+                    Label("Playing", systemImage: "gamecontroller.fill")
                         .font(.title3.weight(.bold))
                         .padding(.horizontal, 22).padding(.vertical, 12)
                         .glassEffect(.regular.tint(Ink.lime.opacity(0.35)), in: .capsule)
@@ -141,7 +141,7 @@ struct PlayView: View {
                     Button(role: .destructive) {
                         model.stop()
                     } label: {
-                        Label(L("Quit Game"), systemImage: "stop.fill")
+                        Label("Quit Game", systemImage: "stop.fill")
                             .padding(.vertical, 4)
                     }
                     .buttonStyle(.glass)
@@ -152,7 +152,7 @@ struct PlayView: View {
                         bursts += 1
                         model.play()
                     } label: {
-                        Label(L("Play"), systemImage: "play.fill")
+                        Label("Play", systemImage: "play.fill")
                             .font(.title2.weight(.black))
                             .foregroundStyle(.black)
                             .padding(.horizontal, 26).padding(.vertical, 6)
@@ -173,7 +173,7 @@ struct PlayView: View {
                     }
                     .buttonStyle(.glass)
                     .controlSize(.extraLarge)
-                    .help(L("Settings"))
+                    .help("Settings")
                     .glassEffectID("settings", in: glass)
                 }
             }
@@ -184,12 +184,12 @@ struct PlayView: View {
     private var summary: some View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
-                Tile(title: L("Resolution"), value: model.settings.label("resolution"), symbol: "viewfinder")
-                Tile(title: L("Frame rate"), value: model.settings.label("fps_limit"), symbol: "speedometer")
-                Tile(title: L("Shaders"), value: model.settings.toggle(
-                    SettingsCatalog.all.first { $0.key == "async_pipelines" }!) ? L("In the background") : L("Waited for"),
+                Tile(title: "Resolution", value: model.settings.label("resolution"), symbol: "viewfinder")
+                Tile(title: "Frame rate", value: model.settings.label("fps_limit"), symbol: "speedometer")
+                Tile(title: "Shaders", value: model.settings.toggle(
+                    SettingsCatalog.all.first { $0.key == "async_pipelines" }!) ? "In the background" : "Waited for",
                      symbol: "sparkles")
-                Tile(title: L("Online"), value: model.online.playsOnline ? "LinkSol" : L("Offline"), symbol: "globe")
+                Tile(title: "Online", value: model.online.playsOnline ? "LinkSol" : "Offline", symbol: "globe")
             }
         }
     }

@@ -5,228 +5,190 @@ import QtQuick.Controls.Basic
 import QtQuick.Dialogs
 import QtQuick.Layouts
 
-// Setting the game up: the dumps and keys to start from, where it goes, then extracting and recompiling it. Once it
-// is ready, where it is and what can be done with it
 PageScroll {
     id: page
-    Dialog {
+    Popup {
         id: confirmSupportLogs
-        anchors.centerIn: parent
-        title: qsTr("Send logs to LinkSol support?")
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(420, Overlay.overlay ? Overlay.overlay.width - 32 : 420)
+        padding: 20
         modal: true
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        onAccepted: app.uploadSupportLogs()
-        contentItem: InkText {
-            width: 360
-            wrapMode: Text.WordWrap
-            text: qsTr("Send the selected game's latest diagnostic logs with your LinkSol username. Logs may include local paths and system information.")
-        }
-    }
-    readonly property var prep: app.preparer
-    readonly property bool downloading: app.setupStep === "downloadingPatches"
-    readonly property bool showProgress: prep.running || prep.phase !== "idle" || downloading
-    // the slider's four levels, in its order: 0 is the recompile's fastest and the game's slowest, 3 the opposite
-    readonly property var optimizationWords: [
-        QT_TR_NOOP("the fastest recompile, the slowest game"),
-        QT_TR_NOOP("a quick recompile with some optimization"),
-        QT_TR_NOOP("a balanced recompile and game"),
-        QT_TR_NOOP("the fastest game, the slowest recompile")
-    ]
-
-    Hero {
-        title: app.prepared ? qsTr("%1 is ready").arg(app.gameName) : qsTr("Set up %1").arg(app.gameName)
-        subtitle: app.prepared ? qsTr("Recompiled for this PC, from your own copy of the game.")
-                               : app.raiders ? qsTr("Choose a decrypted folder or NUP package. No encryption keys are needed.")
-                               : qsTr("inkypaint turns your copy of the game into an app for this PC. You need the game, its 12.0.1 update and your console's keys.")
-        glyph: "▤"
-    }
-
-    // ---- the recompiler's level for the game's code, which the next prepare or recompile takes
-    GlassCard {
-        visible: !page.showProgress
-        Layout.fillWidth: true
-        ColumnLayout {
-            width: parent.width
-            spacing: 10
-            InkText { text: qsTr("Recompile optimization"); kind: "headline" }
+        focus: true
+        onOpened: cancelSupportLogs.forceActiveFocus()
+        background: HudPlate { fill: Theme.panel; cut: 16 }
+        contentItem: ColumnLayout {
+            spacing: 12
+            InkText { text: qsTr("Send logs to LinkSol support?"); kind: "ink"; inkSize: 20; Layout.fillWidth: true }
             InkText {
-                text: qsTr("How hard the recompiler works on the game's code. A higher level takes longer to recompile and makes the game faster. The level applies when the game is recompiled next.")
+                text: qsTr("Send the latest diagnostic log with your LinkSol username. Logs may include local paths and system information.")
                 kind: "secondary"
                 Layout.fillWidth: true
             }
             RowLayout {
-                Layout.fillWidth: true
-                spacing: 14
-                InkText { text: qsTr("Faster recompile"); kind: "caption" }
-                InkSlider {
-                    objectName: "recompileOptimization"
-                    Layout.fillWidth: true
-                    from: 0
-                    to: 3
-                    stepSize: 1
-                    value: app.recompileOptimization
-                    enabled: app.setupStep === "idle" && !app.playing && !app.recompileProfileTiers
-                    opacity: app.recompileProfileTiers ? 0.4 : 1
-                    Accessible.name: qsTr("Recompile optimization")
-                    onMoved: app.recompileOptimization = value
-                }
-                InkText { text: qsTr("Faster game"); kind: "caption" }
-            }
-            Item { // the track's labels, each under its step
-                Layout.fillWidth: true
-                implicitHeight: 16
-                Repeater {
-                    model: ["O0", "O1", "O2", "O3"]
-                    Text {
-                        required property string modelData
-                        required property int index
-                        text: modelData
-                        color: Theme.secondary
-                        font.family: Theme.family
-                        font.pixelSize: 12
-                        x: Math.max(0, Math.min(parent.width - width, 11 + index * (parent.width - 22) / 3 - width / 2))
+                Layout.alignment: Qt.AlignRight
+                InkButton { id: cancelSupportLogs; text: qsTr("Cancel"); onClicked: confirmSupportLogs.close() }
+                InkButton {
+                    text: qsTr("Send Logs")
+                    prominent: true
+                    tint: Theme.orange
+                    onClicked: {
+                        confirmSupportLogs.close()
+                        app.uploadSupportLogs()
                     }
-                }
-            }
-            InkText { text: "O" + app.recompileOptimization + ": " + qsTr(page.optimizationWords[app.recompileOptimization]) }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 14
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 0
-                    spacing: 2
-                    InkText { text: qsTr("Profile-guided AOT tiers"); font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
-                    InkText {
-                        text: qsTr("At O2 with a layout profile, compiles the functions the profile ranks first at O2 and the rest at O1, so the recompile ends sooner.")
-                        kind: "caption"
-                        Layout.fillWidth: true
-                    }
-                }
-                InkSwitch {
-                    objectName: "recompileProfileTiers"
-                    checked: app.recompileProfileTiers
-                    enabled: app.setupStep === "idle" && !app.playing
-                    Accessible.name: qsTr("Profile-guided AOT tiers")
-                    onToggled: app.recompileProfileTiers = checked
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 14
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 0
-                    spacing: 2
-                    InkText { text: qsTr("Measured branch profiles"); font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
-                    InkText {
-                        text: qsTr("Uses the branch counts that match this build, so LLVM favors the paths the game takes. Off compiles without the weights.")
-                        kind: "caption"
-                        Layout.fillWidth: true
-                    }
-                }
-                InkSwitch {
-                    objectName: "recompileBranchProfiles"
-                    checked: app.recompileBranchProfiles
-                    enabled: app.setupStep === "idle" && !app.playing
-                    Accessible.name: qsTr("Measured branch profiles")
-                    onToggled: app.recompileBranchProfiles = checked
                 }
             }
         }
     }
 
+    readonly property var prep: app.preparer
+    readonly property bool downloading: app.setupStep === "downloadingPatches"
+    readonly property bool showProgress: prep.running || prep.phase !== "idle" || downloading
+    readonly property string osLabel: Qt.platform.os === "windows" ? "Windows" : Qt.platform.os === "osx" ? "macOS" : "Linux"
+    property bool updatingFiles: false
+
+    Hero {
+        title: (app.prepared && !page.updatingFiles) ? qsTr("%1 is ready").arg(app.gameName)
+             : (page.updatingFiles ? qsTr("Update %1").arg(app.gameName) : qsTr("Set up %1").arg(app.gameName))
+        subtitle: (app.prepared && !page.updatingFiles)
+                ? qsTr("Prepared for %1 x86-64 + Vulkan (nxnative).").arg(page.osLabel)
+                : qsTr("Point to an existing prepared folder, or compile directly from your Splatoon 3 base NSP, 12.0.1 (or 11.3.0) update NSP, and prod.keys.")
+        iconName: "files"
+        ink: Theme.orange
+    }
+
+    Banner {
+        visible: !app.toolchainReady
+        text: app.toolchainStatus
+        Layout.fillWidth: true
+    }
+
     // ---- setup
     ColumnLayout {
-        visible: !page.showProgress && !app.prepared
+        visible: !page.showProgress && (!app.prepared || page.updatingFiles)
         Layout.fillWidth: true
         spacing: 14
 
-        GlassCard {
-            visible: app.raiders
-            Layout.fillWidth: true
-            ColumnLayout {
-                width: parent.width
-                InkText { text: qsTr("Decrypted game files"); kind: "title" }
-                InkText { text: app.sourcePackage || app.sourceFolder || "Select a .nup file or the folder containing exefs/main and romfs."; kind: "secondary"; Layout.fillWidth: true }
-                InkButton { text: qsTr("Choose Raiders Folder…"); onClicked: decryptedDialog.open() }
-                InkButton { text: qsTr("Choose NUP…"); onClicked: nupDialog.open() }
-                InkText { text: qsTr("NUP files are verified and extracted before compiling. Keep space for the extracted game as well as the package."); kind: "caption"; Layout.fillWidth: true }
-            }
-        }
-        DropArea { // files or folders dropped anywhere on the steps
-            visible: !app.raiders
+        DropArea {
             Layout.fillWidth: true
             implicitHeight: steps.implicitHeight
             onDropped: (drop) => { for (const u of drop.urls) app.sources.take(u.toString()) }
-            ColumnLayout {
+            GridLayout {
                 id: steps
                 width: parent.width
-                spacing: 14
-                GlassCard {
+                columns: width >= 680 ? 2 : 1
+                columnSpacing: 14
+                rowSpacing: 14
+                HudCard {
                     Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    tint: Theme.orange
                     ColumnLayout {
                         width: parent.width
                         spacing: 14
                         RowLayout { spacing: 12
-                            StepBadge { number: 1; done: app.sources.base !== "" && app.sources.update !== "" }
-                            InkText { text: qsTr("The game"); kind: "title" } }
+                            StepBadge { number: 1; color: Theme.orange; done: app.sources.base !== "" && app.sources.update !== "" }
+                            InkText { text: qsTr("Game files"); kind: "ink"; inkSize: 19 } }
                         FileRow { title: "Splatoon 3"; hint: qsTr("The base game's NSP (0100C2500FC20000)"); path: app.sources.base; onChoose: page.pick("base") }
-                        FileRow { title: qsTr("Update 12.0.1"); hint: qsTr("The update's NSP (0100C2500FC20800, v2883584)"); path: app.sources.update; onChoose: page.pick("update") }
+                        FileRow { title: qsTr("Update 12.0.1"); hint: qsTr("The update's NSP (0100C2500FC20800, v2883584 or v2752512)"); path: app.sources.update; onChoose: page.pick("update") }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            FileRow {
+                                Layout.fillWidth: true
+                                title: qsTr("DLC (Optional)")
+                                hint: qsTr("Expansion Pass / Side Order / Inkopolis NSP(s)")
+                                path: app.sources.dlcSummary
+                                onChoose: page.pick("dlc")
+                            }
+                            InkButton {
+                                visible: app.sources.dlcs.length > 0
+                                text: qsTr("Clear")
+                                onClicked: app.sources.clearDlcs()
+                            }
+                        }
                     }
                 }
-                GlassCard {
+                HudCard {
                     Layout.fillWidth: true
+                    Layout.fillHeight: true
                     ColumnLayout {
                         width: parent.width
                         spacing: 14
                         RowLayout { spacing: 12
                             StepBadge { number: 2; done: app.sources.prodKeys !== "" }
-                            InkText { text: qsTr("Your keys"); kind: "title" } }
+                            InkText { text: qsTr("Keys"); kind: "ink"; inkSize: 19 } }
                         FileRow { title: "prod.keys"; hint: qsTr("Dumped from your console"); path: app.sources.prodKeys; onChoose: page.pick("prodKeys") }
                         FileRow { title: "title.keys"; hint: qsTr("Optional"); path: app.sources.titleKeys; onChoose: page.pick("titleKeys") }
                     }
                 }
-                GlassCard {
+                HudCard {
                     Layout.fillWidth: true
+                    Layout.columnSpan: steps.columns
                     ColumnLayout {
                         width: parent.width
                         spacing: 10
                         RowLayout { spacing: 12
                             StepBadge { number: 3; done: true }
-                            InkText { text: qsTr("Where it goes"); kind: "title" } }
+                            InkText { text: qsTr("Destination"); kind: "ink"; inkSize: 19 } }
                         RowLayout {
                             Layout.fillWidth: true
-                            InkText { text: "📁  " + app.dataFolder; font.family: Theme.mono; elide: Text.ElideMiddle; wrapMode: Text.NoWrap; Layout.fillWidth: true }
+                            InkText { text: app.dataFolder; font.family: Theme.mono; elide: Text.ElideMiddle; wrapMode: Text.NoWrap; Layout.fillWidth: true }
                             InkButton { text: qsTr("Change…"); onClicked: dataDialog.open() }
                         }
-                        InkText { text: app.spaceLine; kind: "caption" }
+                        InkText { text: app.spaceLine + "  " + app.toolchainStatus; kind: "caption"; Layout.fillWidth: true }
                     }
                 }
             }
         }
-        Row {
-            spacing: 12
-            InkButton {
-                prominent: true
-                large: true
-                text: qsTr("Prepare %1").arg(app.gameName)
-                iconText: "✦"
-                enabled: ((!app.raiders && app.sources.complete) || app.extracted || (app.raiders && app.sourcePackage !== "")) && app.setupStep === "idle"
-                onClicked: app.requestPrepare()
-            }
-            InkButton { visible: !app.raiders; text: qsTr("Find in a Folder…"); anchors.verticalCenter: parent.verticalCenter; onClicked: scanDialog.open() }
-        }
-        InkText { text: app.raiders ? "The first compile can take a long time. Progress and compiler details appear here once it starts." : "Most of an hour on a typical PC, and 13 GB of disk. The PC stays usable meanwhile. Drop the files here, or a folder that holds them."; kind: "caption"; Layout.fillWidth: true }
-        Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder; Layout.topMargin: 6; Layout.bottomMargin: 6 }
-        InkText { text: qsTr("Prepared the game already?"); kind: "headline" }
-        InkText { text: qsTr("Choose its data folder to play it from here."); kind: "secondary"; Layout.fillWidth: true }
-        InkButton { text: qsTr("Use an Existing Data Folder…"); onClicked: dataDialog.open() }
-        InkText {
-            visible: page.dataMessage !== ""
-            text: page.dataMessage
-            color: Theme.orange
+        HudCard {
             Layout.fillWidth: true
+            tint: Theme.orange
+            ColumnLayout {
+                width: parent.width
+                spacing: 10
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    InkButton {
+                        prominent: true
+                        large: true
+                        tint: Theme.orange
+                        font.family: Theme.displayFamily
+                        text: page.updatingFiles ? qsTr("Update & Recompile %1").arg(app.gameName) : qsTr("Prepare %1").arg(app.gameName)
+                        iconName: "files"
+                        enabled: (page.updatingFiles ? app.sources.complete : (app.sources.complete || app.extracted)) && app.toolchainReady && app.setupStep === "idle"
+                        onClicked: { page.updatingFiles = false; app.requestPrepare() }
+                    }
+                    InkButton { text: qsTr("Find in a Folder…"); onClicked: scanDialog.open() }
+                    InkButton { visible: page.updatingFiles; text: qsTr("Back"); onClicked: page.updatingFiles = false }
+                }
+                InkText {
+                    text: qsTr("Drop NSPs and keys onto the file list or pick a folder.") + " " + app.toolchainStatus
+                    kind: "caption"
+                    Layout.fillWidth: true
+                }
+            }
+        }
+        HudCard {
+            Layout.fillWidth: true
+            heading: qsTr("Use a prepared build")
+            ColumnLayout {
+                width: parent.width
+                spacing: 10
+                InkText { text: qsTr("Choose your existing 0100C2500FC20000-work folder or let Inkypaint detect it."); kind: "secondary"; Layout.fillWidth: true }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    InkButton { text: qsTr("Use Prepared Folder…"); onClicked: dataDialog.open() }
+                    InkButton { text: qsTr("Auto-Detect Local Copy"); onClicked: { app.autoFindLocalGame(); page.autoDetectFailed = !app.prepared; page.folderNeedsSetup = false } }
+                }
+                InkText {
+                    visible: page.dataMessage !== ""
+                    text: page.dataMessage
+                    color: Theme.orange
+                    Layout.fillWidth: true
+                }
+            }
         }
     }
 
@@ -235,7 +197,7 @@ PageScroll {
         visible: page.showProgress
         Layout.fillWidth: true
         spacing: 14
-        GlassCard {
+        HudCard {
             Layout.fillWidth: true
             tint: prep.phase === "done" ? Theme.lime : prep.phase === "failed" ? Theme.orange : "transparent"
             ColumnLayout {
@@ -249,9 +211,11 @@ PageScroll {
                         Layout.fillWidth: true
                         spacing: 2
                         InkText {
-                            kind: "title"
-                            text: page.downloading ? qsTr("Getting LinkSol's patches") : qsTr(({ idle: QT_TR_NOOP("Getting ready"), extracting: QT_TR_NOOP("Extracting the game"), recompiling: QT_TR_NOOP("Recompiling for this PC"),
-                                     installingDlc: QT_TR_NOOP("Installing optional DLC"), done: QT_TR_NOOP("All done"), failed: QT_TR_NOOP("Preparing stopped") })[prep.phase] || "")
+                            kind: "ink"
+                            inkSize: 20
+                            Layout.fillWidth: true
+                            text: page.downloading ? qsTr("Getting LinkSol's patches") : ({ idle: qsTr("Getting ready"), extracting: qsTr("Extracting game files"), recompiling: qsTr("Compiling for %1 x86-64").arg(page.osLabel),
+                                     done: qsTr("All done"), failed: qsTr("Preparing stopped") })[prep.phase]
                         }
                         InkText {
                             text: page.downloading ? qsTr("Downloading them first, so the game is compiled with them once.") : prep.detail
@@ -259,16 +223,10 @@ PageScroll {
                             Layout.fillWidth: true
                         }
                     }
-                    BusyIndicator { visible: page.downloading; running: visible; implicitWidth: 28; implicitHeight: 28 }
-                    BusyIndicator {
-                        visible: prep.running && (prep.fraction <= 0 || prep.fraction >= 1)
-                        running: visible
-                        implicitWidth: 28
-                        implicitHeight: 28
-                    }
+                    BusyIndicator { visible: page.downloading || (prep.running && (prep.fraction <= 0 || prep.fraction >= 1)); running: visible; implicitWidth: 28; implicitHeight: 28 }
                     InkText {
                         visible: prep.running && prep.fraction > 0 && prep.fraction < 1
-                        text: (Math.floor(prep.fraction * 10000) / 100).toFixed(2) + "%"
+                        text: Math.floor(prep.fraction * 100) + "%"
                         kind: "ink"
                         inkSize: 26
                     }
@@ -277,9 +235,9 @@ PageScroll {
                     visible: prep.running && prep.fraction > 0 && prep.fraction < 1
                     Layout.fillWidth: true
                     value: prep.fraction
-                    background: Rectangle { implicitHeight: 8; radius: 4; color: Qt.rgba(1, 1, 1, 0.12) }
+                    background: Rectangle { implicitHeight: 8; radius: 2; color: Theme.night; border.color: Theme.rim }
                     contentItem: Item {
-                        Rectangle { width: parent.width * prep.fraction; height: parent.height; radius: 4; color: Theme.lime }
+                        Rectangle { width: parent.width * prep.fraction; height: parent.height; radius: 2; color: Theme.lime }
                     }
                 }
                 InkText {
@@ -288,91 +246,103 @@ PageScroll {
                     kind: "caption"
                 }
                 InkText { visible: prep.phase === "failed"; text: prep.failure; color: Theme.orange; Layout.fillWidth: true }
-                RowLayout {
+                Flow {
                     Layout.fillWidth: true
+                    spacing: 8
                     InkButton { visible: prep.running; text: qsTr("Stop"); onClicked: prep.cancel() }
                     InkButton {
                         visible: prep.phase === "done"
                         prominent: true
                         tint: Theme.lime
                         text: qsTr("Play %1").arg(app.gameName)
-
-                        iconText: "▶"
+                        iconName: "play"
                         onClicked: { prep.reset(); app.refresh(); app.pane = "play" }
                     }
-                    InkButton { visible: prep.phase === "failed"; prominent: true; text: qsTr("Try Again"); onClicked: prep.installingDlc ? prep.retryDlc() : app.prepare() }
+                    InkButton { visible: prep.phase === "failed"; prominent: true; text: qsTr("Try Again"); onClicked: app.prepare() }
                     InkButton { visible: prep.phase === "failed"; text: qsTr("Back"); onClicked: prep.reset() }
-                    Item { Layout.fillWidth: true }
                     InkButton { text: details.visible ? qsTr("Hide Details") : qsTr("Details"); onClicked: details.visible = !details.visible }
+                    InkButton {
+                        visible: details.visible
+                        enabled: logView.text.length > 0
+                        text: logView.selectedText.length ? qsTr("Copy Selection") : qsTr("Copy Log")
+                        onClicked: app.online.copy(logView.selectedText || logView.text)
+                    }
                 }
             }
         }
-        Rectangle {
+        HudPlate {
             id: details
             visible: false
             Layout.fillWidth: true
             Layout.preferredHeight: 240
-            radius: 16
-            color: Qt.rgba(0, 0, 0, 0.35)
-            ListView {
+            fill: Theme.night
+            RecompileLog {
                 id: logView
                 anchors.fill: parent
                 anchors.margins: 12
-                clip: true
-                model: prep.log
-                onCountChanged: positionViewAtEnd()
-                delegate: Text {
-                    required property string modelData
-                    width: logView.width
-                    text: modelData
-                    color: Theme.secondary
-                    font.family: Theme.mono
-                    font.pixelSize: 12
-                    wrapMode: Text.WrapAnywhere
-                }
-                ScrollBar.vertical: ScrollBar {}
+                lines: prep.log
             }
         }
     }
 
     // ---- ready
     ColumnLayout {
-        visible: !page.showProgress && app.prepared
+        visible: !page.showProgress && app.prepared && !page.updatingFiles
         Layout.fillWidth: true
         spacing: 14
-        GlassCard {
+        HudCard {
             Layout.fillWidth: true
+            heading: qsTr("Recompile")
+            tint: Theme.orange
             ColumnLayout {
                 width: parent.width
                 spacing: 10
-                InkText { text: qsTr("Recompile"); kind: "headline" }
                 InkText {
-                    text: qsTr("After an update of inkypaint that changes how games are translated, the game is recompiled from its extraction.")
+                    text: qsTr("Rebuild the native x86-64 AOT + Vulkan executable from your extracted files (for example, after downloading LinkSol patches), or upgrade to a newer game update NSP.")
                     kind: "secondary"
                     Layout.fillWidth: true
                 }
-                Row {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: 10
-                    InkButton { text: qsTr("Recompile…"); enabled: app.extracted && app.setupStep === "idle"; onClicked: app.askRecompile(true) }
-                    InkButton { text: qsTr("Use Another Data Folder…"); onClicked: dataDialog.open() }
+                    InkButton {
+                        text: qsTr("Recompile…")
+                        prominent: true
+                        tint: Theme.orange
+                        enabled: app.extracted && app.toolchainReady && app.setupStep === "idle"
+                        onClicked: app.askRecompile(false)
+                    }
+                    InkButton {
+                        text: qsTr("Update Game Version…")
+                        enabled: app.toolchainReady && app.setupStep === "idle"
+                        onClicked: page.updatingFiles = true
+                    }
+                    InkButton { text: qsTr("Use Another Folder…"); onClicked: dataDialog.open() }
                 }
+                InkText { text: app.toolchainStatus; kind: "caption"; Layout.fillWidth: true }
             }
         }
-        GlassCard {
+        HudCard {
             Layout.fillWidth: true
             tint: Theme.lime
+            heading: qsTr("Installed game")
             ColumnLayout {
                 width: parent.width
                 spacing: 12
-                RowLayout { InkText { text: qsTr("Game"); kind: "secondary"; Layout.preferredWidth: 110 } InkText { text: app.gameName + " " + app.gameVersion } }
                 RowLayout {
                     Layout.fillWidth: true
-                    InkText { text: qsTr("Data folder"); kind: "secondary"; Layout.preferredWidth: 110 }
+                    InkText { text: qsTr("Build"); kind: "secondary"; Layout.preferredWidth: 92 }
+                    InkText { text: app.gameVersion + " · nxnative Vulkan"; Layout.fillWidth: true }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    InkText { text: qsTr("Game folder"); kind: "secondary"; Layout.preferredWidth: 92 }
                     InkText { text: app.dataFolder; font.family: Theme.mono; elide: Text.ElideMiddle; wrapMode: Text.NoWrap; Layout.fillWidth: true }
                 }
-                Row {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: 10
-                    InkButton { text: Qt.platform.os === "windows" ? "Show in Explorer" : "Show in Files"; onClicked: app.revealGameFolder() }
+                    InkButton { text: Qt.platform.os === "windows" ? qsTr("Show in Explorer") : qsTr("Show in Files"); onClicked: app.revealGameFolder() }
                     InkButton { text: qsTr("Show Game Log"); onClicked: app.revealGameLog() }
                     InkButton { text: qsTr("Show Save Location"); onClicked: app.revealSaveLocation() }
                 }
@@ -390,11 +360,6 @@ PageScroll {
                     onClicked: confirmSupportLogs.open()
                 }
                 InkText {
-                    visible: !app.online.signedIn
-                    text: qsTr("Sign in to LinkSol to send logs.")
-                    kind: "caption"
-                }
-                InkText {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     visible: text.length > 0
@@ -404,64 +369,44 @@ PageScroll {
         }
     }
 
-    property string dataMessage: ""
-    GlassCard {
-        visible: app.prepared && !page.showProgress
-        Layout.fillWidth: true
-        ColumnLayout {
-            width: parent.width
-            spacing: 12
-            InkText { text: qsTr("DLC (optional)"); kind: "headline" }
-            InkText { text: qsTr("Install your own Expansion Pass DLC packages, several at once if you like. No recompile needed. The base game works without them. DLC gameplay is untested."); kind: "secondary"; Layout.fillWidth: true }
-            FileRow { title: "prod.keys"; hint: qsTr("Choose your keys if they are not already available"); path: app.sources.prodKeys; onChoose: page.pick("prodKeys") }
-            FileRow { title: "title.keys"; hint: qsTr("Optional; needed for packages that use title keys"); path: app.sources.titleKeys; onChoose: page.pick("titleKeys") }
-            InkButton { text: qsTr("Install DLC…"); enabled: !app.playing && app.setupStep === "idle"; onClicked: dlcDialog.open() }
-        }
-    }
-    FileDialog {
-        id: dlcDialog
-        title: qsTr("Choose DLC packages")
-        fileMode: FileDialog.OpenFiles
-        nameFilters: [qsTr("Switch packages (*.nsp *.dnsp *.xci *.dxci)"), qsTr("All files (*)")]
-        onAccepted: app.installDlcs(selectedFiles.map(function(f) { return f.toString() }))
-    }
+    property bool autoDetectFailed: false
+    property bool folderNeedsSetup: false
+    readonly property string dataMessage: autoDetectFailed ? qsTr("Couldn't auto-detect a prepared folder. Choose it manually.")
+        : folderNeedsSetup ? qsTr("No prepared game there yet: preparing puts it in this folder.") : ""
     property string slot: ""
     function pick(which) { slot = which; fileDialog.open() }
 
     FileDialog {
+        options: FileDialog.DontUseNativeDialog
+        acceptLabel: qsTr("Open")
+        rejectLabel: qsTr("Cancel")
         id: fileDialog
         title: qsTr("Choose a file")
-        nameFilters: page.slot === "base" || page.slot === "update" ? ["Switch packages (*.nsp)", qsTr("All files (*)")]
+        nameFilters: page.slot === "base" || page.slot === "update" || page.slot === "dlc" ? [qsTr("Switch packages (*.nsp *.nsz *.xci)"), qsTr("All files (*)")]
                    : [qsTr("Keys (*.keys)"), qsTr("All files (*)")]
         onAccepted: app.sources.setSlot(page.slot, selectedFile.toString())
     }
     FolderDialog {
-        id: decryptedDialog
-        title: qsTr("Choose the decrypted Raiders folder")
-        onAccepted: page.dataMessage = app.useDecryptedFolder(selectedFolder.toString()) ? "" : qsTr("That folder must contain exefs/main and romfs.")
-    }
-    FileDialog {
-        id: nupDialog
-        title: qsTr("Choose a decrypted Raiders NUP")
-        nameFilters: [qsTr("NX Packages (*.nup *.NUP)")]
-        onAccepted: page.dataMessage = app.useNupFile(selectedFile.toString()) ? "" : qsTr("Choose a readable NUP v1 file. Full validation runs when you prepare the game.")
-    }
-    FolderDialog {
+        options: FolderDialog.DontUseNativeDialog
+        acceptLabel: qsTr("Open")
+        rejectLabel: qsTr("Cancel")
         id: scanDialog
-        title: qsTr("Choose the folder that holds the game and the keys")
+        title: qsTr("Choose the folder that holds the game NSPs and prod.keys")
         onAccepted: app.sources.scan(selectedFolder.toString())
     }
     FolderDialog {
+        options: FolderDialog.DontUseNativeDialog
+        acceptLabel: qsTr("Open")
+        rejectLabel: qsTr("Cancel")
         id: dataDialog
-        title: qsTr("Choose a data folder")
+        title: qsTr("Choose a prepared game folder (or destination data folder)")
         onAccepted: {
             app.useDataFolder(selectedFolder.toString())
-            page.dataMessage = app.prepared ? "" : qsTr("No prepared game there yet: preparing puts it in this folder.")
+            page.autoDetectFailed = false
+            page.folderNeedsSetup = !app.prepared
         }
     }
 
-    // ---- before setting up: play online? Signed in, LinkSol's patches are downloaded first and compiled in with the
-    // game, instead of a second recompile after signing in later
     Popup {
         id: onlineFirst
         anchors.centerIn: Overlay.overlay
@@ -470,7 +415,6 @@ PageScroll {
         padding: 24
         closePolicy: Popup.CloseOnEscape
         onClosed: app.cancelSetup()
-        // opened and closed by the question's state (a binding on visible wouldn't survive Escape)
         Connections {
             target: app
             function onChanged() {
@@ -479,16 +423,12 @@ PageScroll {
                 else if (!asking && onlineFirst.opened) onlineFirst.close()
             }
         }
-        background: Rectangle {
-            radius: 24
-            gradient: Gradient { GradientStop { position: 0; color: Theme.dusk } GradientStop { position: 1; color: Theme.night } }
-            border.color: Theme.glassBorder
-        }
+        background: HudPlate { fill: Theme.panel; cut: 16 }
         contentItem: ColumnLayout {
             spacing: 14
-            InkText { text: qsTr("Play online?"); kind: "title" }
+            InkText { text: qsTr("Play online?"); kind: "ink"; inkSize: 22 }
             InkText {
-                text: qsTr("Online play on LinkSol needs patches compiled into the game. Sign in now and they're downloaded before the recompile, so it only happens once. Without them, adding online later means recompiling again.")
+                text: qsTr("Online play on LinkSol needs patches compiled into the game. Sign in now and they're downloaded before the recompile, so it only happens once.")
                 kind: "secondary"
                 Layout.fillWidth: true
             }

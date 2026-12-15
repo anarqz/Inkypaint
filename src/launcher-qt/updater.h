@@ -3,6 +3,7 @@
 // The update check: asks the project's Forgejo for the latest release when the launcher starts, offers a newer one in a
 // banner, and (where the install can be swapped) downloads it, checks its SHA-256 and swaps it in after the launcher quits
 #pragma once
+#include "uimessage.h"
 #include <QByteArray>
 #include <QList>
 #include <QNetworkAccessManager>
@@ -43,8 +44,8 @@ class Updater : public QObject {
     Q_PROPERTY(QVariantList releaseHistory READ releaseHistory NOTIFY historyChanged)
     Q_PROPERTY(QString historyStatus READ historyStatus NOTIFY historyChanged)
     Q_PROPERTY(QVariantList releaseCommits MEMBER releaseCommits_ NOTIFY detailsChanged)
-    Q_PROPERTY(QString releaseNote MEMBER releaseNote_ NOTIFY detailsChanged)
-    Q_PROPERTY(QString commitStatus MEMBER commitStatus_ NOTIFY detailsChanged)
+    Q_PROPERTY(QString releaseNote READ releaseNote NOTIFY detailsChanged)
+    Q_PROPERTY(QString commitStatus READ commitStatus NOTIFY detailsChanged)
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY changed)
     Q_PROPERTY(QString state READ state NOTIFY changed) // idle, available, downloading, ready, failed
     Q_PROPERTY(QString version READ version NOTIFY changed)
@@ -58,7 +59,10 @@ class Updater : public QObject {
 public:
     explicit Updater(const QString& currentVersion, QObject* parent = nullptr);
     QVariantList releaseHistory() const { return history_; }
-    QString historyStatus() const { return historyStatus_; }
+    QString historyStatus() const { return historyStatus_.text(); }
+    QString releaseNote() const { return releaseNote_.text(); }
+    QString commitStatus() const { return commitStatus_.text(); }
+    void notifyLanguageChanged() { emit changed(); emit historyChanged(); emit detailsChanged(); }
     Q_INVOKABLE void loadHistory();
     Q_INVOKABLE void loadReleaseDetails(const QString& tag);
     bool enabled() const { return enabled_; }
@@ -70,7 +74,7 @@ public:
     bool justUpdated() const { return !updatedVersion_.isEmpty(); }
     QString updatedVersion() const { return updatedVersion_; }
     QString updatedNotes() const { return updatedNotes_; }
-    QString error() const { return error_; }
+    QString error() const { return error_.text(); }
     /// the install can be replaced here: a folder that this account can rename, and a package for this system
     bool canApply() const;
     /// Asks Forgejo about the latest release (silent when the network fails; not at all when the check is off)
@@ -87,18 +91,18 @@ signals:
 private:
     void loadHistoryPage(int page);
     QVariantList history_, releaseCommits_;
-    QString releaseNote_, commitStatus_;
+    UiMessage releaseNote_, commitStatus_, historyStatus_;
     int detailsRequest_ = 0;
     void loadCommits(const QString& tag, const QString& previous, int requestId);
-    QString historyStatus_;
     bool historyLoading_ = false;
-    void fail(const QString& why);
+    void fail(const UiMessage& why);
     void download(const UpdateLogic::Asset& asset, const QString& expected);
     void unpack(const QString& archive);
     void swapAndQuit(const QString& stagedDir);
     QString workDir() const;
     QNetworkAccessManager net_;
-    QString current_, state_ = "idle", error_, updatedVersion_, updatedNotes_;
+    QString current_, state_ = "idle", updatedVersion_, updatedNotes_;
+    UiMessage error_;
     UpdateLogic::Release release_;
     UpdateLogic::Asset sums_;
     double progress_ = 0;

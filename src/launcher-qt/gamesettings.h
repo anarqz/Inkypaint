@@ -5,20 +5,18 @@
 #include <QObject>
 #include <QVariantList>
 
-/// The game's .ini, read and written as settings change, and the settings the launcher shows (the Mac launcher's
-/// SettingsCatalog). The runtime makes the file at the game's first start; until then the launcher writes the keys
-/// it sets into a new one, which the runtime fills in.
+/// Settings catalog for the nxnative Qt launcher (profile, display, controls & keybinds,
+/// dynamic button icon packs, graphics quality, LAN/ZeroTier adapter selection, shaders).
 class GameSettings : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QVariantList groups READ groups NOTIFY changed) // the game's own: Raiders has fewer graphics options
+    Q_PROPERTY(QVariantList groups READ groups NOTIFY changed)
     Q_PROPERTY(bool exists READ exists NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
-    Q_PROPERTY(int revision READ revision NOTIFY changed) // QML bindings that call value() depend on it
-
+    Q_PROPERTY(int revision READ revision NOTIFY changed)
 public:
     explicit GameSettings(QObject* parent = nullptr);
     void setPath(const QString& path);
-    void setGame(const QString& game); // "splatoon3" or "raiders": which catalog entries the page shows
+    void setGame(const QString& game) { Q_UNUSED(game) }
     QVariantList groups() const;
     bool exists() const;
     QString error() const { return error_; }
@@ -26,29 +24,34 @@ public:
 
     Q_INVOKABLE QString value(const QString& key) const;
     Q_INVOKABLE void set(const QString& key, const QString& value);
-    Q_INVOKABLE QString label(const QString& key) const; // the label a choice shows (Play's summary)
-    Q_INVOKABLE QVariantList adapters() const;           // the LAN adapter choices, listed now
-    // a key event's SDL name, as key_<control> holds it (keynames.h)
-    Q_INVOKABLE QString keyName(int key, quint32 nativeScanCode, int modifiers) const;
-    Q_INVOKABLE QString controllerValue(const QString& control) const;
-    Q_INVOKABLE void setControllerMapping(const QString& control, const QString& target);
+    Q_INVOKABLE QString label(const QString& key) const;
+    Q_INVOKABLE QVariantList adapters() const;
+    Q_INVOKABLE QVariantList iconPacks() const;
+    Q_INVOKABLE QVariantList kbmControls() const;
+    Q_INVOKABLE QString kbmBinding(const QString& controlId, bool menuLayer) const;
+    Q_INVOKABLE void setKbmBinding(const QString& controlId, bool menuLayer, const QString& value);
+    Q_INVOKABLE void resetKbmBindings(bool menuLayer);
+    Q_INVOKABLE QString sdlKeyNameForEvent(int key, quint32 nativeScanCode, int modifiers) const;
+    Q_INVOKABLE void applyGraphicsPreset(const QString& name);
     Q_INVOKABLE void reload();
     Q_INVOKABLE void resetAll();
-    Q_INVOKABLE void applyGraphicsPreset(const QString& name);
-    /// A key the catalog doesn't show (the online settings), in section when the file doesn't have it yet
     void setRaw(const QString& key, const QString& value, const QString& section);
     QString raw(const QString& key, bool* found = nullptr) const { return file_.value(key, found); }
+    void notifyLanguageChanged() { ++revision_; emit changed(); }
 
 signals:
     void changed();
 
 private:
-    bool appliesTo(const QString& key) const;
     QVariantMap def(const QString& key) const;
+    void writeIconPackRequest(const QString& request) const;
     void save();
     QString path_;
-    QString game_ = QStringLiteral("splatoon3");
     IniFile file_;
     QString error_;
     int revision_ = 0;
+    bool loaded_ = false;
+    bool lastExists_ = false;
+    qint64 lastMtimeMs_ = 0;
+    qint64 lastSize_ = -1;
 };

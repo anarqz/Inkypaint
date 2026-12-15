@@ -1,3 +1,0 @@
-family f
-hook f() = h
-@version(>= 2.0.0) hook f() = g

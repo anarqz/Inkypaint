@@ -9,39 +9,54 @@ import UniformTypeIdentifiers
 struct FilesView: View {
     @Environment(AppModel.self) private var model
     @State private var folderError: String?
+    @State private var showBuildInputs = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 hero
-                if model.preparer.phase == .idle { OptimizationCard() }
-                if model.preparer.isRunning || model.preparer.phase != .idle {
+                if model.preparer.phase != .idle {
                     PrepareProgress()
-                } else if model.isPrepared {
-                    ReadyCard()
-                } else if model.paths.isRaiders {
-                    raidersSetup
                 } else {
-                    SetupSteps()
+                    if model.isPrepared { ReadyCard() }
+                    if !model.isPrepared || showBuildInputs {
+                        if model.paths.isRaiders { raidersSetup } else { SetupSteps() }
+                    }
                 }
                 if !model.preparer.isRunning {
                     GlassCard {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text(L("Installation folder")).font(.headline)
+                            Text("Installation folder").font(.headline)
                             Text(model.paths.data.abbreviatedPath).font(.callout.monospaced()).textSelection(.enabled)
-                            Text(L("New installations use Application Support so replacing the launcher or source checkout keeps your game."))
+                            Text("New installations use Application Support so replacing the launcher or source checkout keeps your game.")
                                 .font(.caption).foregroundStyle(.secondary)
-                            Button(L("Use an Existing Data Folder…")) {
+                            if model.isPrepared {
+                                Button("Choose Build Inputs…") {
+                                    model.preparer.reset()
+                                    showBuildInputs.toggle()
+                                }
+                                .disabled(model.isPlaying)
+                            }
+                            Button("Use an Existing Data Folder…") {
                                 let panel = NSOpenPanel()
                                 panel.canChooseDirectories = true
                                 panel.canChooseFiles = false
                                 panel.allowsMultipleSelection = false
                                 if panel.runModal() == .OK, let url = panel.url {
                                     model.useDataFolder(url)
-                                    folderError = model.isPrepared ? nil : L("No complete installation for %1 here. Choose the data, recompiled, or title folder.", model.paths.name)
+                                    folderError = model.isPrepared ? nil : "No complete installation for \(model.paths.name) here. Choose the data, recompiled, or title folder."
                                 }
                             }
                             .disabled(model.isPlaying)
+                            Button("Use a Prepared Game App…") {
+                                let panel = NSOpenPanel()
+                                panel.allowedContentTypes = [.applicationBundle]
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    folderError = model.useGameApp(url) ? nil : "Choose a complete nxnative app for this game."
+                                }
+                            }
+                            .disabled(model.isPlaying)
+
                             if let folderError { Text(folderError).foregroundStyle(.orange) }
                         }
                     }
@@ -55,7 +70,7 @@ struct FilesView: View {
             .frame(maxWidth: .infinity)
         }
         .background { SetupBackdrop() }
-        .navigationTitle(L("Game Files"))
+        .navigationTitle("Game Files")
         .sheet(isPresented: Binding(get: { model.setupStep == .askingOnline }, set: { if !$0 { model.cancelSetup() } })) {
             OnlineFirstSheet()
         }
@@ -64,30 +79,30 @@ struct FilesView: View {
     private var raidersSetup: some View {
         GlassCard {
             VStack(alignment: .leading, spacing: 14) {
-                Text(L("Decrypted Raiders files")).font(.headline)
+                Text("Decrypted Raiders files").font(.headline)
                 Text((model.paths.sourcePackage ?? model.paths.work).abbreviatedPath).textSelection(.enabled)
-                Button(L("Choose folder…")) {
+                Button("Choose folder…") {
                     let panel = NSOpenPanel()
                     panel.canChooseDirectories = true
                     panel.canChooseFiles = false
                     panel.allowsMultipleSelection = false
                     if panel.runModal() == .OK, let url = panel.url {
-                        folderError = model.useDecryptedFolder(url) ? nil : L("Choose the folder containing exefs/main and the romfs directory.")
+                        folderError = model.useDecryptedFolder(url) ? nil : "Choose the folder containing exefs/main and the romfs directory."
                     }
                 }
-                Button(L("Choose NUP…")) {
+                Button("Choose NUP…") {
                     let panel = NSOpenPanel()
                     panel.allowedContentTypes = [UTType(filenameExtension: "nup") ?? .data]
                     panel.canChooseDirectories = false
                     panel.allowsMultipleSelection = false
                     if panel.runModal() == .OK, let url = panel.url {
-                        folderError = model.useNupFile(url) ? nil : L("Choose a readable NUP v1 file. Full validation runs during preparation.")
+                        folderError = model.useNupFile(url) ? nil : "Choose a readable NUP v1 file. Full validation runs during preparation."
                     }
                 }
-                Text(L("NUP files are verified and extracted before compiling. Keep space for the extracted game as well as the package."))
+                Text("NUP files are verified and extracted before compiling. Keep space for the extracted game as well as the package.")
                     .font(.callout).foregroundStyle(.secondary)
                 if let folderError { Text(folderError).foregroundStyle(.red) }
-                Button(L("Prepare Splatoon Raiders")) { model.requestPrepare() }
+                Button("Prepare Splatoon Raiders") { model.requestPrepare() }
                     .disabled(!model.paths.isExtracted && model.paths.sourcePackage == nil)
             }
         }
@@ -98,12 +113,12 @@ struct FilesView: View {
             SplatMark(splat: .burst, color: Ink.purple, size: 74, angle: -12)
                 .overlay { Image(systemName: "externaldrive.fill").font(.title2).foregroundStyle(.white) }
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.isPrepared ? L("%1 is ready", model.paths.name) : L("Set up %1", model.paths.name))
+                Text(model.isPrepared ? "\(model.paths.name) is ready" : "Set up \(model.paths.name)")
                     .font(.inkTitle(30))
                 Text(model.isPrepared
-                     ? L("Recompiled for Apple silicon, from your own copy of the game.")
-                     : model.paths.isRaiders ? L("Choose a decrypted folder or NUP package. No decryption keys are needed.")
-                     : L("inkypaint turns your copy of the game into an app for this Mac. You need the game, its 12.0.1 update and your console's keys."))
+                     ? "Recompiled for Apple silicon, from your own copy of the game."
+                     : model.paths.isRaiders ? "Choose a decrypted folder or NUP package. No decryption keys are needed."
+                     : "inkypaint turns your copy of the game into an app for this Mac. You need the game, its 11.3.0 update and your console's keys.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -112,58 +127,6 @@ struct FilesView: View {
     }
 }
 
-/// The recompile's level for the game's code (AppModel.recompileOptimization): a stepped slider from the fastest
-/// recompile to the fastest game.
-private struct OptimizationCard: View {
-    @Environment(AppModel.self) private var model
-    private static let words = [LN("O0: the fastest recompile, the slowest game"),
-                                LN("O1: a quick recompile with some optimization"),
-                                LN("O2: a balanced recompile and game"), LN("O3: the fastest game, the slowest recompile")]
-
-    var body: some View {
-        GlassCard {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(L("Recompile optimization")).font(.headline)
-                Text(L("How hard the recompiler works on the game's code. A higher level takes longer to recompile and makes the game faster. The level applies when the game is recompiled next."))
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 12) {
-                    Text(L("Faster recompile")).font(.caption).foregroundStyle(.secondary)
-                    Slider(value: Binding(get: { Double(model.recompileOptimization) },
-                                          set: { model.setRecompileOptimization(Int($0.rounded())) }),
-                           in: 0...3, step: 1)
-                        .disabled(model.recompileProfileTiers)
-                        .opacity(model.recompileProfileTiers ? 0.4 : 1)
-                        .accessibilityLabel(L("Recompile optimization"))
-                    Text(L("Faster game")).font(.caption).foregroundStyle(.secondary)
-                }
-                HStack(spacing: 0) { // the track's labels, each under its step
-                    ForEach(0..<4, id: \.self) { level in
-                        Text("O\(level)").font(.caption2).foregroundStyle(.secondary)
-                        if level < 3 { Spacer() }
-                    }
-                }
-                Text(L(Self.words[model.recompileOptimization])).font(.callout)
-                Toggle(isOn: Binding(get: { model.recompileProfileTiers },
-                                     set: { model.setRecompileProfileTiers($0) })) {
-                    Text(L("Profile-guided AOT tiers"))
-                    Text(L("At O2 with a layout profile, compiles the functions the profile ranks first at O2 and the rest at O1, so the recompile ends sooner."))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .toggleStyle(.switch)
-                Toggle(isOn: Binding(get: { model.recompileBranchProfiles },
-                                     set: { model.setRecompileBranchProfiles($0) })) {
-                    Text(L("Measured branch profiles"))
-                    Text(L("Uses the branch counts that match this build, so LLVM favors the paths the game takes. Off compiles without the weights."))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .toggleStyle(.switch)
-            }
-        }
-    }
-}
-
-/// A quieter backdrop than Play's: two splats in the corners, under everything.
 private struct SetupBackdrop: View {
     var body: some View {
         GeometryReader { geo in
@@ -202,45 +165,49 @@ private struct SetupSteps: View {
         VStack(alignment: .leading, spacing: 14) {
             GlassCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    stepTitle(1, L("The game"), done: model.sources.base != nil && model.sources.update != nil)
-                    FileRow(title: "Splatoon 3", hint: L("The base game's NSP (%1)", "0100C2500FC20000"), url: model.sources.base) {
+                    stepTitle(1, "The game", done: model.sources.base != nil && model.sources.update != nil)
+                    FileRow(title: "Splatoon 3", hint: "The base game's NSP (0100C2500FC20000)", url: model.sources.base) {
                         ask(.file(.base))
                     }
-                    FileRow(title: L("Update %1", "12.0.1"), hint: L("The update's NSP (%1)", "0100C2500FC20800, v2883584"),
+                    FileRow(title: "Update 11.3.0", hint: "The update's NSP (0100C2500FC20800, v2752512)",
                             url: model.sources.update) { ask(.file(.update)) }
                 }
             }
             GlassCard {
                 VStack(alignment: .leading, spacing: 14) {
-                    stepTitle(2, L("Your keys"), done: model.sources.prodKeys != nil)
-                    FileRow(title: "prod.keys", hint: L("Dumped from your console"), url: model.sources.prodKeys) {
+                    stepTitle(2, "Your keys", done: model.sources.prodKeys != nil)
+                    FileRow(title: "prod.keys", hint: "Dumped from your console", url: model.sources.prodKeys) {
                         ask(.file(.prodKeys))
                     }
-                    FileRow(title: "title.keys", hint: L("Optional"), url: model.sources.titleKeys) {
+                    FileRow(title: "title.keys", hint: "Optional", url: model.sources.titleKeys) {
                         ask(.file(.titleKeys))
                     }
                 }
             }
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    stepTitle(3, L("Where it goes"), done: true)
+                    stepTitle(3, "Where it goes", done: true)
                     HStack {
                         Image(systemName: "folder.fill").foregroundStyle(Ink.purple)
                         Text(model.paths.data.abbreviatedPath).font(.callout.monospaced()).lineLimit(1)
                             .truncationMode(.middle)
                         Spacer()
-                        Button(L("Change…")) { ask(.dataFolder) }
+                        Button("Change…") { ask(.dataFolder) }
                             .buttonStyle(.glass)
                     }
                     Text(spaceLine).font(.caption).foregroundStyle(.secondary)
                 }
             }
 
+            if let folder = model.paths.sourceFolder {
+                Text("Decrypted dump: \(folder.abbreviatedPath)").font(.callout).textSelection(.enabled)
+            }
+
             HStack(spacing: 12) {
                 Button {
                     model.requestPrepare()
                 } label: {
-                    Label(L("Prepare Splatoon 3"), systemImage: "wand.and.stars")
+                    Label("Prepare Splatoon 3", systemImage: "wand.and.stars")
                         .font(.title3.weight(.bold))
                         .padding(.horizontal, 10).padding(.vertical, 4)
                 }
@@ -249,7 +216,13 @@ private struct SetupSteps: View {
                 .controlSize(.extraLarge)
                 .disabled((!model.sources.isComplete && !model.paths.isExtracted) || model.setupStep != .idle)
 
-                Button(L("Find in a Folder…")) { ask(.scanFolder) }
+                Button("Use Decrypted Dump…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    if panel.runModal() == .OK, let url = panel.url { _ = model.useDecryptedFolder(url) }
+                }
+                Button("Find in a Folder…") { ask(.scanFolder) }
                     .buttonStyle(.glass)
                     .controlSize(.large)
                 Spacer()
@@ -257,19 +230,19 @@ private struct SetupSteps: View {
             if model.setupStep == .downloadingPatches {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(L("Downloading LinkSol's patches, so the game is prepared with them…")).font(.callout)
+                    Text("Downloading LinkSol's patches, so the game is prepared with them…").font(.callout)
                 }
             }
-            Text(L("About 30 minutes on an M2, and 13 GB of disk. The Mac stays usable meanwhile."))
+            Text("About 30 minutes on an M2, and 13 GB of disk. The Mac stays usable meanwhile.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             Divider().padding(.vertical, 6)
             VStack(alignment: .leading, spacing: 6) {
-                Text(L("Prepared the game with inkypaint.sh already?")).font(.headline)
-                Text(L("Choose its data folder (local/data in your inkypaint checkout) to play it from here."))
+                Text("Prepared the game with inkypaint.sh already?").font(.headline)
+                Text("Choose its data folder (local/data in your inkypaint checkout) to play it from here.")
                     .font(.callout).foregroundStyle(.secondary)
-                Button(L("Use an Existing Data Folder…")) { ask(.dataFolder) }
+                Button("Use an Existing Data Folder…") { ask(.dataFolder) }
                     .buttonStyle(.glass)
                 if let dataMessage { Text(dataMessage).font(.callout).foregroundStyle(.orange) }
             }
@@ -292,7 +265,7 @@ private struct SetupSteps: View {
             case .scanFolder: model.sources.scan(folder: url)
             case .dataFolder:
                 model.useDataFolder(url)
-                dataMessage = model.isPrepared ? nil : L("No prepared game there yet: preparing puts it in this folder.")
+                dataMessage = model.isPrepared ? nil : "No prepared game there yet: preparing puts it in this folder."
             }
         }
     }
@@ -304,9 +277,9 @@ private struct SetupSteps: View {
 
     private var spaceLine: String {
         let free = (model.paths.data.freeSpace ?? GamePaths.appSupport.deletingLastPathComponent().freeSpace)
-        guard let free else { return L("Needs about 13 GB.") }
+        guard let free else { return "Needs about 13 GB." }
         let fmt = ByteCountFormatter.string(fromByteCount: free, countStyle: .file)
-        return L("Needs about 13 GB, %1 free.", fmt)
+        return "Needs about 13 GB, \(fmt) free."
     }
 
     private func stepTitle(_ n: Int, _ title: String, done: Bool) -> some View {
@@ -338,7 +311,7 @@ private struct FileRow: View {
                     .truncationMode(.middle)
             }
             Spacer()
-            Button(url == nil ? L("Choose…") : L("Change…"), action: choose)
+            Button(url == nil ? "Choose…" : "Change…", action: choose)
                 .buttonStyle(.glass)
         }
     }
@@ -376,7 +349,7 @@ private struct PrepareProgress: View {
                             ProgressView().controlSize(.small).tint(Ink.lime)
                         }
                         if let started = p.started {
-                            Text(L("Started %1. You can leave this running.", started.formatted(date: .omitted, time: .shortened)))
+                            Text("Started \(started.formatted(date: .omitted, time: .shortened)). You can leave this running.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -385,26 +358,26 @@ private struct PrepareProgress: View {
                     }
                     HStack {
                         if p.isRunning {
-                            Button(L("Stop"), role: .cancel) { p.cancel() }.buttonStyle(.glass)
+                            Button("Stop", role: .cancel) { p.cancel() }.buttonStyle(.glass)
                         } else if p.phase == .done {
                             Button {
                                 p.reset()
                                 model.refresh()
                                 model.pane = .play
                             } label: {
-                                Label(L("Play Splatoon 3"), systemImage: "play.fill").font(.headline).foregroundStyle(.black)
+                                Label("Play Splatoon 3", systemImage: "play.fill").font(.headline).foregroundStyle(.black)
                             }
                             .buttonStyle(.glassProminent)
                             .tint(Ink.lime)
                             .controlSize(.large)
                         } else {
-                            Button(L("Try Again")) {
+                            Button("Try Again") {
                                 if p.installingDlc { p.retryDlc() } else { model.prepare() }
                             }.buttonStyle(.glassProminent).tint(Ink.purple)
-                            Button(L("Back")) { p.reset() }.buttonStyle(.glass)
+                            Button("Back") { p.reset() }.buttonStyle(.glass)
                         }
                         Spacer()
-                        Toggle(L("Details"), isOn: $showLog).toggleStyle(.button).buttonStyle(.glass)
+                        Toggle("Details", isOn: $showLog).toggleStyle(.button).buttonStyle(.glass)
                     }
                 }
             }
@@ -422,12 +395,12 @@ private struct PrepareProgress: View {
 
     private var title: String {
         switch model.preparer.phase {
-        case .idle: L("Getting ready")
-        case .extracting: L("Extracting the game")
-        case .recompiling: L("Recompiling for Apple silicon")
-        case .installingDlc: L("Installing optional DLC")
-        case .done: L("All done")
-        case .failed: L("Preparing stopped")
+        case .idle: "Getting ready"
+        case .extracting: "Extracting the game"
+        case .recompiling: "Recompiling for Apple silicon"
+        case .installingDlc: "Installing optional DLC"
+        case .done: "All done"
+        case .failed: "Preparing stopped"
         }
     }
 }
@@ -441,20 +414,20 @@ private struct OptionalDlcCard: View {
     var body: some View {
         GlassCard {
             VStack(alignment: .leading, spacing: 12) {
-                Text(L("DLC (optional)")).font(.headline)
-                Text(L("Install your own Expansion Pass DLC packages, one at a time. No recompile needed. The base game works without them. DLC gameplay is untested."))
+                Text("DLC (optional)").font(.headline)
+                Text("Add your own Expansion Pass packages to an NSP installation and rebuild the game app.")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {
-                    Button(L("Choose prod.keys…")) { slot = "prodKeys"; choosing = true }
-                    Text(model.sources.prodKeys?.lastPathComponent ?? L("Use existing keys"))
+                    Button("Choose prod.keys…") { slot = "prodKeys"; choosing = true }
+                    Text(model.sources.prodKeys?.lastPathComponent ?? "Use existing keys")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button(L("Choose title.keys…")) { slot = "titleKeys"; choosing = true }
-                    Text(model.sources.titleKeys?.lastPathComponent ?? L("Optional"))
+                    Button("Choose title.keys…") { slot = "titleKeys"; choosing = true }
+                    Text(model.sources.titleKeys?.lastPathComponent ?? "Optional")
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Button(L("Install DLC…")) { slot = "dlc"; choosing = true }
+                Button("Install DLC…") { slot = "dlc"; choosing = true }
                     .buttonStyle(.glassProminent).tint(Ink.purple)
                     .disabled(model.isPlaying || model.setupStep != .idle)
                 if !message.isEmpty { Text(message).foregroundStyle(.orange) }
@@ -510,57 +483,57 @@ private struct ReadyCard: View {
         VStack(alignment: .leading, spacing: 14) {
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(L("Recompile")).font(.headline)
-                    Text(L("After an update of inkypaint that changes how games are translated, recompile the game from its extraction. Compilation time depends on the game and your computer."))
+                    Text("Recompile").font(.headline)
+                    Text("After an update of inkypaint that changes how games are translated, recompile the game from its extraction. Compilation time depends on the game and your computer.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button(L("Recompile…")) { confirmRecompile = true }.buttonStyle(.glass)
-                            .disabled(!model.paths.isExtracted || model.setupStep != .idle)
+                        Button("Recompile…") { confirmRecompile = true }.buttonStyle(.glass)
+                            .disabled(model.setupStep != .idle)
                         if model.setupStep == .downloadingPatches {
                             ProgressView().controlSize(.small)
-                            Text(L("Downloading LinkSol's patches…")).font(.callout).foregroundStyle(.secondary)
+                            Text("Downloading LinkSol's patches…").font(.callout).foregroundStyle(.secondary)
                         }
-                        Button(L("Use Another Data Folder…")) { choosingData = true }.buttonStyle(.glass)
+                        Button("Use Another Data Folder…") { choosingData = true }.buttonStyle(.glass)
                     }
                 }
             }
             GlassCard(tint: Ink.lime) {
                 VStack(alignment: .leading, spacing: 12) {
-                    LabeledContent(L("Game"), value: "\(model.paths.name) \(model.paths.version)")
-                    LabeledContent(L("Data folder")) {
+                    LabeledContent("Game", value: "\(model.paths.name) \(model.paths.version)")
+                    LabeledContent("Data folder") {
                         Text(model.paths.data.abbreviatedPath).font(.callout.monospaced()).lineLimit(1)
                             .truncationMode(.middle)
                     }
                     HStack {
-                        Button(L("Show in Finder")) { model.paths.gameDir.revealInFinder() }.buttonStyle(.glass)
-                        Button(L("Show Game Log")) { model.paths.gameLog.revealInFinder() }.buttonStyle(.glass)
+                        Button("Show in Finder") { model.paths.gameDir.revealInFinder() }.buttonStyle(.glass)
+                        Button("Show Game Log") { model.paths.gameLog.revealInFinder() }.buttonStyle(.glass)
                         Spacer()
                     }
-                    Button(L("Show Save Location")) {
+                    Button("Show Save Location") {
                         saveLocationError = nil
                         let layout = IniFile.load(model.paths.settings).value("save_layout") ?? "global"
                         for folder in model.paths.saveDirectories(layout: layout) {
                             var isDirectory: ObjCBool = false
                             guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory),
                                   isDirectory.boolValue else {
-                                saveLocationError = L("No save folder yet. The game will store saves at %1.", folder.abbreviatedPath)
+                                saveLocationError = "No save folder yet. The game will store saves at \(folder.abbreviatedPath)."
                                 break
                             }
                             if !NSWorkspace.shared.open(folder) {
-                                saveLocationError = L("Couldn't open %1 in Finder.", folder.abbreviatedPath)
+                                saveLocationError = "Couldn't open \(folder.abbreviatedPath) in Finder."
                                 break
                             }
                         }
                     }
                     .buttonStyle(.glass)
-                    .help(L("Open existing saves in Finder, including saves kept in the older per-game layout."))
+                    .help("Open existing saves in Finder, including saves kept in the older per-game layout.")
                     if let saveLocationError {
                         Text(saveLocationError).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
                     }
-                    Button(L("Send Logs to LinkSol Support…")) { confirmSupportLogs = true }
+                    Button("Send Logs to LinkSol Support…") { confirmSupportLogs = true }
                         .disabled(!model.online.isSignedIn || model.isPlaying || sendingSupportLogs)
-                        .confirmationDialog(L("Send logs to LinkSol support?"), isPresented: $confirmSupportLogs) {
-                            Button(L("Send Logs")) {
+                        .confirmationDialog("Send logs to LinkSol support?", isPresented: $confirmSupportLogs) {
+                            Button("Send Logs") {
                                 sendingSupportLogs = true
                                 Task {
                                     supportLogResult = await model.uploadSupportLogs()
@@ -568,9 +541,9 @@ private struct ReadyCard: View {
                                 }
                             }
                         } message: {
-                            Text(L("Send the selected game's latest diagnostic logs with your LinkSol username. Logs may include local paths and system information."))
+                            Text("Send the selected game's latest diagnostic logs with your LinkSol username. Logs may include local paths and system information.")
                         }
-                    if !model.online.isSignedIn { Text(L("Sign in to LinkSol to send logs.")).font(.caption) }
+                    if !model.online.isSignedIn { Text("Sign in to LinkSol to send logs.").font(.caption) }
                     if !supportLogResult.isEmpty { Text(supportLogResult).font(.caption) }
                 }
             }
@@ -579,8 +552,8 @@ private struct ReadyCard: View {
             if case .success(let url) = result { model.useDataFolder(url) }
         }
         .confirmationDialog(RecompileQuestion.title(model.paths.name), isPresented: $confirmRecompile) {
-            Button(L("Recompile")) { model.requestPrepare() }
-            Button(L("Cancel"), role: .cancel) {}
+            Button("Recompile") { model.requestPrepare() }
+            Button("Cancel", role: .cancel) {}
         } message: {
             Text(RecompileQuestion.message(prepared: model.isPrepared))
         }
@@ -594,8 +567,9 @@ private struct OnlineFirstSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(L("Play online?")).font(.title2.weight(.bold))
-            Text(L("Online play goes through LinkSol, which patches the game. Sign in now and the patches go into this preparation. Signing in later means preparing the game a second time."))
+            Text("Play online?").font(.title2.weight(.bold))
+            Text("Online play goes through LinkSol, which patches the game. Sign in now and the patches go into this "
+                 + "preparation. Signing in later means preparing the game a second time.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             SignInCard()
@@ -603,10 +577,10 @@ private struct OnlineFirstSheet: View {
                 Text(error).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Button(L("Cancel"), role: .cancel) { model.cancelSetup() }
+                Button("Cancel", role: .cancel) { model.cancelSetup() }
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(L("Set Up Without Online")) { model.prepareOffline() }
+                Button("Set Up Without Online") { model.prepareOffline() }
                     .buttonStyle(.glass)
             }
         }

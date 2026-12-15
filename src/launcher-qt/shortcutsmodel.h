@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "appmodel.h"
+#include "uimessage.h"
 #include <QObject>
 #include <QVariantList>
 
@@ -11,7 +12,7 @@ class ShortcutsModel : public QObject {
     Q_PROPERTY(QVariantList accounts READ accounts NOTIFY changed)
 public:
     explicit ShortcutsModel(AppModel* app);
-    QString status() const { return status_; }
+    QString status() const { return status_.text(); }
     bool busy() const { return busy_; }
     QVariantList accounts() const;
     Q_INVOKABLE void refreshAccounts() { emit changed(); }
@@ -22,7 +23,7 @@ private:
     QString artwork();
     void exportSteam(const QString& account);
     AppModel* app_;
-    QString status_;
+    UiMessage status_;
     bool busy_ = false;
 signals:
     void changed();

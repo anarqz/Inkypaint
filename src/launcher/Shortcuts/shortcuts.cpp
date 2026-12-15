@@ -225,7 +225,7 @@ int inky_desktop_shortcut(const char* executable, const char* name, const char* 
         fs::create_directories(dest / "Contents/MacOS");
         write(dest / "Contents/MacOS/play", "#!/bin/sh\nexec " + shell(executable) + " --launch-game " + shell(title) + " --data-dir " + shell(data) + "\n");
         fs::permissions(dest / "Contents/MacOS/play", fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec);
-        write(dest / "Contents/Info.plist", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>play</string><key>CFBundleName</key><string>" + xml(name) + "</string><key>CFBundleIdentifier</key><string>net.linksol.inkypaint.shortcut." + title + "</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>");
+        write(dest / "Contents/Info.plist", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>play</string><key>CFBundleName</key><string>" + xml(name) + "</string><key>CFBundleIdentifier</key><string>net.grid0.inkypaint.shortcut." + title + "</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>");
 #else
         auto desktopQuote = [](const std::string& s) {
             std::string out = "\"";

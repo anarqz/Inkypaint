@@ -2,21 +2,22 @@
 // Copyright 2026 the inkypaint contributors
 import QtQuick
 
-// A numbered step in ink: a small splat with the number on it, a check once it is done
-Item {
+HudPlate {
+    id: badge
     property int number: 1
     property color color: Theme.purple
     property bool done: false
-    width: 40
-    height: 40
-    SplatMark { splat: "drip"; color: parent.done ? Theme.lime : parent.color; size: 40; angle: parent.number * 37 }
+    implicitWidth: 34
+    implicitHeight: 30
+    cut: 7
+    fill: done ? Theme.lime : Theme.night
+    edge: done ? Theme.lime : color
     Text {
         anchors.centerIn: parent
-        text: parent.done ? "✓" : parent.number
-        color: parent.done ? "#111" : "white"
-        font.family: Theme.family
-        font.pixelSize: 17
-        font.weight: Font.Black
-        font.italic: !parent.done
+        text: badge.done ? "✓" : badge.number
+        color: badge.done ? Theme.night : Theme.text
+        font.family: badge.done ? Theme.family : Theme.displayFamily
+        font.pixelSize: 16
+        font.weight: Font.Bold
     }
 }

@@ -1,0 +1,5 @@
+key PLUS key-PLUS.astc
+key X key-X.astc
+widget 100 90 widget-100x90.astc
+label X Tab
+label PLUS +

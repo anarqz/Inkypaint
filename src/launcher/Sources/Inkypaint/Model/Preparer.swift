@@ -3,7 +3,7 @@
 import Foundation
 import Observation
 
-/// The files a preparation starts from: the base game's and its 12.0.1 update's NSPs, and the console's keys.
+/// The files a preparation starts from: the base game's and its 11.3.0 update's NSPs, and the console's keys.
 struct GameSources: Equatable {
     var base: URL?
     var update: URL?
@@ -40,8 +40,7 @@ struct GameSources: Equatable {
     }
 }
 
-/// Extracts the game with its update and recompiles it, by running the app's runtime as `inkypaint.sh prepare`
-/// does, and follows its progress from what it prints.
+/// Runs nxnative's Mac app packer and publishes its build progress.
 @Observable
 @MainActor
 final class Preparer {
@@ -49,263 +48,190 @@ final class Preparer {
         case idle, extracting, recompiling, installingDlc, done
         case failed(String)
     }
-
     private(set) var phase: Phase = .idle
-    private(set) var extractFraction = 0.0
-    private(set) var compileFraction = 0.0
-    private var functionProgress = false
     private(set) var detail = ""
     private(set) var log: [String] = []
     private(set) var started: Date?
+    private(set) var installingDlc = false
+    private(set) var extractFraction = 0.0
+    private(set) var compileFraction = 0.0
     private var process: Process?
     private var cancelled = false
-    private(set) var installingDlc = false
-    private var dlcArgs: [String] = []
-    private var dlcPaths: GamePaths?
-
+    private var retry: (URL, GameSources, GamePaths)?
     var isRunning: Bool { phase == .extracting || phase == .recompiling || phase == .installingDlc }
-    /// The whole job: extraction is the first quarter, the recompile the rest (on an M2 it takes about 30 minutes).
-    var fraction: Double {
-        switch phase {
-        case .extracting: return extractFraction
-        case .recompiling: return compileFraction
-        case .done: return 1
-        default: return 0
-        }
-    }
+    var fraction: Double { phase == .extracting ? extractFraction : compileFraction }
     var percent: String? {
         guard isRunning, fraction > 0, fraction < 1 else { return nil }
-        return (floor(fraction * 10000) / 10000).formatted(.percent.precision(.fractionLength(2)))
+        return fraction.formatted(.percent.precision(.fractionLength(1)))
     }
 
-    /// Parallel compiles. The recompiler holds its compiles to a memory budget (half of the memory less 1 GB), so the
-    /// count only bounds how many small compiles run at once: four on an 8 GB Mac, else one for each 768 MB past
-    /// 2 GB, up to one for each core.
-    static var jobs: Int {
-        let gb = Int(ProcessInfo.processInfo.physicalMemory >> 30)
-        let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
-        if gb <= 8 { return min(4, cores) }
-        return max(2, min(cores, (gb - 2) * 1024 / 768))
-    }
-
-    func start(sources: GameSources, paths: GamePaths, recompileOnly: Bool = false, optimization: Int = 3,
-               profileTiers: Bool = false, branchProfiles: Bool = true) {
-        guard !isRunning else { return }
-        guard let runtime = Bundled.runtime else {
-            phase = .failed(L("This copy of inkypaint doesn't contain the runtime. Build the app with ./inkypaint.sh launcher."))
-            return
-        }
-        cancelled = false
-        installingDlc = false
-        log = []
-        started = Date()
-        extractFraction = 0
-        compileFraction = 0
-        functionProgress = false
-        Task { await run(runtime: runtime, sources: sources, paths: paths, recompileOnly: recompileOnly,
-                         optimization: min(3, max(0, optimization))) }
+    func start(sources: GameSources, paths: GamePaths) {
+        build(sources: sources, paths: paths, dlc: nil)
     }
 
     func cancel() {
         cancelled = true
-        process?.terminate()
+        if process?.isRunning == true { process?.terminate() }
     }
-
-    func reset() {
-        if !isRunning { phase = .idle; installingDlc = false }
-    }
+    func reset() { if !isRunning { phase = .idle; installingDlc = false } }
 
     func installDlc(_ file: URL, sources: GameSources, paths: GamePaths) {
-        guard !isRunning else { return }
-        installingDlc = true
-        dlcArgs = []
-        guard paths.isPrepared, Bundled.runtime != nil else {
-            phase = .failed(L("Prepare the base game and install the runtime first."))
-            return
-        }
-        dlcPaths = paths
-        dlcArgs = ["--data", paths.data.path, "--install-dlc", file.path, "--outdir", paths.recompiled.path]
-        if let keys = sources.prodKeys { dlcArgs += ["--keys", keys.path] }
-        if let keys = sources.titleKeys { dlcArgs += ["--title-keys", keys.path] }
+        retry = (file, sources, paths)
         retryDlc()
     }
-
     func retryDlc() {
-        guard !isRunning, !dlcArgs.isEmpty, let paths = dlcPaths, let runtime = Bundled.runtime else { return }
+        guard let (file, sources, paths) = retry else { return }
+        build(sources: sources, paths: paths, dlc: file)
+    }
+
+    private func build(sources: GameSources, paths: GamePaths, dlc: URL?) {
+        guard !isRunning else { return }
+        guard let root = Bundled.source, FileManager.default.isExecutableFile(atPath: Bundled.python.path) else {
+            phase = .failed("Set the nxnative source folder and Python when packaging this launcher.")
+            return
+        }
+        installingDlc = dlc != nil
         cancelled = false
+        phase = installingDlc ? .installingDlc : .extracting
         log = []
-        started = Date()
+        detail = "Preparing nxnative inputs"
         extractFraction = 0
         compileFraction = 0
-        functionProgress = false
-        phase = .installingDlc
-        detail = L("Installing optional DLC; the base game is kept")
-        let args = dlcArgs
+        started = Date()
         Task {
             do {
-                try await execute(runtime, args)
-                extractFraction = 1
-                compileFraction = 1
-                phase = paths.isPrepared ? .done : .failed(L("The base game is no longer available."))
-                detail = L("DLC installed")
+                let args = try self.arguments(root: root, sources: sources, paths: paths, dlc: dlc)
+                try await execute(args, root: root)
+                guard !cancelled else { throw CancellationError() }
+                guard (try GamePaths.titleInApp(paths.managedApp)) == paths.titleID else {
+                    throw Grid0Error.refused("The build did not produce a complete game app.")
+                }
+                detail = "Build complete"
+                phase = .done
             } catch {
-                phase = .failed(cancelled ? L("DLC installation stopped.") : error.localizedDescription)
+                phase = .failed(cancelled ? "Preparation stopped." : error.localizedDescription)
             }
             process = nil
         }
     }
 
-    private func run(runtime: URL, sources: GameSources, paths original: GamePaths, recompileOnly: Bool,
-                     optimization: Int) async {
-        var paths = original
-        if recompileOnly && !paths.isExtracted && paths.isPrepared {
-            paths.sourceFolder = paths.gameDir.appendingPathComponent("\(paths.titleID)_data", isDirectory: true)
-        }
-        let data = paths.data.path
-        do {
-            try FileManager.default.createDirectory(at: paths.data, withIntermediateDirectories: true)
-            if paths.isExtracted {
-                append("Already extracted: \(paths.work.abbreviatedPath)")
-                extractFraction = 1
-            } else {
-                if recompileOnly {
-                    phase = .failed(L("The extracted game is missing. Set up the game again from the Files page."))
-                    return
-                }
-                phase = .extracting
-                detail = L("Reading the game")
-                var args: [String]
-                if paths.isRaiders {
-                    guard let package = paths.sourcePackage else {
-                        phase = .failed(L("Choose a decrypted Raiders folder or NUP file first."))
-                        return
+    private func arguments(root: URL, sources: GameSources, paths: GamePaths, dlc: URL?) throws -> [String] {
+        let fm = FileManager.default
+        try fm.createDirectory(at: paths.gameDir, withIntermediateDirectories: true)
+        let input: URL
+        var keys: URL?
+        if let package = paths.sourcePackage, dlc == nil { input = package }
+        else if !sources.isComplete && dlc == nil && paths.isExtracted { input = paths.work }
+        else {
+            let directory = paths.buildWork.appendingPathComponent("inputs", isDirectory: true)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            func select(_ source: URL?, _ name: String) throws {
+                let target = directory.appendingPathComponent(name)
+                if let source {
+                    guard fm.isReadableFile(atPath: source.path) else { throw Grid0Error.refused("Cannot read \(name).") }
+                    if (try? fm.destinationOfSymbolicLink(atPath: target.path)) == source.path { return }
+                    let pending = directory.appendingPathComponent(UUID().uuidString)
+                    try fm.createSymbolicLink(at: pending, withDestinationURL: source)
+                    defer { try? fm.removeItem(at: pending) }
+                    if rename(pending.path, target.path) != 0 {
+                        throw Grid0Error.refused("Could not stage \(name).")
                     }
-                    args = ["--data", data, "-x", package.path]
-                } else {
-                    guard let base = sources.base, let update = sources.update, let keys = sources.prodKeys else {
-                        phase = .failed(L("Choose the game, its update and your prod.keys first."))
-                        return
-                    }
-                    args = ["--data", data, "-x", base.path, "--update", update.path, "--keys", keys.path]
-                    if let titleKeys = sources.titleKeys { args += ["--title-keys", titleKeys.path] }
                 }
-                args += ["--out", paths.work.path]
-                try await execute(runtime, args)
+                guard fm.isReadableFile(atPath: target.path) else {
+                    throw Grid0Error.refused("Choose the base NSP, the update NSP and prod.keys, or a decrypted dump.")
+                }
             }
-            phase = .recompiling
-            detail = L("Translating the game for Apple silicon")
-            let target = paths.gameDir.resolvingSymlinksInPath()
-            // not only a prepared game's: a stopped recompile deleted the old code, and the game is made there again
-            let outdir = target.lastPathComponent == paths.titleID ? target.deletingLastPathComponent() : paths.recompiled
-            // -O <optimization>: LLVM's level for the game's code, which the player picks on the Files page. The
-            // runtime's own JIT keeps its level from the game's ini (optimization_level, 2 by default), which only an
-            // AOT pack built from the game's JIT cache needs to match. A game that is made already keeps its code
-            // until it is prepared again: the level is part of what the module records
-            var args = ["--data", data, "-r", paths.work.path, "--outdir", outdir.path,
-                        "--runtime", runtime.path, "--jobs", String(Self.jobs), "-O", String(optimization)]
-            // the functions a measured layout profile ranks first at O2 and the rest at O1, which ends the recompile sooner
-            if profileTiers { args.append("--aot_profile_tiers=1") }
-            // the branch counts that match this build, unless the player turns the weights off
-            if !branchProfiles { args.append("--ir_branch_profile=off") }
-            try await execute(runtime, args, expectedTitle: paths.titleID)
-            compileFraction = 1
-            phase = paths.isPrepared ? .done : .failed(L("The recompile ended without making the game. See the details."))
-            if phase == .done { detail = L("Done") }
-        } catch {
-            phase = .failed(cancelled ? L("Stopped. Preparing again picks up where it stopped.") : error.localizedDescription)
+            try select(sources.base, "base.nsp")
+            try select(sources.update, "update.nsp")
+            try select(sources.prodKeys, "prod.keys")
+            if let titleKeys = sources.titleKeys { try select(titleKeys, "title.keys") }
+            if let dlc { try select(dlc, "dlc-\(dlc.lastPathComponent)") }
+            input = directory
+            keys = directory.appendingPathComponent("prod.keys")
         }
-        process = nil
+        var args = [root.appendingPathComponent("scripts/build_ipa_from_nsp.py").path, input.path,
+                    "--title-id", paths.titleID, "--platform", "mac-app", "--progress", "json",
+                    "--app-name", paths.name, "--bundle-id",
+                    paths.isRaiders ? "net.grid0.inkypaint.nxnative.raiders" : "net.grid0.inkypaint.nxnative",
+                    "--out", paths.managedApp.path, "--work-dir", paths.buildWork.path]
+        if let keys {
+            args += ["-k", keys.path]
+            if !paths.isRaiders { args += ["--package", "v2752512"] }
+        }
+        let mods = Grid0Patches.modsFolder(paths)
+        if !paths.isRaiders && Grid0Patches.installed(paths) { args += ["--grid0-mods", mods.path] }
+        if ProcessInfo.processInfo.environment["INKYPAINT_NXNATIVE_SEEN"] == "1" {
+            let settings = paths.buildWork.appendingPathComponent("preview.env")
+            try fm.createDirectory(at: paths.buildWork, withIntermediateDirectories: true)
+            try "DM_PSO_PREBUILD=0\nDM_NVN_PREFETCH=0\n".write(to: settings, atomically: true, encoding: .utf8)
+            args += ["--seen-shaders", "--gpu", "none", "--no-prebake", "--env-file", settings.path]
+        }
+        return args
     }
 
-    struct Failure: LocalizedError {
-        let status: Int32
-        let last: String
-        var errorDescription: String? {
-            last.isEmpty ? L("The runtime stopped with status %1.", status) : last
-        }
-    }
-
-    /// Runs the runtime with args, reading its output as it comes; throws when it fails.
-    private func execute(_ runtime: URL, _ args: [String], expectedTitle: String? = nil) async throws {
+    private func execute(_ args: [String], root: URL) async throws {
         let p = Process()
-        p.executableURL = runtime
+        p.executableURL = Bundled.python
         p.arguments = args
-        p.environment = Bundled.environment(extra: expectedTitle.map { ["INKYPAINT_EXPECT_TITLE": $0] } ?? [:])
+        p.currentDirectoryURL = root
+        p.environment = Bundled.environment()
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
         process = p
-        append("$ scarletnx " + args.joined(separator: " "))
-
-        let status: Int32 = try await withCheckedThrowingContinuation { cont in
-            pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let chunk = handle.availableData
-                guard !chunk.isEmpty, let text = String(data: chunk, encoding: .utf8) else { return }
-                Task { @MainActor in self?.consume(text) }
+        let reader = pipe.fileHandleForReading
+        let output = Task.detached { [weak self] in
+            var pending = Data()
+            while true {
+                let chunk = reader.availableData
+                if chunk.isEmpty { break }
+                pending.append(chunk)
+                while let end = pending.firstIndex(of: 10) {
+                    let line = String(decoding: pending[..<end], as: UTF8.self)
+                    pending.removeSubrange(...end)
+                    await self?.consume(line)
+                }
             }
-            p.terminationHandler = { proc in
-                pipe.fileHandleForReading.readabilityHandler = nil
-                cont.resume(returning: proc.terminationStatus)
+            if !pending.isEmpty { await self?.consume(String(decoding: pending, as: UTF8.self)) }
+        }
+        let status: Int32
+        do {
+            status = try await withCheckedThrowingContinuation { continuation in
+                p.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+                do { try p.run() }
+                catch {
+                    p.terminationHandler = nil
+                    continuation.resume(throwing: error)
+                }
             }
-            do { try p.run() } catch {
-                pipe.fileHandleForReading.readabilityHandler = nil
-                cont.resume(throwing: error)
+        } catch {
+            try? pipe.fileHandleForWriting.close()
+            await output.value
+            throw error
+        }
+        await output.value
+        guard status == 0 else {
+            throw Grid0Error.refused(log.last(where: { $0.contains("[RED]") }) ?? "nxnative exited with status \(status).")
+        }
+    }
+
+    private func consume(_ line: String) {
+        let json = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
+        let event = json?["ev"] as? String
+        let label = json?["name"] as? String ?? ""
+        let step = json?["step"] as? String ?? ""
+        if event == "stage" || event == "progress" {
+            if ["rewrite", "shader split", "Mac shaders", "Mac host", "Mac app"].contains(label) && !installingDlc {
+                phase = .recompiling
+            }
+            detail = [label, step].filter { !$0.isEmpty }.joined(separator: " · ")
+            if let done = json?["done"] as? Double, let total = json?["total"] as? Double, total > 0 {
+                if phase == .extracting { extractFraction = min(1, done / total) }
+                else { compileFraction = min(1, done / total) }
             }
         }
-        try await Task.sleep(for: .milliseconds(100)) // the last output lands
-        if status != 0 || cancelled {
-            let last = log.last(where: { $0.lowercased().contains("error") || $0.lowercased().contains("cannot") }) ?? ""
-            throw Failure(status: status, last: last)
-        }
-    }
-
-    private var partial = ""
-    /// The runtime's output in rows: "\r" ends the extraction's progress rows, which rewrite one line in a terminal.
-    private func consume(_ text: String) {
-        partial += text
-        var rows = partial.components(separatedBy: CharacterSet(charactersIn: "\r\n"))
-        partial = rows.removeLast()
-        for row in rows where !row.trimmingCharacters(in: .whitespaces).isEmpty { parse(row) }
-    }
-
-    private func parse(_ row: String) {
-        let t = row.trimmingCharacters(in: .whitespaces)
-        // "extracted 1229 of 3164 MB (38%)"
-        if t.hasPrefix("extracted "), let n = numbers(t), n.count >= 2, n[1] > 0 {
-            extractFraction = min(1, Double(n[0]) / Double(n[1]))
-            detail = L("Extracted %1 of %2 MB", n[0], n[1])
-            if log.last?.hasPrefix("  extracted ") == true { log[log.count - 1] = row; return }
-        } else if t.hasPrefix("completed functions "), let n = numbers(t), n.count >= 2, n[1] > 0 {
-            functionProgress = true
-            compileFraction = min(1, Double(n[0]) / Double(n[1]))
-            detail = compileFraction == 1 ? L("Completed %1 of %2 functions. Finishing the recompile.", n[0], n[1])
-                : L("Completed %1 of %2 functions", n[0], n[1])
-        // Older runtimes report only completed blocks.
-        } else if !functionProgress, t.hasPrefix("compiled block "), let n = numbers(t), n.count >= 2, n[1] > 0 {
-            compileFraction = min(1, Double(n[0]) / Double(n[1]))
-            detail = compileFraction == 1 ? L("Finishing the recompile") : L("Compiled %1 of %2 blocks", n[0], n[1])
-        } else if t.hasPrefix("Recompiling ") {
-            detail = L("Translating the game for Apple silicon")
-        } else if t.hasPrefix("Built ") {
-            detail = L("Verifying the output")
-        }
-        append(row)
-    }
-
-    private func append(_ row: String) {
-        log.append(row)
-        if log.count > 400 { log.removeFirst(log.count - 400) }
-    }
-
-    /// The whole numbers in a row, in order.
-    private func numbers(_ s: String) -> [Int]? {
-        var out: [Int] = []
-        var digits = ""
-        for c in s {
-            if c.isASCII, c.isNumber { digits.append(c) }
-            else if !digits.isEmpty { out.append(Int(digits) ?? 0); digits = "" }
-        }
-        if !digits.isEmpty { out.append(Int(digits) ?? 0) }
-        return out.isEmpty ? nil : out
+        log.append(json?["text"] as? String ?? json?["message"] as? String ?? line)
+        if log.count > 600 { log.removeFirst(log.count - 600) }
     }
 }

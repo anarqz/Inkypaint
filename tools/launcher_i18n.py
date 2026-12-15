@@ -6,7 +6,8 @@
 Both launchers mark their text the same way, with the English text as the key:
 
   Qt QML     qsTr("Play")          QT_TR_NOOP("Play") for a table that QML shows through qsTr(value)
-  Qt C++     tr("Play")            QT_TR_NOOP("Play") for a table, QCoreApplication::translate("x", s) to show it
+  Qt C++     tr("Play")            uiMessage("Play") for a status that stays open across locale changes
+                                  QT_TR_NOOP("Play") for a table, QCoreApplication::translate("x", s) to show it
   SwiftUI    L("Play")             LN("Play") for a table that a view shows through L(value)
 
 Arguments are %1 to %9 in both launchers. Each catalog is dist/launcher/i18n/<code>.json, an object from the English
@@ -20,6 +21,8 @@ text to its translation. The Qt launcher embeds them, and scripts/package-launch
 The DeepL key is read from $DEEPL_AUTH_KEY, else from ~/.config/deepl/key. It never goes into the repository.
 """
 import argparse
+import ast
+from collections import Counter
 import html
 import json
 import os
@@ -58,16 +61,21 @@ CATALOGS = {
 }
 
 # Names that stay as they are in each language
-KEEP = ["inkypaint", "Inkypaint", "LinkSol", "LinkSol", "Splatoon 3", "Splatoon", "Salmon Run", "Nintendo Switch Online",
+KEEP = ["inkypaint", "Inkypaint", "LinkSol", "GRID0+", "GRID0", "Splatoon 3", "Splatoon", "Salmon Run", "Nintendo Switch Online",
         "Nintendo", "Switch", "Discord", "DeepL", "Vulkan", "MoltenVK", "KosmicKrisp", "Metal", "Mesa", "LunarG",
         "Homebrew", "Raiders", "Tailscale", "WireGuard", "Liquid Glass", "macOS", "Windows", "Linux", "GitHub",
         "Forgejo", "SDL", "LLVM", "BCAT", "NSP", "XCI", "NCA", "RomFS", "ExeFS", "prod.keys", "title.keys", "F11",
         "Alt+Enter", "Option-Return", "VSync", "FPS", "GPU", "CPU", "RAM", "VRAM", "Wi-Fi", "Ethernet", "Hz", "GB",
-        "MB"]
+        "MB", "/register"]
 
 LITERAL = r'"((?:[^"\\\n]|\\.)*)"'
-MARK = re.compile(r'(?<![A-Za-z0-9_.])(qsTr|tr|QT_TR_NOOP|L|LN)\(\s*' + LITERAL)
+MARK = re.compile(r'(?<![A-Za-z0-9_.])(qsTr|tr|uiMessage|QT_TR_NOOP|L|LN)\(\s*' + LITERAL)
 ARG = re.compile(r"%[1-9]")
+GLOB_SUFFIX = re.compile(r" \((\*(?:\.[a-z0-9]+)?(?: \*\.[a-z0-9]+)*)\)$")
+
+# Labels in the Qt Quick file and color pickers. Qt does not ship translations
+# for these controls in every launcher locale.
+QT_PICKER_STRINGS = ("File name", "Filter", "Color", "Hex", "OK", "Reset")
 
 
 def unescape(s):
@@ -90,6 +98,20 @@ def extract():
                     s = unescape(m.group(2))
                     if s.strip():
                         strings.setdefault(s, f"{path.relative_to(ROOT)}:{text.count(chr(10), 0, m.start()) + 1}")
+    # The compiler emits these strings in its JSON progress protocol. The Qt
+    # launcher translates the status, while Details keeps the original output.
+    script = ROOT / "scripts" / "prepare_pc_title.py"
+    for node in ast.walk(ast.parse(script.read_text(encoding="utf-8"))):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "rep"):
+            continue
+        index = {"stage": 3, "progress": 1}.get(node.func.attr)
+        if index is not None and len(node.args) > index:
+            value = node.args[index]
+            if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value:
+                strings.setdefault(value.value, f"{script.relative_to(ROOT)}:{value.lineno}")
+    for label in QT_PICKER_STRINGS:
+        strings.setdefault(label, "Qt Quick dialogs")
     return strings
 
 
@@ -126,8 +148,8 @@ KEEP_RE = re.compile("|".join(re.escape(w) for w in sorted(KEEP, key=len, revers
 def protect(s):
     """XML for DeepL: arguments and kept names in <x>, which DeepL does not translate"""
     out, pos = [], 0
-    for m in re.finditer(r"%[1-9]|" + KEEP_RE.pattern, s):
-        if m.group(0)[0] != "%" and (
+    for m in re.finditer(ARG.pattern + "|" + GLOB_SUFFIX.pattern + "|" + KEEP_RE.pattern, s):
+        if m.group(0)[0] not in "% " and (
                 (m.start() > 0 and s[m.start() - 1].isalnum()) or (m.end() < len(s) and s[m.end()].isalnum())):
             continue  # part of a longer word
         out.append(html.escape(s[pos:m.start()], quote=False))
@@ -178,6 +200,10 @@ def translate(args):
                 if sorted(ARG.findall(t)) != sorted(ARG.findall(s)):
                     print(f"{code}: arguments changed, kept English: {s!r} -> {t!r}", file=sys.stderr)
                     continue
+                pattern = GLOB_SUFFIX.search(s)
+                if pattern and not t.endswith(pattern[0]):
+                    print(f"{code}: file filter pattern changed, kept English: {s!r} -> {t!r}", file=sys.stderr)
+                    continue
                 table[s] = t
         save(code, table)
         print(f"{code} ({target}): {len(todo)} new, {len(table)}/{len(strings)}")
@@ -187,10 +213,21 @@ def check(_):
     strings = extract()
     bad = 0
     for code in CATALOGS:
-        missing = [s for s in strings if s not in load(code)]
+        table = load(code)
+        missing = [s for s in strings if not isinstance(table.get(s), str) or not table[s].strip()]
         if missing:
             bad = 1
             print(f"{code}: {len(missing)} strings have no translation, the first at {strings[missing[0]]}")
+        wrong_args = [s for s in strings if isinstance(table.get(s), str) and table[s].strip()
+                      and Counter(ARG.findall(s)) != Counter(ARG.findall(table[s]))]
+        if wrong_args:
+            bad = 1
+            print(f"{code}: {len(wrong_args)} translations changed arguments, the first at {strings[wrong_args[0]]}")
+        for source in strings:
+            pattern = GLOB_SUFFIX.search(source)
+            if pattern and isinstance(table.get(source), str) and not table[source].endswith(pattern[0]):
+                bad = 1
+                print(f"{code}: file filter pattern changed at {strings[source]}")
     sys.exit(bad)
 
 

@@ -9,29 +9,29 @@ enum Game {
     static let name = "Splatoon 3"
     static let titleID = "0100C2500FC20000"
     static let updateID = "0100C2500FC20800"
-    static let version = "12.0.1"
+    static let version = "11.3.0"
 }
 
-/// Where a game's files live: ScarletNX's data folder (its `--data`), with the extraction in `work/` and the
-/// recompiled game, its settings and its log in `recompiled/<title ID>/`.
+/// Managed nxnative builds and per-game data in the launcher’s installation folder.
 struct GamePaths: Equatable {
     var data: URL
     var titleID: String = Game.titleID
     var sourceFolder: URL? = nil
     var sourcePackage: URL? = nil
+    var importedApp: URL? = nil
 
     var isRaiders: Bool { titleID == "0400380020056000" }
     var name: String { isRaiders ? "Splatoon Raiders" : Game.name }
-    var version: String { isRaiders ? L("Experimental") : Game.version }
+    var version: String { isRaiders ? "Experimental" : Game.version }
 
     static var appSupport: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("inkypaint", isDirectory: true)
+            .appendingPathComponent("Inkypaint-nxnative-launcher", isDirectory: true)
     }
     static var defaultData: URL { appSupport.appendingPathComponent("data", isDirectory: true) }
     static var logs: URL {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Logs/inkypaint", isDirectory: true)
+            .appendingPathComponent("Logs/Inkypaint-nxnative-launcher", isDirectory: true)
     }
 
     var work: URL {
@@ -54,13 +54,40 @@ struct GamePaths: Equatable {
     }
     /// An extraction is whole: the executable and the RomFS are both there.
     static func holdsGame(_ folder: URL) -> Bool {
-        let main = try? folder.appendingPathComponent("exefs/main").resourceValues(forKeys: [.isRegularFileKey])
-        let romfs = try? folder.appendingPathComponent("romfs").resourceValues(forKeys: [.isDirectoryKey])
+        let main = try? folder.appendingPathComponent("exefs/main").resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey])
+        let romfs = try? folder.appendingPathComponent("romfs").resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey])
         return main?.isRegularFile == true && romfs?.isDirectory == true
     }
     var recompiled: URL { data.appendingPathComponent("recompiled", isDirectory: true) }
     var gameDir: URL { recompiled.appendingPathComponent(titleID, isDirectory: true) }
-    var executable: URL { gameDir.appendingPathComponent(titleID) }
+    var managedApp: URL { gameDir.appendingPathComponent("Game.app", isDirectory: true) }
+    var buildWork: URL { data.appendingPathComponent("nxnative-build/\(titleID)", isDirectory: true) }
+    var runtimeSave: URL { gameDir.appendingPathComponent("save", isDirectory: true) }
+    var bcat: URL { gameDir.appendingPathComponent("bcat", isDirectory: true) }
+    var gameApp: URL {
+        if (try? Self.titleInApp(managedApp)) == titleID { return managedApp }
+        if let importedApp { return importedApp }
+        if let path = UserDefaults.standard.string(forKey: "nxnativeApp/\(titleID)") {
+            return URL(fileURLWithPath: path)
+        }
+        if titleID == Game.titleID,
+           let seed = Bundle.main.object(forInfoDictionaryKey: "InkypaintNxnativeGame") as? String {
+            return URL(fileURLWithPath: seed)
+        }
+        return managedApp
+    }
+    var executable: URL { gameApp.appendingPathComponent("Contents/MacOS/nxnative") }
+    var fixups: URL { gameApp.appendingPathComponent("Contents/Resources/dm/main.fixups.tsv") }
+    static func titleInApp(_ app: URL) throws -> String? {
+        let contents = app.appendingPathComponent("Contents")
+        guard FileManager.default.isExecutableFile(atPath: contents.appendingPathComponent("MacOS/nxnative").path),
+              FileManager.default.isExecutableFile(atPath: contents.appendingPathComponent("MacOS/dmhost").path),
+              FileManager.default.fileExists(atPath: contents.appendingPathComponent("Resources/dm/main.patched.bin").path),
+              FileManager.default.fileExists(atPath: contents.appendingPathComponent("Resources/romfs.img").path) else { return nil }
+        let data = try Data(contentsOf: contents.appendingPathComponent("Info.plist"))
+        let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        return plist?["DMTitleID"] as? String
+    }
     var settings: URL { gameDir.appendingPathComponent("\(titleID).ini") }
     var gameLog: URL { gameDir.appendingPathComponent("\(titleID).log") }
 
@@ -86,31 +113,12 @@ struct GamePaths: Equatable {
     /// Existing saves can still use the other layout: the runtime plays them where they are until migrated.
     /// Return both roots when both hold saves, so the launcher does not hide either copy.
     func saveDirectories(layout: String = "global", userData: URL = GamePaths.runtimeUserData) -> [URL] {
-        let fm = FileManager.default
-        let global = sharedSaveDirectory(userData: userData)
-        let game = gameDir.appendingPathComponent("\(titleID)_data/save", isDirectory: true)
-        func hasContents(_ folder: URL) -> Bool {
-            !((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).isEmpty
-        }
-        let kinds = (try? fm.contentsOfDirectory(atPath: global.path)) ?? []
-        let hasGlobal = kinds.contains { kind in
-            (kind.hasPrefix("user.") || ["device", "bcat", "cache"].contains(kind))
-                && hasContents(global.appendingPathComponent(kind).appendingPathComponent(titleID))
-        }
-        let ordered = layout == "game" ? [game, global] : [global, game]
-        let existing = ordered.filter { $0 == global ? hasGlobal : hasContents(game) }
-        return existing.isEmpty ? [ordered[0]] : existing
+        [runtimeSave]
     }
 
     /// The extraction is whole: the executable and the RomFS are both there.
     var isExtracted: Bool { Self.holdsGame(work) }
-    /// A runtime alone cannot start a game: its compiled module and main program must also exist.
-    var isPrepared: Bool {
-        let fm = FileManager.default
-        return fm.isExecutableFile(atPath: executable.path)
-            && fm.fileExists(atPath: gameDir.appendingPathComponent("\(titleID)_code.so").path)
-            && fm.fileExists(atPath: gameDir.appendingPathComponent("\(titleID)_data/exefs/main").path)
-    }
+    var isPrepared: Bool { (try? Self.titleInApp(gameApp)) == titleID }
 
     /// Accept the data root, recompiled/, or an individual game's folder from Finder.
     static func dataRoot(_ url: URL) -> URL {
@@ -137,31 +145,27 @@ struct GamePaths: Equatable {
     }
 }
 
-/// What the app carries inside itself (scripts/package-launcher.sh puts it there). Running from Xcode or `swift run`,
-/// the environment points at a build instead: INKYPAINT_RUNTIME (build/macos/scarletnx) and INKYPAINT_MOLTENVK.
 enum Bundled {
-    static var runtime: URL? {
-        if let path = ProcessInfo.processInfo.environment["INKYPAINT_RUNTIME"] { return URL(fileURLWithPath: path) }
-        return Bundle.main.url(forAuxiliaryExecutable: "scarletnx")
+    static var source: URL? {
+        let env = ProcessInfo.processInfo.environment
+        let configured = env["INKYPAINT_NXNATIVE_ROOT"] ?? Bundle.main.object(forInfoDictionaryKey: "InkypaintNxnativeRoot") as? String
+        guard let configured else { return nil }
+        let folder = URL(fileURLWithPath: configured, isDirectory: true)
+        return FileManager.default.fileExists(atPath: folder.appendingPathComponent("scripts/build_ipa_from_nsp.py").path) ? folder : nil
     }
-    static var frameworks: URL? { Bundle.main.privateFrameworksURL }
-    static var moltenVK: URL? {
-        if let path = ProcessInfo.processInfo.environment["INKYPAINT_MOLTENVK"] { return URL(fileURLWithPath: path) }
-        guard let url = frameworks?.appendingPathComponent("libMoltenVK.dylib"),
-              FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return url
-    }
-    static var isComplete: Bool { runtime.map { FileManager.default.isExecutableFile(atPath: $0.path) } == true && moltenVK != nil }
 
-    /// The environment the runtime runs in. The game's copy of the runtime lives in the data folder, away from the
-    /// app's Frameworks, so the dynamic loader is told where LLVM is; SDL is told where Vulkan (MoltenVK) is.
+    static var python: URL {
+        let path = ProcessInfo.processInfo.environment["INKYPAINT_NXNATIVE_PYTHON"]
+            ?? Bundle.main.object(forInfoDictionaryKey: "InkypaintNxnativePython") as? String
+            ?? "/opt/homebrew/bin/python3"
+        return URL(fileURLWithPath: path)
+    }
+
     static func environment(extra: [String: String] = [:]) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
-        if let frameworks, FileManager.default.fileExists(atPath: frameworks.path) {
-            env["DYLD_LIBRARY_PATH"] = frameworks.path
-        }
-        if let moltenVK { env["SDL_VULKAN_LIBRARY"] = moltenVK.path }
-        env["MVK_CONFIG_LOG_LEVEL"] = env["MVK_CONFIG_LOG_LEVEL"] ?? "2"
+        let toolDirectory = python.deletingLastPathComponent().path
+        env["PATH"] = [toolDirectory, "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin", env["PATH"] ?? ""].joined(separator: ":")
+        env.removeValue(forKey: "INKYPAINT_GRID0_STDIN")
         extra.forEach { env[$0.key] = $0.value }
         return env
     }

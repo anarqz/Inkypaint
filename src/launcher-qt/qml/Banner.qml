@@ -3,16 +3,16 @@
 import QtQuick
 import QtQuick.Layouts
 
-Rectangle {
+HudPlate {
     id: root
     property string text
     property string glyph: "⚠"
     property color tint: Theme.orange
     property bool dismissable: false
     signal dismissed()
-    radius: 16
-    color: Qt.rgba(tint.r, tint.g, tint.b, 0.16)
-    border.color: Qt.rgba(tint.r, tint.g, tint.b, 0.4)
+    cut: 10
+    fill: Qt.tint(Theme.panel, Qt.rgba(tint.r, tint.g, tint.b, 0.13))
+    edge: Qt.rgba(tint.r, tint.g, tint.b, 0.55)
     implicitHeight: row.implicitHeight + 24
     RowLayout {
         id: row
@@ -30,6 +30,7 @@ Rectangle {
         Text {
             visible: root.dismissable
             text: "✕"
+            Accessible.name: qsTr("Dismiss")
             color: Theme.secondary
             font.pixelSize: 14
             MouseArea { anchors.fill: parent; anchors.margins: -6; onClicked: root.dismissed(); cursorShape: Qt.PointingHandCursor }

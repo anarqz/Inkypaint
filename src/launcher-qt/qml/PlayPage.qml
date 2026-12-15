@@ -8,11 +8,17 @@ import QtQuick.Dialogs
 Item {
     id: page
     FolderDialog {
+        options: FolderDialog.DontUseNativeDialog
+        acceptLabel: qsTr("Open")
+        rejectLabel: qsTr("Cancel")
         id: steamFolder
         title: qsTr("Choose Steam/userdata/<account number>")
         onAccepted: steamAccount.current = selectedFolder.toString()
     }
     FileDialog {
+        options: FileDialog.DontUseNativeDialog
+        acceptLabel: qsTr("Open")
+        rejectLabel: qsTr("Cancel")
         id: artFile
         title: qsTr("Choose game artwork")
         nameFilters: [qsTr("Images (*.png *.jpg *.jpeg *.webp)")]
@@ -50,211 +56,200 @@ Item {
             InkButton { text: qsTr("Done"); onClicked: shortcutPopup.close() }
         }
     }
-    // the ink backdrop is Main's, behind the update banner too: the banner sits on the ink as the page's buttons do
 
-    // the game's folder and its saves, bottom right, on the line of the page's last row; one over the other when the
-    // window is narrow
-    Column {
-        anchors { right: parent.right; bottom: parent.bottom; margins: 36 }
-        spacing: 10
-        Rectangle { // the note on a dark backing, so it reads on the splats as the buttons do
-            visible: app.saveNote.length > 0
-            anchors.right: parent.right
-            width: note.implicitWidth + 24
-            height: note.implicitHeight + 14
-            radius: 12
-            color: Qt.rgba(Theme.night.r, Theme.night.g, Theme.night.b, 0.82)
-            InkText {
-                id: note
-                anchors.centerIn: parent
-                width: Math.min(implicitWidth, 360, page.width - 96)
-                horizontalAlignment: Text.AlignRight
-                wrapMode: Text.WordWrap
-                kind: "caption"
-                color: Theme.orange
-                text: app.saveNote
-            }
-        }
-        Grid {
-            anchors.right: parent.right
-            columns: page.width < 820 ? 1 : 2
-            spacing: 10
-            horizontalItemAlignment: Grid.AlignRight
-            InkButton {
-                text: qsTr("Show Game Folder")
-                iconText: "📁"
-                onInk: true
-                enabled: app.prepared
-                onClicked: app.revealGameFolder()
-            }
-            InkButton {
-                text: qsTr("Show Save Location")
-                iconText: "💾"
-                onInk: true
-                enabled: app.prepared
-                onClicked: app.revealSaveLocation()
-            }
-        }
-    }
+    PageScroll {
+        anchors.fill: parent
 
-    ColumnLayout {
-        anchors { left: parent.left; bottom: parent.bottom; margins: 36 }
-        width: Math.min(620, parent.width - 72)
-        spacing: 18
+        GridLayout {
+            id: dashboard
+            Layout.fillWidth: true
+            Layout.topMargin: 12
+            columns: width >= 630 ? 2 : 1
+            columnSpacing: 14
+            rowSpacing: 14
 
-        Rectangle { // the version and the state
-            radius: height / 2
-            color: Qt.rgba(1, 1, 1, 0.1)
-            border.color: Theme.glassBorder
-            implicitWidth: status.implicitWidth + 24
-            implicitHeight: status.implicitHeight + 12
-            InkText {
-                id: status
-                anchors.centerIn: parent
-                text: qsTr("<b>VERSION %1</b>  ·  %2").arg(app.gameVersion).arg(app.statusLine)
-                textFormat: Text.StyledText
-                kind: "caption"
-                color: Qt.rgba(1, 1, 1, 0.9)
-                wrapMode: Text.NoWrap
-            }
-        }
-
-        Image { // the game's logo, when the launcher was packaged with one
-            visible: app.logo.toString() !== ""
-            source: app.logo
-            fillMode: Image.PreserveAspectFit
-            Layout.maximumWidth: 440
-            Layout.preferredWidth: 440
-            Layout.preferredHeight: visible ? implicitHeight * 440 / Math.max(1, implicitWidth) : 0
-            Layout.leftMargin: -12
-            smooth: true
-            mipmap: true
-        }
-        Text { // else its name in type
-            visible: app.logo.toString() === ""
-            text: app.gameName
-            color: "white"
-            font.family: Theme.family
-            font.pixelSize: 68
-            font.weight: Font.Black
-            font.italic: true
-            rotation: -3
-            transformOrigin: Item.Left
-            style: Text.Raised
-            styleColor: Theme.purple
-        }
-
-        Row {
-            spacing: 12
-            InkButton {
-                visible: !app.prepared
-                prominent: true
-                large: true
-                tint: Theme.purple
-                text: qsTr("Set Up %1").arg(app.gameName)
-
-                iconText: "⬇"
-                onClicked: app.pane = "files"
-            }
-            Rectangle {
-                visible: app.prepared && app.playing
-                radius: height / 2
-                color: Qt.rgba(0.80, 0.95, 0.20, 0.3)
-                border.color: Qt.rgba(0.80, 0.95, 0.20, 0.6)
-                implicitWidth: playingLabel.implicitWidth + 44
-                implicitHeight: 48
-                InkText { id: playingLabel; anchors.centerIn: parent; text: qsTr("🎮  Playing"); kind: "title"; wrapMode: Text.NoWrap }
-            }
-            InkButton {
-                visible: app.prepared && app.playing
-                large: true
-                destructive: true
-                text: qsTr("Quit Game")
-                iconText: "■"
-                onClicked: app.stop()
-            }
             Item {
-                visible: app.prepared && !app.playing
-                implicitWidth: playButton.implicitWidth
-                implicitHeight: playButton.implicitHeight
-                SplatMark { // the burst of ink when the game starts
-                    id: burst
-                    anchors.centerIn: parent
-                    splat: "burst"
-                    color: Theme.lime
-                    size: 420
-                    scale: 0.1
-                    opacity: 0
-                    ParallelAnimation {
-                        id: burstAnim
-                        NumberAnimation { target: burst; property: "scale"; from: 0.1; to: 1; duration: 450; easing.type: Easing.OutBack }
-                        SequentialAnimation {
-                            PropertyAction { target: burst; property: "opacity"; value: 1 }
-                            PauseAnimation { duration: 350 }
-                            NumberAnimation { target: burst; property: "opacity"; to: 0; duration: 900; easing.type: Easing.OutCubic }
+                id: hero
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                implicitHeight: heroContent.implicitHeight + 42
+
+                HudPlate {
+                    anchors.fill: parent
+                    fill: "#251e2e"
+                    edge: "#654354"
+                    cut: 22
+                }
+
+                Item {
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    clip: true
+                    SplatMark {
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.rightMargin: -50
+                        anchors.topMargin: -64
+                        splat: "burst"
+                        color: Qt.rgba(0.83, 0.23, 0.52, 0.27)
+                        size: Math.min(parent.width * 0.8, 290)
+                        angle: 18
+                    }
+                    SplatMark {
+                        anchors.left: parent.left
+                        anchors.bottom: parent.bottom
+                        anchors.leftMargin: -38
+                        anchors.bottomMargin: -30
+                        splat: "streak"
+                        color: Qt.rgba(0.54, 0.34, 0.97, 0.22)
+                        size: 190
+                        angle: 16
+                    }
+                }
+
+                ColumnLayout {
+                    id: heroContent
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 20; rightMargin: 20 }
+                    spacing: 18
+
+                    Image {
+                        id: gameLogo
+                        visible: status !== Image.Error
+                        source: app.logo.toString() !== "" ? app.logo : "qrc:/inkypaint/assets/splatoon3-fan-logo.png"
+                        fillMode: Image.PreserveAspectFit
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 382
+                        Layout.maximumWidth: 382
+                        Layout.preferredHeight: dashboard.columns === 1 ? 170 : 214
+                        mipmap: true
+                        Accessible.role: Accessible.Graphic
+                        Accessible.name: app.gameName
+                    }
+                    InkText {
+                        visible: !gameLogo.visible
+                        text: app.gameName
+                        kind: "ink"
+                        inkSize: 42
+                        horizontalAlignment: Text.AlignHCenter
+                        Layout.fillWidth: true
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        InkButton {
+                            id: launchButton
+                            visible: !app.playing && !app.launching
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 59
+                            large: true
+                            prominent: true
+                            text: app.prepared ? qsTr("Play") : qsTr("Set Up %1").arg(app.gameName)
+                            iconName: app.prepared ? "play" : "files"
+                            font.family: Theme.displayFamily
+                            font.pixelSize: app.prepared ? 28 : 20
+                            leftPadding: 19
+                            rightPadding: 12
+                            scale: down ? 0.98 : 1
+                            Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                            background: HudPlate {
+                                cut: 16
+                                edge: launchButton.activeFocus ? Theme.lime : Qt.lighter(launchButton.tint, 1.35)
+                                fill: launchButton.actionFill
+                                Behavior on fill { ColorAnimation { duration: 130; easing.type: Easing.OutCubic } }
+                            }
+                            onClicked: {
+                                if (app.prepared) app.play()
+                                else app.pane = "files"
+                            }
+                        }
+                        InkButton {
+                            visible: app.playing
+                            Layout.fillWidth: true
+                            large: true
+                            destructive: true
+                            text: qsTr("Quit Game")
+                            onClicked: app.stop()
+                        }
+                        InkButton {
+                            id: settingsButton
+                            visible: app.prepared && !app.playing
+                            Layout.preferredHeight: 59
+                            Layout.preferredWidth: dashboard.columns === 1 && dashboard.width < 445 ? 57 : implicitWidth
+                            large: true
+                            onInk: true
+                            text: dashboard.columns === 1 && dashboard.width < 445 ? "" : qsTr("Settings")
+                            iconName: "settings"
+                            Accessible.name: qsTr("Settings")
+                            leftPadding: 16
+                            rightPadding: 16
+                            background: HudPlate {
+                                cut: 12
+                                edge: settingsButton.activeFocus ? Theme.lime : Theme.rim
+                                fill: settingsButton.hovered ? "#51405d" : Theme.panelRaised
+                                Behavior on fill { ColorAnimation { duration: 130 } }
+                            }
+                            onClicked: app.pane = "settings"
                         }
                     }
                 }
-                InkButton {
-                    id: playButton
-                    prominent: true
-                    large: true
-                    tint: Theme.lime
-                    text: qsTr("Play")
-                    iconText: "▶"
-                    font.pixelSize: 22
-                    font.weight: Font.Black
-                    onClicked: { burst.angle = Math.random() * 360; burstAnim.restart(); app.play() }
-                }
             }
-            InkButton {
-                visible: app.prepared && !app.playing
-                large: true
-                text: "⚙"
-                onClicked: app.pane = "settings"
-            }
-        }
 
-        ColumnLayout {
-            visible: app.recompileReason.length > 0
-            Layout.fillWidth: true
+            Item {
+                Layout.fillWidth: dashboard.columns === 1
+                Layout.fillHeight: app.prepared
+                Layout.alignment: Qt.AlignTop
+                Layout.preferredWidth: 248
+                implicitHeight: statusContent.implicitHeight + 30
 
-            InkText {
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                text: app.recompileReason
-            }
-            InkButton {
-                text: qsTr("Recompile game")
-                enabled: !app.playing && !app.preparer.running
-                onClicked: app.askRecompile()
-            }
-        }
+                HudPlate { anchors.fill: parent; fill: "#211b29"; cut: 17 }
 
-        Flow { // the settings that matter most, at a glance
-            visible: app.prepared
-            Layout.fillWidth: true
-            spacing: 10
-            Repeater {
-                model: [
-                    { title: QT_TR_NOOP("Resolution"), value: app.settings.revision >= 0 ? app.settings.label("resolution") : "" },
-                    { title: QT_TR_NOOP("Frame rate"), value: app.settings.revision >= 0 ? app.settings.label("fps_limit") : "" },
-                    { title: QT_TR_NOOP("Shaders"), value: app.settings.revision >= 0 && app.settings.value("async_pipelines") !== "0" ? qsTr("In the background") : qsTr("Waited for") },
-                    { title: QT_TR_NOOP("Online"), value: app.online.playsOnline ? "LinkSol" : qsTr("Offline") }
-                ]
-                delegate: Rectangle {
-                    required property var modelData
-                    radius: 16
-                    color: Qt.rgba(1, 1, 1, 0.08)
-                    border.color: Theme.glassBorder
-                    implicitWidth: Math.max(140, tileCol.implicitWidth + 28)
-                    implicitHeight: tileCol.implicitHeight + 20
-                    Column {
-                        id: tileCol
-                        anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 14 }
-                        spacing: 4
-                        InkText { text: qsTr(modelData.title); kind: "caption"; font.weight: Font.DemiBold; wrapMode: Text.NoWrap }
-                        InkText { text: qsTr(modelData.value); font.weight: Font.Bold; wrapMode: Text.NoWrap }
+                ColumnLayout {
+                    id: statusContent
+                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 15 }
+                    spacing: 9
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Rectangle {
+                            width: 8
+                            height: 8
+                            radius: width / 2
+                            color: app.prepared ? Theme.lime : Theme.orange
+                        }
+                        InkText {
+                            text: app.statusLine
+                            kind: "ink"
+                            inkSize: 18
+                            Layout.fillWidth: true
+                        }
+                    }
+                    Repeater {
+                        model: [
+                            { title: qsTr("Version"), value: app.gameVersion },
+                            { title: qsTr("Runtime"), value: app.prepared ? "nxnative Vulkan" : "" },
+                            { title: qsTr("Frame rate"), value: app.prepared && app.settings.revision >= 0 ? app.settings.label(qsTr("fps_limit")) : "" },
+                            { title: qsTr("Mode"), value: app.prepared && app.settings.revision >= 0 ? app.settings.label(qsTr("operation_mode")) : "" },
+                            { title: qsTr("Online"), value: !app.prepared ? "" : app.online.playsOnline ? "LinkSol" : qsTr("Offline") }
+                        ]
+                        delegate: Item {
+                            required property var modelData
+                            visible: modelData.value !== ""
+                            Layout.fillWidth: true
+                            implicitHeight: statLine.implicitHeight + 16
+
+                            HudPlate { anchors.fill: parent; cut: 7; fill: "#15121d"; edge: "#43364f" }
+                            RowLayout {
+                                id: statLine
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 11; rightMargin: 11 }
+                                spacing: 8
+                                InkText { text: modelData.title; kind: "caption"; Layout.fillWidth: true }
+                                InkText { text: modelData.value; font.weight: Font.Bold; horizontalAlignment: Text.AlignRight }
+                            }
+                        }
                     }
                 }
             }
@@ -266,15 +261,43 @@ Item {
             Layout.fillWidth: true
         }
 
-        Row {
-            spacing: 10
-            InkSwitch { checked: app.hideWhilePlaying; onToggled: app.hideWhilePlaying = checked }
-            InkText { text: qsTr("Minimize the launcher while playing"); kind: "secondary"; anchors.verticalCenter: parent.verticalCenter; wrapMode: Text.NoWrap }
+        InkText {
+            visible: app.saveNote.length > 0
+            text: app.saveNote
+            kind: "caption"
+            color: Theme.orange
+            Layout.fillWidth: true
         }
-        InkButton {
-            text: qsTr("Game shortcuts…")
-            visible: app.prepared
-            onClicked: shortcutPopup.open()
+
+        Item {
+            Layout.fillWidth: true
+            implicitHeight: utilityContent.implicitHeight + 24
+            HudPlate { anchors.fill: parent; fill: "#201a28"; cut: 15 }
+
+            ColumnLayout {
+                id: utilityContent
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 14; rightMargin: 14 }
+                spacing: 10
+                Flow {
+                    visible: app.prepared
+                    Layout.fillWidth: true
+                    spacing: 8
+                    InkButton { text: qsTr("Show Game Folder"); onClicked: app.revealGameFolder() }
+                    InkButton { text: qsTr("Show Save Location"); onClicked: app.revealSaveLocation() }
+                    InkButton { text: qsTr("Game shortcuts…"); onClicked: shortcutPopup.open() }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    InkSwitch { checked: app.hideWhilePlaying; onToggled: app.hideWhilePlaying = checked }
+                    InkText {
+                        text: qsTr("Minimize the launcher while playing")
+                        kind: "secondary"
+                        Layout.fillWidth: true
+                    }
+                }
+            }
         }
     }
 }

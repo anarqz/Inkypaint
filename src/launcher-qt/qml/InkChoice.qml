@@ -13,7 +13,7 @@ ComboBox {
     // a value set in the file by hand (or an adapter not connected now) stays selectable
     readonly property var shown: {
         for (let i = 0; i < options.length; i++) if (options[i].value === current) return options
-        return options.concat([{ value: current, label: current === "" ? QT_TR_NOOP("Automatic") : current }])
+        return options.concat([{ value: current, label: current === "" ? "Automatic" : current }])
     }
     model: shown
     textRole: "label"
@@ -29,8 +29,7 @@ ComboBox {
     contentItem: Text {
         leftPadding: 14
         rightPadding: 30
-        // the labels are English in the model (the settings table): shown through qsTr, so a language switch redraws them
-        text: control.currentIndex >= 0 && control.currentIndex < control.shown.length ? qsTr(control.shown[control.currentIndex].label) : control.displayText
+        text: control.displayText
         font: control.font
         color: Theme.text
         verticalAlignment: Text.AlignVCenter
@@ -43,12 +42,11 @@ ComboBox {
         color: Theme.secondary
         font.pixelSize: 14
     }
-    background: Rectangle {
+    background: HudPlate {
         implicitHeight: 38
-        radius: 12
-        color: control.hovered ? Qt.rgba(1, 1, 1, 0.14) : Qt.rgba(1, 1, 1, 0.08)
-        border.color: control.activeFocus ? Theme.lime : Theme.glassBorder
-        border.width: control.activeFocus ? 3 : 1
+        cut: 7
+        fill: control.hovered ? "#40334c" : Theme.panelRaised
+        edge: control.activeFocus ? Theme.lime : Theme.rim
     }
     popup: Popup {
         y: control.height + 4
@@ -56,12 +54,15 @@ ComboBox {
         padding: 6
         implicitHeight: Math.min(contentItem.implicitHeight + 12, 420)
         contentItem: ListView {
+            id: choices
             clip: true
+            boundsBehavior: Flickable.StopAtBounds
             implicitHeight: contentHeight
             model: control.popup.visible ? control.delegateModel : null
             currentIndex: control.highlightedIndex
+            SmoothWheel { viewport: choices }
         }
-        background: Rectangle { radius: 14; color: "#231a45"; border.color: Theme.glassBorder }
+        background: HudPlate { cut: 11; fill: Theme.panelRaised }
     }
     delegate: ItemDelegate {
         required property var modelData
@@ -69,14 +70,17 @@ ComboBox {
         width: ListView.view ? ListView.view.width : 300
         highlighted: control.highlightedIndex === index
         contentItem: Text {
-            text: qsTr(modelData.label)
-
+            text: modelData.label
             color: Theme.text
             font.family: Theme.family
             font.pixelSize: 14
             font.weight: index === control.currentIndex ? Font.Bold : Font.Normal
             elide: Text.ElideRight
         }
-        background: Rectangle { radius: 10; color: highlighted ? Qt.rgba(0.36, 0.24, 0.96, 0.6) : "transparent" }
+        background: HudPlate {
+            cut: 6
+            fill: highlighted ? "#522743" : "transparent"
+            edge: "transparent"
+        }
     }
 }

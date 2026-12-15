@@ -2,74 +2,60 @@
 // Copyright 2026 the inkypaint contributors
 #pragma once
 #include "game.h"
+#include "uimessage.h"
 #include <QDateTime>
 #include <QObject>
 #include <QProcess>
 #include <QStringList>
 
-/// The files a preparation starts from: the base game's and its 12.0.1 update's NSPs, and the console's keys
 class GameSources : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString base MEMBER base_ NOTIFY changed)
     Q_PROPERTY(QString update MEMBER update_ NOTIFY changed)
+    Q_PROPERTY(QStringList dlcs MEMBER dlcs_ NOTIFY changed)
+    Q_PROPERTY(QString dlcSummary READ dlcSummary NOTIFY changed)
     Q_PROPERTY(QString prodKeys MEMBER prodKeys_ NOTIFY changed)
     Q_PROPERTY(QString titleKeys MEMBER titleKeys_ NOTIFY changed)
     Q_PROPERTY(bool complete READ complete NOTIFY changed)
 public:
     using QObject::QObject;
     QString base_, update_, prodKeys_, titleKeys_;
+    QStringList dlcs_;
     bool complete() const { return !base_.isEmpty() && !update_.isEmpty() && !prodKeys_.isEmpty(); }
-    /// What a folder holds, the way inkypaint.sh prepare finds it: the NSPs by their title IDs, the keys by name, in
-    /// the folder or one level down
+    QString dlcSummary() const;
     Q_INVOKABLE void scan(const QString& folder);
-    /// One file (a path or a file: URL), wherever it fits
     Q_INVOKABLE void take(const QString& file);
     Q_INVOKABLE void setSlot(const QString& slot, const QString& file);
+    Q_INVOKABLE void addDlc(const QString& file);
+    Q_INVOKABLE void clearDlcs();
 signals:
     void changed();
 };
 
-/// Extracts the game with its update and recompiles it, by running the bundled runtime as inkypaint.sh prepare does,
-/// and follows its progress from what it prints (the Mac launcher's Preparer)
+/// Runs the bundled scripts/prepare_pc_title.py pipeline using the bundled portable toolchain
+/// (Python, clang++, cmake, ninja, nx_extract, dmsh_xlate) so end users never install MSYS2 or .NET.
 class Preparer : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QString phase READ phase NOTIFY changed) // idle, extracting, recompiling, done, failed
+    Q_PROPERTY(QString phase READ phase NOTIFY changed)
     Q_PROPERTY(QString failure READ failure NOTIFY changed)
     Q_PROPERTY(double fraction READ fraction NOTIFY changed)
     Q_PROPERTY(QString detail READ detail NOTIFY changed)
     Q_PROPERTY(QStringList log READ log NOTIFY logChanged)
     Q_PROPERTY(bool running READ running NOTIFY changed)
     Q_PROPERTY(QString started READ started NOTIFY changed)
-    Q_PROPERTY(bool installingDlc READ installingDlc NOTIFY changed)
 public:
     explicit Preparer(QObject* parent = nullptr);
     QString phase() const { return phase_; }
-    QString failure() const { return failure_; }
-    double fraction() const {
-        if (phase_ == "extracting") return extract_;
-        if (phase_ == "recompiling") return compile_;
-        return phase_ == "done" ? 1.0 : 0.0;
-    }
-    QString detail() const { return detail_; }
+    QString failure() const { return failure_.text(); }
+    double fraction() const { return fraction_; }
+    QString detail() const { return detail_.text(); }
+    void notifyLanguageChanged() { emit changed(); }
     QStringList log() const { return log_; }
-    bool running() const { return phase_ == "extracting" || phase_ == "recompiling" || phase_ == "installingDlc"; }
-    bool installingDlc() const { return dlc_; }
+    bool running() const { return phase_ == "extracting" || phase_ == "recompiling"; }
     QString started() const;
-    /// Parallel compiles: two with 8 GB or less, which otherwise swaps; more with more memory
     static int jobs();
-    /// LLVM's level for the game's code, which the recompile passes as -O: 0 is the fastest recompile and the slowest
-    /// game, 3 the opposite (AppModel's recompileOptimization)
-    void setOptimization(int level);
-    /// The profile-guided tiers: with -O2 and a layout profile, the ranked functions at O2 and the rest at O1
-    void setProfileTiers(bool on);
-    /// The branch weights of the measured profile that matches the game's build, unless it is off
-    void setBranchProfiles(bool on);
 
-    void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false);
-    void installDlc(const QString& file, const GameSources* sources, const GamePaths& paths);
-    /// Several packages in turn: one install each, the next started when the one before has finished
-    void installDlcs(const QStringList& files, const GameSources* sources, const GamePaths& paths);
-    Q_INVOKABLE void retryDlc();
+    void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false, bool applyGrid0Mods = false, const QString& modsOff = {});
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void reset();
 
@@ -79,26 +65,19 @@ signals:
     void finished();
 
 private:
-    void step();
-    void run(const QStringList& args);
     void consume(const QByteArray& bytes);
     void parse(const QString& row);
-    void append(const QString& row);
-    void fail(const QString& why);
+    void append(const QString& row, bool emitSignal = true);
+    void fail(const UiMessage& why);
 
-    QString phase_ = "idle", failure_, detail_;
-    double extract_ = 0, compile_ = 0;
-    bool functionProgress_ = false;
+    QString phase_ = "idle";
+    UiMessage failure_, detail_;
+    double fraction_ = 0.0;
     QStringList log_;
+    bool logDirty_ = false;
     QDateTime started_;
     QProcess* process_ = nullptr;
     QString partial_;
     bool cancelled_ = false;
-    bool dlc_ = false;
-    int optimization_ = 3; // the recompile's -O
-    bool profileTiers_ = false;  // the recompile's --aot_profile_tiers
-    bool branchProfiles_ = true; // the recompile's branch weights
-    QStringList dlcQueue_; // the packages still to install after the one running
     GamePaths paths_;
-    QStringList extractArgs_;
 };

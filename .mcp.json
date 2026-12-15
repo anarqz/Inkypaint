@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "scarletnx": {
-      "command": "build/scarletnx",
-      "args": ["--mcp", "--data", "."]
-    }
-  }
-}

@@ -7,7 +7,7 @@ TextField {
     id: control
     property bool mono: false
     color: Theme.text
-    placeholderTextColor: Theme.tertiary
+    placeholderTextColor: Theme.secondary
     font.family: mono ? Theme.mono : Theme.family
     font.pixelSize: 15
     leftPadding: 14
@@ -16,10 +16,9 @@ TextField {
     bottomPadding: 10
     selectByMouse: true
     selectionColor: Theme.purple
-    background: Rectangle {
-        radius: 12
-        color: Theme.field
-        border.color: control.activeFocus ? Theme.purple : Theme.glassBorder
-        border.width: control.activeFocus ? 2 : 1
+    background: HudPlate {
+        cut: 7
+        fill: Theme.night
+        edge: control.activeFocus ? Theme.lime : Theme.rim
     }
 }

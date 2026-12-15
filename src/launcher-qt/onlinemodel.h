@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #pragma once
-#include "linksol.h"
-#include "linksolpatches.h"
+#include "grid0.h"
+#include "grid0patches.h"
+#include "uimessage.h"
 #include <QDateTime>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
+#include <QTimer>
 #include <QVariantList>
+#include <functional>
 
 class GameSettings;
 
-/// Online play on LinkSol: the account (its user name in the launcher's settings, its password in LinkSolCredentials),
-/// its friends and requests, and the game's settings that turn it on ([Network]: network, linksol, linksol_server,
-/// linksol_user). The game signs in itself, with the password the launcher hands it at start (the Mac's OnlineModel)
 class OnlineModel : public QObject {
     Q_OBJECT
-    Q_PROPERTY(QString account READ account NOTIFY changed) // signedOut, signingIn, signedIn
+    Q_PROPERTY(QString account READ account NOTIFY changed)
     Q_PROPERTY(bool signedIn READ signedIn NOTIFY changed)
     Q_PROPERTY(QVariantMap me READ me NOTIFY changed)
     Q_PROPERTY(QVariantList friends READ friends NOTIFY changed)
@@ -28,15 +28,17 @@ class OnlineModel : public QObject {
     Q_PROPERTY(QString refreshed READ refreshed NOTIFY changed)
     Q_PROPERTY(QString username READ username NOTIFY changed)
     Q_PROPERTY(QString server READ server NOTIFY changed)
+    Q_PROPERTY(QString playerName READ playerName NOTIFY changed)
     Q_PROPERTY(bool playsOnline READ playsOnline NOTIFY changed)
     Q_PROPERTY(bool devServer READ devServer NOTIFY changed)
     Q_PROPERTY(QString devCaFile READ devCaFile NOTIFY changed)
     Q_PROPERTY(QStringList busy READ busy NOTIFY changed)
-    Q_PROPERTY(LinkSolPatches* patches READ patches CONSTANT)
+    Q_PROPERTY(Grid0Patches* patches READ patches CONSTANT)
     Q_PROPERTY(QString defaultServer READ defaultServer CONSTANT)
 public:
     explicit OnlineModel(QObject* parent = nullptr);
     void setSettings(GameSettings* settings);
+    void setGamePaths(const GamePaths& paths);
 
     QString account() const { return account_; }
     bool signedIn() const { return account_ == "signedIn"; }
@@ -44,54 +46,70 @@ public:
     QVariantList friends() const { return friends_; }
     QVariantList incoming() const { return incoming_; }
     QVariantList outgoing() const { return outgoing_; }
-    QString error() const { return error_; }
-    QString supportLogResult() const { return supportLogResult_; }
-    QString notice() const { return notice_; }
+    QString error() const { return error_.text(); }
+    QString supportLogResult() const { return supportLogResult_.text(); }
+    QString notice() const { return notice_.text(); }
+    void notifyLanguageChanged() { patches_.notifyLanguageChanged(); emit changed(); }
     QString refreshed() const { return refreshed_.isValid() ? refreshed_.toString("HH:mm") : QString(); }
     QString username() const { return username_; }
     QString server() const { return server_; }
+    QString playerName() const;
     QStringList busy() const { return busy_.values(); }
-    LinkSolPatches* patches() { return &patches_; }
-    QString defaultServer() const { return LinkSol::defaultServer; }
+    Grid0Patches* patches() { return &patches_; }
+    QString defaultServer() const { return Grid0::defaultServer; }
 
     bool playsOnline() const;
     Q_INVOKABLE void setPlaysOnline(bool on);
-    QString passwordForGame() const; // when the game plays online
 
-    /// A LinkSol dev server (switchnet's scripts/dev-server.sh) instead of LinkSol: linksol_dev. The game signs in with
-    /// this machine's own account there, so it needs no sign-in here, only the dev server's CA file
     bool devServer() const;
     QString devCaFile() const;
     Q_INVOKABLE void setDevServer(bool on, const QString& caFile);
+
+    /// Prepares an online nxnative launch: fetches fresh idToken stdin payload,
+    /// refreshes friends.bin + friend avatars, and refreshes BCAT cache.
+    void prepareOnlineLaunch(const GamePaths& paths,
+                             std::function<void(const QByteArray& stdinPayload, const QString& error,
+                                                const QString& deliveryError)> done);
+    /// Starts / stops periodic friend snapshot refresh (30s) & PLAYING presence heartbeat (60s).
+    void setGameRunning(bool running, const GamePaths& paths);
 
     void uploadSupportLogs(const QString& game, const QJsonObject& logs);
     Q_INVOKABLE void signIn(const QString& username, const QString& password, const QString& server);
     Q_INVOKABLE void signOut();
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void refreshIfStale(int maxAgeSecs = 25);
     Q_INVOKABLE void sendRequest(const QString& code);
     Q_INVOKABLE void accept(const QString& id, const QString& nickname);
     Q_INVOKABLE void decline(const QString& id);
     Q_INVOKABLE void cancel(const QString& id);
     Q_INVOKABLE void remove(const QString& id, const QString& nickname);
     Q_INVOKABLE void dismissNotice();
-    Q_INVOKABLE void copy(const QString& text); // to the clipboard
+    Q_INVOKABLE void copy(const QString& text);
 
 signals:
     void changed();
-    void requestSent(); // the add-friend field empties
+    void requestSent();
+    void signedInSuccessfully();
 
 private:
+    void writeFriendsSnapshot(const GamePaths& paths);
+    void fetchFriendAvatars(const GamePaths& paths);
     void act(const QString& key, const QString& method, const QString& path, const QJsonObject* json,
-             const QString& done, std::function<void()> after = {});
+             const UiMessage& done, std::function<void()> after = {});
+
     QString account_ = "signedOut";
     QVariantMap me_;
     QVariantList friends_, incoming_, outgoing_;
-    QString supportLogResult_;
-    QString error_, notice_, username_, server_;
+    UiMessage supportLogResult_, error_, notice_;
+    QString username_, server_;
     QDateTime refreshed_;
     QSet<QString> busy_;
-    QPointer<LinkSolSession> session_;
+    QPointer<Grid0Session> session_;
     QPointer<GameSettings> settings_;
-    LinkSolPatches patches_;
+    GamePaths activePaths_;
+    Grid0Patches patches_;
+    QTimer friendsTimer_;
+    QTimer presenceTimer_;
+    bool gameRunning_ = false;
     int refreshing_ = 0;
 };

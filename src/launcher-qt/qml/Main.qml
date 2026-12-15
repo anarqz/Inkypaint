@@ -17,177 +17,17 @@ ApplicationWindow {
     font.family: Theme.family
 
     readonly property var panes: [
-        { id: "play", title: QT_TR_NOOP("Play"), glyph: "▶" },
-        { id: "online", title: QT_TR_NOOP("Online"), glyph: "◉" },
-        { id: "settings", title: QT_TR_NOOP("Settings"), glyph: "⚙" },
-        { id: "mods", title: QT_TR_NOOP("Mods"), glyph: "✚" },
-        { id: "files", title: QT_TR_NOOP("Game Files"), glyph: "▤" }
+        { id: "play", title: qsTr("Play"), ink: Theme.primaryInk },
+        { id: "online", title: qsTr("Online"), ink: Theme.magenta },
+        { id: "mods", title: qsTr("Mods"), ink: Theme.lime },
+        { id: "controls", title: qsTr("Controls"), ink: Theme.purple },
+        { id: "settings", title: qsTr("Settings"), ink: Theme.magenta },
+        { id: "files", title: qsTr("Files"), ink: Theme.orange }
     ]
+    readonly property int paneIndex: Math.max(0, panes.findIndex(pane => pane.id === app.pane))
 
-    // the game's settings and the preparation, read again when the window comes back to the front
-    onActiveChanged: if (active && !app.playing) app.refresh()
+    onActiveChanged: if (active && !app.playing) app.refreshOnFocus()
 
-    // Escape in the game, started from here: the launcher asks before the game closes (AppModel::quitRequested)
-    Connections {
-        target: app
-        function onQuitRequested() {
-            if (quitPopup.opened) return
-            quitPopup.open()
-            window.raise()
-            window.requestActivate() // a Wayland compositor may refuse, the popup still waits
-        }
-        function onChanged() { // the game ended by itself: nothing left to ask
-            if (!app.playing && quitPopup.opened) { quitPopup.answered = true; quitPopup.close() }
-        }
-    }
-
-    GameChooser { id: chooser }
-
-    // the launcher opens on the game picked last; the game card at the top left opens the chooser
-    Component.onCompleted: {
-        if (updater.justUpdated) updater.changed()
-    }
-
-    // the notes of a release: its commits and their messages. Shown before an update (the banner) and after one
-    Popup {
-        id: notesPopup
-        property string heading
-        property string releaseTag: ""
-        property bool history: false
-        property string selectedTag: ""
-        readonly property var releases: updater.releaseHistory
-        readonly property var selectedRelease: releases.find(item => item.value === selectedTag) || releases[0]
-        readonly property string detailTag: history ? (selectedRelease ? selectedRelease.value : "") : releaseTag
-        function refreshDetails() {
-            if (opened && detailTag && updater.historyStatus !== "Loading release notes…")
-                updater.loadReleaseDetails(detailTag)
-        }
-        onDetailTagChanged: Qt.callLater(refreshDetails)
-        onOpened: Qt.callLater(refreshDetails)
-        Connections {
-            target: updater
-            function onHistoryChanged() { Qt.callLater(notesPopup.refreshDetails) }
-        }
-        function openHistory() {
-            history = true
-            selectedTag = ""
-            updater.loadHistory()
-            open()
-        }
-        function openRelease(tag, title) {
-            history = false
-            releaseTag = tag
-            heading = title
-            updater.loadHistory()
-            open()
-        }
-        modal: true
-        focus: true
-        anchors.centerIn: Overlay.overlay
-        width: Math.min(640, window.width - 60)
-        height: Math.min(560, window.height - 60)
-        padding: 0
-        closePolicy: Popup.CloseOnEscape
-        onClosed: {
-            if (!history && updater.justUpdated) updater.closeUpdated()
-            history = false
-        }
-        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
-        background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
-        contentItem: ColumnLayout {
-            spacing: 10
-            InkText { text: notesPopup.history ? qsTr("Release notes") : notesPopup.heading; kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
-            InkChoice {
-                visible: notesPopup.history && notesPopup.releases.length > 0
-                Layout.leftMargin: 24
-                Accessible.name: qsTr("Release version")
-                options: notesPopup.releases
-                current: notesPopup.selectedRelease ? notesPopup.selectedRelease.value : ""
-                onPicked: value => notesPopup.selectedTag = value
-            }
-            ScrollView {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                Layout.leftMargin: 24
-                Layout.rightMargin: 24
-                clip: true
-                contentWidth: availableWidth
-                ColumnLayout {
-                    width: parent.width
-                    spacing: 8
-                    InkText { text: qsTr("Commits"); kind: "title"; Layout.fillWidth: true }
-                    InkText {
-                        visible: text.length > 0
-                        text: updater.historyStatus === "Loading release notes…" || !notesPopup.detailTag
-                              ? qsTr(updater.historyStatus) : updater.commitStatus
-
-                        kind: "secondary"
-                        Layout.fillWidth: true
-                    }
-                    Repeater {
-                        model: updater.historyStatus === "Loading release notes…" ? [] : updater.releaseCommits
-                        delegate: ColumnLayout {
-                            required property var modelData
-                            property bool expanded: false
-                            Layout.fillWidth: true
-                            RowLayout {
-                                Layout.fillWidth: true
-                                InkText {
-                                    text: "<b>" + modelData.id + "</b> · " + modelData.title
-                                          .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-                                    textFormat: Text.StyledText
-                                    Layout.fillWidth: true
-                                }
-                                InkButton {
-                                    text: expanded ? "▴" : "▾"
-                                    Accessible.name: expanded ? qsTr("Hide commit message") : qsTr("Show commit message")
-                                    onClicked: expanded = !expanded
-                                }
-                            }
-                            InkText {
-                                visible: expanded
-                                text: modelData.message
-                                textFormat: Text.PlainText
-                                kind: "secondary"
-                                Layout.fillWidth: true
-                            }
-                        }
-                    }
-                    InkText { text: qsTr("Release Note"); kind: "title"; Layout.fillWidth: true; Layout.topMargin: 12 }
-                    TextArea {
-                        Layout.fillWidth: true
-                        readOnly: true
-                        wrapMode: TextEdit.Wrap
-                        textFormat: TextEdit.MarkdownText
-                        text: updater.historyStatus === "Loading release notes…" || !notesPopup.detailTag
-                              ? qsTr(updater.historyStatus) : updater.releaseNote || qsTr("This release has no notes.")
-                        color: Theme.text
-                        font.family: Theme.family
-                        background: null
-                        onLinkActivated: link => Qt.openUrlExternally(link)
-                    }
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.margins: 24
-                Layout.topMargin: 6
-                Item { Layout.fillWidth: true }
-                InkButton { text: qsTr("Close"); prominent: true; onClicked: notesPopup.close() }
-            }
-        }
-    }
-    // the first start after an update: what the update brought
-    Connections {
-        target: updater
-        function onChanged() {
-            if (updater.justUpdated && !notesPopup.opened) {
-                notesPopup.openRelease(updater.updatedVersion, qsTr("inkypaint %1 is installed").arg(updater.updatedVersion))
-            }
-        }
-    }
-
-    // ---- every Recompile button asks here first (app.askRecompile): Cancel, in focus, and Escape change nothing
     Connections {
         target: app
         function onChanged() {
@@ -195,6 +35,7 @@ ApplicationWindow {
             else if (app.recompileAsk.length === 0 && recompilePopup.visible) recompilePopup.close()
         }
     }
+
     Popup {
         id: recompilePopup
         modal: true
@@ -203,21 +44,20 @@ ApplicationWindow {
         width: 460
         padding: 0
         closePolicy: Popup.CloseOnEscape
-        onClosed: app.answerRecompile(false) // Escape; answered already, it does nothing
+        onClosed: app.answerRecompile(false)
         onAboutToShow: cancelRecompile.forceActiveFocus()
         Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
         background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
         contentItem: ColumnLayout {
             spacing: 14
             InkText {
-                text: qsTr("Are you sure you want to recompile %1?").arg(app.gameName)
+                text: qsTr("Recompile %1?").arg(app.gameName)
                 kind: "title"
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0
             }
             InkText {
-                text: (app.prepared ? qsTr("The old recompiled game is deleted now, and the new one is recompiled in its place. Your saves, mods and settings stay.") + " " : "")
-                      + qsTr("The game can't be played until it finishes, which can take a while.")
+                text: qsTr("This rebuilds the native x86-64 AOT + Vulkan executable from your extracted game files (applying any installed LinkSol patches and enabled ExeFS code mods). Your saves and settings stay intact.")
                 kind: "secondary"
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24
@@ -248,38 +88,66 @@ ApplicationWindow {
     }
 
     Popup {
-        id: quitPopup
+        id: scarletMigrationPopup
         modal: true
         focus: true
         anchors.centerIn: Overlay.overlay
-        width: 420
-        padding: 0
+        width: Math.min(540, window.width - 48)
+        padding: 22
         closePolicy: Popup.CloseOnEscape
-        onClosed: if (!answered) app.answerQuit(false) // Escape: keep playing
-        onAboutToShow: { answered = false; keepPlaying.forceActiveFocus() }
-        property bool answered: false
-        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
-        background: Rectangle { radius: 22; color: Theme.dusk; border.color: Theme.glassBorder; border.width: 1 }
+        visible: app.scarletMigrationPrompt
+        onOpened: transferScarletBtn.forceActiveFocus()
+        background: HudPlate { fill: Theme.panel; cut: 16 }
         contentItem: ColumnLayout {
-            spacing: 14
-            InkText { text: qsTr("Close %1?").arg(app.gameName); kind: "title"; Layout.fillWidth: true; Layout.margins: 24; Layout.bottomMargin: 0 }
-            InkText { text: qsTr("The game will close."); kind: "secondary"; Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24 }
+            spacing: 12
+            InkText {
+                text: qsTr("Transfer data from old ScarletNX Inkypaint?")
+                kind: "ink"
+                inkSize: 21
+                Layout.fillWidth: true
+            }
+            InkText {
+                text: qsTr("Found existing ScarletNX Inkypaint data (%1). Inkypaint v0.4.0 can copy your saves, settings, mods, and cache into a fresh separate folder so it never launches the old ScarletNX binary.").arg(app.scarletMigrationSummary)
+                kind: "secondary"
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            InkText {
+                text: qsTr("From: %1").arg(app.scarletMigrationSource)
+                kind: "caption"
+                font.family: Theme.mono
+                elide: Text.ElideMiddle
+                Layout.fillWidth: true
+            }
+            InkText {
+                text: qsTr("To:   %1").arg(app.scarletMigrationTarget)
+                kind: "caption"
+                font.family: Theme.mono
+                elide: Text.ElideMiddle
+                Layout.fillWidth: true
+            }
+            InkText {
+                visible: app.scarletMigrationError.length > 0
+                text: app.scarletMigrationError
+                color: Theme.orange
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
             RowLayout {
                 Layout.fillWidth: true
-                Layout.margins: 24
                 Layout.topMargin: 6
                 spacing: 10
                 Item { Layout.fillWidth: true }
                 InkButton {
-                    text: qsTr("Close the game")
-                    destructive: true
-                    onClicked: { quitPopup.answered = true; quitPopup.close(); app.answerQuit(true) }
+                    text: qsTr("No Thanks")
+                    onClicked: app.dismissScarletMigration()
                 }
                 InkButton {
-                    id: keepPlaying
-                    text: qsTr("Keep playing")
+                    id: transferScarletBtn
+                    text: qsTr("Transfer Data")
                     prominent: true
-                    onClicked: { quitPopup.answered = true; quitPopup.close(); app.answerQuit(false) }
+                    tint: Theme.lime
+                    onClicked: app.acceptScarletMigration()
                     Keys.onReturnPressed: clicked()
                     Keys.onEnterPressed: clicked()
                 }
@@ -287,84 +155,132 @@ ApplicationWindow {
         }
     }
 
+    Popup {
+        id: artworkCredits
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: 360
+        padding: 20
+        background: Rectangle { radius: 18; color: Theme.dusk; border.color: Theme.glassBorder }
+        contentItem: ColumnLayout {
+            spacing: 10
+            InkText { text: qsTr("Artwork credits"); kind: "title" }
+            InkText { text: qsTr("Pixel icons © 2023 hacceuee"); Layout.fillWidth: true }
+            RowLayout {
+                InkButton {
+                    text: qsTr("Icon collection")
+                    onClicked: Qt.openUrlExternally("https://github.com/hacceuee/s3-pixel-icons")
+                }
+                InkButton {
+                    text: "CC BY-NC 4.0"
+                    onClicked: Qt.openUrlExternally("https://creativecommons.org/licenses/by-nc/4.0/")
+                }
+            }
+            InkButton {
+                text: qsTr("Logo by RapBattleEditor0510")
+                onClicked: Qt.openUrlExternally("https://www.deviantart.com/rapbattleeditor0510/art/%5BLogo%5D-Splatoon-3-Logo-Recreation-Transparent-871244558")
+            }
+            InkText {
+                visible: Theme.hasDisplayFont
+                text: "Project Paintball © 2015 JapanYoshi/UkiyoMoji"
+                kind: "caption"
+                Layout.fillWidth: true
+            }
+            InkButton { text: qsTr("Close"); onClicked: artworkCredits.close() }
+        }
+    }
+
     RowLayout {
         anchors.fill: parent
         spacing: 0
 
-        Rectangle { // the sidebar
+        Rectangle {
             Layout.fillHeight: true
-            Layout.preferredWidth: 220
-            color: Qt.rgba(0.10, 0.06, 0.22, 1)
-            border.color: Qt.rgba(1, 1, 1, 0.06)
+            Layout.preferredWidth: window.width < 820 ? 172 : 208
+            color: "#16131c"
+            Rectangle {
+                anchors.right: parent.right
+                width: 1
+                height: parent.height
+                color: Theme.rim
+            }
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 12
                 anchors.topMargin: 18
                 spacing: 4
-                Rectangle { // the game card: which game this is, and the way to the chooser
-                    activeFocusOnTab: enabled
-                    enabled: !app.playing && !app.preparer.running
-                    Keys.onSpacePressed: chooser.open()
-                    Keys.onReturnPressed: chooser.open()
+                HudPlate {
                     Layout.fillWidth: true
-                    Layout.bottomMargin: 8
-                    height: 58
-                    radius: 14
-                    readonly property color ink: app.raiders ? Theme.orange : Theme.lime
-                    color: gameHover.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : Qt.rgba(1, 1, 1, 0.07)
-                    border.color: activeFocus ? Theme.lime : Qt.rgba(ink.r, ink.g, ink.b, 0.45)
-                    border.width: activeFocus ? 3 : 1
-                    opacity: app.playing || app.preparer.running ? 0.6 : 1
-                    Accessible.role: Accessible.Button
-                    Accessible.name: qsTr("Game: %1. Choose another game").arg(app.gameName)
+                    Layout.bottomMargin: 12
+                    Layout.preferredHeight: 60
+                    fill: Theme.panelRaised
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 12
                         anchors.rightMargin: 12
                         spacing: 10
-                        SplatMark { splat: app.raiders ? "streak" : "burst"; color: parent.parent.ink; size: 30 }
+                        SplatMark { visible: window.width >= 820; splat: "burst"; color: Theme.lime; size: 30 }
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 0
-                            InkText { text: app.gameName; kind: "headline"; Layout.fillWidth: true; elide: Text.ElideRight; wrapMode: Text.NoWrap }
-                            InkText { text: app.prepared ? app.gameVersion : qsTr("Not set up"); kind: "caption"; Layout.fillWidth: true; elide: Text.ElideRight }
+                            InkText { text: app.gameName; kind: "ink"; inkSize: 17; Layout.fillWidth: true; elide: Text.ElideRight; wrapMode: Text.NoWrap }
+                            InkText { text: app.prepared ? app.gameVersion + " · nxnative" : qsTr("Not set up"); kind: "caption"; Layout.fillWidth: true; elide: Text.ElideRight }
                         }
-                        Text { text: "⌄"; color: Theme.secondary; font.pixelSize: 18 }
-                    }
-                    MouseArea {
-                        id: gameHover
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        enabled: !app.playing && !app.preparer.running
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: chooser.open()
                     }
                 }
                 Repeater {
                     model: window.panes
-                    delegate: Rectangle {
+                    delegate: AbstractButton {
+                        id: nav
                         required property var modelData
-                        activeFocusOnTab: true
-                        Keys.onSpacePressed: app.pane = modelData.id
-                        Keys.onReturnPressed: app.pane = modelData.id
-                        readonly property bool selected: app.pane === modelData.id || (modelData.id === "settings" && ["keyboardInput", "controllerInput"].includes(app.pane))
+                        readonly property bool selected: app.pane === modelData.id
+                        text: modelData.title
+                        hoverEnabled: true
+                        focusPolicy: Qt.StrongFocus
+                        Accessible.selected: selected
+                        onClicked: app.pane = modelData.id
+                        Keys.onReturnPressed: clicked()
+                        Keys.onEnterPressed: clicked()
                         Layout.fillWidth: true
-                        height: 42
-                        radius: 12
-                        border.color: activeFocus ? Theme.lime : "transparent"
-                        border.width: activeFocus ? 3 : 0
-                        color: selected ? Qt.rgba(0.36, 0.24, 0.96, 0.55) : hover.containsMouse ? Qt.rgba(1, 1, 1, 0.06) : "transparent"
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 14
-                            anchors.rightMargin: 12
-                            spacing: 12
-                            Text { text: modelData.glyph; color: selected ? Theme.lime : Theme.secondary; font.pixelSize: 15 }
-                            InkText { text: qsTr(modelData.title); kind: "headline"; Layout.fillWidth: true; wrapMode: Text.NoWrap }
-                            Rectangle { // the badge: the preparation's percent, or incoming requests
+                        Layout.preferredHeight: 46
+                        leftPadding: 16
+                        rightPadding: 10
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        background: HudPlate {
+                            cut: 10
+                            edge: nav.activeFocus ? Theme.lime : nav.selected ? "#b83c84" : nav.hovered ? Theme.rim : "transparent"
+                            fill: nav.selected ? "#522743" : nav.hovered ? Theme.panelRaised : "transparent"
+                            Behavior on fill { ColorAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 5
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 3
+                                height: 18
+                                radius: 1
+                                color: Theme.magenta
+                                opacity: nav.selected ? 1 : 0
+                                Behavior on opacity { NumberAnimation { duration: 140 } }
+                            }
+                        }
+                        contentItem: RowLayout {
+                            spacing: 10
+                            PixelIcon { name: nav.modelData.id; size: 24 }
+                            InkText {
+                                text: nav.text
+                                kind: "ink"
+                                inkSize: 16
+                                color: nav.selected || nav.hovered ? Theme.text : "#d9d1df"
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                wrapMode: Text.NoWrap
+                            }
+                            Rectangle {
                                 readonly property string label: modelData.id === "files" && app.preparer.running
                                         ? (app.preparer.fraction > 0 && app.preparer.fraction < 1 ? Math.floor(app.preparer.fraction * 100) + "%" : "…")
-                                        : modelData.id === "online" && app.online.incoming.length > 0 ? String(app.online.incoming.length) : ""
+                                        : modelData.id === "online" && app.online.incoming.length > 0 ? String(app.online.incoming.length)
+                                        : modelData.id === "mods" && app.mods.needsRecompile ? "!" : ""
                                 visible: label !== ""
                                 radius: 9
                                 color: Qt.rgba(1, 1, 1, 0.14)
@@ -373,21 +289,36 @@ ApplicationWindow {
                                 Text { id: badge; anchors.centerIn: parent; text: parent.label; color: Theme.text; font.pixelSize: 12; font.weight: Font.Bold }
                             }
                         }
-                        MouseArea { id: hover; anchors.fill: parent; hoverEnabled: true; onClicked: app.pane = modelData.id; cursorShape: Qt.PointingHandCursor }
                     }
                 }
                 Item { Layout.fillHeight: true }
-                Row { // the app's name, inked
+                Row {
                     spacing: 8
                     Layout.margins: 6
                     SplatMark { splat: "drip"; color: Theme.purple; size: 30; angle: -18 }
                     InkText { text: "inkypaint"; kind: "ink"; inkSize: 20; anchors.verticalCenter: parent.verticalCenter }
-                    InkText { text: "v" + app.version; kind: "caption"; anchors.verticalCenter: parent.verticalCenter; Accessible.name: qsTr("Inkypaint version %1").arg(app.version) }
                 }
-                InkButton {
-                    text: qsTr("Release notes")
-                    Layout.leftMargin: 6
-                    onClicked: notesPopup.openHistory()
+                InkText {
+                    text: "v" + app.version
+                    kind: "caption"
+                    Layout.leftMargin: 8
+                }
+                Button {
+                    id: creditsButton
+                    text: qsTr("Artwork credits")
+                    Layout.leftMargin: 8
+                    hoverEnabled: true
+                    padding: 0
+                    topPadding: 3
+                    bottomPadding: 3
+                    onClicked: artworkCredits.open()
+                    background: null
+                    contentItem: InkText {
+                        text: creditsButton.text
+                        kind: "caption"
+                        font.underline: creditsButton.hovered || creditsButton.activeFocus
+                        color: creditsButton.activeFocus ? Theme.lime : Theme.secondary
+                    }
                 }
             }
         }
@@ -395,62 +326,22 @@ ApplicationWindow {
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            // the Play screen's ink, under the update banner and the page alike: the banner is one more card on it, as
-            // the Play button is, and the splats cross the banner's line as they cross the page
-            InkBackdrop { anchors.fill: parent; clip: true; visible: app.pane === "play" }
-        ColumnLayout {
-            anchors.fill: parent
-            spacing: 0
-            Rectangle { // a newer release on Forgejo, or the update's progress
-                visible: updater.state !== "idle"
-                Layout.fillWidth: true
-                Layout.margins: visible ? 12 : 0
-                Layout.bottomMargin: 0
-                implicitHeight: visible ? updateRow.implicitHeight + 20 : 0
-                radius: 16
-                color: Qt.rgba(Theme.purple.r, Theme.purple.g, Theme.purple.b, 0.2)
-                border.color: Qt.rgba(Theme.purple.r, Theme.purple.g, Theme.purple.b, 0.5)
-                RowLayout {
-                    id: updateRow
-                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 14 }
-                    spacing: 10
-                    InkText {
-                        Layout.fillWidth: true
-                        wrapMode: Text.Wrap
-                        text: updater.state === "downloading" ? qsTr("Downloading inkypaint %1 (%2%)").arg(updater.version).arg(Math.round(updater.progress * 100))
-                            : updater.state === "failed" ? qsTr("The update failed. %1").arg(updater.error)
-                            : qsTr("inkypaint %1 is out.").arg(updater.version)
-                    }
-                    InkButton {
-                        visible: updater.state === "available"
-                        prominent: true
-                        text: updater.canApply ? qsTr("Update and restart") : qsTr("See what's new")
-                        enabled: !app.playing
-                        onClicked: updater.install()
-                    }
-                    InkButton {
-                        visible: updater.state === "available" && updater.canApply
-                        text: qsTr("What's new")
-                        onClicked: notesPopup.openRelease(updater.version, "inkypaint " + updater.version)
-                    }
-                    InkButton { visible: updater.state === "failed"; text: qsTr("Open the page"); onClicked: updater.openPage() }
-                    InkButton { visible: updater.state !== "downloading"; text: qsTr("Later")
-; onClicked: updater.dismiss() }
-                }
+            clip: true
+            InkBackdrop {
+                anchors.fill: parent
+                animated: window.paneIndex === 0
+                strength: animated ? 1 : 0.68
             }
             StackLayout {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                currentIndex: ["play", "online", "settings", "mods", "files", "keyboardInput", "controllerInput"].indexOf(app.pane)
+                anchors.fill: parent
+                currentIndex: window.paneIndex
                 PlayPage {}
                 OnlinePage {}
-                SettingsPage {}
                 ModsPage {}
+                ControlsPage {}
+                SettingsPage {}
                 FilesPage {}
-                SettingsPage { inputPage: "keyboard" }
-                SettingsPage { inputPage: "controller" }
             }
-        }
         }
     }
 }

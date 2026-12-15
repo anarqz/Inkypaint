@@ -17,7 +17,7 @@ struct KeyCaptureField: View {
             Button {
                 listening ? stop() : start()
             } label: {
-                Text(listening ? L("Press a key or button…") : current == "None" ? L("No key") : KeyNames.shown(current.isEmpty ? fallback : current))
+                Text(listening ? "Press a key or button…" : current == "None" ? "No key" : KeyNames.shown(current.isEmpty ? fallback : current))
                     .foregroundStyle(listening || !current.isEmpty ? .primary : .secondary)
                     .frame(minWidth: 170, alignment: .leading)
             }
@@ -26,11 +26,11 @@ struct KeyCaptureField: View {
             Button { pick("") } label: { Image(systemName: "arrow.uturn.backward") }
                 .buttonStyle(.borderless)
                 .disabled(current.isEmpty)
-                .help(L("The default: %1", KeyNames.shown(fallback)))
+                .help("The default: \(KeyNames.shown(fallback))")
             Button { pick("None") } label: { Image(systemName: "xmark") }
                 .buttonStyle(.borderless)
                 .disabled(current == "None")
-                .help(L("No key"))
+                .help("No key")
         }
         .onDisappear { stop() }
     }

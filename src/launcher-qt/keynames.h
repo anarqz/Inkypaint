@@ -5,5 +5,5 @@
 #include <Qt>
 
 /// The SDL name of the key a key event is (W, Left Shift, Space), as the game's key_<control> settings name keys:
-/// by where the key is for the keys that have a place (letters, digits, punctuation, modifiers), "" for none
+/// by where the key is for the keys that have a place (letters, digits, punctuation, modifiers), "" for none.
 QString sdlKeyName(int key, quint32 nativeScanCode, Qt::KeyboardModifiers modifiers);
