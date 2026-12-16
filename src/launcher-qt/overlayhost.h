@@ -80,6 +80,7 @@ private:
     Qt::MouseButtons buttons_;
     Qt::KeyboardModifiers mods_;
     QPointF pointer_;
+    double wheelRest_ = 0.0;  // the part of a wheel notch not sent yet
     quint64 published_ = 0;
     qint64 lastRenderMs_ = 0;
 };

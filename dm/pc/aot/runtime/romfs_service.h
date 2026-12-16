@@ -35,9 +35,12 @@ private:
         std::filesystem::path root;
         bool read_only = false;
     };
+    struct HostReader;
     struct HostFile {
         std::filesystem::path path;
         uint32_t mode = 1;
+        // Read-only files keep one OS handle and read by position, outside the service lock.
+        std::shared_ptr<HostReader> reader;
         bool read_only = false;
     };
     struct OpenDir {

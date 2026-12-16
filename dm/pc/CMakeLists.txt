@@ -144,6 +144,7 @@ if(INKYPAINT_PC_AOT)
 endif()
 add_executable(inkypaint-shader-pack-test aot/tests/shader_pack_test.cpp)
 target_link_libraries(inkypaint-shader-pack-test PRIVATE inkypaint-pc-vulkan)
+target_include_directories(inkypaint-shader-pack-test PRIVATE vulkan)
 add_test(NAME shader-pack COMMAND inkypaint-shader-pack-test)
 
 add_test(NAME vulkan-frame COMMAND inkypaint-vulkan-probe

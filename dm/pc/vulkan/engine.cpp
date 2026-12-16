@@ -662,7 +662,9 @@ void VulkanNvnEngine::init_vulkan() {
             }
             // Escape with the mouse free (and the overlay closed: it took the key above) asks the
             // launcher whether to close the game; without the launcher the key goes on as usual.
-            if (down && key == GLFW_KEY_ESCAPE && pc_aot::request_launcher_quit()) return;
+            if (down && key == GLFW_KEY_ESCAPE && self->game_overlay_.launcher_alive() &&
+                pc_aot::request_launcher_quit())
+                return;
             auto &kbm = pc_aot::global_kbm_input();
             if (kbm.on_key(key, down)) {
                 const bool want = !self->mouse_captured_ && kbm.mouse_takeable();
@@ -3219,6 +3221,13 @@ VulkanNvnEngine::TextureKey::TextureKey(const pc_aot::NvnTexture &tex) {
 
 void VulkanNvnEngine::on_texture_write_texels(uint64_t texture_address) {
     if (!texture_address) return;
+    {
+        // A texture the engine holds no image for (one being filled for the first time, the
+        // common case while a scene streams in) needs nothing: its first use uploads the guest's
+        // bytes. Only a known image waits for the queued submits before it is marked stale.
+        std::lock_guard lock(mutex_);
+        if (!textures_by_address_.contains(texture_address)) return;
+    }
     drain_submit_queue();
     std::lock_guard lock(mutex_);
     const auto it = textures_by_address_.find(texture_address);
@@ -3726,11 +3735,14 @@ static bool execute_runtime_xlate_batch(const std::filesystem::path &xlate_exe,
             }
         }
         if (can_cache) {
-            write_file_atomic_best_effort(cache_dir / (j.key + ".spv"), spv_bytes, tag);
+            // The .spv goes last: it is what marks a shader as present, and the shader pack builder
+            // (shader_pack.cpp) running beside the game would otherwise take it without its
+            // resources and constants, and keep it that way on every later boot.
             if (!res_bytes.empty())
                 write_file_atomic_best_effort(cache_dir / (j.key + ".res.json"), res_bytes, tag);
             if (!j.constants.empty())
                 write_file_atomic_best_effort(cache_dir / (j.key + ".c1"), j.constants, tag);
+            write_file_atomic_best_effort(cache_dir / (j.key + ".spv"), spv_bytes, tag);
         }
         j.ok = true;
     }
@@ -7743,7 +7755,10 @@ const char *VulkanNvnEngine::cb_prepare_draw(VkCommandBuffer cmd, uint32_t primi
         // longer with a spilled register allocation). Blocking the frame for it freezes the whole
         // game and lets the guest run away, so the draw waits only a short while and is skipped for
         // the frames still waiting: the pipeline keeps compiling and the draw returns when it lands.
-        const auto wait_ms = std::chrono::milliseconds(async_pipeline_wait_ms_);
+        // Only the first draw to find it still compiling waits: every later draw on the same
+        // pipeline would wait as long again and then be skipped anyway, N times a frame.
+        const bool known_slow = slow_pipelines_.contains(key);
+        const auto wait_ms = std::chrono::milliseconds(known_slow ? 0 : async_pipeline_wait_ms_);
         if (pending->second.wait_for(wait_ms) != std::future_status::ready) {
             if (slow_pipelines_.insert(key).second)
                 std::cerr << "[PC Vulkan] draw skipped: pipeline still compiling after "
@@ -7758,6 +7773,7 @@ const char *VulkanNvnEngine::cb_prepare_draw(VkCommandBuffer cmd, uint32_t primi
         stats_.async_pipeline_wait_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         pending_pipelines_.erase(pending);
+        if (known_slow) slow_pipelines_.erase(key);
         if (res.error) return res.error;
         pipe = res.pipeline;
         last_graphics_pipeline_ = &*graphics_pipelines_.emplace(key, pipe).first;
@@ -9495,7 +9511,8 @@ const char *VulkanNvnEngine::cb_dispatch(VkCommandBuffer cmd, const p_dispatch *
         } else if (const auto pit = pending_compute_pipelines_.find(cs_mod); pit != pending_compute_pipelines_.end()) {
             // Same bound as a draw's pipeline: a slow compile skips the dispatch instead of
             // freezing the frame for as long as the driver needs.
-            if (pit->second.wait_for(std::chrono::milliseconds(async_pipeline_wait_ms_)) !=
+            const bool known_slow = slow_pipelines_cs_.contains(cs_mod);
+            if (pit->second.wait_for(std::chrono::milliseconds(known_slow ? 0 : async_pipeline_wait_ms_)) !=
                 std::future_status::ready) {
                 if (slow_pipelines_cs_.insert(cs_mod).second)
                     std::cerr << "[PC Vulkan] dispatch skipped: compute pipeline still compiling after "
@@ -9508,6 +9525,7 @@ const char *VulkanNvnEngine::cb_dispatch(VkCommandBuffer cmd, const p_dispatch *
             stats_.async_pipeline_wait_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count();
             pending_compute_pipelines_.erase(pit);
+            if (known_slow) slow_pipelines_cs_.erase(cs_mod);
             if (res.pipeline) {
                 compute_pipelines_.emplace(cs_mod, res.pipeline);
                 cs_prog.compute_pipeline = res.pipeline;
@@ -10230,9 +10248,14 @@ uint64_t VulkanNvnEngine::submit_command_stream(uint32_t origin_mode, std::span<
 
 uint64_t VulkanNvnEngine::execute_submit_locked(std::unique_lock<std::mutex> &lock, uint64_t ticket,
                                                 uint32_t origin_mode, std::span<const uint8_t> stream) {
-    (void)lock;
     auto &slot = frames_[current_frame_];
     {
+        // The submit worker waits for its slot without the engine lock: only the worker uses the
+        // frame slots while it runs, and the game thread's callbacks (shaders, textures, pool
+        // invalidation) would otherwise wait on GPU latency. A synchronous submit keeps the lock.
+        const bool unlock = std::this_thread::get_id() == submit_worker_.get_id() && lock.owns_lock() &&
+                            vkGetFenceStatus(device_, slot.fence) == VK_NOT_READY;
+        if (unlock) lock.unlock();
         // A GPU hang shows up here as a fence that never signals. Report what the slot was doing
         // every 2 s so a driver reset that kills the process still leaves a trail in the log.
         VkResult wr = VK_TIMEOUT;
@@ -10247,6 +10270,7 @@ uint64_t VulkanNvnEngine::execute_submit_locked(std::unique_lock<std::mutex> &lo
                           << ", last_cs=" << (slot.crumb_cs.empty() ? "-" : slot.crumb_cs) << ")\n";
             }
         }
+        if (unlock) lock.lock();
         vk_check_dev(wr, "wait frame slot fence");
     }
     {

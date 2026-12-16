@@ -58,6 +58,13 @@ QString OverlayHost::start(const QString& wanted) {
     if (path.isEmpty()) {
         QString dir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
         if (dir.isEmpty() || !QDir().mkpath(dir)) dir = QDir::tempPath();
+        // A launcher that was killed mid-game leaves its file behind (44 MB, in RAM on Linux).
+        // Only one launcher runs at a time, so another launcher's file is stale; Windows refuses
+        // to delete one a running game still maps, and Linux keeps such a mapping valid.
+        const QString mine = QStringLiteral("inkypaint-overlay-%1-").arg(QCoreApplication::applicationPid());
+        for (const QString& name : QDir(dir).entryList({QStringLiteral("inkypaint-overlay-*")}, QDir::Files)) {
+            if (!name.startsWith(mine)) QFile::remove(QDir(dir).filePath(name));
+        }
         path = QDir(dir).filePath(QStringLiteral("inkypaint-overlay-%1-%2")
             .arg(QCoreApplication::applicationPid()).arg(QRandomGenerator::global()->generate(), 8, 16, QChar('0')));
     } else {
@@ -321,7 +328,13 @@ void OverlayHost::dispatch(const InputEvent& e) {
     }
     case InputType::Wheel: {
         const QPointF at(e.fx, e.fy);
-        QWheelEvent ev(at, at, QPoint(), QPoint(0, int(e.y * 120)), buttons_, mods_, Qt::NoScrollPhase, false);
+        // High-resolution wheels and touchpads send fractions of a notch; keep the remainder so a
+        // run of small steps still scrolls instead of each rounding to nothing.
+        wheelRest_ += e.y * 120.0;
+        const int delta = int(wheelRest_);
+        wheelRest_ -= delta;
+        if (!delta) break;
+        QWheelEvent ev(at, at, QPoint(), QPoint(0, delta), buttons_, mods_, Qt::NoScrollPhase, false);
         QCoreApplication::sendEvent(window_, &ev);
         break;
     }

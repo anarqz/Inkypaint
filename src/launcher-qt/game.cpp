@@ -261,10 +261,17 @@ static QString findHelperTool(const QString& name, const QStringList& extraRel) 
     const QString root = Bundled::nxnativeRoot();
     if (!root.isEmpty()) {
         for (const QString& rel : extraRel) candidates << QDir(root).filePath(rel);
+        // A checkout's own build of the helper: package_linux_appimage.py publishes it to
+        // <scratch>/linux-helpers/<name>/publish/ (default scratch ../nxnative-scratch, or the
+        // portable toolchain's cache). Without it, a mod's shaders (Flexlion's menu) go untranslated.
+        const QString published = QStringLiteral("linux-helpers/") + name + QStringLiteral("/publish/") + name + kExe;
         QDir up(root);
         if (up.cdUp()) {
-            candidates << up.filePath(QStringLiteral("nxnative-scratch/") + QString(name).replace('_', '-') + '/' + name + kExe);
+            candidates << up.filePath(QStringLiteral("nxnative-scratch/") + published)
+                       << up.filePath(QStringLiteral("nxnative-scratch/") + QString(name).replace('_', '-') + '/' + name + kExe);
         }
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        if (!cache.isEmpty()) candidates << QDir(cache).filePath(QStringLiteral("inkypaint-linux-portable/") + published);
     }
     for (const QString& c : candidates) {
         if (QFileInfo(c).isFile() && isNativeExecutable(c)) return QDir::cleanPath(c);

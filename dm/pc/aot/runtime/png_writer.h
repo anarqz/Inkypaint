@@ -5,6 +5,7 @@
 // (uncompressed) deflate blocks. Large, but needs no compression library and is exact.
 // Used for album screenshots (nn::album::SaveScreenshot hands linear RGBA8).
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>

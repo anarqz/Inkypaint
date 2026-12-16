@@ -514,6 +514,20 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
     auto &horizon = *static_cast<HorizonBoot *>(ctx->rt);
     horizon.threads.check_interrupt(*ctx);
     if (horizon.threads.service(ctx, immediate)) return;
+    // Calls that touch no shared state are answered before the process-wide lock: every guest
+    // thread reads the tick and flushes the data cache often, and would otherwise queue on it.
+    switch (immediate) {
+    case 0x1e: // GetSystemTick(-> x0 ticks)
+        ctx->x[0] = host_cntvct();
+        return;
+    case 0x2a: // FlushEntireDataCache
+    case 0x2b: // FlushDataCache(addr=x0, size=x1)
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        ctx->x[0] = 0;
+        return;
+    default:
+        break;
+    }
     std::unique_lock lock(horizon.mutex);
     switch (immediate) {
     case 0x01: { // SetHeapSize
@@ -663,9 +677,6 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
         ctx->x[0] = ok ? 0 : InvalidHandle;
         return;
     }
-    case 0x1e: // GetSystemTick(-> x0 ticks)
-        ctx->x[0] = host_cntvct();
-        return;
     case 0x1f: { // ConnectToNamedPort
         const auto bytes = horizon.arena.readable_prefix(ctx->x[1], 12);
         const auto end = std::ranges::find(bytes, uint8_t{0});
@@ -798,11 +809,6 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
         ctx->x[1] = value;
         return;
     }
-    case 0x2a: // FlushEntireDataCache
-    case 0x2b: // FlushDataCache(addr=x0, size=x1)
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        ctx->x[0] = 0;
-        return;
     case 0x2c: // MapPhysicalMemory(addr=x0, size=x1)
     case 0x2d: // UnmapPhysicalMemory(addr=x0, size=x1)
     case 0x7c: // MapPhysicalMemoryUnsafe(addr=x0, size=x1)

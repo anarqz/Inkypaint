@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Gui Network Qml Quick QuickControls2 Widgets)
+find_package(Qt6 6.6 REQUIRED COMPONENTS Gui Network Qml Quick QuickControls2 Widgets)
 qt_standard_project_setup(REQUIRES 6.5)
 
 qt_add_executable(inkypaint WIN32
@@ -49,7 +49,7 @@ endif()
 set(INKYPAINT_DISCORD_APP_ID "1566012059571982356" CACHE STRING "Discord application ID")
 set(INKYPAINT_DISCORD_APP_ID_RAIDERS "" CACHE STRING "Discord Raiders application ID")
 unset(INKYPAINT_VERSION CACHE)
-set(INKYPAINT_VERSION "0.4.0")
+set(INKYPAINT_VERSION "0.4.1")
 target_compile_definitions(inkypaint PRIVATE
     INKYPAINT_DISCORD_APP_ID="${INKYPAINT_DISCORD_APP_ID}"
     INKYPAINT_DISCORD_APP_ID_RAIDERS="${INKYPAINT_DISCORD_APP_ID_RAIDERS}"

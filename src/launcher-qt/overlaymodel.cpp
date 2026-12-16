@@ -125,8 +125,10 @@ void OverlayModel::refreshMatchmaking() {
                              emit self->mmChanged();
                              return;
                          }
+                         const bool hadError = !self->mmError_.isEmpty();
                          self->mmError_.clear();
                          self->applyView(r.json().toVariantMap());
+                         if (hadError) emit self->mmChanged();
                      });
 }
 
@@ -144,6 +146,7 @@ void OverlayModel::mmAction(const QString& key, const QString& path, const QVari
     session->webCall("POST", webUrl(path), &json,
                      [self = QPointer<OverlayModel>(this)](const Grid0Response& r, const QString& error) {
                          if (!self) return;
+                         // The buttons wait on mmBusy_: its change is news even when the view isn't.
                          self->mmBusy_.clear();
                          if (!error.isEmpty() || !r.ok()) {
                              // webCall has already signed in again once, so a 401 here means the
@@ -157,13 +160,18 @@ void OverlayModel::mmAction(const QString& key, const QString& path, const QVari
                          }
                          self->mmError_.clear();
                          self->applyView(r.json().toVariantMap());
+                         emit self->mmChanged();
                      });
 }
 
 void OverlayModel::applyView(const QVariantMap& view) {
-    mm_ = view;
-    mmFetched_ = QDateTime::currentDateTime();
-    emit mmChanged();
+    // An unchanged answer leaves the page alone, since every change rebuilds its cards. The fetch
+    // time stays too: the waiting times count up from it, and unchanged ones are that old.
+    if (view != mm_) {
+        mm_ = view;
+        mmFetched_ = QDateTime::currentDateTime();
+        emit mmChanged();
+    }
 
     // Toasts for the player's own room: joining one, someone joining it, and
     // its match starting. The first view after the game starts is silent.

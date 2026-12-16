@@ -621,7 +621,7 @@ void tls_conn_cert_detail(Ctx *ctx) {
         size = rec[0];
         data = buf_addr + rec[1];
     } else {
-        if (conn->cert_count < index) { ctx->x[0] = ssl_result(128); return; }
+        if (index != 0) { ctx->x[0] = ssl_result(128); return; } // one DER certificate
         size = conn->cert_size;
     }
     write_mem(h, out_addr, size);

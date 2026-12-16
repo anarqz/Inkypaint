@@ -52,9 +52,10 @@ FocusScope {
         if (!flick) return
         const p = item.mapToItem(flick.contentItem, 0, 0)
         const margin = 24
-        if (p.y - margin < flick.contentY) flick.contentY = Math.max(0, p.y - margin)
+        const set = (y) => { if (flick.keep) flick.keep(y); else flick.contentY = y }
+        if (p.y - margin < flick.contentY) set(Math.max(0, p.y - margin))
         else if (p.y + item.height + margin > flick.contentY + flick.height)
-            flick.contentY = Math.min(Math.max(0, flick.contentHeight - flick.height), p.y + item.height + margin - flick.height)
+            set(Math.min(Math.max(0, flick.contentHeight - flick.height), p.y + item.height + margin - flick.height))
     }
     function back() {
         if (confirmKey !== "") { confirmKey = ""; return }
@@ -577,11 +578,30 @@ FocusScope {
 
     // ---- components
     component OverlayScroll: Flickable {
+        id: scroll
         clip: true
         contentWidth: width
         contentHeight: contentItem.childrenRect.height + 12
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        // Dragging the bar moves contentY without a flick, so its release keeps the spot too.
+        ScrollBar.vertical: ScrollBar {
+            policy: ScrollBar.AsNeeded
+            onPressedChanged: if (!pressed) scroll.keptY = scroll.contentY
+        }
+        // Where the player left the page. A refresh (every 3 s while matchmaking is open) rebuilds
+        // the page's cards, which shrinks the content for a moment and pulls the view back up;
+        // the view returns here once the cards are laid out again.
+        property real keptY: 0
+        function keep(y) {
+            keptY = y
+            contentY = y
+        }
+        onMovementEnded: keptY = contentY
+        onContentHeightChanged: {
+            if (moving) return
+            const y = Math.min(keptY, Math.max(0, contentHeight - height))
+            if (contentY !== y) contentY = y
+        }
     }
 
     component OverlayButton: InkButton {}
