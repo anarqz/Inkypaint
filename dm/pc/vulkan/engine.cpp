@@ -908,9 +908,13 @@ void VulkanNvnEngine::init_vulkan() {
                 (amd_proprietary || driver_props.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
                  driver_props.driverID == VK_DRIVER_ID_MESA_RADV);
             // Longshot #2821 / #1309: Polaris and Vega need static A2C and serialized pipeline builds.
+            // Integrated Vega (Raven/Picasso, Renoir, Cezanne, Lucienne, Barcelo) has the same
+            // GCN5 driver: a Picasso APU crashed inside amdvlk64 building pipelines in parallel.
+            const bool vega_apu = device_id == 0x15ddu || device_id == 0x15d8u || device_id == 0x1636u ||
+                device_id == 0x1638u || device_id == 0x164cu || device_id == 0x15e7u;
             const bool polaris_or_vega = (device_id & 0xffc0u) == 0x67c0u || device_id == 0x6fdfu ||
                 (device_id & 0xffe0u) == 0x6860u || (device_id & 0xffe0u) == 0x69a0u ||
-                (device_id & 0xfff0u) == 0x66a0u;
+                (device_id & 0xfff0u) == 0x66a0u || vega_apu;
             amd_serial_pipeline_builds_ = amd_proprietary && polaris_or_vega;
             if (const char *sp = std::getenv("DM_PC_AMD_SERIAL_PIPES"); sp && *sp)
                 amd_serial_pipeline_builds_ = (std::strcmp(sp, "0") != 0);
