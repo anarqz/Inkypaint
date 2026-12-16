@@ -2,44 +2,20 @@
 // Copyright 2026 the inkypaint contributors
 import QtQuick
 
+// A cut-corner plate. The image is rendered once per look by InkPlateProvider
+// (inkpaint.cpp) and nine-sliced, so resizing a plate never repaints it.
 Item {
     id: plate
     property color fill: Theme.panel
     property color edge: Theme.rim
     property real cut: 12
-    Canvas {
-        id: surface
+    readonly property int shownCut: Math.max(0, Math.round(Math.min(cut, (width - 1) / 2, (height - 1) / 2)))
+    BorderImage {
         anchors.fill: parent
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        Connections {
-            target: plate
-            function onFillChanged() { surface.requestPaint() }
-            function onEdgeChanged() { surface.requestPaint() }
-            function onCutChanged() { surface.requestPaint() }
-        }
-        onPaint: {
-            const ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
-            if (width <= 1 || height <= 1)
-                return
-            const right = width - 0.5
-            const bottom = height - 0.5
-            const cut = Math.max(0, Math.min(plate.cut, (width - 1) / 2, (height - 1) / 2))
-            ctx.beginPath()
-            ctx.moveTo(0.5 + cut, 0.5)
-            ctx.lineTo(right, 0.5)
-            ctx.lineTo(right, bottom - cut)
-            ctx.lineTo(right - cut, bottom)
-            ctx.lineTo(0.5, bottom)
-            ctx.lineTo(0.5, 0.5 + cut)
-            ctx.closePath()
-            ctx.fillStyle = plate.fill
-            ctx.fill()
-            ctx.lineWidth = 1
-            ctx.lineJoin = "bevel"
-            ctx.strokeStyle = plate.edge
-            ctx.stroke()
-        }
+        visible: plate.width > 1 && plate.height > 1
+        source: visible ? "image://inkplate/" + plate.fill.toString().slice(1) + "/" + plate.edge.toString().slice(1)
+                          + "/" + plate.shownCut + "/" + Math.max(1, Screen.devicePixelRatio).toFixed(2) : ""
+        border { left: plate.shownCut + 2; top: plate.shownCut + 2; right: plate.shownCut + 2; bottom: plate.shownCut + 2 }
+        smooth: true
     }
 }

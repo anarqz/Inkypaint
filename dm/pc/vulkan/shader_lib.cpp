@@ -1851,6 +1851,20 @@ void ShaderLibrary::init(VkPhysicalDevice gpu, VkDevice device, const std::files
     fragment_zero_w_ = fragment_zero_w;
     shader_dir_ = shader_dir;
     cache_path_ = pipeline_cache_path;
+    served_pack_ = served_loose_ = 0;
+    if (!shader_dir_.empty()) {
+        // One open file instead of three opens per shader (see docs/reference/shaders.md, shader pack).
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string why;
+        const bool ok = pack_.open(shader_dir_ / kShaderPackName, shader_pack_dir_stamp(shader_dir_), &why);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ok)
+            std::cerr << "[PC Vulkan] Shader pack: " << pack_.size() << " entries, index loaded in " << ms << " ms\n";
+        else if (!why.empty())
+            std::cerr << "[PC Vulkan] Shader pack ignored (" << why << "); reading loose shader files\n";
+        else
+            std::cerr << "[PC Vulkan] No shader pack yet; reading loose shader files\n";
+    }
 
     std::vector<uint8_t> initial_cache;
     if (!cache_path_.empty()) {
@@ -1999,6 +2013,7 @@ bool ShaderLibrary::allocate_c1(VkDeviceSize bytes, VkBuffer &out_buf, VkDeviceS
 }
 
 void ShaderLibrary::destroy() {
+    pack_.close();
     if (device_) {
         for (const auto &[h, layout] : layouts_) {
             if (layout.update_template) vkDestroyDescriptorUpdateTemplate(device_, layout.update_template, nullptr);
@@ -2164,6 +2179,18 @@ VkShaderModule ShaderLibrary::fragment_module(const CompiledShader &shader, uint
 const CompiledShader *ShaderLibrary::find_or_load(const std::string &hex_key, VkShaderStageFlagBits stage) {
     if (const auto it = shaders_.find(hex_key); it != shaders_.end()) return &it->second;
     if (shader_dir_.empty()) return nullptr;
+    if (uint64_t k; pack_.is_open() && shader_pack_parse_key(hex_key, k)) {
+        if (const auto *e = pack_.find(k)) {
+            std::vector<uint32_t> words;
+            std::string res_json;
+            std::vector<uint8_t> c1;
+            if (pack_.read(*e, words, res_json, c1)) {
+                ++served_pack_;
+                return register_spirv(hex_key, stage, words, res_json, c1);
+            }
+        }
+    }
+    // Not in the pack (translated after it was built, or no pack): the loose files.
     const auto path = shader_dir_ / (hex_key + ".spv");
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return nullptr;
@@ -2191,6 +2218,7 @@ const CompiledShader *ShaderLibrary::find_or_load(const std::string &hex_key, Vk
             cf.read(reinterpret_cast<char *>(c1.data()), clen);
         }
     }
+    ++served_loose_;
     return register_spirv(hex_key, stage, words, res_json, c1);
 }
 

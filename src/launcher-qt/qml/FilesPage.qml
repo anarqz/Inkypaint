@@ -62,6 +62,13 @@ PageScroll {
         Layout.fillWidth: true
     }
 
+    // extract/damaged-files.txt: the install was extracted with files that failed the hash check (Continue Anyway)
+    Banner {
+        visible: app.damagedInstall > 0
+        text: qsTr("This install has %1 damaged files from the hash check. If the game crashes or shows wrong pictures, they are the most likely cause. Prepare again from a good copy of the NSP to clear this.").arg(app.damagedInstall)
+        Layout.fillWidth: true
+    }
+
     // ---- setup
     ColumnLayout {
         visible: !page.showProgress && (!app.prepared || page.updatingFiles)
@@ -259,6 +266,7 @@ PageScroll {
                         onClicked: { prep.reset(); app.refresh(); app.pane = "play" }
                     }
                     InkButton { visible: prep.phase === "failed"; prominent: true; text: qsTr("Try Again"); onClicked: app.prepare() }
+                    InkButton { visible: prep.phase === "failed" && prep.damagedCount > 0; text: qsTr("Continue Anyway…"); onClicked: app.showDamagedAsk() }
                     InkButton { visible: prep.phase === "failed"; text: qsTr("Back"); onClicked: prep.reset() }
                     InkButton { text: details.visible ? qsTr("Hide Details") : qsTr("Details"); onClicked: details.visible = !details.visible }
                     InkButton {

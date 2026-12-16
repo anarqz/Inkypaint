@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include "audio_sink.h"
 #include "aspect_heap_budget.h"
 #include "grid0_net.h"
+#include "game_status.h"
 #include "kbm_input.h"
 #include "startup.h"
 #include "nvn_boot.h"
@@ -1520,6 +1524,14 @@ int main(int argc, char **argv) {
     std::signal(SIGPIPE, SIG_IGN);
     install_linux_crash_handlers();
 #endif
+#ifdef __linux__
+    // Development only: with Yama's ptrace_scope=1, only an ancestor may attach a debugger, and the
+    // launcher starts the game. DM_PC_ALLOW_DEBUGGER=1 lets gdb -p attach to a running game.
+    if (const char *dbg = std::getenv("DM_PC_ALLOW_DEBUGGER"); dbg && std::strcmp(dbg, "1") == 0) {
+        ::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        std::fprintf(stderr, "[PC] DM_PC_ALLOW_DEBUGGER=1: any process of this user may attach a debugger\n");
+    }
+#endif
     try {
         if (argc < 3 || argc > 11)
             throw std::invalid_argument("Usage: inkypaint-aot-run <linked directory> <--boot|module+hex offset> [x0..x7, hex]");
@@ -1674,11 +1686,15 @@ int main(int argc, char **argv) {
                 }
             } shutdown_guard{horizon};
             pc_aot::install_nvn_entry_points(runtime);
+            // The presence file and team light reader (game_status.cpp, build-gated); stopped
+            // before the guest threads, and it removes the presence file.
+            pc_aot::GameStatusHandle game_status;
             if (main_module) {
                 const auto sz_it = g_module_sizes.find(main_module->name);
                 install_sead_aspect_hooks(arena, runtime, horizon, main_module->base,
                                           sz_it != g_module_sizes.end() ? sz_it->second : 0);
                 install_splatoon3_kbm_and_ui_hooks(arena, runtime, main_module);
+                if (main_module->id) game_status = pc_aot::start_game_status(arena, main_module->id, main_module->base);
             }
             const std::filesystem::path dir = argv[1];
             auto plan = pc_aot::read_startup(dir / "startup.tsv");

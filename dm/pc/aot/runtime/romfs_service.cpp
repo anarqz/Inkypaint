@@ -159,7 +159,8 @@ struct RomFsService::Image {
 #endif
                   << ")\n";
         if (index->damaged)
-            std::cerr << "[RED] PC RomFS image contains " << index->damaged << " damaged entries\n";
+            std::cerr << "[RED] PC RomFS image " << path.string() << ": damaged files " << index->damaged
+                      << ": they failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); a crash or a wrong picture may come from their bytes\n";
     }
 
     bool read(void *buffer, size_t count, uint64_t offset) {
@@ -617,6 +618,13 @@ void RomFsService::commit(Ctx *context) {
     context->x[0] = 0;
 }
 
+// A file written as read by nx_extract --allow-damaged is named once, at its first open, as dm/host/hle_fs.c does: the log then says which damaged file the game reached before a crash
+static void report_damaged(img_ent &ent, std::string_view path) {
+    if (!(ent.flags & IMG_ENT_DAMAGED)) return;
+    if (__atomic_fetch_or(&ent.flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED) return;
+    std::cerr << "[RED] PC RomFS " << path << " failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong\n";
+}
+
 void RomFsService::open(Ctx *context) {
     const auto path = guest_string(context, context->x[1], 0x301);
     const uint32_t mode = static_cast<uint32_t>(context->x[2]);
@@ -679,6 +687,7 @@ void RomFsService::open(Ctx *context) {
                 if (mode != 1) { context->x[0] = FsFailure; return; }
                 const auto entry = ait->second->find(*path);
                 if (entry < 0 || !ait->second->index->e[entry].type) { context->x[0] = PathNotFound; return; }
+                report_damaged(ait->second->index->e[entry], *path);
                 const uint64_t handle = service.next_aoc_handle_;
                 auto out = arena(context).writable(context->x[0], sizeof handle);
                 if (out.empty()) { context->x[0] = InvalidAddress; return; }
@@ -696,6 +705,7 @@ void RomFsService::open(Ctx *context) {
     if (mode != 1) { context->x[0] = FsFailure; return; }
     const auto entry = image->find(*path);
     if (entry < 0 || !image->index->e[entry].type) { context->x[0] = PathNotFound; return; }
+    report_damaged(image->index->e[entry], *path);
     const auto handle = image->next_handle;
     auto out = arena(context).writable(context->x[0], sizeof handle);
     if (out.empty()) { context->x[0] = InvalidAddress; return; }

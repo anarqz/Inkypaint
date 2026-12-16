@@ -254,6 +254,23 @@ PageScroll {
                 }
             }
             RowLayout {
+                visible: tray.available
+                Layout.fillWidth: true
+                spacing: 16
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    spacing: 2
+                    InkText { text: qsTr("Keep running in the tray"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                    InkText { text: qsTr("Closing the window hides inkypaint in the system tray, and minimizing while playing takes it off the taskbar. Quit from the tray icon."); kind: "caption"; Layout.fillWidth: true }
+                }
+                InkSwitch {
+                    Accessible.name: qsTr("Keep running in the tray")
+                    checked: tray.closeToTray
+                    onToggled: tray.closeToTray = checked
+                }
+            }
+            RowLayout {
                 Layout.fillWidth: true
                 spacing: 16
                 ColumnLayout {

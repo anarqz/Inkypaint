@@ -1254,6 +1254,29 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** 12 of 12 boots with four hosts at once reached the title, with both fixes; a host that answers at once hung 1 of 4 in the same test.
 - **Note:** how it was found: the hung boots' logs diverged from good ones at the save probe (`DM_FS=1`), the thread dumps showed nothing but idle waits, and `DM_PROBE` on the state machine, then `peek` lines in a hung run's `DM_CTL` file, followed the pointers to the status word (a probe on the hot path slowed the boot enough to hide the race: 8 of 8 good).
 
+### PC online gate refused the LinkSol domain when the server was given as an address
+
+- **Symptom:** on the PC runtime online, posting a plaza drawing ends in a communication error right after the post is saved to the album (`[PC album] screenshot saved to …`); the server logs no upload (`ugcstore: upload opened` / `upload complete`) and the game log has no network line about it.
+- **Cause:** online, the runtime only resolves and opens TLS to Nintendo's console hosts (routed to LinkSol) and the LinkSol server's own domain (`grid0_is_server_domain` in `dm/pc/aot/runtime/grid0_net.cpp`), which holds `linksol.doughston.dev`, where the game uploads drawings. The domain is taken from `DM_GRID0_SERVER`; a server given as an address had no domain, so only the address itself passed. A launcher whose saved server was still the public server's old address, `89.168.58.206`, passed that address on, and the DNS and TLS gates refused the upload host with no log line (`getaddrinfo` answered "no such name", the TLS host check result 301).
+- **Fix:** the launcher passes `login.doughston.dev` for that saved address, as its own sign-in already did (`AppModel::launchGameProcess`); the runtime treats the public server's addresses as its name for the domain check, so a game started with the address still reaches the domain; any other address still allows only itself. Each host either gate refuses is logged once (`[RED] PC GRID0+ DNS: refused …` or `TLS: refused …`).
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.1 on Linux, a plaza post after the album save.
+- **Check:** `inkypaint-aot-grid0-test` (the old address opens the domain; another address allows only itself). With this fixed the post still failed, earlier, for the two causes in the next entries.
+
+### A plaza post failed on the account's cached Nintendo Account info
+
+- **Symptom:** on the PC runtime online, a plaza drawing post ends in a communication error about 6 s after the album save; the server logs no `IssueUploadUri`, and the game makes no DNS, connect or TLS call for the post.
+- **Cause:** after compressing the drawing, Splatoon 3 loads `nn::account::LoadCachedNintendoAccountInfo` and reads its `GetBirthday` (an age check) before asking for an upload address; it treats a failure as a communication error. The runtime answered every call with a failure.
+- **Fix:** with a LinkSol account (`grid0_user_handle_ready`), the call succeeds (`load_cached_na_info` in `dm/pc/aot/runtime/account_local.cpp`): the object holds an adult birthday in the Nintendo Account format and empty gender, country and region, at the offsets the SDK's getters read (`char[16]` at 0, `char[8]` at 16, `char[4]` at 32 and 36), and the work buffer is zeroed. Offline it still fails.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.1 on Linux, found with the call trace (`DM_PC_CALL_TRACE=1`, below).
+
+### libcurl's TLS handshake failed after it had succeeded
+
+- **Symptom:** on the PC runtime online, an HTTPS request a game makes through the SDK's libcurl fails right after `PC GRID0+ TLS: verified <host>`, with nothing sent; Splatoon 3's plaza upload showed 2321-4992 and nginx logged no request. Calls through the game's own OpenSSL (NPLN's gRPC) were not affected.
+- **Cause:** libcurl does its handshake with `nnsslConnectionDoHandshakeWithCertBuffer(conn, &size, &count)`, the C form of `Connection::DoHandshake(uint32_t*, uint32_t*)`, which fills the buffer `SetServerCertBuffer` named, if any (libcurl names one only to pin a public key). The runtime served it with the five-argument handler of `nnsslConnectionDoHandshakeWithBuffer`, so two leftover registers became the buffer and its size: the handshake answered "buffer too small" or wrote to a stray address. Behind it, the SDK's own `GetServerCertDetail` and `SetServerCertBuffer` check nn::ssl's IPC session, which the runtime never opens (it serves nn::ssl itself), so they fail every time, and the handshake never wrote the size and count the SDK reads back from the connection object (+20, +24).
+- **Fix:** the three-argument forms (C and C++) use the stored buffer, and a handshake with no buffer succeeds and reports only the size and count; the runtime serves `GetServerCertDetail` and `SetServerCertBuffer` and fills the object's fields as the SDK does (`dm/pc/aot/runtime/grid0_tls.cpp`, layouts from the SDK's disassembly in Splatoon 3's `subsdk0`).
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.1 on Linux: the plaza post uploads and commits (`ugcstore: upload complete`, `attachment set`).
+- **Tracing:** `DM_PC_NET_TRACE=1` logs DNS, connects and each nn::ssl call with its result; `DM_PC_CALL_TRACE=1` logs, for 15 s after an album save, every distinct indirect call the guest makes (import stubs by GOT slot, with the return address), which names the SDK step a game takes after an event; `DM_PC_ALLOW_DEBUGGER=1` lets gdb attach on Linux under Yama.
+
 ### Socket `Poll` and `Select` with nothing to wait on
 
 - **Symptom:** one thread at 100% CPU from boot, with one SVC in 99 s (`NexusRevolution Socket`, `main+0x92c7c4`, the game's network thread).

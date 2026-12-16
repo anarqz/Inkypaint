@@ -335,6 +335,16 @@ void KbmInput::apply_ini_entry(std::string_view section, std::string_view raw_ke
         settings_.gamepad_deadzone = parse_int(val, settings_.gamepad_deadzone, 0, 40);
         return;
     }
+    if (ieq(key, "touch")) {
+        // ScarletNX's touch screen setting: 0 off, 1 fingers, 2 fingers and the mouse's left button.
+        // The PC runtime has no finger input, so only 2 gives the game touches (from the mouse).
+        settings_.mouse_touch = parse_int(val, settings_.mouse_touch ? 2 : 0, 0, 2) == 2;
+        return;
+    }
+    if (ieq(key, "discord_presence_status")) {
+        settings_.discord_presence_status = parse_bool(val, settings_.discord_presence_status);
+        return;
+    }
     if (ieq(key, "gamepad_swap_ab") || ieq(key, "swap_a_b")) {
         settings_.gamepad_swap_ab = parse_bool(val, settings_.gamepad_swap_ab);
         return;
@@ -418,6 +428,7 @@ void KbmInput::configure_from_env() {
     env_bool("DM_PC_MOUSE_IN_MENUS", settings_.mouse_in_menus);
     env_int("DM_PC_DEADZONE", settings_.gamepad_deadzone, 0, 40);
     env_bool("DM_PC_SWAP_AB", settings_.gamepad_swap_ab);
+    env_bool("DM_PC_MOUSE_TOUCH", settings_.mouse_touch);
     env_bool("DM_PC_KBM_TRACE", settings_.kbm_trace);
     env_bool("DM_PC_MOUSELOOK_TRACE", settings_.mouselook_trace);
     if (const char *v = std::getenv("DM_ICON_PACK"); v && *v)
@@ -606,12 +617,29 @@ void KbmInput::release_all() {
     std::memset(held_, 0, sizeof held_);
     wheel_left_[0] = wheel_left_[1] = 0;
     moved_x_ = moved_y_ = 0.0f;
+    touch_down_ = false;
 }
 
 void KbmInput::release_mouse_buttons() {
     std::lock_guard lock(mutex_);
     for (int b = 0; b < 8; ++b) held_[kKbmMouseBase + b] = 0;
     wheel_left_[0] = wheel_left_[1] = 0;
+    touch_down_ = false;
+}
+
+void KbmInput::note_touch_button(bool down) {
+    std::lock_guard lock(mutex_);
+    if (down && !touch_down_) ++touch_press_;
+    touch_down_ = down;
+}
+
+bool KbmInput::touch_state(float &nx, float &ny, uint32_t &press) const {
+    std::lock_guard lock(mutex_);
+    nx = ptr_nx_;
+    ny = ptr_ny_;
+    press = touch_press_;
+    return touch_down_ && ptr_valid_ && settings_.mouse_touch && settings_.kbm_enabled &&
+           !overlay_open_.load(std::memory_order_relaxed);
 }
 
 void KbmInput::reset_aim() {

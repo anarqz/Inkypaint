@@ -17,6 +17,14 @@
 - **Found on:** [Diablo II: Resurrected](../../dm/games/0100726014352000/README.md), whose separate licence-only DLC package was truncated ([issue #2013](https://github.com/seedds/nxnative/issues/2013)). Main now has the shared [CASC/SHAD reader](shaders.md#blizzards-casc-storage-and-shad-containers); that separate shader-discovery fix does not repair missing package bytes. The reported base game alone (v0) remains unchecked, as the game note records.
 - **Check:** `dm/tools/tests/test_pfs0_storage.py` exercises synthetic payload truncation, out-of-range and overflowing spans, an empty file at EOF, and the CLI's damaged-input exit with and without `--allow-damaged`, with both normal and missing-final-NUL name tables.
 
+### The PC launcher's preparation stops at "files fail the NCA's hash check"
+
+- **Symptom:** preparing a game from its NSPs in the PC launcher fails after `nx_extract` lists `[RED] hash check failed: <file>` lines and `[RED] the NSP is damaged: <N> files fail the NCA's hash check`, exit code 3; `scripts/prepare_pc_title.py` had no way to pass `--allow-damaged`, so the player could only start over.
+- **Cause:** the game files: an incomplete copy or a broken download (Splatoon 3 base + 12.0.1: 44 models and sound streams). The NSP script and `nx_extract` already offered `--allow-damaged`; the PC path did not.
+- **Fix:** `prepare_pc_title.py --allow-damaged` passes it to each `nx_extract` extraction (game and DLC). Without it, a stop on files that fail the hash check (that message only: a truncated or malformed container, or a filesystem whose own tables fail the check, is a plain error, since [`--allow-damaged` cannot read those](#pfs0-files-extend-beyond-a-truncated-package)) prints the progress event `{"ev": "damaged", "count": N, "files": [first 200], "listed": n}` and exits 3. The launcher then asks whether to continue anyway, with the files listed, and runs the same preparation with `--allow-damaged`. An extraction with damaged files lists them in `extract/damaged-files.txt`; a clean one removes it. While it exists, the Files page warns, an abnormal exit names the files as the likeliest cause, and support logs carry the list. The PC runtime names each damaged file at its first open (`romfs_service.cpp`, as `dm/host/hle_fs.c`), so a crash's log shows which one the game reached.
+- **Found on:** Splatoon 3 (`0100C2500FC20000`, the PC build) from a player's Windows build log.
+- **Check:** `dm/tools/tests/test_prepare_damaged.py` runs the script against a stand-in `nx_extract`.
+
 ### PFS0 file-name table missing its final NUL
 
 - **Symptom:** package identification stops with `ValueError: subsection not found` in `pfs0_names`, or LibHac reports `ResultFsPathNotFound` opening the last file of an NSP.

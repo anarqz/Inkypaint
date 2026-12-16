@@ -21,6 +21,8 @@ public:
 
     void set_image(std::filesystem::path path);
     void set_save_dir(std::filesystem::path path);
+    // The save root (DM_SAVE): save/, cache/, album/ and sdmc/ are in it.
+    std::filesystem::path save_root() const { return default_save_root(); }
     void set_mods(std::filesystem::path mods_dir, std::string mods_off = {});
     void set_aoc_dir(std::filesystem::path aoc_dir);
     int aoc_count() const;

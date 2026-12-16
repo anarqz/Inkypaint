@@ -6,11 +6,17 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Gui Network Qml Quick QuickControls2)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Gui Network Qml Quick QuickControls2 Widgets)
 qt_standard_project_setup(REQUIRES 6.5)
 
 qt_add_executable(inkypaint WIN32
     main.cpp
+    tray.cpp tray.h
+    overlayhost.cpp overlayhost.h
+    overlayinput.cpp overlayinput.h
+    overlaymodel.cpp overlaymodel.h
+    ../../dm/pc/overlay/overlay_shm.h
+    inkpaint.cpp inkpaint.h
     launchersettings.cpp launchersettings.h
     game.cpp game.h
     inifile.cpp inifile.h
@@ -30,6 +36,8 @@ qt_add_executable(inkypaint WIN32
     shortcutsmodel.cpp shortcutsmodel.h
     scarlet_migration.cpp scarlet_migration.h
     translator.cpp translator.h)
+
+include(controller.cmake)
 
 add_library(inkypaint-shortcuts STATIC ../launcher/Shortcuts/shortcuts.cpp)
 target_include_directories(inkypaint-shortcuts PUBLIC ../launcher/Shortcuts/include)
@@ -64,7 +72,8 @@ qt_add_qml_module(inkypaint
         qml/SettingsPage.qml qml/ControlsPage.qml qml/KeyboardMouseMap.qml qml/OnlinePage.qml qml/ModsPage.qml qml/SplatMark.qml qml/HudCard.qml qml/InkButton.qml
         qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/InkSlider.qml
         qml/StepBadge.qml qml/Banner.qml qml/Avatar.qml qml/InkBackdrop.qml qml/FileRow.qml
-        qml/PlayerRow.qml qml/SignInCard.qml qml/PixelIcon.qml qml/HudPlate.qml)
+        qml/PlayerRow.qml qml/SignInCard.qml qml/PixelIcon.qml qml/HudPlate.qml
+        qml/OverlayPanel.qml)
 
 set(dist "${CMAKE_CURRENT_SOURCE_DIR}/../../dist/launcher")
 set_source_files_properties("${dist}/AppIcon-1024.png" PROPERTIES QT_RESOURCE_ALIAS AppIcon.png)
@@ -79,12 +88,19 @@ if(launcher_catalogs)
     qt_add_resources(inkypaint i18n PREFIX /inkypaint/i18n BASE "${dist}/i18n" FILES ${launcher_catalogs})
 endif()
 
-target_link_libraries(inkypaint PRIVATE Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2)
+target_link_libraries(inkypaint PRIVATE Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::Widgets)
 if(WIN32)
     target_sources(inkypaint PRIVATE inkypaint.rc)
     target_link_libraries(inkypaint PRIVATE crypt32)
     target_compile_definitions(inkypaint PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 endif()
+
+# The overlay reads its offscreen frames back through QRhi (<rhi/qrhi.h>,
+# whose include path comes with GuiPrivate on Qt 6.6+).
+find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+target_link_libraries(inkypaint PRIVATE Qt6::GuiPrivate)
+# The overlay's shared memory layout, shared with the game (dm/pc/overlay).
+target_include_directories(inkypaint PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../dm/pc/overlay")
 
 install(TARGETS inkypaint RUNTIME DESTINATION .)
 
@@ -94,8 +110,10 @@ if(BUILD_TESTING)
         game.cpp game.h inifile.cpp inifile.h keynames.cpp keynames.h gamesettings.cpp gamesettings.h
         grid0.cpp grid0.h grid0patches.cpp grid0patches.h ed25519.cpp ed25519.h modfiles.cpp modfiles.h preparer.cpp preparer.h
         scarlet_migration.cpp scarlet_migration.h
-        translator.cpp translator.h)
-    target_include_directories(inkypaint-launcher-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        translator.cpp translator.h
+        overlayinput.cpp overlayinput.h)
+    target_include_directories(inkypaint-launcher-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../dm/pc/overlay")
     target_link_libraries(inkypaint-launcher-test PRIVATE Qt6::Gui Qt6::Network inkypaint-shortcuts)
     if(WIN32)
         target_link_libraries(inkypaint-launcher-test PRIVATE crypt32)
@@ -104,4 +122,10 @@ if(BUILD_TESTING)
         qt_add_resources(inkypaint-launcher-test test_i18n PREFIX /inkypaint/i18n BASE "${dist}/i18n" FILES ${launcher_catalogs})
     endif()
     add_test(NAME launcher_nxnative COMMAND inkypaint-launcher-test)
+
+    add_executable(inkypaint-test-controller tests/launcher_controller.cpp controllerinput.cpp focusnav.cpp)
+    target_include_directories(inkypaint-test-controller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(inkypaint-test-controller PRIVATE Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2 SDL3::SDL3)
+    add_test(NAME launcher_controller COMMAND inkypaint-test-controller)
+    set_tests_properties(launcher_controller PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
 endif()

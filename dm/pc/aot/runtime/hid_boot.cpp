@@ -11,7 +11,9 @@
 #include "kbm_input.h"
 #include "motion_fusion.h"
 #include "npad_state.h"
+#include "dsu_client.h"
 #include "sdl3_gamepad.h"
+#include "touch_input.h"
 
 #include <algorithm>
 #include <array>
@@ -111,9 +113,13 @@ template<uint32_t Style, bool History> void get_npad(Ctx *ctx) {
     if constexpr (History) ctx->x[0] = count;
 }
 
+std::mutex g_touch_mutex;
+MouseTouch g_mouse_touch;
+
 template<size_t Points, bool History> void get_touch(Ctx *ctx) {
-    // nxnative's empty TouchScreenState: i64 sampling, i32 count, i32
-    // reserved, then Points records of 0x28 bytes.
+    // nn::hid::TouchScreenState<Points>: i64 sampling, i32 count, i32 reserved, then Points
+    // TouchState records of 0x28 bytes. The mouse is one finger (touch_input.h); the history
+    // is the finger's own, newest first, padded with older empty samples.
     constexpr size_t stride = 0x10 + Points * 0x28;
     const auto count = History ? std::clamp(static_cast<int32_t>(ctx->x[1]), 0, int(MaxHistory)) : 1;
     if (count > 0) {
@@ -122,8 +128,31 @@ template<size_t Points, bool History> void get_touch(Ctx *ctx) {
         if (output.size() != size) throw std::runtime_error("Invalid HID touch buffer");
         std::ranges::fill(output, uint8_t{0});
         auto sampling = int64_t(host_cntvct() / (host_cntfrq() / 250)) + MaxHistory;
-        for (int i = 0; i < count; ++i, --sampling)
-            std::memcpy(output.data() + i * stride, &sampling, sizeof sampling);
+        float nx = 0.0f, ny = 0.0f;
+        uint32_t press = 0;
+        const bool down = global_kbm_input().touch_state(nx, ny, press);
+        std::array<TouchSnapshot, MaxHistory> snaps{};
+        size_t have = 0;
+        {
+            std::lock_guard lock(g_touch_mutex);
+            g_mouse_touch.step(sampling, down, press, nx, ny);
+            have = g_mouse_touch.history(snaps.data(), size_t(count));
+        }
+        int64_t prev = sampling + 1;
+        for (int i = 0; i < count; ++i) {
+            uint8_t *entry = output.data() + i * stride;
+            if (size_t(i) < have) {
+                const auto &s = snaps[size_t(i)];
+                prev = s.sampling;
+                const int32_t n = std::min<int32_t>(s.count, int32_t(Points));
+                std::memcpy(entry, &s.sampling, sizeof s.sampling);
+                std::memcpy(entry + 8, &n, sizeof n);
+                if (n) std::memcpy(entry + 0x10, &s.touch, sizeof s.touch);
+            } else {
+                --prev;
+                std::memcpy(entry, &prev, sizeof prev);
+            }
+        }
     }
     if constexpr (History) ctx->x[0] = count;
 }
@@ -222,6 +251,11 @@ struct HostImuReader {
             push_switch_sample(acc_sw, rot_sw);
         });
         sdl3_gamepad().ensure_started();
+        // Motion from a DSU server, for pads that SDL drives without sensors:
+        // Switch 2 controllers through a Bluetooth bridge, for one. Only when
+        // the active SDL pad has no sensors of its own.
+        DsuClient::start([this](const float acc_sw[3], const float rot_sw[3]) { push_switch_sample(acc_sw, rot_sw); },
+                         [] { return !sdl3_gamepad().has_imu(); });
 #if defined(_WIN32)
         std::thread([this] {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -242,6 +276,9 @@ struct HostImuReader {
     // rot_sw: angular velocity in rad/s (+X pitch nose up, +Y roll right-down, +Z yaw left)
     void push_switch_sample(const float acc_sw[3], const float rot_sw[3], uint64_t sample_ns = 0) {
         if (motion_off) return;
+        // While the in-game overlay is open the game gets no input; gyro aim
+        // would otherwise keep turning the camera behind it.
+        if (global_kbm_input().overlay_open()) return;
         for (int i = 0; i < 3; ++i)
             if (!std::isfinite(acc_sw[i]) || !std::isfinite(rot_sw[i])) return;
         const uint64_t now = monotonic_ns();

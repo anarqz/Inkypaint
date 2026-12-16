@@ -2,6 +2,7 @@
 #pragma once
 
 #include "format.h"
+#include "game_overlay.h"
 #include "dmsh_abi.h"
 #include "horizon_boot.h"
 #include "nvn_backend.h"
@@ -316,6 +317,11 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
         VkDeviceSize allocation_bytes = 0;
+        // Suballocation in a shared texture memory block (RADV), released by destroy_texture.
+        // block_id 0 means the image owns `memory` (or has none).
+        uint32_t block_id = 0;
+        VkDeviceSize block_offset = 0;
+        VkDeviceSize block_size = 0;
         std::unordered_map<SubViewKey, VkImageView, SubViewKeyHash> sub_views;
         VkFormat vk_format = VK_FORMAT_UNDEFINED;
         VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
@@ -361,13 +367,17 @@ private:
     };
 
     struct TextureMemoryBlock {
-        VkDeviceMemory memory;
-        VkDeviceSize used;
-        uint32_t memory_type;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint32_t memory_type = 0;
+        uint32_t id = 0;
+        uint32_t live = 0;
+        // Free ranges (offset, size), sorted by offset and coalesced.
+        std::vector<std::pair<VkDeviceSize, VkDeviceSize>> free;
     };
     static constexpr VkDeviceSize TextureMemoryBlockSize = 32ull << 20;
     std::vector<TextureMemoryBlock> texture_memory_blocks_;
     bool pool_texture_memory_ = false;
+    uint32_t next_texture_block_id_ = 1;
 
     // A small stand-in render target for DM_PC_SUB_RT_TEX, held outside textures_.
     CachedTexture rt_substitute_{};
@@ -605,8 +615,20 @@ private:
     };
     MemoryBudget query_memory_budget() const;
     void log_memory_budget(const char *where) const;
+    // At the first memory-log interval: log shaders served from shaders.pack vs loose files and
+    // start the background pack refresh (shader_pack.h).
+    void shader_pack_tick();
+    bool shader_pack_ticked_ = false;
+    std::thread shader_pack_thread_;
+    std::atomic<bool> shader_pack_cancel_{false};
     void create_image_memory(CachedTexture &texture, const VkImageCreateInfo &info, bool cached = false);
-    bool bind_cached_image_memory(VkImage image, const VkMemoryRequirements &requirements, uint32_t memory_type);
+    bool bind_cached_image_memory(CachedTexture &texture, const VkMemoryRequirements &requirements, uint32_t memory_type);
+    void release_cached_image_memory(CachedTexture &texture);
+    // Texture lifetime: a cached image lives until the storage it was created from is released
+    // (its memory pool finalized). retire_textures_locked unlinks every cache entry and pointer to
+    // the matching images at once and queues their destruction behind the GPU's last ticket.
+    uint64_t retire_textures_locked(uint64_t start, uint64_t end, bool by_guest_address);
+    void flush_deferred_textures(uint64_t fence_ticket);
     void destroy_texture(CachedTexture &texture);
     bool reclaim_completed_snapshots(uint64_t min_idle_tickets = 0);
     BufferAlloc create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags props,
@@ -947,6 +969,8 @@ private:
     std::atomic<uint64_t> total_wait_us_{0};
     PerfOverlay perf_overlay_;
     std::atomic<bool> perf_overlay_enabled_{false};
+    // The launcher-drawn in-game overlay (Shift+Tab / Home); a no-op without the launcher.
+    GameOverlay game_overlay_;
     [[maybe_unused]] bool f3_was_down_ = false;
     uint64_t last_log_desc_hits_ = 0;
     uint64_t last_log_skip_program_ = 0;
@@ -1063,6 +1087,20 @@ uint32_t t2b_trace_count_ = 0;
         BufferAlloc buf;
     };
     std::deque<DeferredBuffer> deferred_buffers_;
+    struct DeferredTexture {
+        uint64_t ticket = 0;
+        CachedTexture tex;
+    };
+    std::deque<DeferredTexture> deferred_textures_;
+    struct DeferredFramebuffer {
+        uint64_t ticket = 0;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+    };
+    std::deque<DeferredFramebuffer> deferred_framebuffers_;
+    uint64_t textures_retired_total_ = 0;
+    // NVN virtual pools (guest pool object -> reserved range). The engine keeps no pool entry for
+    // them, but textures are keyed by their virtual addresses, so finalize must find the range.
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> virtual_pools_;
 
     std::unordered_map<uint64_t, BoundProgram> programs_;
     BoundProgram *bound_gfx_prog_ = nullptr;
@@ -1417,6 +1455,14 @@ uint32_t t2b_trace_count_ = 0;
     bool has_last_cursor_ = false;
     double last_cursor_x_ = 0.0;
     double last_cursor_y_ = 0.0;
+    // In-game overlay input (window thread only). Opening it frees the cursor;
+    // closing it gives capture back if the game had it.
+    void set_game_overlay_open(bool open);
+    void overlay_cursor_px(double wx, double wy, float &x, float &y) const;
+    bool overlay_restore_capture_ = false;
+    bool overlay_home_was_down_ = false;
+    uint64_t overlay_latched_buttons_ = 0;
+    bool overlay_latched_stick_ = false;
     std::string dump_frame_path_;
     std::vector<uint64_t> dump_frames_;
     uint64_t passdump_frame_ = 0;

@@ -234,6 +234,23 @@ QString Bundled::prepareScript() {
     return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("scripts/prepare_pc_title.py"));
 }
 
+// A checkout carries helper binaries built for other systems (the repository's dmsh_xlate is the
+// macOS one). Handing one to the game makes every runtime shader translation fail to start.
+static bool isNativeExecutable(const QString& path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QByteArray m = f.read(4);
+    if (m.size() < 4) return false;
+#if defined(Q_OS_WIN)
+    return m.startsWith("MZ");
+#elif defined(Q_OS_MACOS)
+    const quint32 be = (quint32(uchar(m[0])) << 24) | (quint32(uchar(m[1])) << 16) | (quint32(uchar(m[2])) << 8) | uchar(m[3]);
+    return be == 0xcafebabeu || be == 0xfeedfacfu || be == 0xcffaedfeu || be == 0xfeedfaceu || be == 0xcefaedfeu;
+#else
+    return m == QByteArray("\x7f" "ELF", 4);
+#endif
+}
+
 static QString findHelperTool(const QString& name, const QStringList& extraRel) {
     const QString appDir = QCoreApplication::applicationDirPath();
     QStringList candidates;
@@ -250,7 +267,7 @@ static QString findHelperTool(const QString& name, const QStringList& extraRel) 
         }
     }
     for (const QString& c : candidates) {
-        if (QFileInfo(c).isFile()) return QDir::cleanPath(c);
+        if (QFileInfo(c).isFile() && isNativeExecutable(c)) return QDir::cleanPath(c);
     }
     return {};
 }

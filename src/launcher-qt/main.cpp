@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "appmodel.h"
+#include "controllerinput.h"
+#include "inkpaint.h"
 #include "launchersettings.h"
+#include "overlay_shm.h"
+#include "overlayhost.h"
+#include "overlaymodel.h"
 #include "presencemodel.h"
 #include "shortcutsmodel.h"
 #include "translator.h"
+#include "tray.h"
 #include "updater.h"
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFontDatabase>
-#include <QGuiApplication>
+#include <QApplication>
+#include <QProcessEnvironment>
+#include <qpa/qwindowsysteminterface.h>
 #include <QIcon>
 #include <QLibraryInfo>
 #include <QLocale>
@@ -60,10 +68,16 @@ int main(int argc, char** argv) {
             return directMain(argc, argv);
 
     QGuiApplication::setApplicationDisplayName("inkypaint");
-    QGuiApplication app(argc, argv);
+    // QApplication rather than QGuiApplication: the tray's icon and menu are widgets.
+    QApplication app(argc, argv);
     app.setWindowIcon(QIcon(":/inkypaint/assets/AppIcon.png"));
     QQuickStyle::setStyle("Basic");
     migrateLauncherSettings();
+
+    // A second start shows the launcher that is already running (often hidden
+    // in the tray) instead of opening another copy.
+    std::function<void()> activate = [] {};
+    if (!LauncherTray::claimSingleInstance(&app, [&activate] { activate(); })) return 0;
 
     AppModel model;
     LauncherTranslator translator;
@@ -90,11 +104,13 @@ int main(int argc, char** argv) {
     PresenceModel presence(&model);
     ShortcutsModel shortcuts(&model);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &presence, [&presence] { presence.shutdown(); });
+    LauncherTray tray(&model);
 
     Updater updater(AppModel::version());
     QTimer::singleShot(1500, &updater, [&updater] { updater.check(); });
 
     QQmlApplicationEngine engine;
+    registerInkPaint(&engine);
     QString displayFont;
     const auto fontPath = QCoreApplication::applicationDirPath() + QStringLiteral("/project-paintball.ttf");
     if (const int fontId = QFontDatabase::addApplicationFont(fontPath); fontId >= 0)
@@ -103,6 +119,16 @@ int main(int argc, char** argv) {
     engine.rootContext()->setContextProperty("app", &model);
     engine.rootContext()->setContextProperty("updater", &updater);
     engine.rootContext()->setContextProperty("shortcuts", &shortcuts);
+    engine.rootContext()->setContextProperty("tray", &tray);
+    // The in-game overlay: rendered here, drawn by the game (overlayhost.h).
+    OverlayModel overlay(model.online());
+    engine.rootContext()->setContextProperty("overlay", &overlay);
+    OverlayHost overlayHost(&engine, &overlay);
+    model.setGameEnvironmentHook([&overlayHost](QProcessEnvironment& env) {
+        const QString path = overlayHost.start();
+        if (!path.isEmpty()) env.insert(QString::fromLatin1(inky_overlay::kEnvPath), path);
+    });
+    QObject::connect(&model, &AppModel::gameEnded, &overlayHost, [&overlayHost] { overlayHost.stop(); });
     QObject::connect(&model, &AppModel::languageChanged, &engine, [&] {
         loadLanguage();
         shortcuts.refreshAccounts();
@@ -117,17 +143,16 @@ int main(int argc, char** argv) {
     if (engine.rootObjects().isEmpty()) return 1;
 
     auto* window = qobject_cast<QQuickWindow*>(engine.rootObjects().first());
-    QObject::connect(&model, &AppModel::minimizeRequested, window, [window, &model] {
-        if (model.gamingMode()) window->hide();
-        else window->showMinimized();
-    });
-    QObject::connect(&model, &AppModel::restoreRequested, window, [window, &model] {
-        if (model.gamingMode()) window->showFullScreen();
-        else window->showNormal();
-        window->raise();
-        window->requestActivate();
-    });
+    tray.attach(window);
+    // Gamepads drive the launcher window's focus while it is active and shown.
+    ControllerInput controller(window);
+    activate = [&tray] { tray.showWindow(); };
+    QObject::connect(&model, &AppModel::minimizeRequested, &tray, &LauncherTray::minimizeWindow);
+    QObject::connect(&model, &AppModel::restoreRequested, &tray, &LauncherTray::showWindow);
 
+    // Test only: sample data for the damaged-copy popup and the Files page warning, and the game's close request
+    if (!qEnvironmentVariable("INKYPAINT_DAMAGED_SAMPLE").isEmpty()) model.useDamagedSample(qEnvironmentVariable("INKYPAINT_DAMAGED_SAMPLE") == QLatin1String("ask"));
+    if (!qEnvironmentVariable("INKYPAINT_QUIT_SAMPLE").isEmpty()) QTimer::singleShot(500, &model, [&model] { model.sampleQuitRequest(); });
     if (!qEnvironmentVariable("INKYPAINT_PANE").isEmpty()) model.setPane(qEnvironmentVariable("INKYPAINT_PANE"));
     const QString shot = qEnvironmentVariable("INKYPAINT_SCREENSHOT");
     if (!shot.isEmpty()) {
@@ -135,6 +160,23 @@ int main(int argc, char** argv) {
             window->grabWindow().save(shot);
             QCoreApplication::quit();
         });
+    }
+    // Test only: INKYPAINT_OVERLAY_SELFTEST=<path> creates the overlay's shm
+    // file at <path> with sample data and no game, for a fake game to drive
+    // (see README, "In-game overlay"). The launcher window stays hidden, as
+    // with "Minimize while playing".
+    const QString selftest = qEnvironmentVariable("INKYPAINT_OVERLAY_SELFTEST");
+    if (!selftest.isEmpty()) {
+        overlay.useSampleData();
+        if (overlayHost.start(selftest).isEmpty()) return 1;
+        window->hide();
+        // The offscreen QPA keeps a hidden window as the focus window, which
+        // a desktop session doesn't; the overlay's focus needs none.
+        QWindowSystemInterface::handleFocusWindowChanged(nullptr);
+        QTimer::singleShot(300, &overlay, [&overlay] {
+            overlay.showToast(QStringLiteral("Marina"), QObject::tr("Started playing Splatoon 3"), QStringLiteral("00000000000000a1"));
+        });
+        qInfo().noquote() << "[overlay] self-test shm" << selftest;
     }
     return app.exec();
 }

@@ -7,6 +7,7 @@
 #include "kbm_input.h"
 #include "sdl3_gamepad.h"
 #include "ui_icons.h"
+#include "game_status.h"
 #include "nvn.h"
 #include "nvn_program.h"
 extern "C" {
@@ -47,8 +48,10 @@ extern "C" {
 #endif
 #else
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 #if defined(INKYPAINT_PC_WINDOW) && !defined(INKYPAINT_PC_MAC_WINDOW) && defined(INKYPAINT_HAS_LIBJPEG)
 #include <cstdio>
 #include <jpeglib.h>
@@ -529,6 +532,8 @@ VkFormatProperties VulkanNvnEngine::cached_format_props(VkFormat fmt) {
 }
 
 VulkanNvnEngine::~VulkanNvnEngine() {
+    shader_pack_cancel_ = true;
+    if (shader_pack_thread_.joinable()) shader_pack_thread_.join();
     destroy_vulkan();
 #ifdef _WIN32
     if (present_timer_) CloseHandle(present_timer_);
@@ -609,7 +614,35 @@ void VulkanNvnEngine::init_vulkan() {
         });
         glfwSetKeyCallback(glfw_window_, [](GLFWwindow *w, int key, int /*scancode*/, int action, int mods) {
             auto *self = static_cast<VulkanNvnEngine *>(glfwGetWindowUserPointer(w));
-            if (!self || action == GLFW_REPEAT) return;
+            if (!self) return;
+            auto &overlay = self->game_overlay_;
+            if (overlay.visible()) {
+                // While the overlay is open every key is the launcher's, repeats included
+                // (held Backspace or arrows in its text fields); the game sees none.
+                const bool press = action != GLFW_RELEASE;
+                if (press && action == GLFW_PRESS && key == GLFW_KEY_TAB && (mods & GLFW_MOD_SHIFT)) {
+                    self->set_game_overlay_open(false);
+                    return;
+                }
+                if (press && action == GLFW_PRESS && key == GLFW_KEY_ESCAPE) {
+                    self->set_game_overlay_open(false);
+                    return;
+                }
+                // Fullscreen (F11, Alt+Enter) and Alt+F4 keep working below; they return
+                // before the game's keyboard handling.
+                const bool alt = (mods & GLFW_MOD_ALT) != 0;
+                const bool window_key = key == GLFW_KEY_F11 ||
+                    (alt && (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER || key == GLFW_KEY_F4));
+                if (!window_key) {
+                    overlay.push_key(key, press, mods);
+                    return;
+                }
+            } else if (action == GLFW_PRESS && key == GLFW_KEY_TAB && (mods & GLFW_MOD_SHIFT) &&
+                       overlay.launcher_alive()) {
+                self->set_game_overlay_open(true);
+                return;
+            }
+            if (action == GLFW_REPEAT) return;
             const bool down = (action == GLFW_PRESS);
             // Alt+Enter / F11 fullscreen and Alt+F4 close stay handled without leaking into guest input.
             const bool alt_held = (mods & GLFW_MOD_ALT) != 0;
@@ -627,6 +660,9 @@ void VulkanNvnEngine::init_vulkan() {
                 self->mouse_was_captured_before_menu_ = false;
                 return;
             }
+            // Escape with the mouse free (and the overlay closed: it took the key above) asks the
+            // launcher whether to close the game; without the launcher the key goes on as usual.
+            if (down && key == GLFW_KEY_ESCAPE && pc_aot::request_launcher_quit()) return;
             auto &kbm = pc_aot::global_kbm_input();
             if (kbm.on_key(key, down)) {
                 const bool want = !self->mouse_captured_ && kbm.mouse_takeable();
@@ -634,10 +670,22 @@ void VulkanNvnEngine::init_vulkan() {
                 self->mouse_was_captured_before_menu_ = want;
             }
         });
+        glfwSetCharCallback(glfw_window_, [](GLFWwindow *w, unsigned int codepoint) {
+            auto *self = static_cast<VulkanNvnEngine *>(glfwGetWindowUserPointer(w));
+            if (self && self->game_overlay_.visible()) self->game_overlay_.push_char(codepoint);
+        });
         glfwSetMouseButtonCallback(glfw_window_, [](GLFWwindow *w, int button, int action, int /*mods*/) {
             auto *self = static_cast<VulkanNvnEngine *>(glfwGetWindowUserPointer(w));
             if (!self) return;
             const bool down = (action == GLFW_PRESS);
+            if (self->game_overlay_.visible()) {
+                double cx = 0.0, cy = 0.0;
+                glfwGetCursorPos(w, &cx, &cy);
+                float ox = 0.0f, oy = 0.0f;
+                self->overlay_cursor_px(cx, cy, ox, oy);
+                self->game_overlay_.push_mouse_button(button, down, ox, oy);
+                return;
+            }
             auto &kbm = pc_aot::global_kbm_input();
             if (!self->mouse_captured_ && down && button == GLFW_MOUSE_BUTTON_LEFT &&
                 glfwGetWindowAttrib(w, GLFW_FOCUSED) && kbm.mouse_takeable()) {
@@ -647,6 +695,8 @@ void VulkanNvnEngine::init_vulkan() {
                 self->mouse_was_captured_before_menu_ = true;
                 return;
             }
+            // The free mouse's left button is also a finger on the game's touch screen.
+            if (button == GLFW_MOUSE_BUTTON_LEFT) kbm.note_touch_button(down && !self->mouse_captured_);
             if (!self->mouse_captured_ && kbm.settings().mouse_in_menus && kbm.menu_active() &&
                 button == GLFW_MOUSE_BUTTON_LEFT) {
                 kbm.on_menu_click(down);
@@ -661,6 +711,12 @@ void VulkanNvnEngine::init_vulkan() {
         glfwSetCursorPosCallback(glfw_window_, [](GLFWwindow *w, double xpos, double ypos) {
             auto *self = static_cast<VulkanNvnEngine *>(glfwGetWindowUserPointer(w));
             if (!self) return;
+            if (self->game_overlay_.visible()) {
+                float ox = 0.0f, oy = 0.0f;
+                self->overlay_cursor_px(xpos, ypos, ox, oy);
+                self->game_overlay_.push_mouse_move(ox, oy);
+                return;
+            }
             auto &kbm = pc_aot::global_kbm_input();
             if (self->mouse_captured_) {
                 if (self->has_last_cursor_) {
@@ -683,6 +739,14 @@ void VulkanNvnEngine::init_vulkan() {
         glfwSetScrollCallback(glfw_window_, [](GLFWwindow *w, double /*xoffset*/, double yoffset) {
             auto *self = static_cast<VulkanNvnEngine *>(glfwGetWindowUserPointer(w));
             if (!self) return;
+            if (self->game_overlay_.visible()) {
+                double cx = 0.0, cy = 0.0;
+                glfwGetCursorPos(w, &cx, &cy);
+                float ox = 0.0f, oy = 0.0f;
+                self->overlay_cursor_px(cx, cy, ox, oy);
+                self->game_overlay_.push_wheel(static_cast<float>(yoffset), ox, oy);
+                return;
+            }
             pc_aot::global_kbm_input().on_wheel(static_cast<float>(yoffset));
         });
         apply_window_icon();
@@ -2069,6 +2133,7 @@ void VulkanNvnEngine::destroy_vulkan() {
         pipeline_work_.clear();
         wait_device_idle();
         perf_overlay_.destroy(device_);
+        game_overlay_.destroy(device_);
 #ifdef INKYPAINT_PC_WINDOW
         destroy_swapchain();
         for (const auto &slot : present_slots_) {
@@ -2102,6 +2167,10 @@ void VulkanNvnEngine::destroy_vulkan() {
         cur_samp_pool_ = nullptr;
         cur_samp_pool_addr_ = 0;
         for (auto &[k, tex] : textures_) destroy_texture(tex);
+        for (auto &dt : deferred_textures_) destroy_texture(dt.tex);
+        deferred_textures_.clear();
+        for (auto &df : deferred_framebuffers_) vkDestroyFramebuffer(device_, df.fb, nullptr);
+        deferred_framebuffers_.clear();
         for (auto &block : texture_memory_blocks_) vkFreeMemory(device_, block.memory, nullptr);
         texture_memory_blocks_.clear();
         for (auto &[source, snapshot] : feedback_snapshots_) destroy_texture(snapshot.texture);
@@ -2191,10 +2260,35 @@ VulkanNvnEngine::MemoryBudget VulkanNvnEngine::query_memory_budget() const {
     return result;
 }
 
+void VulkanNvnEngine::shader_pack_tick() {
+    if (shader_pack_ticked_) return;
+    shader_pack_ticked_ = true;
+    std::cerr << "[PC Vulkan] Shaders loaded so far: " << shader_lib_.served_from_pack() << " from shaders.pack ("
+              << shader_lib_.pack_entries() << " entries), " << shader_lib_.served_from_loose() << " from loose files\n";
+    const auto dir = shader_lib_.shader_dir();
+    if (dir.empty() || shader_pack_thread_.joinable()) return;
+    // After the first presents, off the game's threads: fold loose shaders into the pack so the
+    // next boot opens one file. Never on the boot path.
+    shader_pack_thread_ = std::thread([dir, cancel = &shader_pack_cancel_] {
+        shader_pack_lower_thread_priority();
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto r = build_shader_pack(dir, cancel);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!r.error.empty()) {
+            if (r.error != "cancelled") std::cerr << "[PC Vulkan] Shader pack refresh failed: " << r.error << '\n';
+        } else if (r.written) {
+            std::cerr << "[PC Vulkan] Shader pack written: " << r.entries << " entries (" << r.added_loose
+                      << " new from loose files) in " << s << " s; used from the next boot\n";
+        }
+    });
+}
+
 void VulkanNvnEngine::log_memory_budget(const char *where) const {
     const auto heaps = query_memory_budget();
     std::cerr << "[PC Vulkan] memory (" << where << "): cached images=" << (cached_image_bytes_ >> 20)
               << " MiB (" << textures_.size() << " textures, " << feedback_snapshots_.size() << " snapshots)"
+              << ", blocks=" << texture_memory_blocks_.size()
+              << ", retired=" << textures_retired_total_ << " (deferred " << deferred_textures_.size() << ')'
               << ", mirrors=" << (mirror_bytes_used_ >> 20) << " MiB"
               << ", host_imp=" << (host_imported_bytes_ >> 20) << " MiB"
               // The other unbounded structures, so a run that grows names the one that grew.
@@ -2221,6 +2315,7 @@ void VulkanNvnEngine::destroy_texture(CachedTexture &tex) {
     if (tex.view) vkDestroyImageView(device_, tex.view, nullptr);
     if (tex.image) vkDestroyImage(device_, tex.image, nullptr);
     if (tex.memory) vkFreeMemory(device_, tex.memory, nullptr);
+    release_cached_image_memory(tex);
     cached_image_bytes_ -= tex.allocation_bytes;
     tex = {};
 }
@@ -2242,17 +2337,30 @@ bool VulkanNvnEngine::reclaim_completed_snapshots(uint64_t min_idle_tickets) {
     return reclaimed;
 }
 
-bool VulkanNvnEngine::bind_cached_image_memory(VkImage image, const VkMemoryRequirements &req,
+bool VulkanNvnEngine::bind_cached_image_memory(CachedTexture &tex, const VkMemoryRequirements &req,
                                                uint32_t memory_type) {
-    // Cached textures are retained until shutdown. Only optimal images use
-    // these blocks, so sharing them never crosses buffer/image granularity.
-    auto block = std::find_if(texture_memory_blocks_.rbegin(), texture_memory_blocks_.rend(),
-                              [memory_type](const auto &entry) { return entry.memory_type == memory_type; });
+    // Small optimal images share 32 MiB blocks (fewer kernel BOs per submit on RADV). A block keeps
+    // a coalesced free list and a live count: a retired image returns its range, and an empty
+    // block is freed, so the images of a finalized memory pool give their VRAM back.
+    // Only optimal images use these blocks, so sharing them never crosses buffer/image granularity.
     const auto align = [alignment = req.alignment](VkDeviceSize offset) {
         return (offset + alignment - 1) & ~(alignment - 1);
     };
-    if (block == texture_memory_blocks_.rend() ||
-        align(block->used) + req.size > TextureMemoryBlockSize) {
+    TextureMemoryBlock *block = nullptr;
+    size_t range_index = 0;
+    for (auto &candidate : texture_memory_blocks_) {
+        if (candidate.memory_type != memory_type) continue;
+        for (size_t i = 0; i < candidate.free.size(); ++i) {
+            const auto [off, size] = candidate.free[i];
+            if (align(off) + req.size <= off + size) {
+                block = &candidate;
+                range_index = i;
+                break;
+            }
+        }
+        if (block) break;
+    }
+    if (!block) {
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = TextureMemoryBlockSize;
         allocation.memoryTypeIndex = memory_type;
@@ -2262,18 +2370,69 @@ bool VulkanNvnEngine::bind_cached_image_memory(VkImage image, const VkMemoryRequ
             return false;
         vk_check_dev(result, "allocate cached image block");
         try {
-            texture_memory_blocks_.push_back({memory, 0, memory_type});
+            TextureMemoryBlock fresh;
+            fresh.memory = memory;
+            fresh.memory_type = memory_type;
+            fresh.id = next_texture_block_id_++;
+            if (!next_texture_block_id_) next_texture_block_id_ = 1;
+            fresh.free.emplace_back(0, TextureMemoryBlockSize);
+            texture_memory_blocks_.push_back(std::move(fresh));
         } catch (...) {
             vkFreeMemory(device_, memory, nullptr);
             throw;
         }
         cached_image_bytes_ += TextureMemoryBlockSize;
-        block = texture_memory_blocks_.rbegin();
+        block = &texture_memory_blocks_.back();
+        range_index = 0;
     }
-    const auto offset = align(block->used);
-    vk_check_dev(vkBindImageMemory(device_, image, block->memory, offset), "bind cached image memory");
-    block->used = offset + req.size;
+    const auto [range_off, range_size] = block->free[range_index];
+    const VkDeviceSize offset = align(range_off);
+    vk_check_dev(vkBindImageMemory(device_, tex.image, block->memory, offset), "bind cached image memory");
+    // Carve [offset, offset + size) out of the free range; the alignment gap stays free.
+    const VkDeviceSize tail_off = offset + req.size;
+    const VkDeviceSize range_end = range_off + range_size;
+    block->free.erase(block->free.begin() + static_cast<ptrdiff_t>(range_index));
+    auto pos = block->free.begin() + static_cast<ptrdiff_t>(range_index);
+    if (tail_off < range_end) pos = block->free.insert(pos, {tail_off, range_end - tail_off});
+    if (offset > range_off) block->free.insert(pos, {range_off, offset - range_off});
+    ++block->live;
+    tex.block_id = block->id;
+    tex.block_offset = offset;
+    tex.block_size = req.size;
     return true;
+}
+
+void VulkanNvnEngine::release_cached_image_memory(CachedTexture &tex) {
+    if (!tex.block_id) return;
+    const auto it = std::ranges::find_if(texture_memory_blocks_,
+                                         [id = tex.block_id](const auto &b) { return b.id == id; });
+    tex.block_id = 0;
+    // Shutdown frees every block before the snapshots and staging images; nothing left to return.
+    if (it == texture_memory_blocks_.end()) return;
+    auto &block = *it;
+    if (block.live) --block.live;
+    if (!block.live) {
+        vkFreeMemory(device_, block.memory, nullptr);
+        cached_image_bytes_ -= TextureMemoryBlockSize;
+        texture_memory_blocks_.erase(it);
+        return;
+    }
+    auto &f = block.free;
+    const VkDeviceSize off = tex.block_offset, end = tex.block_offset + tex.block_size;
+    auto pos = std::ranges::lower_bound(f, off, {}, [](const auto &r) { return r.first; });
+    pos = f.insert(pos, {off, tex.block_size});
+    // Coalesce with the following and the preceding range.
+    if (auto next = pos + 1; next != f.end() && next->first == end) {
+        pos->second += next->second;
+        f.erase(next);
+    }
+    if (pos != f.begin()) {
+        auto prev = pos - 1;
+        if (prev->first + prev->second == pos->first) {
+            prev->second += pos->second;
+            f.erase(pos);
+        }
+    }
 }
 
 void VulkanNvnEngine::create_image_memory(CachedTexture &tex, const VkImageCreateInfo &info, bool cached) {
@@ -2301,7 +2460,7 @@ void VulkanNvnEngine::create_image_memory(CachedTexture &tex, const VkImageCreat
         ai.memoryTypeIndex = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         if (cached && pool_texture_memory_ && !img_slack && req.size <= TextureMemoryBlockSize / 4 &&
             !dedicated.requiresDedicatedAllocation && !dedicated.prefersDedicatedAllocation &&
-            bind_cached_image_memory(tex.image, req, ai.memoryTypeIndex))
+            bind_cached_image_memory(tex, req, ai.memoryTypeIndex))
             return;
         VkMemoryDedicatedAllocateInfo dedicated_allocation{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
         if (dedicated.requiresDedicatedAllocation) {
@@ -2685,6 +2844,113 @@ void VulkanNvnEngine::retire_pool_buffer(PoolEntry &pool) {
     destroy_buffer(pool.gpu);
 }
 
+uint64_t VulkanNvnEngine::retire_textures_locked(uint64_t start, uint64_t end, bool by_guest_address) {
+    if (start >= end || textures_.empty()) return 0;
+    // An image belongs to the range its first byte lies in: its backing (physical pool) address,
+    // or for a virtual pool the guest address it was keyed by. Aliases inside a live pool are
+    // never touched here; only storage the game has released.
+    std::vector<decltype(textures_)::iterator> doomed;
+    for (auto it = textures_.begin(); it != textures_.end(); ++it) {
+        const auto &ct = it->second;
+        const uint64_t a = by_guest_address ? ct.guest_address
+                                            : (ct.backing_address ? ct.backing_address : ct.guest_address);
+        if (a && a >= start && a < end) doomed.push_back(it);
+    }
+    if (doomed.empty()) return 0;
+
+    std::unordered_set<const CachedTexture *> gone;
+    std::unordered_set<VkImageView> views;
+    gone.reserve(doomed.size());
+    for (const auto &it : doomed) {
+        const auto &ct = it->second;
+        gone.insert(&ct);
+        if (ct.view) views.insert(ct.view);
+        for (const auto &[k, v] : ct.sub_views) views.insert(v);
+    }
+    const auto is_gone = [&gone](const CachedTexture *p) { return p && gone.contains(p); };
+    const uint64_t ticket = active_submit_ticket_ ? active_submit_ticket_ : last_gpu_ticket_;
+    const bool done = ticket <= completed_ticket_atomic_.load(std::memory_order_acquire);
+    const auto retire = [&](CachedTexture &tex) {
+        if (done) destroy_texture(tex);
+        else deferred_textures_.push_back({ticket, std::move(tex)});
+        tex = {};
+    };
+
+    // Every pointer to these images, in one step, so nothing can reach them after this call.
+    std::erase_if(tex_by_serial_, [&](const auto &kv) { return is_gone(kv.second); });
+    std::erase_if(cpu_uploaded_textures_, is_gone);
+    for (const auto &it : doomed) {
+        if (const auto ait = textures_by_address_.find(it->second.guest_address); ait != textures_by_address_.end()) {
+            std::erase_if(ait->second, is_gone);
+            if (ait->second.empty()) textures_by_address_.erase(ait);
+        }
+        // Snapshots are keyed by their source's address; a later image at a recycled node address
+        // must not find this one's snapshot.
+        if (const auto sit = feedback_snapshots_.find(&it->second); sit != feedback_snapshots_.end()) {
+            retire(sit->second.texture);
+            feedback_snapshots_.erase(sit);
+        }
+    }
+    for (auto &src : draw_feedback_sources_)
+        if (is_gone(src)) src = nullptr;
+    bool rt_gone = is_gone(active_depth_);
+    for (uint32_t i = 0; i < active_color_.size(); ++i)
+        rt_gone |= is_gone(active_color_[i]) || is_gone(active_staged_block_rt_[i].dst);
+    if (rt_gone) {
+        // The game released the storage of a bound target; it must bind new targets before drawing.
+        active_color_.fill(nullptr);
+        active_color_views_.fill(VK_NULL_HANDLE);
+        active_color_count_ = 0;
+        active_depth_ = nullptr;
+        active_depth_view_ = VK_NULL_HANDLE;
+        active_staged_block_rt_ = {};
+        active_staged_block_mask_ = 0;
+        staged_block_needs_load_mask_ = 0;
+        linear_color_mask_ = 0;
+        written_linear_colors_ = 0;
+    }
+    // Framebuffers name views by handle; a destroyed view's handle value can be reused by a new one.
+    for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
+        bool hit = false;
+        for (uint32_t i = 0; i < it->first.count && i < it->first.views.size() && !hit; ++i)
+            hit = views.contains(it->first.views[i]);
+        if (!hit) { ++it; continue; }
+        if (done) vkDestroyFramebuffer(device_, it->second, nullptr);
+        else deferred_framebuffers_.push_back({ticket, it->second});
+        it = framebuffers_.erase(it);
+    }
+    // Resolved descriptor-pool entries and prepared bindings hold CachedTexture pointers.
+    for (auto &[addr, table] : tex_pools_) {
+        if (++table.epoch == 0) {
+            for (auto &e : table.entries) e.gen = 0;
+            table.epoch = 1;
+        }
+    }
+    for (auto &pb : prepared_tex_bindings_) pb = {};
+    prepared_tex_layout_ = nullptr;
+    ++tex_cache_epoch_;
+    ++desc_resource_epoch_;
+    invalidate_desc_fastpath();
+
+    for (const auto &it : doomed) {
+        retire(it->second);
+        textures_.erase(it);
+    }
+    textures_retired_total_ += doomed.size();
+    return doomed.size();
+}
+
+void VulkanNvnEngine::flush_deferred_textures(uint64_t fence_ticket) {
+    while (!deferred_framebuffers_.empty() && deferred_framebuffers_.front().ticket <= fence_ticket) {
+        vkDestroyFramebuffer(device_, deferred_framebuffers_.front().fb, nullptr);
+        deferred_framebuffers_.pop_front();
+    }
+    while (!deferred_textures_.empty() && deferred_textures_.front().ticket <= fence_ticket) {
+        destroy_texture(deferred_textures_.front().tex);
+        deferred_textures_.pop_front();
+    }
+}
+
 void VulkanNvnEngine::flush_deferred_buffers(uint64_t fence_ticket) {
     while (!deferred_buffers_.empty() && deferred_buffers_.front().ticket <= fence_ticket) {
         destroy_buffer(deferred_buffers_.front().buf);
@@ -2708,7 +2974,12 @@ static void log_pool(uint64_t size, uint32_t flags, bool imported, bool device_l
 
 void VulkanNvnEngine::on_memory_pool_init(uint64_t pool_guest_addr, uint64_t storage_addr,
                                           uint64_t size, uint32_t flags) {
-    if (!storage_addr || !size || (flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) return;
+    if (!storage_addr || !size) return;
+    if (flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) {
+        std::lock_guard lock(mutex_);
+        virtual_pools_[pool_guest_addr] = {storage_addr, size};
+        return;
+    }
     std::unique_lock lock(mutex_);
     if (pool_guest_to_storage_.contains(pool_guest_addr)) {
         // Replay any queued commands against the old pool before replacing it.
@@ -2749,6 +3020,13 @@ void VulkanNvnEngine::on_memory_pool_init(uint64_t pool_guest_addr, uint64_t sto
 void VulkanNvnEngine::on_memory_pool_finalize(uint64_t pool_guest_addr) {
     drain_submit_queue();
     std::lock_guard lock(mutex_);
+    if (const auto vit = virtual_pools_.find(pool_guest_addr); vit != virtual_pools_.end()) {
+        // The reservation is released after this call; images keyed by its addresses are dead.
+        const auto [start, size] = vit->second;
+        virtual_pools_.erase(vit);
+        retire_textures_locked(start, start + size, true);
+        return;
+    }
     const auto map_it = pool_guest_to_storage_.find(pool_guest_addr);
     if (map_it == pool_guest_to_storage_.end()) return;
     if (const auto it = pools_by_storage_.find(map_it->second); it != pools_by_storage_.end()) {
@@ -2764,6 +3042,10 @@ void VulkanNvnEngine::on_memory_pool_finalize(uint64_t pool_guest_addr) {
         retire_pool_buffer(it->second);
         ++desc_resource_epoch_;
         invalidate_pool_mru(&it->second);
+        // The pool's storage is gone, and with it every image created from it. Nothing else ever
+        // released a cached image, so each scene's textures and targets stayed in VRAM for the
+        // rest of the run (Splatoon 3: 8 GiB after an evening of battles, past the heap budget).
+        retire_textures_locked(it->second.storage_addr, it->second.storage_addr + it->second.size, false);
         pools_by_storage_.erase(it);
         rebuild_pools_sorted();
     }
@@ -3125,15 +3407,35 @@ static std::string hex_encode_bytes(std::span<const uint8_t> data) {
     return out;
 }
 
+// True when the file starts with this platform's executable header. A repository checkout
+// carries the macOS dmsh_xlate; on Linux it passes X_OK but every exec fails with ENOEXEC.
+static bool is_native_executable_format(const std::filesystem::path &p) {
+    std::ifstream f(p, std::ios::binary);
+    unsigned char m[4] = {};
+    if (!f.read(reinterpret_cast<char *>(m), sizeof m)) return false;
+#if defined(_WIN32)
+    return m[0] == 'M' && m[1] == 'Z';
+#elif defined(__APPLE__)
+    const uint32_t be = (uint32_t(m[0]) << 24) | (uint32_t(m[1]) << 16) | (uint32_t(m[2]) << 8) | m[3];
+    return be == 0xcafebabeu || be == 0xfeedfacfu || be == 0xcffaedfeu || be == 0xfeedfaceu || be == 0xcefaedfeu;
+#else
+    return m[0] == 0x7f && m[1] == 'E' && m[2] == 'L' && m[3] == 'F';
+#endif
+}
+
 static bool is_executable_tool(const std::filesystem::path &p) {
     if (p.empty()) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(p, ec)) return false;
-#ifdef _WIN32
-    return true;
-#else
-    return ::access(p.c_str(), X_OK) == 0;
+#ifndef _WIN32
+    if (::access(p.c_str(), X_OK) != 0) return false;
 #endif
+    if (!is_native_executable_format(p)) {
+        std::cerr << "[RED] [PC Vulkan] Ignoring shader translator " << p.string()
+                  << ": not an executable for this platform\n";
+        return false;
+    }
+    return true;
 }
 
 static std::filesystem::path find_dmsh_xlate_tool(const std::filesystem::path &shader_dir) {
@@ -3176,9 +3478,11 @@ static std::filesystem::path find_dmsh_xlate_tool(const std::filesystem::path &s
     return {};
 }
 
-static bool run_dmsh_xlate_process(const std::filesystem::path &exe,
-                                   const std::filesystem::path &jobs_file,
-                                   const std::filesystem::path &out_dir) {
+enum class XlateRun { Ok, Failed, CannotStart };
+
+static XlateRun run_dmsh_xlate_process(const std::filesystem::path &exe,
+                                       const std::filesystem::path &jobs_file,
+                                       const std::filesystem::path &out_dir) {
 #ifdef _WIN32
     auto quote_win = [](const std::wstring &s) -> std::wstring {
         std::wstring q = L"\"";
@@ -3206,40 +3510,41 @@ static bool run_dmsh_xlate_process(const std::filesystem::path &exe,
                                    nul != INVALID_HANDLE_VALUE ? TRUE : FALSE,
                                    CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) return false;
+    if (!ok) return XlateRun::CannotStart;
     WaitForSingleObject(pi.hProcess, 30000);
     DWORD exit_code = 1;
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return exit_code == 0;
+    return exit_code == 0 ? XlateRun::Ok : XlateRun::Failed;
 #else
     const std::string exe_s = exe.string();
     const std::string jobs_s = jobs_file.string();
     const std::string out_s = out_dir.string();
-    const pid_t pid = ::fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        const int devnull = ::open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            ::dup2(devnull, STDOUT_FILENO);
-            ::dup2(devnull, STDERR_FILENO);
-            if (devnull > STDERR_FILENO) ::close(devnull);
-        }
-        char *const argv[] = {
-            const_cast<char *>(exe_s.c_str()),
-            const_cast<char *>(jobs_s.c_str()),
-            const_cast<char *>(out_s.c_str()),
-            nullptr,
-        };
-        ::execv(exe_s.c_str(), argv);
-        ::_exit(127);
-    }
+    // posix_spawn, not fork: the game maps hundreds of GB and holds GBs resident, and fork
+    // copies its page tables (tens of ms each time) on the thread that is binding shaders.
+    posix_spawn_file_actions_t fa;
+    if (::posix_spawn_file_actions_init(&fa) != 0) return XlateRun::CannotStart;
+    ::posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    ::posix_spawn_file_actions_adddup2(&fa, STDOUT_FILENO, STDERR_FILENO);
+    char *const argv[] = {
+        const_cast<char *>(exe_s.c_str()),
+        const_cast<char *>(jobs_s.c_str()),
+        const_cast<char *>(out_s.c_str()),
+        nullptr,
+    };
+    pid_t pid = -1;
+    const int rc = ::posix_spawn(&pid, exe_s.c_str(), &fa, nullptr, argv, environ);
+    ::posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) return XlateRun::CannotStart;
     int status = 0;
     while (::waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return false;
+        if (errno != EINTR) return XlateRun::Failed;
     }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    // 127 is the shell convention for "could not exec" (posix_spawn implementations that
+    // report exec failure through the child's exit status rather than the return value).
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 127) return XlateRun::CannotStart;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? XlateRun::Ok : XlateRun::Failed;
 #endif
 }
 
@@ -3329,10 +3634,11 @@ static bool extract_runtime_xlate_job(pc_aot::HorizonBoot &host, const pc_aot::N
     return true;
 }
 
-static void execute_runtime_xlate_batch(const std::filesystem::path &xlate_exe,
+// Returns false only when the translator itself could not be started.
+static bool execute_runtime_xlate_batch(const std::filesystem::path &xlate_exe,
                                         const std::filesystem::path &cache_dir,
                                         std::vector<RuntimeXlateJob> &jobs) {
-    if (jobs.empty() || xlate_exe.empty()) return;
+    if (jobs.empty() || xlate_exe.empty()) return true;
     static std::atomic<uint64_t> s_seq{1};
     const uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
 #ifdef _WIN32
@@ -3344,7 +3650,7 @@ static void execute_runtime_xlate_batch(const std::filesystem::path &xlate_exe,
     std::error_code ec;
     const auto work = std::filesystem::temp_directory_path(ec) /
                       ("inkypaint-rt-spv-" + std::to_string(pid) + "-" + std::to_string(seq));
-    if (ec || !std::filesystem::create_directories(work, ec)) return;
+    if (ec || !std::filesystem::create_directories(work, ec)) return true;
 
     struct Cleanup {
         std::filesystem::path dir;
@@ -3360,10 +3666,10 @@ static void execute_runtime_xlate_batch(const std::filesystem::path &xlate_exe,
         const auto bin_path = work / (j.key + ".bin");
         {
             std::ofstream out(bin_path, std::ios::binary | std::ios::trunc);
-            if (!out) return;
+            if (!out) return true;
             out.write(reinterpret_cast<const char *>(j.raw_code.data()),
                       static_cast<std::streamsize>(j.raw_code.size()));
-            if (!out.good()) return;
+            if (!out.good()) return true;
         }
         if (i > 0) json += ",";
         json += "{\"key\":\"";
@@ -3385,12 +3691,12 @@ static void execute_runtime_xlate_batch(const std::filesystem::path &xlate_exe,
     const auto jobs_file = work / "jobs.json";
     {
         std::ofstream out(jobs_file, std::ios::binary | std::ios::trunc);
-        if (!out) return;
+        if (!out) return true;
         out.write(json.data(), static_cast<std::streamsize>(json.size()));
-        if (!out.good()) return;
+        if (!out.good()) return true;
     }
 
-    run_dmsh_xlate_process(xlate_exe, jobs_file, work);
+    if (run_dmsh_xlate_process(xlate_exe, jobs_file, work) == XlateRun::CannotStart) return false;
 
     const bool can_cache = !cache_dir.empty();
     if (can_cache) std::filesystem::create_directories(cache_dir, ec);
@@ -3428,6 +3734,7 @@ static void execute_runtime_xlate_batch(const std::filesystem::path &xlate_exe,
         }
         j.ok = true;
     }
+    return true;
 }
 
 void VulkanNvnEngine::on_program_set_shaders(const pc_aot::NvnProgramInfo &program) {
@@ -3465,8 +3772,13 @@ void VulkanNvnEngine::on_program_set_shaders(const pc_aot::NvnProgramInfo &progr
             const auto xlate_exe = dmsh_xlate_path_;
             const auto cache_dir = shader_lib_.shader_dir();
             lock.unlock();
-            execute_runtime_xlate_batch(xlate_exe, cache_dir, pending);
+            const bool started = execute_runtime_xlate_batch(xlate_exe, cache_dir, pending);
             lock.lock();
+            if (!started && !dmsh_xlate_path_.empty()) {
+                std::cerr << "[RED] [PC Vulkan] Runtime shader translator " << dmsh_xlate_path_.string()
+                          << " could not be started; shaders missing from the pack stay missing this session\n";
+                dmsh_xlate_path_.clear();
+            }
             uint32_t batch_ok = 0;
             for (const auto &j : pending) {
                 if (j.ok && shader_lib_.register_spirv(j.key, j.vk_stage, j.spv_words, j.res_json, j.constants)) {
@@ -9963,6 +10275,8 @@ uint64_t VulkanNvnEngine::execute_submit_locked(std::unique_lock<std::mutex> &lo
     }
     poll_completed_fences();
     flush_deferred_buffers(completed_ticket_atomic_.load(std::memory_order_acquire));
+    // Images are released only here, under mutex_ (texture blocks, cached_image_bytes_).
+    flush_deferred_textures(completed_ticket_atomic_.load(std::memory_order_acquire));
     vk_check(vkResetFences(device_, 1, &slot.fence), "reset frame slot fence", &device_lost_);
     vk_check(vkResetCommandPool(device_, slot.cmd_pool, 0), "reset frame command pool", &device_lost_);
     // Persist descriptor sets across frames whenever no referenced image/pool/overflow buffer
@@ -10840,6 +11154,17 @@ void VulkanNvnEngine::execute_present_locked(std::unique_lock<std::mutex> &lock,
                 perf_overlay_.record_blit(gpu_, device_, slot.cmd, swapchain_images_[img_idx],
                                           swapchain_extent_, device_name_);
             }
+            // The launcher's overlay goes over everything, the perf HUD included.
+            game_overlay_.publish_state(swapchain_extent_.width, swapchain_extent_.height,
+                                        perf_overlay_enabled_.load(std::memory_order_relaxed));
+            {
+                // A new overlay size (the window was resized) reallocates its image, which
+                // earlier presents may still read; drain them first. Not a per-frame cost.
+                const bool may_realloc = game_overlay_.wants_realloc() && wait_device_idle() == VK_SUCCESS;
+                game_overlay_.record(gpu_, device_, slot.cmd, static_cast<uint32_t>(next_present_slot_), may_realloc, swapchain_images_[img_idx],
+                                     img_idx, static_cast<uint32_t>(swapchain_images_.size()), swapchain_format_,
+                                     swapchain_extent_);
+            }
 
             VkImageMemoryBarrier to_pres{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             to_pres.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -11038,6 +11363,7 @@ void VulkanNvnEngine::execute_present_locked(std::unique_lock<std::mutex> &lock,
             }
         }
         log_memory_budget("present");
+        shader_pack_tick();
         acc_gpu_ms_ = 0.0;
         max_frame_ms_ = 0.0;
         acc_frame_ms_ = 0.0;
@@ -11108,7 +11434,7 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
                 if (fs_key && !fullscreen_key_was_down_) toggle_fullscreen();
                 fullscreen_key_was_down_ = fs_key;
                 const bool f3_down = glfwGetKey(glfw_window_, GLFW_KEY_F3) == GLFW_PRESS;
-                if (f3_down && !f3_was_down_)
+                if (f3_down && !f3_was_down_ && !game_overlay_.visible())
                     perf_overlay_enabled_.store(!perf_overlay_enabled_.load(std::memory_order_relaxed), std::memory_order_relaxed);
                 f3_was_down_ = f3_down;
             }
@@ -11253,7 +11579,7 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
             fullscreen_key_was_down_ = fs_key;
         }
         const bool f3_down_sync = glfwGetKey(glfw_window_, GLFW_KEY_F3) == GLFW_PRESS;
-        if (f3_down_sync && !f3_was_down_)
+        if (f3_down_sync && !f3_was_down_ && !game_overlay_.visible())
             perf_overlay_enabled_.store(!perf_overlay_enabled_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         f3_was_down_ = f3_down_sync;
         if (glfwWindowShouldClose(glfw_window_)) {
@@ -11343,6 +11669,18 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
                 perf_overlay_.push_sample(ps);
                 perf_overlay_.record_blit(gpu_, device_, slot.cmd, swapchain_images_[img_idx],
                                           swapchain_extent_, device_name_);
+            }
+            // The launcher's overlay goes over everything, the perf HUD included.
+            game_overlay_.publish_state(swapchain_extent_.width, swapchain_extent_.height,
+                                        perf_overlay_enabled_.load(std::memory_order_relaxed));
+            {
+                // Staging is per slot: this ring's slots follow the async ring's.
+                // A new overlay size (the window was resized) reallocates its image, which
+                // earlier presents may still read; drain them first. Not a per-frame cost.
+                const bool may_realloc = game_overlay_.wants_realloc() && wait_device_idle() == VK_SUCCESS;
+                game_overlay_.record(gpu_, device_, slot.cmd, static_cast<uint32_t>(present_slots_.size() + current_frame_), may_realloc, swapchain_images_[img_idx],
+                                     img_idx, static_cast<uint32_t>(swapchain_images_.size()), swapchain_format_,
+                                     swapchain_extent_);
             }
 
             VkImageMemoryBarrier to_pres{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -11627,6 +11965,7 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
         }
         std::cerr << ")\n";
         log_memory_budget("present");
+        shader_pack_tick();
         acc_gpu_ms_ = 0.0;
         max_frame_ms_ = 0.0;
         acc_frame_ms_ = 0.0;
@@ -11680,6 +12019,56 @@ void VulkanNvnEngine::set_mouse_captured(bool capture) {
 #endif
 }
 
+void VulkanNvnEngine::set_game_overlay_open(bool open) {
+#if defined(INKYPAINT_PC_WINDOW) && !defined(INKYPAINT_PC_MAC_WINDOW)
+    if (!game_overlay_.enabled() || open == game_overlay_.visible()) return;
+    auto &kbm = pc_aot::global_kbm_input();
+    if (open) {
+        // The game must not keep a key or button held from the moment it opened.
+        kbm.release_all();
+        overlay_restore_capture_ = mouse_captured_ || mouse_was_captured_before_menu_;
+        set_mouse_captured(false);
+        mouse_was_captured_before_menu_ = false;
+        game_overlay_.set_visible(true);
+        // Start the launcher's pointer where the cursor is.
+        double cx = 0.0, cy = 0.0;
+        glfwGetCursorPos(glfw_window_, &cx, &cy);
+        float ox = 0.0f, oy = 0.0f;
+        overlay_cursor_px(cx, cy, ox, oy);
+        game_overlay_.push_mouse_move(ox, oy);
+    } else {
+        game_overlay_.set_visible(false);
+        kbm.release_all();
+        overlay_latched_buttons_ = cached_pad_.buttons;
+        overlay_latched_stick_ = true;
+        // poll_window_input_locked recaptures once the window is focused and the game takes the mouse.
+        mouse_was_captured_before_menu_ = overlay_restore_capture_;
+        overlay_restore_capture_ = false;
+    }
+#else
+    (void)open;
+#endif
+}
+
+void VulkanNvnEngine::overlay_cursor_px(double wx, double wy, float &x, float &y) const {
+    x = y = 0.0f;
+#if defined(INKYPAINT_PC_WINDOW) && !defined(INKYPAINT_PC_MAC_WINDOW)
+    // GLFW reports the cursor in window (screen) coordinates, which differ from
+    // framebuffer pixels under content scaling; the overlay frame covers the
+    // whole window whatever its own size, so scale by the window size.
+    int ww = 0, wh = 0;
+    glfwGetWindowSize(glfw_window_, &ww, &wh);
+    float fw = 0.0f, fh = 0.0f;
+    game_overlay_.frame_size(fw, fh);
+    if (ww <= 0 || wh <= 0 || fw <= 0.0f || fh <= 0.0f) return;
+    x = static_cast<float>(wx * fw / ww);
+    y = static_cast<float>(wy * fh / wh);
+#else
+    (void)wx;
+    (void)wy;
+#endif
+}
+
 void VulkanNvnEngine::pump_window_events() {
 #if defined(INKYPAINT_PC_WINDOW) && !defined(INKYPAINT_PC_MAC_WINDOW)
     if (!glfw_window_ || std::this_thread::get_id() != window_thread_id_) return;
@@ -11706,6 +12095,7 @@ void VulkanNvnEngine::poll_window_input_locked(std::chrono::steady_clock::time_p
     auto &sdl_pad = pc_aot::sdl3_gamepad();
     sdl_pad.ensure_started();
     const bool have_sdl_pad = sdl_pad.poll_pad(dz, swap_ab, pad_b, pad_lx, pad_ly, pad_rx, pad_ry, pad_icon_style);
+    bool pad_home = have_sdl_pad && sdl_pad.home_pressed();
     if (!have_sdl_pad) {
         // GLFW joystick/gamepad queries must run on the window owner thread.
         for (int jid = GLFW_JOYSTICK_1; jid <= GLFW_JOYSTICK_LAST; ++jid) {
@@ -11732,6 +12122,7 @@ void VulkanNvnEngine::poll_window_input_locked(std::chrono::steady_clock::time_p
             if (pad.buttons[GLFW_GAMEPAD_BUTTON_DPAD_UP]) pad_b |= (1ull << 13);
             if (pad.buttons[GLFW_GAMEPAD_BUTTON_DPAD_RIGHT]) pad_b |= (1ull << 14);
             if (pad.buttons[GLFW_GAMEPAD_BUTTON_DPAD_DOWN]) pad_b |= (1ull << 15);
+            pad_home = pad.buttons[GLFW_GAMEPAD_BUTTON_GUIDE] != 0;
             pc_aot::KbmInput::apply_radial_deadzone(
                 pad.axes[GLFW_GAMEPAD_AXIS_LEFT_X], -pad.axes[GLFW_GAMEPAD_AXIS_LEFT_Y], dz, pad_lx, pad_ly);
             pc_aot::KbmInput::apply_radial_deadzone(
@@ -11742,6 +12133,44 @@ void VulkanNvnEngine::poll_window_input_locked(std::chrono::steady_clock::time_p
     const bool pad_active = (pad_b != 0 || pad_lx != 0 || pad_ly != 0 || pad_rx != 0 || pad_ry != 0);
     kbm.note_controller_activity(pad_active, pad_icon_style, now_ns);
     cached_pad_ = {pad_b, pad_lx, pad_ly, pad_rx, pad_ry};
+
+    // The launcher's overlay: Home toggles it, the launcher may close it or flip
+    // the perf HUD, and while it is open the controller drives it instead of the game.
+    if (game_overlay_.enabled()) {
+        if (const uint32_t perf = game_overlay_.take_perf_request())
+            perf_overlay_enabled_.store(perf == 2, std::memory_order_relaxed);
+        if (game_overlay_.take_close_request() && game_overlay_.visible()) set_game_overlay_open(false);
+        if (pad_home && !overlay_home_was_down_) {
+            if (game_overlay_.visible())
+                set_game_overlay_open(false);
+            else if (game_overlay_.launcher_alive())
+                set_game_overlay_open(true);
+        }
+        overlay_home_was_down_ = pad_home;
+        if (game_overlay_.visible()) {
+            // A launcher that died while the overlay was open cannot close it; give the game back.
+            if (!game_overlay_.launcher_alive()) {
+                set_game_overlay_open(false);
+            } else {
+                game_overlay_.update_pad(pad_b, pad_lx, pad_ly, now);
+                cached_input_ = {};
+                has_cached_input_ = true;
+                last_input_poll_ = now;
+                return;
+            }
+        }
+    }
+    // Buttons and a stick held when the overlay closed (B that closed it, mostly)
+    // stay hidden from the game until they are let go, so it sees no stray press.
+    overlay_latched_buttons_ &= pad_b;
+    pad_b &= ~overlay_latched_buttons_;
+    if (overlay_latched_stick_) {
+        constexpr int32_t kRest = 0x4000;
+        if (std::abs(pad_lx) < kRest && std::abs(pad_ly) < kRest)
+            overlay_latched_stick_ = false;
+        else
+            pad_lx = pad_ly = 0;
+    }
 
     // Sync mouse capture on window thread: release when controller takes over or menu opens,
     // and restore capture when returning from a menu if it was captured before.
@@ -11960,6 +12389,8 @@ void VulkanNvnEngine::init_window_swapchain() {
     int w = 0, h = 0;
     glfwGetFramebufferSize(glfw_window_, &w, &h);
     recreate_swapchain(static_cast<uint32_t>(std::max(1, w)), static_cast<uint32_t>(std::max(1, h)));
+    // The launcher's overlay needs a GLFW window for its input; the Mac window has none of it yet.
+    game_overlay_.init();
 #endif
 }
 
@@ -12058,6 +12489,8 @@ void VulkanNvnEngine::recreate_swapchain(uint32_t w, uint32_t h) {
 }
 
 void VulkanNvnEngine::destroy_swapchain() {
+    // Callers waited for the device to go idle, so the overlay's views on these images are unused.
+    game_overlay_.on_swapchain_destroyed(device_);
     for (auto handle : present_sems_)
         if (handle) vkDestroySemaphore(device_, handle, nullptr);
     present_sems_.clear();

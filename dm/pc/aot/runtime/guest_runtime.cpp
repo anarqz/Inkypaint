@@ -4,6 +4,11 @@
 #include "nvn_boot.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
+#include <unordered_set>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -616,8 +621,44 @@ size_t last_nvn_calls(uint64_t *out, size_t cap) {
 }
 } // namespace pc_aot
 
+// Development: DM_PC_CALL_TRACE=1 logs, for 15 s after pc_aot::start_call_trace(), every distinct
+// x16 a guest indirect call goes through (for an import stub, its GOT slot) with the target and the
+// return address. Found which step a game takes after a given event without a debugger.
+namespace {
+std::atomic<int64_t> call_trace_until{0};
+void trace_indirect_call(const Ctx *ctx, uint64_t target) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now > call_trace_until.load(std::memory_order_relaxed)) {
+        call_trace_until.store(0, std::memory_order_relaxed);
+        return;
+    }
+    static std::mutex mu;
+    static std::unordered_set<uint64_t> seen;
+    std::lock_guard lock(mu);
+    if (seen.size() >= 4000 || !seen.insert(ctx->x[16]).second) return;
+    std::fprintf(stderr, "[call] x16=%#llx target=%#llx lr=%#llx\n", (unsigned long long)ctx->x[16],
+                 (unsigned long long)target, (unsigned long long)ctx->x[30]);
+}
+} // namespace
+
+namespace pc_aot {
+void start_call_trace() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("DM_PC_CALL_TRACE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!enabled) return;
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::fprintf(stderr, "[call] trace started for 15 s\n");
+    call_trace_until.store(now + 15000, std::memory_order_relaxed);
+}
+} // namespace pc_aot
+
 void call_indirect(Ctx *ctx, uint64_t target) {
     if (!active_runtime) [[unlikely]] active();
+    if (call_trace_until.load(std::memory_order_relaxed)) [[unlikely]] trace_indirect_call(ctx, target);
     active_runtime->call(*ctx, target);
 }
 void call_original(Ctx *ctx, uint64_t target) { active().call_original(*ctx, target); }

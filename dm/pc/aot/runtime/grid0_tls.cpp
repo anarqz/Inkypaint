@@ -62,6 +62,12 @@ struct TlsConn {
     bool verified = false;
     uint32_t verify_error = ResOk;
     std::string host;
+    // The server certificate buffer, as nn::ssl::Connection keeps it: the one SetServerCertBuffer
+    // named (used when DoHandshake gets none), and what the last handshake wrote into it.
+    uint64_t cert_buf = 0;
+    uint32_t cert_buf_size = 0;
+    uint32_t cert_size = 0;
+    uint32_t cert_count = 0;
 
     ~TlsConn() {
         if (ssl) SSL_free(ssl);
@@ -202,7 +208,9 @@ void ssl_last_err(Ctx *ctx) {
 }
 
 void tls_ctx_create(Ctx *ctx) {
-    ctx->x[0] = (ctx->x[0] && grid0_host_net_enabled(boot(ctx))) ? ResOk : ResFail;
+    const uint64_t self = ctx->x[0];
+    ctx->x[0] = (self && grid0_host_net_enabled(boot(ctx))) ? ResOk : ResFail;
+    if (grid0_net_trace()) std::fprintf(stderr, "[net] ssl context create %#llx -> %#x\n", (unsigned long long)self, unsigned(ctx->x[0]));
 }
 void tls_ctx_destroy(Ctx *ctx) {
     ctx->x[0] = (ctx->x[0] && grid0_host_net_enabled(boot(ctx))) ? ResOk : ResFail;
@@ -218,6 +226,8 @@ void tls_conn_create(Ctx *ctx) {
     auto &h = boot(ctx);
     const uint64_t self_addr = ctx->x[0];
     const uint64_t ssl_ctx_addr = ctx->x[1];
+    if (grid0_net_trace())
+        std::fprintf(stderr, "[net] ssl connection create (context %#llx)\n", (unsigned long long)ssl_ctx_addr);
     if (!self_addr || !ssl_ctx_addr || !grid0_host_net_enabled(h)) { ctx->x[0] = ResFail; return; }
     write_mem(h, self_addr, uint64_t{0});
     auto &shared = shared_tls_ctx();
@@ -306,20 +316,14 @@ void tls_conn_set_host(Ctx *ctx) {
     }
     std::string candidate(reinterpret_cast<const char *>(bytes.data()), size);
     if (candidate.back() == '.') candidate.pop_back();
+    if (grid0_net_trace()) std::fprintf(stderr, "[net] ssl set host %s\n", candidate.c_str());
     if (candidate.empty()) { ctx->x[0] = ssl_result(126); return; }
 
-    // Allow console Nintendo domains and the configured GRID0+ server host (or any hostname in host-net test mode).
-    const char *cfg = std::getenv("DM_GRID0_SERVER");
-    std::string_view cfg_host = (cfg && *cfg) ? cfg : "login.doughston.dev";
-    if (const auto colon = cfg_host.find(':'); colon != std::string_view::npos) cfg_host = cfg_host.substr(0, colon);
-    auto eq_ci = [](std::string_view a, std::string_view b) {
-        if (a.size() != b.size()) return false;
-        for (size_t i = 0; i < a.size(); ++i)
-            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
-                return false;
-        return true;
-    };
-    if (grid0_online(h) && !grid0_is_console_hostname(candidate) && !eq_ci(candidate, cfg_host)) {
+    // Allow console Nintendo domains and the LinkSol server's domain (the
+    // plaza drawing upload goes to linksol.doughston.dev), or any hostname in
+    // host-net test mode.
+    if (grid0_online(h) && !grid0_is_console_hostname(candidate) && !grid0_is_server_domain(candidate)) {
+        grid0_log_refused_host("TLS", candidate);
         ctx->x[0] = ssl_result(301);
         return;
     }
@@ -353,6 +357,7 @@ void tls_conn_set_opt(Ctx *ctx) {
     auto conn = find_conn(boot(ctx), ctx->x[0]);
     const int opt = static_cast<int>(ctx->x[1]);
     const bool en = (ctx->x[2] & 0xff) != 0;
+    if (grid0_net_trace()) std::fprintf(stderr, "[net] ssl set option %d=%d\n", opt, int(en));
     if (!conn) { ctx->x[0] = ResFail; return; }
     switch (opt) {
     case TlsOptKeepSocket: conn->keep_socket = en; ctx->x[0] = ResOk; return;
@@ -498,6 +503,8 @@ void tls_conn_handshake(Ctx *ctx) {
     auto conn = find_conn(boot(ctx), ctx->x[0]);
     size_t done = 0;
     ctx->x[0] = tls_do_io(conn.get(), TlsOp::Handshake, nullptr, 0, done);
+    if (grid0_net_trace())
+        std::fprintf(stderr, "[net] ssl handshake %s -> %#x\n", conn ? conn->host.c_str() : "(no connection)", unsigned(ctx->x[0]));
 }
 
 void tls_conn_handshake_certs(Ctx *ctx) {
@@ -505,16 +512,28 @@ void tls_conn_handshake_certs(Ctx *ctx) {
     auto conn = find_conn(h, ctx->x[0]);
     const uint64_t size_addr = ctx->x[1];
     const uint64_t count_addr = ctx->x[2];
-    const uint64_t buf_addr = ctx->x[3];
-    const uint32_t cap = static_cast<uint32_t>(ctx->x[4]);
+    uint64_t buf_addr = ctx->x[3];
+    uint32_t cap = static_cast<uint32_t>(ctx->x[4]);
+    if (conn && (!buf_addr || !cap)) {
+        buf_addr = conn->cert_buf;
+        cap = conn->cert_buf_size;
+    }
 
     size_t done = 0;
     const uint32_t hs_res = tls_do_io(conn.get(), TlsOp::Handshake, nullptr, 0, done);
+    if (grid0_net_trace())
+        std::fprintf(stderr, "[net] ssl handshake (cert buffer) %s -> %#x\n", conn ? conn->host.c_str() : "(no connection)", hs_res);
     if (hs_res != ResOk) { ctx->x[0] = hs_res; return; }
-    if (!conn || !conn->verified || !size_addr || !count_addr) { ctx->x[0] = ssl_result(126); return; }
+    if (!conn || !conn->verified) { ctx->x[0] = ssl_result(126); return; }
 
-    write_mem(h, size_addr, uint32_t{0});
-    write_mem(h, count_addr, uint32_t{0});
+    // The SDK's nn::ssl::Connection keeps the size and count at +20 and +24, where its own
+    // GetServerCertDetail reads them back; the out pointers are optional.
+    const uint64_t self_addr = ctx->x[0];
+    conn->cert_size = conn->cert_count = 0;
+    write_mem(h, self_addr + 20, uint32_t{0});
+    write_mem(h, self_addr + 24, uint32_t{0});
+    if (size_addr) write_mem(h, size_addr, uint32_t{0});
+    if (count_addr) write_mem(h, count_addr, uint32_t{0});
     STACK_OF(X509) *chain = SSL_get_peer_cert_chain(conn->ssl);
     const int n = conn->chain ? (chain ? sk_X509_num(chain) : 0) : 1;
     if (!chain || n <= 0 || n > 32) { ctx->x[0] = ssl_result(999); return; }
@@ -528,9 +547,16 @@ void tls_conn_handshake_certs(Ctx *ctx) {
         lengths[i] = static_cast<uint32_t>(len);
         total += lengths[i];
     }
-    write_mem(h, size_addr, total);
-    write_mem(h, count_addr, static_cast<uint32_t>(n));
-    if (!buf_addr || total > cap) { ctx->x[0] = ssl_result(202); return; }
+    conn->cert_size = total;
+    conn->cert_count = static_cast<uint32_t>(n);
+    write_mem(h, self_addr + 20, total);
+    write_mem(h, self_addr + 24, static_cast<uint32_t>(n));
+    if (size_addr) write_mem(h, size_addr, total);
+    if (count_addr) write_mem(h, count_addr, static_cast<uint32_t>(n));
+    // No buffer (libcurl sets one only to pin a public key): the handshake succeeds and only the
+    // size and count are reported.
+    if (!buf_addr) { ctx->x[0] = ResOk; return; }
+    if (total > cap) { ctx->x[0] = ssl_result(202); return; }
 
     auto dst = h.arena.writable(buf_addr, total);
     if (dst.size() != total) { ctx->x[0] = ssl_result(202); return; }
@@ -552,6 +578,65 @@ void tls_conn_handshake_certs(Ctx *ctx) {
         offset += lengths[i];
     }
     ctx->x[0] = ResOk;
+}
+
+// Connection::SetServerCertBuffer(char *buf, uint32_t size): the buffer DoHandshake fills when it is
+// given none. Kept at +32 and +40 of the guest object, as the SDK does.
+void tls_conn_set_cert_buf(Ctx *ctx) {
+    auto &h = boot(ctx);
+    const uint64_t self_addr = ctx->x[0];
+    auto conn = find_conn(h, self_addr);
+    if (!conn || !ctx->x[1] || !ctx->x[2]) { ctx->x[0] = ssl_result(126); return; }
+    conn->cert_buf = ctx->x[1];
+    conn->cert_buf_size = static_cast<uint32_t>(ctx->x[2]);
+    write_mem(h, self_addr + 32, conn->cert_buf);
+    write_mem(h, self_addr + 40, conn->cert_buf_size);
+    ctx->x[0] = ResOk;
+}
+
+// Connection::GetServerCertDetail(ServerCertDetail *out, const char *buf, uint32_t index): picks one
+// certificate out of what DoHandshake wrote, a "CertChMN" chain or a single DER certificate.
+// ServerCertDetail is {uint32_t size; const char *data;}. The SDK's own version is a pure read of
+// the buffer, but it first checks nn::ssl's IPC session, which the PC runtime never opens (it serves
+// nn::ssl itself), so it would fail every time; libcurl calls it after each handshake.
+void tls_conn_cert_detail(Ctx *ctx) {
+    auto &h = boot(ctx);
+    auto conn = find_conn(h, ctx->x[0]);
+    const uint64_t out_addr = ctx->x[1];
+    uint64_t buf_addr = ctx->x[2];
+    const uint32_t index = static_cast<uint32_t>(ctx->x[3]);
+    if (!conn) { ctx->x[0] = ssl_result(101); return; }
+    if (!buf_addr) buf_addr = conn->cert_buf;
+    if (!out_addr || !buf_addr) { ctx->x[0] = ssl_result(275); return; }
+    uint64_t magic = 0;
+    read_mem(h, buf_addr, magic);
+    uint32_t size = 0;
+    uint64_t data = buf_addr;
+    if (std::memcmp(&magic, "CertChMN", 8) == 0) {
+        uint32_t count = 0;
+        read_mem(h, buf_addr + 8, count);
+        if (index >= count) { ctx->x[0] = ssl_result(128); return; }
+        uint32_t rec[2]{};
+        read_mem(h, buf_addr + 16 + 8ull * index, rec);
+        size = rec[0];
+        data = buf_addr + rec[1];
+    } else {
+        if (conn->cert_count < index) { ctx->x[0] = ssl_result(128); return; }
+        size = conn->cert_size;
+    }
+    write_mem(h, out_addr, size);
+    write_mem(h, out_addr + 8, data);
+    ctx->x[0] = ResOk;
+    if (grid0_net_trace()) std::fprintf(stderr, "[net] ssl server cert %u: %u bytes\n", index, size);
+}
+
+// Connection::DoHandshake(uint32_t *size, uint32_t *count), the C nnsslConnectionDoHandshakeWithCertBuffer:
+// fills the buffer SetServerCertBuffer named, if any. (nnsslConnectionDoHandshakeWithBuffer is the
+// form that passes its own buffer.)
+void tls_conn_handshake_stored(Ctx *ctx) {
+    ctx->x[3] = 0;
+    ctx->x[4] = 0;
+    tls_conn_handshake_certs(ctx);
 }
 
 template<TlsOp Op>
@@ -578,6 +663,8 @@ void tls_conn_rw_result(Ctx *ctx) {
     }
     write_mem(h, count_addr, static_cast<int32_t>(done));
     ctx->x[0] = res;
+    if (grid0_net_trace())
+        std::fprintf(stderr, "[net] ssl %s %u -> %#x done=%zu\n", Op == TlsOp::Write ? "write" : "read", size, res, done);
 }
 
 template<TlsOp Op>
@@ -602,6 +689,8 @@ void tls_conn_rw_int(Ctx *ctx) {
         res = tls_do_io(conn.get(), Op, dst.data(), size, done);
     }
     ctx->x[0] = (res == ResOk) ? static_cast<uint64_t>(done) : static_cast<uint64_t>(-1ll);
+    if (grid0_net_trace())
+        std::fprintf(stderr, "[net] ssl %s(int) %u -> %#x done=%zu\n", Op == TlsOp::Write ? "write" : "read", size, res, done);
 }
 
 void tls_conn_pending(Ctx *ctx) {
@@ -657,6 +746,7 @@ void tls_conn_poll(Ctx *ctx) {
     }
     write_mem(h, out_addr, out_ev);
     ctx->x[0] = ResOk;
+    if (grid0_net_trace()) std::fprintf(stderr, "[net] ssl poll in=%#x out=%#x timeout=%u\n", in_ev, out_ev, timeout_ms);
 }
 
 // BuiltInManager: writes SwitchNet CA record + DER into guest memory using guest pointers.
@@ -789,7 +879,9 @@ constexpr TlsOverrideEntry kTlsOverrides[] = {
     {"_ZN2nn3ssl10Connection16GetNextAlpnProtoEPNS1_14AlpnProtoStateEPhPjj", tls_conn_get_alpn},
     {"nnsslConnectionDoHandshake", tls_conn_handshake},
     {"_ZN2nn3ssl10Connection11DoHandshakeEv", tls_conn_handshake},
-    {"nnsslConnectionDoHandshakeWithCertBuffer", tls_conn_handshake_certs},
+    {"nnsslConnectionDoHandshakeWithCertBuffer", tls_conn_handshake_stored},
+    {"_ZN2nn3ssl10Connection11DoHandshakeEPjS2_", tls_conn_handshake_stored},
+    {"nnsslConnectionDoHandshakeWithBuffer", tls_conn_handshake_certs},
     {"_ZN2nn3ssl10Connection11DoHandshakeEPjS2_Pcj", tls_conn_handshake_certs},
     {"nnsslConnectionPeek", tls_conn_rw_result<TlsOp::Peek>},
     {"_ZN2nn3ssl10Connection4PeekEPcPij", tls_conn_rw_result<TlsOp::Peek>},
@@ -805,6 +897,10 @@ constexpr TlsOverrideEntry kTlsOverrides[] = {
     {"_ZN2nn3ssl10Connection4PollEPNS1_9PollEventES3_j", tls_conn_poll},
     {"_ZN2nn3ssl10Connection12GetLastErrorEPNS_6ResultE", ssl_last_err},
     {"nnsslConnectionGetVerifyCertError", tls_conn_verify_err},
+    {"nnsslConnectionSetServerCertBuffer", tls_conn_set_cert_buf},
+    {"_ZN2nn3ssl10Connection19SetServerCertBufferEPcj", tls_conn_set_cert_buf},
+    {"nnsslConnectionGetServerCertDetail", tls_conn_cert_detail},
+    {"_ZNK2nn3ssl10Connection19GetServerCertDetailEPNS1_16ServerCertDetailEPKcj", tls_conn_cert_detail},
     {"_ZN2nn3ssl10Connection18GetVerifyCertErrorEPNS_6ResultE", tls_conn_verify_err},
 };
 

@@ -39,6 +39,7 @@ constexpr int kBtnEast          = 1;
 constexpr int kBtnWest          = 2;
 constexpr int kBtnNorth         = 3;
 constexpr int kBtnBack          = 4;
+constexpr int kBtnGuide         = 5;
 constexpr int kBtnStart         = 6;
 constexpr int kBtnLeftStick     = 7;
 constexpr int kBtnRightStick    = 8;
@@ -123,6 +124,7 @@ struct PadSnapshot {
     bool south = false, east = false, west = false, north = false;
     bool l3 = false, r3 = false, l = false, r = false;
     bool plus = false, minus = false;
+    bool guide = false; // Home / Guide / PS: no Npad bit, read by the in-game overlay only
     bool dpad_l = false, dpad_u = false, dpad_r = false, dpad_d = false;
     float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
     float lt = 0.0f, rt = 0.0f;
@@ -148,6 +150,7 @@ struct Sdl3Api {
     bool (*SetGamepadSensorEnabled)(void *, int, bool) = nullptr;
     bool (*GetGamepadSensorData)(void *, int, float *, int) = nullptr;
     bool (*RumbleGamepad)(void *, uint16_t, uint16_t, uint32_t) = nullptr;
+    bool (*SetGamepadLED)(void *, uint8_t, uint8_t, uint8_t) = nullptr; // optional
     void (*Free)(void *) = nullptr;
 
     bool load() {
@@ -222,6 +225,7 @@ struct Sdl3Api {
         SetGamepadSensorEnabled = reinterpret_cast<decltype(SetGamepadSensorEnabled)>(sym("SDL_SetGamepadSensorEnabled"));
         GetGamepadSensorData    = reinterpret_cast<decltype(GetGamepadSensorData)>(sym("SDL_GetGamepadSensorData"));
         RumbleGamepad           = reinterpret_cast<decltype(RumbleGamepad)>(sym("SDL_RumbleGamepad"));
+        SetGamepadLED           = reinterpret_cast<decltype(SetGamepadLED)>(sym("SDL_SetGamepadLED"));
         Free                    = reinterpret_cast<decltype(Free)>(sym("SDL_free"));
 
         if (!InitSubSystem || !UpdateGamepads || !GetGamepads || !OpenGamepad ||
@@ -310,6 +314,10 @@ struct Sdl3GamepadManager::Impl {
     std::atomic_bool has_imu{false};
     std::atomic_bool env_loaded{false};
 
+    // The light bar colour the game asks for (0xRRGGBB), or kNoLed.
+    static constexpr uint32_t kNoLed = 0xffffffffu;
+    std::atomic<uint32_t> led_rgb{kNoLed};
+
     void load_env_once() {
         if (env_loaded.exchange(true)) return;
         std::lock_guard lock(rumble_mu);
@@ -379,6 +387,8 @@ struct Sdl3GamepadManager::Impl {
         bool pad_gyro = false;
         int pad_icon_style = ICON_SWITCH;
         auto last_rumble_sent = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        uint32_t led_sent = kNoLed;
+        auto last_led_sent = last_rumble_sent;
         DualMotorRumble last_sent{0, 0};
 
         for (;;) {
@@ -421,6 +431,7 @@ struct Sdl3GamepadManager::Impl {
 
                         connected.store(true, std::memory_order_relaxed);
                         has_imu.store(pad_accel || pad_gyro, std::memory_order_relaxed);
+                        led_sent = kNoLed; // a new pad takes the current colour at once
                         {
                             std::lock_guard lock(rumble_mu);
                             rumble_dirty = (target_rumble.low != 0 || target_rumble.high != 0);
@@ -457,6 +468,7 @@ struct Sdl3GamepadManager::Impl {
             s.r      = sdl.GetGamepadButton(pad, kBtnRightShoulder);
             s.plus   = sdl.GetGamepadButton(pad, kBtnStart);
             s.minus  = sdl.GetGamepadButton(pad, kBtnBack);
+            s.guide  = sdl.GetGamepadButton(pad, kBtnGuide);
             s.dpad_l = sdl.GetGamepadButton(pad, kBtnDpadLeft);
             s.dpad_u = sdl.GetGamepadButton(pad, kBtnDpadUp);
             s.dpad_r = sdl.GetGamepadButton(pad, kBtnDpadRight);
@@ -514,6 +526,18 @@ struct Sdl3GamepadManager::Impl {
                 }
             }
 
+            // The light bar: on a change, on a new pad, and once a second (a pad's own driver or
+            // Steam may set it back). SDL ignores it on pads without an LED.
+            if (sdl.SetGamepadLED) {
+                const uint32_t want = led_rgb.load(std::memory_order_relaxed);
+                const auto now = std::chrono::steady_clock::now();
+                if (want != kNoLed && (want != led_sent || now - last_led_sent >= std::chrono::seconds(1))) {
+                    sdl.SetGamepadLED(pad, uint8_t(want >> 16), uint8_t(want >> 8), uint8_t(want));
+                    led_sent = want;
+                    last_led_sent = now;
+                }
+            }
+
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
     }
@@ -539,6 +563,11 @@ bool Sdl3GamepadManager::is_available() const {
 
 bool Sdl3GamepadManager::is_connected() const {
     return impl_->connected.load(std::memory_order_relaxed);
+}
+
+bool Sdl3GamepadManager::home_pressed() const {
+    std::lock_guard lock(impl_->pad_mu);
+    return impl_->snapshot.connected && impl_->snapshot.guide;
 }
 
 bool Sdl3GamepadManager::has_imu() const {
@@ -618,6 +647,10 @@ VibrationValue Sdl3GamepadManager::actual_vibration(int motor) const {
     impl_->load_env_once();
     std::lock_guard lock(impl_->rumble_mu);
     return impl_->rumble_enabled ? impl_->motor[motor] : kIdleVibration;
+}
+
+void Sdl3GamepadManager::set_led(uint32_t rgb) {
+    impl_->led_rgb.store(rgb & 0xffffffu, std::memory_order_relaxed);
 }
 
 void Sdl3GamepadManager::stop_rumble() {
