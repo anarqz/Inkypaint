@@ -147,6 +147,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** check external-buffer import capability for the pool's actual usage. Overlapping imports use the existing mapped buffer fallback and device loss during import reaches the fault handler. Uploads and readbacks share bounds, pitch and alignment validation for the selected mip and layers. A rejected copy reports a replay error before the driver records it.
 - **Found on:** code review after the [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) Windows report. The synthetic test round-trips a padded two-row copy whose last pixel ends at the pool boundary, then checks that truncating the source by four bytes stops replay. AMD gameplay confirmation is pending.
 
+### Windows deaths that left no crash report
+
+- **Symptom:** a Windows game log stops mid-line, with no `[PC CRASH]` line and no Vulkan error, while the player reports a crash.
+- **Cause:** the runtime's unhandled-exception filter sees only ordinary exceptions. `abort()` (std::terminate's default for an uncaught exception, a failed assert, a driver's abort) raises SIGABRT instead; a fast fail (`0xC0000409`), heap corruption (`0xC0000374`) and a stack overflow (`0xC00000FD`) end the process without running any handler in it; and a graphics driver can install its own filter over the runtime's when the device is created.
+- **Fix:** the runtime prints `[PC CRASH] std::terminate: uncaught exception: …` with the exception's text (every platform), and on Windows `[PC CRASH] abort()` with the native stack; it puts its filter back every 5 s and logs `[RED] [PC] another module replaced the crash filter (module+offset); restored` once (`run_module.cpp`). The launcher appends `[Launcher] the game ended unexpectedly after N s: exit code 0x… (meaning)` to the game log whenever the game ends on its own with a failure (`AppModel::ended`), which names the deaths no in-process handler sees; on Linux it names the signal. A log that ends with neither line was ended from outside. The Event Viewer's "Application Error" entry names the faulting module for those codes.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md), a Windows RX 570 player whose game died loading the city after the tutorial (0.4.0; cause open).
+
 ### AMD Windows depth/stencil clear fault
 
 - **Symptom:** `0xc0000005` reading `0x8` inside `amdvlk64.dll` during startup on RX 5700 XT. The Windows crash stack resolves to depth/stencil clear recording on the Vulkan replay thread.

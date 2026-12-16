@@ -20,6 +20,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <csignal>
+#include <exception>
+#include <thread>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -1396,6 +1399,54 @@ const char *export_name_for_offset(HMODULE module, uintptr_t offset) {
     return nullptr;
 }
 
+void print_native_stack() {
+    void *frames[32]{};
+    const USHORT count = CaptureStackBackTrace(0, 32, frames, nullptr);
+    for (USHORT i = 0; i < count; ++i) {
+        const auto value = reinterpret_cast<uintptr_t>(frames[i]);
+        std::cerr << "  #" << i << ' ';
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCWSTR>(frames[i]), &module) && module) {
+            print_address(std::cerr, frames[i]);
+            if (const char *export_name = export_name_for_offset(module, value - reinterpret_cast<uintptr_t>(module)))
+                std::cerr << " (" << export_name << ")";
+        } else {
+            std::cerr << "0x" << std::hex << value << std::dec;
+        }
+        std::cerr << '\n';
+    }
+}
+
+LONG WINAPI report_unhandled_exception(EXCEPTION_POINTERS *info);
+
+// abort() (std::terminate's default, a failed assert, a driver's own abort) never reaches the
+// unhandled-exception filter: without this the process ends with exit code 3 and no log line.
+void report_abort(int) {
+    std::cerr << "\n[PC CRASH] abort()\n";
+    print_native_stack();
+    std::cerr.flush();
+    _exit(3);
+}
+
+// A graphics driver may install its own unhandled-exception filter when the device is created,
+// after ours, and a crash then leaves no report. Put ours back, and name the module that replaced it.
+void keep_crash_filter() {
+    std::thread([] {
+        bool reported = false;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            const auto previous = SetUnhandledExceptionFilter(report_unhandled_exception);
+            if (previous == report_unhandled_exception || !previous || reported) continue;
+            reported = true;
+            std::cerr << "[RED] [PC] another module replaced the crash filter (";
+            print_address(std::cerr, reinterpret_cast<void *>(previous));
+            std::cerr << "); restored\n";
+        }
+    }).detach();
+}
+
 LONG WINAPI report_unhandled_exception(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record = info ? info->ExceptionRecord : nullptr;
     std::cerr << "\n[PC CRASH] exception 0x" << std::hex << (record ? record->ExceptionCode : 0u)
@@ -1417,23 +1468,7 @@ LONG WINAPI report_unhandled_exception(EXCEPTION_POINTERS *info) {
         std::cerr << '\n';
     }
 #endif
-    void *frames[32]{};
-    const USHORT count = CaptureStackBackTrace(0, 32, frames, nullptr);
-    for (USHORT i = 0; i < count; ++i) {
-        const auto value = reinterpret_cast<uintptr_t>(frames[i]);
-        std::cerr << "  #" << i << ' ';
-        HMODULE module = nullptr;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               static_cast<LPCWSTR>(frames[i]), &module) && module) {
-            print_address(std::cerr, frames[i]);
-            if (const char *export_name = export_name_for_offset(module, value - reinterpret_cast<uintptr_t>(module)))
-                std::cerr << " (" << export_name << ")";
-        } else {
-            std::cerr << "0x" << std::hex << value << std::dec;
-        }
-        std::cerr << '\n';
-    }
+    print_native_stack();
     // The NVN calls the faulting thread made, oldest first: a driver fault names the operation
     // that reached it, whether it came through the command stream or a synchronous call.
     uint64_t calls[12]{};
@@ -1516,9 +1551,29 @@ void install_linux_crash_handlers() {
 } // namespace
 #endif
 
+// An exception nothing caught: name it before the process ends. std::terminate then calls abort(),
+// whose handler (report_abort on Windows, report_linux_signal elsewhere) prints the stack.
+[[noreturn]] void report_terminate() {
+    std::cerr << "\n[PC CRASH] std::terminate";
+    if (const auto current = std::current_exception()) {
+        try {
+            std::rethrow_exception(current);
+        } catch (const std::exception &e) {
+            std::cerr << ": uncaught exception: " << e.what();
+        } catch (...) {
+            std::cerr << ": uncaught exception of an unknown type";
+        }
+    }
+    std::cerr << std::endl;
+    std::abort();
+}
+
 int main(int argc, char **argv) {
+    std::set_terminate(report_terminate);
 #ifdef _WIN32
     SetUnhandledExceptionFilter(report_unhandled_exception);
+    std::signal(SIGABRT, report_abort);
+    keep_crash_filter();
 #else
     // Prevent OpenSSL / socket writes to peer-closed sockets from silently killing the process with SIGPIPE.
     std::signal(SIGPIPE, SIG_IGN);

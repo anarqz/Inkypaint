@@ -643,6 +643,39 @@ void AppModel::stop() {
     });
 }
 
+namespace {
+// Why the game process ended, for the log: a Windows exit code names deaths that leave no report
+// of their own (a fast fail, heap corruption, a stack overflow, abort()); elsewhere a crash is a signal.
+QString describeGameExit(int status, QProcess::ExitStatus how) {
+#ifdef Q_OS_WIN
+    Q_UNUSED(how);
+    const quint32 code = static_cast<quint32>(status);
+    const char *meaning = nullptr;
+    switch (code) {
+    case 3u: meaning = "abort()"; break;
+    case 0xC0000005u: meaning = "access violation"; break;
+    case 0xC000001Du: meaning = "illegal instruction"; break;
+    case 0xC00000FDu: meaning = "stack overflow"; break;
+    case 0xC0000017u: meaning = "out of memory"; break;
+    case 0xC0000374u: meaning = "heap corruption"; break;
+    case 0xC0000409u: meaning = "fast fail (security check or a runtime library's fatal error)"; break;
+    case 0xC0000602u: meaning = "fail fast exception"; break;
+    case 0x40000015u: meaning = "abort() (fatal application exit)"; break;
+    case 0xE06D7363u: meaning = "uncaught C++ exception"; break;
+    case 0xC0000142u: meaning = "a DLL failed to initialize"; break;
+    case 0xC0000135u: meaning = "a DLL was not found"; break;
+    default: break;
+    }
+    QString line = QStringLiteral("exit code 0x%1").arg(code, 8, 16, QLatin1Char('0'));
+    if (meaning) line += QStringLiteral(" (%1)").arg(QString::fromLatin1(meaning));
+    return line;
+#else
+    if (how == QProcess::CrashExit) return QStringLiteral("killed by signal %1").arg(status);
+    return QStringLiteral("exit status %1").arg(status);
+#endif
+}
+} // namespace
+
 void AppModel::ended(int status, QProcess::ExitStatus how) {
     online_.setGameRunning(false, paths_);
     gameOnline_ = false;
@@ -656,6 +689,12 @@ void AppModel::ended(int status, QProcess::ExitStatus how) {
     if (!direct_) emit restoreRequested();
     const bool asked = stopping_;
     stopping_ = false;
+    if (!asked && (how == QProcess::CrashExit || status != 0) && !launchLog_.isEmpty()) {
+        QFile log(launchLog_);
+        if (log.open(QIODevice::Append))
+            log.write(QStringLiteral("\n[Launcher] the game ended unexpectedly after %1 s: %2\n")
+                          .arg(ran).arg(describeGameExit(status, how)).toUtf8());
+    }
     if (!asked && (how == QProcess::CrashExit || (status != 0 && ran < 20))) {
         if (cachedDamaged_ > 0)   // the install was extracted with files that failed the hash check (--allow-damaged): the likeliest cause
             lastExit_ = uiMessage("The game stopped unexpectedly (status %1). %2 files of your game copy failed the hash check when it was prepared; they are the most likely cause. Prepare it again from a good copy of the NSP. Log: %3",
