@@ -284,7 +284,7 @@ def copy_runtime_dlls(toolchain_bin: Path | None, dest_dir: Path, rep: Reporter)
         return
     copied = 0
     for pattern in RUNTIME_DLL_PATTERNS:
-        for src_str in glob.glob(str(toolchain_bin / pattern)):
+        for src_str in glob.glob(os.path.join(glob.escape(str(toolchain_bin)), pattern)):
             src = Path(src_str)
             dst = dest_dir / src.name
             if not dst.exists() or dst.stat().st_size != src.stat().st_size:
