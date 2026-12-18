@@ -203,6 +203,7 @@ struct HostImuReader {
     motion_map axis_map{{0, 1, 2}, {1, 1, 1}, 1, 1};
     float motion_gain = 0.5f;
     float gyro_wake_rad = 0.0f;
+    uint64_t wake_last_ns = 0; // the last physical sample's time, for note_gyro_wake
     bool motion_off = false;
     bool motion_log = false;
     uint64_t last_sample_ns = 0;
@@ -271,6 +272,22 @@ struct HostImuReader {
 #endif
     }
 
+    // Detect deliberate physical controller rotation (~8 deg at >= 0.45 rad/s) so picking up
+    // the controller and aiming with gyro switches out of mouse-cam mode automatically.
+    void note_gyro_wake(const float rot[3], float dt) {
+        if (!(dt > 0.0f && dt < 0.1f)) return;
+        const float rot_mag = std::sqrt(rot[0] * rot[0] + rot[1] * rot[1] + rot[2] * rot[2]);
+        if (rot_mag >= 0.45f) {
+            gyro_wake_rad = std::min(1.0f, gyro_wake_rad + rot_mag * dt);
+            if (gyro_wake_rad >= 0.14f) {
+                global_kbm_input().note_controller_gyro_activity();
+                gyro_wake_rad = 0.0f;
+            }
+        } else {
+            gyro_wake_rad = std::max(0.0f, gyro_wake_rad - 0.6f * dt);
+        }
+    }
+
     // Push one sample already mapped into Switch SixAxis frame:
     // acc_sw: gravity vector in G ((0, 0, -1) lying flat face-up)
     // rot_sw: angular velocity in rad/s (+X pitch nose up, +Y roll right-down, +Z yaw left)
@@ -284,6 +301,16 @@ struct HostImuReader {
         const uint64_t now = monotonic_ns();
         const uint64_t t = sample_ns ? sample_ns : now;
         std::lock_guard lock(mu);
+        // The mouse aims through motion (maybe_push_mouse_motion): this controller's samples
+        // would turn the sensor back to its own pose, so they stay out until a deliberate turn
+        // hands the camera to it.
+        if (global_kbm_input().mouse_motion_aim_active()) {
+            const float wake_dt = wake_last_ns && t > wake_last_ns ? static_cast<float>(double(t - wake_last_ns) * 1e-9) : 0.0f;
+            wake_last_ns = t;
+            note_gyro_wake(rot_sw, wake_dt);
+            return;
+        }
+        wake_last_ns = t;
         if (!last_sample_ns || now - last_sample_ns > MotionStaleNs) {
             motion_reset(&st);
             ring_head = 0;
@@ -301,22 +328,7 @@ struct HostImuReader {
         motion_rest_update(&rest, acc_sw, rot_sw, t_sec);
         motion_rest_apply(&rest, rot_sw, t_sec, rot_corr);
         motion_update(&st, &axis_map, acc_sw, rot_corr, dt, motion_gain);
-        // Detect deliberate physical controller rotation (~8 deg at >= 0.45 rad/s) so picking up
-        // the controller and aiming with gyro switches out of mouse-cam mode automatically.
-        if (dt > 0.0f && dt < 0.1f) {
-            const float rot_mag = std::sqrt(rot_corr[0] * rot_corr[0] +
-                                            rot_corr[1] * rot_corr[1] +
-                                            rot_corr[2] * rot_corr[2]);
-            if (rot_mag >= 0.45f) {
-                gyro_wake_rad = std::min(1.0f, gyro_wake_rad + rot_mag * dt);
-                if (gyro_wake_rad >= 0.14f) {
-                    global_kbm_input().note_controller_gyro_activity();
-                    gyro_wake_rad = 0.0f;
-                }
-            } else {
-                gyro_wake_rad = std::max(0.0f, gyro_wake_rad - 0.6f * dt);
-            }
-        }
+        note_gyro_wake(rot_corr, dt);
         if (motion_log && (!logged_ns || t - logged_ns > 1'000'000'000ull)) {
             logged_ns = t;
             std::fprintf(stderr,

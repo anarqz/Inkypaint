@@ -120,11 +120,20 @@ public:
     bool menu_active() const { return in_menu_.load(std::memory_order_relaxed); }
 
     void note_controller_activity(bool active, int pad_icon_style, uint64_t now_ns);
+    // The controller moved the camera (right stick); gyro motion, below, does too. The camera
+    // stays the controller's until the mouse moves 6 px or a click captures it.
+    void note_controller_camera_activity();
     void note_controller_gyro_activity(uint64_t now_ns = 0);
     void activate_kbm();
     bool kbm_active() const;
     bool using_controller() const;
+    // The game build has the native mouse camera's hooks (run_module.cpp installs them for the
+    // builds it knows). Without them native_mouse_camera falls back to mouse aim through motion.
+    void set_native_mouse_camera_hooked(bool hooked) { native_camera_hooked_.store(hooked, std::memory_order_relaxed); }
     bool native_mouse_camera_active() const;
+    // The mouse aims through the six-axis sensor now: a physical controller's own motion stays
+    // out of it until a deliberate turn hands the camera back (note_controller_gyro_activity).
+    bool mouse_motion_aim_active() const;
     bool mouse_takeable() const;
     int active_icon_style() const;
 
@@ -148,7 +157,7 @@ public:
     // Native mouse camera delta accumulator (atomic take).
     bool take_look_delta(float &dx, float &dy);
 
-    // Gyro mouse aim (returns valid=true when mouse_aim && !native_mouse_camera && kbm_active()).
+    // Gyro mouse aim (returns valid=true when mouse_aim && !native_mouse_camera and the mouse has the camera).
     KbmMotionSample sample_gyro_motion(uint64_t dt_ns);
 
     // UI menu pointer normalized coords (0..1) and click state.
@@ -169,6 +178,10 @@ public:
 
 private:
     void rebind_locked();
+    void camera_to_controller_locked();
+    bool native_camera() const {
+        return settings_.native_mouse_camera && native_camera_hooked_.load(std::memory_order_relaxed);
+    }
     void parse_binding_list(int layer, int control, std::string_view spec);
     bool is_cursor_code_locked(int code) const;
 
@@ -184,7 +197,9 @@ private:
     uint64_t menu_last_on_ns_ = 0;
 
     std::atomic_bool kbm_blocked_{false};
-    std::atomic_bool prefer_pad_{false};
+    std::atomic_bool prefer_pad_{false};  // the controller's icons
+    std::atomic_bool mouse_camera_{false}; // the mouse, not the controller, moves the camera
+    std::atomic_bool native_camera_hooked_{false};
     std::atomic<uint64_t> last_kbm_steady_ns_{0};
     bool pad_seen_ = false;
     uint64_t last_pad_ns_ = 0;
