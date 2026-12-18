@@ -4,6 +4,7 @@ The PC runner targets 11.3.0 (`v2752512`) with SDK 20.5.22. On Windows it has re
 
 ## Found on this game
 
+- [A 16:10 screen was letterboxed, then cut at the sides](../../../docs/reference/rendering.md#a-1610-screen-was-letterboxed-then-cut-at-the-sides): the Steam Deck fills its screen in Dynamic aspect; edge UI stays in 16:9 (open).
 - [PC online gate refused the LinkSol domain when the server was given as an address](../../../docs/reference/services.md#pc-online-gate-refused-the-linksol-domain-when-the-server-was-given-as-an-address).
 - [A plaza post failed on the account's cached Nintendo Account info](../../../docs/reference/services.md#a-plaza-post-failed-on-the-accounts-cached-nintendo-account-info) and [libcurl's TLS handshake failed after it had succeeded](../../../docs/reference/services.md#libcurls-tls-handshake-failed-after-it-had-succeeded): plaza drawing posts work on the PC runtime (resolved; 12.0.1, Linux).
 - [PC boot stalled by a shader translator that could not start](../../../docs/reference/shaders.md#pc-boot-stalled-by-a-shader-translator-that-could-not-start).
