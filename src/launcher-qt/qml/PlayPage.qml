@@ -60,6 +60,14 @@ Item {
     PageScroll {
         anchors.fill: parent
 
+        // A build LinkSol does not support: it starts offline (AppModel::unsupportedBuild)
+        Banner {
+            visible: app.unsupportedBuild !== ""
+            text: app.unsupportedBuild
+            Layout.fillWidth: true
+            Layout.topMargin: 12
+        }
+
         GridLayout {
             id: dashboard
             Layout.fillWidth: true
@@ -233,7 +241,7 @@ Item {
                             { title: qsTr("Runtime"), value: app.prepared ? "nxnative Vulkan" : "" },
                             { title: qsTr("Frame rate"), value: app.prepared && app.settings.revision >= 0 ? app.settings.label(qsTr("fps_limit")) : "" },
                             { title: qsTr("Mode"), value: app.prepared && app.settings.revision >= 0 ? app.settings.label(qsTr("operation_mode")) : "" },
-                            { title: qsTr("Online"), value: !app.prepared ? "" : app.online.playsOnline ? "LinkSol" : qsTr("Offline") }
+                            { title: qsTr("Online"), value: !app.prepared ? "" : app.online.playsOnline && app.unsupportedBuild === "" ? "LinkSol" : qsTr("Offline") }
                         ]
                         delegate: Item {
                             required property var modelData

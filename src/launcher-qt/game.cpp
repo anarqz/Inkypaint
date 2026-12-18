@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "game.h"
+#include "grid0.h"
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
@@ -124,7 +125,26 @@ QString GamePaths::version() const {
     const QString bid = detectedBuildId();
     if (bid == QStringLiteral("90550D9101B015325E1A1C2D4195ADB462422D52")) return QStringLiteral("12.0.1");
     if (bid == QStringLiteral("28C4287AEE36F7499DA60F3E68B54C70DA382D75")) return QStringLiteral("11.3.0");
-    return Game::version;
+    if (bid.isEmpty()) return Game::version;
+    // Another build: name the version the game itself reports, not the one inkypaint targets.
+    const QString shown = displayVersion();
+    return shown.isEmpty() ? bid.left(8) : shown;
+}
+
+QString GamePaths::displayVersion() const {
+    // nn::ns::ApplicationControlProperty::DisplayVersion: char[0x10] at 0x3060, NUL-padded.
+    QFile nacp(QDir(extractDir()).filePath(QStringLiteral("control.nacp")));
+    if (!nacp.open(QIODevice::ReadOnly) || !nacp.seek(0x3060)) return {};
+    QByteArray v = nacp.read(0x10);
+    if (const qsizetype nul = v.indexOf('\0'); nul >= 0) v.truncate(nul);
+    for (const char c : v)
+        if (c < 0x20 || c > 0x7e) return {};
+    return QString::fromLatin1(v);
+}
+
+bool GamePaths::onlineSupported() const {
+    const QString bid = detectedBuildId();
+    return bid.isEmpty() || Grid0::supportedBuilds.contains(bid);
 }
 
 bool GamePaths::isExtracted() const {

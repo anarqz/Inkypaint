@@ -56,6 +56,8 @@ class AppModel : public QObject {
     Q_PROPERTY(bool damagedAsk READ damagedAsk NOTIFY changed)
     /// Files the installed game was extracted with as read (extract/damaged-files.txt, written by an --allow-damaged run); 0 when clean.
     Q_PROPERTY(int damagedInstall READ damagedInstall NOTIFY changed)
+    /// The installed build is not one LinkSol online play supports: what to tell the player; empty otherwise.
+    Q_PROPERTY(QString unsupportedBuild READ unsupportedBuild NOTIFY changed)
     Q_PROPERTY(bool patchesNeedRecompile READ patchesNeedRecompile NOTIFY changed)
     Q_PROPERTY(bool scarletMigrationPrompt READ scarletMigrationPrompt NOTIFY scarletMigrationChanged)
     Q_PROPERTY(QString scarletMigrationSource READ scarletMigrationSource NOTIFY scarletMigrationChanged)
@@ -113,6 +115,7 @@ public:
     QString recompileAsk() const { return recompileAsk_; }
     bool damagedAsk() const { return damagedAsk_; }
     int damagedInstall() const { return cachedDamaged_; }
+    QString unsupportedBuild() const { return cachedUnsupportedBuild_.text(); }
     /// `<extract>/damaged-files.txt`, prepare_pc_title.py's list of files written as read.
     QString damagedRecord() const;
     /// The game asks to close (Escape with the mouse free and its overlay closed): it writes this file, the launcher polls for it while the game runs.
@@ -185,6 +188,8 @@ private:
     QString recompileAsk_;
     bool damagedAsk_ = false;
     int cachedDamaged_ = 0;
+    UiMessage cachedUnsupportedBuild_;
+    QString cachedBuildId_;
     bool sampleDamaged_ = false;
     QTimer* quitPoll_ = nullptr;
     bool setupOnline_ = false;

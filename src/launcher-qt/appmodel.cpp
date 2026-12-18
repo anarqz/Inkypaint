@@ -108,6 +108,17 @@ bool AppModel::refreshCachedState(bool includeSpace) {
     else if (QFile record(damagedRecord()); ext && record.open(QIODevice::ReadOnly))
         while (!record.atEnd()) damaged += record.readLine().trimmed().isEmpty() ? 0 : 1;
 
+    // The runtime signs in to LinkSol, and the LinkSol patches exist, only for Grid0::supportedBuilds:
+    // any other build starts offline (dm/pc/aot/runtime/account_local.cpp), so say so before it does.
+    const QString buildId = (prep || ext) ? paths_.detectedBuildId() : QString();
+    const bool buildChanged = buildId != cachedBuildId_;
+    if (buildChanged) {
+        cachedBuildId_ = buildId;
+        cachedUnsupportedBuild_ = (buildId.isEmpty() || Grid0::supportedBuilds.contains(buildId)) ? UiMessage()
+            : uiMessage("This install is Splatoon 3 %1 (build %2). LinkSol online play works only with update 12.0.1 or 11.3.0, so the game starts offline. To play online, set up again from the 12.0.1 update NSP.",
+                        paths_.version(), buildId.left(8));
+    }
+
     QString space = cachedSpaceLine_;
     if (includeSpace || !prep || space.isEmpty()) {
         const qint64 free = freeSpace(work);
@@ -116,7 +127,7 @@ bool AppModel::refreshCachedState(bool includeSpace) {
             : tr("Needs about 15 GB, %1 free.").arg(QLocale().formattedDataSize(free, 1, QLocale::DataSizeTraditionalFormat));
     }
 
-    const bool dirty = (work != cachedWorkDir_) || (disp != cachedDataFolder_) ||
+    const bool dirty = buildChanged || (work != cachedWorkDir_) || (disp != cachedDataFolder_) ||
                        (prep != cachedPrepared_) || (ext != cachedExtracted_) ||
                        (needRecompile != cachedPatchesNeedRecompile_) || (space != cachedSpaceLine_) || (damaged != cachedDamaged_);
     cachedDamaged_ = damaged;
@@ -448,8 +459,11 @@ void AppModel::play() {
     if (game_ || launching_ || !prepared() || preparer_.running()) return;
     lastExit_.clear();
 
-    const bool wantOnline = online_.playsOnline() && !online_.devServer();
-    if (settings_.raw("grid0") == "1" && !online_.devServer() && !online_.signedIn()) {
+    // A build LinkSol does not support starts offline (the Play and Online pages say why):
+    // the runtime would reject its sign-in, so do not sign in or show it online.
+    const bool supported = paths_.onlineSupported();
+    const bool wantOnline = supported && online_.playsOnline() && !online_.devServer();
+    if (supported && settings_.raw("grid0") == "1" && !online_.devServer() && !online_.signedIn()) {
         lastExit_ = uiMessage("Sign in to LinkSol in the Online tab before playing online.");
         emit changed();
         if (direct_) emit directLaunchFinished(1);
@@ -475,7 +489,11 @@ void AppModel::play() {
         return;
     }
 
-    launchGameProcess({}, online_.devServer());
+    // A direct launch (a Steam or desktop shortcut) shows no page, so the game log says why it is offline.
+    const QString note = (supported || online_.devServer() || settings_.raw("grid0") != "1") ? QString()
+        : QStringLiteral("Online play is off: build %1 (%2) is not one LinkSol supports (12.0.1 or 11.3.0).")
+              .arg(paths_.detectedBuildId().left(8), paths_.version());
+    launchGameProcess({}, online_.devServer(), note);
 }
 
 void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlineRun, const QString& deliveryNote) {
