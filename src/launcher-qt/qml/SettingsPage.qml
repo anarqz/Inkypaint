@@ -25,7 +25,6 @@ PageScroll {
             id: colorPicker
             property string colorKey
             title: qsTr("Color")
-            options: ColorDialog.DontUseNativeDialog
             onAccepted: app.setAppearanceColor(colorKey, selectedColor)
         }
         ColumnLayout {

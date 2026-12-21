@@ -392,7 +392,6 @@ PageScroll {
     function pick(which) { slot = which; fileDialog.open() }
 
     FileDialog {
-        options: FileDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: fileDialog
@@ -402,7 +401,6 @@ PageScroll {
         onAccepted: app.sources.setSlot(page.slot, selectedFile.toString())
     }
     FolderDialog {
-        options: FolderDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: scanDialog
@@ -410,7 +408,6 @@ PageScroll {
         onAccepted: app.sources.scan(selectedFolder.toString())
     }
     FolderDialog {
-        options: FolderDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: dataDialog

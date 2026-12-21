@@ -8,7 +8,6 @@ import QtQuick.Dialogs
 Item {
     id: page
     FolderDialog {
-        options: FolderDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: steamFolder
@@ -16,7 +15,6 @@ Item {
         onAccepted: steamAccount.current = selectedFolder.toString()
     }
     FileDialog {
-        options: FileDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: artFile
