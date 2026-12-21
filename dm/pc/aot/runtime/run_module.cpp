@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -1241,22 +1242,35 @@ void install_splatoon3_kbm_and_ui_hooks(GuestArena &arena, pc_aot::GuestRuntime 
         const char *label;
     };
 
-    // Build-ID gated offsets (12.0.1 and 11.3.0), verified by 4-word prologue.
-    const bool is_1201 = bid.starts_with("90550d9101b01532") || bid.starts_with("90550D9101B01532");
-    const bool is_1130 = bid.starts_with("28c4287a") || bid.starts_with("28C4287A");
-    if (!is_1201 && !is_1130) return;
+    // Build-ID gated offsets (12.0.1, 12.0.0 and 11.3.0), verified by 4-word prologue. lift.py
+    // lifts the camera functions and Pane::Draw of the same builds as indirect calls, so the
+    // game's direct calls to them reach these hooks too.
+    struct BuildOffsets {
+        uint32_t cam_update, cam_compose, layout_draw, pane_draw;
+    };
+    const auto starts_with_ci = [&](std::string_view prefix) {
+        if (bid.size() < prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(bid[i])) != prefix[i]) return false;
+        return true;
+    };
+    BuildOffsets o{};
+    if (starts_with_ci("90550d9101b01532")) o = {0x28f5520u, 0x28faf64u, 0xa94654u, 0xaa5b90u};       // 12.0.1
+    else if (starts_with_ci("6cbb16698653e1af")) o = {0x28f54e0u, 0x28faf24u, 0xa94654u, 0xaa5b90u};  // 12.0.0
+    else if (starts_with_ci("28c4287a")) o = {0x28f4e20u, 0x28fa864u, 0xa94344u, 0xaa5880u};          // 11.3.0
+    else return;
 
     const HookSite sites[] = {
-        {is_1201 ? 0x28f5520u : 0x28f4e20u,
+        {o.cam_update,
          {0xd104c3ffu, 0x6d093befu, 0x6d0a33edu, 0x6d0b2bebu},
          &g_s3_hooks.cam_update, hook_s3_camera_update, "PlayerCamera::update"},
-        {is_1201 ? 0x28faf64u : 0x28fa864u,
+        {o.cam_compose,
          {0xd101c3ffu, 0xa9047bfdu, 0xa90557f6u, 0xa9064ff4u},
          &g_s3_hooks.cam_compose, hook_s3_camera_compose, "PlayerCamera::compose"},
-        {is_1201 ? 0xa94654u : 0xa94344u,
+        {o.layout_draw,
          {0xf9400c08u, 0xb40002c8u, 0xa9bd7bfdu, 0xf9000bf5u},
          &g_s3_hooks.layout_draw, hook_s3_layout_draw, "nn::ui2d::Layout::Draw"},
-        {is_1201 ? 0xaa5b90u : 0xaa5880u,
+        {o.pane_draw,
          {0x39416008u, 0x52801029u, 0x6a28013fu, 0x540005c1u},
          &g_s3_hooks.pane_draw, hook_s3_pane_draw, "nn::ui2d::Pane::Draw"},
     };

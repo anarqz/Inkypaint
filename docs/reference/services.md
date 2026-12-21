@@ -828,6 +828,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** hooked: `hid::GetMouseState`, `hid::GetKeyboardStates`, and `kpr::GetKeyCodeMap`, which asks the settings service (`settings::detail::GetKeyCodeMap`) for the keyboard layout's map; the host leaves the map zero.
 - **Found on:** [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md) (SDK 11, `GetMouseState`); [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) (SDK 11, `GetKeyboardStates`); [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (`kpr::GetKeyCodeMap`: the game zeroes a 0x1000-byte map and fetches it only once a keyboard reports keys, `main+0x1f0eb4`).
 
+### The PC native mouse camera and ui2d hooks covered two builds
+
+- **Symptom:** on Splatoon 3 12.0.0 (main build `6cbb16698653e1af`) the PC runtime logs no `[PC Input/UI] installed ... Splatoon 3 camera & ui2d hooks` line: the native mouse camera (`native_mouse_camera`) and the `nn::ui2d` menu and icon hooks never run.
+- **Cause:** their four functions (`PlayerCamera::update`, `PlayerCamera::compose`, `nn::ui2d::Layout::Draw`, `nn::ui2d::Pane::Draw`) are hooked at fixed offsets gated by build ID, known for 11.3.0 and 12.0.1 only (`install_splatoon3_kbm_and_ui_hooks` in `run_module.cpp`). A runtime override catches only indirect calls, so `lift.py` also lifts the game's direct calls to the two camera functions and `Pane::Draw` as indirect ones, for the same builds; 12.0.0 calls them directly from 11 places.
+- **Fix:** both lists take 12.0.0: `PlayerCamera::update` at `0x28f54e0` and `compose` at `0x28faf24` (0x40 before 12.0.1's), `Layout::Draw` at `0xa94654` and `Pane::Draw` at `0xaa5b90` (as on 12.0.1). Each was found by its 4-word prologue; for the camera functions, among the matches only these two load and store the hook's object fields (`0x162c`, `0x18c0`, `0x1900`, `0x1904`, `0x1940`-`0x194c`, `0x1970`), the same offsets the hooks use on 11.3.0 and 12.0.1. Lifted again with the change, 12.0.0's main differs from the lift without it in four chunks, only where its 11 direct calls became `call_indirect`. An install lifted before the change gets them at its next build, which lifts again when `lift.py` changes and recompiles only the chunks that differ.
+- **Open:** the other build-gated Splatoon 3 features (the 12.0.1 graphics quality hooks, `game_status.cpp`, Grid0+'s patches and account gate) still do not cover 12.0.0.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.0, Steam Deck LCD in Game Mode: the four hooks installed, the trackpad and a mouse aimed through the native camera, and the menus and button icons worked.
+
 ### Poké Ball Plus (Palma)
 
 - **Symptom:** the first boot crashed in `hid::detail::SetPalmaBoostMode`, a null read at `sdk+0x238eb0` (the hid service never opened).

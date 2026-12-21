@@ -842,6 +842,12 @@ def main():
                 (0x28fa864, (0xd101c3ff, 0xa9047bfd, 0xa90557f6, 0xa9064ff4)),
                 (0x0aa5880, (0x39416008, 0x52801029, 0x6a28013f, 0x540005c1)),
             ]
+        elif mod_id.startswith("6cbb16698653e1af3c3a7602164819bb"):  # Splatoon 3 12.0.0
+            hook_sites = [
+                (0x28f54e0, (0xd104c3ff, 0x6d093bef, 0x6d0a33ed, 0x6d0b2beb)),
+                (0x28faf24, (0xd101c3ff, 0xa9047bfd, 0xa90557f6, 0xa9064ff4)),
+                (0x0aa5b90, (0x39416008, 0x52801029, 0x6a28013f, 0x540005c1)),
+            ]
         for off, pro in hook_sites:
             addr = mod.base + off
             if addr in mod.direct_starts and all(mod.word(addr + 4 * k) == pro[k] for k in range(4)):
