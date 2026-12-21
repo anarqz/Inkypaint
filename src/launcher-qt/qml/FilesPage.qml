@@ -62,6 +62,13 @@ PageScroll {
         Layout.fillWidth: true
     }
 
+    // A build LinkSol does not support: it starts offline until it is set up again from 12.0.1 or 11.3.0
+    Banner {
+        visible: app.unsupportedBuild !== ""
+        text: app.unsupportedBuild
+        Layout.fillWidth: true
+    }
+
     // extract/damaged-files.txt: the install was extracted with files that failed the hash check (Continue Anyway)
     Banner {
         visible: app.damagedInstall > 0

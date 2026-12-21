@@ -32,6 +32,10 @@ When `nx_extract` stops because files of the NSP fail the NCA's hash check, `pre
 
 `INKYPAINT_DAMAGED_SAMPLE=ask` (the popup) or `=install` (the Files page warning) shows sample data, for screenshots.
 
+## Game builds without online play
+
+LinkSol online play exists only for the builds in `Grid0::supportedBuilds` (12.0.1 and 11.3.0). The runtime accepts the launcher's sign-in only for them (`is_grid0_compatible_build` in `dm/pc/aot/runtime/account_local.cpp`), and LinkSol publishes its patches only for them. Preparation still accepts another update, such as 12.0.0, and that game runs offline. The launcher reads the installed build from the main NSO's header. For any other build, it shows the version from `control.nacp` and a warning on the Play, Online and Files pages, and Play starts the game offline without signing in. A direct launch (a Steam or desktop shortcut) shows no page, so the game log's first line names the build instead.
+
 ## Closing the game from the game
 
 With the mouse free and the in-game overlay closed, Escape in the game writes `<work dir>/<title ID>.quit-request`. While the game runs, the launcher checks for it every 250 ms, removes it, brings its window back and asks "Close <game>?". Keep Playing is the default and minimizes the launcher again. Leftover files are removed when the game starts and when it ends. This popup is separate from the tray's quit question, which quits the launcher. `INKYPAINT_QUIT_SAMPLE=1` shows it without a game.

@@ -29,6 +29,7 @@ PageScroll {
         angle: 16
     }
     Banner { visible: online.error !== ""; text: online.error; Layout.fillWidth: true }
+    Banner { visible: app.unsupportedBuild !== ""; text: app.unsupportedBuild; Layout.fillWidth: true }
     Banner {
         visible: online.notice !== ""
         text: online.notice

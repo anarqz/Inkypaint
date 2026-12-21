@@ -25,7 +25,14 @@ struct GamePaths {
     bool raiders() const { return false; }
     QString name() const { return Game::name; }
     QString detectedBuildId() const;
+    /// The installed game's version: 12.0.1 or 11.3.0 for the supported builds, the game's own
+    /// display version for any other build, and Game::version while nothing is installed.
     QString version() const;
+    /// The display version the game's control.nacp gives (empty when it is not extracted).
+    QString displayVersion() const;
+    /// False when an installed build is not one LinkSol online play supports
+    /// (Grid0::supportedBuilds); true for a supported build or when nothing is installed.
+    bool onlineSupported() const;
 
     static QString appData();
     static QString defaultData();
