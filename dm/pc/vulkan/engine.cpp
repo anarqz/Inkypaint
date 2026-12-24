@@ -6,6 +6,7 @@
 #include "dmsh_abi.h"
 #include "kbm_input.h"
 #include "sdl3_gamepad.h"
+#include "stick_calibration.h"
 #include "ui_icons.h"
 #include "game_status.h"
 #include "nvn.h"
@@ -12151,10 +12152,19 @@ void VulkanNvnEngine::poll_window_input_locked(std::chrono::steady_clock::time_p
             if (pad.buttons[GLFW_GAMEPAD_BUTTON_DPAD_RIGHT]) pad_b |= (1ull << 14);
             if (pad.buttons[GLFW_GAMEPAD_BUTTON_DPAD_DOWN]) pad_b |= (1ull << 15);
             pad_home = pad.buttons[GLFW_GAMEPAD_BUTTON_GUIDE] != 0;
-            pc_aot::KbmInput::apply_radial_deadzone(
-                pad.axes[GLFW_GAMEPAD_AXIS_LEFT_X], -pad.axes[GLFW_GAMEPAD_AXIS_LEFT_Y], dz, pad_lx, pad_ly);
-            pc_aot::KbmInput::apply_radial_deadzone(
-                pad.axes[GLFW_GAMEPAD_AXIS_RIGHT_X], -pad.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y], dz, pad_rx, pad_ry);
+            // Through the same calibration store as the SDL3 path: GLFW's GUID string
+            // keys the lookup, so a saved profile applies only where both report the
+            // same identity (SDL3 does the polling whenever it is present, and a GUID
+            // mismatch degrades to the plain deadzone, exactly as before calibration
+            // existed).
+            const std::string cal_id = pc_aot::stickcal::make_controller_id(
+                glfwGetJoystickGUID(jid), nullptr, 0, 0, glfwGetGamepadName(jid));
+            pc_aot::stickcal::store().process(
+                cal_id, true, pad.axes[GLFW_GAMEPAD_AXIS_LEFT_X],
+                -pad.axes[GLFW_GAMEPAD_AXIS_LEFT_Y], dz, pad_lx, pad_ly);
+            pc_aot::stickcal::store().process(
+                cal_id, false, pad.axes[GLFW_GAMEPAD_AXIS_RIGHT_X],
+                -pad.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y], dz, pad_rx, pad_ry);
             break;
         }
     }

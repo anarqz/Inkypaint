@@ -39,6 +39,35 @@ int main() {
     KbmInput::apply_radial_deadzone(1.0f, 0.0f, 0.20f, dx, dy);
     assert(dx == 32767 && dy == 0);
 
+    // 2b. Physical gyro inversion: off is identity, horizontal flips yaw only, vertical flips
+    // pitch with the accelerometer's Y (so fused tilt agrees), both is the XZ-plane mirror.
+    {
+        const float a0[3]{0.1f, 0.2f, -0.9f}, r0[3]{0.5f, -0.3f, 0.7f};
+        auto run = [&](bool h, bool v, float a[3], float r[3]) {
+            for (int i = 0; i < 3; ++i) { a[i] = a0[i]; r[i] = r0[i]; }
+            KbmInput::apply_gyro_invert(h, v, a, r);
+        };
+        float a[3], r[3];
+        run(false, false, a, r);
+        for (int i = 0; i < 3; ++i) assert(a[i] == a0[i] && r[i] == r0[i]);
+        run(true, false, a, r);
+        assert(r[0] == r0[0] && r[1] == r0[1] && r[2] == -r0[2]);
+        for (int i = 0; i < 3; ++i) assert(a[i] == a0[i]);
+        run(false, true, a, r);
+        assert(r[0] == -r0[0] && r[1] == r0[1] && r[2] == r0[2]);
+        assert(a[0] == a0[0] && a[1] == -a0[1] && a[2] == a0[2]);
+        run(true, true, a, r);
+        assert(r[0] == -r0[0] && r[1] == r0[1] && r[2] == -r0[2]);
+        assert(a[0] == a0[0] && a[1] == -a0[1] && a[2] == a0[2]);
+        // The ini keys reach the settings.
+        const auto ini = std::filesystem::temp_directory_path() / "inkypaint_gyro_invert_test.ini";
+        { std::ofstream(ini) << "[Controls]\ngyro_invert_x=1\ngyro_invert_y=0\n"; }
+        KbmInput k;
+        assert(k.load_ini(ini));
+        assert(k.settings().gyro_invert_x && !k.settings().gyro_invert_y);
+        std::filesystem::remove(ini);
+    }
+
     // 3. KbmInput gameplay vs menu layer, wheel hold, native look delta, gyro motion, and controller handoff.
     KbmInput kbm;
     kbm.apply_ini_entry("Keyboard and mouse", "keyboard_mouse_enabled", "1");

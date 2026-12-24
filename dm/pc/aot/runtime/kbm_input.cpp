@@ -345,6 +345,14 @@ void KbmInput::apply_ini_entry(std::string_view section, std::string_view raw_ke
         settings_.discord_presence_status = parse_bool(val, settings_.discord_presence_status);
         return;
     }
+    if (ieq(key, "gyro_invert_x")) {
+        settings_.gyro_invert_x = parse_bool(val, settings_.gyro_invert_x);
+        return;
+    }
+    if (ieq(key, "gyro_invert_y")) {
+        settings_.gyro_invert_y = parse_bool(val, settings_.gyro_invert_y);
+        return;
+    }
     if (ieq(key, "gamepad_swap_ab") || ieq(key, "swap_a_b")) {
         settings_.gamepad_swap_ab = parse_bool(val, settings_.gamepad_swap_ab);
         return;
@@ -428,6 +436,8 @@ void KbmInput::configure_from_env() {
     env_bool("DM_PC_MOUSE_IN_MENUS", settings_.mouse_in_menus);
     env_int("DM_PC_DEADZONE", settings_.gamepad_deadzone, 0, 40);
     env_bool("DM_PC_SWAP_AB", settings_.gamepad_swap_ab);
+    env_bool("DM_PC_GYRO_INVERT_X", settings_.gyro_invert_x);
+    env_bool("DM_PC_GYRO_INVERT_Y", settings_.gyro_invert_y);
     env_bool("DM_PC_MOUSE_TOUCH", settings_.mouse_touch);
     env_bool("DM_PC_KBM_TRACE", settings_.kbm_trace);
     env_bool("DM_PC_MOUSELOOK_TRACE", settings_.mouselook_trace);
@@ -445,7 +455,9 @@ void KbmInput::configure_from_env() {
               << " gyro_sens=" << settings_.mouse_sensitivity << "/" << settings_.mouse_sensitivity_y
               << " invert_y=" << (settings_.mouse_invert_y ? 1 : 0)
               << " deadzone=" << settings_.gamepad_deadzone << "%"
-              << " swap_ab=" << (settings_.gamepad_swap_ab ? 1 : 0) << "\n";
+              << " swap_ab=" << (settings_.gamepad_swap_ab ? 1 : 0)
+              << " gyro_invert=" << (settings_.gyro_invert_x ? 1 : 0) << "/" << (settings_.gyro_invert_y ? 1 : 0)
+              << "\n";
 }
 
 std::string KbmInput::primary_binding_name(int control) const {
@@ -658,6 +670,14 @@ void KbmInput::clamp_stick(int32_t &x, int32_t &y) {
         const double s = 32767.0 / len;
         x = static_cast<int32_t>(std::lround(dx * s));
         y = static_cast<int32_t>(std::lround(dy * s));
+    }
+}
+
+void KbmInput::apply_gyro_invert(bool horizontal, bool vertical, float acc[3], float rot[3]) {
+    if (horizontal) rot[2] = -rot[2];
+    if (vertical) {
+        rot[0] = -rot[0];
+        acc[1] = -acc[1];
     }
 }
 

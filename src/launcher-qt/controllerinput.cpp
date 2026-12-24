@@ -32,6 +32,38 @@ void ControllerInput::closePads() {
     for (auto* pad : pads_) SDL_CloseGamepad(pad);
     pads_.clear(); held_ = -1;
 }
+std::vector<ControllerInput::OpenPad> ControllerInput::openPads() const {
+    std::vector<OpenPad> out;
+    out.reserve(pads_.size());
+    for (auto* pad : pads_) {
+        OpenPad info;
+        info.id = SDL_GetGamepadID(pad);
+        if (const char* name = SDL_GetGamepadName(pad)) info.name = QString::fromUtf8(name);
+        if (info.name.isEmpty()) info.name = QStringLiteral("Gamepad");
+        char guid[40]{};
+        SDL_GUIDToString(SDL_GetGamepadGUIDForID(info.id), guid, sizeof(guid));
+        info.guid = QString::fromLatin1(guid);
+        if (const char* serial = SDL_GetGamepadSerial(pad)) info.serial = QString::fromLatin1(serial);
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+bool ControllerInput::readStick(SDL_JoystickID id, bool left, float& x, float& y) const {
+    for (auto* pad : pads_) {
+        if (SDL_GetGamepadID(pad) != id) continue;
+        // The same normalization the game's SDL3 poll path uses, so what is collected
+        // here is what the runtime will see at run time.
+        const auto axis = [pad](SDL_GamepadAxis a) -> float {
+            const Sint16 raw = SDL_GetGamepadAxis(pad, a);
+            return raw >= 0 ? static_cast<float>(raw) / 32767.0f
+                            : static_cast<float>(raw) / 32768.0f;
+        };
+        x = axis(left ? SDL_GAMEPAD_AXIS_LEFTX : SDL_GAMEPAD_AXIS_RIGHTX);
+        y = axis(left ? SDL_GAMEPAD_AXIS_LEFTY : SDL_GAMEPAD_AXIS_RIGHTY);
+        return true;
+    }
+    return false;
+}
 ControllerInput::~ControllerInput() {
     closePads();
     if (initialized_) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);

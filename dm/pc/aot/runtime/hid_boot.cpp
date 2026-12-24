@@ -274,11 +274,20 @@ struct HostImuReader {
     // Push one sample already mapped into Switch SixAxis frame:
     // acc_sw: gravity vector in G ((0, 0, -1) lying flat face-up)
     // rot_sw: angular velocity in rad/s (+X pitch nose up, +Y roll right-down, +Z yaw left)
-    void push_switch_sample(const float acc_sw[3], const float rot_sw[3], uint64_t sample_ns = 0) {
+    void push_switch_sample(const float acc_in[3], const float rot_in[3], uint64_t sample_ns = 0) {
         if (motion_off) return;
         // While the in-game overlay is open the game gets no input; gyro aim
         // would otherwise keep turning the camera behind it.
         if (global_kbm_input().overlay_open()) return;
+        // The player's gyro inversion, applied to every physical source here (SDL3,
+        // DSU, the direct HID readers) and before rest-bias learning, so the bias is
+        // learnt in the same frame it is subtracted in. Settings are read once at start.
+        float acc_sw[3]{acc_in[0], acc_in[1], acc_in[2]};
+        float rot_sw[3]{rot_in[0], rot_in[1], rot_in[2]};
+        {
+            const InputSettings &cfg = global_kbm_input().settings();
+            KbmInput::apply_gyro_invert(cfg.gyro_invert_x, cfg.gyro_invert_y, acc_sw, rot_sw);
+        }
         for (int i = 0; i < 3; ++i)
             if (!std::isfinite(acc_sw[i]) || !std::isfinite(rot_sw[i])) return;
         const uint64_t now = monotonic_ns();

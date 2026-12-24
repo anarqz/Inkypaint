@@ -77,6 +77,10 @@ struct InputSettings {
     // Controller settings
     int gamepad_deadzone = 20;  // 0..40 (%)
     bool gamepad_swap_ab = false;
+    // Physical controller gyro inversion (KbmInput::apply_gyro_invert). The mouse-aim
+    // gyro has its own mouse_invert_y and is not affected.
+    bool gyro_invert_x = false;  // horizontal: yaw
+    bool gyro_invert_y = false;  // vertical: pitch
 
     // Dynamic button icon settings
     int icon_pack = ICON_SWITCH;
@@ -165,6 +169,12 @@ public:
     // Circular stick clamping (radius 32767) and radial gamepad deadzone.
     static void clamp_stick(int32_t &x, int32_t &y);
     static void apply_radial_deadzone(float x, float y, float deadzone, int32_t &out_x, int32_t &out_y);
+    // Invert a physical motion sample in the Switch SixAxis frame (acc in G, rot in rad/s,
+    // +X pitch, +Y roll, +Z yaw). Horizontal negates the yaw rate; vertical negates the
+    // pitch rate and the accelerometer's Y, so the tilt the fusion reads from gravity turns
+    // the same way as the inverted gyro and its correction does not pull the pitch back.
+    // Both together are an exact mirror of the controller across its XZ plane.
+    static void apply_gyro_invert(bool horizontal, bool vertical, float acc[3], float rot[3]);
     static int detect_gamepad_icon_style(const char *name, const char *guid);
 
 private:
