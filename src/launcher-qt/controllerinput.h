@@ -15,6 +15,23 @@ class ControllerInput : public QObject {
 public:
     explicit ControllerInput(QQuickWindow* window);
     ~ControllerInput();
+
+    /// One pad the launcher has open. guid is SDL's GUID string ("" when SDL is too
+    /// old to give one) and serial the pad's own serial number ("" when it has none);
+    /// together with the name they identify it for the joystick calibration file.
+    struct OpenPad {
+        SDL_JoystickID id = 0;
+        QString name;
+        QString guid;
+        QString serial;
+    };
+    /// The pads open right now. Empty while the launcher is suspended, which is while
+    /// the game or another app has focus (the game owns the pads then).
+    std::vector<OpenPad> openPads() const;
+    /// The raw axes of an open pad as SDL reports them, x right and y down, each in
+    /// [-1, 1] with SDL's own scaling. False when the launcher does not have this pad
+    /// open right now.
+    bool readStick(SDL_JoystickID id, bool left, float& x, float& y) const;
 private:
     void poll();
     void open(SDL_JoystickID id);

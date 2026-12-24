@@ -2,6 +2,7 @@
 // Copyright 2026 the inkypaint contributors
 #include "appmodel.h"
 #include "controllerinput.h"
+#include "stickcalibration.h"
 #include "inkpaint.h"
 #include "launchersettings.h"
 #include "overlay_shm.h"
@@ -123,6 +124,11 @@ int main(int argc, char** argv) {
     // The in-game overlay: rendered here, drawn by the game (overlayhost.h).
     OverlayModel overlay(model.online());
     engine.rootContext()->setContextProperty("overlay", &overlay);
+    // Joystick calibration: collects each pad's stick boundary and stores it beside the
+    // settings file, where the runtime's input poll applies it. The pad owner is created
+    // after the window exists, so it is attached further down.
+    StickCalibration stickCalibration;
+    engine.rootContext()->setContextProperty("stickCalibration", &stickCalibration);
     OverlayHost overlayHost(&engine, &overlay);
     model.setGameEnvironmentHook([&overlayHost](QProcessEnvironment& env) {
         const QString path = overlayHost.start();
@@ -146,6 +152,7 @@ int main(int argc, char** argv) {
     tray.attach(window);
     // Gamepads drive the launcher window's focus while it is active and shown.
     ControllerInput controller(window);
+    stickCalibration.setPads(&controller);
     activate = [&tray] { tray.showWindow(); };
     QObject::connect(&model, &AppModel::minimizeRequested, &tray, &LauncherTray::minimizeWindow);
     QObject::connect(&model, &AppModel::restoreRequested, &tray, &LauncherTray::showWindow);

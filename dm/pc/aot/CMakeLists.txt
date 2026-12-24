@@ -92,6 +92,7 @@ add_library(inkypaint-aot-runtime STATIC
     runtime/dsu_client.cpp
     runtime/kbm_input.cpp
     runtime/sdl3_gamepad.cpp
+    runtime/stick_calibration.cpp
     runtime/ui_icons.cpp
     runtime/horizon_boot.cpp
     runtime/horizon_ipc.cpp
@@ -196,6 +197,10 @@ add_test(NAME aot-grid0 COMMAND inkypaint-aot-grid0-test)
 add_executable(inkypaint-aot-kbm-icons-test tests/kbm_icons_test.cpp)
 target_link_libraries(inkypaint-aot-kbm-icons-test PRIVATE inkypaint-aot-runtime)
 add_test(NAME aot-kbm-icons COMMAND inkypaint-aot-kbm-icons-test)
+
+add_executable(inkypaint-aot-stick-cal-test tests/stick_calibration_test.cpp)
+target_link_libraries(inkypaint-aot-stick-cal-test PRIVATE inkypaint-aot-runtime)
+add_test(NAME aot-stick-calibration COMMAND inkypaint-aot-stick-cal-test)
 
 add_executable(inkypaint-aot-game-status-test tests/game_status_test.cpp)
 target_link_libraries(inkypaint-aot-game-status-test PRIVATE inkypaint-aot-runtime)

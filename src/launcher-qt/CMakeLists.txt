@@ -22,6 +22,7 @@ qt_add_executable(inkypaint WIN32
     inifile.cpp inifile.h
     keynames.cpp keynames.h
     gamesettings.cpp gamesettings.h
+    stickcalibration.cpp stickcalibration.h
     preparer.cpp preparer.h
     grid0.cpp grid0.h
     grid0patches.cpp grid0patches.h ed25519.cpp ed25519.h
@@ -36,6 +37,12 @@ qt_add_executable(inkypaint WIN32
     shortcutsmodel.cpp shortcutsmodel.h
     scarlet_migration.cpp scarlet_migration.h
     translator.cpp translator.h)
+# The stick calibration math and file format, shared with the runtime unchanged
+# (dm/pc/aot/runtime/stick_calibration.{h,cpp}); collected here, applied there.
+target_sources(inkypaint PRIVATE
+    ../../dm/pc/aot/runtime/stick_calibration.cpp
+    ../../dm/pc/aot/runtime/stick_calibration.h)
+target_include_directories(inkypaint PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../dm/pc/aot/runtime")
 
 include(controller.cmake)
 
@@ -70,6 +77,7 @@ qt_add_qml_module(inkypaint
         qml/Main.qml qml/Theme.qml qml/PageScroll.qml qml/SmoothWheel.qml qml/Hero.qml qml/PlayPage.qml
         qml/FilesPage.qml qml/RecompileLog.qml
         qml/SettingsPage.qml qml/ControlsPage.qml qml/KeyboardMouseMap.qml qml/OnlinePage.qml qml/ModsPage.qml qml/SplatMark.qml qml/HudCard.qml qml/InkButton.qml
+        qml/StickCalibrationCard.qml
         qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/InkSlider.qml
         qml/StepBadge.qml qml/Banner.qml qml/Avatar.qml qml/InkBackdrop.qml qml/FileRow.qml
         qml/PlayerRow.qml qml/SignInCard.qml qml/PixelIcon.qml qml/HudPlate.qml
