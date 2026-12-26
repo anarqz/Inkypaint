@@ -463,14 +463,17 @@ ApplicationWindow {
                                 anchors.fill: parent
                                 visible: Theme.glossy
                                 radius: height / 2
-                                color: nav.selected ? Theme.glossyPillFillSelected : Theme.glossyPillFill
+                                color: nav.selected ? Theme.glossyPillFillSelected
+                                     : nav.hovered ? Theme.glossyPillFillHover : Theme.glossyPillFill
                                 antialiasing: true
+                                Behavior on color { ColorAnimation { duration: 180; easing.type: Easing.OutCubic } }
                             }
                             GlossyButtonBg {
                                 anchors.fill: parent
                                 visible: Theme.glossy
                                 radius: height / 2
-                                color: nav.selected || nav.hovered ? Theme.glossyPillBubbleLit : Theme.glossyPillBubble
+                                color: nav.selected ? Theme.glossyPillBubbleLit
+                                     : nav.hovered ? Theme.glossyPillBubbleHover : Theme.glossyPillBubble
                                 animate: false
                             }
                             Canvas {

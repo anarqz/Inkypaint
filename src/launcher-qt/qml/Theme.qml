@@ -72,9 +72,11 @@ QtObject {
     readonly property color glossyButtonTop: "#353541"
     readonly property color glossyButtonBottom: "#262630"
     readonly property color glossyPillFill: "#000000"
-    readonly property color glossyPillFillSelected: "#0f0f13"
+    readonly property color glossyPillFillHover: "#17171d"
+    readonly property color glossyPillFillSelected: "#20202A"
     readonly property color glossyPillBubble: "#101014"
-    readonly property color glossyPillBubbleLit: "#19191f"
+    readonly property color glossyPillBubbleHover: "#1f1f27"
+    readonly property color glossyPillBubbleLit: "#30303F"
 
     readonly property color track: glass ? Qt.rgba(1, 1, 1, 0.18) : glossy ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.16)
     readonly property color switchKnob: glass ? "#ffffff" : glossy ? "#f5f5f7" : "#ddd"
