@@ -174,7 +174,7 @@ PageScroll {
         readonly property bool recompile: patches.status !== "checking" && app.patchesNeedRecompile
         Layout.fillWidth: true
         heading: qsTr("Game patches")
-        tint: patches.status === "failed" || recompile ? Theme.orange : Theme.purple
+        tint: patches.status === "failed" || recompile ? Theme.warning : Theme.purple
         GridLayout {
             width: parent.width
             columns: page.compact ? 1 : 2
@@ -199,7 +199,7 @@ PageScroll {
             InkButton {
                 visible: patches.status !== "failed" && patches.status !== "checking" && patchCard.recompile
                 prominent: true
-                tint: Theme.orange
+                tint: Theme.warning
                 text: qsTr("Recompile Now")
                 enabled: !app.preparer.running && !app.playing
                 onClicked: app.askRecompile()

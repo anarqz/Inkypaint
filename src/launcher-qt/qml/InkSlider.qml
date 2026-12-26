@@ -22,7 +22,7 @@ Slider {
         width: control.availableWidth
         height: 6
         radius: 3
-        color: Qt.rgba(1, 1, 1, 0.16)
+        color: Theme.track
         Rectangle {
             width: control.visualPosition * parent.width
             height: parent.height
@@ -36,15 +36,15 @@ Slider {
         width: 22
         height: 22
         radius: 11
-        color: control.pressed ? Theme.lime : Theme.text
-        border.color: control.activeFocus ? Theme.lime : Theme.glassBorder
+        color: control.pressed ? Theme.lime : (Theme.glass ? "#ffffff" : Theme.text)
+        border.color: control.activeFocus ? Theme.lime : (Theme.glass ? Theme.rim : Theme.glassBorder)
         border.width: control.activeFocus ? 3 : 1
         Rectangle {
             anchors.centerIn: parent
             width: 6
             height: 6
             radius: 3
-            color: "#16112b"
+            color: Theme.glass ? (control.pressed ? "#ffffff" : Theme.highlight) : "#16112b"
         }
     }
 }

@@ -153,7 +153,7 @@ PageScroll {
                         prominent: true
                         large: true
                         tint: Theme.orange
-                        font.family: Theme.displayFamily
+                        font.family: Theme.titleFamily
                         text: page.updatingFiles ? qsTr("Update & Recompile %1").arg(app.gameName) : qsTr("Prepare %1").arg(app.gameName)
                         iconName: "files"
                         enabled: (page.updatingFiles ? app.sources.complete : (app.sources.complete || app.extracted)) && app.toolchainReady && app.setupStep === "idle"
@@ -199,7 +199,7 @@ PageScroll {
         spacing: 14
         HudCard {
             Layout.fillWidth: true
-            tint: prep.phase === "done" ? Theme.lime : prep.phase === "failed" ? Theme.orange : "transparent"
+            tint: prep.phase === "done" ? Theme.lime : prep.phase === "failed" ? Theme.warning : "transparent"
             ColumnLayout {
                 width: parent.width
                 spacing: 14
@@ -245,7 +245,7 @@ PageScroll {
                     text: qsTr("Started %1. You can leave this running.").arg(prep.started)
                     kind: "caption"
                 }
-                InkText { visible: prep.phase === "failed"; text: prep.failure; color: Theme.orange; Layout.fillWidth: true }
+                InkText { visible: prep.phase === "failed"; text: prep.failure; color: Theme.warning; Layout.fillWidth: true }
                 Flow {
                     Layout.fillWidth: true
                     spacing: 8
@@ -350,7 +350,7 @@ PageScroll {
                     visible: app.saveNote.length > 0
                     text: app.saveNote
                     kind: "caption"
-                    color: Theme.orange
+                    color: Theme.warning
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
@@ -433,7 +433,7 @@ PageScroll {
                 Layout.fillWidth: true
             }
             SignInCard { Layout.fillWidth: true }
-            InkText { visible: app.online.error !== ""; text: app.online.error; color: Theme.orange; Layout.fillWidth: true }
+            InkText { visible: app.online.error !== ""; text: app.online.error; color: Theme.warning; Layout.fillWidth: true }
             RowLayout {
                 Layout.fillWidth: true
                 InkButton { text: qsTr("Cancel"); onClicked: app.cancelSetup() }

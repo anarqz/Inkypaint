@@ -13,16 +13,16 @@ ApplicationWindow {
     visibility: app.gamingMode ? Window.FullScreen : Window.Windowed
     visible: true
     title: "inkypaint"
-    color: Theme.night
+    color: Theme.backdrop
     font.family: Theme.family
 
     readonly property var panes: [
-        { id: "play", title: qsTr("Play"), ink: Theme.primaryInk },
-        { id: "online", title: qsTr("Online"), ink: Theme.magenta },
-        { id: "mods", title: qsTr("Mods"), ink: Theme.lime },
-        { id: "controls", title: qsTr("Controls"), ink: Theme.purple },
-        { id: "settings", title: qsTr("Settings"), ink: Theme.magenta },
-        { id: "files", title: qsTr("Files"), ink: Theme.orange }
+        { id: "play", title: qsTr("Play"), ink: Theme.panePlay },
+        { id: "online", title: qsTr("Online"), ink: Theme.paneOnline },
+        { id: "mods", title: qsTr("Mods"), ink: Theme.paneMods },
+        { id: "controls", title: qsTr("Controls"), ink: Theme.paneControls },
+        { id: "settings", title: qsTr("Settings"), ink: Theme.paneSettings },
+        { id: "files", title: qsTr("Files"), ink: Theme.paneFiles }
     ]
     readonly property int paneIndex: Math.max(0, panes.findIndex(pane => pane.id === app.pane))
 
@@ -129,7 +129,7 @@ ApplicationWindow {
             InkText {
                 visible: app.scarletMigrationError.length > 0
                 text: app.scarletMigrationError
-                color: Theme.orange
+                color: Theme.warning
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
             }
@@ -182,7 +182,7 @@ ApplicationWindow {
                 onClicked: Qt.openUrlExternally("https://www.deviantart.com/rapbattleeditor0510/art/%5BLogo%5D-Splatoon-3-Logo-Recreation-Transparent-871244558")
             }
             InkText {
-                visible: Theme.hasDisplayFont
+                visible: Theme.hasDisplayFont && !Theme.glass
                 text: "Project Paintball © 2015 JapanYoshi/UkiyoMoji"
                 kind: "caption"
                 Layout.fillWidth: true
@@ -198,11 +198,12 @@ ApplicationWindow {
         Rectangle {
             Layout.fillHeight: true
             Layout.preferredWidth: window.width < 820 ? 172 : 208
-            color: "#16131c"
+            color: Theme.sidebar
             Rectangle {
                 anchors.right: parent.right
                 width: 1
                 height: parent.height
+                visible: !Theme.glossy
                 color: Theme.rim
             }
             ColumnLayout {
@@ -220,7 +221,7 @@ ApplicationWindow {
                         anchors.leftMargin: 12
                         anchors.rightMargin: 12
                         spacing: 10
-                        SplatMark { visible: window.width >= 820; splat: "burst"; color: Theme.lime; size: 30 }
+                        SplatMark { visible: window.width >= 820 && Theme.ink; splat: "burst"; color: Theme.lime; size: 30 }
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 0
@@ -247,21 +248,95 @@ ApplicationWindow {
                         leftPadding: 16
                         rightPadding: 10
                         HoverHandler { cursorShape: Qt.PointingHandCursor }
-                        background: HudPlate {
-                            cut: 10
-                            edge: nav.activeFocus ? Theme.lime : nav.selected ? "#b83c84" : nav.hovered ? Theme.rim : "transparent"
-                            fill: nav.selected ? "#522743" : nav.hovered ? Theme.panelRaised : "transparent"
-                            Behavior on fill { ColorAnimation { duration: 140; easing.type: Easing.OutCubic } }
+                        background: Item {
+                            HudPlate {
+                                anchors.fill: parent
+                                visible: !Theme.glossy
+                                cut: 10
+                                edge: nav.activeFocus ? Theme.lime : nav.selected ? Theme.navSelectedEdge : nav.hovered ? Theme.rim : "transparent"
+                                fill: nav.selected ? Theme.navSelected : nav.hovered ? (Theme.glass ? Theme.surfaceHover : Theme.panelRaised) : "transparent"
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.leftMargin: 5
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 3
+                                    height: 18
+                                    radius: 1
+                                    color: Theme.glass ? Theme.text : Theme.magenta
+                                    opacity: nav.selected ? 1 : 0
+                                    Behavior on opacity { NumberAnimation { duration: 140 } }
+                                }
+                            }
                             Rectangle {
-                                anchors.left: parent.left
-                                anchors.leftMargin: 5
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: 3
-                                height: 18
-                                radius: 1
-                                color: Theme.magenta
-                                opacity: nav.selected ? 1 : 0
-                                Behavior on opacity { NumberAnimation { duration: 140 } }
+                                anchors.fill: parent
+                                visible: Theme.glossy
+                                radius: height / 2
+                                color: nav.selected ? Theme.glossyPillFillSelected : Theme.glossyPillFill
+                                antialiasing: true
+                            }
+                            GlossyButtonBg {
+                                anchors.fill: parent
+                                visible: Theme.glossy
+                                radius: height / 2
+                                color: nav.selected || nav.hovered ? Theme.glossyPillBubbleLit : Theme.glossyPillBubble
+                                animate: false
+                            }
+                            Canvas {
+                                anchors.fill: parent
+                                visible: Theme.glossy
+                                onWidthChanged: requestPaint()
+                                onHeightChanged: requestPaint()
+                                onPaint: {
+                                    const ctx = getContext("2d")
+                                    const w = width
+                                    const h = height
+                                    ctx.clearRect(0, 0, w, h)
+                                    if (w <= 1 || h <= 1)
+                                        return
+                                    const r = h / 2
+                                    ctx.save()
+                                    ctx.beginPath()
+                                    ctx.moveTo(r, 0)
+                                    ctx.lineTo(w - r, 0)
+                                    ctx.arc(w - r, r, r, -Math.PI / 2, 0)
+                                    ctx.lineTo(w, h - r)
+                                    ctx.arc(w - r, h - r, r, 0, Math.PI / 2)
+                                    ctx.lineTo(r, h)
+                                    ctx.arc(r, h - r, r, Math.PI / 2, Math.PI)
+                                    ctx.lineTo(0, r)
+                                    ctx.arc(r, r, r, Math.PI, 1.5 * Math.PI)
+                                    ctx.closePath()
+                                    ctx.clip()
+                                    let g = ctx.createLinearGradient(0, 0, 0, h)
+                                    g.addColorStop(0, "rgba(255,255,255,0.26)")
+                                    g.addColorStop(0.42, "rgba(255,255,255,0)")
+                                    g.addColorStop(0.58, "rgba(255,255,255,0)")
+                                    g.addColorStop(1, "rgba(255,255,255,0.08)")
+                                    ctx.fillStyle = g
+                                    ctx.fillRect(0, 0, w, h)
+                                    g = ctx.createLinearGradient(0, 0, w, 0)
+                                    g.addColorStop(0, "rgba(255,255,255,0.09)")
+                                    g.addColorStop(0.24, "rgba(255,255,255,0)")
+                                    g.addColorStop(0.76, "rgba(255,255,255,0)")
+                                    g.addColorStop(1, "rgba(255,255,255,0.09)")
+                                    ctx.fillStyle = g
+                                    ctx.fillRect(0, 0, w, h)
+                                    g = ctx.createLinearGradient(0, 0, 0, h * 0.22)
+                                    g.addColorStop(0, "rgba(255,255,255,0.07)")
+                                    g.addColorStop(1, "rgba(255,255,255,0)")
+                                    ctx.fillStyle = g
+                                    ctx.fillRect(0, 0, w, h)
+                                    ctx.restore()
+                                }
+                            }
+                            Rectangle {
+                                anchors.fill: parent
+                                visible: Theme.glossy
+                                radius: height / 2
+                                color: "transparent"
+                                border.width: 3
+                                border.color: nav.selected || nav.hovered || nav.activeFocus ? "#ffffff" : Qt.rgba(1, 1, 1, 0.82)
+                                antialiasing: true
                             }
                         }
                         contentItem: RowLayout {
@@ -271,7 +346,7 @@ ApplicationWindow {
                                 text: nav.text
                                 kind: "ink"
                                 inkSize: 16
-                                color: nav.selected || nav.hovered ? Theme.text : "#d9d1df"
+                                color: Theme.glossy ? modelData.ink : (nav.selected || nav.hovered ? Theme.text : Theme.textMuted)
                                 Layout.fillWidth: true
                                 elide: Text.ElideRight
                                 wrapMode: Text.NoWrap
@@ -295,7 +370,7 @@ ApplicationWindow {
                 Row {
                     spacing: 8
                     Layout.margins: 6
-                    SplatMark { splat: "drip"; color: Theme.purple; size: 30; angle: -18 }
+                    SplatMark { visible: Theme.ink; splat: "drip"; color: Theme.purple; size: 30; angle: -18 }
                     InkText { text: "inkypaint"; kind: "ink"; inkSize: 20; anchors.verticalCenter: parent.verticalCenter }
                 }
                 InkText {
@@ -329,8 +404,7 @@ ApplicationWindow {
             clip: true
             InkBackdrop {
                 anchors.fill: parent
-                animated: window.paneIndex === 0
-                strength: animated ? 1 : 0.68
+                strength: window.paneIndex === 0 ? 1 : 0.68
             }
             StackLayout {
                 anchors.fill: parent

@@ -64,7 +64,7 @@ qt_add_qml_module(inkypaint
         qml/SettingsPage.qml qml/ControlsPage.qml qml/KeyboardMouseMap.qml qml/OnlinePage.qml qml/ModsPage.qml qml/SplatMark.qml qml/HudCard.qml qml/InkButton.qml
         qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/InkSlider.qml
         qml/StepBadge.qml qml/Banner.qml qml/Avatar.qml qml/InkBackdrop.qml qml/FileRow.qml
-        qml/PlayerRow.qml qml/SignInCard.qml qml/PixelIcon.qml qml/HudPlate.qml)
+        qml/PlayerRow.qml qml/SignInCard.qml qml/PixelIcon.qml qml/HudPlate.qml qml/GlossyButtonBg.qml)
 
 set(dist "${CMAKE_CURRENT_SOURCE_DIR}/../../dist/launcher")
 set_source_files_properties("${dist}/AppIcon-1024.png" PROPERTIES QT_RESOURCE_ALIAS AppIcon.png)

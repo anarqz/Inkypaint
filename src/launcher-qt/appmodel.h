@@ -31,6 +31,7 @@ class AppModel : public QObject {
     Q_PROPERTY(bool discordPresence READ discordPresence WRITE setDiscordPresence NOTIFY changed)
     Q_PROPERTY(bool customLanguages READ customLanguages WRITE setCustomLanguages NOTIFY languageSettingsChanged)
     Q_PROPERTY(QVariantMap appearanceColors READ appearanceColors NOTIFY appearanceChanged)
+    Q_PROPERTY(QString skin READ skin WRITE setSkin NOTIFY appearanceChanged)
     Q_PROPERTY(QString launcherLanguage READ launcherLanguage WRITE setLauncherLanguage NOTIFY languageSettingsChanged)
     Q_PROPERTY(QString language READ language NOTIFY languageChanged)
     Q_PROPERTY(QVariantList launcherLanguages READ launcherLanguages CONSTANT)
@@ -77,6 +78,8 @@ public:
     bool customLanguages() const { return customLanguages_; }
     void setCustomLanguages(bool on);
     QVariantMap appearanceColors() const { return appearanceColors_; }
+    QString skin() const { return skin_; }
+    void setSkin(const QString& skin);
     Q_INVOKABLE void setAppearanceColor(const QString& name, QColor color);
     Q_INVOKABLE void resetAppearance();
     QString launcherLanguage() const { return launcherLanguage_; }
@@ -186,6 +189,7 @@ private:
     bool discord_ = true;
     bool customLanguages_ = false;
     QVariantMap appearanceColors_;
+    QString skin_ = QStringLiteral("ink");
     QString launcherLanguage_ = QStringLiteral("en");
     QString language_ = QStringLiteral("en");
     bool gameOnline_ = false;

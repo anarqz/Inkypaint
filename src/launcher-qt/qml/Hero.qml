@@ -22,6 +22,7 @@ HudCard {
             implicitHeight: 74
             SplatMark {
                 id: burst
+                visible: Theme.ink
                 anchors.centerIn: parent
                 splat: "burst"
                 color: root.ink
@@ -32,9 +33,9 @@ HudCard {
                 name: root.iconName
                 size: 30
                 anchors.centerIn: parent
-                // The burst's ink is centered slightly left of the PNG's midpoint.
-                anchors.horizontalCenterOffset: -0.055 * burst.size * Math.cos(root.angle * Math.PI / 180)
-                anchors.verticalCenterOffset: -0.055 * burst.size * Math.sin(root.angle * Math.PI / 180)
+                // In the ink skin the burst's ink is centered slightly left of the PNG's midpoint.
+                anchors.horizontalCenterOffset: Theme.roundIcons ? 0 : -0.055 * burst.size * Math.cos(root.angle * Math.PI / 180)
+                anchors.verticalCenterOffset: Theme.roundIcons ? 0 : -0.055 * burst.size * Math.sin(root.angle * Math.PI / 180)
             }
         }
         ColumnLayout {

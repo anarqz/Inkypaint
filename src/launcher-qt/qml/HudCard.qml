@@ -14,8 +14,8 @@ Item {
     HudPlate {
         anchors.fill: parent
         cut: 16
-        fill: root.tint.a > 0 ? Qt.tint(Theme.panel, Qt.rgba(root.tint.r, root.tint.g, root.tint.b, 0.09)) : Theme.panel
-        edge: root.tint.a > 0 ? Qt.tint(Theme.rim, Qt.rgba(root.tint.r, root.tint.g, root.tint.b, 0.38)) : Theme.rim
+        fill: Theme.glass || Theme.glossy ? Theme.panel : (root.tint.a > 0 ? Qt.tint(Theme.panel, Qt.rgba(root.tint.r, root.tint.g, root.tint.b, 0.09)) : Theme.panel)
+        edge: Theme.glossy ? "transparent" : Theme.glass ? Theme.rim : (root.tint.a > 0 ? Qt.tint(Theme.rim, Qt.rgba(root.tint.r, root.tint.g, root.tint.b, 0.38)) : Theme.rim)
     }
     RowLayout {
         id: caption
@@ -27,7 +27,7 @@ Item {
         Rectangle {
             Layout.preferredWidth: 4
             Layout.preferredHeight: 18
-            color: root.tint.a > 0 ? root.tint : Theme.purple
+            color: Theme.glass ? Qt.rgba(1, 1, 1, 0.28) : (root.tint.a > 0 ? root.tint : Theme.purple)
         }
         InkText {
             text: root.heading

@@ -7,9 +7,49 @@ Item {
     property color fill: Theme.panel
     property color edge: Theme.rim
     property real cut: 12
+    readonly property bool glossyNeutral: plate.fill.hslSaturation < 0.25
+    Behavior on fill { ColorAnimation { duration: 130; easing.type: Easing.OutCubic } }
+    Behavior on edge { ColorAnimation { duration: 130; easing.type: Easing.OutCubic } }
+
+    Rectangle {
+        anchors.fill: parent
+        visible: Theme.glass
+        radius: Math.min(Math.max(0, plate.cut), width / 2, height / 2)
+        color: plate.fill
+        border.color: plate.edge
+        border.width: 1
+        antialiasing: true
+    }
+    Rectangle {
+        id: glossyFill
+        anchors.fill: parent
+        visible: Theme.glossy && plate.fill.a > 0
+        radius: Math.min(Math.max(0, plate.cut), width / 2, height / 2)
+        gradient: Gradient {
+            GradientStop {
+                position: 0
+                color: plate.glossyNeutral ? Qt.rgba(0.01, 0.01, 0.01, plate.fill.a) : Qt.darker(plate.fill, 2.4)
+            }
+            GradientStop {
+                position: 1
+                color: plate.glossyNeutral ? Qt.rgba(0.06, 0.06, 0.06, plate.fill.a) : Qt.lighter(plate.fill, 1.7)
+            }
+        }
+        antialiasing: true
+    }
+    Rectangle {
+        anchors.fill: parent
+        visible: Theme.glossy && plate.edge.a > 0
+        radius: glossyFill.radius
+        color: "transparent"
+        border.color: plate.edge
+        border.width: Theme.glossy ? 2.5 : 1
+        antialiasing: true
+    }
     Canvas {
         id: surface
         anchors.fill: parent
+        visible: Theme.ink
         onWidthChanged: requestPaint()
         onHeightChanged: requestPaint()
         Connections {
@@ -17,6 +57,10 @@ Item {
             function onFillChanged() { surface.requestPaint() }
             function onEdgeChanged() { surface.requestPaint() }
             function onCutChanged() { surface.requestPaint() }
+        }
+        Connections {
+            target: Theme
+            function onInkChanged() { surface.requestPaint() }
         }
         onPaint: {
             const ctx = getContext("2d")
