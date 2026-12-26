@@ -27,6 +27,64 @@ VK_PIPELINE_CACHE_HEADER_SIZE = struct.calcsize("<4I16s")
 SPV_EXPORT_VERSION = "2"
 
 
+SHADER_PACK_NAME = "shaders.pack"
+SHADER_PACK_MAGIC = b"DMSPVPK1"
+SHADER_PACK_VERSION = 1
+
+
+def _fnv1a64(data: bytes) -> int:
+    h = 0xcbf29ce484222325
+    for b in data:
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def write_shader_pack(out_dir: Path) -> int:
+    """Write out_dir/shaders.pack from the loose <key>.spv/.res.json/.c1 files (format in
+    dm/pc/vulkan/shader_pack.h), so the runtime opens one file instead of three per shader.
+    Streams one shader at a time; temp file + replace. Returns the entry count."""
+    try:
+        stamp = (out_dir / ".spv-version").read_text(encoding="utf-8").strip().encode()[:256]
+    except OSError:
+        stamp = b""
+    keys = []
+    for p in out_dir.iterdir():
+        n = p.name
+        if len(n) == 20 and n.endswith(".spv") and all(c in "0123456789abcdef" for c in n[:16]):
+            keys.append(n[:16])
+    keys.sort()
+    tmp = out_dir / (SHADER_PACK_NAME + ".tmp")
+    index = bytearray()
+    try:
+        with open(tmp, "wb") as f:
+            f.write(b"\0" * 36 + stamp)
+            pos = 36 + len(stamp)
+            for k in keys:
+                spv = (out_dir / f"{k}.spv").read_bytes()
+                if len(spv) < 20 or len(spv) % 4:
+                    continue
+                parts = [spv]
+                for ext in (".res.json", ".c1"):
+                    try:
+                        parts.append((out_dir / f"{k}{ext}").read_bytes())
+                    except OSError:
+                        parts.append(b"")
+                for b in parts:
+                    f.write(b)
+                index += struct.pack("<QQIIII", int(k, 16), pos, len(parts[0]), len(parts[1]), len(parts[2]), 0)
+                pos += sum(len(b) for b in parts)
+            f.write(index)
+            f.seek(0)
+            # the index checksum in pure Python costs ~1 s per 30k entries
+            f.write(SHADER_PACK_MAGIC + struct.pack("<IIQQI", SHADER_PACK_VERSION, len(index) // 32, pos,
+                                                    _fnv1a64(bytes(index)), len(stamp)))
+        os.replace(tmp, out_dir / SHADER_PACK_NAME)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return len(index) // 32
+
+
 def load_facts(path: Path | None) -> dict[str, dict]:
     if not path or not path.is_file():
         return {}
@@ -282,11 +340,22 @@ def main():
     else:
         print(f"Nothing to export ({skipped} already present in {args.out_dir})")
 
+    if pending:
+        # Rewritten loose files may differ from the pack's copies; the runtime reads the pack first.
+        (args.out_dir / SHADER_PACK_NAME).unlink(missing_ok=True)
+
     if full_export and failed == 0 and (pending or skipped):
         try:
             version_file.write_text(SPV_EXPORT_VERSION + "\n", encoding="utf-8")
         except OSError:
             pass
+        if pending or not (args.out_dir / SHADER_PACK_NAME).is_file():
+            try:
+                n = write_shader_pack(args.out_dir)
+                print(f"Wrote {SHADER_PACK_NAME} ({n} shaders)", flush=True)
+            except OSError as err:
+                # Only a load-time cache: the runtime reads loose files and builds the pack itself.
+                print(f"Warning: {SHADER_PACK_NAME} not written ({err})", flush=True)
 
     if args.prewarm_runner:
         if failed or not (pending or skipped):

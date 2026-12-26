@@ -27,6 +27,7 @@ constexpr const char *FontFileNames[SharedFontService::FontTypes] = {
 constexpr const char *SystemFallbackFonts[] = {
     "/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf",
     "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
+    "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",

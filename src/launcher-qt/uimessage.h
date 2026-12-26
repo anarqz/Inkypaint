@@ -16,6 +16,7 @@ public:
     QString text() const {
         if (!translatable_ || source_.isEmpty()) return source_;
         const QString localized = QCoreApplication::translate("Launcher", source_.toUtf8().constData());
+        if (arguments_.size() == 3) return localized.arg(arguments_[0], arguments_[1], arguments_[2]);
         if (arguments_.size() == 2) return localized.arg(arguments_[0], arguments_[1]);
         if (arguments_.size() == 1) return localized.arg(arguments_[0]);
         return localized;
@@ -48,4 +49,8 @@ inline UiMessage uiMessage(const char* source, QString first) {
 
 inline UiMessage uiMessage(const char* source, QString first, QString second) {
     return UiMessage::source(QString::fromUtf8(source), {std::move(first), std::move(second)});
+}
+
+inline UiMessage uiMessage(const char* source, QString first, QString second, QString third) {
+    return UiMessage::source(QString::fromUtf8(source), {std::move(first), std::move(second), std::move(third)});
 }

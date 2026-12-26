@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include "audio_sink.h"
 #include "aspect_heap_budget.h"
 #include "grid0_net.h"
+#include "game_status.h"
 #include "kbm_input.h"
 #include "startup.h"
 #include "nvn_boot.h"
@@ -12,10 +16,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <csignal>
+#include <exception>
+#include <thread>
 #include <ctime>
 #include <fstream>
 #include <sstream>
@@ -1234,22 +1242,35 @@ void install_splatoon3_kbm_and_ui_hooks(GuestArena &arena, pc_aot::GuestRuntime 
         const char *label;
     };
 
-    // Build-ID gated offsets (12.0.1 and 11.3.0), verified by 4-word prologue.
-    const bool is_1201 = bid.starts_with("90550d9101b01532") || bid.starts_with("90550D9101B01532");
-    const bool is_1130 = bid.starts_with("28c4287a") || bid.starts_with("28C4287A");
-    if (!is_1201 && !is_1130) return;
+    // Build-ID gated offsets (12.0.1, 12.0.0 and 11.3.0), verified by 4-word prologue. lift.py
+    // lifts the camera functions and Pane::Draw of the same builds as indirect calls, so the
+    // game's direct calls to them reach these hooks too.
+    struct BuildOffsets {
+        uint32_t cam_update, cam_compose, layout_draw, pane_draw;
+    };
+    const auto starts_with_ci = [&](std::string_view prefix) {
+        if (bid.size() < prefix.size()) return false;
+        for (size_t i = 0; i < prefix.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(bid[i])) != prefix[i]) return false;
+        return true;
+    };
+    BuildOffsets o{};
+    if (starts_with_ci("90550d9101b01532")) o = {0x28f5520u, 0x28faf64u, 0xa94654u, 0xaa5b90u};       // 12.0.1
+    else if (starts_with_ci("6cbb16698653e1af")) o = {0x28f54e0u, 0x28faf24u, 0xa94654u, 0xaa5b90u};  // 12.0.0
+    else if (starts_with_ci("28c4287a")) o = {0x28f4e20u, 0x28fa864u, 0xa94344u, 0xaa5880u};          // 11.3.0
+    else return;
 
     const HookSite sites[] = {
-        {is_1201 ? 0x28f5520u : 0x28f4e20u,
+        {o.cam_update,
          {0xd104c3ffu, 0x6d093befu, 0x6d0a33edu, 0x6d0b2bebu},
          &g_s3_hooks.cam_update, hook_s3_camera_update, "PlayerCamera::update"},
-        {is_1201 ? 0x28faf64u : 0x28fa864u,
+        {o.cam_compose,
          {0xd101c3ffu, 0xa9047bfdu, 0xa90557f6u, 0xa9064ff4u},
          &g_s3_hooks.cam_compose, hook_s3_camera_compose, "PlayerCamera::compose"},
-        {is_1201 ? 0xa94654u : 0xa94344u,
+        {o.layout_draw,
          {0xf9400c08u, 0xb40002c8u, 0xa9bd7bfdu, 0xf9000bf5u},
          &g_s3_hooks.layout_draw, hook_s3_layout_draw, "nn::ui2d::Layout::Draw"},
-        {is_1201 ? 0xaa5b90u : 0xaa5880u,
+        {o.pane_draw,
          {0x39416008u, 0x52801029u, 0x6a28013fu, 0x540005c1u},
          &g_s3_hooks.pane_draw, hook_s3_pane_draw, "nn::ui2d::Pane::Draw"},
     };
@@ -1392,6 +1413,54 @@ const char *export_name_for_offset(HMODULE module, uintptr_t offset) {
     return nullptr;
 }
 
+void print_native_stack() {
+    void *frames[32]{};
+    const USHORT count = CaptureStackBackTrace(0, 32, frames, nullptr);
+    for (USHORT i = 0; i < count; ++i) {
+        const auto value = reinterpret_cast<uintptr_t>(frames[i]);
+        std::cerr << "  #" << i << ' ';
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCWSTR>(frames[i]), &module) && module) {
+            print_address(std::cerr, frames[i]);
+            if (const char *export_name = export_name_for_offset(module, value - reinterpret_cast<uintptr_t>(module)))
+                std::cerr << " (" << export_name << ")";
+        } else {
+            std::cerr << "0x" << std::hex << value << std::dec;
+        }
+        std::cerr << '\n';
+    }
+}
+
+LONG WINAPI report_unhandled_exception(EXCEPTION_POINTERS *info);
+
+// abort() (std::terminate's default, a failed assert, a driver's own abort) never reaches the
+// unhandled-exception filter: without this the process ends with exit code 3 and no log line.
+void report_abort(int) {
+    std::cerr << "\n[PC CRASH] abort()\n";
+    print_native_stack();
+    std::cerr.flush();
+    _exit(3);
+}
+
+// A graphics driver may install its own unhandled-exception filter when the device is created,
+// after ours, and a crash then leaves no report. Put ours back, and name the module that replaced it.
+void keep_crash_filter() {
+    std::thread([] {
+        bool reported = false;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            const auto previous = SetUnhandledExceptionFilter(report_unhandled_exception);
+            if (previous == report_unhandled_exception || !previous || reported) continue;
+            reported = true;
+            std::cerr << "[RED] [PC] another module replaced the crash filter (";
+            print_address(std::cerr, reinterpret_cast<void *>(previous));
+            std::cerr << "); restored\n";
+        }
+    }).detach();
+}
+
 LONG WINAPI report_unhandled_exception(EXCEPTION_POINTERS *info) {
     const EXCEPTION_RECORD *record = info ? info->ExceptionRecord : nullptr;
     std::cerr << "\n[PC CRASH] exception 0x" << std::hex << (record ? record->ExceptionCode : 0u)
@@ -1413,23 +1482,7 @@ LONG WINAPI report_unhandled_exception(EXCEPTION_POINTERS *info) {
         std::cerr << '\n';
     }
 #endif
-    void *frames[32]{};
-    const USHORT count = CaptureStackBackTrace(0, 32, frames, nullptr);
-    for (USHORT i = 0; i < count; ++i) {
-        const auto value = reinterpret_cast<uintptr_t>(frames[i]);
-        std::cerr << "  #" << i << ' ';
-        HMODULE module = nullptr;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               static_cast<LPCWSTR>(frames[i]), &module) && module) {
-            print_address(std::cerr, frames[i]);
-            if (const char *export_name = export_name_for_offset(module, value - reinterpret_cast<uintptr_t>(module)))
-                std::cerr << " (" << export_name << ")";
-        } else {
-            std::cerr << "0x" << std::hex << value << std::dec;
-        }
-        std::cerr << '\n';
-    }
+    print_native_stack();
     // The NVN calls the faulting thread made, oldest first: a driver fault names the operation
     // that reached it, whether it came through the command stream or a synchronous call.
     uint64_t calls[12]{};
@@ -1512,13 +1565,41 @@ void install_linux_crash_handlers() {
 } // namespace
 #endif
 
+// An exception nothing caught: name it before the process ends. std::terminate then calls abort(),
+// whose handler (report_abort on Windows, report_linux_signal elsewhere) prints the stack.
+[[noreturn]] void report_terminate() {
+    std::cerr << "\n[PC CRASH] std::terminate";
+    if (const auto current = std::current_exception()) {
+        try {
+            std::rethrow_exception(current);
+        } catch (const std::exception &e) {
+            std::cerr << ": uncaught exception: " << e.what();
+        } catch (...) {
+            std::cerr << ": uncaught exception of an unknown type";
+        }
+    }
+    std::cerr << std::endl;
+    std::abort();
+}
+
 int main(int argc, char **argv) {
+    std::set_terminate(report_terminate);
 #ifdef _WIN32
     SetUnhandledExceptionFilter(report_unhandled_exception);
+    std::signal(SIGABRT, report_abort);
+    keep_crash_filter();
 #else
     // Prevent OpenSSL / socket writes to peer-closed sockets from silently killing the process with SIGPIPE.
     std::signal(SIGPIPE, SIG_IGN);
     install_linux_crash_handlers();
+#endif
+#ifdef __linux__
+    // Development only: with Yama's ptrace_scope=1, only an ancestor may attach a debugger, and the
+    // launcher starts the game. DM_PC_ALLOW_DEBUGGER=1 lets gdb -p attach to a running game.
+    if (const char *dbg = std::getenv("DM_PC_ALLOW_DEBUGGER"); dbg && std::strcmp(dbg, "1") == 0) {
+        ::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        std::fprintf(stderr, "[PC] DM_PC_ALLOW_DEBUGGER=1: any process of this user may attach a debugger\n");
+    }
 #endif
     try {
         if (argc < 3 || argc > 11)
@@ -1674,11 +1755,15 @@ int main(int argc, char **argv) {
                 }
             } shutdown_guard{horizon};
             pc_aot::install_nvn_entry_points(runtime);
+            // The presence file and team light reader (game_status.cpp, build-gated); stopped
+            // before the guest threads, and it removes the presence file.
+            pc_aot::GameStatusHandle game_status;
             if (main_module) {
                 const auto sz_it = g_module_sizes.find(main_module->name);
                 install_sead_aspect_hooks(arena, runtime, horizon, main_module->base,
                                           sz_it != g_module_sizes.end() ? sz_it->second : 0);
                 install_splatoon3_kbm_and_ui_hooks(arena, runtime, main_module);
+                if (main_module->id) game_status = pc_aot::start_game_status(arena, main_module->id, main_module->base);
             }
             const std::filesystem::path dir = argv[1];
             auto plan = pc_aot::read_startup(dir / "startup.tsv");

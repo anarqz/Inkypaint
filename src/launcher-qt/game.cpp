@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the inkypaint contributors
 #include "game.h"
+#include "grid0.h"
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
@@ -124,7 +125,26 @@ QString GamePaths::version() const {
     const QString bid = detectedBuildId();
     if (bid == QStringLiteral("90550D9101B015325E1A1C2D4195ADB462422D52")) return QStringLiteral("12.0.1");
     if (bid == QStringLiteral("28C4287AEE36F7499DA60F3E68B54C70DA382D75")) return QStringLiteral("11.3.0");
-    return Game::version;
+    if (bid.isEmpty()) return Game::version;
+    // Another build: name the version the game itself reports, not the one inkypaint targets.
+    const QString shown = displayVersion();
+    return shown.isEmpty() ? bid.left(8) : shown;
+}
+
+QString GamePaths::displayVersion() const {
+    // nn::ns::ApplicationControlProperty::DisplayVersion: char[0x10] at 0x3060, NUL-padded.
+    QFile nacp(QDir(extractDir()).filePath(QStringLiteral("control.nacp")));
+    if (!nacp.open(QIODevice::ReadOnly) || !nacp.seek(0x3060)) return {};
+    QByteArray v = nacp.read(0x10);
+    if (const qsizetype nul = v.indexOf('\0'); nul >= 0) v.truncate(nul);
+    for (const char c : v)
+        if (c < 0x20 || c > 0x7e) return {};
+    return QString::fromLatin1(v);
+}
+
+bool GamePaths::onlineSupported() const {
+    const QString bid = detectedBuildId();
+    return bid.isEmpty() || Grid0::supportedBuilds.contains(bid);
 }
 
 bool GamePaths::isExtracted() const {
@@ -234,6 +254,23 @@ QString Bundled::prepareScript() {
     return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("scripts/prepare_pc_title.py"));
 }
 
+// A checkout carries helper binaries built for other systems (the repository's dmsh_xlate is the
+// macOS one). Handing one to the game makes every runtime shader translation fail to start.
+static bool isNativeExecutable(const QString& path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QByteArray m = f.read(4);
+    if (m.size() < 4) return false;
+#if defined(Q_OS_WIN)
+    return m.startsWith("MZ");
+#elif defined(Q_OS_MACOS)
+    const quint32 be = (quint32(uchar(m[0])) << 24) | (quint32(uchar(m[1])) << 16) | (quint32(uchar(m[2])) << 8) | uchar(m[3]);
+    return be == 0xcafebabeu || be == 0xfeedfacfu || be == 0xcffaedfeu || be == 0xfeedfaceu || be == 0xcefaedfeu;
+#else
+    return m == QByteArray("\x7f" "ELF", 4);
+#endif
+}
+
 static QString findHelperTool(const QString& name, const QStringList& extraRel) {
     const QString appDir = QCoreApplication::applicationDirPath();
     QStringList candidates;
@@ -244,13 +281,20 @@ static QString findHelperTool(const QString& name, const QStringList& extraRel) 
     const QString root = Bundled::nxnativeRoot();
     if (!root.isEmpty()) {
         for (const QString& rel : extraRel) candidates << QDir(root).filePath(rel);
+        // A checkout's own build of the helper: package_linux_appimage.py publishes it to
+        // <scratch>/linux-helpers/<name>/publish/ (default scratch ../nxnative-scratch, or the
+        // portable toolchain's cache). Without it, a mod's shaders (Flexlion's menu) go untranslated.
+        const QString published = QStringLiteral("linux-helpers/") + name + QStringLiteral("/publish/") + name + kExe;
         QDir up(root);
         if (up.cdUp()) {
-            candidates << up.filePath(QStringLiteral("nxnative-scratch/") + QString(name).replace('_', '-') + '/' + name + kExe);
+            candidates << up.filePath(QStringLiteral("nxnative-scratch/") + published)
+                       << up.filePath(QStringLiteral("nxnative-scratch/") + QString(name).replace('_', '-') + '/' + name + kExe);
         }
+        const QString cache = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+        if (!cache.isEmpty()) candidates << QDir(cache).filePath(QStringLiteral("inkypaint-linux-portable/") + published);
     }
     for (const QString& c : candidates) {
-        if (QFileInfo(c).isFile()) return QDir::cleanPath(c);
+        if (QFileInfo(c).isFile() && isNativeExecutable(c)) return QDir::cleanPath(c);
     }
     return {};
 }

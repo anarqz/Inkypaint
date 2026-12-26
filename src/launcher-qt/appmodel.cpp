@@ -79,6 +79,10 @@ AppModel::AppModel(QObject* parent) : QObject(parent), mods_(&paths_, &settings_
     }
 
     connect(&preparer_, &Preparer::finished, this, [this] {
+        if (preparer_.phase() == "failed" && preparer_.damagedCount() > 0 && !damagedAsk_) {
+            damagedAsk_ = true;
+            emit changed();
+        }
         if (preparer_.phase() == "done") {
             if (Grid0Patches::compiledIn(paths_)) online_.patches()->recompiled();
             if (setupOnline_ && online_.signedIn()) online_.setPlaysOnline(true);
@@ -105,6 +109,21 @@ bool AppModel::refreshCachedState(bool includeSpace) {
     const bool prep = paths_.isPrepared();
     const bool ext = paths_.isExtracted();
     const bool needRecompile = prep && online_.patches()->needsRecompile(paths_);
+    int damaged = 0;
+    if (sampleDamaged_) damaged = 44;
+    else if (QFile record(damagedRecord()); ext && record.open(QIODevice::ReadOnly))
+        while (!record.atEnd()) damaged += record.readLine().trimmed().isEmpty() ? 0 : 1;
+
+    // The runtime signs in to LinkSol, and the LinkSol patches exist, only for Grid0::supportedBuilds:
+    // any other build starts offline (dm/pc/aot/runtime/account_local.cpp), so say so before it does.
+    const QString buildId = (prep || ext) ? paths_.detectedBuildId() : QString();
+    const bool buildChanged = buildId != cachedBuildId_;
+    if (buildChanged) {
+        cachedBuildId_ = buildId;
+        cachedUnsupportedBuild_ = (buildId.isEmpty() || Grid0::supportedBuilds.contains(buildId)) ? UiMessage()
+            : uiMessage("This install is Splatoon 3 %1 (build %2). LinkSol online play works only with update 12.0.1 or 11.3.0, so the game starts offline. To play online, set up again from the 12.0.1 update NSP.",
+                        paths_.version(), buildId.left(8));
+    }
 
     QString space = cachedSpaceLine_;
     if (includeSpace || !prep || space.isEmpty()) {
@@ -114,9 +133,10 @@ bool AppModel::refreshCachedState(bool includeSpace) {
             : tr("Needs about 15 GB, %1 free.").arg(QLocale().formattedDataSize(free, 1, QLocale::DataSizeTraditionalFormat));
     }
 
-    const bool dirty = (work != cachedWorkDir_) || (disp != cachedDataFolder_) ||
+    const bool dirty = buildChanged || (work != cachedWorkDir_) || (disp != cachedDataFolder_) ||
                        (prep != cachedPrepared_) || (ext != cachedExtracted_) ||
-                       (needRecompile != cachedPatchesNeedRecompile_) || (space != cachedSpaceLine_);
+                       (needRecompile != cachedPatchesNeedRecompile_) || (space != cachedSpaceLine_) || (damaged != cachedDamaged_);
+    cachedDamaged_ = damaged;
     cachedWorkDir_ = work;
     cachedDataFolder_ = disp;
     cachedPrepared_ = prep;
@@ -347,6 +367,43 @@ void AppModel::answerRecompile(bool yes) {
     else recompile();
 }
 
+QString AppModel::damagedRecord() const {
+    return QDir(paths_.extractDir()).filePath(QStringLiteral("damaged-files.txt"));
+}
+
+void AppModel::answerDamaged(bool continueAnyway) {
+    if (!damagedAsk_) return;
+    damagedAsk_ = false;
+    emit changed();
+    if (!continueAnyway || playing() || preparer_.running()) return;
+    // the same preparation again, with the files that fail the hash check written as read (nx_extract --allow-damaged)
+    preparer_.reset();
+    preparer_.start(&sources_, paths_, false, online_.signedIn() || Grid0Patches::installed(paths_), settings_.value("mods_off"), true);
+}
+
+void AppModel::showDamagedAsk() {
+    if (damagedAsk_ || preparer_.damagedCount() == 0 || preparer_.phase() != "failed") return;
+    damagedAsk_ = true;
+    emit changed();
+}
+
+void AppModel::useDamagedSample(bool ask) {
+    if (ask) preparer_.useDamagedSample();
+    else sampleDamaged_ = true;
+    refresh();
+}
+
+QString AppModel::quitRequestFile() const {
+    const QString w = cachedWorkDir_.isEmpty() ? paths_.workDir() : cachedWorkDir_;
+    return QDir(w).filePath(paths_.titleID + QStringLiteral(".quit-request"));
+}
+
+void AppModel::pollQuitRequest() {
+    if (!game_ || !QFile::exists(quitRequestFile())) return;
+    QFile::remove(quitRequestFile());
+    emit quitRequested();
+}
+
 void AppModel::setSetupStep(const QString& step) {
     if (setupStep_ == step) return;
     setupStep_ = step;
@@ -409,6 +466,8 @@ void AppModel::uploadSupportLogs() {
         QFile f(launchLog_);
         if (f.open(QIODevice::ReadOnly)) logs.insert("launcher", QString::fromLatin1(f.read(128 * 1024).toBase64()));
     }
+    if (QFile record(damagedRecord()); record.open(QIODevice::ReadOnly))
+        logs.insert("damaged", QString::fromLatin1(record.read(64 * 1024).toBase64()));
     online_.uploadSupportLogs(paths_.titleID, logs);
 }
 
@@ -416,8 +475,11 @@ void AppModel::play() {
     if (game_ || launching_ || !prepared() || preparer_.running()) return;
     lastExit_.clear();
 
-    const bool wantOnline = online_.playsOnline() && !online_.devServer();
-    if (settings_.raw("grid0") == "1" && !online_.devServer() && !online_.signedIn()) {
+    // A build LinkSol does not support starts offline (the Play and Online pages say why):
+    // the runtime would reject its sign-in, so do not sign in or show it online.
+    const bool supported = paths_.onlineSupported();
+    const bool wantOnline = supported && online_.playsOnline() && !online_.devServer();
+    if (supported && settings_.raw("grid0") == "1" && !online_.devServer() && !online_.signedIn()) {
         lastExit_ = uiMessage("Sign in to LinkSol in the Online tab before playing online.");
         emit changed();
         if (direct_) emit directLaunchFinished(1);
@@ -443,7 +505,11 @@ void AppModel::play() {
         return;
     }
 
-    launchGameProcess({}, online_.devServer());
+    // A direct launch (a Steam or desktop shortcut) shows no page, so the game log says why it is offline.
+    const QString note = (supported || online_.devServer() || settings_.raw("grid0") != "1") ? QString()
+        : QStringLiteral("Online play is off: build %1 (%2) is not one LinkSol supports (12.0.1 or 11.3.0).")
+              .arg(paths_.detectedBuildId().left(8), paths_.version());
+    launchGameProcess({}, online_.devServer(), note);
 }
 
 void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlineRun, const QString& deliveryNote) {
@@ -536,9 +602,11 @@ void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlin
     env.insert(QStringLiteral("DM_NICK"), nick.isEmpty() ? QStringLiteral("Player") : nick);
 
     if (onlineRun) {
-        env.insert(QStringLiteral("DM_GRID0_SERVER"),
-                   online_.devServer() ? QStringLiteral("127.0.0.1")
-                                       : (online_.server().isEmpty() ? Grid0::defaultServer : online_.server()));
+        // An old saved setting holds the public server's address; the game needs its name, whose
+        // domain is where the plaza drawing upload goes (linksol.doughston.dev).
+        QString server = online_.server().isEmpty() ? Grid0::defaultServer : online_.server();
+        if (server == Grid0::legacyServer) server = Grid0::defaultServer;
+        env.insert(QStringLiteral("DM_GRID0_SERVER"), online_.devServer() ? QStringLiteral("127.0.0.1") : server);
         if (!online_.devCaFile().isEmpty()) env.insert(QStringLiteral("DM_GRID0_CA_FILE"), online_.devCaFile());
         env.insert(QStringLiteral("DM_GRID0_FRIENDS"), paths_.friendsFile());
         env.insert(QStringLiteral("DM_GRID0_IMAGES"), paths_.imagesDir());
@@ -550,6 +618,7 @@ void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlin
         }
     }
 
+    if (envHook_) envHook_(env);
     game_->setProcessEnvironment(env);
     game_->setProcessChannelMode(QProcess::MergedChannels);
     if (!deliveryNote.isEmpty()) {
@@ -566,6 +635,7 @@ void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlin
         game_->deleteLater();
         game_ = nullptr;
         gameOnline_ = false;
+        emit gameEnded();
         emit changed();
         if (direct_) emit directLaunchFinished(1);
     });
@@ -573,8 +643,17 @@ void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlin
         started_ = QDateTime::currentDateTimeUtc();
     });
 
+    QFile::remove(quitRequestFile());   // a request left by an earlier run is not this one's
     game_->start();
     if (!game_ || !game_->waitForStarted(10000)) return;
+    if (!direct_) {
+        if (!quitPoll_) {
+            quitPoll_ = new QTimer(this);
+            quitPoll_->setInterval(250);
+            connect(quitPoll_, &QTimer::timeout, this, &AppModel::pollQuitRequest);
+        }
+        quitPoll_->start();
+    }
     if (!grid0StdinPayload.isEmpty()) game_->write(grid0StdinPayload);
     game_->closeWriteChannel();
 
@@ -598,18 +677,64 @@ void AppModel::stop() {
     });
 }
 
+namespace {
+// Why the game process ended, for the log: a Windows exit code names deaths that leave no report
+// of their own (a fast fail, heap corruption, a stack overflow, abort()); elsewhere a crash is a signal.
+QString describeGameExit(int status, QProcess::ExitStatus how) {
+#ifdef Q_OS_WIN
+    Q_UNUSED(how);
+    const quint32 code = static_cast<quint32>(status);
+    const char *meaning = nullptr;
+    switch (code) {
+    case 3u: meaning = "abort()"; break;
+    case 0xC0000005u: meaning = "access violation"; break;
+    case 0xC000001Du: meaning = "illegal instruction"; break;
+    case 0xC00000FDu: meaning = "stack overflow"; break;
+    case 0xC0000017u: meaning = "out of memory"; break;
+    case 0xC0000374u: meaning = "heap corruption"; break;
+    case 0xC0000409u: meaning = "fast fail (security check or a runtime library's fatal error)"; break;
+    case 0xC0000602u: meaning = "fail fast exception"; break;
+    case 0x40000015u: meaning = "abort() (fatal application exit)"; break;
+    case 0xE06D7363u: meaning = "uncaught C++ exception"; break;
+    case 0xC0000142u: meaning = "a DLL failed to initialize"; break;
+    case 0xC0000135u: meaning = "a DLL was not found"; break;
+    default: break;
+    }
+    QString line = QStringLiteral("exit code 0x%1").arg(code, 8, 16, QLatin1Char('0'));
+    if (meaning) line += QStringLiteral(" (%1)").arg(QString::fromLatin1(meaning));
+    return line;
+#else
+    if (how == QProcess::CrashExit) return QStringLiteral("killed by signal %1").arg(status);
+    return QStringLiteral("exit status %1").arg(status);
+#endif
+}
+} // namespace
+
 void AppModel::ended(int status, QProcess::ExitStatus how) {
     online_.setGameRunning(false, paths_);
     gameOnline_ = false;
     const qint64 ran = started_.isValid() ? started_.secsTo(QDateTime::currentDateTimeUtc()) : 0;
     game_->deleteLater();
     game_ = nullptr;
+    if (quitPoll_) quitPoll_->stop();
+    QFile::remove(quitRequestFile());
+    emit gameEnded();
     settings_.reload();
     if (!direct_) emit restoreRequested();
     const bool asked = stopping_;
     stopping_ = false;
+    if (!asked && (how == QProcess::CrashExit || status != 0) && !launchLog_.isEmpty()) {
+        QFile log(launchLog_);
+        if (log.open(QIODevice::Append))
+            log.write(QStringLiteral("\n[Launcher] the game ended unexpectedly after %1 s: %2\n")
+                          .arg(ran).arg(describeGameExit(status, how)).toUtf8());
+    }
     if (!asked && (how == QProcess::CrashExit || (status != 0 && ran < 20))) {
-        lastExit_ = uiMessage("The game stopped unexpectedly (status %1). Log: %2", QString::number(status), displayPath(launchLog_));
+        if (cachedDamaged_ > 0)   // the install was extracted with files that failed the hash check (--allow-damaged): the likeliest cause
+            lastExit_ = uiMessage("The game stopped unexpectedly (status %1). %2 files of your game copy failed the hash check when it was prepared; they are the most likely cause. Prepare it again from a good copy of the NSP. Log: %3",
+                                  QString::number(status), QString::number(cachedDamaged_), displayPath(launchLog_));
+        else
+            lastExit_ = uiMessage("The game stopped unexpectedly (status %1). Log: %2", QString::number(status), displayPath(launchLog_));
     }
     emit changed();
     if (direct_) emit directLaunchFinished(how == QProcess::CrashExit ? 1 : status);

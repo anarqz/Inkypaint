@@ -4,6 +4,7 @@
 #include "grid0patches.h"
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
@@ -141,7 +142,7 @@ int Preparer::jobs() {
     return threads;
 }
 
-void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly, bool applyGrid0Mods, const QString& modsOff) {
+void Preparer::start(const GameSources* sources, const GamePaths& paths, bool recompileOnly, bool applyGrid0Mods, const QString& modsOff, bool allowDamaged) {
     if (running()) return;
     if (!Bundled::isComplete()) {
 #ifdef Q_OS_WIN
@@ -152,6 +153,8 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
         return;
     }
     cancelled_ = false;
+    damagedCount_ = 0;
+    damagedFiles_.clear();
     log_.clear();
     emit logChanged();
     started_ = QDateTime::currentDateTime();
@@ -180,6 +183,7 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
              << "--update" << sources->update_
              << "--keys" << sources->prodKeys_;
         keysPassed = true;
+        if (allowDamaged) args << "--allow-damaged";
         phase_ = "extracting";
         detail_ = uiMessage("Extracting NSP packages");
     } else if (!paths_.sourceFolder.isEmpty()) {
@@ -276,6 +280,15 @@ void Preparer::start(const GameSources* sources, const GamePaths& paths, bool re
     process_->start();
 }
 
+void Preparer::useDamagedSample() {
+    damagedCount_ = 44;
+    damagedFiles_ = {QStringLiteral("/Model/Fld_AlternaEX03.bfres.zs"), QStringLiteral("/Model/Fld_AlternaEX04.bfres.zs"),
+                     QStringLiteral("/Sound/Resource/Stream/Bgm_Alterna_Field.bwav"), QStringLiteral("/Sound/Resource/Stream/Bgm_Alterna_Boss01.bwav"),
+                     QStringLiteral("/Sound/Resource/Stream/Bgm_Alterna_Boss02.bwav"), QStringLiteral("/Sound/Resource/SeGroup_Alterna.bars.zs"),
+                     QStringLiteral("/Pack/Scene/Fld_AlternaEX03.pack.zs"), QStringLiteral("/Pack/Scene/Fld_AlternaEX04.pack.zs")};
+    fail(uiMessage("%1 files of your game copy failed the hash check. Copy or download the NSP again, or continue anyway.", QString::number(damagedCount_)));
+}
+
 void Preparer::cancel() {
     cancelled_ = true;
     if (process_) process_->kill();
@@ -286,6 +299,8 @@ void Preparer::reset() {
     phase_ = "idle";
     fraction_ = 0.0;
     failure_.clear();
+    damagedCount_ = 0;
+    damagedFiles_.clear();
     emit changed();
 }
 
@@ -362,9 +377,19 @@ void Preparer::parse(const QString& row) {
                 append(msg, false);
                 return;
             }
+            if (ev == "damaged") {
+                // nx_extract stopped on files that fail the NCA's hash check; the launcher asks whether to continue with --allow-damaged
+                damagedCount_ = o.value("count").toInt();
+                damagedFiles_.clear();
+                for (const QJsonValue& f : o.value("files").toArray()) damagedFiles_ << f.toString();
+                return;
+            }
             if (ev == "error") {
                 append(o.value("msg").toString(), false);
-                fail(uiMessage("Preparation failed. Check Details for the compiler output."));
+                if (damagedCount_ > 0)
+                    fail(uiMessage("%1 files of your game copy failed the hash check. Copy or download the NSP again, or continue anyway.", QString::number(damagedCount_)));
+                else
+                    fail(uiMessage("Preparation failed. Check Details for the compiler output."));
                 return;
             }
             if (ev == "done") {

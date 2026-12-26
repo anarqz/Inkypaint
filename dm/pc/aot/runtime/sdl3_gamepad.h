@@ -48,6 +48,11 @@ public:
     // True when an SDL3 gamepad (including Valve Steam Controller via HIDAPI) is connected.
     bool is_connected() const;
 
+    // The Home / Guide button. The Switch's Home button is not an Npad bit (Horizon
+    // handles it outside the game), so it is kept out of poll_pad's buttons; the
+    // in-game overlay uses it as its toggle.
+    bool home_pressed() const;
+
     // True when the active SDL3 gamepad has active accelerometer or gyroscope streaming.
     bool has_imu() const;
 
@@ -64,6 +69,11 @@ public:
     void set_motors_vibration(const VibrationValue *left, const VibrationValue *right);
     VibrationValue actual_vibration(int motor) const;
     void stop_rumble();
+
+    // The light bar of a pad that has one (DualSense, DualShock 4), 0xRRGGBB. Applied on the SDL3
+    // thread through SDL_SetGamepadLED when it changes, when a pad connects, and once a second;
+    // nothing when the SDL3 library lacks that function.
+    void set_led(uint32_t rgb);
 
 private:
     struct Impl;

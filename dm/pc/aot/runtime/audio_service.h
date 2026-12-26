@@ -25,6 +25,11 @@ public:
     static constexpr uint32_t SampleRate = 48000;
     static constexpr uint32_t Pcm16Format = 2; // nn::audio::SampleFormat_PcmInt16
     static constexpr size_t RingFrames = 48000 / 2; // 500 ms stereo ring
+    // The most mixed audio a sink may leave queued. When the guest stalls (loading at boot) and
+    // then mixes ahead to catch up, the ring fills; the sink drains at the same rate the guest
+    // mixes, so a backlog left in the ring stays for the rest of the session as fixed latency.
+    // Each drain drops whatever is queued beyond this, as the WinMM sink always did (60 ms).
+    static constexpr size_t MaxSinkLatencyFrames = SampleRate * 60 / 1000;
     static constexpr uint64_t WorkBufferBase = 0x3900000000ull;
     static constexpr uint64_t RenderThreadArenaBase = 0x3a00000000ull;
 
@@ -68,7 +73,7 @@ public:
     void stop_all_renderers();
 
     // Drain mixed stereo int16 PCM frames for a platform audio sink (CoreAudio / WinMM / ALSA).
-    size_t drain_pcm16(std::span<int16_t> stereo_out, size_t max_buffered = RingFrames);
+    size_t drain_pcm16(std::span<int16_t> stereo_out, size_t max_buffered = MaxSinkLatencyFrames);
     size_t buffered_frames();
     uint64_t total_frames_mixed() const { return total_frames_mixed_.load(std::memory_order_relaxed); }
 

@@ -159,7 +159,8 @@ struct RomFsService::Image {
 #endif
                   << ")\n";
         if (index->damaged)
-            std::cerr << "[RED] PC RomFS image contains " << index->damaged << " damaged entries\n";
+            std::cerr << "[RED] PC RomFS image " << path.string() << ": damaged files " << index->damaged
+                      << ": they failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); a crash or a wrong picture may come from their bytes\n";
     }
 
     bool read(void *buffer, size_t count, uint64_t offset) {
@@ -196,6 +197,61 @@ struct RomFsService::Image {
         const auto normalized = normalize_path(path.substr(colon + 1));
         return normalized ? img_find(index.get(), normalized->c_str()) : -1;
     }
+};
+
+// One open handle to a host file (a RomFS mod file, a save opened for reading). Reads are
+// positional, so threads read it at once without a shared cursor and without the service lock.
+struct RomFsService::HostReader {
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    explicit HostReader(const std::filesystem::path &path) {
+        handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    ~HostReader() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    bool valid() const { return handle != INVALID_HANDLE_VALUE; }
+    std::optional<uint64_t> size() const {
+        LARGE_INTEGER length{};
+        if (!GetFileSizeEx(handle, &length) || length.QuadPart < 0) return std::nullopt;
+        return static_cast<uint64_t>(length.QuadPart);
+    }
+    bool read(uint8_t *out, uint64_t count, uint64_t offset) const {
+        while (count) {
+            OVERLAPPED at{};
+            at.Offset = static_cast<DWORD>(offset);
+            at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+            const DWORD want = static_cast<DWORD>(std::min<uint64_t>(count, 1u << 30));
+            DWORD got = 0;
+            if (!ReadFile(handle, out, want, &got, &at) || got == 0) return false;
+            out += got;
+            offset += got;
+            count -= got;
+        }
+        return true;
+    }
+#else
+    int fd = -1;
+    explicit HostReader(const std::filesystem::path &path) { fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); }
+    ~HostReader() { if (fd >= 0) ::close(fd); }
+    bool valid() const { return fd >= 0; }
+    std::optional<uint64_t> size() const {
+        struct stat info{};
+        if (::fstat(fd, &info) != 0 || info.st_size < 0) return std::nullopt;
+        return static_cast<uint64_t>(info.st_size);
+    }
+    bool read(uint8_t *out, uint64_t count, uint64_t offset) const {
+        while (count) {
+            const auto want = static_cast<size_t>(std::min<uint64_t>(count, SSIZE_MAX));
+            const ssize_t got = ::pread(fd, out, want, static_cast<off_t>(offset));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            out += got;
+            offset += static_cast<uint64_t>(got);
+            count -= static_cast<uint64_t>(got);
+        }
+        return true;
+    }
+#endif
 };
 
 RomFsService::RomFsService() = default;
@@ -617,6 +673,13 @@ void RomFsService::commit(Ctx *context) {
     context->x[0] = 0;
 }
 
+// A file written as read by nx_extract --allow-damaged is named once, at its first open, as dm/host/hle_fs.c does: the log then says which damaged file the game reached before a crash
+static void report_damaged(img_ent &ent, std::string_view path) {
+    if (!(ent.flags & IMG_ENT_DAMAGED)) return;
+    if (__atomic_fetch_or(&ent.flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED) return;
+    std::cerr << "[RED] PC RomFS " << path << " failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong\n";
+}
+
 void RomFsService::open(Ctx *context) {
     const auto path = guest_string(context, context->x[1], 0x301);
     const uint32_t mode = static_cast<uint32_t>(context->x[2]);
@@ -664,7 +727,12 @@ void RomFsService::open(Ctx *context) {
         const uint64_t handle = service.next_host_handle_;
         auto out = arena(context).writable(context->x[0], sizeof handle);
         if (out.empty()) { context->x[0] = InvalidAddress; return; }
-        service.host_files_.emplace(handle, HostFile{host_path, mode, ro});
+        HostFile file{host_path, mode, {}, ro};
+        if (ro) {
+            auto reader = std::make_shared<HostReader>(host_path);
+            if (reader->valid()) file.reader = std::move(reader);
+        }
+        service.host_files_.emplace(handle, std::move(file));
         service.next_host_handle_ += 16;
         std::memcpy(out.data(), &handle, sizeof handle);
         context->x[0] = 0;
@@ -679,6 +747,7 @@ void RomFsService::open(Ctx *context) {
                 if (mode != 1) { context->x[0] = FsFailure; return; }
                 const auto entry = ait->second->find(*path);
                 if (entry < 0 || !ait->second->index->e[entry].type) { context->x[0] = PathNotFound; return; }
+                report_damaged(ait->second->index->e[entry], *path);
                 const uint64_t handle = service.next_aoc_handle_;
                 auto out = arena(context).writable(context->x[0], sizeof handle);
                 if (out.empty()) { context->x[0] = InvalidAddress; return; }
@@ -696,6 +765,7 @@ void RomFsService::open(Ctx *context) {
     if (mode != 1) { context->x[0] = FsFailure; return; }
     const auto entry = image->find(*path);
     if (entry < 0 || !image->index->e[entry].type) { context->x[0] = PathNotFound; return; }
+    report_damaged(image->index->e[entry], *path);
     const auto handle = image->next_handle;
     auto out = arena(context).writable(context->x[0], sizeof handle);
     if (out.empty()) { context->x[0] = InvalidAddress; return; }
@@ -713,6 +783,26 @@ void RomFsService::read_file(Ctx *context, bool exact) {
     const auto *args = context->x + (exact ? 0 : 1);
     auto &service = from(context);
     std::unique_lock lock(service.mutex_);
+
+    if (const auto hf = service.host_files_.find(args[0]); hf != service.host_files_.end() && hf->second.reader) {
+        const auto reader = hf->second.reader;
+        lock.unlock();
+        const auto offset = args[1], requested = args[3];
+        const auto fsize = reader->size();
+        if (offset > INT64_MAX || !fsize) { context->x[0] = FsFailure; return; }
+        const uint64_t available = offset < *fsize ? *fsize - offset : 0;
+        const uint64_t count = std::min(requested, available);
+        auto output_size = exact ? std::span<uint8_t>{} : arena(context).writable(context->x[0], sizeof count);
+        auto output = arena(context).writable(args[2], count);
+        if ((!exact && output_size.empty()) || (count && output.size() != count)) {
+            context->x[0] = InvalidAddress;
+            return;
+        }
+        if (count && !reader->read(output.data(), count, offset)) { context->x[0] = FsFailure; return; }
+        if (!exact) std::memcpy(output_size.data(), &count, sizeof count);
+        context->x[0] = exact && count != requested ? FsFailure : 0;
+        return;
+    }
 
     if (const auto hf = service.host_files_.find(args[0]); hf != service.host_files_.end()) {
         const auto offset = args[1], requested = args[3];

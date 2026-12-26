@@ -2,24 +2,19 @@
 // Copyright 2026 the inkypaint contributors
 import QtQuick
 
+// A cut-corner plate. Ink and Glass are rendered once per look by
+// InkPlateProvider (inkpaint.cpp) and nine-sliced; Glossy uses rounded
+// gradient layers of its own.
 Item {
     id: plate
     property color fill: Theme.panel
     property color edge: Theme.rim
     property real cut: 12
     readonly property bool glossyNeutral: plate.fill.hslSaturation < 0.25
-    Behavior on fill { ColorAnimation { duration: 130; easing.type: Easing.OutCubic } }
-    Behavior on edge { ColorAnimation { duration: 130; easing.type: Easing.OutCubic } }
+    readonly property int shownCut: Math.max(0, Math.round(Math.min(cut, (width - 1) / 2, (height - 1) / 2)))
+    Behavior on fill { enabled: Theme.glossy; ColorAnimation { duration: 130; easing.type: Easing.OutCubic } }
+    Behavior on edge { enabled: Theme.glossy; ColorAnimation { duration: 130; easing.type: Easing.OutCubic } }
 
-    Rectangle {
-        anchors.fill: parent
-        visible: Theme.glass
-        radius: Math.min(Math.max(0, plate.cut), width / 2, height / 2)
-        color: plate.fill
-        border.color: plate.edge
-        border.width: 1
-        antialiasing: true
-    }
     Rectangle {
         id: glossyFill
         anchors.fill: parent
@@ -43,47 +38,15 @@ Item {
         radius: glossyFill.radius
         color: "transparent"
         border.color: plate.edge
-        border.width: Theme.glossy ? 2.5 : 1
+        border.width: 2.5
         antialiasing: true
     }
-    Canvas {
-        id: surface
+    BorderImage {
         anchors.fill: parent
-        visible: Theme.ink
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        Connections {
-            target: plate
-            function onFillChanged() { surface.requestPaint() }
-            function onEdgeChanged() { surface.requestPaint() }
-            function onCutChanged() { surface.requestPaint() }
-        }
-        Connections {
-            target: Theme
-            function onInkChanged() { surface.requestPaint() }
-        }
-        onPaint: {
-            const ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
-            if (width <= 1 || height <= 1)
-                return
-            const right = width - 0.5
-            const bottom = height - 0.5
-            const cut = Math.max(0, Math.min(plate.cut, (width - 1) / 2, (height - 1) / 2))
-            ctx.beginPath()
-            ctx.moveTo(0.5 + cut, 0.5)
-            ctx.lineTo(right, 0.5)
-            ctx.lineTo(right, bottom - cut)
-            ctx.lineTo(right - cut, bottom)
-            ctx.lineTo(0.5, bottom)
-            ctx.lineTo(0.5, 0.5 + cut)
-            ctx.closePath()
-            ctx.fillStyle = plate.fill
-            ctx.fill()
-            ctx.lineWidth = 1
-            ctx.lineJoin = "bevel"
-            ctx.strokeStyle = plate.edge
-            ctx.stroke()
-        }
+        visible: !Theme.glossy && plate.width > 1 && plate.height > 1
+        source: visible ? "image://inkplate/" + plate.fill.toString().slice(1) + "/" + plate.edge.toString().slice(1)
+                          + "/" + plate.shownCut + "/" + Math.max(1, Screen.devicePixelRatio).toFixed(2) : ""
+        border { left: plate.shownCut + 2; top: plate.shownCut + 2; right: plate.shownCut + 2; bottom: plate.shownCut + 2 }
+        smooth: true
     }
 }

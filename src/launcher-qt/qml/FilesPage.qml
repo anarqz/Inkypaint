@@ -62,6 +62,20 @@ PageScroll {
         Layout.fillWidth: true
     }
 
+    // A build LinkSol does not support: it starts offline until it is set up again from 12.0.1 or 11.3.0
+    Banner {
+        visible: app.unsupportedBuild !== ""
+        text: app.unsupportedBuild
+        Layout.fillWidth: true
+    }
+
+    // extract/damaged-files.txt: the install was extracted with files that failed the hash check (Continue Anyway)
+    Banner {
+        visible: app.damagedInstall > 0
+        text: qsTr("This install has %1 damaged files from the hash check. If the game crashes or shows wrong pictures, they are the most likely cause. Prepare again from a good copy of the NSP to clear this.").arg(app.damagedInstall)
+        Layout.fillWidth: true
+    }
+
     // ---- setup
     ColumnLayout {
         visible: !page.showProgress && (!app.prepared || page.updatingFiles)
@@ -259,6 +273,7 @@ PageScroll {
                         onClicked: { prep.reset(); app.refresh(); app.pane = "play" }
                     }
                     InkButton { visible: prep.phase === "failed"; prominent: true; text: qsTr("Try Again"); onClicked: app.prepare() }
+                    InkButton { visible: prep.phase === "failed" && prep.damagedCount > 0; text: qsTr("Continue Anyway…"); onClicked: app.showDamagedAsk() }
                     InkButton { visible: prep.phase === "failed"; text: qsTr("Back"); onClicked: prep.reset() }
                     InkButton { text: details.visible ? qsTr("Hide Details") : qsTr("Details"); onClicked: details.visible = !details.visible }
                     InkButton {
@@ -377,7 +392,6 @@ PageScroll {
     function pick(which) { slot = which; fileDialog.open() }
 
     FileDialog {
-        options: FileDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: fileDialog
@@ -387,7 +401,6 @@ PageScroll {
         onAccepted: app.sources.setSlot(page.slot, selectedFile.toString())
     }
     FolderDialog {
-        options: FolderDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: scanDialog
@@ -395,7 +408,6 @@ PageScroll {
         onAccepted: app.sources.scan(selectedFolder.toString())
     }
     FolderDialog {
-        options: FolderDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: dataDialog

@@ -17,6 +17,7 @@ add_library(inkypaint-pc-vulkan STATIC
     vulkan/replay.c
     vulkan/sampler.cpp
     vulkan/shader_lib.cpp
+    vulkan/shader_pack.cpp
     vulkan/vertex_input.cpp)
 target_compile_features(inkypaint-pc-vulkan PUBLIC c_std_11 cxx_std_20)
 target_include_directories(inkypaint-pc-vulkan PUBLIC ../gfx/nvn/include ../gfx/nvn aot/runtime)
@@ -78,9 +79,11 @@ enable_testing()
 option(INKYPAINT_PC_AOT "Build the x86-64 AArch64 recompiler and Vulkan NVN engine" OFF)
 if(INKYPAINT_PC_AOT)
     add_subdirectory(aot)
-    add_library(inkypaint-pc-vulkan-engine STATIC vulkan/engine.cpp vulkan/perf_overlay.cpp)
+    add_library(inkypaint-pc-vulkan-engine STATIC vulkan/engine.cpp vulkan/perf_overlay.cpp vulkan/game_overlay.cpp)
     target_compile_features(inkypaint-pc-vulkan-engine PUBLIC cxx_std_20)
     target_include_directories(inkypaint-pc-vulkan-engine PRIVATE ../gfx/tex)
+    # engine.h includes game_overlay.h, which includes the launcher protocol header.
+    target_include_directories(inkypaint-pc-vulkan-engine PUBLIC overlay)
     target_link_libraries(inkypaint-pc-vulkan-engine PUBLIC inkypaint-pc-vulkan inkypaint-aot-runtime)
     if(inkypaint_has_glfw)
         target_compile_definitions(inkypaint-pc-vulkan-engine PUBLIC INKYPAINT_PC_WINDOW)
@@ -139,6 +142,11 @@ if(INKYPAINT_PC_AOT)
             "${feedback_spv}")
     endif()
 endif()
+add_executable(inkypaint-shader-pack-test aot/tests/shader_pack_test.cpp)
+target_link_libraries(inkypaint-shader-pack-test PRIVATE inkypaint-pc-vulkan)
+target_include_directories(inkypaint-shader-pack-test PRIVATE vulkan)
+add_test(NAME shader-pack COMMAND inkypaint-shader-pack-test)
+
 add_test(NAME vulkan-frame COMMAND inkypaint-vulkan-probe
     "${CMAKE_CURRENT_BINARY_DIR}/probe.vert.spv"
     "${CMAKE_CURRENT_BINARY_DIR}/probe.frag.spv"

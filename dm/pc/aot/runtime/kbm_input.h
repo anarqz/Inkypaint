@@ -67,6 +67,8 @@ struct InputSettings {
     int mouse_sensitivity_y = 100;             // 10..400 (%)
     bool mouse_invert_y = false;
     bool mouse_in_menus = true;
+    bool mouse_touch = true;              // `touch` = 2: the left button on the free mouse touches the screen
+    bool discord_presence_status = true;  // write <title>.presence.json for the launcher
     float mouselook_up = 60.0f;
     float mouselook_down = -80.0f;
     bool kbm_trace = false;
@@ -75,6 +77,10 @@ struct InputSettings {
     // Controller settings
     int gamepad_deadzone = 20;  // 0..40 (%)
     bool gamepad_swap_ab = false;
+    // Physical controller gyro inversion (KbmInput::apply_gyro_invert). The mouse-aim
+    // gyro has its own mouse_invert_y and is not affected.
+    bool gyro_invert_x = false;  // horizontal: yaw
+    bool gyro_invert_y = false;  // vertical: pitch
 
     // Dynamic button icon settings
     int icon_pack = ICON_SWITCH;
@@ -135,6 +141,9 @@ public:
     void on_mouse_moved(float dx, float dy);
     void release_all();
     void release_mouse_buttons();
+    // The in-game overlay is open: the game gets no input, motion included.
+    void set_overlay_open(bool open) { overlay_open_.store(open, std::memory_order_relaxed); }
+    bool overlay_open() const { return overlay_open_.load(std::memory_order_relaxed); }
     void reset_aim();
 
     // Poll current KBM button mask + circularly clamped stick axes.
@@ -151,9 +160,21 @@ public:
     void on_menu_click(bool down);
     bool get_pointer_state(float &nx, float &ny, bool &click_down);
 
+    // The touch screen from the mouse: the left button pressed while the mouse is not captured
+    // (the click that captures it is no touch). touch_state gives the pointer's place and a
+    // counter of presses; true while it touches (not with the in-game overlay open).
+    void note_touch_button(bool down);
+    bool touch_state(float &nx, float &ny, uint32_t &press) const;
+
     // Circular stick clamping (radius 32767) and radial gamepad deadzone.
     static void clamp_stick(int32_t &x, int32_t &y);
     static void apply_radial_deadzone(float x, float y, float deadzone, int32_t &out_x, int32_t &out_y);
+    // Invert a physical motion sample in the Switch SixAxis frame (acc in G, rot in rad/s,
+    // +X pitch, +Y roll, +Z yaw). Horizontal negates the yaw rate; vertical negates the
+    // pitch rate and the accelerometer's Y, so the tilt the fusion reads from gravity turns
+    // the same way as the inverted gyro and its correction does not pull the pitch back.
+    // Both together are an exact mirror of the controller across its XZ plane.
+    static void apply_gyro_invert(bool horizontal, bool vertical, float acc[3], float rot[3]);
     static int detect_gamepad_icon_style(const char *name, const char *guid);
 
 private:
@@ -162,6 +183,7 @@ private:
     bool is_cursor_code_locked(int code) const;
 
     mutable std::mutex mutex_;
+    std::atomic<bool> overlay_open_{false};
     InputSettings settings_{};
     bool bound_ready_ = false;
     int bound_[2][KBM_CONTROL_COUNT][kKbmMaxBindings]{};
@@ -195,6 +217,8 @@ private:
     float ptr_ny_ = 0.5f;
     bool ptr_valid_ = false;
     bool ptr_click_down_ = false;
+    bool touch_down_ = false;
+    uint32_t touch_press_ = 0;
 };
 
 // Process-wide singleton accessed by VulkanNvnEngine, HidBoot, UiIcons, and Mouselook hooks.

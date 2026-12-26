@@ -14,6 +14,9 @@
 #include <QProcess>
 #include <QUrl>
 
+class QTimer;
+#include <functional>
+
 class AppModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString pane READ pane WRITE setPane NOTIFY paneChanged)
@@ -50,6 +53,12 @@ class AppModel : public QObject {
     Q_PROPERTY(ModsModel* mods READ mods CONSTANT)
     Q_PROPERTY(QString setupStep READ setupStep NOTIFY changed)
     Q_PROPERTY(QString recompileAsk READ recompileAsk NOTIFY changed)
+    /// The last extraction stopped on files that fail the NCA's hash check: ask whether to continue with --allow-damaged.
+    Q_PROPERTY(bool damagedAsk READ damagedAsk NOTIFY changed)
+    /// Files the installed game was extracted with as read (extract/damaged-files.txt, written by an --allow-damaged run); 0 when clean.
+    Q_PROPERTY(int damagedInstall READ damagedInstall NOTIFY changed)
+    /// The installed build is not one LinkSol online play supports: what to tell the player; empty otherwise.
+    Q_PROPERTY(QString unsupportedBuild READ unsupportedBuild NOTIFY changed)
     Q_PROPERTY(bool patchesNeedRecompile READ patchesNeedRecompile NOTIFY changed)
     Q_PROPERTY(bool scarletMigrationPrompt READ scarletMigrationPrompt NOTIFY scarletMigrationChanged)
     Q_PROPERTY(QString scarletMigrationSource READ scarletMigrationSource NOTIFY scarletMigrationChanged)
@@ -107,8 +116,18 @@ public:
     ModsModel* mods() { return &mods_; }
     QString setupStep() const { return setupStep_; }
     QString recompileAsk() const { return recompileAsk_; }
+    bool damagedAsk() const { return damagedAsk_; }
+    int damagedInstall() const { return cachedDamaged_; }
+    QString unsupportedBuild() const { return cachedUnsupportedBuild_.text(); }
+    /// `<extract>/damaged-files.txt`, prepare_pc_title.py's list of files written as read.
+    QString damagedRecord() const;
+    /// The game asks to close (Escape with the mouse free and its overlay closed): it writes this file, the launcher polls for it while the game runs.
+    QString quitRequestFile() const;
 
     Q_INVOKABLE void play();
+    /// Adds to the game's environment at launch (the in-game overlay's shm
+    /// path). Set only by the windowed launcher; --launch-game has no overlay.
+    void setGameEnvironmentHook(std::function<void(QProcessEnvironment&)> hook) { envHook_ = std::move(hook); }
     bool configureDirectLaunch(const QString& title, const QString& data);
     Q_INVOKABLE void stop();
     Q_INVOKABLE void answerQuit(bool close);
@@ -116,6 +135,12 @@ public:
     Q_INVOKABLE void recompile();
     Q_INVOKABLE void askRecompile(bool full = false);
     Q_INVOKABLE void answerRecompile(bool yes);
+    Q_INVOKABLE void answerDamaged(bool continueAnyway);
+    Q_INVOKABLE void showDamagedAsk();
+    /// Test only (INKYPAINT_DAMAGED_SAMPLE=ask|install): a stopped extraction (ask) or an install marked damaged, with sample files.
+    void useDamagedSample(bool ask);
+    /// Test only (INKYPAINT_QUIT_SAMPLE): the game's close request, without a game.
+    void sampleQuitRequest() { emit quitRequested(); }
     Q_INVOKABLE void requestPrepare();
     Q_INVOKABLE void prepareOffline();
     Q_INVOKABLE void cancelSetup();
@@ -146,6 +171,8 @@ signals:
     void restoreRequested();
     void quitRequested();
     void directLaunchFinished(int status);
+    /// The game process ended or failed to start.
+    void gameEnded();
     void languageChanged();
     void languageSettingsChanged();
     void appearanceChanged();
@@ -156,11 +183,18 @@ private:
     void ended(int status, QProcess::ExitStatus how);
     void setSetupStep(const QString& step);
     void startPrepare();
+    void pollQuitRequest();
     void updateLanguage();
 
     QString pane_ = "play";
     QString setupStep_ = "idle";
     QString recompileAsk_;
+    bool damagedAsk_ = false;
+    int cachedDamaged_ = 0;
+    UiMessage cachedUnsupportedBuild_;
+    QString cachedBuildId_;
+    bool sampleDamaged_ = false;
+    QTimer* quitPoll_ = nullptr;
     bool setupOnline_ = false;
     QMetaObject::Connection patchesWait_;
     GamePaths paths_;
@@ -181,6 +215,7 @@ private:
     OnlineModel online_;
     ModsModel mods_;
     QProcess* game_ = nullptr;
+    std::function<void(QProcessEnvironment&)> envHook_;
     QDateTime started_;
     QString launchLog_;
     UiMessage lastExit_, saveNote_;

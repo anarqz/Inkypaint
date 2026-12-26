@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "sdl3_gamepad.h"
 #include "kbm_input.h"
+#include "stick_calibration.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +40,7 @@ constexpr int kBtnEast          = 1;
 constexpr int kBtnWest          = 2;
 constexpr int kBtnNorth         = 3;
 constexpr int kBtnBack          = 4;
+constexpr int kBtnGuide         = 5;
 constexpr int kBtnStart         = 6;
 constexpr int kBtnLeftStick     = 7;
 constexpr int kBtnRightStick    = 8;
@@ -123,6 +125,7 @@ struct PadSnapshot {
     bool south = false, east = false, west = false, north = false;
     bool l3 = false, r3 = false, l = false, r = false;
     bool plus = false, minus = false;
+    bool guide = false; // Home / Guide / PS: no Npad bit, read by the in-game overlay only
     bool dpad_l = false, dpad_u = false, dpad_r = false, dpad_d = false;
     float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
     float lt = 0.0f, rt = 0.0f;
@@ -148,6 +151,16 @@ struct Sdl3Api {
     bool (*SetGamepadSensorEnabled)(void *, int, bool) = nullptr;
     bool (*GetGamepadSensorData)(void *, int, float *, int) = nullptr;
     bool (*RumbleGamepad)(void *, uint16_t, uint16_t, uint32_t) = nullptr;
+    bool (*SetGamepadLED)(void *, uint8_t, uint8_t, uint8_t) = nullptr; // optional
+    // Controller identity for stick calibration (optional: an SDL3 too old to have them
+    // simply leaves the pads uncalibrated). SDL_GUID is a 16-byte value type, declared
+    // exactly as SDL declares it so the platform's own by-value ABI applies.
+    struct Guid {
+        uint8_t data[16];
+    };
+    Guid (*GetGamepadGUIDForID)(uint32_t) = nullptr;
+    void (*GUIDToString)(Guid, char *, int) = nullptr;
+    const char *(*GetGamepadSerial)(void *) = nullptr;
     void (*Free)(void *) = nullptr;
 
     bool load() {
@@ -222,6 +235,10 @@ struct Sdl3Api {
         SetGamepadSensorEnabled = reinterpret_cast<decltype(SetGamepadSensorEnabled)>(sym("SDL_SetGamepadSensorEnabled"));
         GetGamepadSensorData    = reinterpret_cast<decltype(GetGamepadSensorData)>(sym("SDL_GetGamepadSensorData"));
         RumbleGamepad           = reinterpret_cast<decltype(RumbleGamepad)>(sym("SDL_RumbleGamepad"));
+        SetGamepadLED           = reinterpret_cast<decltype(SetGamepadLED)>(sym("SDL_SetGamepadLED"));
+        GetGamepadGUIDForID     = reinterpret_cast<decltype(GetGamepadGUIDForID)>(sym("SDL_GetGamepadGUIDForID"));
+        GUIDToString            = reinterpret_cast<decltype(GUIDToString)>(sym("SDL_GUIDToString"));
+        GetGamepadSerial        = reinterpret_cast<decltype(GetGamepadSerial)>(sym("SDL_GetGamepadSerial"));
         Free                    = reinterpret_cast<decltype(Free)>(sym("SDL_free"));
 
         if (!InitSubSystem || !UpdateGamepads || !GetGamepads || !OpenGamepad ||
@@ -292,6 +309,10 @@ int detect_sdl3_gamepad_icon_style(uint16_t vendor_id, int sdl_gamepad_type, con
 struct Sdl3GamepadManager::Impl {
     mutable std::mutex pad_mu;
     PadSnapshot snapshot{};
+    // The open pad's calibration identity (stickcal::make_controller_id's output) and
+    // display name, guarded by pad_mu and set when the pad opens.
+    std::string pad_id;
+    std::string pad_name;
 
     mutable std::mutex imu_mu;
     ImuCallback imu_cb;
@@ -309,6 +330,10 @@ struct Sdl3GamepadManager::Impl {
     std::atomic_bool connected{false};
     std::atomic_bool has_imu{false};
     std::atomic_bool env_loaded{false};
+
+    // The light bar colour the game asks for (0xRRGGBB), or kNoLed.
+    static constexpr uint32_t kNoLed = 0xffffffffu;
+    std::atomic<uint32_t> led_rgb{kNoLed};
 
     void load_env_once() {
         if (env_loaded.exchange(true)) return;
@@ -379,6 +404,8 @@ struct Sdl3GamepadManager::Impl {
         bool pad_gyro = false;
         int pad_icon_style = ICON_SWITCH;
         auto last_rumble_sent = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        uint32_t led_sent = kNoLed;
+        auto last_led_sent = last_rumble_sent;
         DualMotorRumble last_sent{0, 0};
 
         for (;;) {
@@ -395,6 +422,8 @@ struct Sdl3GamepadManager::Impl {
                 {
                     std::lock_guard lock(pad_mu);
                     snapshot = PadSnapshot{};
+                    pad_id.clear();
+                    pad_name.clear();
                 }
                 std::fprintf(stderr, "PC HID SDL3 gamepad disconnected\n");
             }
@@ -412,6 +441,26 @@ struct Sdl3GamepadManager::Impl {
                         const char *nm = sdl.GetGamepadName ? sdl.GetGamepadName(pad) : "Gamepad";
                         pad_icon_style = detect_sdl3_gamepad_icon_style(vid, gtype, nm);
 
+                        // The identity the calibration file is keyed by: SDL's GUID for
+                        // this instance (plus the pad's serial when it reports one), the
+                        // same string the launcher derives for the same pad. Without the
+                        // GUID symbols the id falls back to vendor/product/name, and an
+                        // SDL3 that old simply matches no saved profile.
+                        char guid_str[40]{};
+                        if (sdl.GetGamepadGUIDForID && sdl.GUIDToString) {
+                            const auto guid = sdl.GetGamepadGUIDForID(ids[0]);
+                            sdl.GUIDToString(guid, guid_str, sizeof(guid_str));
+                        }
+                        const std::string cal_id = stickcal::make_controller_id(
+                            guid_str[0] ? guid_str : nullptr,
+                            sdl.GetGamepadSerial ? sdl.GetGamepadSerial(pad) : nullptr,
+                            vid, pid, nm);
+                        {
+                            std::lock_guard lock(pad_mu);
+                            pad_id = cal_id;
+                            pad_name = nm ? nm : "";
+                        }
+
                         pad_accel = sdl.GamepadHasSensor && sdl.SetGamepadSensorEnabled &&
                                     sdl.GetGamepadSensorData && sdl.GamepadHasSensor(pad, kSdlSensorAccel);
                         pad_gyro = sdl.GamepadHasSensor && sdl.SetGamepadSensorEnabled &&
@@ -421,6 +470,7 @@ struct Sdl3GamepadManager::Impl {
 
                         connected.store(true, std::memory_order_relaxed);
                         has_imu.store(pad_accel || pad_gyro, std::memory_order_relaxed);
+                        led_sent = kNoLed; // a new pad takes the current colour at once
                         {
                             std::lock_guard lock(rumble_mu);
                             rumble_dirty = (target_rumble.low != 0 || target_rumble.high != 0);
@@ -457,6 +507,7 @@ struct Sdl3GamepadManager::Impl {
             s.r      = sdl.GetGamepadButton(pad, kBtnRightShoulder);
             s.plus   = sdl.GetGamepadButton(pad, kBtnStart);
             s.minus  = sdl.GetGamepadButton(pad, kBtnBack);
+            s.guide  = sdl.GetGamepadButton(pad, kBtnGuide);
             s.dpad_l = sdl.GetGamepadButton(pad, kBtnDpadLeft);
             s.dpad_u = sdl.GetGamepadButton(pad, kBtnDpadUp);
             s.dpad_r = sdl.GetGamepadButton(pad, kBtnDpadRight);
@@ -514,6 +565,18 @@ struct Sdl3GamepadManager::Impl {
                 }
             }
 
+            // The light bar: on a change, on a new pad, and once a second (a pad's own driver or
+            // Steam may set it back). SDL ignores it on pads without an LED.
+            if (sdl.SetGamepadLED) {
+                const uint32_t want = led_rgb.load(std::memory_order_relaxed);
+                const auto now = std::chrono::steady_clock::now();
+                if (want != kNoLed && (want != led_sent || now - last_led_sent >= std::chrono::seconds(1))) {
+                    sdl.SetGamepadLED(pad, uint8_t(want >> 16), uint8_t(want >> 8), uint8_t(want));
+                    led_sent = want;
+                    last_led_sent = now;
+                }
+            }
+
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
     }
@@ -541,6 +604,11 @@ bool Sdl3GamepadManager::is_connected() const {
     return impl_->connected.load(std::memory_order_relaxed);
 }
 
+bool Sdl3GamepadManager::home_pressed() const {
+    std::lock_guard lock(impl_->pad_mu);
+    return impl_->snapshot.connected && impl_->snapshot.guide;
+}
+
 bool Sdl3GamepadManager::has_imu() const {
     return impl_->has_imu.load(std::memory_order_relaxed);
 }
@@ -549,10 +617,12 @@ bool Sdl3GamepadManager::poll_pad(float deadzone, bool swap_ab,
                                   uint64_t &buttons, int32_t &lx, int32_t &ly,
                                   int32_t &rx, int32_t &ry, int &icon_style) const {
     PadSnapshot s{};
+    std::string id;
     {
         std::lock_guard lock(impl_->pad_mu);
         if (!impl_->snapshot.connected) return false;
         s = impl_->snapshot;
+        id = impl_->pad_id;
     }
 
     uint64_t b = 0;
@@ -574,8 +644,11 @@ bool Sdl3GamepadManager::poll_pad(float deadzone, bool swap_ab,
     if (s.dpad_d) b |= (1ull << 15);
 
     buttons = b;
-    KbmInput::apply_radial_deadzone(s.lx, -s.ly, deadzone, lx, ly);
-    KbmInput::apply_radial_deadzone(s.rx, -s.ry, deadzone, rx, ry);
+    // Calibration first (when this controller has a saved profile), then the deadzone
+    // the settings ask for; stickcal::store() keeps the two from ever stacking: a
+    // profile owns its controller's deadzones, everything else takes the plain path.
+    stickcal::store().process(id, true, s.lx, -s.ly, deadzone, lx, ly);
+    stickcal::store().process(id, false, s.rx, -s.ry, deadzone, rx, ry);
     icon_style = s.icon_style;
     return true;
 }
@@ -618,6 +691,10 @@ VibrationValue Sdl3GamepadManager::actual_vibration(int motor) const {
     impl_->load_env_once();
     std::lock_guard lock(impl_->rumble_mu);
     return impl_->rumble_enabled ? impl_->motor[motor] : kIdleVibration;
+}
+
+void Sdl3GamepadManager::set_led(uint32_t rgb) {
+    impl_->led_rgb.store(rgb & 0xffffffu, std::memory_order_relaxed);
 }
 
 void Sdl3GamepadManager::stop_rumble() {

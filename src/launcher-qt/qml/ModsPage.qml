@@ -144,7 +144,6 @@ PageScroll {
     }
 
     FolderDialog {
-        options: FolderDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: folderDialog
@@ -152,7 +151,6 @@ PageScroll {
         onAccepted: mods.add(selectedFolder.toString())
     }
     FileDialog {
-        options: FileDialog.DontUseNativeDialog
         acceptLabel: qsTr("Open")
         rejectLabel: qsTr("Cancel")
         id: archiveDialog

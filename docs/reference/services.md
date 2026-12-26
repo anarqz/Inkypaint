@@ -828,6 +828,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** hooked: `hid::GetMouseState`, `hid::GetKeyboardStates`, and `kpr::GetKeyCodeMap`, which asks the settings service (`settings::detail::GetKeyCodeMap`) for the keyboard layout's map; the host leaves the map zero.
 - **Found on:** [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md) (SDK 11, `GetMouseState`); [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) (SDK 11, `GetKeyboardStates`); [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (`kpr::GetKeyCodeMap`: the game zeroes a 0x1000-byte map and fetches it only once a keyboard reports keys, `main+0x1f0eb4`).
 
+### The PC native mouse camera and ui2d hooks covered two builds
+
+- **Symptom:** on Splatoon 3 12.0.0 (main build `6cbb16698653e1af`) the PC runtime logs no `[PC Input/UI] installed ... Splatoon 3 camera & ui2d hooks` line: the native mouse camera (`native_mouse_camera`) and the `nn::ui2d` menu and icon hooks never run.
+- **Cause:** their four functions (`PlayerCamera::update`, `PlayerCamera::compose`, `nn::ui2d::Layout::Draw`, `nn::ui2d::Pane::Draw`) are hooked at fixed offsets gated by build ID, known for 11.3.0 and 12.0.1 only (`install_splatoon3_kbm_and_ui_hooks` in `run_module.cpp`). A runtime override catches only indirect calls, so `lift.py` also lifts the game's direct calls to the two camera functions and `Pane::Draw` as indirect ones, for the same builds; 12.0.0 calls them directly from 11 places.
+- **Fix:** both lists take 12.0.0: `PlayerCamera::update` at `0x28f54e0` and `compose` at `0x28faf24` (0x40 before 12.0.1's), `Layout::Draw` at `0xa94654` and `Pane::Draw` at `0xaa5b90` (as on 12.0.1). Each was found by its 4-word prologue; for the camera functions, among the matches only these two load and store the hook's object fields (`0x162c`, `0x18c0`, `0x1900`, `0x1904`, `0x1940`-`0x194c`, `0x1970`), the same offsets the hooks use on 11.3.0 and 12.0.1. Lifted again with the change, 12.0.0's main differs from the lift without it in four chunks, only where its 11 direct calls became `call_indirect`. An install lifted before the change gets them at its next build, which lifts again when `lift.py` changes and recompiles only the chunks that differ.
+- **Open:** the other build-gated Splatoon 3 features (the 12.0.1 graphics quality hooks, `game_status.cpp`, Grid0+'s patches and account gate) still do not cover 12.0.0.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.0, Steam Deck LCD in Game Mode: the four hooks installed, the trackpad and a mouse aimed through the native camera, and the menus and button icons worked.
+
 ### Poké Ball Plus (Palma)
 
 - **Symptom:** the first boot crashed in `hid::detail::SetPalmaBoostMode`, a null read at `sdk+0x238eb0` (the hid service never opened).
@@ -1253,6 +1261,29 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Pikmin 4](../../dm/games/0100B7C00933A000/README.md) (Unreal Engine 4.26.2); [Hades](../../dm/games/0100535012974000/README.md) (the 50 ms hold).
 - **Check:** 12 of 12 boots with four hosts at once reached the title, with both fixes; a host that answers at once hung 1 of 4 in the same test.
 - **Note:** how it was found: the hung boots' logs diverged from good ones at the save probe (`DM_FS=1`), the thread dumps showed nothing but idle waits, and `DM_PROBE` on the state machine, then `peek` lines in a hung run's `DM_CTL` file, followed the pointers to the status word (a probe on the hot path slowed the boot enough to hide the race: 8 of 8 good).
+
+### PC online gate refused the LinkSol domain when the server was given as an address
+
+- **Symptom:** on the PC runtime online, posting a plaza drawing ends in a communication error right after the post is saved to the album (`[PC album] screenshot saved to …`); the server logs no upload (`ugcstore: upload opened` / `upload complete`) and the game log has no network line about it.
+- **Cause:** online, the runtime only resolves and opens TLS to Nintendo's console hosts (routed to LinkSol) and the LinkSol server's own domain (`grid0_is_server_domain` in `dm/pc/aot/runtime/grid0_net.cpp`), which holds `linksol.doughston.dev`, where the game uploads drawings. The domain is taken from `DM_GRID0_SERVER`; a server given as an address had no domain, so only the address itself passed. A launcher whose saved server was still the public server's old address, `89.168.58.206`, passed that address on, and the DNS and TLS gates refused the upload host with no log line (`getaddrinfo` answered "no such name", the TLS host check result 301).
+- **Fix:** the launcher passes `login.doughston.dev` for that saved address, as its own sign-in already did (`AppModel::launchGameProcess`); the runtime treats the public server's addresses as its name for the domain check, so a game started with the address still reaches the domain; any other address still allows only itself. Each host either gate refuses is logged once (`[RED] PC GRID0+ DNS: refused …` or `TLS: refused …`).
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.1 on Linux, a plaza post after the album save.
+- **Check:** `inkypaint-aot-grid0-test` (the old address opens the domain; another address allows only itself). With this fixed the post still failed, earlier, for the two causes in the next entries.
+
+### A plaza post failed on the account's cached Nintendo Account info
+
+- **Symptom:** on the PC runtime online, a plaza drawing post ends in a communication error about 6 s after the album save; the server logs no `IssueUploadUri`, and the game makes no DNS, connect or TLS call for the post.
+- **Cause:** after compressing the drawing, Splatoon 3 loads `nn::account::LoadCachedNintendoAccountInfo` and reads its `GetBirthday` (an age check) before asking for an upload address; it treats a failure as a communication error. The runtime answered every call with a failure.
+- **Fix:** with a LinkSol account (`grid0_user_handle_ready`), the call succeeds (`load_cached_na_info` in `dm/pc/aot/runtime/account_local.cpp`): the object holds an adult birthday in the Nintendo Account format and empty gender, country and region, at the offsets the SDK's getters read (`char[16]` at 0, `char[8]` at 16, `char[4]` at 32 and 36), and the work buffer is zeroed. Offline it still fails.
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.1 on Linux, found with the call trace (`DM_PC_CALL_TRACE=1`, below).
+
+### libcurl's TLS handshake failed after it had succeeded
+
+- **Symptom:** on the PC runtime online, an HTTPS request a game makes through the SDK's libcurl fails right after `PC GRID0+ TLS: verified <host>`, with nothing sent; Splatoon 3's plaza upload showed 2321-4992 and nginx logged no request. Calls through the game's own OpenSSL (NPLN's gRPC) were not affected.
+- **Cause:** libcurl does its handshake with `nnsslConnectionDoHandshakeWithCertBuffer(conn, &size, &count)`, the C form of `Connection::DoHandshake(uint32_t*, uint32_t*)`, which fills the buffer `SetServerCertBuffer` named, if any (libcurl names one only to pin a public key). The runtime served it with the five-argument handler of `nnsslConnectionDoHandshakeWithBuffer`, so two leftover registers became the buffer and its size: the handshake answered "buffer too small" or wrote to a stray address. Behind it, the SDK's own `GetServerCertDetail` and `SetServerCertBuffer` check nn::ssl's IPC session, which the runtime never opens (it serves nn::ssl itself), so they fail every time, and the handshake never wrote the size and count the SDK reads back from the connection object (+20, +24).
+- **Fix:** the three-argument forms (C and C++) use the stored buffer, and a handshake with no buffer succeeds and reports only the size and count; the runtime serves `GetServerCertDetail` and `SetServerCertBuffer` and fills the object's fields as the SDK does (`dm/pc/aot/runtime/grid0_tls.cpp`, layouts from the SDK's disassembly in Splatoon 3's `subsdk0`).
+- **Found on:** [Splatoon 3](../../dm/games/0100C2500FC20000/README.md) 12.0.1 on Linux: the plaza post uploads and commits (`ugcstore: upload complete`, `attachment set`).
+- **Tracing:** `DM_PC_NET_TRACE=1` logs DNS, connects and each nn::ssl call with its result; `DM_PC_CALL_TRACE=1` logs, for 15 s after an album save, every distinct indirect call the guest makes (import stubs by GOT slot, with the return address), which names the SDK step a game takes after an event; `DM_PC_ALLOW_DEBUGGER=1` lets gdb attach on Linux under Yama.
 
 ### Socket `Poll` and `Select` with nothing to wait on
 

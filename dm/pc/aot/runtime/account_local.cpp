@@ -275,7 +275,38 @@ void load_profile_image(Ctx *ctx) {
     ctx->x[0] = 0;
 }
 
-void account_unavailable(Ctx *ctx) { ctx->x[0] = AccountFailure; }
+
+// nn::account::LoadCachedNintendoAccountInfo(CachedNintendoAccountInfo*, const UserHandle&, void*, size_t).
+// The SDK has IManagerForApplication fill the object over IPC; its getters (subsdk0 of Splatoon 3
+// 12.0.1) read a NUL-padded birthday char[16] at 0, gender char[8] at 16, country char[4] at 32 and
+// region char[4] at 36. Splatoon 3 loads it before posting a plaza drawing and treats a failure as a
+// communication error, so with a LinkSol account the call succeeds: an adult birthday in the
+// Nintendo Account format (for the age check), the rest empty, and the work buffer zeroed, as
+// Ryujinx answers. Offline it still fails.
+void load_cached_na_info(Ctx *ctx) {
+    auto &state = horizon(ctx);
+    const uint64_t info_addr = ctx->x[0];
+    const uint64_t handle_addr = ctx->x[1];
+    const uint64_t buf_addr = ctx->x[2];
+    const uint64_t buf_sz = ctx->x[3];
+    if (!info_addr || !grid0_user_handle_ready(state, handle_addr)) {
+        ctx->x[0] = AccountFailure;
+        return;
+    }
+    auto info = state.arena.writable(info_addr, 40);
+    if (info.size() != 40) {
+        ctx->x[0] = AccountFailure;
+        return;
+    }
+    std::fill(info.begin(), info.end(), uint8_t{0});
+    static constexpr char kBirthday[] = "1990-01-01";
+    std::memcpy(info.data(), kBirthday, sizeof kBirthday - 1);
+    if (buf_addr && buf_sz) {
+        auto work = state.arena.writable(buf_addr, static_cast<size_t>(std::min<uint64_t>(buf_sz, 1u << 20)));
+        std::fill(work.begin(), work.end(), uint8_t{0});
+    }
+    ctx->x[0] = 0;
+}
 void account_noop(Ctx *) {}
 } // namespace
 
@@ -343,7 +374,7 @@ bool grid0_user_handle_ready(const HorizonBoot &horizon, uint64_t handle_guest_a
 
 GuestFn account_override(std::string_view name) {
     if (name == "_ZN2nn7account29LoadCachedNintendoAccountInfoEPNS0_25CachedNintendoAccountInfoERKNS0_10UserHandleEPvm")
-        return account_unavailable;
+        return load_cached_na_info;
     if (name == "_ZN2nn7account13PushOpenUsersEv") return account_noop;
     if (name == "_ZN2nn7account10InitializeEv") return initialize;
     if (name == "_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE") return open_preselected;

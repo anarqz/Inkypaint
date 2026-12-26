@@ -7,6 +7,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <functional>
 
 /// LinkSol client for the nxnative Windows Qt launcher.
@@ -41,6 +42,8 @@ bool grid0BuildGameCredential(const QString& idToken, QByteArray* payloadOut, QS
 
 QVariantMap grid0Player(const QJsonObject& json);
 
+class QNetworkAccessManager;
+
 class Grid0Session : public QObject {
     Q_OBJECT
 public:
@@ -58,12 +61,19 @@ public:
     /// Syncs BCAT manifest & files (with SHA-256 verification) into cacheDir.
     void syncBcat(const QString& titleID, const QString& cacheDir, std::function<void(const QString& error)> done);
 
+    /// Calls the LinkSol website (a normal public HTTPS site, not the account
+    /// host) with this session's BaaS access token as a bearer, signing in
+    /// first when there is none and once more on a 401, like call().
+    void webCall(const QString& method, const QUrl& url, const QJsonObject* json, Done done);
+
     QString server() const { return server_; }
     QString username() const { return username_; }
 
 private:
+    void webAttempt(const QString& method, const QUrl& url, const QByteArray& body, bool hasBody, int n, Done done);
     void attempt(const QString& method, const QString& path, const QByteArray& body, bool hasBody, int n, Done done);
     QString server_, username_, password_, access_, idToken_;
+    QNetworkAccessManager* web_ = nullptr;
 };
 
 namespace Grid0Credentials {

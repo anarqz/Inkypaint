@@ -28,11 +28,203 @@ ApplicationWindow {
 
     onActiveChanged: if (active && !app.playing) app.refreshOnFocus()
 
+    // With a tray, closing the window keeps inkypaint (and the game) running.
+    onClosing: (close) => {
+        if (!tray.active) return
+        close.accepted = false
+        window.hide()
+        tray.windowHidden()
+    }
+
+    Connections {
+        target: tray
+        function onQuitConfirmRequested() { quitPopup.open() }
+    }
+
+    Popup {
+        id: quitPopup
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(460, window.width - 48)
+        padding: 22
+        closePolicy: Popup.CloseOnEscape
+        onOpened: keepPlaying.forceActiveFocus()
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
+        background: HudPlate { fill: Theme.panel; cut: 16 }
+        contentItem: ColumnLayout {
+            spacing: 12
+            InkText { text: qsTr("Quit inkypaint?"); kind: "ink"; inkSize: 21; Layout.fillWidth: true }
+            InkText {
+                text: qsTr("%1 is still running. Quitting closes the game too.").arg(app.gameName)
+                kind: "secondary"
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                spacing: 10
+                Item { Layout.fillWidth: true }
+                InkButton {
+                    text: qsTr("Quit")
+                    destructive: true
+                    onClicked: { quitPopup.close(); tray.quitNow() }
+                }
+                InkButton {
+                    id: keepPlaying
+                    text: qsTr("Keep Playing")
+                    prominent: true
+                    onClicked: quitPopup.close()
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                }
+            }
+        }
+    }
+
     Connections {
         target: app
         function onChanged() {
             if (app.recompileAsk.length > 0 && !recompilePopup.visible) recompilePopup.open()
             else if (app.recompileAsk.length === 0 && recompilePopup.visible) recompilePopup.close()
+            if (app.damagedAsk && !damagedPopup.visible) damagedPopup.open()
+            else if (!app.damagedAsk && damagedPopup.visible) damagedPopup.close()
+            // the game ended by itself: nothing left to ask
+            if (!app.playing && closeGamePopup.opened) { closeGamePopup.answered = true; closeGamePopup.close() }
+        }
+        // Escape in the game (mouse free, overlay closed): the launcher asks before the game closes
+        function onQuitRequested() {
+            tray.showWindow()
+            window.raise()
+            window.requestActivate() // a Wayland compositor may refuse; the popup still waits
+            if (!closeGamePopup.opened) closeGamePopup.open()
+        }
+    }
+
+    // The NSP's files fail the NCA's hash check (prepare_pc_title.py's "damaged" event): continue with them as read, or stop
+    Popup {
+        id: damagedPopup
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(540, window.width - 48)
+        padding: 22
+        closePolicy: Popup.CloseOnEscape
+        onClosed: app.answerDamaged(false)
+        onOpened: cancelDamaged.forceActiveFocus()
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
+        background: HudPlate { fill: Theme.panel; cut: 16; edge: Theme.orange }
+        contentItem: ColumnLayout {
+            spacing: 12
+            InkText { text: qsTr("Your game copy failed the hash check"); kind: "ink"; inkSize: 21; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            InkText {
+                text: qsTr("%1 of the files in your game copy don't match what the package says they should be. This usually means an incomplete copy or a broken download. Copying or downloading the NSP again is the best fix.").arg(app.preparer.damagedCount)
+                kind: "secondary"
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(fileList.contentHeight + 16, 132)
+                radius: 8
+                color: Qt.rgba(0, 0, 0, 0.25)
+                ListView {
+                    id: fileList
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    clip: true
+                    activeFocusOnTab: false
+                    model: app.preparer.damagedFiles
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: fileList.contentHeight > fileList.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded }
+                    delegate: Text {
+                        width: ListView.view.width - 12
+                        text: modelData
+                        elide: Text.ElideMiddle
+                        color: Theme.secondary
+                        font.family: "monospace"
+                        font.pixelSize: 12
+                    }
+                    footer: Text {
+                        visible: app.preparer.damagedCount > app.preparer.damagedFiles.length
+                        height: visible ? implicitHeight : 0
+                        text: qsTr("…and %1 more").arg(app.preparer.damagedCount - app.preparer.damagedFiles.length)
+                        color: Theme.secondary
+                        font.pixelSize: 12
+                    }
+                }
+            }
+            InkText {
+                text: qsTr("You can continue anyway, but the game may crash or show wrong pictures. If it crashes, these files are the most likely cause.")
+                kind: "secondary"
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                spacing: 10
+                Item { Layout.fillWidth: true }
+                InkButton {
+                    text: qsTr("Continue Anyway")
+                    destructive: true
+                    onClicked: app.answerDamaged(true)
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                }
+                InkButton {
+                    id: cancelDamaged
+                    text: qsTr("Cancel")
+                    prominent: true
+                    onClicked: app.answerDamaged(false)
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                }
+            }
+        }
+    }
+
+    // Close the game (not the launcher; quitPopup is that): asked when the game requests it
+    Popup {
+        id: closeGamePopup
+        modal: true
+        focus: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(440, window.width - 48)
+        padding: 22
+        closePolicy: Popup.CloseOnEscape
+        property bool answered: false
+        onAboutToShow: answered = false
+        onOpened: keepPlayingGame.forceActiveFocus()
+        onClosed: if (!answered) app.answerQuit(false) // Escape: keep playing
+        Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.55) }
+        background: HudPlate { fill: Theme.panel; cut: 16 }
+        contentItem: ColumnLayout {
+            spacing: 12
+            InkText { text: qsTr("Close %1?").arg(app.gameName); kind: "ink"; inkSize: 21; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            InkText { text: qsTr("The game will close."); kind: "secondary"; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                spacing: 10
+                Item { Layout.fillWidth: true }
+                InkButton {
+                    text: qsTr("Close the Game")
+                    destructive: true
+                    onClicked: { closeGamePopup.answered = true; closeGamePopup.close(); app.answerQuit(true) }
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                }
+                InkButton {
+                    id: keepPlayingGame
+                    text: qsTr("Keep Playing")
+                    prominent: true
+                    onClicked: { closeGamePopup.answered = true; closeGamePopup.close(); app.answerQuit(false) }
+                    Keys.onReturnPressed: clicked()
+                    Keys.onEnterPressed: clicked()
+                }
+            }
         }
     }
 

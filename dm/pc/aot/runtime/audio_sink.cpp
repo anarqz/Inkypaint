@@ -125,7 +125,7 @@ void AudioSink::Impl::wasapi(AudioService &service, std::promise<HRESULT> starte
     if (FAILED(hr)) return;
 
     constexpr size_t preroll_frames = AudioService::SampleRate * 20 / 1000;
-    const size_t max_buffered = std::max<size_t>(AudioService::SampleRate * 60 / 1000,
+    const size_t max_buffered = std::max<size_t>(AudioService::MaxSinkLatencyFrames,
                                                 capacity + preroll_frames);
     const HANDLE events[]{stop_event, buffer_event};
     bool primed = false;
@@ -266,7 +266,7 @@ bool AudioSink::start() {
                 auto &hdr = impl_->headers[i];
                 if (hdr.dwFlags & WHDR_DONE) {
                     auto &pcm = impl_->pcm_buffers[i];
-                    const size_t got = service_.drain_pcm16(pcm, AudioService::SampleRate * 60 / 1000);
+                    const size_t got = service_.drain_pcm16(pcm);
                     got_frames += got;
                     silent_frames += BufferFrames - got;
                     if (got < BufferFrames)
@@ -286,6 +286,14 @@ bool AudioSink::start() {
     return true;
 #elif defined(__linux__)
     // Dynamic ALSA backend (works directly on PipeWire-ALSA / PulseAudio-ALSA / ALSA).
+    // On PipeWire (through its ALSA plugin) a stream's requested latency sets the quantum of the
+    // whole audio graph: the 32 ms buffer this used to ask for became a 384-frame (8 ms) quantum,
+    // which every other application on the desktop then ran at. A stall in the game (the memory
+    // spike while Splatoon 3 boots) then made the graph miss its deadline for everyone: the
+    // desktop's sound crackled, not only the game's. Ask for the desktop's usual period instead,
+    // unless the user chose one, and keep three of them buffered so a short stall is absorbed.
+    // The 60 ms backlog cap in AudioService still bounds what the guest can queue ahead.
+    setenv("PIPEWIRE_LATENCY", "1024/48000", 0);
     impl_->alsa_dl = dlopen("libasound.so.2", RTLD_LAZY | RTLD_LOCAL);
     if (impl_->alsa_dl) {
         auto pcm_open = reinterpret_cast<Impl::PcmOpenFn>(dlsym(impl_->alsa_dl, "snd_pcm_open"));
@@ -297,7 +305,7 @@ bool AudioSink::start() {
         // SND_PCM_STREAM_PLAYBACK=0, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3
         if (pcm_open && pcm_set_params && impl_->pcm_close && impl_->pcm_writei && impl_->pcm_recover) {
             if (pcm_open(&impl_->pcm, "default", 0, 0) == 0) {
-                if (pcm_set_params(impl_->pcm, 2, 3, 2, AudioService::SampleRate, 1, 32000) != 0) {
+                if (pcm_set_params(impl_->pcm, 2, 3, 2, AudioService::SampleRate, 1, 64000) != 0) {
                     impl_->pcm_close(impl_->pcm);
                     impl_->pcm = nullptr;
                 }

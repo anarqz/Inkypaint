@@ -2,6 +2,8 @@
 // Copyright 2026 the inkypaint contributors
 import QtQuick
 
+// Halftone texture with an ink accent at opposite corners. Halftone is drawn in
+// C++ (inkpaint.cpp): as a Canvas it took seconds to fill at desktop sizes.
 Item {
     id: root
     property bool animated: true
@@ -23,27 +25,10 @@ Item {
             GradientStop { position: 1; color: Theme.backdropBottom }
         }
     }
-    Canvas {
+    Halftone {
         anchors.fill: parent
         visible: Theme.ink
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        onPaint: {
-            const ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
-            ctx.fillStyle = "#874f89"
-            ctx.beginPath()
-            for (let y = 8; y < height; y += 9) {
-                for (let x = 8; x < width; x += 9) {
-                    const wave = 0.5 + 0.5 * Math.cos(x / 190 - y / 105)
-                    const fade = Math.min(x / width + y / height, 1)
-                    const radius = 0.45 + 1.75 * wave * fade
-                    ctx.moveTo(x + radius, y)
-                    ctx.arc(x, y, radius, 0, 2 * Math.PI)
-                }
-            }
-            ctx.fill()
-        }
+        color: "#874f89"
         opacity: 0.29 * root.strength
     }
     Canvas {

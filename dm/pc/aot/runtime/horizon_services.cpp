@@ -3,6 +3,7 @@
 #include "horizon_boot.h"
 #include "grid0_net.h"
 #include "ldn_service.h"
+#include "png_writer.h"
 
 #include <algorithm>
 #include <array>
@@ -11,12 +12,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
 
 namespace pc_aot {
+void start_call_trace(); // guest_runtime.cpp, DM_PC_CALL_TRACE
 namespace {
 
 constexpr uint32_t ResOk = 0;
@@ -1668,6 +1672,66 @@ void diag_abort_void(Ctx *ctx) {
     diag_abort_impl(ctx);
 }
 
+// nn::album::SaveScreenshot(const void* image, size_t size, ImageSize, [ImageOrientation,]
+// AlbumReportOption) and SaveAndShareScreenshot (same first four, then the user and a comment).
+// The 12.0.1 sdk's SaveScreenshot (sdk+0x1cd120) aborts unless ImageSize is 0 and size is at
+// least width * height * 4 of that size, 1280x720: the image is linear RGBA8. It is written as a
+// PNG to <save>/album/, named by the local time, and the call succeeds. The orientation is only
+// logged: the image is kept as the game drew it.
+
+template<bool HasOrientation> void album_save_screenshot(Ctx *ctx) {
+    auto &h = boot(ctx);
+    const uint64_t image = ctx->x[0];
+    const uint64_t size = ctx->x[1];
+    const uint32_t image_size = static_cast<uint32_t>(ctx->x[2]);
+    const uint32_t orientation = HasOrientation ? static_cast<uint32_t>(ctx->x[3]) & 3u : 0u;
+    constexpr uint32_t width = 1280, height = 720;
+    constexpr uint64_t need = uint64_t(width) * height * 4;
+    if (image_size != 0 || size < need) {
+        std::fprintf(stderr, "[RED] nn::album::SaveScreenshot: image size %u with %llu bytes is not 1280x720 RGBA8\n",
+                     image_size, static_cast<unsigned long long>(size));
+        ctx->x[0] = ResFail;
+        return;
+    }
+    const auto pixels = h.arena.readable_prefix(image, need);
+    if (pixels.size() != need) {
+        std::fprintf(stderr, "[RED] nn::album::SaveScreenshot: the image at 0x%llx is not readable\n",
+                     static_cast<unsigned long long>(image));
+        ctx->x[0] = ResFail;
+        return;
+    }
+    const auto png = encode_png_rgba(pixels.data(), width, height);
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char name[64];
+    std::snprintf(name, sizeof name, "%04d%02d%02d-%02d%02d%02d-%03d.png", tm.tm_year + 1900, tm.tm_mon + 1,
+                  tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, int(ms));
+    const auto dir = h.romfs.save_root() / "album";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto path = dir / name;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(png.data()), static_cast<std::streamsize>(png.size()));
+    if (png.empty() || !out.flush()) {
+        out.close();
+        std::filesystem::remove(path, ec);
+        std::fprintf(stderr, "[RED] nn::album::SaveScreenshot: could not write %s\n", path.string().c_str());
+        ctx->x[0] = ResFail;
+        return;
+    }
+    start_call_trace();
+    std::fprintf(stderr, "[PC album] screenshot saved to %s%s\n", path.string().c_str(),
+                 orientation ? " (the game asked for a rotation; saved unrotated)" : "");
+    ctx->x[0] = ResOk;
+}
+
 struct OverrideEntry {
     std::string_view name;
     GuestFn fn;
@@ -2076,9 +2140,9 @@ constexpr OverrideEntry kOverrides[] = {
     {"_ZN2nn3web11ShowWebPageEPNS0_18WebPageReturnValueERKNS0_14ShowWebPageArgE", ret_fail},
     {"_ZN2nn5album10InitializeEv", ret_void},
     {"_ZN2nn5album8FinalizeEv", ret_void},
-    {"_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionE", ret_fail},
-    {"_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionE", ret_fail},
-    {"_ZN2nn5album22SaveAndShareScreenshotEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionERKNS_7account3UidEPKc", ret_fail},
+    {"_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionE", album_save_screenshot<true>},
+    {"_ZN2nn5album14SaveScreenshotEPKvmNS0_9ImageSizeENS0_17AlbumReportOptionE", album_save_screenshot<false>},
+    {"_ZN2nn5album22SaveAndShareScreenshotEPKvmNS0_9ImageSizeENS0_16ImageOrientationENS0_17AlbumReportOptionERKNS_7account3UidEPKc", album_save_screenshot<true>},
     {"_ZN2nn5album14ShowAlbumFilesEv", ret_fail},
     {"_ZN2nn5album21SaveCurrentScreenshotENS0_17AlbumReportOptionE", ret_fail},
     {"_ZN2nn2ec24ShowShopAddOnContentListEv", ret_void},

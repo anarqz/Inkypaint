@@ -8,6 +8,8 @@
 #include "grid0.h"
 #include "grid0patches.h"
 #include "modfiles.h"
+#include "overlay_shm.h"
+#include "overlayinput.h"
 #include "preparer.h"
 #include "scarlet_migration.h"
 #include "translator.h"
@@ -100,6 +102,22 @@ int main(int argc, char** argv) {
     assert(!Grid0Patches::installed(gp));
     touch(work + "/grid0-mods/grid0plus-s3certpin_bypass/exefs/28C4287AEE36F7499DA60F3E68B54C70DA382D75.ips", "PATCHEOF");
     assert(Grid0Patches::installed(gp));
+    assert(gp.onlineSupported());
+
+    // 1b'. Another build (12.0.0) names the game's own version and is not supported online.
+    QByteArray nacp(0x4000, '\0');
+    nacp.replace(0x3060, 6, "12.0.0");
+    touch(work + "/extract/control.nacp", nacp);
+    assert(gp.displayVersion() == "12.0.0");
+    touch(work + "/extract/ExeFS/main", makeNsoHeader("6CBB16698653E1AF3C3A7602164819BB3750866B"));
+    assert(gp.version() == "12.0.0");
+    assert(!gp.onlineSupported());
+    touch(work + "/extract/control.nacp", QByteArray(0x100, '\0'));   // no display version: the build ID's start
+    assert(gp.version() == "6CBB1669");
+    QFile::remove(work + "/extract/control.nacp");
+    touch(work + "/extract/ExeFS/main", makeNsoHeader("28C4287AEE36F7499DA60F3E68B54C70DA382D75"));
+    assert(gp.version() == "11.3.0");
+    assert(gp.onlineSupported());
 
     // 1c. Verify GameSources::take() prefers newer update NSP (v2883584 > v2752512) regardless of scan order.
     const QString nspDir = tmp.filePath("nsps");
@@ -303,6 +321,44 @@ int main(int argc, char** argv) {
             assert(txt.contains("fullscreen = 1"));
             assert(!txt.contains("scarletnx_bin"));
         }
+    }
+
+    // The in-game overlay's pure pieces: GLFW keys from the game, buffer
+    // choice in the triple buffer, and the frame size for a view.
+    {
+        using namespace inky_overlay;
+        assert(OverlayInput::qtKey(65) == Qt::Key_A);
+        assert(OverlayInput::qtKey(48) == Qt::Key_0);
+        assert(OverlayInput::qtKey(32) == Qt::Key_Space);
+        assert(OverlayInput::qtKey(256) == Qt::Key_Escape);
+        assert(OverlayInput::qtKey(257) == Qt::Key_Return);
+        assert(OverlayInput::qtKey(258) == Qt::Key_Tab);
+        assert(OverlayInput::qtKey(259) == Qt::Key_Backspace);
+        assert(OverlayInput::qtKey(265) == Qt::Key_Up);
+        assert(OverlayInput::qtKey(264) == Qt::Key_Down);
+        assert(OverlayInput::qtKey(268) == Qt::Key_Home);
+        assert(OverlayInput::qtKey(290) == Qt::Key_F1);
+        assert(OverlayInput::qtKey(292) == Qt::Key_F3);
+        assert(OverlayInput::qtKey(335) == Qt::Key_Enter);
+        assert(OverlayInput::qtKey(-1) == 0 && OverlayInput::qtKey(999) == 0);
+        assert(OverlayInput::qtModifiers(0x1 | 0x2) == (Qt::ShiftModifier | Qt::ControlModifier));
+        assert(OverlayInput::qtModifiers(0x4 | 0x8) == (Qt::AltModifier | Qt::MetaModifier));
+
+        assert(OverlayInput::pickBuffer(kNoBuffer, kNoBuffer) == 0);
+        for (uint32_t p = 0; p < kBuffers; ++p)
+            for (uint32_t r : {p, (p + 1) % kBuffers, kNoBuffer}) {
+                const uint32_t b = OverlayInput::pickBuffer(p, r);
+                assert(b < kBuffers && b != p && b != r);
+            }
+
+        auto fs = OverlayInput::frameSize(1920, 1080);
+        assert(fs.width == 1920 && fs.height == 1080 && fs.scale > 1.07 && fs.scale < 1.09);
+        fs = OverlayInput::frameSize(3840, 2160); // capped to 2560x1440, same aspect
+        assert(fs.width == 2560 && fs.height == 1440);
+        fs = OverlayInput::frameSize(3440, 1440);
+        assert(fs.width <= int(kMaxWidth) && fs.height <= int(kMaxHeight) && fs.width == 2560);
+        assert(OverlayInput::frameSize(0, 720).width == 0);
+        assert(kFileSize == uint64_t(kBufferOffset) + uint64_t(kBufferStride) * kBuffers);
     }
 
     std::cout << "launcher_nxnative passed\n";

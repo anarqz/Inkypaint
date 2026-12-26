@@ -17,7 +17,7 @@ PageScroll {
 
     Hero {
         title: qsTr("Controls")
-        subtitle: qsTr("Visual keyboard & mouse remapper, native mouse camera, gamepad options, and dynamic button icons.")
+        subtitle: qsTr("Visual keyboard & mouse remapper, native mouse camera, gamepad options, stick calibration, and dynamic button icons.")
         iconName: "controls"
         ink: Theme.purple
         angle: -10
@@ -112,6 +112,18 @@ PageScroll {
                     }
                 }
             }
+        }
+    }
+
+    // 3. Joystick calibration: the sticks' recorded travel boundary, saved beside the
+    // settings file and applied by the runtime while playing.
+    HudCard {
+        Layout.fillWidth: true
+        heading: qsTr("Joystick Calibration")
+        tint: Theme.lime
+        StickCalibrationCard {
+            width: parent.width
+            compact: page.compact
         }
     }
 }

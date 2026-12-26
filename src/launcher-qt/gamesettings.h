@@ -13,10 +13,14 @@ class GameSettings : public QObject {
     Q_PROPERTY(bool exists READ exists NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
     Q_PROPERTY(int revision READ revision NOTIFY changed)
+    Q_PROPERTY(QString path READ path NOTIFY changed)
 public:
     explicit GameSettings(QObject* parent = nullptr);
     void setPath(const QString& path);
     void setGame(const QString& game) { Q_UNUSED(game) }
+    /// The settings file this object reads and writes (<workDir>/<titleId>.ini); empty
+    /// until setPath. The joystick calibration file sits beside it with a .stickcal suffix.
+    QString path() const { return path_; }
     QVariantList groups() const;
     bool exists() const;
     QString error() const { return error_; }

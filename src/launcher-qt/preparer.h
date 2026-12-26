@@ -43,6 +43,10 @@ class Preparer : public QObject {
     Q_PROPERTY(QStringList log READ log NOTIFY logChanged)
     Q_PROPERTY(bool running READ running NOTIFY changed)
     Q_PROPERTY(QString started READ started NOTIFY changed)
+    /// Files of the game package that failed the NCA's hash check, when the last
+    /// extraction stopped on them (the script's "damaged" event); empty otherwise.
+    Q_PROPERTY(int damagedCount READ damagedCount NOTIFY changed)
+    Q_PROPERTY(QStringList damagedFiles READ damagedFiles NOTIFY changed)
 public:
     explicit Preparer(QObject* parent = nullptr);
     QString phase() const { return phase_; }
@@ -54,8 +58,13 @@ public:
     bool running() const { return phase_ == "extracting" || phase_ == "recompiling"; }
     QString started() const;
     static int jobs();
+    int damagedCount() const { return damagedCount_; }
+    QStringList damagedFiles() const { return damagedFiles_; }
+    /// Test only: a stopped extraction with sample damaged files (INKYPAINT_DAMAGED_SAMPLE).
+    void useDamagedSample();
 
-    void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false, bool applyGrid0Mods = false, const QString& modsOff = {});
+    void start(const GameSources* sources, const GamePaths& paths, bool recompileOnly = false, bool applyGrid0Mods = false, const QString& modsOff = {},
+               bool allowDamaged = false);
     Q_INVOKABLE void cancel();
     Q_INVOKABLE void reset();
 
@@ -79,5 +88,7 @@ private:
     QProcess* process_ = nullptr;
     QString partial_;
     bool cancelled_ = false;
+    int damagedCount_ = 0;
+    QStringList damagedFiles_;
     GamePaths paths_;
 };

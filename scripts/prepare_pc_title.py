@@ -11,6 +11,7 @@ import argparse
 import glob
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -186,7 +187,51 @@ def build_env(toolchain_bin: Path | None) -> dict[str, str]:
     return env
 
 
-def run_step(cmd: list[str], env: dict[str, str], rep: Reporter, cwd: Path | None = None):
+# nx_extract's lines for a package whose files fail the NCA's hash check (dm/tools/nx_extract/Program.cs, Report). Only this case can be
+# continued with --allow-damaged: a truncated or malformed container, or a filesystem whose own tables fail the check, cannot be read either way.
+DAMAGED_FILE_RE = re.compile(r"^\[RED\] hash check failed: (.+)$")
+DAMAGED_STOP_RE = re.compile(r"^\[RED\] the NSP is damaged: (\d+) files fail the NCA's hash check")
+DAMAGED_LIST_CAP = 200
+DAMAGED_RECORD = "damaged-files.txt"   # in extract/: one RomFS path per line, written by an --allow-damaged extraction that had damaged files
+
+
+class PackageDamaged(RuntimeError):
+    """Files of the package fail the NCA's hash check; extracting again with --allow-damaged writes them as read."""
+    def __init__(self, count: int, files: list[str]):
+        super().__init__(f"{count} files of the game package fail the NCA's hash check (an incomplete copy or a broken download). "
+                         "Copy or download the NSP again, or run again with --allow-damaged to use them as they are.")
+        self.count, self.files = count, files
+
+
+def damaged_files(lines: list[str]) -> list[str]:
+    return [m.group(1).strip() for m in (DAMAGED_FILE_RE.match(l) for l in lines) if m]
+
+
+def run_extract(cmd: list[str], env: dict[str, str], rep: Reporter, allow_damaged: bool) -> list[str]:
+    """Runs one nx_extract extraction; returns the files it wrote as read (--allow-damaged), or raises PackageDamaged when it stopped on them."""
+    if allow_damaged:
+        cmd = [*cmd, "--allow-damaged"]
+    lines: list[str] = []
+    try:
+        run_step(cmd, env, rep, lines=lines)
+    except RuntimeError:
+        stop = next((m for m in (DAMAGED_STOP_RE.match(l) for l in lines) if m), None)
+        if stop and not allow_damaged:
+            raise PackageDamaged(int(stop.group(1)), damaged_files(lines)) from None
+        raise
+    return damaged_files(lines)
+
+
+def write_damaged_record(extract_dir: Path, files: list[str], rep: Reporter):
+    record = extract_dir / DAMAGED_RECORD
+    if files:
+        record.write_text("".join(f + "\n" for f in files), encoding="utf-8")
+        rep.log(f"[RED] {len(files)} damaged files were extracted as read (--allow-damaged); listed in {record}")
+    else:
+        record.unlink(missing_ok=True)
+
+
+def run_step(cmd: list[str], env: dict[str, str], rep: Reporter, cwd: Path | None = None, lines: list[str] | None = None):
     rep.log("+ " + " ".join(cmd))
     proc = subprocess.Popen(
         cmd,
@@ -203,6 +248,8 @@ def run_step(cmd: list[str], env: dict[str, str], rep: Reporter, cwd: Path | Non
     for raw in proc.stdout:
         line = raw.rstrip("\r\n")
         if line:
+            if lines is not None:
+                lines.append(line)
             tail.append(line)
             if len(tail) > 80:
                 tail.pop(0)
@@ -237,7 +284,7 @@ def copy_runtime_dlls(toolchain_bin: Path | None, dest_dir: Path, rep: Reporter)
         return
     copied = 0
     for pattern in RUNTIME_DLL_PATTERNS:
-        for src_str in glob.glob(str(toolchain_bin / pattern)):
+        for src_str in glob.glob(os.path.join(glob.escape(str(toolchain_bin)), pattern)):
             src = Path(src_str)
             dst = dest_dir / src.name
             if not dst.exists() or dst.stat().st_size != src.stat().st_size:
@@ -338,7 +385,8 @@ def aoc_shader_stamp(aoc_sources: list[Path]) -> str:
 
 
 def extract_dlc_packages(nx_extract: Path, keys: Path, dlc_paths: list[Path],
-                         aoc_dir: Path, env: dict[str, str], rep: Reporter) -> list[Path]:
+                         aoc_dir: Path, env: dict[str, str], rep: Reporter,
+                         allow_damaged: bool = False, damaged: list[str] | None = None) -> list[Path]:
     """Inspect DLC NSP/NSZ/XCI packages with nx_extract --contents and extract each AddOnContent
     RomFS image into <aoc_dir>/<index>.img."""
     valid_dlcs = [p.resolve() for p in dlc_paths if p and p.is_file()]
@@ -403,7 +451,9 @@ def extract_dlc_packages(nx_extract: Path, keys: Path, dlc_paths: list[Path],
             cmd.append(f"{tid:016x}")
         cmd.append("--romfs-image")
         rep.log(f"Extracting DLC #{dlc_index} ({tid:016x}) from {pkg.name} -> {out_img.name}")
-        run_step(cmd, env, rep)
+        got = run_extract(cmd, env, rep, allow_damaged)
+        if damaged is not None:
+            damaged += [f"DLC {dlc_index}: {f}" for f in got]
         extracted.append(out_img)
     return extracted
 
@@ -427,6 +477,8 @@ def main() -> int:
     parser.add_argument("--relink-only", action="store_true", help="Only refresh pc/linked/ overrides and rebuild inkypaint-aot-run.exe")
     parser.add_argument("--skip-shaders", action="store_true", help="Skip shader split and SPIR-V translation if already present")
     parser.add_argument("--skip-prewarm", action="store_true", help="Skip Vulkan pipeline prewarm boot")
+    parser.add_argument("--allow-damaged", action="store_true",
+                        help="Extract files that fail the NCA's hash check as they are (nx_extract --allow-damaged) instead of stopping; they are listed in extract/" + DAMAGED_RECORD)
     parser.add_argument("--progress", choices=("text", "json"), default="text")
     parser.add_argument("--check-toolchain", action="store_true", help="Validate bundled toolchain and exit")
     args = parser.parse_args()
@@ -478,6 +530,8 @@ def main() -> int:
         total_stages = 2 if args.relink_only else (4 if args.skip_prewarm else 5)
 
         # Stage 1: Extract or verify game files
+        damaged: list[str] = []
+        extracted_now = False
         if not args.relink_only:
             rep.stage(1, total_stages, "Game files", "Checking extracted game files", 0.05)
             if args.decrypted:
@@ -515,21 +569,25 @@ def main() -> int:
                         shutil.rmtree(exefs_dir)
                     upd_arg = str(args.update.resolve()) if args.update else "-"
                     rep.stage(1, total_stages, "Extracting game files", "Decrypting NSPs into RomFS.img and ExeFS", 0.10)
-                    run_step([
+                    damaged += run_extract([
                         str(nx_extract),
                         str(args.keys.resolve()),
                         str(args.base.resolve()),
                         upd_arg,
                         str(extract_dir),
                         "--romfs-image",
-                    ], env, rep)
+                    ], env, rep, args.allow_damaged)
+                    extracted_now = True
             if args.dlc:
                 if not args.keys or not args.keys.is_file():
                     raise RuntimeError("Provide --keys to extract --dlc package(s)")
                 if not nx_extract:
                     raise RuntimeError("nx_extract executable not found")
                 rep.stage(1, total_stages, "Extracting DLC", "Decrypting DLC add-on content RomFS image(s)", 0.22)
-                extract_dlc_packages(nx_extract, args.keys, args.dlc, aoc_dir, env, rep)
+                extract_dlc_packages(nx_extract, args.keys, args.dlc, aoc_dir, env, rep, args.allow_damaged, damaged)
+                extracted_now = True
+            if extracted_now:
+                write_damaged_record(extract_dir, damaged, rep)
             if not (exefs_dir / "main").is_file():
                 raise RuntimeError(f"Missing extracted ExeFS/main in {exefs_dir}")
             if not romfs_img.is_file():
@@ -704,6 +762,15 @@ def main() -> int:
         rep.progress(1.0, "Ready to play")
         rep.emit("done", runner=str(runner_exe), work_dir=str(work_dir))
         return 0
+    except PackageDamaged as err:
+        # For the launcher: the files, so it can ask whether to continue with --allow-damaged
+        rep.emit("damaged", count=err.count, files=err.files[:DAMAGED_LIST_CAP], listed=min(len(err.files), DAMAGED_LIST_CAP))
+        if not rep.json_mode:
+            print(f"ERROR: {err}", file=sys.stderr, flush=True)
+            print(f"Files: " + ", ".join(err.files[:10]) + (" ..." if len(err.files) > 10 else ""), file=sys.stderr, flush=True)
+        else:
+            rep.emit("error", msg=str(err))
+        return 3
     except Exception as err:
         rep.emit("error", msg=str(err))
         return 1

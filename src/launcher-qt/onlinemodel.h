@@ -57,6 +57,8 @@ public:
     QStringList busy() const { return busy_.values(); }
     Grid0Patches* patches() { return &patches_; }
     QString defaultServer() const { return Grid0::defaultServer; }
+    /// The signed-in session, for other LinkSol clients (the overlay's matchmaking).
+    Grid0Session* session() const { return session_; }
 
     bool playsOnline() const;
     Q_INVOKABLE void setPlaysOnline(bool on);

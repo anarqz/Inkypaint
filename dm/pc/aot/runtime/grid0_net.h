@@ -50,6 +50,16 @@ bool grid0_online(const HorizonBoot &horizon);
 bool grid0_host_net_enabled(const HorizonBoot &horizon);
 // Returns true if host belongs to a console Nintendo domain routed to GRID0+.
 bool grid0_is_console_hostname(std::string_view host);
+// A host in the LinkSol server's own domain: the configured server
+// (DM_GRID0_SERVER, default login.doughston.dev) or another name under its
+// parent domain, such as linksol.doughston.dev, where the game uploads plaza
+// drawings. The server's data names these hosts, so they are allowed in
+// online mode like the server itself, without a list of names.
+bool grid0_is_server_domain(std::string_view host);
+// Logs, once per host, a connection the online gate refused (DNS or TLS).
+void grid0_log_refused_host(const char *where, std::string_view host);
+// DM_PC_NET_TRACE=1: log DNS lookups, connects and TLS connection steps.
+bool grid0_net_trace();
 // Returns true when a TLS ClientHello to host on GRID0+ should omit SNI (NPLN on the public server),
 // so VPNs with domain sniffing / destination override keep routing to GRID0+.
 bool grid0_unnamed(const HorizonBoot &horizon, std::string_view host);

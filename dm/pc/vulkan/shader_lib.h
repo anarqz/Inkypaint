@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "shader_pack.h"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -156,6 +157,10 @@ public:
     VkPipelineLayout alpha_test_layout_for(const ProgramLayout &layout) const;
 
     const std::filesystem::path &shader_dir() const { return shader_dir_; }
+    // Shaders read from shaders.pack and from loose files since init, and the pack's size.
+    uint64_t served_from_pack() const { return served_pack_; }
+    uint64_t served_from_loose() const { return served_loose_; }
+    size_t pack_entries() const { return pack_.size(); }
     VkPipelineCache pipeline_cache() const { return pipeline_cache_; }
     bool pipeline_cache_loaded() const { return cache_loaded_; }
     bool extract_pipeline_cache_data(bool device_lost, std::vector<uint8_t> &out) const;
@@ -188,6 +193,9 @@ private:
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     bool cache_loaded_ = false;
     std::vector<C1Slab> c1_slabs_;
+    ShaderPack pack_;
+    uint64_t served_pack_ = 0;
+    uint64_t served_loose_ = 0;
     std::unordered_map<std::string, CompiledShader> shaders_;
     std::unordered_multimap<uint64_t, ProgramLayout> layouts_;
 };

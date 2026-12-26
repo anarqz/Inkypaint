@@ -25,7 +25,6 @@ PageScroll {
             id: colorPicker
             property string colorKey
             title: qsTr("Color")
-            options: ColorDialog.DontUseNativeDialog
             onAccepted: app.setAppearanceColor(colorKey, selectedColor)
         }
         ColumnLayout {
@@ -294,6 +293,29 @@ PageScroll {
                         Accessible.name: qsTr("Minimize while playing")
                         checked: app.hideWhilePlaying
                         onToggled: app.hideWhilePlaying = checked
+                    }
+                }
+            }
+            Item {
+                visible: tray.available
+                Layout.fillWidth: true
+                implicitHeight: trayRow.implicitHeight + 18
+                HudPlate { anchors.fill: parent; fill: Theme.night; cut: 7 }
+                RowLayout {
+                    id: trayRow
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 11; rightMargin: 11 }
+                    spacing: 16
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 0
+                        spacing: 2
+                        InkText { text: qsTr("Keep running in the tray"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        InkText { text: qsTr("Closing the window hides inkypaint in the system tray, and minimizing while playing takes it off the taskbar. Quit from the tray icon."); kind: "caption"; Layout.fillWidth: true }
+                    }
+                    InkSwitch {
+                        Accessible.name: qsTr("Keep running in the tray")
+                        checked: tray.closeToTray
+                        onToggled: tray.closeToTray = checked
                     }
                 }
             }

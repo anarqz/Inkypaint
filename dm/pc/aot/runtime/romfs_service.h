@@ -21,6 +21,8 @@ public:
 
     void set_image(std::filesystem::path path);
     void set_save_dir(std::filesystem::path path);
+    // The save root (DM_SAVE): save/, cache/, album/ and sdmc/ are in it.
+    std::filesystem::path save_root() const { return default_save_root(); }
     void set_mods(std::filesystem::path mods_dir, std::string mods_off = {});
     void set_aoc_dir(std::filesystem::path aoc_dir);
     int aoc_count() const;
@@ -33,9 +35,12 @@ private:
         std::filesystem::path root;
         bool read_only = false;
     };
+    struct HostReader;
     struct HostFile {
         std::filesystem::path path;
         uint32_t mode = 1;
+        // Read-only files keep one OS handle and read by position, outside the service lock.
+        std::shared_ptr<HostReader> reader;
         bool read_only = false;
     };
     struct OpenDir {

@@ -4,10 +4,16 @@ The PC runner targets 11.3.0 (`v2752512`) with SDK 20.5.22. On Windows it has re
 
 ## Found on this game
 
+- [The PC native mouse camera and ui2d hooks covered two builds](../../../docs/reference/services.md#the-pc-native-mouse-camera-and-ui2d-hooks-covered-two-builds): 12.0.0 has them too.
+- [PC online gate refused the LinkSol domain when the server was given as an address](../../../docs/reference/services.md#pc-online-gate-refused-the-linksol-domain-when-the-server-was-given-as-an-address).
+- [A plaza post failed on the account's cached Nintendo Account info](../../../docs/reference/services.md#a-plaza-post-failed-on-the-accounts-cached-nintendo-account-info) and [libcurl's TLS handshake failed after it had succeeded](../../../docs/reference/services.md#libcurls-tls-handshake-failed-after-it-had-succeeded): plaza drawing posts work on the PC runtime (resolved; 12.0.1, Linux).
+- [PC boot stalled by a shader translator that could not start](../../../docs/reference/shaders.md#pc-boot-stalled-by-a-shader-translator-that-could-not-start).
+- [PC Vulkan cached images outlived their memory pools](../../../docs/reference/rendering.md#pc-vulkan-cached-images-outlived-their-memory-pools) (fix awaits a long-session check).
 - [Vulkan descriptor reuse can keep a depth attachment read-only](../../../docs/reference/rendering.md#vulkan-descriptor-reuse-can-keep-a-depth-attachment-read-only).
 - [Vulkan presentation can block recording on a shared queue](../../../docs/reference/rendering.md#vulkan-presentation-can-block-recording-on-a-shared-queue).
 - [Vulkan uniform shadows can survive the submission that built them](../../../docs/reference/rendering.md#vulkan-uniform-shadows-can-survive-the-submission-that-built-them).
 - [GPU texel reads follow the texture view](../../../docs/reference/nvn-objects.md#gpu-texel-reads-follow-the-texture-view).
+- [PC boot spent in three file opens per translated shader](../../../docs/reference/shaders.md#pc-boot-spent-in-three-file-opens-per-translated-shader): 25 s to the first window from a library on an ntfs-3g drive (12.0.1, Linux).
 - [PC recompiles lifted unchanged game modules](../../../docs/reference/packing.md#pc-recompiles-lifted-unchanged-game-modules).
 - [Linux RomFS reads shared a single stream cursor](../../../docs/reference/services.md#linux-romfs-reads-shared-a-single-stream-cursor).
 - [The first linear texture refresh reuploaded the atlas](../../../docs/reference/rendering.md#the-first-linear-texture-refresh-reuploaded-the-atlas).
@@ -65,6 +71,15 @@ readback paths are the place to look: [Where to look next for the ink state](../
 lists the five places the guest can be left with stale ink bytes, the buttons to script the sequence
 (ZL `0x100`), and how to dump frames. A `guest_sourced` guard on pool flushes (only images whose
 contents came from guest memory are replaced) is in the tree but did not fix what the player sees.
+
+**A Windows RX 570 (4 GB, AMD driver 2.0.279, 0.4.0) dies loading the city after the tutorial**
+(reported 2026-12-16). The log stops at pool 1,811 of the city load, before any crash line; a Linux
+run reaches 2,800–3,400 pools by the plaza. Leads: that run created 1.5 GB of CPU no-access pools,
+which the runtime places in device-local memory, beside 1.4 GB of cached images on a 3.2 GB heap,
+while Linux runs of the same build ask for CPU-cached pools (`0x64`/`0xa4`, not `0x61`/`0xa1`); the
+player had changed graphics settings (14 quality hooks). Why the flags differ is open. The next log
+from a build with the [Windows crash reporting](../../../docs/reference/rendering.md#windows-deaths-that-left-no-crash-report)
+names the exit code; `DM_PC_NO_VRAM_POOLS=1` keeps those pools out of video memory as a test.
 
 
 On 12.0.1 at 1280×720 with a Ryzen 5 5600X and RX 5600 XT (RADV 26.2.8), the

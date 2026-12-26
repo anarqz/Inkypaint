@@ -10,6 +10,9 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -383,6 +386,44 @@ void Grid0Session::attempt(const QString& method, const QString& path, const QBy
                              return self->attempt(method, path, body, hasBody, 1, done);
                          done(r, error);
                      });
+    };
+    if (access_.isEmpty() || n == 1) {
+        signIn([send, done](const QString& error) {
+            if (!error.isEmpty()) return done({}, error);
+            send();
+        });
+    } else {
+        send();
+    }
+}
+
+void Grid0Session::webCall(const QString& method, const QUrl& url, const QJsonObject* json, Done done) {
+    const QByteArray body = json ? QJsonDocument(*json).toJson(QJsonDocument::Compact) : QByteArray();
+    webAttempt(method, url, body, json != nullptr, 0, done);
+}
+
+void Grid0Session::webAttempt(const QString& method, const QUrl& url, const QByteArray& body, bool hasBody, int n,
+                              Done done) {
+    QPointer<Grid0Session> self(this);
+    auto send = [self, method, url, body, hasBody, n, done] {
+        if (!self) return;
+        if (!self->web_) self->web_ = new QNetworkAccessManager(self);
+        QNetworkRequest req(url);
+        req.setRawHeader("Authorization", "Bearer " + self->access_.toUtf8());
+        req.setRawHeader("Accept", "application/json");
+        if (hasBody || method == "POST") req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+        req.setTransferTimeout(10000);
+        QNetworkReply* reply = self->web_->sendCustomRequest(req, method.toLatin1(), body);
+        QObject::connect(reply, &QNetworkReply::finished, self, [self, reply, method, url, body, hasBody, n, done] {
+            reply->deleteLater();
+            if (!self) return;
+            Grid0Response r;
+            r.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            r.body = reply->read(1 << 20);
+            if (r.status == 401 && n == 0) return self->webAttempt(method, url, body, hasBody, 1, done);
+            if (r.status == 0) return done(r, reply->errorString());
+            done(r, QString());
+        });
     };
     if (access_.isEmpty() || n == 1) {
         signIn([send, done](const QString& error) {

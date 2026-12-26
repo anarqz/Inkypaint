@@ -38,6 +38,7 @@
 #include <deque>
 #include <fstream>
 #include <mutex>
+#include <unordered_set>
 #include <span>
 #include <sstream>
 #include <thread>
@@ -52,6 +53,8 @@ constexpr uint32_t ResOk = 0;
 constexpr uint32_t ResFail = 0x2a8;
 constexpr char kGrid0DefaultServer[] = "login.doughston.dev";
 constexpr char kGrid0Nncs2Host[] = "145.241.167.178";
+// The public server's address before it had a name. Saved launcher settings still carry it.
+constexpr char kGrid0LegacyAddress[] = "89.168.58.206";
 
 // Horizon BSD uses Linux errno numbers for socket errors.
 enum : int32_t {
@@ -1056,8 +1059,17 @@ void sk_connect_fn(Ctx *ctx) {
             return;
         }
         const int r = ::connect(hs->fd, reinterpret_cast<const sockaddr *>(&sin), sizeof(sin));
+        if (grid0_net_trace())
+            std::fprintf(stderr, "[net] connect fd=%d %s:%u -> %d\n", fd, inet_ntoa(sin.sin_addr), ntohs(sin.sin_port),
+                         r == 0 ? 0 : int(last_host_errno(true)));
         if (r != 0) {
-            ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, last_host_errno(true)));
+            const int32_t e = last_host_errno(true);
+            if (e != SkEinprogress && e != SkEagain && e != SkEalready && e != SkEisconn) {
+                char addr_text[32];
+                std::snprintf(addr_text, sizeof addr_text, "%s:%u", inet_ntoa(sin.sin_addr), ntohs(sin.sin_port));
+                grid0_log_refused_host("connect failed (errno) to", addr_text);
+            }
+            ctx->x[0] = static_cast<uint64_t>(fail_errno(ctx, e));
             return;
         }
         ctx->x[0] = 0;
@@ -2038,6 +2050,8 @@ void sk_select_fn(Ctx *ctx) {
 int resolve_host_ipv4(const HorizonBoot &h, const std::string &host, const std::string &service,
                       int flags, int family, int socktype, int protocol, addrinfo **out_list) {
     *out_list = nullptr;
+    if (grid0_net_trace())
+        std::fprintf(stderr, "[net] getaddrinfo %s:%s online=%d\n", host.c_str(), service.c_str(), int(grid0_online(h)));
     if (!grid0_host_net_enabled(h)) return SkEaiFail;
     if (family != AF_UNSPEC && family != AF_INET) return SkEaiFamily;
     ensure_winsock();
@@ -2073,16 +2087,18 @@ int resolve_host_ipv4(const HorizonBoot &h, const std::string &host, const std::
     } else if (grid0_online(h) && !host.empty()) {
         in_addr numeric{};
         if (inet_pton(AF_INET, host.c_str(), &numeric) != 1) {
-            // Also allow explicit DM_GRID0_SERVER hostname if queried directly.
-            const char *cfg = std::getenv("DM_GRID0_SERVER");
-            std::string_view cfg_sv = (cfg && *cfg) ? cfg : kGrid0DefaultServer;
-            if (const auto colon = cfg_sv.find(':'); colon != std::string_view::npos) cfg_sv = cfg_sv.substr(0, colon);
-            if (!iequals(host, cfg_sv)) return SkEaiNoname;
+            // Also allow the LinkSol server and the other hosts of its domain
+            // (the plaza drawing upload goes to linksol.doughston.dev).
+            if (!grid0_is_server_domain(host)) {
+                grid0_log_refused_host("DNS", host);
+                return SkEaiNoname;
+            }
         }
     }
 
     const int status = ::getaddrinfo(target.empty() ? nullptr : target.c_str(),
                                      svc.empty() ? nullptr : svc.c_str(), &hint, out_list);
+    if (status != 0 && !target.empty()) grid0_log_refused_host("DNS lookup failed for", target);
     return status == 0 ? 0 : SkEaiNoname;
 }
 
@@ -2444,6 +2460,53 @@ bool grid0_is_console_hostname(std::string_view host) {
         if (has_dns_suffix(host, d)) return true;
     }
     return false;
+}
+
+bool grid0_net_trace() {
+    static const bool on = [] {
+        const char *v = std::getenv("DM_PC_NET_TRACE");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+void grid0_log_refused_host(const char *where, std::string_view host) {
+    static std::mutex mu;
+    static std::unordered_set<std::string> seen;
+    std::lock_guard lock(mu);
+    if (seen.size() >= 64 || !seen.emplace(host).second) return;
+    const std::string_view w(where);
+    if (w == "DNS" || w == "TLS")
+        std::fprintf(stderr, "[RED] PC GRID0+ %s: refused %.*s (not a Nintendo host or the LinkSol server's domain)\n",
+                     where, static_cast<int>(host.size()), host.data());
+    else
+        std::fprintf(stderr, "[RED] PC GRID0+ %s %.*s\n", where, static_cast<int>(host.size()), host.data());
+}
+
+bool grid0_is_server_domain(std::string_view host) {
+    if (host.empty()) return false;
+    if (host.back() == '.') host.remove_suffix(1);
+    const char *cfg = std::getenv("DM_GRID0_SERVER");
+    std::string_view server = (cfg && *cfg) ? cfg : kGrid0DefaultServer;
+    if (const auto colon = server.find(':'); colon != std::string_view::npos) server = server.substr(0, colon);
+    if (server.empty()) return false;
+    if (iequals(host, server)) return true;
+    in_addr numeric{};
+    const std::string server_str(server);
+    if (inet_pton(AF_INET, server_str.c_str(), &numeric) == 1) {
+        // An address has no domain, except the public server's own addresses: a launcher with
+        // an old saved setting passes 89.168.58.206, and the plaza drawing upload still goes to
+        // linksol.doughston.dev.
+        if (server != kGrid0LegacyAddress && server != kGrid0Nncs2Host) return false;
+        server = kGrid0DefaultServer;
+    }
+    // The parent domain needs at least two labels: login.doughston.dev ->
+    // doughston.dev, but example.com stays example.com (never "com").
+    const size_t dot = server.find('.');
+    if (dot == std::string_view::npos) return false;
+    const std::string_view parent = server.substr(dot + 1);
+    if (parent.find('.') == std::string_view::npos) return false;
+    return has_dns_suffix(host, parent);
 }
 
 bool grid0_unnamed(const HorizonBoot &horizon, std::string_view host) {
