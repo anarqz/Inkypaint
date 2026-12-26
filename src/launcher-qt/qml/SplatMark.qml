@@ -3,7 +3,7 @@
 import QtQuick
 
 // A splat mask tinted with an ink. InkMaskProvider (inkpaint.cpp) tints it
-// once per color; Glass and Glossy use a round one-color circle instead.
+// once per color; Glass and Glossy skin skips drawing this.
 Item {
     id: root
     property string splat: "burst" // burst, drip, streak
