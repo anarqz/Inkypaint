@@ -591,9 +591,27 @@ void VulkanNvnEngine::init_vulkan() {
 #endif
         if (!glfwInit()) throw std::runtime_error("Could not initialize GLFW");
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-        glfw_window_ = glfwCreateWindow(static_cast<int>(config_.window_width),
-                                        static_cast<int>(config_.window_height),
-                                        config_.window_title.c_str(), nullptr, nullptr);
+        // A window larger than the screen it opens on runs off its edges (a 1080p window on a
+        // Steam Deck's 1280x800 desktop), and gamescope, which shows the game's window scaled to
+        // its output, letterboxes one of another shape (Game Mode). Such a window opens at the
+        // screen's work area, maximized, so the swapchain takes the screen's own shape and the
+        // Dynamic aspect mode renders for it; a window that fits keeps the size asked for.
+        int win_w = static_cast<int>(config_.window_width);
+        int win_h = static_cast<int>(config_.window_height);
+        bool win_fit = false;
+        if (GLFWmonitor *monitor = glfwGetPrimaryMonitor()) {
+            int area_x = 0, area_y = 0, area_w = 0, area_h = 0;
+            glfwGetMonitorWorkarea(monitor, &area_x, &area_y, &area_w, &area_h);
+            if (area_w > 0 && area_h > 0 && (win_w > area_w || win_h > area_h)) {
+                std::cerr << "[PC Vulkan] window " << win_w << 'x' << win_h << " is larger than the screen's "
+                          << area_w << 'x' << area_h << " work area: opening it maximized\n";
+                win_w = area_w;
+                win_h = area_h;
+                win_fit = true;
+            }
+        }
+        glfwWindowHint(GLFW_MAXIMIZED, win_fit ? GLFW_TRUE : GLFW_FALSE);
+        glfw_window_ = glfwCreateWindow(win_w, win_h, config_.window_title.c_str(), nullptr, nullptr);
         if (!glfw_window_) {
             glfwTerminate();
             throw std::runtime_error("Could not create GLFW Vulkan window");
@@ -753,8 +771,8 @@ void VulkanNvnEngine::init_vulkan() {
             pc_aot::global_kbm_input().on_wheel(static_cast<float>(yoffset));
         });
         apply_window_icon();
-        saved_win_w_ = static_cast<int>(config_.window_width);
-        saved_win_h_ = static_cast<int>(config_.window_height);
+        saved_win_w_ = win_w;
+        saved_win_h_ = win_h;
         glfwGetWindowPos(glfw_window_, &saved_win_x_, &saved_win_y_);
         if (config_.fullscreen) toggle_fullscreen();
         uint32_t count = 0;

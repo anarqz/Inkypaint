@@ -481,6 +481,22 @@ inline float active_render_aspect(const pc_aot::HorizonBoot &horizon) {
     return horizon.render_aspect.load(std::memory_order_relaxed);
 }
 
+// How a 16:9 projection's horizontal (x, row 0) and vertical (y, row 1) coefficients change for
+// the live frame. A wider frame keeps the vertical field of view and sees more at the sides
+// (Hor+); a narrower one (a Steam Deck's 16:10, 4:3) keeps the horizontal field and sees more
+// above and below (Vert+), where scaling x as for a wider frame cut the sides off.
+struct AspectScale {
+    float x = 1.0f, y = 1.0f;
+    bool identity() const { return x == 1.0f && y == 1.0f; }
+};
+inline AspectScale aspect_scale(float game, float live) {
+    if (!(game > 0.0f) || !(live > 0.0f) || std::fabs(live - game) / game <= 0.005f) return {};
+    if (live > game) return {game / live, 1.0f};
+    return {1.0f, live / game};
+}
+inline bool coefficient_off(float cur, float want) { return std::fabs(cur - want) > std::fabs(want) * 0.005f; }
+inline bool coefficient_near(float cur, float want) { return std::fabs(cur - want) <= std::fabs(want) * 0.02f; }
+
 bool prepare_aspect_heap(const pc_aot::HorizonBoot &horizon) {
     if (horizon.backing_render_w <= 1920u) return false;
     std::call_once(g_sead_hooks.heap_budget_once, [&] {
@@ -572,9 +588,10 @@ void hook_persp_get_offset(Ctx *c) {
     const float a = ld<float>(self + 0xb0);
     if (!is_16x9_aspect(a) || std::fabs(fovy_tan) <= 1e-6f) return;
     const float target = horizon.aspect_mode.load(std::memory_order_relaxed) == 1u ? active_render_aspect(horizon) : a;
-    const float want_m0 = 1.0f / (fovy_tan * target);
-    const float cur_m0 = ld<float>(self + 0x0c);
-    if (std::fabs(cur_m0 - want_m0) > std::fabs(want_m0) * 0.005f)
+    const auto s = aspect_scale(a, target);
+    // The cached matrix (row major, from self + 0x0c) against the one the live frame wants.
+    if (coefficient_off(ld<float>(self + 0x0c), s.x / (fovy_tan * a)) ||
+        coefficient_off(ld<float>(self + 0x20), s.y / fovy_tan))
         st<uint8_t>(self + 8, 1);
 }
 
@@ -586,9 +603,9 @@ void hook_persp_update_mtx(Ctx *c) {
     if (horizon.aspect_mode.load(std::memory_order_relaxed) != 1u) return;
     const float a = ld<float>(self + 0xb0);
     if (!is_16x9_aspect(a)) return;
-    const float live = active_render_aspect(horizon);
-    if (std::fabs(live - a) / a > 0.005f)
-        st<float>(mtx + 0x00, ld<float>(mtx + 0x00) * (a / live));
+    const auto s = aspect_scale(a, active_render_aspect(horizon));
+    if (s.x != 1.0f) st<float>(mtx + 0x00, ld<float>(mtx + 0x00) * s.x);
+    if (s.y != 1.0f) st<float>(mtx + 0x14, ld<float>(mtx + 0x14) * s.y);
 }
 
 void hook_persp_screen_to_cam(Ctx *c) {
@@ -599,9 +616,9 @@ void hook_persp_screen_to_cam(Ctx *c) {
     if (horizon.aspect_mode.load(std::memory_order_relaxed) != 1u) return;
     const float a = ld<float>(self + 0xb0);
     if (!is_16x9_aspect(a)) return;
-    const float live = active_render_aspect(horizon);
-    if (std::fabs(live - a) / a > 0.005f)
-        st<float>(dst + 0x00, ld<float>(dst + 0x00) * (live / a));
+    const auto s = aspect_scale(a, active_render_aspect(horizon));
+    if (s.x != 1.0f) st<float>(dst + 0x00, ld<float>(dst + 0x00) / s.x);
+    if (s.y != 1.0f) st<float>(dst + 0x04, ld<float>(dst + 0x04) / s.y);
 }
 
 void hook_frustum_get_offset(Ctx *c) {
@@ -616,9 +633,9 @@ void hook_frustum_get_offset(Ctx *c) {
     const float ar = w / h;
     if (!is_16x9_aspect(ar)) return;
     const float target = horizon.aspect_mode.load(std::memory_order_relaxed) == 1u ? active_render_aspect(horizon) : ar;
-    const float want_m0 = (2.0f * near_z / (right - left)) * (ar / target);
-    const float cur_m0 = ld<float>(self + 0x0c);
-    if (std::fabs(cur_m0 - want_m0) > std::fabs(want_m0) * 0.005f)
+    const auto s = aspect_scale(ar, target);
+    if (coefficient_off(ld<float>(self + 0x0c), (2.0f * near_z / (right - left)) * s.x) ||
+        coefficient_off(ld<float>(self + 0x20), (2.0f * near_z / (top - bottom)) * s.y))
         st<uint8_t>(self + 8, 1);
 }
 
@@ -634,30 +651,30 @@ void hook_frustum_update_mtx(Ctx *c) {
     if (h <= 1e-6f) return;
     const float ar = w / h;
     if (!is_16x9_aspect(ar)) return;
-    const float live = active_render_aspect(horizon);
-    if (std::fabs(live - ar) / ar > 0.005f)
-        st<float>(mtx + 0x00, ld<float>(mtx + 0x00) * (ar / live));
+    const auto s = aspect_scale(ar, active_render_aspect(horizon));
+    if (s.x != 1.0f) st<float>(mtx + 0x00, ld<float>(mtx + 0x00) * s.x);
+    if (s.y != 1.0f) st<float>(mtx + 0x14, ld<float>(mtx + 0x14) * s.y);
 }
 
 void hook_proj_update_dev_mtx(Ctx *c) {
     const auto &horizon = *static_cast<pc_aot::HorizonBoot *>(c->rt);
     const uint64_t dst = c->x[1];
     const auto orientation = uint32_t(c->x[3]);
-    float scale = 1.0f;
+    AspectScale scale{};
     if (horizon.aspect_mode.load(std::memory_order_relaxed) == 1u) {
         const uint64_t self = c->x[0];
         const uint64_t src = c->x[2];
         const uint64_t vt = ld<uint64_t>(self);
         const float live = active_render_aspect(horizon);
+        // Only a source the projection hooks have not already scaled (its coefficients still the
+        // game's 16:9 ones) is scaled here.
         if (vt == g_sead_hooks.vtbl_persp) {
             const float fovy_tan = ld<float>(self + 0xac);
             const float a = ld<float>(self + 0xb0);
-            if (is_16x9_aspect(a) && std::fabs(fovy_tan) > 1e-6f && std::fabs(live - a) / a > 0.005f) {
-                const float orig_m0 = 1.0f / (fovy_tan * a);
-                const float cur_m0 = ld<float>(src + 0x00);
-                if (std::fabs(cur_m0 - orig_m0) <= std::fabs(orig_m0) * 0.02f)
-                    scale = a / live;
-            }
+            if (is_16x9_aspect(a) && std::fabs(fovy_tan) > 1e-6f &&
+                coefficient_near(ld<float>(src + 0x00), 1.0f / (fovy_tan * a)) &&
+                coefficient_near(ld<float>(src + 0x14), 1.0f / fovy_tan))
+                scale = aspect_scale(a, live);
         } else if (vt == g_sead_hooks.vtbl_frustum) {
             const float near_z = ld<float>(self + 0x98);
             const float top = ld<float>(self + 0xa0), bottom = ld<float>(self + 0xa4);
@@ -665,21 +682,22 @@ void hook_proj_update_dev_mtx(Ctx *c) {
             const float h = std::fabs(top - bottom), w = std::fabs(right - left);
             if (h > 1e-6f && w > 1e-6f) {
                 const float ar = w / h;
-                if (is_16x9_aspect(ar) && std::fabs(live - ar) / ar > 0.005f) {
-                    const float orig_m0 = 2.0f * near_z / (right - left);
-                    const float cur_m0 = ld<float>(src + 0x00);
-                    if (std::fabs(cur_m0 - orig_m0) <= std::fabs(orig_m0) * 0.02f)
-                        scale = ar / live;
-                }
+                if (is_16x9_aspect(ar) &&
+                    coefficient_near(ld<float>(src + 0x00), 2.0f * near_z / (right - left)) &&
+                    coefficient_near(ld<float>(src + 0x14), 2.0f * near_z / (top - bottom)))
+                    scale = aspect_scale(ar, live);
             }
         }
     }
     call_original(c, g_sead_hooks.proj_update_dev_mtx);
-    if (scale != 1.0f) {
-        // Quarter turns move the horizontal coefficient to row 1. Leave the
-        // shared source projection intact for later passes.
-        const uint64_t coefficient = dst + ((orientation == 1 || orientation == 2) ? 0x10 : 0);
-        st<float>(coefficient, ld<float>(coefficient) * scale);
+    if (!scale.identity()) {
+        // Quarter turns swap the rows: the horizontal coefficient moves to row 1 and the vertical
+        // one to row 0. Leave the shared source projection intact for later passes.
+        const bool quarter = orientation == 1 || orientation == 2;
+        const uint64_t cx = dst + (quarter ? 0x10 : 0x00);
+        const uint64_t cy = dst + (quarter ? 0x04 : 0x14);
+        if (scale.x != 1.0f) st<float>(cx, ld<float>(cx) * scale.x);
+        if (scale.y != 1.0f) st<float>(cy, ld<float>(cy) * scale.y);
     }
 }
 
