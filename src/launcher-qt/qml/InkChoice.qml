@@ -45,7 +45,7 @@ ComboBox {
     background: HudPlate {
         implicitHeight: 38
         cut: 7
-        fill: control.hovered ? "#40334c" : Theme.panelRaised
+        fill: control.hovered ? (Theme.glossy ? Qt.lighter(Theme.panelRaised, 1.13) : Theme.surfaceHover) : Theme.panelRaised
         edge: control.activeFocus ? Theme.lime : Theme.rim
     }
     popup: Popup {
@@ -79,7 +79,7 @@ ComboBox {
         }
         background: HudPlate {
             cut: 6
-            fill: highlighted ? "#522743" : "transparent"
+            fill: highlighted ? Theme.choiceSelected : "transparent"
             edge: "transparent"
         }
     }

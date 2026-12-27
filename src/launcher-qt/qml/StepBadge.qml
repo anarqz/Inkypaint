@@ -16,7 +16,7 @@ HudPlate {
         anchors.centerIn: parent
         text: badge.done ? "✓" : badge.number
         color: badge.done ? Theme.night : Theme.text
-        font.family: badge.done ? Theme.family : Theme.displayFamily
+        font.family: badge.done ? Theme.family : Theme.titleFamily
         font.pixelSize: 16
         font.weight: Font.Bold
     }

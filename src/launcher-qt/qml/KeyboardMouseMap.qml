@@ -328,7 +328,7 @@ Item {
             Layout.fillWidth: true
             implicitHeight: diagramGrid.implicitHeight + 24
             radius: 12
-            color: "#14111e"
+            color: Theme.inset
             border.color: Theme.rim
             border.width: 1
 
@@ -347,8 +347,8 @@ Item {
                     Layout.minimumWidth: root.compact ? 0 : 480
                     implicitHeight: kbCol.implicitHeight + 20
                     radius: 10
-                    color: "#0d0b14"
-                    border.color: "#322a40"
+                    color: Theme.insetDeep
+                    border.color: Theme.insetBorder
                     border.width: 1
                     clip: true
 
@@ -390,15 +390,15 @@ Item {
                                             visible: !keySlot.isSpacer
                                             anchors.fill: parent
                                             radius: 6
-                                            color: keySlot.isDisabled ? "#14111d"
+                                            color: keySlot.isDisabled ? Theme.keyDisabled
                                                  : keySlot.highlighted ? Qt.rgba(keySlot.accentColor.r, keySlot.accentColor.g, keySlot.accentColor.b, 0.36)
-                                                 : keyMouse.containsMouse ? "#2c253c"
+                                                 : keyMouse.containsMouse ? Theme.keyHover
                                                  : keySlot.hasBind ? Qt.rgba(keySlot.accentColor.r, keySlot.accentColor.g, keySlot.accentColor.b, 0.16)
-                                                 : "#1b1727"
+                                                 : Theme.keyFace
                                             border.color: keySlot.highlighted ? Theme.lime
                                                         : keyMouse.containsMouse ? Theme.text
                                                         : keySlot.hasBind ? keySlot.accentColor
-                                                        : "#342c44"
+                                                        : Theme.keyEdge
                                             border.width: (keySlot.highlighted || keySlot.hasBind) ? 1.5 : 1
 
                                             // Subtle top keycap shine & bottom tactile bevel
@@ -483,8 +483,8 @@ Item {
                     Layout.maximumWidth: root.compact ? 10000 : 214
                     implicitHeight: 280
                     radius: 10
-                    color: "#0d0b14"
-                    border.color: "#322a40"
+                    color: Theme.insetDeep
+                    border.color: Theme.insetBorder
                     border.width: 1
 
                     component MouseZone: Rectangle {
@@ -497,13 +497,13 @@ Item {
                         readonly property color accentColor: hasBind ? root.colorForKey(boundControls[0].colorKey) : Theme.rim
 
                         color: highlighted ? Qt.rgba(accentColor.r, accentColor.g, accentColor.b, 0.40)
-                             : mzArea.containsMouse ? "#302840"
+                             : mzArea.containsMouse ? Theme.zoneHover
                              : hasBind ? Qt.rgba(accentColor.r, accentColor.g, accentColor.b, 0.20)
-                             : "#1d182a"
+                             : Theme.zone
                         border.color: highlighted ? Theme.lime
                                     : mzArea.containsMouse ? Theme.text
                                     : hasBind ? accentColor
-                                    : "#3e3552"
+                                    : Theme.zoneEdge
                         border.width: (highlighted || hasBind) ? 1.5 : 1
 
                         Column {
@@ -567,8 +567,8 @@ Item {
                             x: 24; y: 6
                             width: 152; height: 240
                             radius: 68
-                            color: "#171323"
-                            border.color: "#433858"
+                            color: Theme.device
+                            border.color: Theme.deviceEdge
                             border.width: 2
 
                             // Left Click (Mouse Left)
@@ -594,8 +594,8 @@ Item {
                                 x: 64; y: 12
                                 width: 24; height: 92
                                 radius: 10
-                                color: "#0f0c17"
-                                border.color: "#3b324e"
+                                color: Theme.deviceWell
+                                border.color: Theme.deviceWellEdge
                                 border.width: 1
 
                                 MouseZone {

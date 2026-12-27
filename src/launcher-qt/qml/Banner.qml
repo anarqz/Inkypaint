@@ -7,7 +7,7 @@ HudPlate {
     id: root
     property string text
     property string glyph: "⚠"
-    property color tint: Theme.orange
+    property color tint: Theme.warning
     property bool dismissable: false
     signal dismissed()
     cut: 10

@@ -30,7 +30,33 @@ PageScroll {
         ColumnLayout {
             width: parent.width
             spacing: 8
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    spacing: 2
+                    InkText { text: qsTr("Skin"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                }
+                InkButton {
+                    text: qsTr("Ink")
+                    prominent: app.skin === "ink"
+                    onClicked: app.skin = "ink"
+                }
+                InkButton {
+                    text: qsTr("Modern")
+                    prominent: app.skin === "glass"
+                    onClicked: app.skin = "glass"
+                }
+                InkButton {
+                    text: qsTr("Glossy")
+                    prominent: app.skin === "glossy"
+                    onClicked: app.skin = "glossy"
+                }
+            }
             GridLayout {
+                visible: Theme.ink
                 Layout.fillWidth: true
                 columns: page.compact ? 1 : 2
                 columnSpacing: 16
@@ -67,7 +93,7 @@ PageScroll {
                     }
                 }
             }
-            InkButton { text: qsTr("Reset colors"); onClicked: app.resetAppearance() }
+            InkButton { visible: Theme.ink; text: qsTr("Reset colors"); onClicked: app.resetAppearance() }
         }
     }
 
@@ -197,92 +223,122 @@ PageScroll {
         tint: Theme.orange
         ColumnLayout {
             width: parent.width
-            spacing: 16
-            RowLayout {
+            spacing: 6
+            Item {
                 Layout.fillWidth: true
-                spacing: 16
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 0
-                    spacing: 2
-                    InkText { text: qsTr("Different language for the launcher"); font.weight: Font.DemiBold; Layout.fillWidth: true }
-                    InkText { text: qsTr("By default, the launcher follows the game's Language setting. Turn this on to pick a separate language for the launcher."); kind: "caption"; Layout.fillWidth: true }
-                }
-                InkSwitch {
-                    Accessible.name: qsTr("Different language for the launcher")
-                    checked: app.customLanguages
-                    onToggled: app.customLanguages = checked
-                }
-            }
-            RowLayout {
-                visible: app.customLanguages || !app.prepared
-                Layout.fillWidth: true
-                spacing: 16
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 0
-                    spacing: 2
-                    InkText { text: qsTr("Launcher language"); font.weight: Font.DemiBold; Layout.fillWidth: true }
-                    InkText { text: qsTr("Applies immediately across the launcher."); kind: "caption"; Layout.fillWidth: true }
-                }
-                InkChoice {
-                    Accessible.name: qsTr("Launcher language")
-                    Layout.preferredWidth: 238
-                    options: app.launcherLanguages
-                    current: app.customLanguages ? app.launcherLanguage : app.language
-                    onPicked: (value) => {
-                        if (!app.customLanguages) app.customLanguages = true
-                        app.launcherLanguage = value
+                implicitHeight: languageRow.implicitHeight + 18
+                HudPlate { anchors.fill: parent; fill: Theme.night; cut: 7 }
+                RowLayout {
+                    id: languageRow
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 11; rightMargin: 11 }
+                    spacing: 16
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 0
+                        spacing: 2
+                        InkText { text: qsTr("Different language for the launcher"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        InkText { text: qsTr("By default, the launcher follows the game's Language setting. Turn this on to pick a separate language for the launcher."); kind: "caption"; Layout.fillWidth: true }
+                    }
+                    InkSwitch {
+                        Accessible.name: qsTr("Different language for the launcher")
+                        checked: app.customLanguages
+                        onToggled: app.customLanguages = checked
                     }
                 }
             }
-            RowLayout {
+            Item {
+                visible: app.customLanguages || !app.prepared
                 Layout.fillWidth: true
-                spacing: 16
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 0
-                    spacing: 2
-                    InkText { text: qsTr("Minimize while playing"); font.weight: Font.DemiBold; Layout.fillWidth: true }
-                    InkText { text: qsTr("Minimizes the launcher window after the game opens and restores it when you exit."); kind: "caption"; Layout.fillWidth: true }
-                }
-                InkSwitch {
-                    Accessible.name: qsTr("Minimize while playing")
-                    checked: app.hideWhilePlaying
-                    onToggled: app.hideWhilePlaying = checked
+                implicitHeight: launcherLanguageRow.implicitHeight + 18
+                HudPlate { anchors.fill: parent; fill: Theme.night; cut: 7 }
+                RowLayout {
+                    id: launcherLanguageRow
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 11; rightMargin: 11 }
+                    spacing: 16
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 0
+                        spacing: 2
+                        InkText { text: qsTr("Launcher language"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        InkText { text: qsTr("Applies immediately across the launcher."); kind: "caption"; Layout.fillWidth: true }
+                    }
+                    InkChoice {
+                        Accessible.name: qsTr("Launcher language")
+                        Layout.preferredWidth: 238
+                        options: app.launcherLanguages
+                        current: app.customLanguages ? app.launcherLanguage : app.language
+                        onPicked: (value) => {
+                            if (!app.customLanguages) app.customLanguages = true
+                            app.launcherLanguage = value
+                        }
+                    }
                 }
             }
-            RowLayout {
+            Item {
+                Layout.fillWidth: true
+                implicitHeight: minimizeRow.implicitHeight + 18
+                HudPlate { anchors.fill: parent; fill: Theme.night; cut: 7 }
+                RowLayout {
+                    id: minimizeRow
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 11; rightMargin: 11 }
+                    spacing: 16
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 0
+                        spacing: 2
+                        InkText { text: qsTr("Minimize while playing"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        InkText { text: qsTr("Minimizes the launcher window after the game opens and restores it when you exit."); kind: "caption"; Layout.fillWidth: true }
+                    }
+                    InkSwitch {
+                        Accessible.name: qsTr("Minimize while playing")
+                        checked: app.hideWhilePlaying
+                        onToggled: app.hideWhilePlaying = checked
+                    }
+                }
+            }
+            Item {
                 visible: tray.available
                 Layout.fillWidth: true
-                spacing: 16
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 0
-                    spacing: 2
-                    InkText { text: qsTr("Keep running in the tray"); font.weight: Font.DemiBold; Layout.fillWidth: true }
-                    InkText { text: qsTr("Closing the window hides inkypaint in the system tray, and minimizing while playing takes it off the taskbar. Quit from the tray icon."); kind: "caption"; Layout.fillWidth: true }
-                }
-                InkSwitch {
-                    Accessible.name: qsTr("Keep running in the tray")
-                    checked: tray.closeToTray
-                    onToggled: tray.closeToTray = checked
+                implicitHeight: trayRow.implicitHeight + 18
+                HudPlate { anchors.fill: parent; fill: Theme.night; cut: 7 }
+                RowLayout {
+                    id: trayRow
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 11; rightMargin: 11 }
+                    spacing: 16
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 0
+                        spacing: 2
+                        InkText { text: qsTr("Keep running in the tray"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        InkText { text: qsTr("Closing the window hides inkypaint in the system tray, and minimizing while playing takes it off the taskbar. Quit from the tray icon."); kind: "caption"; Layout.fillWidth: true }
+                    }
+                    InkSwitch {
+                        Accessible.name: qsTr("Keep running in the tray")
+                        checked: tray.closeToTray
+                        onToggled: tray.closeToTray = checked
+                    }
                 }
             }
-            RowLayout {
+            Item {
                 Layout.fillWidth: true
-                spacing: 16
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 0
-                    spacing: 2
-                    InkText { text: qsTr("Discord rich presence"); font.weight: Font.DemiBold; Layout.fillWidth: true }
-                    InkText { text: qsTr("Shows your friends on Discord what you are playing."); kind: "caption"; Layout.fillWidth: true }
-                }
-                InkSwitch {
-                    Accessible.name: qsTr("Discord rich presence")
-                    checked: app.discordPresence
-                    onToggled: app.discordPresence = checked
+                implicitHeight: discordRow.implicitHeight + 18
+                HudPlate { anchors.fill: parent; fill: Theme.night; cut: 7 }
+                RowLayout {
+                    id: discordRow
+                    anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 11; rightMargin: 11 }
+                    spacing: 16
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredWidth: 0
+                        spacing: 2
+                        InkText { text: qsTr("Discord rich presence"); font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        InkText { text: qsTr("Shows your friends on Discord what you are playing."); kind: "caption"; Layout.fillWidth: true }
+                    }
+                    InkSwitch {
+                        Accessible.name: qsTr("Discord rich presence")
+                        checked: app.discordPresence
+                        onToggled: app.discordPresence = checked
+                    }
                 }
             }
         }

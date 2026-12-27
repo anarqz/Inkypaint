@@ -14,7 +14,7 @@ AbstractButton {
         implicitWidth: 46
         implicitHeight: 26
         radius: 13
-        color: control.checked ? Theme.lime : Qt.rgba(1, 1, 1, 0.16)
+        color: control.checked ? Theme.lime : Theme.track
         border.color: control.activeFocus ? Theme.lime : Theme.glassBorder
         border.width: control.activeFocus ? 3 : 1
         Rectangle {
@@ -23,7 +23,7 @@ AbstractButton {
             width: 20
             height: 20
             radius: 10
-            color: control.checked ? "#16112b" : "#ddd"
+            color: control.checked ? Theme.switchKnobOn : Theme.switchKnob
             Behavior on x { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
         }
     }

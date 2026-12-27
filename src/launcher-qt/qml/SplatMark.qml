@@ -3,7 +3,7 @@
 import QtQuick
 
 // A splat mask tinted with an ink. InkMaskProvider (inkpaint.cpp) tints it
-// once per color; resizing and rotating only scale the image.
+// once per color; Glass and Glossy skin skips drawing this.
 Item {
     id: root
     property string splat: "burst" // burst, drip, streak
@@ -13,8 +13,16 @@ Item {
     width: size
     height: size
     rotation: angle
+
+    Rectangle {
+        anchors.fill: parent
+        radius: width / 2
+        color: root.color
+        visible: Theme.roundIcons
+    }
     Image {
         anchors.fill: parent
+        visible: Theme.ink
         source: "image://inkmask/" + root.splat + "/" + root.color.toString().slice(1)
         fillMode: Image.PreserveAspectFit
         smooth: true

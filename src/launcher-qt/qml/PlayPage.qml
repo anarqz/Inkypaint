@@ -82,8 +82,8 @@ Item {
 
                 HudPlate {
                     anchors.fill: parent
-                    fill: "#251e2e"
-                    edge: "#654354"
+                    fill: Theme.hero
+                    edge: Theme.glossy ? "transparent" : Theme.heroEdge
                     cut: 22
                 }
 
@@ -92,6 +92,7 @@ Item {
                     anchors.margins: 12
                     clip: true
                     SplatMark {
+                        visible: Theme.ink
                         anchors.right: parent.right
                         anchors.top: parent.top
                         anchors.rightMargin: -50
@@ -102,6 +103,7 @@ Item {
                         angle: 18
                     }
                     SplatMark {
+                        visible: Theme.ink
                         anchors.left: parent.left
                         anchors.bottom: parent.bottom
                         anchors.leftMargin: -38
@@ -154,18 +156,14 @@ Item {
                             prominent: true
                             text: app.prepared ? qsTr("Play") : qsTr("Set Up %1").arg(app.gameName)
                             iconName: app.prepared ? "play" : "files"
-                            font.family: Theme.displayFamily
+                            font.family: Theme.titleFamily
                             font.pixelSize: app.prepared ? 28 : 20
                             leftPadding: 19
                             rightPadding: 12
+                            cornerCut: 16
+                            edgeLighten: 1.35
                             scale: down ? 0.98 : 1
                             Behavior on scale { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
-                            background: HudPlate {
-                                cut: 16
-                                edge: launchButton.activeFocus ? Theme.lime : Qt.lighter(launchButton.tint, 1.35)
-                                fill: launchButton.actionFill
-                                Behavior on fill { ColorAnimation { duration: 130; easing.type: Easing.OutCubic } }
-                            }
                             onClicked: {
                                 if (app.prepared) app.play()
                                 else app.pane = "files"
@@ -185,18 +183,13 @@ Item {
                             Layout.preferredHeight: 59
                             Layout.preferredWidth: dashboard.columns === 1 && dashboard.width < 445 ? 57 : implicitWidth
                             large: true
-                            onInk: true
                             text: dashboard.columns === 1 && dashboard.width < 445 ? "" : qsTr("Settings")
                             iconName: "settings"
                             Accessible.name: qsTr("Settings")
                             leftPadding: 16
                             rightPadding: 16
-                            background: HudPlate {
-                                cut: 12
-                                edge: settingsButton.activeFocus ? Theme.lime : Theme.rim
-                                fill: settingsButton.hovered ? "#51405d" : Theme.panelRaised
-                                Behavior on fill { ColorAnimation { duration: 130 } }
-                            }
+                            cornerCut: 12
+                            raised: true
                             onClicked: app.pane = "settings"
                         }
                     }
@@ -210,7 +203,7 @@ Item {
                 Layout.preferredWidth: 248
                 implicitHeight: statusContent.implicitHeight + 30
 
-                HudPlate { anchors.fill: parent; fill: "#211b29"; cut: 17 }
+                HudPlate { anchors.fill: parent; fill: Theme.card; cut: 17; edge: Theme.glossy ? "transparent" : Theme.rim }
 
                 ColumnLayout {
                     id: statusContent
@@ -224,7 +217,7 @@ Item {
                             width: 8
                             height: 8
                             radius: width / 2
-                            color: app.prepared ? Theme.lime : Theme.orange
+                            color: app.prepared ? Theme.lime : Theme.warning
                         }
                         InkText {
                             text: app.statusLine
@@ -247,7 +240,7 @@ Item {
                             Layout.fillWidth: true
                             implicitHeight: statLine.implicitHeight + 16
 
-                            HudPlate { anchors.fill: parent; cut: 7; fill: "#15121d"; edge: "#43364f" }
+                            HudPlate { anchors.fill: parent; cut: 7; fill: Theme.statRow; edge: Theme.statRowEdge }
                             RowLayout {
                                 id: statLine
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 11; rightMargin: 11 }
@@ -271,14 +264,14 @@ Item {
             visible: app.saveNote.length > 0
             text: app.saveNote
             kind: "caption"
-            color: Theme.orange
+            color: Theme.warning
             Layout.fillWidth: true
         }
 
         Item {
             Layout.fillWidth: true
             implicitHeight: utilityContent.implicitHeight + 24
-            HudPlate { anchors.fill: parent; fill: "#201a28"; cut: 15 }
+            HudPlate { anchors.fill: parent; fill: Theme.cardMuted; cut: 15; edge: Theme.glossy ? "transparent" : Theme.rim }
 
             ColumnLayout {
                 id: utilityContent

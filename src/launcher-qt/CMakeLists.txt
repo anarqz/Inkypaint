@@ -80,7 +80,7 @@ qt_add_qml_module(inkypaint
         qml/StickCalibrationCard.qml
         qml/InkText.qml qml/InkSwitch.qml qml/InkField.qml qml/InkChoice.qml qml/InkSlider.qml
         qml/StepBadge.qml qml/Banner.qml qml/Avatar.qml qml/InkBackdrop.qml qml/FileRow.qml
-        qml/PlayerRow.qml qml/SignInCard.qml qml/PixelIcon.qml qml/HudPlate.qml
+        qml/PlayerRow.qml qml/SignInCard.qml qml/PixelIcon.qml qml/HudPlate.qml qml/GlossyButtonBg.qml
         qml/OverlayPanel.qml)
 
 set(dist "${CMAKE_CURRENT_SOURCE_DIR}/../../dist/launcher")

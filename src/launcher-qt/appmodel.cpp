@@ -14,6 +14,10 @@ static const QVariantMap defaultAppearance{
     {"highlight", QColor("#ff963e")}, {"background", QColor("#110f18")},
 };
 
+static bool knownSkin(const QString& skin) {
+    return skin == QLatin1String("ink") || skin == QLatin1String("glass") || skin == QLatin1String("glossy");
+}
+
 AppModel::AppModel(QObject* parent) : QObject(parent), mods_(&paths_, &settings_, this) {
     QSettings s;
     appearanceColors_ = defaultAppearance;
@@ -22,6 +26,8 @@ AppModel::AppModel(QObject* parent) : QObject(parent), mods_(&paths_, &settings_
         const QColor color(s.value(it.key()).toString());
         if (color.isValid() && color.alpha() == 255) it.value() = color;
     }
+    const QString skin = s.value("skin").toString();
+    if (knownSkin(skin)) skin_ = skin;
     s.endGroup();
     paths_.data = s.value("dataFolder").toString();
     if (paths_.data.isEmpty()) {
@@ -150,9 +156,19 @@ void AppModel::setAppearanceColor(const QString& name, QColor color) {
     emit appearanceChanged();
 }
 
+void AppModel::setSkin(const QString& skin) {
+    if (!knownSkin(skin) || skin_ == skin) return;
+    skin_ = skin;
+    QSettings().setValue("Appearance/skin", skin);
+    emit appearanceChanged();
+}
+
 void AppModel::resetAppearance() {
-    QSettings().remove("Appearance");
-    appearanceColors_ = defaultAppearance;
+    QSettings s;
+    for (auto it = defaultAppearance.begin(); it != defaultAppearance.end(); ++it) {
+        appearanceColors_[it.key()] = it.value();
+        s.remove("Appearance/" + it.key());
+    }
     emit appearanceChanged();
 }
 
