@@ -7,6 +7,7 @@
 #include "grid0_net.h"
 #include "game_status.h"
 #include "kbm_input.h"
+#include "plugin_host.h"
 #include "startup.h"
 #include "nvn_boot.h"
 #include "ui_icons.h"
@@ -1665,6 +1666,14 @@ int main(int argc, char **argv) {
             if (argc == 4) {
                 horizon.read_profile(argv[3], main_module ? main_module->id : "");
             }
+            if (const auto *mods_dir = std::getenv("DM_MODS_DIR"); mods_dir && *mods_dir) {
+                const auto *mods_off = std::getenv("DM_MODS_OFF");
+                pc_aot::plugins::load({arena, runtime, mods_dir, mods_off ? mods_off : "",
+                                       pc_aot::splatoon3_version(main_module ? main_module->id : ""),
+                                       horizon.program_id ? horizon.program_id : 0x0100C2500FC20000ull});
+                for (const auto &module : compiled_modules)
+                    pc_aot::plugins::add_module(module.name, module.base, g_module_sizes[module.name]);
+            }
             pc_aot::global_kbm_input().configure_from_env();
             {
                 std::filesystem::path work_dir;
@@ -1774,6 +1783,7 @@ int main(int argc, char **argv) {
             struct ShutdownGuard {
                 pc_aot::HorizonBoot &horizon;
                 ~ShutdownGuard() {
+                    pc_aot::plugins::on_exit();
                     horizon.threads.stop();
                     horizon.gpu_backend = nullptr;
                 }
@@ -1801,6 +1811,7 @@ int main(int argc, char **argv) {
                     if (step.name == "_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE")
                         horizon.audio.orig_exec_public = addr;
                     horizon.services.register_import(step.name, addr);
+                    pc_aot::plugins::add_import(step.name, addr);
                 }
             }
             std::unordered_set<uint64_t> registered_override_addrs;
@@ -1864,8 +1875,10 @@ int main(int argc, char **argv) {
                 if (const auto fs = pc_aot::RomFsService::override_for(step.name)) service = fs;
                 if (const auto pl = pc_aot::SharedFontService::override_for(step.name)) service = pl;
                 if (const auto audio = pc_aot::AudioService::override_for(step.name)) service = audio;
-                runtime.register_override(addr, service);
+                runtime.register_override(addr, pc_aot::plugins::install(step.name, addr, service));
             }
+            pc_aot::plugins::game_loaded();
+            pc_aot::plugins::game_starts();
             pc_aot::initialize_main_thread(arena, context);
             for (const auto &step : plan) {
                 const auto *module = find_module(step.module);

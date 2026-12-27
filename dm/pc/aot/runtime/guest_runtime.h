@@ -35,6 +35,12 @@ public:
     void register_override(uint64_t address, GuestFn function);
     bool register_fiber_override(std::string_view name, uint64_t address);
 
+    // For plugins, before executing guest code too: whether a function of the game starts at address, the override
+    // there (null when there is none), and an override in place of it.
+    bool has_function(uint64_t address) const;
+    GuestFn override_at(uint64_t address) const;
+    void replace_override(uint64_t address, GuestFn function);
+
     void call(Ctx &context, uint64_t address) const;
     void call_original(Ctx &context, uint64_t address) const;
     void syscall(Ctx &context, uint32_t immediate) const;

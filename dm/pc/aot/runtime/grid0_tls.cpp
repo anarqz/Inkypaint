@@ -5,6 +5,7 @@
 // Nintendo service endpoints and public OS-trusted HTTPS endpoints complete TLS handshakes cleanly.
 #include "grid0_net.h"
 #include "horizon_boot.h"
+#include "plugin_host.h"
 #include "grid0_ca.h"
 
 #ifdef _WIN32
@@ -168,6 +169,22 @@ SharedTlsCtx &shared_tls_ctx() {
     return state;
 }
 
+// The authority of a plugin's network, which the plugin may learn, or change, after the game has started.
+void trust_plugin_authority(SharedTlsCtx &shared) {
+    if (!plugins::online()) return;
+    static std::mutex mutex;
+    static std::vector<uint8_t> trusted;
+    std::lock_guard lock(mutex);
+    const auto der = plugins::online_authority();
+    if (der.empty() || der == trusted) return;
+    const unsigned char *p = der.data();
+    X509 *root = d2i_X509(nullptr, &p, static_cast<long>(der.size()));
+    if (root && X509_STORE_add_cert(SSL_CTX_get_cert_store(shared.ctx), root) == 1) trusted = der;
+    else std::fprintf(stderr, "[RED] PC TLS: the plugin's certificate authority could not be read\n");
+    X509_free(root);
+    ERR_clear_error();
+}
+
 inline HorizonBoot &boot(Ctx *ctx) { return *static_cast<HorizonBoot *>(ctx->rt); }
 
 template<class T>
@@ -232,6 +249,7 @@ void tls_conn_create(Ctx *ctx) {
     write_mem(h, self_addr, uint64_t{0});
     auto &shared = shared_tls_ctx();
     if (!shared.ctx) { ctx->x[0] = ssl_result(999); return; }
+    trust_plugin_authority(shared);
 
     auto conn = std::make_shared<TlsConn>();
     conn->ssl = SSL_new(shared.ctx);
@@ -758,7 +776,8 @@ struct GuestBuiltInCert {
 };
 static_assert(sizeof(GuestBuiltInCert) == 0x18);
 
-const std::vector<uint8_t> &active_builtin_ca_der() {
+std::vector<uint8_t> active_builtin_ca_der() {
+    if (plugins::online()) return plugins::online_authority();
     static const std::vector<uint8_t> der = [] {
         if (const char *extra = std::getenv("DM_GRID0_CA_FILE"); extra && *extra) {
             if (FILE *fp = std::fopen(extra, "rb")) {
@@ -787,7 +806,7 @@ const std::vector<uint8_t> &active_builtin_ca_der() {
 }
 
 uint32_t builtin_buf_size() {
-    const auto &der = active_builtin_ca_der();
+    const auto der = active_builtin_ca_der();
     return static_cast<uint32_t>(2 * sizeof(GuestBuiltInCert) + ((der.size() + 3u) & ~3u));
 }
 
@@ -817,8 +836,9 @@ void tls_builtin_certs(Ctx *ctx) {
         ctx->x[0] = ResFail;
         return;
     }
-    const auto &der = active_builtin_ca_der();
-    const uint32_t need = builtin_buf_size();
+    const auto der = active_builtin_ca_der();
+    if (der.empty()) { ctx->x[0] = ResFail; return; }
+    const uint32_t need = static_cast<uint32_t>(2 * sizeof(GuestBuiltInCert) + ((der.size() + 3u) & ~3u));
     if (cap < need) { ctx->x[0] = ssl_result(202); return; }
     auto dst = h.arena.writable(buf_addr, need);
     if (dst.size() != need) { ctx->x[0] = ssl_result(202); return; }

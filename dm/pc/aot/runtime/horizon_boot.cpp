@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "startup.h"
+#include "plugin_host.h"
 
 #include <algorithm>
 #include <array>
@@ -587,6 +588,7 @@ void HorizonBoot::service(Ctx *ctx, uint32_t immediate) {
         return;
     case 0x07: { // ExitProcess
         lock.unlock();
+        plugins::on_exit();
         horizon.threads.stop();
         std::_Exit(0);
     }

@@ -357,11 +357,57 @@ void PerfOverlay::record_blit(VkPhysicalDevice gpu, VkDevice device, VkCommandBu
                               VkImage dst_image, VkExtent2D dst_extent, const std::string &device_name) {
     if (!cmd || !dst_image || dst_extent.width < 64 || dst_extent.height < 64) return;
     if (!ensure_resources(gpu, device)) return;
+    render_pixels(staging_mapped_ + size_t(ring_idx_) * size_t(kWidth) * size_t(kHeight), device_name);
+    blit_card(cmd, dst_image, dst_extent, kHeight, 0);
+}
 
+uint32_t PerfOverlay::render_notice(uint32_t *rgba, const std::string &text) {
+    constexpr int kScale = 2, kPad = 12, kLine = 7 * kScale + 6;
+    constexpr size_t kColumns = (kWidth - 2 * kPad) / (6 * kScale);
+    constexpr size_t kLines = (kHeight - 2 * kPad) / kLine;
+    // Words into lines; a word longer than a line is cut.
+    std::array<std::string, kLines> lines;
+    size_t line = 0;
+    for (size_t at = 0; at < text.size() && line < kLines;) {
+        const size_t end = std::min(text.find(' ', at), text.size());
+        const std::string word = text.substr(at, std::min(end - at, kColumns));
+        if (!lines[line].empty() && lines[line].size() + 1 + word.size() > kColumns && ++line == kLines) break;
+        if (!lines[line].empty()) lines[line] += ' ';
+        lines[line] += word;
+        at = end + 1;
+    }
+    const uint32_t used = static_cast<uint32_t>(std::min(line + 1, kLines));
+    const uint32_t height = 2 * kPad + used * kLine - 6;
+    std::fill(rgba, rgba + size_t(kWidth) * height, rgba8(16, 17, 26, 255));
+    std::fill(rgba, rgba + size_t(kWidth) * 2, rgba8(200, 255, 46, 255));
+    for (uint32_t row = 0; row < used; ++row) {
+        int x = kPad;
+        for (const char ch : lines[row]) {
+            const uint8_t *rows = glyph_rows(ch);
+            for (int r = 0; r < 7 * kScale; ++r)
+                for (int c = 0; c < 5 * kScale; ++c)
+                    if (rows[r / kScale] & (1u << (4 - c / kScale)))
+                        rgba[size_t(kPad + row * kLine + r) * kWidth + size_t(x + c)] = rgba8(236, 240, 250, 255);
+            x += 6 * kScale;
+        }
+    }
+    return height;
+}
+
+void PerfOverlay::record_notice(VkPhysicalDevice gpu, VkDevice device, VkCommandBuffer cmd, VkImage dst_image,
+                                VkExtent2D dst_extent, const std::string &text, bool below_hud) {
+    if (!cmd || !dst_image || dst_extent.width < 64 || dst_extent.height < 64) return;
+    if (!ensure_resources(gpu, device)) return;
+    const uint32_t height = render_notice(
+        staging_mapped_ + size_t(ring_idx_) * size_t(kWidth) * size_t(kHeight), text);
+    blit_card(cmd, dst_image, dst_extent, height, below_hud ? kHeight + 8 : 0);
+}
+
+void PerfOverlay::blit_card(VkCommandBuffer cmd, VkImage dst_image, VkExtent2D dst_extent, uint32_t height,
+                            uint32_t top) {
     const uint32_t slot = ring_idx_;
     ring_idx_ = (ring_idx_ + 1u) % kRingSlots;
     const size_t slot_pixels = size_t(kWidth) * size_t(kHeight);
-    render_pixels(staging_mapped_ + size_t(slot) * slot_pixels, device_name);
 
     // Transition overlay image UNDEFINED -> TRANSFER_DST, copy staging buffer, transition -> TRANSFER_SRC.
     VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -378,7 +424,7 @@ void PerfOverlay::record_blit(VkPhysicalDevice gpu, VkDevice device, VkCommandBu
     VkBufferImageCopy copy{};
     copy.bufferOffset = VkDeviceSize(slot) * VkDeviceSize(slot_pixels) * 4u;
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.imageExtent = {kWidth, kHeight, 1};
+    copy.imageExtent = {kWidth, height, 1};
     vkCmdCopyBufferToImage(cmd, staging_buf_, image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 
     VkImageMemoryBarrier to_src{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -409,16 +455,18 @@ void PerfOverlay::record_blit(VkPhysicalDevice gpu, VkDevice device, VkCommandBu
     const int32_t margin = 12 * scale;
     const int32_t dst_w = std::min<int32_t>(static_cast<int32_t>(kWidth) * scale,
                                             std::max<int32_t>(1, static_cast<int32_t>(dst_extent.width) - margin));
-    const int32_t dst_h = std::min<int32_t>(static_cast<int32_t>(kHeight) * scale,
-                                            std::max<int32_t>(1, static_cast<int32_t>(dst_extent.height) - margin));
+    const int32_t y = margin + static_cast<int32_t>(top) * scale;
+    if (y >= static_cast<int32_t>(dst_extent.height)) return;
+    const int32_t dst_h = std::min<int32_t>(static_cast<int32_t>(height) * scale,
+                                            static_cast<int32_t>(dst_extent.height) - y);
 
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     blit.srcOffsets[0] = {0, 0, 0};
-    blit.srcOffsets[1] = {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight), 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(kWidth), static_cast<int32_t>(height), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[0] = {margin, margin, 0};
-    blit.dstOffsets[1] = {margin + dst_w, margin + dst_h, 1};
+    blit.dstOffsets[0] = {margin, y, 0};
+    blit.dstOffsets[1] = {margin + dst_w, y + dst_h, 1};
     vkCmdBlitImage(cmd, image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
 }

@@ -3,6 +3,7 @@
 #include "horizon_boot.h"
 #include "grid0_net.h"
 #include "ldn_service.h"
+#include "plugin_host.h"
 #include "png_writer.h"
 
 #include <algorithm>
@@ -329,10 +330,10 @@ bool bcat_valid_name(std::string_view name) {
 }
 
 std::filesystem::path bcat_root_path() {
-    const char *dir = std::getenv("DM_GRID0_BCAT");
-    if (!dir || !*dir) return {};
+    std::filesystem::path p = plugins::delivery_folder();
+    if (const char *dir = std::getenv("DM_GRID0_BCAT"); p.empty() && dir) p = dir;
+    if (p.empty()) return {};
     std::error_code ec;
-    std::filesystem::path p(dir);
     if (!std::filesystem::is_directory(p, ec)) return {};
     return p;
 }
@@ -573,7 +574,7 @@ void bcat_progress_downloaded(Ctx *ctx) {
 void bcat_request_sync(Ctx *ctx) {
     auto &h = boot(ctx);
     const uint64_t self_addr = ctx->x[0];
-    if (!self_addr || !std::getenv("DM_GRID0_BCAT_SYNC")) { ctx->x[0] = ResFail; return; }
+    if (!self_addr || (plugins::delivery_folder().empty() && !std::getenv("DM_GRID0_BCAT_SYNC"))) { ctx->x[0] = ResFail; return; }
     const auto root = bcat_root_path();
     if (root.empty()) { ctx->x[0] = BcatNotFound; return; }
     const std::string name = read_cstr(h, ctx->x[1], 32);
@@ -647,6 +648,20 @@ static_assert(sizeof(Grid0Friend) == 248);
 
 int read_grid0_friends(std::vector<Grid0Friend> &out) {
     out.clear();
+    if (plugins::online()) {
+        const auto list = plugins::online_friends();
+        if (!list) return -1;
+        for (const auto &entry : *list) {
+            Grid0Friend f{};
+            f.id = entry.account;
+            f.title = 0x0100C2500FC20000ull;
+            f.state = std::min(entry.state, 2u);
+            f.favorite = entry.favorite != 0;
+            std::memcpy(f.nickname, entry.name, sizeof f.nickname);
+            out.push_back(f);
+        }
+        return static_cast<int>(out.size());
+    }
     const char *path = std::getenv("DM_GRID0_FRIENDS");
     if (!path || !*path) return -1;
     std::error_code ec;

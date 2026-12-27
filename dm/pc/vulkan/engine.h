@@ -968,6 +968,7 @@ private:
     std::atomic<uint64_t> acc_wait_us_{0};
     std::atomic<uint64_t> total_wait_us_{0};
     PerfOverlay perf_overlay_;
+    PerfOverlay notice_overlay_;
     std::atomic<bool> perf_overlay_enabled_{false};
     // The launcher-drawn in-game overlay (Shift+Tab / Home); a no-op without the launcher.
     GameOverlay game_overlay_;

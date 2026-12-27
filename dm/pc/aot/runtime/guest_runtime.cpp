@@ -480,6 +480,25 @@ void GuestRuntime::register_override(uint64_t address, GuestFn function) {
     generation_ = ++runtime_generation;
 }
 
+bool GuestRuntime::has_function(uint64_t address) const {
+    for (const auto &module : modules_)
+        if (address >= module.address && address - module.address < module.size)
+            return lookup_fn(module.functions.data(), module.functions.size(), address - module.address) != nullptr;
+    return false;
+}
+
+GuestFn GuestRuntime::override_at(uint64_t address) const {
+    const auto found = overrides_.find(address);
+    return found == overrides_.end() ? nullptr : found->second;
+}
+
+void GuestRuntime::replace_override(uint64_t address, GuestFn function) {
+    if (!function || address >= arena_.size() || address % 4)
+        throw std::invalid_argument("Invalid AOT override");
+    overrides_[address] = function;
+    generation_ = ++runtime_generation;
+}
+
 bool GuestRuntime::register_fiber_override(std::string_view name, uint64_t address) {
     if (name == "_ZN2nn2os6detail20DispatchFiberContextEPPNS1_22FiberContextForHorizonES4_") {
         dispatch_fiber_address_ = address;

@@ -156,26 +156,26 @@ int main() {
     assert(grid0_is_console_hostname("nncs2-lp1.n.n.srv.nintendo.net"));
     assert(!grid0_is_console_hostname("example.com"));
     // LinkSol's own hosts: the configured server and its domain (plaza drawings go to linksol.doughston.dev).
-    unsetenv("DM_GRID0_SERVER");
+    set_env_var("DM_GRID0_SERVER", nullptr);
     assert(grid0_is_server_domain("login.doughston.dev"));
     assert(grid0_is_server_domain("linksol.doughston.dev"));
     assert(grid0_is_server_domain("LinkSol.Doughston.dev."));
     assert(!grid0_is_server_domain("doughston.dev.example.com"));
     assert(!grid0_is_server_domain("example.com"));
-    setenv("DM_GRID0_SERVER", "example.com:8443", 1);
+    set_env_var("DM_GRID0_SERVER", "example.com:8443");
     assert(grid0_is_server_domain("example.com"));
     assert(!grid0_is_server_domain("other.com"));
     assert(!grid0_is_server_domain("x.com"));
     // The public server's old address (saved launcher settings) stands for its name.
-    setenv("DM_GRID0_SERVER", "89.168.58.206", 1);
+    set_env_var("DM_GRID0_SERVER", "89.168.58.206");
     assert(grid0_is_server_domain("89.168.58.206"));
     assert(grid0_is_server_domain("linksol.doughston.dev"));
     assert(!grid0_is_server_domain("example.com"));
     // Any other address allows only itself.
-    setenv("DM_GRID0_SERVER", "10.1.2.3", 1);
+    set_env_var("DM_GRID0_SERVER", "10.1.2.3");
     assert(grid0_is_server_domain("10.1.2.3"));
     assert(!grid0_is_server_domain("linksol.doughston.dev"));
-    unsetenv("DM_GRID0_SERVER");
+    set_env_var("DM_GRID0_SERVER", nullptr);
     std::string target, svc = "443";
     set_env_var("DM_GRID0_SERVER", "");
     assert(grid0_route_target("aauth-lp1.ndas.srv.nintendo.net", target, svc));

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "guest_memory.h"
 #include "account_users.h"
+#include "plugin_host.h"
 
 #include <algorithm>
 #include <array>
@@ -24,36 +25,45 @@
 namespace pc_aot {
 
 bool HorizonBoot::Grid0Account::ready() const {
+    if (plugins::online()) {
+        const auto player = plugins::online_player();
+        return player && player->online;
+    }
     return online && id != 0 && !token.empty() && static_cast<int64_t>(std::time(nullptr)) < expiry;
+}
+
+uint64_t HorizonBoot::Grid0Account::current_id() const {
+    if (!plugins::online()) return id;
+    const auto player = plugins::online_player();
+    return player ? player->account : 0;
+}
+
+std::string HorizonBoot::Grid0Account::current_token() const {
+    return plugins::online() ? plugins::online_token() : token;
+}
+
+std::string splatoon3_version(std::string_view main_build_id) {
+    struct Build { std::string_view id, version; };
+    constexpr std::array<Build, 2> kBuilds = {{
+        {"90550d9101b015325e1a1c2d4195adb462422d52", "12.0.1"}, // v2883584
+        {"28c4287aee36f7499da60f3e68b54c70da382d75", "11.3.0"}, // v2752512
+    }};
+    for (const auto &build : kBuilds) {
+        if (main_build_id.size() < build.id.size()) continue;
+        const auto head = main_build_id.substr(0, build.id.size());
+        const auto tail = main_build_id.substr(build.id.size());
+        if (std::ranges::equal(head, build.id, {}, [](char c) {
+                return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }) && tail.find_first_not_of('0') == tail.npos)
+            return std::string(build.version);
+    }
+    return {};
 }
 
 bool is_grid0_compatible_build(std::string_view main_build_id) {
     if (const char *any = std::getenv("DM_GRID0_ALLOW_ANY_BUILD"); any && std::strcmp(any, "1") == 0)
         return true;
-    constexpr std::array<std::string_view, 2> kSplatoon3BuildIds = {
-        "90550d9101b015325e1a1c2d4195adb462422d52", // Splatoon 3 12.0.1 (v2883584)
-        "28c4287aee36f7499da60f3e68b54c70da382d75", // Splatoon 3 11.3.0 (v2752512)
-    };
-    for (const std::string_view expected : kSplatoon3BuildIds) {
-        if (main_build_id.size() < expected.size()) continue;
-        bool match = true;
-        for (size_t i = 0; i < expected.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(main_build_id[i])) != expected[i]) {
-                match = false;
-                break;
-            }
-        }
-        if (!match) continue;
-        bool trailing_zero = true;
-        for (size_t i = expected.size(); i < main_build_id.size(); ++i) {
-            if (main_build_id[i] != '0') {
-                trailing_zero = false;
-                break;
-            }
-        }
-        if (trailing_zero) return true;
-    }
-    return false;
+    return !splatoon3_version(main_build_id).empty();
 }
 
 namespace {
@@ -185,6 +195,8 @@ void get_nickname(Ctx *ctx) {
         return;
     }
     const auto *value = std::getenv("DM_NICK");
+    const auto player = plugins::online_player();
+    if (player && player->name[0]) value = player->name;
     std::array<char, 33> name{};
     std::strncpy(name.data(), value ? value : "Player", name.size() - 1);
     write_guest(ctx, ctx->x[0], name);
@@ -229,7 +241,7 @@ void get_network_account_id(Ctx *ctx) {
         ctx->x[0] = AccountFailure;
         return;
     }
-    write_guest(ctx, ctx->x[0], state.grid0_account.id);
+    write_guest(ctx, ctx->x[0], state.grid0_account.current_id());
     ctx->x[0] = 0;
 }
 
@@ -244,8 +256,8 @@ void load_id_token_cache(Ctx *ctx) {
         ctx->x[0] = AccountFailure;
         return;
     }
-    const auto &tok = state.grid0_account.token;
-    if (buf_sz < tok.size()) {
+    const auto tok = state.grid0_account.current_token();
+    if (tok.empty() || buf_sz < tok.size()) {
         ctx->x[0] = AccountFailure;
         return;
     }
@@ -340,6 +352,10 @@ bool init_grid0_account_from_stream(HorizonBoot &horizon, std::istream &input, b
 }
 
 bool init_grid0_account_from_stdin(HorizonBoot &horizon, std::string_view main_build_id) {
+    if (plugins::online()) {
+        std::fprintf(stderr, "PC online play comes from a plugin\n");
+        return false;
+    }
     const char *flag = std::getenv("INKYPAINT_GRID0_STDIN");
     if (!flag || std::strcmp(flag, "1") != 0) return false;
 #ifdef _WIN32

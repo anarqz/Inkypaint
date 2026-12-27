@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "engine.h"
+#include "plugin_host.h"
 
 #include "aspect_viewport.h"
 #include "astc.h"
@@ -2158,6 +2159,7 @@ void VulkanNvnEngine::destroy_vulkan() {
         pipeline_work_.clear();
         wait_device_idle();
         perf_overlay_.destroy(device_);
+    notice_overlay_.destroy(device_);
         game_overlay_.destroy(device_);
 #ifdef INKYPAINT_PC_WINDOW
         destroy_swapchain();
@@ -6263,6 +6265,7 @@ void VulkanNvnEngine::handle_window_close_if_requested() {
         pipeline_cache_changes_ > saved_pipeline_misses_) {
         shader_lib_.save_pipeline_cache(false);
     }
+    pc_aot::plugins::on_exit();
     std::cerr.flush();
     std::_Exit(0);
 }
@@ -11201,6 +11204,10 @@ void VulkanNvnEngine::execute_present_locked(std::unique_lock<std::mutex> &lock,
                 perf_overlay_.record_blit(gpu_, device_, slot.cmd, swapchain_images_[img_idx],
                                           swapchain_extent_, device_name_);
             }
+            // A plugin's notice, below the HUD when that is on.
+            if (const auto notice = pc_aot::plugins::notice(); !notice.empty())
+                notice_overlay_.record_notice(gpu_, device_, slot.cmd, swapchain_images_[img_idx], swapchain_extent_,
+                                              notice, perf_overlay_enabled_.load(std::memory_order_relaxed));
             // The launcher's overlay goes over everything, the perf HUD included.
             game_overlay_.publish_state(swapchain_extent_.width, swapchain_extent_.height,
                                         perf_overlay_enabled_.load(std::memory_order_relaxed));
@@ -11717,6 +11724,10 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
                 perf_overlay_.record_blit(gpu_, device_, slot.cmd, swapchain_images_[img_idx],
                                           swapchain_extent_, device_name_);
             }
+            // A plugin's notice, below the HUD when that is on.
+            if (const auto notice = pc_aot::plugins::notice(); !notice.empty())
+                notice_overlay_.record_notice(gpu_, device_, slot.cmd, swapchain_images_[img_idx], swapchain_extent_,
+                                              notice, perf_overlay_enabled_.load(std::memory_order_relaxed));
             // The launcher's overlay goes over everything, the perf HUD included.
             game_overlay_.publish_state(swapchain_extent_.width, swapchain_extent_.height,
                                         perf_overlay_enabled_.load(std::memory_order_relaxed));
@@ -12036,6 +12047,7 @@ void VulkanNvnEngine::present_texture(uint64_t, uint64_t, const pc_aot::NvnTextu
     }
     if (stop_frame_ && stats_.presents >= stop_frame_) {
         std::cerr << "[PC Vulkan] stopping at present #" << stats_.presents << "\n";
+        pc_aot::plugins::on_exit();
         std::cerr.flush();
         std::_Exit(0);
     }

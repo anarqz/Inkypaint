@@ -279,6 +279,11 @@ For a custom RTSS install, add the full path to `RTSSVkLayer64.json` to that
 variable. Point RTSS application profiles at `inkypaint-aot-run.exe`.
 Set `DM_PC_RTSS=0` to skip the launcher's manifest lookup.
 
+### Mods with code of their own
+
+A mod can bring a native plugin that replaces functions of the game and of the runtime, or provides online play.
+[PLUGINS.md](PLUGINS.md) has the API, how a player allows one, and how to write one.
+
 ### OpenSSL development files on Linux
 
 The PC build uses the system OpenSSL headers and libraries. If a Fedora

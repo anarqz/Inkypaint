@@ -47,9 +47,18 @@ public:
     void record_blit(VkPhysicalDevice gpu, VkDevice device, VkCommandBuffer cmd,
                      VkImage dst_image, VkExtent2D dst_extent, const std::string &device_name);
 
+    // The same card with a few lines of text instead of the HUD (letters without case, as the HUD's font), below
+    // the HUD's place when that is taken.
+    void record_notice(VkPhysicalDevice gpu, VkDevice device, VkCommandBuffer cmd, VkImage dst_image,
+                       VkExtent2D dst_extent, const std::string &text, bool below_hud);
+
     void destroy(VkDevice device);
 
 private:
+    // Copies the next slot's pixels, which the caller has drawn, onto dst_image: the first `height` rows, `top` rows
+    // down.
+    void blit_card(VkCommandBuffer cmd, VkImage dst_image, VkExtent2D dst_extent, uint32_t height, uint32_t top);
+    static uint32_t render_notice(uint32_t *rgba, const std::string &text);
     bool ensure_resources(VkPhysicalDevice gpu, VkDevice device);
     void render_pixels(uint32_t *rgba, const std::string &device_name) const;
 

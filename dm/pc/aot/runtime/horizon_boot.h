@@ -76,7 +76,10 @@ struct HorizonBoot {
         int64_t expiry = 0;
         std::string token;
         bool online = false;
+        // Who the player is now: what the launcher handed over, or a plugin's answer when one provides online play.
         bool ready() const;
+        uint64_t current_id() const;
+        std::string current_token() const;
     };
     Grid0Account grid0_account;
 
@@ -148,6 +151,8 @@ GuestFn hid_override(std::string_view name);
 void hid_poke_style();
 GuestFn account_override(std::string_view name);
 bool is_grid0_compatible_build(std::string_view main_build_id);
+// The game's version by its main module, "" for a build nobody has looked at.
+std::string splatoon3_version(std::string_view main_build_id);
 bool init_grid0_account_from_stream(HorizonBoot &horizon, std::istream &input, bool compatible_build);
 bool init_grid0_account_from_stdin(HorizonBoot &horizon, std::string_view main_build_id);
 bool grid0_user_handle_ready(const HorizonBoot &horizon, uint64_t handle_guest_addr);

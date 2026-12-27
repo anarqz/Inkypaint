@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "grid0_net.h"
 #include "horizon_boot.h"
+#include "plugin_host.h"
 
 #ifdef _WIN32
 #include <iphlpapi.h>
@@ -30,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -1059,11 +1061,12 @@ void sk_connect_fn(Ctx *ctx) {
             return;
         }
         const int r = ::connect(hs->fd, reinterpret_cast<const sockaddr *>(&sin), sizeof(sin));
+        // Before anything else: on Windows a successful socket call, inet_ntoa in the trace too, clears the error, and
+        // the game then took a connect in progress for a failure.
+        const int32_t e = r == 0 ? 0 : last_host_errno(true);
         if (grid0_net_trace())
-            std::fprintf(stderr, "[net] connect fd=%d %s:%u -> %d\n", fd, inet_ntoa(sin.sin_addr), ntohs(sin.sin_port),
-                         r == 0 ? 0 : int(last_host_errno(true)));
+            std::fprintf(stderr, "[net] connect fd=%d %s:%u -> %d\n", fd, inet_ntoa(sin.sin_addr), ntohs(sin.sin_port), int(e));
         if (r != 0) {
-            const int32_t e = last_host_errno(true);
             if (e != SkEinprogress && e != SkEagain && e != SkEalready && e != SkEisconn) {
                 char addr_text[32];
                 std::snprintf(addr_text, sizeof addr_text, "%s:%u", inet_ntoa(sin.sin_addr), ntohs(sin.sin_port));
@@ -2076,7 +2079,19 @@ int resolve_host_ipv4(const HorizonBoot &h, const std::string &host, const std::
 
     std::string target = host;
     std::string svc = service;
-    if (grid0_online(h) && !host.empty() && grid0_is_console_hostname(host)) {
+    in_addr plugin_numeric{};
+    if (plugins::online() && !host.empty() && inet_pton(AF_INET, host.c_str(), &plugin_numeric) != 1) {
+        // A plugin provides online play: it alone says where a name leads.
+        uint16_t port = 0, to_port = 0;
+        if (service == "https") port = 443;
+        else std::from_chars(service.data(), service.data() + service.size(), port);
+        if (!plugins::online_route(host, port, target, to_port)) {
+            grid0_log_refused_host("DNS: the plugin leads nowhere for", host);
+            return SkEaiNoname;
+        }
+        if (to_port) svc = std::to_string(to_port);
+        hint.ai_flags &= ~(AI_CANONNAME | AI_NUMERICHOST);
+    } else if (grid0_online(h) && !host.empty() && grid0_is_console_hostname(host)) {
         if (!grid0_route_target(host, target, svc)) return SkEaiNoname;
         hint.ai_flags &= ~(AI_CANONNAME | AI_NUMERICHOST);
         static std::atomic_uint route_log{0};
@@ -2485,6 +2500,11 @@ void grid0_log_refused_host(const char *where, std::string_view host) {
 
 bool grid0_is_server_domain(std::string_view host) {
     if (host.empty()) return false;
+    if (plugins::online()) {
+        std::string to_host;
+        uint16_t to_port = 0;
+        return plugins::online_route(std::string(host), 443, to_host, to_port);
+    }
     if (host.back() == '.') host.remove_suffix(1);
     const char *cfg = std::getenv("DM_GRID0_SERVER");
     std::string_view server = (cfg && *cfg) ? cfg : kGrid0DefaultServer;
@@ -2510,7 +2530,7 @@ bool grid0_is_server_domain(std::string_view host) {
 }
 
 bool grid0_unnamed(const HorizonBoot &horizon, std::string_view host) {
-    if (!grid0_online(horizon)) return false;
+    if (plugins::online() || !grid0_online(horizon)) return false;
     const char *dev = std::getenv("DM_GRID0_DEV");
     if (dev && std::strcmp(dev, "1") == 0) return false;
     const char *configured = std::getenv("DM_GRID0_SERVER");
@@ -2785,7 +2805,7 @@ TlsProbeResult run_tls_probe(const sockaddr_in &target, const char *sni, X509 *c
 } // namespace
 
 void grid0_start_network_check(const HorizonBoot &horizon) {
-    if (!grid0_online(horizon)) return;
+    if (plugins::online() || !grid0_online(horizon)) return;
     static std::atomic_flag started = ATOMIC_FLAG_INIT;
     if (started.test_and_set(std::memory_order_relaxed)) return;
 
