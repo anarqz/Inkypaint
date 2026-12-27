@@ -69,7 +69,22 @@ int main() {
     }
 
     // 3. KbmInput gameplay vs menu layer, wheel hold, native look delta, gyro motion, and controller handoff.
+    {
+        // A build without the native camera's hooks: the mouse aims through motion instead.
+        KbmInput unhooked;
+        unhooked.apply_ini_entry("Keyboard and mouse", "native_mouse_camera", "1");
+        unhooked.apply_ini_entry("Keyboard and mouse", "mouse_aim", "1");
+        unhooked.on_mouse_moved(100.0f, -50.0f);
+        assert(!unhooked.native_mouse_camera_active());
+        assert(unhooked.mouse_motion_aim_active());
+        assert(unhooked.sample_gyro_motion(5000000ull).valid);
+        unhooked.note_controller_camera_activity();
+        assert(!unhooked.mouse_motion_aim_active());
+        assert(!unhooked.sample_gyro_motion(5000000ull).valid);
+    }
+
     KbmInput kbm;
+    kbm.set_native_mouse_camera_hooked(true);
     kbm.apply_ini_entry("Keyboard and mouse", "keyboard_mouse_enabled", "1");
     kbm.apply_ini_entry("Keyboard and mouse", "native_mouse_camera", "1");
     kbm.apply_ini_entry("Keyboard and mouse", "key_r", "Wheel Up");
@@ -99,8 +114,9 @@ int main() {
     assert(mot.valid);
     assert(std::fabs(mot.gyro_rad[2]) > 0.0f);
 
-    // Controller handoff suppresses KBM for 1.5s, keeps PS5 icons sticky, and disables
-    // native mouse camera so controller gyro works uninterrupted until KBM is used again.
+    // Controller buttons and the left stick hold keys and mouse buttons back for 1.5s and show the
+    // controller's icons, but the mouse keeps the camera and the capture: a Steam Deck aims with
+    // its trackpad while its sticks and buttons play.
     kbm.apply_ini_entry("Keyboard and mouse", "native_mouse_camera", "1");
     assert(kbm.native_mouse_camera_active());
     assert(!kbm.using_controller());
@@ -108,20 +124,33 @@ int main() {
     kbm.note_controller_activity(true, ICON_PS5, 1000000000ull);
     assert(!kbm.kbm_active());
     assert(kbm.using_controller());
-    assert(!kbm.native_mouse_camera_active());
     assert(kbm.active_icon_style() == ICON_PS5);
+    assert(kbm.native_mouse_camera_active());
+    assert(kbm.mouse_takeable());
+    kbm.on_mouse_moved(3.0f, 1.0f);
+    assert(kbm.take_look_delta(ldx, ldy));
+    assert(std::fabs(ldx - 3.0f) < 1e-4f && std::fabs(ldy - 1.0f) < 1e-4f);
+    assert(kbm.active_icon_style() == ICON_PS5); // icons stay the controller's while it plays
+
+    // The right stick takes the camera: native mouse camera off, mouse motion dropped.
+    kbm.note_controller_camera_activity();
+    assert(!kbm.native_mouse_camera_active());
+    kbm.on_mouse_moved(2.0f, 0.0f);
+    assert(!kbm.take_look_delta(ldx, ldy));
 
     kbm.note_controller_activity(false, ICON_PS5, 3000000000ull); // +2.0s > 1.5s
     assert(kbm.kbm_active());
-    assert(kbm.using_controller());             // stays on controller while aiming with gyro!
-    assert(!kbm.native_mouse_camera_active());  // native mouse cam stays off for controller gyro!
+    assert(kbm.using_controller());             // stays on controller while aiming with it
+    assert(!kbm.native_mouse_camera_active());  // native mouse cam stays off for the controller camera
     assert(!kbm.take_look_delta(ldx, ldy));
     assert(kbm.active_icon_style() == ICON_PS5); // stays PS5 while idle!
 
     kbm.on_key(87, true);
     assert(!kbm.using_controller());
-    assert(kbm.native_mouse_camera_active());
     assert(kbm.active_icon_style() == ICON_KEYBOARD); // switches back on real KBM input!
+    assert(!kbm.native_mouse_camera_active());       // a key does not move the camera
+    kbm.on_mouse_moved(4.0f, 0.0f);                   // 2 + 4 px: the mouse takes the camera back
+    assert(kbm.native_mouse_camera_active());
 
     // Deliberate physical controller gyro motion wakes controller mode after KBM cooldown
     kbm.note_controller_gyro_activity(UINT64_MAX);
@@ -152,6 +181,7 @@ int main() {
 
     {
         KbmInput layer_kbm;
+        layer_kbm.set_native_mouse_camera_hooked(true);
         // Gameplay layer: picks first mapping from play bindings
         assert(layer_kbm.primary_binding_name(KBM_R) == "Mouse Right");
         assert(layer_kbm.primary_binding_name(KBM_L) == "L");

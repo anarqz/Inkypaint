@@ -12170,6 +12170,7 @@ void VulkanNvnEngine::poll_window_input_locked(std::chrono::steady_clock::time_p
     }
     const bool pad_active = (pad_b != 0 || pad_lx != 0 || pad_ly != 0 || pad_rx != 0 || pad_ry != 0);
     kbm.note_controller_activity(pad_active, pad_icon_style, now_ns);
+    if (pad_rx != 0 || pad_ry != 0) kbm.note_controller_camera_activity();
     cached_pad_ = {pad_b, pad_lx, pad_ly, pad_rx, pad_ry};
 
     // The launcher's overlay: Home toggles it, the launcher may close it or flip
@@ -12210,13 +12211,11 @@ void VulkanNvnEngine::poll_window_input_locked(std::chrono::steady_clock::time_p
             pad_lx = pad_ly = 0;
     }
 
-    // Sync mouse capture on window thread: release when controller takes over or menu opens,
-    // and restore capture when returning from a menu if it was captured before.
+    // Sync mouse capture on window thread: release when a menu opens, and restore capture when
+    // returning from it if it was captured before. Using the controller keeps the capture: its
+    // sticks and buttons play together with the mouse (a Steam Deck's trackpad).
     const bool takeable = kbm.mouse_takeable();
-    if (kbm.using_controller()) {
-        if (mouse_captured_) set_mouse_captured(false);
-        mouse_was_captured_before_menu_ = false;
-    } else if (mouse_captured_ && !takeable) {
+    if (mouse_captured_ && !takeable) {
         set_mouse_captured(false);
     } else if (!mouse_captured_ && mouse_was_captured_before_menu_ && takeable &&
                glfwGetWindowAttrib(glfw_window_, GLFW_FOCUSED)) {

@@ -493,23 +493,31 @@ void KbmInput::note_controller_activity(bool active, int pad_icon_style, uint64_
     if (active) {
         last_pad_ns_ = now_ns;
         pad_seen_ = true;
-        if (pad_icon_style >= 0) {
-            prefer_pad_.store(true, std::memory_order_relaxed);
-            mouse_wake_px_.store(0.0f, std::memory_order_relaxed);
-        }
+        if (pad_icon_style >= 0) prefer_pad_.store(true, std::memory_order_relaxed);
     }
+    // Keys, mouse buttons and the wheel wait while the controller is in use (a Steam desktop
+    // layout sends keys for the same buttons); mouse motion does not (on_mouse_moved).
     const bool blocked = !settings_.kbm_enabled ||
                          (pad_seen_ && now_ns >= last_pad_ns_ && (now_ns - last_pad_ns_) < kControllerGraceNs);
     const bool prev = kbm_blocked_.exchange(blocked, std::memory_order_relaxed);
     if (blocked != prev) {
         std::memset(held_, 0, sizeof held_);
         wheel_left_[0] = wheel_left_[1] = 0;
-        moved_x_ = moved_y_ = 0.0f;
-        owed_yaw_ = owed_pitch_ = pitch_deg_ = 0.0f;
-        look_x_.store(0.0f, std::memory_order_relaxed);
-        look_y_.store(0.0f, std::memory_order_relaxed);
-        mouse_wake_px_.store(0.0f, std::memory_order_relaxed);
     }
+}
+
+void KbmInput::camera_to_controller_locked() {
+    mouse_wake_px_.store(0.0f, std::memory_order_relaxed);
+    if (!mouse_camera_.exchange(false, std::memory_order_relaxed)) return;
+    moved_x_ = moved_y_ = 0.0f;
+    owed_yaw_ = owed_pitch_ = pitch_deg_ = 0.0f;
+    look_x_.store(0.0f, std::memory_order_relaxed);
+    look_y_.store(0.0f, std::memory_order_relaxed);
+}
+
+void KbmInput::note_controller_camera_activity() {
+    std::lock_guard lock(mutex_);
+    camera_to_controller_locked();
 }
 
 void KbmInput::note_controller_gyro_activity(uint64_t now_ns) {
@@ -518,14 +526,14 @@ void KbmInput::note_controller_gyro_activity(uint64_t now_ns) {
     const uint64_t last_kbm = last_kbm_steady_ns_.load(std::memory_order_relaxed);
     if (last_kbm && now >= last_kbm && (now - last_kbm) < kGyroWakeKbmCooldownNs) return;
     prefer_pad_.store(true, std::memory_order_relaxed);
-    look_x_.store(0.0f, std::memory_order_relaxed);
-    look_y_.store(0.0f, std::memory_order_relaxed);
-    mouse_wake_px_.store(0.0f, std::memory_order_relaxed);
+    std::lock_guard lock(mutex_);
+    camera_to_controller_locked();
 }
 
 void KbmInput::activate_kbm() {
-    if (!settings_.kbm_enabled || kbm_blocked_.load(std::memory_order_relaxed)) return;
-    prefer_pad_.store(false, std::memory_order_relaxed);
+    if (!settings_.kbm_enabled) return;
+    mouse_camera_.store(true, std::memory_order_relaxed);
+    if (!kbm_blocked_.load(std::memory_order_relaxed)) prefer_pad_.store(false, std::memory_order_relaxed);
     last_kbm_steady_ns_.store(steady_now_ns(), std::memory_order_relaxed);
 }
 
@@ -540,12 +548,17 @@ bool KbmInput::using_controller() const {
 }
 
 bool KbmInput::native_mouse_camera_active() const {
-    return settings_.native_mouse_camera && kbm_active() && !using_controller();
+    return native_camera() && settings_.kbm_enabled && mouse_camera_.load(std::memory_order_relaxed);
+}
+
+bool KbmInput::mouse_motion_aim_active() const {
+    return !native_camera() && settings_.mouse_aim && settings_.kbm_enabled &&
+           mouse_camera_.load(std::memory_order_relaxed);
 }
 
 bool KbmInput::mouse_takeable() const {
-    if (!kbm_active()) return false;
-    if (!settings_.mouse_aim && !settings_.native_mouse_camera) return false;
+    if (!settings_.kbm_enabled) return false;
+    if (!settings_.mouse_aim && !native_camera()) return false;
     if (settings_.mouse_in_menus && in_menu_.load(std::memory_order_relaxed)) return false;
     return true;
 }
@@ -597,28 +610,36 @@ void KbmInput::on_wheel(float y_offset) {
 }
 
 void KbmInput::on_mouse_moved(float dx, float dy) {
-    if (!kbm_active()) return;
+    // Mouse motion is not held back while the controller is in use, only keys and buttons are:
+    // a Steam Deck plays with its trackpad as the mouse and its sticks and buttons as a gamepad
+    // at once. The camera is the mouse's or the controller's: the right stick and gyro take it
+    // (note_controller_camera_activity, note_controller_gyro_activity), and 6 px of mouse motion
+    // take it back; with the controller idle that also brings back the keyboard's icons.
+    if (!settings_.kbm_enabled) return;
     const float mag = std::fabs(dx) + std::fabs(dy);
     if (mag > 0.0f) {
-        if (!using_controller()) {
+        const bool blocked = kbm_blocked_.load(std::memory_order_relaxed);
+        if (mouse_camera_.load(std::memory_order_relaxed) && (blocked || !using_controller())) {
             last_kbm_steady_ns_.store(steady_now_ns(), std::memory_order_relaxed);
         } else {
             atomic_add_float(mouse_wake_px_, mag);
             if (mouse_wake_px_.load(std::memory_order_relaxed) >= 6.0f) {
-                prefer_pad_.store(false, std::memory_order_relaxed);
+                mouse_camera_.store(true, std::memory_order_relaxed);
+                if (!blocked) prefer_pad_.store(false, std::memory_order_relaxed);
                 mouse_wake_px_.store(0.0f, std::memory_order_relaxed);
                 last_kbm_steady_ns_.store(steady_now_ns(), std::memory_order_relaxed);
             }
         }
     }
-    if (settings_.native_mouse_camera) {
-        if (!using_controller()) {
+    const bool camera = mouse_camera_.load(std::memory_order_relaxed);
+    if (native_camera()) {
+        if (camera) {
             atomic_add_float(look_x_, dx);
             atomic_add_float(look_y_, dy);
         }
         return;
     }
-    if (!settings_.mouse_aim || using_controller()) return;
+    if (!settings_.mouse_aim || !camera) return;
     std::lock_guard lock(mutex_);
     moved_x_ += dx;
     moved_y_ += dy;
@@ -752,13 +773,12 @@ bool KbmInput::take_look_delta(float &dx, float &dy) {
 KbmMotionSample KbmInput::sample_gyro_motion(uint64_t dt_ns) {
     KbmMotionSample out{};
     std::lock_guard lock(mutex_);
-    if (!settings_.kbm_enabled || kbm_blocked_.load(std::memory_order_relaxed) ||
-        using_controller() || !settings_.mouse_aim) {
+    if (!settings_.kbm_enabled || !mouse_camera_.load(std::memory_order_relaxed) || !settings_.mouse_aim) {
         owed_yaw_ = owed_pitch_ = pitch_deg_ = 0.0f;
         moved_x_ = moved_y_ = 0.0f;
         return out;
     }
-    if (settings_.native_mouse_camera) return out;
+    if (native_camera()) return out;
 
     const uint64_t clamped_ns = std::clamp<uint64_t>(dt_ns, 1'000'000ull, 50'000'000ull);
     const float dt = static_cast<float>(clamped_ns) * 1e-9f;

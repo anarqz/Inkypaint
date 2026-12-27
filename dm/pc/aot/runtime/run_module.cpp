@@ -1258,7 +1258,11 @@ void install_splatoon3_kbm_and_ui_hooks(GuestArena &arena, pc_aot::GuestRuntime 
     if (starts_with_ci("90550d9101b01532")) o = {0x28f5520u, 0x28faf64u, 0xa94654u, 0xaa5b90u};       // 12.0.1
     else if (starts_with_ci("6cbb16698653e1af")) o = {0x28f54e0u, 0x28faf24u, 0xa94654u, 0xaa5b90u};  // 12.0.0
     else if (starts_with_ci("28c4287a")) o = {0x28f4e20u, 0x28fa864u, 0xa94344u, 0xaa5880u};          // 11.3.0
-    else return;
+    else {
+        std::cerr << "[PC Input/UI] no Splatoon 3 camera & ui2d hooks for build " << bid.substr(0, 16)
+                  << ": the mouse aims through motion\n";
+        return;
+    }
 
     const HookSite sites[] = {
         {o.cam_update,
@@ -1289,6 +1293,8 @@ void install_splatoon3_kbm_and_ui_hooks(GuestArena &arena, pc_aot::GuestRuntime 
         std::cerr << "[PC Input/UI] installed " << installed
                   << " Splatoon 3 camera & ui2d hooks (build " << bid.substr(0, 16) << ")\n";
     }
+    // The native mouse camera needs both camera hooks; without them the mouse aims through motion.
+    if (g_s3_hooks.cam_update && g_s3_hooks.cam_compose) pc_aot::global_kbm_input().set_native_mouse_camera_hooked(true);
 }
 
 void load_linked(const std::filesystem::path &directory, GuestArena &arena, pc_aot::GuestRuntime &runtime) {

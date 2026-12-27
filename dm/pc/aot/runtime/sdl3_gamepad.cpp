@@ -12,9 +12,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -74,6 +76,7 @@ constexpr uint16_t kVidValve     = 0x28de;
 constexpr uint16_t kVidSony      = 0x054c;
 constexpr uint16_t kVidMicrosoft = 0x045e;
 constexpr uint16_t kVidNintendo  = 0x057e;
+constexpr uint16_t kPidSteamDeck = 0x1205;
 
 constexpr VibrationValue kIdleVibration{0.0f, 160.0f, 0.0f, 320.0f};
 
@@ -132,9 +135,78 @@ struct PadSnapshot {
     int icon_style = ICON_SWITCH;
 };
 
+// SDL_GUID, returned by value. Bytes 4-5 hold the device's own vendor ID and 8-9 its product ID,
+// as its driver reports them; the vendor and product SDL gives for a Steam virtual gamepad are
+// those of the controller behind it instead.
+struct SdlGuid {
+    uint8_t data[16];
+};
+
+struct VidPid {
+    uint16_t vid = 0, pid = 0;
+    bool operator==(const VidPid &o) const { return vid == o.vid && pid == o.pid; }
+};
+
+#if defined(__linux__)
+constexpr int kSdlHintOverride = 2; // SDL_HINT_OVERRIDE: wins over an environment variable
+
+bool env_truthy(const char *name) {
+    const char *e = std::getenv(name);
+    return e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 || std::strcmp(e, "yes") == 0);
+}
+
+// The controllers Steam Input drives through its virtual gamepads: the VID and PID of each
+// "[slot N]" in the file SteamVirtualGamepadInfo names.
+std::vector<VidPid> steam_virtual_pad_sources(const char *info_path) {
+    std::vector<VidPid> out;
+    std::ifstream in(info_path);
+    std::string line;
+    VidPid cur;
+    auto flush = [&] {
+        if (cur.vid && cur.pid && std::find(out.begin(), out.end(), cur) == out.end()) out.push_back(cur);
+        cur = {};
+    };
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind("[slot", 0) == 0) flush();
+        else if (line.rfind("VID=", 0) == 0) cur.vid = uint16_t(std::strtoul(line.c_str() + 4, nullptr, 0));
+        else if (line.rfind("PID=", 0) == 0) cur.pid = uint16_t(std::strtoul(line.c_str() + 4, nullptr, 0));
+    }
+    flush();
+    return out;
+}
+
+// An SDL VID/PID list ("0xVVVV/0xPPPP,...") without the entries in drop. The entries it took
+// out go to removed.
+std::string vidpid_list_without(const char *list, const std::vector<VidPid> &drop, std::vector<VidPid> &removed) {
+    std::string out;
+    const std::string s(list);
+    size_t at = 0;
+    while (at <= s.size()) {
+        size_t end = s.find(',', at);
+        if (end == std::string::npos) end = s.size();
+        const std::string item = s.substr(at, end - at);
+        at = end + 1;
+        if (item.find_first_not_of(" \t") == std::string::npos) continue;
+        char *slash = nullptr;
+        const VidPid vp{uint16_t(std::strtoul(item.c_str(), &slash, 16)),
+                        uint16_t(slash && *slash == '/' ? std::strtoul(slash + 1, nullptr, 16) : 0)};
+        if (std::find(drop.begin(), drop.end(), vp) != drop.end()) {
+            if (std::find(removed.begin(), removed.end(), vp) == removed.end()) removed.push_back(vp);
+            continue;
+        }
+        if (!out.empty()) out += ',';
+        out += item;
+    }
+    return out;
+}
+#endif
+
 struct Sdl3Api {
     void *lib = nullptr;
     bool (*SetHint)(const char *, const char *) = nullptr;
+    bool (*SetHintWithPriority)(const char *, const char *, int) = nullptr; // optional
+    SdlGuid (*GetGamepadGUIDForID)(uint32_t) = nullptr;                     // optional
     bool (*InitSubSystem)(uint32_t) = nullptr;
     void (*UpdateGamepads)() = nullptr;
     uint32_t *(*GetGamepads)(int *) = nullptr;
@@ -153,14 +225,14 @@ struct Sdl3Api {
     bool (*RumbleGamepad)(void *, uint16_t, uint16_t, uint32_t) = nullptr;
     bool (*SetGamepadLED)(void *, uint8_t, uint8_t, uint8_t) = nullptr; // optional
     // Controller identity for stick calibration (optional: an SDL3 too old to have them
-    // simply leaves the pads uncalibrated). SDL_GUID is a 16-byte value type, declared
-    // exactly as SDL declares it so the platform's own by-value ABI applies.
-    struct Guid {
-        uint8_t data[16];
-    };
-    Guid (*GetGamepadGUIDForID)(uint32_t) = nullptr;
+    // simply leaves the pads uncalibrated). GetGamepadGUIDForID above is part of it.
+    using Guid = SdlGuid;
     void (*GUIDToString)(Guid, char *, int) = nullptr;
     const char *(*GetGamepadSerial)(void *) = nullptr;
+    const char *(*GetGamepadPath)(void *) = nullptr;                    // optional
+    void *(*HidOpenPath)(const char *) = nullptr;                       // optional
+    int (*HidSendFeatureReport)(void *, const unsigned char *, size_t) = nullptr; // optional
+    int (*HidClose)(void *) = nullptr;                                  // optional
     void (*Free)(void *) = nullptr;
 
     bool load() {
@@ -219,6 +291,8 @@ struct Sdl3Api {
         return false;
 #endif
         SetHint                 = reinterpret_cast<decltype(SetHint)>(sym("SDL_SetHint"));
+        SetHintWithPriority     = reinterpret_cast<decltype(SetHintWithPriority)>(sym("SDL_SetHintWithPriority"));
+        GetGamepadGUIDForID     = reinterpret_cast<decltype(GetGamepadGUIDForID)>(sym("SDL_GetGamepadGUIDForID"));
         InitSubSystem           = reinterpret_cast<decltype(InitSubSystem)>(sym("SDL_InitSubSystem"));
         UpdateGamepads          = reinterpret_cast<decltype(UpdateGamepads)>(sym("SDL_UpdateGamepads"));
         GetGamepads             = reinterpret_cast<decltype(GetGamepads)>(sym("SDL_GetGamepads"));
@@ -236,9 +310,12 @@ struct Sdl3Api {
         GetGamepadSensorData    = reinterpret_cast<decltype(GetGamepadSensorData)>(sym("SDL_GetGamepadSensorData"));
         RumbleGamepad           = reinterpret_cast<decltype(RumbleGamepad)>(sym("SDL_RumbleGamepad"));
         SetGamepadLED           = reinterpret_cast<decltype(SetGamepadLED)>(sym("SDL_SetGamepadLED"));
-        GetGamepadGUIDForID     = reinterpret_cast<decltype(GetGamepadGUIDForID)>(sym("SDL_GetGamepadGUIDForID"));
         GUIDToString            = reinterpret_cast<decltype(GUIDToString)>(sym("SDL_GUIDToString"));
         GetGamepadSerial        = reinterpret_cast<decltype(GetGamepadSerial)>(sym("SDL_GetGamepadSerial"));
+        GetGamepadPath          = reinterpret_cast<decltype(GetGamepadPath)>(sym("SDL_GetGamepadPath"));
+        HidOpenPath             = reinterpret_cast<decltype(HidOpenPath)>(sym("SDL_hid_open_path"));
+        HidSendFeatureReport    = reinterpret_cast<decltype(HidSendFeatureReport)>(sym("SDL_hid_send_feature_report"));
+        HidClose                = reinterpret_cast<decltype(HidClose)>(sym("SDL_hid_close"));
         Free                    = reinterpret_cast<decltype(Free)>(sym("SDL_free"));
 
         if (!InitSubSystem || !UpdateGamepads || !GetGamepads || !OpenGamepad ||
@@ -390,6 +467,44 @@ struct Sdl3GamepadManager::Impl {
             sdl.SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0");
         }
 
+        // A game Steam starts with Steam Input gets the controller through Steam's virtual
+        // gamepad, which has buttons and sticks but no motion sensors, and SDL_GAMECONTROLLER_
+        // IGNORE_DEVICES hides the real controller behind it (the Steam Deck's own in Game Mode)
+        // so SDL does not list it twice. Take the controllers SteamVirtualGamepadInfo names out of
+        // that list, keep the virtual gamepad for buttons, sticks and rumble (Steam Input's layout
+        // stays), and read only the motion sensors of the real one. Linux only: tested on the
+        // Steam Deck. DM_SDL3_STEAM_MOTION=0 leaves Steam's list as it is.
+        std::vector<VidPid> steam_sources;
+#if defined(__linux__)
+        const char *steam_info = std::getenv("SteamVirtualGamepadInfo");
+        const char *ignored = std::getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
+        const char *steam_motion = std::getenv("DM_SDL3_STEAM_MOTION");
+        if (steam_info && *steam_info && ignored && *ignored && *ignored != '@' &&
+            env_truthy("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD") &&
+            !(steam_motion && std::atoi(steam_motion) == 0) &&
+            sdl.SetHintWithPriority && sdl.GetGamepadGUIDForID) {
+            std::vector<VidPid> removed;
+            const std::string kept = vidpid_list_without(ignored, steam_virtual_pad_sources(steam_info), removed);
+            if (!removed.empty() &&
+                sdl.SetHintWithPriority("SDL_GAMECONTROLLER_IGNORE_DEVICES", kept.c_str(), kSdlHintOverride)) {
+                steam_sources = removed;
+                for (const VidPid &vp : removed)
+                    std::fprintf(stderr, "PC HID SDL3: motion from the controller behind Steam Input (vid=0x%04x pid=0x%04x)\n",
+                                 unsigned(vp.vid), unsigned(vp.pid));
+            }
+        }
+#endif
+        // The vendor and product a device reports itself: for a Steam virtual gamepad its own
+        // (0x28de/0x11ff), not the controller's behind it.
+        auto own_vidpid = [&sdl](uint32_t id) -> VidPid {
+            const SdlGuid g = sdl.GetGamepadGUIDForID(id);
+            return VidPid{uint16_t(g.data[4] | (g.data[5] << 8)), uint16_t(g.data[8] | (g.data[9] << 8))};
+        };
+        auto is_steam_source = [&](uint32_t id) {
+            if (steam_sources.empty()) return false;
+            return std::find(steam_sources.begin(), steam_sources.end(), own_vidpid(id)) != steam_sources.end();
+        };
+
         if (!sdl.InitSubSystem(kSdlInitGamepad | kSdlInitSensor)) {
             if (!sdl.InitSubSystem(kSdlInitGamepad)) {
                 sdl.unload();
@@ -403,6 +518,60 @@ struct Sdl3GamepadManager::Impl {
         bool pad_accel = false;
         bool pad_gyro = false;
         int pad_icon_style = ICON_SWITCH;
+        // The real controller behind a Steam virtual gamepad, open for its motion sensors only.
+        void *motion_pad = nullptr;
+        bool motion_accel = false;
+        bool motion_gyro = false;
+        bool pad_deck = false;
+        bool motion_deck = false;
+        auto next_motion_scan = std::chrono::steady_clock::now();
+
+        // Our own HID handle on a Steam Deck's controller, to switch its motion sensors on.
+        void *deck_hid = nullptr;
+        void *deck_hid_pad = nullptr; // the gamepad deck_hid belongs to
+        auto next_deck_wake = std::chrono::steady_clock::now();
+        unsigned deck_wakes = 0;
+        auto close_deck_hid = [&] {
+            if (deck_hid && sdl.HidClose) sdl.HidClose(deck_hid);
+            deck_hid = nullptr;
+            deck_hid_pad = nullptr;
+        };
+        // The Steam Deck's controller sends motion only while its IMU mode asks for it. SDL's Deck
+        // driver leaves that setting as it finds it, and Steam switches it off whenever its own
+        // controller layout has no gyro (in Game Mode, and in Desktop Mode outside its on-screen
+        // keyboard): the samples then read zero. Switch raw accelerometer and gyro on as SDL's
+        // Steam Controller driver does: feature report ID_SET_SETTINGS_VALUES (0x87) with
+        // SETTING_IMU_MODE (48) = SEND_RAW_ACCEL | SEND_RAW_GYRO (0x18). Steam switches it off again
+        // when its layout changes, so this runs again, at most once a second, while samples read zero.
+        auto wake_deck_imu = [&](void *dev) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < next_deck_wake || !sdl.GetGamepadPath || !sdl.HidOpenPath || !sdl.HidSendFeatureReport) return;
+            next_deck_wake = now + std::chrono::seconds(1);
+            if (deck_hid_pad != dev) {
+                close_deck_hid();
+                const char *path = sdl.GetGamepadPath(dev);
+                deck_hid = path ? sdl.HidOpenPath(path) : nullptr;
+                if (!deck_hid) return;
+                deck_hid_pad = dev;
+            }
+            unsigned char report[65]{}; // report ID 0, then the 64-byte message
+            report[1] = 0x87;           // ID_SET_SETTINGS_VALUES
+            report[2] = 3;              // one setting: number, then the value in little endian
+            report[3] = 48;             // SETTING_IMU_MODE
+            report[4] = 0x18;           // SETTING_GYRO_MODE_SEND_RAW_ACCEL | SETTING_GYRO_MODE_SEND_RAW_GYRO
+            const bool ok = sdl.HidSendFeatureReport(deck_hid, report, sizeof report) >= 0;
+            ++deck_wakes;
+            if (deck_wakes <= 3 || deck_wakes % 60 == 0)
+                std::fprintf(stderr, "PC HID SDL3: Steam Deck motion sensors read zero; switched them on (%u time%s%s)\n",
+                             deck_wakes, deck_wakes == 1 ? "" : "s", ok ? "" : ", the report failed");
+        };
+
+        auto close_motion_pad = [&] {
+            if (motion_pad && deck_hid_pad == motion_pad) close_deck_hid();
+            if (motion_pad && sdl.CloseGamepad) sdl.CloseGamepad(motion_pad);
+            motion_pad = nullptr;
+            motion_accel = motion_gyro = motion_deck = false;
+        };
         auto last_rumble_sent = std::chrono::steady_clock::now() - std::chrono::seconds(1);
         uint32_t led_sent = kNoLed;
         auto last_led_sent = last_rumble_sent;
@@ -411,12 +580,20 @@ struct Sdl3GamepadManager::Impl {
         for (;;) {
             sdl.UpdateGamepads();
 
+            if (motion_pad && sdl.GamepadConnected && !sdl.GamepadConnected(motion_pad)) {
+                close_motion_pad();
+                has_imu.store(pad_accel || pad_gyro, std::memory_order_relaxed);
+                std::fprintf(stderr, "PC HID SDL3 motion controller disconnected\n");
+            }
+
             // Handle controller disconnect cleanly.
             if (pad && sdl.GamepadConnected && !sdl.GamepadConnected(pad)) {
                 if (sdl.RumbleGamepad) sdl.RumbleGamepad(pad, 0, 0, 0);
                 if (sdl.CloseGamepad) sdl.CloseGamepad(pad);
                 pad = nullptr;
-                pad_accel = pad_gyro = false;
+                pad_accel = pad_gyro = pad_deck = false;
+                close_motion_pad();
+                close_deck_hid();
                 connected.store(false, std::memory_order_relaxed);
                 has_imu.store(false, std::memory_order_relaxed);
                 {
@@ -432,8 +609,13 @@ struct Sdl3GamepadManager::Impl {
             if (!pad) {
                 int count = 0;
                 uint32_t *ids = sdl.GetGamepads(&count);
-                if (ids && count > 0) {
-                    pad = sdl.OpenGamepad(ids[0]);
+                // The first gamepad, but never a controller Steam Input drives: its virtual
+                // gamepad stands for it.
+                int pick = -1;
+                for (int i = 0; ids && i < count && pick < 0; ++i)
+                    if (!is_steam_source(ids[i])) pick = i;
+                if (pick >= 0) {
+                    pad = sdl.OpenGamepad(ids[pick]);
                     if (pad) {
                         const uint16_t vid = sdl.GetGamepadVendor ? sdl.GetGamepadVendor(pad) : 0;
                         const uint16_t pid = sdl.GetGamepadProduct ? sdl.GetGamepadProduct(pad) : 0;
@@ -448,7 +630,7 @@ struct Sdl3GamepadManager::Impl {
                         // SDL3 that old simply matches no saved profile.
                         char guid_str[40]{};
                         if (sdl.GetGamepadGUIDForID && sdl.GUIDToString) {
-                            const auto guid = sdl.GetGamepadGUIDForID(ids[0]);
+                            const auto guid = sdl.GetGamepadGUIDForID(ids[pick]);
                             sdl.GUIDToString(guid, guid_str, sizeof(guid_str));
                         }
                         const std::string cal_id = stickcal::make_controller_id(
@@ -467,6 +649,7 @@ struct Sdl3GamepadManager::Impl {
                                    sdl.GetGamepadSensorData && sdl.GamepadHasSensor(pad, kSdlSensorGyro);
                         if (pad_accel) sdl.SetGamepadSensorEnabled(pad, kSdlSensorAccel, true);
                         if (pad_gyro) sdl.SetGamepadSensorEnabled(pad, kSdlSensorGyro, true);
+                        pad_deck = vid == kVidValve && pid == kPidSteamDeck;
 
                         connected.store(true, std::memory_order_relaxed);
                         has_imu.store(pad_accel || pad_gyro, std::memory_order_relaxed);
@@ -487,6 +670,40 @@ struct Sdl3GamepadManager::Impl {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     continue;
                 }
+            }
+
+            // A gamepad without sensors that stands for a controller Steam Input drives: open
+            // that controller (same vendor and product as SDL gives the virtual gamepad) for its
+            // motion. Once a second until it appears.
+            if (!motion_pad && !pad_accel && !pad_gyro && !steam_sources.empty() &&
+                std::chrono::steady_clock::now() >= next_motion_scan) {
+                next_motion_scan = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                const VidPid shown{sdl.GetGamepadVendor ? sdl.GetGamepadVendor(pad) : uint16_t(0),
+                                   sdl.GetGamepadProduct ? sdl.GetGamepadProduct(pad) : uint16_t(0)};
+                int count = 0;
+                uint32_t *ids = sdl.GetGamepads(&count);
+                for (int i = 0; ids && i < count && !motion_pad; ++i) {
+                    if (!is_steam_source(ids[i]) || !(own_vidpid(ids[i]) == shown)) continue;
+                    motion_pad = sdl.OpenGamepad(ids[i]);
+                    if (!motion_pad) continue;
+                    motion_accel = sdl.GamepadHasSensor && sdl.SetGamepadSensorEnabled && sdl.GetGamepadSensorData &&
+                                   sdl.GamepadHasSensor(motion_pad, kSdlSensorAccel);
+                    motion_gyro = sdl.GamepadHasSensor && sdl.SetGamepadSensorEnabled && sdl.GetGamepadSensorData &&
+                                  sdl.GamepadHasSensor(motion_pad, kSdlSensorGyro);
+                    if (!motion_accel && !motion_gyro) {
+                        close_motion_pad();
+                        continue;
+                    }
+                    if (motion_accel) sdl.SetGamepadSensorEnabled(motion_pad, kSdlSensorAccel, true);
+                    if (motion_gyro) sdl.SetGamepadSensorEnabled(motion_pad, kSdlSensorGyro, true);
+                    motion_deck = shown.vid == kVidValve && shown.pid == kPidSteamDeck;
+                    has_imu.store(true, std::memory_order_relaxed);
+                    const char *nm = sdl.GetGamepadName ? sdl.GetGamepadName(motion_pad) : "Gamepad";
+                    std::fprintf(stderr, "PC HID SDL3 motion opened: %s (vid=0x%04x pid=0x%04x accel=%d gyro=%d), behind the Steam virtual gamepad\n",
+                                 nm ? nm : "Gamepad", unsigned(shown.vid), unsigned(shown.pid),
+                                 int(motion_accel), int(motion_gyro));
+                }
+                if (ids && sdl.Free) sdl.Free(ids);
             }
 
             // Snapshot buttons & axes for the input poll path.
@@ -525,11 +742,19 @@ struct Sdl3GamepadManager::Impl {
             }
 
             // Stream IMU samples into HostImuReader (Switch SixAxis coordinate frame).
-            if (pad_accel || pad_gyro) {
-                float a[3]{0.0f, 9.80665f, 0.0f};
-                float g[3]{0.0f, 0.0f, 0.0f};
-                if (pad_accel) sdl.GetGamepadSensorData(pad, kSdlSensorAccel, a, 3);
-                if (pad_gyro) sdl.GetGamepadSensorData(pad, kSdlSensorGyro, g, 3);
+            void *imu_pad = motion_pad ? motion_pad : pad;
+            const bool imu_accel = motion_pad ? motion_accel : pad_accel;
+            const bool imu_gyro = motion_pad ? motion_gyro : pad_gyro;
+            const bool imu_deck = motion_pad ? motion_deck : pad_deck;
+            float a[3]{0.0f, 9.80665f, 0.0f};
+            float g[3]{0.0f, 0.0f, 0.0f};
+            if (imu_accel) sdl.GetGamepadSensorData(imu_pad, kSdlSensorAccel, a, 3);
+            if (imu_gyro) sdl.GetGamepadSensorData(imu_pad, kSdlSensorGyro, g, 3);
+            // An accelerometer never reads exactly zero on all three axes (gravity): such a sample
+            // means the sensors send nothing, and it is not passed on.
+            const bool imu_silent = imu_accel && a[0] == 0.0f && a[1] == 0.0f && a[2] == 0.0f;
+            if (imu_silent && imu_deck) wake_deck_imu(imu_pad);
+            if ((imu_accel || imu_gyro) && !imu_silent) {
                 constexpr float kInvG = 1.0f / 9.80665f;
                 const float acc_sw[3] = {-a[0] * kInvG, a[2] * kInvG, -a[1] * kInvG};
                 const float rot_sw[3] = {g[0], -g[2], g[1]};
