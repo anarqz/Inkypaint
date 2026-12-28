@@ -35,7 +35,7 @@ void ModsModel::refresh() {
     mods_.clear();
     bool anyEnabledUserCode = false;
     for (const QString& name : ModFiles::list(dir)) {
-        if (name.startsWith(grid0Prefix)) continue;
+        if (name.startsWith(grid0Prefix) || Library::plugins().contains(name)) continue; // the library's to manage
         const QString mod = QDir(dir).filePath(name);
         UiMessage issue = ModFiles::normalizeInstalled(mod);
         const bool on = !ModFiles::isOff(off, name);

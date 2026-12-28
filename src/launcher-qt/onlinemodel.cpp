@@ -31,8 +31,9 @@ static_assert(sizeof(Grid0FriendBin) == 248);
 
 OnlineModel::OnlineModel(QObject* parent) : QObject(parent) {
     QSettings s;
-    username_ = Grid0Credentials::savedAccount();
-    if (username_.isEmpty()) username_ = s.value("grid0User").toString();
+    const bool pluginOnline = !Library::plugins().isEmpty(); // the game does not sign in to LinkSol then
+    if (!pluginOnline) username_ = Grid0Credentials::savedAccount();
+    if (username_.isEmpty() && !pluginOnline) username_ = s.value("grid0User").toString();
     server_ = s.value("grid0Server", Grid0::defaultServer).toString();
     if (!username_.isEmpty()) {
         QString storedServer;

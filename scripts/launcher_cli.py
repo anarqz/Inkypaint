@@ -9,9 +9,12 @@
 `wrong-input <id> <reason>`. Without the three files it builds again from what it unpacked before.
 
 `play` starts the game with the settings in DIR/inkypaint.ini, by the names the launcher app gives them. --plugin lets a
-mod in DIR/mods run code of its own (dm/pc/PLUGINS.md).
+mod in DIR/mods run code of its own (dm/pc/PLUGINS.md). With the launcher app in the package, the app starts the game: it
+stays without a window and draws the overlay (Shift+Tab). `inkypaint.exe --library DIR [--allow-mod MOD]...` opens its window
+on the same folder.
 
-DIR has everything that is the player's: work/ (the unpacked and built game), save/, mods/, logs/ and inkypaint.ini.
+DIR has everything that is the player's: work/ (the unpacked and built game), save/, mods/, logs/, inkypaint.ini
+and launcher/ (the launcher app's own preferences).
 """
 
 import argparse
@@ -22,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 INSTALL = SCRIPT_DIR.parents[1]
@@ -247,6 +251,15 @@ def play(a: argparse.Namespace) -> int:
     for folder in ("save", "mods", "logs"):
         (data / folder).mkdir(exist_ok=True)
     log = data / "logs" / "game.log"
+    app = INSTALL / f"inkypaint{EXE}"
+    if app.is_file():
+        began = time.time()
+        code = subprocess.run([str(app), "--library", str(data), "--play", *(f"--allow-mod={mod}" for mod in a.plugin)],
+                              cwd=INSTALL, stdin=subprocess.DEVNULL).returncode
+        # An app that did not get as far as the game's log does not keep anyone from playing: then without its overlay.
+        if not code or (log.is_file() and log.stat().st_mtime >= began - 2):
+            return code
+        say(f"The launcher app ended with code {code}. The game starts without its overlay.")
     if log.is_file():
         log.replace(log.with_name("game-before.log"))
     with log.open("w", encoding="utf-8") as out:

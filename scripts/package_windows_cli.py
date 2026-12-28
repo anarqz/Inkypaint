@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Packages the Windows runtime for game libraries: everything of package_windows_launcher.py but the launcher app.
+"""Packages the Windows runtime and the launcher app for game libraries, as recomplauncher.json starts them.
 
-    package_windows_cli.py --version 0.4.1-infinity.1 --out-dir <folder> --zip <file.zip>
+    package_windows_cli.py --version 0.4.1-infinity.2 --launcher-exe <build>/inkypaint.exe --out-dir <folder> --zip <file.zip>
 
-A game library unpacks it, runs `recomplauncher.json`'s setup on the player's own copy, and starts the game. Needs what the
-other script needs, without Qt. No file of the game goes in, and the script fails when one is found.
+A game library unpacks it, runs `recomplauncher.json`'s setup on the player's own copy, and starts the game or the
+launcher app. Needs what package_windows_launcher.py needs. No file of the game goes in, and the script fails when one is
+found.
 """
 
 import argparse
@@ -41,6 +42,7 @@ def pack(out_dir: Path, target: Path, top: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--launcher-exe", type=Path, required=True, help="inkypaint.exe, built from src/launcher-qt")
     parser.add_argument("--out-dir", type=Path, required=True, help="a new or empty folder for the package")
     parser.add_argument("--zip", type=Path, required=True)
     parser.add_argument("--clang64", type=Path, default=Path(r"C:\msys64\clang64"), help="MSYS2 clang64 prefix")
@@ -55,11 +57,13 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     objdump = args.clang64 / "bin" / "llvm-objdump.exe"
 
-    print("[1/3] nx_extract and dmsh_xlate with their .NET runtime", flush=True)
+    print("[1/4] nx_extract and dmsh_xlate with their .NET runtime", flush=True)
     full.package_managed_tools(out_dir, args.clang64, full.find_dotnet_runtime(args.dotnet), args.managed_dir, None)
-    print("[2/3] compiler toolchain", flush=True)
+    print("[2/4] launcher app", flush=True)
+    full.package_qt_app(args.launcher_exe, out_dir, args.clang64, objdump, None)
+    print("[3/4] compiler toolchain", flush=True)
     full.package_toolchain(out_dir, args.clang64, objdump)
-    print("[3/3] sources, scripts and notices", flush=True)
+    print("[4/4] sources, scripts and notices", flush=True)
     full.package_nxnative_sources(out_dir)
     full.package_notices(out_dir, args.clang64)
     full.copy_if_newer(REPO_ROOT / "scripts" / "launcher_cli.py", out_dir / "nxnative" / "scripts" / "launcher_cli.py")

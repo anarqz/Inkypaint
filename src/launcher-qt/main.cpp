@@ -73,12 +73,31 @@ int main(int argc, char** argv) {
     QApplication app(argc, argv);
     app.setWindowIcon(QIcon(":/inkypaint/assets/AppIcon.png"));
     QQuickStyle::setStyle("Basic");
-    migrateLauncherSettings();
+
+    // From a game library (scripts/launcher_cli.py): its folder, the mods that may run code, and whether to go
+    // straight into the game with no window.
+    QCommandLineParser parser;
+    parser.addOption({"library", "The folder a game library keeps the game in", "folder"});
+    // Not "plugin": Qt takes that option for itself.
+    parser.addOption({"allow-mod", "A mod in the library's folder that may run code (repeatable)", "mod"});
+    parser.addOption({"play", "With --library: start the game, without a window"});
+    parser.addOption({"gaming-mode", "Fill the screen"});
+    parser.parse(app.arguments());
+    if (parser.isSet("library")) {
+        Library::use(parser.value("library"), parser.values("allow-mod"));
+        keepLauncherSettingsIn(Library::folder() + "/launcher");
+    } else {
+        migrateLauncherSettings();
+    }
+    const bool playNow = Library::active() && parser.isSet("play");
 
     // A second start shows the launcher that is already running (often hidden
     // in the tray) instead of opening another copy.
     std::function<void()> activate = [] {};
-    if (!LauncherTray::claimSingleInstance(&app, [&activate] { activate(); })) return 0;
+    std::function<void(QObject*, std::function<void()>)> playFor = [](QObject*, std::function<void()> ended) { ended(); };
+    if (!LauncherTray::claimSingleInstance(&app, playNow, [&activate] { activate(); },
+                                           [&playFor](QObject* until, std::function<void()> ended) { playFor(until, ended); }))
+        return 0;
 
     AppModel model;
     LauncherTranslator translator;
@@ -106,9 +125,11 @@ int main(int argc, char** argv) {
     ShortcutsModel shortcuts(&model);
     QObject::connect(&app, &QCoreApplication::aboutToQuit, &presence, [&presence] { presence.shutdown(); });
     LauncherTray tray(&model);
+    tray.setQuiet(playNow);
 
     Updater updater(AppModel::version());
-    QTimer::singleShot(1500, &updater, [&updater] { updater.check(); });
+    if (!Library::active()) // a library updates its own copy
+        QTimer::singleShot(1500, &updater, [&updater] { updater.check(); });
 
     QQmlApplicationEngine engine;
     registerInkPaint(&engine);
@@ -155,7 +176,21 @@ int main(int argc, char** argv) {
     stickCalibration.setPads(&controller);
     activate = [&tray] { tray.showWindow(); };
     QObject::connect(&model, &AppModel::minimizeRequested, &tray, &LauncherTray::minimizeWindow);
-    QObject::connect(&model, &AppModel::restoreRequested, &tray, &LauncherTray::showWindow);
+    QObject::connect(&model, &AppModel::restoreRequested, &tray, &LauncherTray::gameOver);
+    playFor = [&model, &tray](QObject* until, std::function<void()> ended) {
+        model.play();
+        if (model.playing() || model.launching()) {
+            QObject::connect(&model, &AppModel::gameEnded, until, ended);
+        } else {
+            tray.showWindow(); // it says why
+            ended();
+        }
+    };
+    if (playNow)
+        QTimer::singleShot(0, &model, [&model, &tray] {
+            model.play();
+            if (!model.playing() && !model.launching()) tray.showWindow(); // it says why
+        });
 
     // Test only: sample data for the damaged-copy popup and the Files page warning, and the game's close request
     if (!qEnvironmentVariable("INKYPAINT_DAMAGED_SAMPLE").isEmpty()) model.useDamagedSample(qEnvironmentVariable("INKYPAINT_DAMAGED_SAMPLE") == QLatin1String("ask"));

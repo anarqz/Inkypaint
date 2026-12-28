@@ -262,6 +262,10 @@ void GameSettings::setPath(const QString& path) {
     reload();
 }
 
+void GameSettings::put(const QString& key, const QString& val, const QString& section) {
+    file_.set(key, val, Library::active() ? QString() : section); // a library reads and writes its keys without one
+}
+
 bool GameSettings::exists() const { return lastExists_; }
 
 QVariantList GameSettings::groups() const {
@@ -439,7 +443,7 @@ QString GameSettings::kbmBinding(const QString& controlId, bool menuLayer) const
 void GameSettings::setKbmBinding(const QString& controlId, bool menuLayer, const QString& value) {
     if (!findKbmControl(controlId)) return;
     const QString key = (menuLayer ? QStringLiteral("menu_key_") : QStringLiteral("key_")) + controlId;
-    file_.set(key, value.trimmed().isEmpty() ? QStringLiteral("None") : value.trimmed(),
+    put(key, value.trimmed().isEmpty() ? QStringLiteral("None") : value.trimmed(),
               QStringLiteral("Keyboard and mouse"));
     save();
 }
@@ -449,7 +453,7 @@ void GameSettings::resetKbmBindings(bool menuLayer) {
         const QString id = QString::fromLatin1(c.id);
         const QString key = (menuLayer ? QStringLiteral("menu_key_") : QStringLiteral("key_")) + id;
         const QString defVal = QString::fromLatin1(menuLayer ? c.defaultMenu : c.defaultPlay);
-        file_.set(key, defVal, QStringLiteral("Keyboard and mouse"));
+        put(key, defVal, QStringLiteral("Keyboard and mouse"));
     }
     save();
 }
@@ -493,7 +497,7 @@ void GameSettings::applyGraphicsPreset(const QString& name) {
     };
     for (auto it = values.cbegin(); it != values.cend(); ++it) {
         const QVariantMap d = def(it.key());
-        if (!d.isEmpty()) file_.set(it.key(), it.value(), d.value("section").toString());
+        if (!d.isEmpty()) put(it.key(), it.value(), d.value("section").toString());
     }
     save();
 }
@@ -501,7 +505,7 @@ void GameSettings::applyGraphicsPreset(const QString& name) {
 void GameSettings::set(const QString& key, const QString& val) {
     const QVariantMap d = def(key);
     if (d.isEmpty()) return;
-    file_.set(key, val, d.value("section").toString());
+    put(key, val, d.value("section").toString());
     save();
 
     // Hot-swap in-game button icons when changed while the game is running.
@@ -520,7 +524,7 @@ void GameSettings::set(const QString& key, const QString& val) {
 }
 
 void GameSettings::setRaw(const QString& key, const QString& val, const QString& section) {
-    file_.set(key, val, section);
+    put(key, val, section);
     save();
 }
 
@@ -545,13 +549,13 @@ void GameSettings::resetAll() {
     for (const auto& [_, entries] : catalog()) {
         for (const Entry& e : entries) {
             if (QString::fromLatin1(e.key) == "network") continue;
-            file_.set(QString::fromLatin1(e.key), QString::fromLatin1(e.fallback), QString::fromLatin1(e.section));
+            put(QString::fromLatin1(e.key), QString::fromLatin1(e.fallback), QString::fromLatin1(e.section));
         }
     }
     for (const auto& c : kbmCatalog()) {
         const QString id = QString::fromLatin1(c.id);
-        file_.set(QStringLiteral("key_") + id, QString::fromLatin1(c.defaultPlay), QStringLiteral("Keyboard and mouse"));
-        file_.set(QStringLiteral("menu_key_") + id, QString::fromLatin1(c.defaultMenu), QStringLiteral("Keyboard and mouse"));
+        put(QStringLiteral("key_") + id, QString::fromLatin1(c.defaultPlay), QStringLiteral("Keyboard and mouse"));
+        put(QStringLiteral("menu_key_") + id, QString::fromLatin1(c.defaultMenu), QStringLiteral("Keyboard and mouse"));
     }
     save();
 }

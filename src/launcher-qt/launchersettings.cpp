@@ -9,6 +9,11 @@ void initializeLauncherIdentity() {
     QCoreApplication::setApplicationName("inkypaint");
 }
 
+void keepLauncherSettingsIn(const QString& folder) {
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, folder);
+}
+
 void migrateLauncherSettings() {
     QSettings current;
     if (current.value("legacySettingsImported", false).toBool()) return;

@@ -16,7 +16,9 @@ FocusScope {
     focus: true
 
     property int tab: 0
-    readonly property var tabs: [qsTr("Friends"), qsTr("Matchmaking"), qsTr("Quick")]
+    // Friends and Matchmaking are LinkSol's: not there when a mod takes the game online
+    readonly property bool onlyQuick: app.pluginOnline !== "" && !overlay.sample
+    readonly property var tabs: onlyQuick ? [qsTr("Quick")] : [qsTr("Friends"), qsTr("Matchmaking"), qsTr("Quick")]
     property string confirmKey: ""
     property bool showOffline: false
     property bool showAllModes: false
@@ -258,7 +260,7 @@ FocusScope {
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            currentIndex: panel.tab
+            currentIndex: panel.onlyQuick ? 2 : panel.tab
 
             // ---------------- Friends
             OverlayScroll {
@@ -530,6 +532,15 @@ FocusScope {
                                 title: qsTr("Back to the launcher")
                                 detail: qsTr("Shows the launcher window. The game keeps running.")
                                 OverlayButton { text: qsTr("Show launcher"); onClicked: { tray.showWindow(); overlay.requestClose() } }
+                            }
+                            QuickRow {
+                                title: qsTr("Close the Game")
+                                detail: qsTr("The game will close.")
+                                OverlayButton {
+                                    text: panel.confirmKey === "closeGame" ? qsTr("Close %1?").arg(app.gameName) : qsTr("Close the Game")
+                                    destructive: true
+                                    onClicked: panel.confirmOr("closeGame", () => app.stop())
+                                }
                             }
                         }
                     }

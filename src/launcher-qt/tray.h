@@ -22,6 +22,7 @@ class LauncherTray : public QObject {
     Q_PROPERTY(bool available READ available CONSTANT)
     Q_PROPERTY(bool closeToTray READ closeToTray WRITE setCloseToTray NOTIFY changed)
     Q_PROPERTY(bool active READ active NOTIFY changed)
+    Q_PROPERTY(bool quiet READ quiet NOTIFY changed)
 
 public:
     LauncherTray(AppModel* model, QObject* parent = nullptr);
@@ -33,6 +34,15 @@ public:
     bool closeToTray() const { return closeToTray_; }
     void setCloseToTray(bool on);
     bool active() const { return available_ && closeToTray_; }
+
+    // The launcher only accompanies the game (its overlay, its end): no window, and it ends with the game.
+    // So a library's Play starts it, and so it goes on when the player closes the window during a game.
+    bool quiet() const { return quiet_; }
+    void setQuiet(bool on);
+    // The window is closing. True: hide it instead.
+    Q_INVOKABLE bool keepRunning();
+    // The game ended: the window comes back, or a quiet launcher ends too.
+    void gameOver();
 
     // The window was hidden into the tray. The first time, the tray says so.
     Q_INVOKABLE void windowHidden();
@@ -47,7 +57,9 @@ public:
 
     // One launcher per user: a second start asks the first to show itself and
     // returns false. INKYPAINT_SCREENSHOT runs (the packager's check) skip it.
-    static bool claimSingleInstance(QObject* owner, std::function<void()> activate);
+    // With `play`, the second start asks for the game instead, and waits until it has ended.
+    static bool claimSingleInstance(QObject* owner, bool play, std::function<void()> activate,
+                                    std::function<void(QObject* until, std::function<void()> ended)> playFor);
 
 signals:
     void changed();
@@ -68,4 +80,5 @@ private:
     bool available_ = false;
     bool closeToTray_ = true;
     bool told_ = false;
+    bool quiet_ = false;
 };

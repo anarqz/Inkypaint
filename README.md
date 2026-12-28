@@ -4,10 +4,11 @@
 > code of their own, such as [InkypaintMP](https://github.com/anarqz/InkypaintMP), its online mod. It adds:
 >
 > - [native plugins](dm/pc/PLUGINS.md), on the branch `plugin-abi`, which we offer to the original project;
-> - a Windows package without a launcher of its own (`scripts/package_windows_cli.py`), which the
->   [Infinity Launcher](https://infinitymp.dev) and others can set up and start (`recomplauncher.json`).
+> - a Windows package (`scripts/package_windows_cli.py`) which the [Infinity Launcher](https://infinitymp.dev) and others can
+>   set up and start (`recomplauncher.json`). Inkypaint's launcher is in it, and
+>   [works on the library's folder and settings](src/launcher-qt/README.md#started-by-a-game-library).
 >
-> The game itself is their work, and so is the launcher app: get that one from them. There is no file of the game here or in a release.
+> The game itself is their work, and so is the launcher app. There is no file of the game here or in a release.
 > Problems with this fork belong [here](https://github.com/anarqz/Inkypaint/issues).
 
 This is inkypaint, the Splatoon 3 pc port using static recompilation!

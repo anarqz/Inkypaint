@@ -49,6 +49,7 @@ signals:
 private:
     QVariantMap def(const QString& key) const;
     void writeIconPackRequest(const QString& request) const;
+    void put(const QString& key, const QString& value, const QString& section);
     void save();
     QString path_;
     IniFile file_;

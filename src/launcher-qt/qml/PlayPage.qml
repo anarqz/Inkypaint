@@ -232,7 +232,7 @@ Item {
                             { title: qsTr("Runtime"), value: app.prepared ? "nxnative Vulkan" : "" },
                             { title: qsTr("Frame rate"), value: app.prepared && app.settings.revision >= 0 ? app.settings.label(qsTr("fps_limit")) : "" },
                             { title: qsTr("Mode"), value: app.prepared && app.settings.revision >= 0 ? app.settings.label(qsTr("operation_mode")) : "" },
-                            { title: qsTr("Online"), value: !app.prepared ? "" : app.online.playsOnline && app.unsupportedBuild === "" ? "LinkSol" : qsTr("Offline") }
+                            { title: qsTr("Online"), value: !app.prepared ? "" : app.pluginOnline !== "" ? app.pluginOnline : app.online.playsOnline && app.unsupportedBuild === "" ? "LinkSol" : qsTr("Offline") }
                         ]
                         delegate: Item {
                             required property var modelData
@@ -283,7 +283,7 @@ Item {
                     spacing: 8
                     InkButton { text: qsTr("Show Game Folder"); onClicked: app.revealGameFolder() }
                     InkButton { text: qsTr("Show Save Location"); onClicked: app.revealSaveLocation() }
-                    InkButton { text: qsTr("Game shortcuts…"); onClicked: shortcutPopup.open() }
+                    InkButton { visible: !app.library; text: qsTr("Game shortcuts…"); onClicked: shortcutPopup.open() }
                 }
 
                 RowLayout {

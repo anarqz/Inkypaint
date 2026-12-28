@@ -29,13 +29,13 @@ AppModel::AppModel(QObject* parent) : QObject(parent), mods_(&paths_, &settings_
     const QString skin = s.value("skin").toString();
     if (knownSkin(skin)) skin_ = skin;
     s.endGroup();
-    paths_.data = s.value("dataFolder").toString();
+    paths_.data = Library::active() ? Library::folder() : s.value("dataFolder").toString();
     if (paths_.data.isEmpty()) {
         const QString found = GamePaths::discoverExistingPrepared();
         paths_.data = found.isEmpty() ? GamePaths::defaultData() : found;
     }
     hide_ = s.value("hideWhilePlaying", true).toBool();
-    discord_ = s.value("discordPresence", true).toBool();
+    discord_ = s.value("discordPresence", !Library::active()).toBool();
     customLanguages_ = s.value("custom_languages", false).toBool();
     launcherLanguage_ = s.value("launcher_language", QStringLiteral("en")).toString();
     cachedLastPlayed_ = s.value("lastPlayed").toDateTime();
@@ -71,7 +71,7 @@ AppModel::AppModel(QObject* parent) : QObject(parent), mods_(&paths_, &settings_
 
     // Scan for legacy ScarletNX Inkypaint directories once per install and offer safe migration
     // into a separate nxnative folder so users never accidentally launch old ScarletNX binaries.
-    if (!s.value("scarletnx_migration_handled", false).toBool()) {
+    if (!Library::active() && !s.value("scarletnx_migration_handled", false).toBool()) {
         scarletCandidate_ = ScarletMigration::detect({}, GamePaths::defaultData());
         if (scarletCandidate_.valid()) {
             scarletMigrationPrompt_ = true;
@@ -120,7 +120,7 @@ bool AppModel::refreshCachedState(bool includeSpace) {
     const bool buildChanged = buildId != cachedBuildId_;
     if (buildChanged) {
         cachedBuildId_ = buildId;
-        cachedUnsupportedBuild_ = (buildId.isEmpty() || Grid0::supportedBuilds.contains(buildId)) ? UiMessage()
+        cachedUnsupportedBuild_ = (buildId.isEmpty() || !Library::plugins().isEmpty() || Grid0::supportedBuilds.contains(buildId)) ? UiMessage()
             : uiMessage("This install is Splatoon 3 %1 (build %2). LinkSol online play works only with update 12.0.1 or 11.3.0, so the game starts offline. To play online, set up again from the 12.0.1 update NSP.",
                         paths_.version(), buildId.left(8));
     }
@@ -180,7 +180,8 @@ void AppModel::setPane(const QString& pane) {
 
 bool AppModel::gamingMode() const {
     return QCoreApplication::arguments().contains("--gaming-mode")
-        || qEnvironmentVariable("STEAM_GAMEPADUI") == "1";
+        || qEnvironmentVariable("STEAM_GAMEPADUI") == "1"
+        || (Library::active() && qEnvironmentVariable("RECOMPLAUNCHER_MODE") == "bigpicture");
 }
 
 QString AppModel::statusLine() const {
@@ -296,6 +297,7 @@ void AppModel::setHideWhilePlaying(bool on) {
 }
 
 void AppModel::useDataFolder(const QString& folder) {
+    if (Library::active()) return;
     const QUrl u(folder);
     const QString path = u.isLocalFile() ? u.toLocalFile() : folder;
     paths_.data = QDir::cleanPath(path);
@@ -418,6 +420,7 @@ void AppModel::startPrepare() {
 void AppModel::requestPrepare() {
     if (setupStep_ != "idle" || preparer_.running()) return;
     if (online_.signedIn()) prepareWithPatches();
+    else if (!Library::plugins().isEmpty()) startPrepare();
     else setSetupStep("askingOnline");
 }
 
@@ -477,7 +480,8 @@ void AppModel::play() {
 
     // A build LinkSol does not support starts offline (the Play and Online pages say why):
     // the runtime would reject its sign-in, so do not sign in or show it online.
-    const bool supported = paths_.onlineSupported();
+    // A plugin takes the game online by itself: LinkSol has no part in that start.
+    const bool supported = paths_.onlineSupported() && Library::plugins().isEmpty();
     const bool wantOnline = supported && online_.playsOnline() && !online_.devServer();
     if (supported && settings_.raw("grid0") == "1" && !online_.devServer() && !online_.signedIn()) {
         lastExit_ = uiMessage("Sign in to LinkSol in the Online tab before playing online.");
@@ -509,14 +513,19 @@ void AppModel::play() {
     const QString note = (supported || online_.devServer() || settings_.raw("grid0") != "1") ? QString()
         : QStringLiteral("Online play is off: build %1 (%2) is not one LinkSol supports (12.0.1 or 11.3.0).")
               .arg(paths_.detectedBuildId().left(8), paths_.version());
-    launchGameProcess({}, online_.devServer(), note);
+    launchGameProcess({}, online_.devServer() && Library::plugins().isEmpty(), Library::plugins().isEmpty() ? note : QString());
 }
 
 void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlineRun, const QString& deliveryNote) {
     QDir().mkpath(GamePaths::logs());
     QDir().mkpath(paths_.saveDir());
-    const QString log = QDir(GamePaths::logs()).filePath(
+    QString log = QDir(GamePaths::logs()).filePath(
         "game-" + paths_.titleID + "-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz") + ".log");
+    if (Library::active()) { // as launcher_cli.py names them: this game's and the one before it
+        log = QDir(GamePaths::logs()).filePath("game.log");
+        const QString before = QDir(GamePaths::logs()).filePath("game-before.log");
+        if (QFile::exists(log) && (!QFile::exists(before) || QFile::remove(before))) QFile::rename(log, before);
+    }
     launchLog_ = log;
     started_ = {};
     gameOnline_ = onlineRun;
@@ -553,6 +562,7 @@ void AppModel::launchGameProcess(const QByteArray& grid0StdinPayload, bool onlin
         }
         if (!modsOff.isEmpty()) env.insert(QStringLiteral("DM_MODS_OFF"), modsOff.join('/'));
     }
+    if (!Library::plugins().isEmpty()) env.insert(QStringLiteral("DM_PLUGINS"), Library::plugins().join(','));
     env.insert(QStringLiteral("DM_PC_WINDOW"), QStringLiteral("1"));
     env.insert(QStringLiteral("DM_PC_FULLSCREEN"), settings_.value("fullscreen") == "1" ? QStringLiteral("1") : QStringLiteral("0"));
     env.insert(QStringLiteral("DM_PC_ASPECT_MODE"), settings_.value("aspect_mode").isEmpty() ? QStringLiteral("dynamic") : settings_.value("aspect_mode"));
@@ -718,11 +728,12 @@ void AppModel::ended(int status, QProcess::ExitStatus how) {
     game_ = nullptr;
     if (quitPoll_) quitPoll_->stop();
     QFile::remove(quitRequestFile());
+    const bool asked = stopping_;
+    stopping_ = false;
+    exitCode_ = asked ? 0 : how == QProcess::CrashExit && status == 0 ? 1 : status;
     emit gameEnded();
     settings_.reload();
     if (!direct_) emit restoreRequested();
-    const bool asked = stopping_;
-    stopping_ = false;
     if (!asked && (how == QProcess::CrashExit || status != 0) && !launchLog_.isEmpty()) {
         QFile log(launchLog_);
         if (log.open(QIODevice::Append))

@@ -21,6 +21,10 @@ class AppModel : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString pane READ pane WRITE setPane NOTIFY paneChanged)
     Q_PROPERTY(bool gamingMode READ gamingMode CONSTANT)
+    /// A game library started this and has the game's folder, updates and shortcuts (Library in game.h).
+    Q_PROPERTY(bool library READ library CONSTANT)
+    /// The mods that take the game online in LinkSol's place, by name; empty without one.
+    Q_PROPERTY(QString pluginOnline READ pluginOnline CONSTANT)
     Q_PROPERTY(bool prepared READ prepared NOTIFY changed)
     Q_PROPERTY(bool extracted READ extracted NOTIFY changed)
     Q_PROPERTY(bool playing READ playing NOTIFY changed)
@@ -69,6 +73,10 @@ public:
     explicit AppModel(QObject* parent = nullptr);
     QString pane() const { return pane_; }
     bool gamingMode() const;
+    bool library() const { return Library::active(); }
+    QString pluginOnline() const { return Library::plugins().join(", "); }
+    /// How the last game ended, as an exit code; 0 when it was asked to.
+    int exitCode() const { return exitCode_; }
     void setPane(const QString& pane);
     bool prepared() const { return cachedPrepared_; }
     bool extracted() const { return cachedExtracted_; }
@@ -230,6 +238,7 @@ private:
     bool gameOnline_ = false;
     bool launching_ = false;
     bool stopping_ = false;
+    int exitCode_ = 0;
     ScarletMigrationCandidate scarletCandidate_;
     bool scarletMigrationPrompt_ = false;
     QString scarletMigrationError_;

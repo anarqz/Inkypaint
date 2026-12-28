@@ -362,5 +362,28 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "launcher_nxnative passed\n";
+
+    // A game library's folder: one place for the game, saves, mods, logs and settings, and settings without sections,
+    // which is how the library writes them. Last, because it holds for the whole process.
+    {
+        const QString lib = tmp.filePath("library");
+        QDir().mkpath(lib + "/mods/onlinemod/plugin");
+        QDir().mkpath(lib + "/mods/files/romfs");
+        touch(lib + "/inkypaint.ini", "fps_limit = 60\nvsync = 1\n");
+        Library::use(lib + "/", {"onlinemod", "files", "gone", ""});
+        assert(Library::plugins() == QStringList{"onlinemod"});
+        GamePaths lp;
+        lp.data = Library::folder();
+        assert(lp.workDir() == lib + "/work" && lp.saveDir() == lib + "/save" && lp.modsDir() == lib + "/mods");
+        assert(lp.settings() == lib + "/inkypaint.ini" && GamePaths::logs() == lib + "/logs");
+        GameSettings s;
+        s.setPath(lp.settings());
+        s.set("vsync", "0");
+        s.set("shadows", "0");
+        QFile ini(lp.settings());
+        assert(ini.open(QIODevice::ReadOnly));
+        assert(ini.readAll() == "fps_limit = 60\nvsync=0\nshadows=0\n");
+    }
+
     return 0;
 }

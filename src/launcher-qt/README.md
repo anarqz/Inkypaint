@@ -26,6 +26,17 @@ Without a tray, the window closes and minimizes as before. Stock GNOME has no tr
 
 Only one launcher runs per user and settings location. A second start sends `show` to the first over a local socket, which brings its window back from the tray, and then the second start exits. Runs with `INKYPAINT_SCREENSHOT` set skip this check, so the packager's headless check works next to a running launcher.
 
+## Started by a game library
+
+`inkypaint.exe --library DIR [--allow-mod MOD]... [--play]` works on a folder that a game library such as the Infinity Launcher keeps, in the layout of `scripts/launcher_cli.py`: `work/`, `save/`, `mods/`, `logs/` and `inkypaint.ini`. The launcher's own preferences go to `launcher/` in it, so a normal Inkypaint on the same PC shares nothing with it.
+
+- Settings are written to `inkypaint.ini` without sections, because the library reads and writes the same keys that way. What is set in either place counts for the next start.
+- The folder can't be changed, and there are no game shortcuts and no updater: these are the library's.
+- `--allow-mod` names a mod that may run code (`DM_PLUGINS`, [PLUGINS.md](../../dm/pc/PLUGINS.md)). Such a mod takes the game online, so the launcher does not sign in to LinkSol and hides the Online page, the support logs and the overlay's Friends and Matchmaking tabs.
+- `--play` starts the game at once without a window. The launcher stays for the overlay and ends with the game, with its exit code. Closing the window during a game does the same. When the game can't start, the window opens and says why.
+- Escape's close request has no window to ask in then: a toast points to the overlay's "Close the Game".
+- With a launcher already running on the folder, `--play` asks that one to play, and waits until the game ends.
+
 ## Damaged game copies
 
 When `nx_extract` stops because files of the NSP fail the NCA's hash check, `prepare_pc_title.py` prints a `damaged` progress event with the count and the first 200 files. The launcher shows them and asks whether to continue anyway. Cancel is the default, because the better fix is a good copy. Continue runs the same preparation with `--allow-damaged`. The script lists the files written as read in `extract/damaged-files.txt`, so the state survives restarts. While that file exists, the Files page shows a warning, a crash names the damaged files as the likeliest cause, and support logs include the list. A truncated or malformed package is never offered this way: `--allow-damaged` cannot read it ([packing reference](../../docs/reference/packing.md#the-pc-launchers-preparation-stops-at-files-fail-the-ncas-hash-check)).

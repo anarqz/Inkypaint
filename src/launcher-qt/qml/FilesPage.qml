@@ -147,7 +147,7 @@ PageScroll {
                         RowLayout {
                             Layout.fillWidth: true
                             InkText { text: app.dataFolder; font.family: Theme.mono; elide: Text.ElideMiddle; wrapMode: Text.NoWrap; Layout.fillWidth: true }
-                            InkButton { text: qsTr("Change…"); onClicked: dataDialog.open() }
+                            InkButton { visible: !app.library; text: qsTr("Change…"); onClicked: dataDialog.open() }
                         }
                         InkText { text: app.spaceLine + "  " + app.toolchainStatus; kind: "caption"; Layout.fillWidth: true }
                     }
@@ -184,6 +184,7 @@ PageScroll {
             }
         }
         HudCard {
+            visible: !app.library
             Layout.fillWidth: true
             heading: qsTr("Use a prepared build")
             ColumnLayout {
@@ -332,7 +333,7 @@ PageScroll {
                         enabled: app.toolchainReady && app.setupStep === "idle"
                         onClicked: page.updatingFiles = true
                     }
-                    InkButton { text: qsTr("Use Another Folder…"); onClicked: dataDialog.open() }
+                    InkButton { visible: !app.library; text: qsTr("Use Another Folder…"); onClicked: dataDialog.open() }
                 }
                 InkText { text: app.toolchainStatus; kind: "caption"; Layout.fillWidth: true }
             }
@@ -370,6 +371,7 @@ PageScroll {
                     Layout.fillWidth: true
                 }
                 InkButton {
+                    visible: app.pluginOnline === ""
                     text: qsTr("Send Logs to LinkSol Support…")
                     enabled: app.online.signedIn && !app.playing && !app.online.busy.includes("supportLogs")
                     onClicked: confirmSupportLogs.open()

@@ -10,8 +10,8 @@ ApplicationWindow {
     height: 740
     minimumWidth: app.gamingMode ? 640 : 900
     minimumHeight: app.gamingMode ? 480 : 620
-    visibility: app.gamingMode ? Window.FullScreen : Window.Windowed
-    visible: true
+    visibility: tray.quiet ? Window.Hidden : app.gamingMode ? Window.FullScreen : Window.Windowed
+    visible: !tray.quiet
     title: "inkypaint"
     color: Theme.backdrop
     font.family: Theme.family
@@ -30,7 +30,7 @@ ApplicationWindow {
 
     // With a tray, closing the window keeps inkypaint (and the game) running.
     onClosing: (close) => {
-        if (!tray.active) return
+        if (!tray.keepRunning()) return
         close.accepted = false
         window.hide()
         tray.windowHidden()
@@ -95,6 +95,10 @@ ApplicationWindow {
         }
         // Escape in the game (mouse free, overlay closed): the launcher asks before the game closes
         function onQuitRequested() {
+            if (tray.quiet) { // no window to ask in: the overlay has the button
+                overlay.showToast(qsTr("Close %1?").arg(app.gameName), qsTr("Quick") + " · " + qsTr("Close the Game"))
+                return
+            }
             tray.showWindow()
             window.raise()
             window.requestActivate() // a Wayland compositor may refuse; the popup still waits
@@ -423,7 +427,7 @@ ApplicationWindow {
                     }
                 }
                 Repeater {
-                    model: window.panes
+                    model: window.panes.filter(pane => pane.id !== "online" || app.pluginOnline === "")
                     delegate: AbstractButton {
                         id: nav
                         required property var modelData

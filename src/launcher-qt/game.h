@@ -14,6 +14,17 @@ inline const QString updateID = QStringLiteral("0100C2500FC20800");
 inline const QString version = QStringLiteral("12.0.1");
 }
 
+/// A start by a game library (`--library DIR`, scripts/launcher_cli.py): DIR has the game (work/), save/, mods/, logs/,
+/// inkypaint.ini and this launcher's own preferences, and stays the folder in use. `plugins` are the mods that may run
+/// code (dm/pc/PLUGINS.md); they take the game online, so LinkSol's pages are not shown.
+namespace Library {
+void use(const QString& folder, const QStringList& plugins);
+bool active();
+QString folder();
+/// Those of the plugins whose mod is installed.
+QStringList plugins();
+}
+
 /// Manages paths for an nxnative PC work directory, supporting both a launcher-managed
 /// data folder (<data>/work/0100C2500FC20000) and a direct existing prepared folder
 /// (such as ...\0100C2500FC20000-work containing extract/, pc/, pc-spv-light/, profile/).
@@ -23,6 +34,7 @@ struct GamePaths {
     QString sourceFolder;
 
     bool raiders() const { return false; }
+    bool library() const { return Library::active() && data == Library::folder(); }
     QString name() const { return Game::name; }
     QString detectedBuildId() const;
     /// The installed game's version: 12.0.1 or 11.3.0 for the supported builds, the game's own

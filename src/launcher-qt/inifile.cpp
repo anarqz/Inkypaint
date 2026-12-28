@@ -53,6 +53,13 @@ void IniFile::set(const QString& key, const QString& value, const QString& secti
         lines_[i] = line;
         return;
     }
+    if (section.isEmpty()) { // before the first section, or at the end when there is none
+        int at = 0;
+        while (at < lines_.size() && !lines_[at].trimmed().startsWith(QLatin1Char('['))) at++;
+        while (at > 0 && lines_[at - 1].trimmed().isEmpty()) at--;
+        lines_.insert(at, line);
+        return;
+    }
     QString header = QLatin1Char('[') + section + QLatin1Char(']');
     for (int h = 0; h < lines_.size(); h++) {
         if (lines_[h].trimmed() != header) continue;

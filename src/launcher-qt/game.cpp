@@ -27,12 +27,26 @@ static bool isNxnativeWorkDir(const QString& dir) {
            QFileInfo(d.filePath(QStringLiteral("extract/RomFS.img"))).isFile();
 }
 
+namespace {
+QString libraryFolder;
+QStringList libraryPlugins;
+}
+void Library::use(const QString& folder, const QStringList& plugins) {
+    libraryFolder = QDir::cleanPath(QDir(QDir::fromNativeSeparators(folder)).absolutePath());
+    libraryPlugins.clear();
+    for (const QString& name : plugins)
+        if (!name.isEmpty() && QFileInfo(QDir(libraryFolder).filePath("mods/" + name + "/plugin")).isDir()) libraryPlugins << name;
+}
+bool Library::active() { return !libraryFolder.isEmpty(); }
+QString Library::folder() { return libraryFolder; }
+QStringList Library::plugins() { return libraryPlugins; }
+
 QString GamePaths::appData() {
     const QString base = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
     return QDir(base).filePath(QStringLiteral("inkypaint"));
 }
 QString GamePaths::defaultData() { return QDir(appData()).filePath(QStringLiteral("nxnative")); }
-QString GamePaths::logs() { return QDir(appData()).filePath(QStringLiteral("logs")); }
+QString GamePaths::logs() { return Library::active() ? QDir(Library::folder()).filePath(QStringLiteral("logs")) : QDir(appData()).filePath(QStringLiteral("logs")); }
 
 QString GamePaths::discoverExistingPrepared() {
     QStringList candidates;
@@ -60,6 +74,7 @@ QString GamePaths::discoverExistingPrepared() {
 }
 
 QString GamePaths::workDir() const {
+    if (library()) return QDir(data).filePath(QStringLiteral("work"));
     if (isNxnativeWorkDir(data)) return QDir::cleanPath(data);
     const QString named = QDir(data).filePath(titleID + QStringLiteral("-work"));
     if (isNxnativeWorkDir(named)) return QDir::cleanPath(named);
@@ -91,13 +106,13 @@ QString GamePaths::profileFile() const {
     return QFileInfo(bundled).isFile() ? bundled : local;
 }
 
-QString GamePaths::saveDir() const { return QDir(workDir()).filePath(QStringLiteral("pc-save")); }
-QString GamePaths::modsDir() const { return QDir(workDir()).filePath(QStringLiteral("grid0-mods")); }
+QString GamePaths::saveDir() const { return library() ? QDir(data).filePath(QStringLiteral("save")) : QDir(workDir()).filePath(QStringLiteral("pc-save")); }
+QString GamePaths::modsDir() const { return library() ? QDir(data).filePath(QStringLiteral("mods")) : QDir(workDir()).filePath(QStringLiteral("grid0-mods")); }
 QString GamePaths::modsStampFile() const { return QDir(linkedDir()).filePath(QStringLiteral("mods.stamp")); }
 QString GamePaths::bcatDir() const { return QDir(workDir()).filePath(QStringLiteral("grid0-bcat")); }
 QString GamePaths::friendsFile() const { return QDir(workDir()).filePath(QStringLiteral("grid0-friends.bin")); }
 QString GamePaths::imagesDir() const { return QDir(workDir()).filePath(QStringLiteral("grid0-images")); }
-QString GamePaths::settings() const { return QDir(workDir()).filePath(titleID + QStringLiteral(".ini")); }
+QString GamePaths::settings() const { return library() ? QDir(data).filePath(QStringLiteral("inkypaint.ini")) : QDir(workDir()).filePath(titleID + QStringLiteral(".ini")); }
 QString GamePaths::gameLog() const { return QDir(workDir()).filePath(titleID + QStringLiteral(".log")); }
 QStringList GamePaths::saveDirectories(const QString&) const { return {saveDir()}; }
 
